@@ -588,6 +588,29 @@ async fn real_daemon_turn_publishes_run_started_and_run_ended() {
         return;
     };
     let publisher = provision(&conn, &names).await;
+    // A notice that belongs to no run, ahead of the turn's events, the way a `findings_changed`
+    // lands when a finding appears while the rig starts. The reader below must step over it.
+    let findings = names
+        .event_subject(
+            "broca",
+            broca_store::findings_events::FINDINGS_EVENT,
+            broca_store::findings_events::FINDINGS_VERSION,
+        )
+        .unwrap();
+    let receipt = publisher
+        .stream
+        .publish(
+            &findings,
+            "findings-before-the-turn",
+            ContentDigest::of_bytes(b"{}"),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !receipt.duplicate(),
+        "the notice must be stored ahead of the turn"
+    );
     let model_url = serve_gemini().await;
     let subc = broca_test_support::ckdev_binary(&subc_source, broca_test_support::scratch_root());
     std::env::remove_var("SUBC_MODULE_ID");
@@ -825,8 +848,21 @@ async fn real_daemon_turn_publishes_run_started_and_run_ended() {
                 );
             }
         };
-        assert_eq!(delivery.message.headers["run_id"], run_id);
-        kinds.push(delivery.message.headers["kind"].clone());
+        // The stream binds every broca event, so a notice that belongs to no run, such as
+        // `findings_changed` when a self-diagnosis finding appears, can arrive at any time. Only
+        // this turn's run events count. A run event that lost its `run_id` header is not
+        // skipped silently: it never counts, so the deadline above fails the test.
+        let headers = &delivery.message.headers;
+        match headers.get("run_id") {
+            Some(id) => {
+                assert_eq!(id, &run_id);
+                kinds.push(headers["kind"].clone());
+            }
+            None => println!(
+                "skipped {} (no run_id header): {headers:?}",
+                delivery.message.subject
+            ),
+        }
         cursor.ack().await.unwrap();
     }
     assert_eq!(kinds.first().map(String::as_str), Some("run.started"));
