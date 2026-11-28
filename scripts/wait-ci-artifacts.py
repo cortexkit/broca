@@ -3,11 +3,12 @@
 
 import argparse
 import json
-import os
 import re
 import subprocess
 import sys
 import time
+
+from lib.ci_artifacts import current_run, live_artifacts
 
 
 class TransientQueryError(RuntimeError):
@@ -50,9 +51,7 @@ def main():
     args = parser.parse_args()
     if args.timeout <= 0 or args.poll_seconds < 0:
         parser.error("timeout must be positive and poll-seconds nonnegative")
-    repository = os.environ["GITHUB_REPOSITORY"]
-    run_id = os.environ["GITHUB_RUN_ID"]
-    base = f"repos/{repository}/actions/runs/{run_id}"
+    base = current_run()
     deadline = time.monotonic() + args.timeout
     wanted = set(args.names)
     # How many polls in a row must find every producer finished and an artifact still missing
@@ -124,15 +123,7 @@ FINISHED_POLLS = 3
 
 
 def list_artifacts(base):
-    available = set()
-    page = 1
-    while True:
-        response = api(f"{base}/artifacts?per_page=100&page={page}")
-        artifacts = response["artifacts"]
-        available.update(a["name"] for a in artifacts if not a["expired"])
-        if len(artifacts) < 100:
-            return available
-        page += 1
+    return {artifact["name"] for artifact in live_artifacts(api, base)}
 
 
 if __name__ == "__main__":

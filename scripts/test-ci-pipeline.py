@@ -1023,18 +1023,46 @@ class WorkflowGraph(unittest.TestCase):
         self.assertTrue(any(step.get('run') == 'npm ci' for step in steps[:wait]))
         self.assertIn('"fixtures-${{ runner.os }}" "integration-${{ matrix.os }}"', steps[wait]['run'])
         self.assertEqual(steps[wait]['env']['GH_TOKEN'], '${{ github.token }}')
-        downloads = [i for i, step in enumerate(steps) if step.get('uses', '').startswith('actions/download-artifact@')]
-        self.assertTrue(downloads)
-        self.assertTrue(all(i > wait for i in downloads))
-        # Each download reads the public API the wait polled. Without a token it read the run's
-        # internal list, which had not caught up with an archive the wait already saw.
-        for i in downloads:
-            self.assertEqual(steps[i]['with'].get('github-token'), '${{ github.token }}', steps[i])
-            self.assertEqual(steps[i]['with'].get('run-id'), '${{ github.run_id }}', steps[i])
-        self.assertEqual(self.workflow('ci.yml')['permissions']['actions'], 'read')
+        downloads = [(i, shlex.split(step['run'])[3:]) for i, step in enumerate(steps)
+                     if 'scripts/download-ci-artifact.py' in step.get('run', '')]
+        self.assertEqual([args for _, args in downloads], [
+            ['fixtures-${{ runner.os }}', '$RUNNER_TEMP/fixtures'],
+            ['integration-${{ matrix.os }}', '$RUNNER_TEMP/archive'],
+        ])
+        self.assertTrue(all(i > wait for i, _ in downloads))
         self.assertEqual(set(jobs['test']['needs']),
                          {'lint', 'scripts', 'unit', 'production-features', 'store-contention-macos',
                           'integration-build', 'fixtures', 'integration', 'linux-deploy'})
+
+    def test_artifact_downloads_use_the_public_api_with_read_permissions(self):
+        consumers = set()
+        for workflow_path in (ROOT / '.github/workflows').glob('*.y*ml'):
+            workflow = self.workflow(workflow_path.name)
+            for name, job in workflow['jobs'].items():
+                for step in job.get('steps', []):
+                    self.assertFalse(step.get('uses', '').startswith('actions/download-artifact@'), step)
+                    if 'scripts/download-ci-artifact.py' in step.get('run', ''):
+                        consumers.add((workflow_path.name, name))
+                        self.assertEqual(step['env']['GH_TOKEN'], '${{ github.token }}', step)
+                        permissions = job.get('permissions', workflow.get('permissions', {}))
+                        self.assertEqual(permissions.get('actions'), 'read', name)
+        self.assertEqual(consumers, {('ci.yml', name) for name in (
+            'integration', 'linux-deploy', 'production-features', 'unit',
+        )} | {('release.yml', 'verify-assets'), ('release.yml', 'publish')})
+
+    def test_release_downloads_each_platform_artifact_into_the_shared_asset_directory(self):
+        jobs = self.workflow('release.yml')['jobs']
+        platforms = [build['platform'] for build in jobs['build']['strategy']['matrix']['include']]
+        verify = next(step['run'] for step in jobs['verify-assets']['steps']
+                      if 'scripts/download-ci-artifact.py' in step.get('run', ''))
+        loop = re.search(r'^for platform in (.+); do$', verify, re.MULTILINE)
+        if loop is None:
+            self.fail(f'No release platform download loop in: {verify}')
+        self.assertCountEqual(loop[1].split(), platforms)
+        self.assertIn('python3 -B scripts/download-ci-artifact.py "release-$platform" assets', verify)
+        publish = next(step['run'] for step in jobs['publish']['steps']
+                       if 'scripts/download-ci-artifact.py' in step.get('run', ''))
+        self.assertEqual(shlex.split(publish)[3:], ['verified-inventory', 'verified-assets'])
 
     def test_master_and_nightly_runs_are_never_cancelled_by_each_other(self):
         """A master push cancelled the nightly run on master, or a later push cancelled an
@@ -2048,6 +2076,14 @@ print(os.environ['TEST_ARCHIVE'] if sys.argv[2].endswith('.tar.gz') else os.envi
         result = self.run_unpack('Windows')
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue((self.destination / 'fixtures/bin/ck').exists())
+
+    def test_truncated_gzip_is_rejected_before_extraction(self):
+        self.archive.write_bytes(self.archive.read_bytes()[:-8])
+        result = self.run_unpack('Linux')
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, '')
+        self.assertEqual(result.stderr, f'unpack-fixtures: invalid gzip archive: {self.archive}\n')
+        self.assertEqual(list(self.destination.iterdir()), [])
 
     def test_path_conversion_failure_refuses_without_extraction(self):
         result = self.run_unpack('Windows', CYGPATH_EXIT='17')

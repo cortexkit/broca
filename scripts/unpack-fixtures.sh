@@ -9,5 +9,9 @@ if [[ "${RUNNER_OS:-}" == Windows ]]; then
   archive="$(cygpath -u "$archive")"
   destination="$(cygpath -u "$destination")"
 fi
+if ! gzip -t -- "$archive" 2>/dev/null; then
+  echo "unpack-fixtures: invalid gzip archive: $archive" >&2
+  exit 1
+fi
 echo "unpack-fixtures: $archive -> $destination"
 tar -xzf "$archive" -C "$destination"

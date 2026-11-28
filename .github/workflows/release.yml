@@ -166,15 +166,18 @@ jobs:
     timeout-minutes: 25
     permissions:
       contents: write
+      actions: read
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          path: assets
-          pattern: release-*
-          merge-multiple: true
+      - name: Download build artifacts into the shared asset directory
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for platform in darwin-arm64 darwin-x64 linux-x64 linux-arm64 windows-x64 windows-arm64; do
+            python3 -B scripts/download-ci-artifact.py "release-$platform" assets
+          done
       - name: Verify the exact asset inventory and hashes from GitHub Releases
         env:
           GH_TOKEN: ${{ github.token }}
@@ -192,12 +195,13 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: write
+      actions: read
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: verified-inventory
-          path: verified-assets
+      - name: Download verified-inventory
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/download-ci-artifact.py verified-inventory verified-assets
       - name: Publish only the verified draft
         env:
           GH_TOKEN: ${{ github.token }}

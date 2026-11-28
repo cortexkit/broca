@@ -240,22 +240,18 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 -B scripts/wait-ci-artifacts.py --timeout 2700 "fixtures-${{ runner.os }}" "integration-${{ matrix.os }}"
-      # Both downloads read the public artifacts API the wait above polled. Without a token the
-      # action reads the run's internal artifact list, which lagged: a Windows archive the API
-      # listed one second after its upload was "not found" two seconds later, on two runs.
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: fixtures-${{ runner.os }}
-          path: ${{ runner.temp }}/fixtures
-          github-token: ${{ github.token }}
-          run-id: ${{ github.run_id }}
+      # Both downloads read the public artifacts API the wait above polled. The default download
+      # action used an internal list that lagged: on two runs, a Windows archive it couldn't find
+      # had already been listed by the public API.
+      - name: Download fixtures-${{ runner.os }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/download-ci-artifact.py "fixtures-${{ runner.os }}" "$RUNNER_TEMP/fixtures"
       - run: bash scripts/unpack-fixtures.sh "$RUNNER_TEMP/fixtures/fixtures-$RUNNER_OS.tar.gz" "$GITHUB_WORKSPACE"
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: integration-${{ matrix.os }}
-          path: ${{ runner.temp }}/archive
-          github-token: ${{ github.token }}
-          run-id: ${{ github.run_id }}
+      - name: Download integration-${{ matrix.os }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/download-ci-artifact.py "integration-${{ matrix.os }}" "$RUNNER_TEMP/archive"
       - name: Replay integration shard from archive (no compilation)
         run: bash scripts/ci-integration.sh run "$RUNNER_TEMP/archive/integration.tar.zst" "${{ matrix.shard }}/4"
       - name: Upload process cleanup diagnostics
@@ -288,10 +284,10 @@ jobs:
           workspaces: broca -> target
           shared-key: release-deploy
           cache-on-failure: 'true'
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: fixtures-Linux
-          path: ${{ runner.temp }}/fixtures
+      - name: Download fixtures-Linux
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/download-ci-artifact.py fixtures-Linux "$RUNNER_TEMP/fixtures"
       - run: bash scripts/unpack-fixtures.sh "$RUNNER_TEMP/fixtures/fixtures-Linux.tar.gz" "$GITHUB_WORKSPACE"
       - name: Real Linux ELF deployment under subc
         env:
@@ -343,10 +339,10 @@ jobs:
         with:
           node-version: 20
       - run: npm ci
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: fixtures-Linux
-          path: ${{ runner.temp }}/fixtures
+      - name: Download fixtures-Linux
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/download-ci-artifact.py fixtures-Linux "$RUNNER_TEMP/fixtures"
       - run: bash scripts/unpack-fixtures.sh "$RUNNER_TEMP/fixtures/fixtures-Linux.tar.gz" "$GITHUB_WORKSPACE"
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
         with:
@@ -436,10 +432,11 @@ jobs:
       - name: Install aimock (npm ci)
         run: npm ci
 
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: fixtures-${{ runner.os }}
-          path: ${{ runner.temp }}/fixtures
+      - name: Download fixtures-${{ runner.os }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B scripts/download-ci-artifact.py "fixtures-${{ runner.os }}" "$RUNNER_TEMP/fixtures"
       - name: Unpack pinned fixtures
         shell: bash
         run: bash scripts/unpack-fixtures.sh "$RUNNER_TEMP/fixtures/fixtures-$RUNNER_OS.tar.gz" "$GITHUB_WORKSPACE"

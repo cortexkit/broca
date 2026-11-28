@@ -71,6 +71,7 @@ suites=(
     # The gate's phase order (fmt, clippy, prewarm, tests) and its log, with cargo stubbed.
     scripts/test-gate-phases.py
     scripts/test-ci-pipeline.py
+    scripts/tests/test-download-ci-artifact.py
     scripts/test-prepush-npm.py
     scripts/test-prepush-coverage.py
     scripts/test-gated-commit.py
