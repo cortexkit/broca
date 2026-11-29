@@ -511,7 +511,10 @@ fn write_samples(samples: &[(&str, &[u8])]) {
 #[tokio::test]
 async fn tool_routes_crash_cut_after_send_does_not_resend() {
     broca_protocol::serve_tool_routes_for_test();
-    let mut rig = Rig::start("routes-cut").await;
+    // A short idle close lets the session actor drop its files soon after the run ends, so the
+    // folder can be replaced by the crash copy below (Windows can't remove a folder whose files
+    // are open, and the default idle close keeps them open for minutes).
+    let mut rig = Rig::start_with_idle_ttl("routes-cut", Duration::from_millis(100)).await;
     let transport = Arc::new(FedFixture::default());
     *rig.script.tool_plane.lock().unwrap() = Some(transport.clone());
     rig.script.push(&[Step::Stream(vec![call(
@@ -543,8 +546,8 @@ async fn tool_routes_crash_cut_after_send_does_not_resend() {
     rig.wait_for_finished(1).await;
     rig.finish().await;
     // The session's project root sits inside the rig folder, so the copy must move back to the
-    // same path. On Windows a file that a closing session actor still holds stays in the folder
-    // until the actor drops it, and the folder can't be removed until then.
+    // same path. On Windows the folder can't be removed while the session actor still holds its
+    // files, which it drops at its idle close.
     remove_once_released(&dir).await;
     std::fs::rename(image, &dir).unwrap();
 
