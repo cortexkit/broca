@@ -20,6 +20,7 @@ struct SignedOutRouting {
     missing: std::sync::Mutex<Option<&'static str>>,
     pending: std::sync::atomic::AtomicBool,
     before_continue: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    continue_gate: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
     replay_b: std::sync::atomic::AtomicBool,
 }
 
@@ -51,6 +52,10 @@ impl broca_module_serve::account_routing::RoutingTransport for SignedOutRouting 
                 self.request_bytes.lock().unwrap().push(bytes);
                 if let Some(hook) = self.before_continue.lock().unwrap().take() {
                     hook();
+                }
+                let gate = self.continue_gate.lock().unwrap().take();
+                if let Some(gate) = gate {
+                    gate.notified().await;
                 }
                 if self.pending.load(Ordering::SeqCst) {
                     std::future::pending::<()>().await;
@@ -246,6 +251,7 @@ impl SignedOutRig {
             missing: std::sync::Mutex::new(missing),
             pending: Default::default(),
             before_continue: Default::default(),
+            continue_gate: Default::default(),
             replay_b: Default::default(),
         });
         let listing = Arc::new(broca_module_serve::account_routing::ListingCache::default());
@@ -709,6 +715,7 @@ async fn signed_out_actor_open_moves_a_preexisting_pause() {
         missing: std::sync::Mutex::new(None),
         pending: Default::default(),
         before_continue: Default::default(),
+        continue_gate: Default::default(),
         replay_b: Default::default(),
     });
     let mut rig = rig;
@@ -847,6 +854,7 @@ async fn signed_out_actor_open_survives_every_store_write_cut() {
             missing: std::sync::Mutex::new(None),
             pending: Default::default(),
             before_continue: Default::default(),
+            continue_gate: Default::default(),
             replay_b: Default::default(),
         });
         Arc::get_mut(&mut rig.executor).unwrap().routing = Some(Arc::new(

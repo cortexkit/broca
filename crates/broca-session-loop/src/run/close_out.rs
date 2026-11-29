@@ -3,6 +3,77 @@
 
 use super::*;
 
+/// End a reopened sign-in pause only after a usable offer and a routing hold were ruled out.
+pub(super) async fn missing_sign_in_end<W: Writer, P, T>(
+    writer: &mut W,
+    seams: &Seams<'_, P, T>,
+    admission: &Admission,
+    resolution: &Resolution,
+    error: Option<&ProviderError>,
+) -> Result<Option<Finished>, LoopError> {
+    let (Some(continuer), Some(selection), Some(error)) = (
+        seams.account_continue.filter(|continuer| {
+            matches!(resolution, Resolution::Paused(PauseReason::AuthRequired))
+                && continuer.probe_only()
+        }),
+        admission.auth_selection.as_ref(),
+        error,
+    ) else {
+        return Ok(None);
+    };
+    let run_id = &admission.run_id;
+    let missing = tokio::select! {
+        biased;
+        _ = seams.cancel.cancelled() => {
+            return finish(writer, seams, run_id, RunFinishReason::Cancelled).await.map(Some);
+        }
+        missing = continuer.missing_login(selection) => missing,
+    };
+    let Some(credential_id) = missing else {
+        return Ok(None);
+    };
+    let mut error = error.clone();
+    error.message =
+        format!("the sign-in this run was paused for ({credential_id}) is no longer in the vault");
+    error.provider_code = None;
+    let finished =
+        end_with_error(writer, seams, run_id, RunFinishReason::Interrupted, &error).await?;
+    tracing::info!(
+        target: "accounts",
+        %run_id,
+        session = %seams.bind.session,
+        %credential_id,
+        "ended the sign-in pause because its login is no longer in the vault"
+    );
+    Ok(Some(finished))
+}
+
+/// Ends the run as `reason` with an error on its terminal record.
+pub(super) async fn end_with_error<W: Writer, P, T>(
+    writer: &mut W,
+    seams: &Seams<'_, P, T>,
+    run_id: &str,
+    reason: RunFinishReason,
+    error: &ProviderError,
+) -> Result<Finished, LoopError> {
+    end_run_with_error(writer, run_id, reason, error, (seams.now_ms)(), seams.held).await
+}
+
+/// Tells the held calls' lifecycle that each of `closed` has its close result durably, so a
+/// late result already deposited for one is released rather than kept waiting for a run that
+/// will never take it.
+pub(super) async fn synced_closed<P, T>(
+    seams: &Seams<'_, P, T>,
+    ctx: Option<&BatchCtx>,
+    closed: &[ProviderHeldReply],
+) {
+    if let (Some(lifecycle), Some(ctx)) = (seams.held, ctx) {
+        for reply in closed {
+            lifecycle.terminal_synced(ctx, &reply.tool_call_id).await;
+        }
+    }
+}
+
 /// The records that close the run's open batch after an interruption or cancellation, sending nothing: an
 /// `outcome_unknown` result for each call that was sent with no result recorded, a not-run
 /// result for each planned call that never left, a provider-held call's close result, and the

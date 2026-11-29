@@ -73,7 +73,8 @@ pub use close_out::{
     end_restart_resume_refused, end_run_with_error, end_run_with_error_and_interrupt_reason,
 };
 use close_out::{
-    held_close_result, never_dispatched_close_out, open_batch_close_out, turn_positions,
+    end_with_error, held_close_result, missing_sign_in_end, never_dispatched_close_out,
+    open_batch_close_out, synced_closed, turn_positions,
 };
 mod call_plan;
 use call_plan::{hook_plan, plan_calls, CallPlan};
@@ -821,6 +822,24 @@ where
     } else {
         None
     };
+    if moved.is_none()
+        && !matches!(
+            sign_in,
+            Some(crate::account_move::SignInOutcome::Hold { .. })
+        )
+    {
+        if let Some(finished) = missing_sign_in_end(
+            writer,
+            seams,
+            &admission,
+            &resolution,
+            sign_in_error.as_ref(),
+        )
+        .await?
+        {
+            return Ok(finished);
+        }
+    }
     let moved_seams = moved
         .as_ref()
         .map(|moved| seams.moved_to(&moved.provider, moved.selection.clone()));
@@ -928,7 +947,7 @@ where
             // Before any provider call no request depends on the old config, so the run takes
             // the provider's current one; after a call, or when either config can't be read, the
             // run can't go on.
-            if (run.provider_call_started && !persona_follows_account)
+            if (run_state(writer).provider_call_started && !persona_follows_account)
                 || error.provider_code.as_deref() == Some("frozen_render_config_unverifiable")
             {
                 return end_with_error(
@@ -1189,21 +1208,6 @@ fn held_batch_ctx<W: Writer, P, T>(
         scope: admission.send.scope.clone(),
         media_capture: writer.media(),
     })
-}
-
-/// Tells the held calls' lifecycle that each of `closed` has its close result durably, so a
-/// late result already deposited for one is released rather than kept waiting for a run that
-/// will never take it.
-async fn synced_closed<P, T>(
-    seams: &Seams<'_, P, T>,
-    ctx: Option<&BatchCtx>,
-    closed: &[ProviderHeldReply],
-) {
-    if let (Some(lifecycle), Some(ctx)) = (seams.held, ctx) {
-        for reply in closed {
-            lifecycle.terminal_synced(ctx, &reply.tool_call_id).await;
-        }
-    }
 }
 
 /// Ends the session's unfinished latest run `Interrupted`, sending nothing, with the records
@@ -4922,17 +4926,6 @@ fn reserve_for<W: Writer>(
         opts.target_model = Some(fallback);
     }
     crate::output::reserve(writer.operations(), step_id, opts)
-}
-
-/// Ends the run as `reason` with `error` on its end, as today ends a run that can't go on.
-async fn end_with_error<W: Writer, P, T>(
-    writer: &mut W,
-    seams: &Seams<'_, P, T>,
-    run_id: &str,
-    reason: RunFinishReason,
-    error: &ProviderError,
-) -> Result<Finished, LoopError> {
-    end_run_with_error(writer, run_id, reason, error, (seams.now_ms)(), seams.held).await
 }
 
 /// The cache lifetime the run's requests ask the provider for, when they ask for one it honours, is

@@ -50,6 +50,7 @@ include!("../account_move_tests.rs");
 mod signed_out {
     use super::*;
     include!("../signed_out_tests.rs");
+    include!("../missing_sign_in_tests.rs");
     include!("../signed_out_audit_tests.rs");
     include!("../signed_out_reaudit_tests.rs");
 }

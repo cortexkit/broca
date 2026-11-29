@@ -145,6 +145,13 @@ pub trait AccountContinue<P>: Send + Sync {
     fn probe_only(&self) -> bool {
         false
     }
+    /// The frozen vault id, if a current listing proves it is no longer available for sign-in.
+    async fn missing_login(
+        &self,
+        _selection: &broca_records::record::AuthSelection,
+    ) -> Option<String> {
+        None
+    }
 }
 
 /// What the loop did at a wall it asked about.

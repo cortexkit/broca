@@ -2198,16 +2198,22 @@ with `ConfigRefrozen` when the renderer carries account identity. A live move wr
 a move of an already paused run writes the refreezes and `Resumed` in one batch. A hold retains
 the auth pause and re-asks with a fresh selection id at `until_ms`, or at the next credential
 re-check when no time was supplied. Restoring the original credential first resumes that
-account and cancels the re-ask. A refusal, unreachable router or missing declaration retains
-the auth pause. The actor remembers the typed outcome: refusal/unreachability is not asked
-again for that pause during its life. Discovery that did not send a request, failed admission,
-and an offer rejected locally do not consume that exchange; a prior timed hold survives them.
+account and cancels the re-ask. Outside the open-time check below, a refusal, unreachable router
+or missing declaration retains the auth pause. The actor remembers the typed outcome and does not
+ask again for that pause during its life after a refusal or unreachability. Discovery that did not
+send a request, failed admission, and an offer rejected locally do not consume that exchange; a
+prior timed hold survives them.
 A hold time at or before receipt is clamped to a re-ask floor 30 seconds after receipt.
 Opening an actor probes an existing sign-in pause once after dependency routes are ready,
-including pauses written before this behavior existed. Only an offer can lift it during that
-probe; a now-usable original credential or a permanent admission failure leaves it unchanged.
-There is no new storage record
-or reply member.
+including pauses written before this behavior existed. A usable offer moves the run; an explicit
+hold keeps it paused and schedules another check. Otherwise, if the vault listing has already
+loaded and a fresh, successful, nonempty listing confirms that the frozen credential is absent,
+retired or removed, broca ends the run as `interrupted`. The end detail names the missing login,
+and queued sends can proceed. A listed credential in `needs_reauth` still exists, so the run keeps
+waiting. A cold, failed or empty listing does not justify ending the run; broca can check again on
+the next open. A now-usable original credential or an unrelated admission failure leaves the
+pause unchanged during this probe.
+There is no new storage record or reply member.
 
 A timed account-limit pause checks for this sign-in loss once its recorded deadline is due.
 An offer lifts that pause in the same account-move/resume batch, without an intermediate auth

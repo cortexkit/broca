@@ -934,6 +934,7 @@ struct EpisodeJob<'a> {
     continue_offer: Option<&'a AccountChoice>,
     /// Whether routing serves continuation (see `resume_asks_routing`).
     routing_serves_continuation: bool,
+    probe_sign_in: bool,
     /// The session's first run since it moved here (see `RunControl::moved_here`).
     moved_here: bool,
 }
@@ -1715,6 +1716,7 @@ impl broca_session_loop::account_move::AccountContinue<Box<dyn broca_core::provi
                     // The offer is the account: the moved config already names it, so
                     // the resume rule that would ask routing again doesn't apply.
                     routing_serves_continuation: false,
+                    probe_sign_in: false,
                     moved_here: false,
                 },
                 &history,
@@ -1783,6 +1785,19 @@ impl broca_session_loop::account_move::AccountContinue<Box<dyn broca_core::provi
     }
     fn probe_only(&self) -> bool {
         self.probe_only
+    }
+
+    async fn missing_login(&self, selection: &broca_core::AuthSelection) -> Option<String> {
+        let vault = self.executor.vault.as_ref()?;
+        let id = selection.resolved_credential_id.as_deref().or_else(|| {
+            selection
+                .auth_method
+                .as_ref()
+                .map(|_| selection.credential_id.as_str())
+        })?;
+        vault_login_is_missing(vault, id)
+            .await
+            .then(|| id.to_owned())
     }
 }
 
@@ -2006,6 +2021,22 @@ async fn latest_listing(vault: Arc<VaultAuth>) -> Option<Arc<broca_subc::vault::
             None
         }
     }
+}
+
+async fn vault_login_is_missing(vault: &Arc<VaultAuth>, id: &str) -> bool {
+    if vault.listing.get().is_none() {
+        let _ = latest_listing(Arc::clone(vault)).await;
+        return false;
+    }
+    // The cached rows can still be used for routing, but never to end a run. An empty
+    // scoped view or a failed refresh cannot prove the credential is gone either.
+    refresh_listing(vault).await.is_some_and(|listing| {
+        !listing.credentials.is_empty()
+            && !listing
+                .credentials
+                .iter()
+                .any(|row| row.id == id && !matches!(row.state.as_str(), "retired" | "removed"))
+    })
 }
 
 impl broca_module_serve::vault_audit::VaultAuditor for VaultAuth {
@@ -2590,6 +2621,7 @@ impl LiveLoopExecutor {
                         pinned_account,
                         $choice,
                         frozen_decision.as_ref(),
+                        job.probe_sign_in,
                     )
                     .await
                 };
@@ -3333,6 +3365,7 @@ impl LiveLoopExecutor {
                     clock: control.clock.as_ref(),
                     continue_offer: None,
                     routing_serves_continuation,
+                    probe_sign_in: mode == StoreRunMode::ProbeSignIn,
                     moved_here: control.moved_here,
                 },
                 &history,
@@ -3802,6 +3835,7 @@ impl LiveLoopExecutor {
             pinned_account,
             &AccountChoice::NotApplicable,
             None,
+            false,
         )
         .await
     }
@@ -3823,6 +3857,7 @@ impl LiveLoopExecutor {
         pinned_account: Option<&str>,
         account: &AccountChoice,
         frozen_decision: Option<&broca_core::AccountDecision>,
+        probe_sign_in: bool,
     ) -> Result<AuthResolution, RunError> {
         if self.provider_base_url.is_some() {
             // The mock path needs no credential (and nothing to freeze/guard).
@@ -4083,6 +4118,15 @@ impl LiveLoopExecutor {
                 .and_then(|token| token.hosts.as_deref()),
         );
         let decision = match &outcome {
+            // Not_found can also mean a missing grant. Ask routing only when an independent
+            // listing confirms sign-in is gone, and check again after routing before ending.
+            Err(VaultError::NotFound)
+                if probe_sign_in
+                    && routed.is_none()
+                    && vault_login_is_missing(vault, &vault_id).await =>
+            {
+                vault_outcome_to_decision(Err(VaultError::NeedsReauth))
+            }
             Err(VaultError::NotFound) => {
                 AuthDecision::FailAdmission(broca_module_serve::scoped_not_found_message(
                     &vault
@@ -4559,6 +4603,7 @@ impl RunExecutor for LiveLoopExecutor {
                 None,
                 &AccountChoice::NotApplicable,
                 selection.and_then(|selection| selection.account_decision.as_ref()),
+                false,
             )
             .await
             .map_err(|error| WarmError::Unavailable(error.to_string()))?;

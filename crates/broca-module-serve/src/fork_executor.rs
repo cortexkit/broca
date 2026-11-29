@@ -178,6 +178,7 @@ impl LiveLoopExecutor {
                 None,
                 &AccountChoice::NotApplicable,
                 selection.and_then(|selection| selection.account_decision.as_ref()),
+                false,
             )
             .await
         {

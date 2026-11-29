@@ -335,6 +335,7 @@ async fn actor_open_only_probes_and_never_resumes_the_original_account() {
         drop(session);
         *rig.routing.missing.lock().unwrap() = None;
         if permanent {
+            serve_sign_in_listing(&rig, sign_in_listing(&rig, Some("active")));
             rig.script_a(vec![
                 json!({"result":{"error":{"class":"permanent","code":"not_found"}}}),
             ]);

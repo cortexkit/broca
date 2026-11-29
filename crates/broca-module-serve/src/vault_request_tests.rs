@@ -287,6 +287,7 @@ struct StandInRecord {
 #[derive(Clone)]
 enum ListingReply {
     Silent,
+    Locked,
     Listed {
         listing: Arc<broca_subc::vault::ScopedList>,
         release: Option<Arc<tokio::sync::Notify>>,
@@ -463,6 +464,10 @@ async fn serve_capturing_vault(
                         requests.lock().unwrap().push((method, request["params"].clone()));
                         match script {
                             ListingReply::Silent => {}
+                            ListingReply::Locked => {
+                                let body = br#"{"result":{"error":{"code":"vault_locked"}}}"#.to_vec();
+                                respond(&mut stream, &frame, Priority::Interactive, body).await?;
+                            }
                             ListingReply::Listed { listing, release } => {
                                 if let Some(release) = release {
                                     release.notified().await;
@@ -1186,7 +1191,7 @@ async fn a_resume_reads_its_frozen_selection_verbatim_or_as_a_broca_key() {
     let resume = |frozen: &'static str, method: Option<&'static str>| {
         let executor = &executor;
         async move {
-            executor.decide_auth_with_account("anthropic", Some(frozen), method, None, false, None, None, &AccountChoice::NotApplicable, None)
+            executor.decide_auth_with_account("anthropic", Some(frozen), method, None, false, None, None, &AccountChoice::NotApplicable, None, false)
                 .await
         }
     };
@@ -1889,7 +1894,7 @@ async fn routed_chatgpt_reads_the_second_credential_and_freezes_the_decision() {
     }).await;
     let executor = executor_with_capturing_vault(&root, &daemon).await;
     let choice = routed_chatgpt_choice().await;
-    let resolved = executor.decide_auth_with_account("openai", None, None, None, true, Some(AuthMethod::Chatgpt), None, &choice, None).await.unwrap();
+    let resolved = executor.decide_auth_with_account("openai", None, None, None, true, Some(AuthMethod::Chatgpt), None, &choice, None, false).await.unwrap();
     let selection = resolved.selection.unwrap();
     assert_eq!(selection.credential_id, "chatgpt:openai:second");
     assert_eq!(selection.account_ref.as_deref(), Some("chatgpt-b"));
@@ -1913,7 +1918,7 @@ async fn routed_chatgpt_refuses_a_different_vault_account_identity() {
     }).await;
     let executor = executor_with_capturing_vault(&root, &daemon).await;
     let choice = routed_chatgpt_choice().await;
-    match executor.decide_auth_with_account("openai", None, None, None, true, Some(AuthMethod::Chatgpt), None, &choice, None).await {
+    match executor.decide_auth_with_account("openai", None, None, None, true, Some(AuthMethod::Chatgpt), None, &choice, None, false).await {
         Err(RunError::Config(message)) => assert!(message.starts_with("account_identity_mismatch:"), "{message}"),
         _ => panic!("a token for another account must refuse admission"),
     }
@@ -1930,7 +1935,7 @@ async fn account_mismatch_does_not_populate_lkg() {
     let mut executor = executor_with_capturing_vault(&root, &daemon).await;
     let choice = routed_chatgpt_choice().await;
     let credential_id = "chatgpt:openai:second";
-    match executor.decide_auth_with_account("openai", None, None, None, true, Some(AuthMethod::Chatgpt), None, &choice, None).await {
+    match executor.decide_auth_with_account("openai", None, None, None, true, Some(AuthMethod::Chatgpt), None, &choice, None, false).await {
         Err(RunError::Config(message)) => assert!(message.starts_with("account_identity_mismatch:"), "{message}"),
         _ => panic!("a token for another account must refuse admission"),
     }
@@ -1950,7 +1955,7 @@ async fn account_mismatch_does_not_populate_lkg() {
     Arc::get_mut(executor.vault.as_mut().unwrap()).unwrap().client = outage_vault.client;
 
     assert!(matches!(executor.decide_auth_with_account("openai", None, None, None, true,
-        Some(AuthMethod::Chatgpt), None, &choice, None).await,
+        Some(AuthMethod::Chatgpt), None, &choice, None, false).await,
         Err(RunError::Transient(message)) if message.contains("target_unavailable")),
         "a routed admission must not serve the mismatched token during an outage");
     assert!(matches!(executor.decide_auth("openai", None, true,
