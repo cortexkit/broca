@@ -84,7 +84,7 @@ fn opencode1_extract_copies_rows_whose_foreign_keys_name_tables_it_leaves_out() 
     let copy = Connection::open(&extracted.path).unwrap();
     let count = |table: &str| {
         copy.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
-            row.get::<_, u64>(0)
+            row.get::<_, i64>(0)
         })
         .unwrap()
     };
@@ -125,7 +125,7 @@ fn opencode1_extract_preserves_schema_and_only_selected_rows_then_projects_histo
     }
     assert_eq!(
         db.query_row("SELECT COUNT(*) FROM session", [], |row| row
-            .get::<_, u64>(0))
+            .get::<_, i64>(0))
             .unwrap(),
         1
     );
@@ -133,7 +133,7 @@ fn opencode1_extract_preserves_schema_and_only_selected_rows_then_projects_histo
         db.query_row(
             "SELECT COUNT(*) FROM part WHERE session_id='ses_other'",
             [],
-            |row| row.get::<_, u64>(0)
+            |row| row.get::<_, i64>(0)
         )
         .unwrap(),
         0

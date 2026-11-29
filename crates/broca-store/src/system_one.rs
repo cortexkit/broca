@@ -259,7 +259,7 @@ impl SystemOneStore {
         mut conn: Connection,
         owner_location: Option<(PathBuf, String)>,
     ) -> Result<Self> {
-        crate::busy::configure_writer_connection(&conn)?;
+        crate::busy::configure_writer_connection(&mut conn)?;
         Self::initialize_schema(&mut conn)?;
         let (owner_dir, owner_prefix) = match owner_location {
             Some((dir, prefix)) => (Some(dir), prefix),

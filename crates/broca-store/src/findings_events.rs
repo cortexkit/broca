@@ -19,7 +19,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 
 use crate::bus_events::Publication;
-use crate::{SqliteStore, StoreError};
+use crate::{read_u64, sqlite_integer, SqliteStore, StoreError};
 
 pub const FINDINGS_EVENT: &str = "findings_changed";
 pub const FINDINGS_VERSION: u32 = 1;
@@ -111,7 +111,7 @@ impl SqliteStore {
             .query_row(
                 "SELECT generation,digest FROM findings_state WHERE id=1",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((read_u64(r, 0)?, r.get(1)?)),
             )
             .optional()?;
         if last.as_ref().is_some_and(|(_, last)| last == digest) {
@@ -124,6 +124,7 @@ impl SqliteStore {
             generation,
             worst_severity,
         })?;
+        let generation = sqlite_integer(generation)?;
         tx.execute(
             "INSERT INTO findings_state(id,generation,digest) VALUES(1,?1,?2)
              ON CONFLICT(id) DO UPDATE SET generation=?1, digest=?2",
@@ -132,7 +133,7 @@ impl SqliteStore {
         tx.execute(
             "INSERT INTO findings_event_outbox(event_key,generation,subject,body,at_ms)
              VALUES(?1,?2,?3,?4,?5)",
-            params![key, generation, subject, body, now_ms],
+            params![key, generation, subject, body, sqlite_integer(now_ms)?],
         )?;
         tx.commit()?;
         Ok(Some(key))
@@ -150,7 +151,7 @@ impl SqliteStore {
                 |r| {
                     Ok(StoredFindingsEvent {
                         body: r.get(0)?,
-                        at_ms: r.get(1)?,
+                        at_ms: read_u64(r, 1)?,
                     })
                 },
             )
@@ -181,7 +182,7 @@ pub(crate) fn pending(conn: &Connection) -> Result<Option<Publication>, StoreErr
 pub(crate) fn acknowledge(
     conn: &Connection,
     event_key: &str,
-    now_ms: u64,
+    now_ms: i64,
 ) -> Result<usize, rusqlite::Error> {
     conn.execute(
         "UPDATE findings_event_outbox SET published_ms=?2 WHERE event_key=?1 AND published_ms IS NULL",
@@ -192,10 +193,8 @@ pub(crate) fn acknowledge(
 /// Deletes events older than [`FINDINGS_RETENTION_MS`], sent or not: a notice that old would
 /// wake a flow to read findings that have long changed.
 pub(crate) fn prune(conn: &Connection, now_ms: u64) -> Result<usize, rusqlite::Error> {
-    conn.execute(
-        "DELETE FROM findings_event_outbox WHERE at_ms<?1",
-        [now_ms.saturating_sub(FINDINGS_RETENTION_MS)],
-    )
+    let cutoff = sqlite_integer(now_ms.saturating_sub(FINDINGS_RETENTION_MS))?;
+    conn.execute("DELETE FROM findings_event_outbox WHERE at_ms<?1", [cutoff])
 }
 
 #[cfg(test)]

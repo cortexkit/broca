@@ -111,8 +111,16 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(String, u64, u64), rusql
     conn.query_row(
         "SELECT source_instance_id, source_epoch, high_water FROM export_meta WHERE id=1",
         [],
-        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        read_export_meta,
     )
+}
+
+pub(crate) fn read_export_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<(String, u64, u64)> {
+    Ok((
+        row.get(0)?,
+        crate::read_u64(row, 1)?,
+        crate::read_u64(row, 2)?,
+    ))
 }
 
 fn mint_source_instance_id() -> String {

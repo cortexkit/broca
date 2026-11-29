@@ -590,10 +590,11 @@ fn opencode1_source_with_text(
             let text = "Synthetic history. ".repeat(repeat);
             for index in 0..count {
                 let mid = format!("msg_synthetic_{index:06}");
+                let time_created = i64::try_from(index).expect("fixture index fits SQLite INTEGER");
                 message
                     .execute(rusqlite::params![
                         mid,
-                        index as u64,
+                        time_created,
                         if index % 2 == 0 {
                             r#"{"role":"user"}"#
                         } else {
@@ -603,7 +604,7 @@ fn opencode1_source_with_text(
                     .unwrap();
                 part.execute(rusqlite::params![
                     mid,
-                    index as u64,
+                    time_created,
                     serde_json::json!({"type":"text","text":text}).to_string()
                 ])
                 .unwrap();

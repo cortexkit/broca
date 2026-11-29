@@ -126,6 +126,16 @@ impl From<serde_json::Error> for StoreError {
         StoreError::Json(e)
     }
 }
+
+fn read_u64(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<u64> {
+    let value: i64 = row.get(column)?;
+    u64::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(column, value))
+}
+
+fn sqlite_integer(value: u64) -> rusqlite::Result<i64> {
+    i64::try_from(value).map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))
+}
+
 /// The run index, including the session inventory, bus outboxes and usage-export facts.
 /// One mutex serializes access through this handle and its shared inventory and export views.
 pub struct SqliteStore {
@@ -286,7 +296,7 @@ impl SqliteStore {
         let (source_instance_id, source_epoch, high_water) = conn.query_row(
             "SELECT source_instance_id, source_epoch, high_water FROM export_meta WHERE id=1",
             [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            export_index::read_export_meta,
         )?;
         let conn = Arc::new(Mutex::new(conn));
         Ok(Self {
@@ -316,8 +326,8 @@ impl SqliteStore {
         })?;
         restrict_to_owner(path);
         sqlite_open_observed();
-        let conn = Connection::open(path)?;
-        let (source_instance_id, source_epoch, high_water) = Self::init(&conn)?;
+        let mut conn = Connection::open(path)?;
+        let (source_instance_id, source_epoch, high_water) = Self::init(&mut conn)?;
         let conn = Arc::new(Mutex::new(conn));
         Ok(Self {
             conn: Arc::clone(&conn),
@@ -328,8 +338,8 @@ impl SqliteStore {
 
     /// An in-memory store (tests).
     pub fn open_in_memory() -> Result<Self, StoreError> {
-        let conn = Connection::open_in_memory()?;
-        let (source_instance_id, source_epoch, high_water) = Self::init(&conn)?;
+        let mut conn = Connection::open_in_memory()?;
+        let (source_instance_id, source_epoch, high_water) = Self::init(&mut conn)?;
         let conn = Arc::new(Mutex::new(conn));
         Ok(Self {
             conn: Arc::clone(&conn),
@@ -338,7 +348,7 @@ impl SqliteStore {
         })
     }
 
-    fn init(conn: &Connection) -> Result<(String, u64, u64), StoreError> {
+    fn init(conn: &mut Connection) -> Result<(String, u64, u64), StoreError> {
         crate::busy::configure_writer_connection(conn)?;
         let deadline = std::time::Instant::now() + crate::busy::STORE_BUSY_TIMEOUT;
         crate::busy::with_write_deadline(deadline, || {
@@ -389,6 +399,26 @@ impl broca_core::RunEventBodies for SqliteStore {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn run_index_sqlite_includes_wal_reset_fix() {
+        let path = broca_test_support::scratch_root().join("sqlite-version-run-index.db");
+        let store = super::SqliteStore::open(path).unwrap();
+        let version: String = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT sqlite_version()", [], |row| row.get(0))
+            .unwrap();
+        let parts: Vec<u32> = version
+            .split('.')
+            .map(|part| part.parse().unwrap())
+            .collect();
+        assert!(
+            parts.as_slice() >= [3, 51, 3].as_slice(),
+            "SQLite {version} is older than 3.51.3, the first mainline release with the WAL-reset fix"
+        );
+    }
+
+    #[test]
     fn a_marked_state_root_refuses_the_store_without_touching_files() {
         let root = broca_test_support::scratch_root()
             .join(format!("marked-state-root-{}", std::process::id()));
@@ -423,7 +453,7 @@ mod tests {
 
     #[test]
     fn schema_upgrade_failure_rolls_back_every_partial_change() {
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
         super::SCHEMA_UPGRADE_HOOK.with(|hook| {
             *hook.borrow_mut() = Some(|| {
                 Err(super::StoreError::InconsistentSnapshot(
@@ -431,7 +461,7 @@ mod tests {
                 ))
             })
         });
-        let result = SqliteStore::init(&conn);
+        let result = SqliteStore::init(&mut conn);
         super::SCHEMA_UPGRADE_HOOK.with(|hook| *hook.borrow_mut() = None);
         assert!(result.is_err());
         let tables: i64 = conn
@@ -445,8 +475,8 @@ mod tests {
             tables, 0,
             "failed initialization must not publish an upgraded prefix of the schema"
         );
-        SqliteStore::init(&conn).unwrap();
-        SqliteStore::init(&conn).unwrap();
+        SqliteStore::init(&mut conn).unwrap();
+        SqliteStore::init(&mut conn).unwrap();
     }
 
     #[cfg(unix)]

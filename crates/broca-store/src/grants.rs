@@ -215,7 +215,7 @@ impl GrantsStore {
     }
 
     fn from_connection(mut conn: Connection) -> Result<Self> {
-        crate::busy::configure_writer_connection(&conn)?;
+        crate::busy::configure_writer_connection(&mut conn)?;
         Self::initialize_schema(&mut conn)?;
         Ok(Self {
             conn: Mutex::new(conn),
@@ -845,7 +845,7 @@ impl GrantsStore {
             .query_row(
                 "SELECT seq FROM late_cursors WHERE principal=?1",
                 [broca_protocol::canonical_owner(principal)],
-                |r| r.get(0),
+                |r| crate::read_u64(r, 0),
             )
             .optional()?
             .unwrap_or(0))
@@ -862,7 +862,7 @@ impl GrantsStore {
         let mut stmt = conn.prepare("SELECT l.seq,h.body FROM late_results l JOIN held_calls h ON h.batch_id=l.batch_id WHERE l.principal=?1 AND l.seq>?2 AND l.expires_at_ms>?3 ORDER BY l.seq LIMIT ?4")?;
         let principal = broca_protocol::canonical_owner(principal);
         let rows = stmt.query_map(params![principal, integer(since)?, now_ms, limit], |r| {
-            Ok((r.get::<_, u64>(0)?, r.get::<_, String>(1)?))
+            Ok((crate::read_u64(r, 0)?, r.get::<_, String>(1)?))
         })?;
         rows.map(|r| {
             let (seq, body) = r?;
@@ -940,7 +940,7 @@ fn read_generation(conn: &Connection, agent_id: &str, provider: &str) -> Result<
         .query_row(
             "SELECT generation FROM generations WHERE agent_id=?1 AND provider=?2",
             params![agent_id, provider],
-            |r| r.get(0),
+            |r| crate::read_u64(r, 0),
         )
         .optional()?
         .unwrap_or(0))
@@ -1068,7 +1068,8 @@ mod bootstrap_tests {
                 table_name: "late_cursors",
             } => Authorization::Deny,
             _ => Authorization::Allow,
-        }));
+        }))
+        .unwrap();
         let error = GrantsStore::initialize_schema(&mut conn).unwrap_err();
         assert!(error.0.contains("not authorized"), "{error}");
         drop(conn);

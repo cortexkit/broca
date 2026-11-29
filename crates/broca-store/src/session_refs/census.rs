@@ -37,7 +37,7 @@ fn pending_unreadable_count(conn: &Connection) -> Result<u64, StoreError> {
         "SELECT count(*) FROM agent_data_census_unreadable u
          JOIN agent_data_census c ON c.address=u.address WHERE c.covered=0",
         [],
-        |row| row.get(0),
+        |row| crate::read_u64(row, 0),
     )?)
 }
 
@@ -94,7 +94,7 @@ pub(super) fn run(
     counts.resumed = conn.query_row(
         "SELECT count(*) FROM agent_data_census WHERE covered=1",
         [],
-        |row| row.get(0),
+        |row| crate::read_u64(row, 0),
     )?;
     let mut processed = 0;
     let mut retrying_unreadable = false;
@@ -293,7 +293,7 @@ pub fn migrate(
         None
     };
     let mut conn = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    crate::busy::configure_writer_connection(&conn)?;
+    crate::busy::configure_writer_connection(&mut conn)?;
     conn.pragma_update(None, "wal_autocheckpoint", 0)?;
     let mut writes = MigrationWriteStats::default();
     if incomplete {

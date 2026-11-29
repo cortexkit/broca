@@ -19,7 +19,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::{SqliteStore, StoreError};
+use crate::{read_u64, sqlite_integer, SqliteStore, StoreError};
 
 pub const RETENTION_MS: u64 = 24 * 60 * 60 * 1000;
 
@@ -649,7 +649,7 @@ impl EventStore<'_> {
                 };
                 tx.execute(
                     "INSERT OR IGNORE INTO send_state_outbox(message_id,subject,session_ref,send_id,seq,body,at_ms) VALUES(?1,?2,?3,?4,?5,?6,?7)",
-                    params![notice.message_id(), subject, notice.session_ref, notice.send_id, notice.seq, body, now_ms],
+                    params![notice.message_id(), subject, notice.session_ref, notice.send_id, sqlite_integer(notice.seq)?, body, sqlite_integer(now_ms)?],
                 )?;
             }
             Ok(refused)
@@ -679,7 +679,7 @@ impl EventStore<'_> {
             for (fact_id, body) in facts {
                 tx.execute(
                     "INSERT OR IGNORE INTO route_fact_outbox(fact_id,subject,body,at_ms) VALUES(?1,?2,?3,?4)",
-                    params![fact_id, subject, body, now_ms],
+                    params![fact_id, subject, body, sqlite_integer(now_ms)?],
                 )?;
             }
             Ok(())
@@ -692,7 +692,7 @@ impl EventStore<'_> {
         self.write(false, |conn| {
             conn.execute(
                 "UPDATE route_fact_outbox SET published_ms=?2 WHERE fact_id=?1 AND published_ms IS NULL",
-                params![fact_id, now_ms],
+                params![fact_id, sqlite_integer(now_ms)?],
             )?;
             Ok(())
         })
@@ -706,7 +706,7 @@ impl EventStore<'_> {
         let row: Option<(String, Vec<u8>)> = crate::lock_connection(self.conn)?
             .query_row(
                 "SELECT fact_id,body FROM route_fact_outbox INDEXED BY route_fact_unpublished WHERE published_ms IS NULL AND at_ms<=?1 ORDER BY at_ms, rowid LIMIT 1",
-                [now_ms.saturating_sub(ROUTE_FACT_GRACE_MS)],
+                [sqlite_integer(now_ms.saturating_sub(ROUTE_FACT_GRACE_MS))?],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
@@ -727,7 +727,7 @@ impl EventStore<'_> {
                         ("kind".into(), "send_state".into()),
                         ("session_ref".into(), r.get(2)?),
                         ("send_id".into(), r.get(3)?),
-                        ("seq".into(), r.get::<_, u64>(4)?.to_string()),
+                        ("seq".into(), read_u64(r, 4)?.to_string()),
                     ]);
                     Ok(Publication {
                         event_key: r.get(0)?,
@@ -773,7 +773,7 @@ impl EventStore<'_> {
                 let mut headers = Headers::from([
                     ("kind".into(), subject.split(".event.broca.").nth(1).unwrap_or_default().trim_end_matches(".v1").into()),
                     ("epoch".into(),r.get(2)?), ("run_id".into(),r.get(3)?),
-                    ("seq".into(),r.get::<_,u64>(4)?.to_string()), ("session_ref".into(),reference.into()),
+                    ("seq".into(),read_u64(r, 4)?.to_string()), ("session_ref".into(),reference.into()),
                 ]);
                 // A skip marker spans runs, so it names none.
                 if headers.get("run_id").is_some_and(String::is_empty) {
@@ -843,7 +843,7 @@ impl EventStore<'_> {
                     .unwrap_or(0);
                 let row = Row {
                     rowid: r.get(0)?,
-                    seq: r.get(2)?,
+                    seq: read_u64(r, 2)?,
                     epoch: r.get(3)?,
                     at_ms,
                 };
@@ -890,12 +890,12 @@ impl EventStore<'_> {
                 params![
                     first.rowid,
                     event_key,
-                    marker.to_seq,
+                    sqlite_integer(marker.to_seq)?,
                     subject,
                     last.epoch,
                     session_json,
                     body,
-                    now_ms
+                    sqlite_integer(now_ms)?
                 ],
             )?;
             summary.sessions += 1;
@@ -922,6 +922,7 @@ impl EventStore<'_> {
                 |r| r.get(0),
             )
             .optional()?;
+        let now_ms = sqlite_integer(now_ms)?;
         let lifecycle_updated = conn.execute(
             "UPDATE bus_event_outbox SET published_ms=?2 WHERE event_key=?1 AND published_ms IS NULL",
             params![event.event_key, now_ms],
@@ -951,22 +952,22 @@ impl EventStore<'_> {
 
     pub fn prune_bus_events(&self, now_ms: u64) -> Result<usize, StoreError> {
         let (deleted, dropped) = self.write_with_locked_effect(false, |conn| {
-        let cutoff = now_ms.saturating_sub(RETENTION_MS);
+        let cutoff = sqlite_integer(now_ms.saturating_sub(RETENTION_MS))?;
         let dropped: u64 = conn.query_row(
             "SELECT count(*) FROM bus_event_outbox INDEXED BY bus_event_unpublished WHERE published_ms IS NULL AND best_effort=0 AND at_ms<?1",
             [cutoff],
-            |r| r.get(0),
+            |r| read_u64(r, 0),
         )?;
         let sends_dropped: u64 = conn.query_row(
             "SELECT count(*) FROM send_state_outbox INDEXED BY send_state_unpublished WHERE published_ms IS NULL AND at_ms<?1",
-            [cutoff], |r| r.get(0),
+            [cutoff], |r| read_u64(r, 0),
         )?;
         if sends_dropped > 0 {
             tracing::warn!(target: "bus", dropped = sends_dropped, "dropping send state notices older than 24 hours without a publish acknowledgement");
         }
         let facts_dropped: u64 = conn.query_row(
             "SELECT count(*) FROM route_fact_outbox INDEXED BY route_fact_unpublished WHERE published_ms IS NULL AND at_ms<?1",
-            [cutoff], |r| r.get(0),
+            [cutoff], |r| read_u64(r, 0),
         )?;
         if facts_dropped > 0 {
             tracing::warn!(target: "bus", dropped = facts_dropped, "dropping route facts older than 24 hours that neither a report nor the bus delivered");
@@ -996,7 +997,7 @@ impl EventStore<'_> {
         let depth = conn.query_row(
             "SELECT count(*) FROM bus_event_outbox INDEXED BY bus_event_unpublished WHERE published_ms IS NULL AND best_effort=0",
             [],
-            |r| r.get(0),
+            |r| read_u64(r, 0),
         )?;
         self.bus_metrics()
             .bus_outbox_depth
@@ -1053,12 +1054,12 @@ fn insert_event(
         params![
             event_key,
             event.run_id,
-            event.seq,
+            sqlite_integer(event.seq)?,
             subject,
             epoch,
             serde_json::to_string(session)?,
             bytes,
-            now_ms,
+            sqlite_integer(now_ms)?,
             best_effort
         ],
     )?;
@@ -1176,7 +1177,9 @@ mod tests {
         let metrics = store.bus_metrics_arc();
         *store.bus_events.before_write_unlock.lock().unwrap() = Some(Box::new(move |conn| {
             let rows: u64 = conn
-                .query_row("SELECT count(*) FROM bus_event_outbox", [], |r| r.get(0))
+                .query_row("SELECT count(*) FROM bus_event_outbox", [], |r| {
+                    read_u64(r, 0)
+                })
                 .unwrap();
             assert!(
                 conn.is_autocommit(),
@@ -1275,9 +1278,9 @@ mod tests {
             assert_eq!(event.headers["kind"], "run.started");
         }
     }
-    type OutboxRow = (String, u64, String, Vec<u8>, Option<u64>);
+    type OutboxRow = (String, u64, String, Vec<u8>, Option<i64>);
     fn rows(store: &SqliteStore) -> Vec<OutboxRow> {
-        store.conn.lock().unwrap().prepare("SELECT event_key,seq,subject,body,published_ms FROM bus_event_outbox ORDER BY rowid").unwrap().query_map([],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).unwrap().collect::<Result<_,_>>().unwrap()
+        store.conn.lock().unwrap().prepare("SELECT event_key,seq,subject,body,published_ms FROM bus_event_outbox ORDER BY rowid").unwrap().query_map([],|r|Ok((r.get(0)?,read_u64(r, 1)?,r.get(2)?,r.get(3)?,r.get(4)?))).unwrap().collect::<Result<_,_>>().unwrap()
     }
 
     #[test]
@@ -1739,7 +1742,7 @@ mod tests {
                 .load(Ordering::Relaxed),
             1
         );
-        let rows: u64 = store
+        let rows: i64 = store
             .conn
             .lock()
             .unwrap()
@@ -1747,7 +1750,7 @@ mod tests {
             .unwrap();
         assert_eq!(rows, 1);
         store.prune_bus_events(1000 + RETENTION_MS + 1).unwrap();
-        let rows: u64 = store
+        let rows: i64 = store
             .conn
             .lock()
             .unwrap()

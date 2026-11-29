@@ -377,7 +377,7 @@ async fn ambiguous_and_incomplete_addresses_refuse_before_any_session_is_stored(
     let count = || {
         connection
             .query_row("SELECT count(*) FROM agent_data_session_ref", [], |row| {
-                row.get::<_, u64>(0)
+                row.get::<_, i64>(0)
             })
             .unwrap()
     };
@@ -470,7 +470,7 @@ async fn inventory_wait_refusals_keep_the_precise_transient_code_and_reason() {
         let conn = rusqlite::Connection::open(rig.dir.join("store.db")).unwrap();
         conn.execute("DELETE FROM agent_data_census_done", [])
             .unwrap();
-        let before: u64 = conn
+        let before: i64 = conn
             .query_row("SELECT count(*) FROM agent_data_session_ref", [], |row| {
                 row.get(0)
             })
@@ -499,7 +499,7 @@ async fn inventory_wait_refusals_keep_the_precise_transient_code_and_reason() {
         );
         assert_eq!(
             conn.query_row("SELECT count(*) FROM agent_data_session_ref", [], |row| row
-                .get::<_, u64>(0))
+                .get::<_, i64>(0))
                 .unwrap(),
             before
         );

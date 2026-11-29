@@ -28,9 +28,10 @@ pub(crate) fn open(
     super::validate_private_sqlite(path).map_err(|error| failure(error.to_string()))?;
     // No CREATE flag: these handles must never turn a missing inventory into an empty one.
     super::sqlite_open_observed();
-    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+    let mut conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
         .map_err(|error| failure(error.to_string()))?;
-    crate::busy::configure_writer_connection(&conn).map_err(|error| failure(error.to_string()))?;
+    crate::busy::configure_writer_connection(&mut conn)
+        .map_err(|error| failure(error.to_string()))?;
     for table in tables {
         let present: bool = conn
             .query_row(

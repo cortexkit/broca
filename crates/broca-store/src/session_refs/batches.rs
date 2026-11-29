@@ -85,8 +85,8 @@ mod tests {
         ).unwrap();
         let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
         let writer = std::thread::spawn(move || {
-            let conn = Connection::open(path).unwrap();
-            configure_writer_connection(&conn).unwrap();
+            let mut conn = Connection::open(path).unwrap();
+            configure_writer_connection(&mut conn).unwrap();
             BUSY_WAIT_HOOK.with(|hook| {
                 *hook.borrow_mut() = Some(Box::new(move |delay| {
                     waiting_tx.send(delay).unwrap();
@@ -113,7 +113,7 @@ mod tests {
         assert_eq!(
             blocker
                 .query_row("SELECT count(*) FROM sample", [], |row| row
-                    .get::<_, u64>(0))
+                    .get::<_, i64>(0))
                 .unwrap(),
             1
         );
@@ -147,7 +147,7 @@ mod tests {
         assert!(stats.max_lock_us >= MAX_WRITE_WORK.as_micros());
         assert_eq!(
             conn.query_row("SELECT count(*) FROM sample", [], |row| row
-                .get::<_, u64>(0))
+                .get::<_, i64>(0))
                 .unwrap(),
             1
         );

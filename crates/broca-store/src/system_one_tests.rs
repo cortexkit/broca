@@ -56,7 +56,8 @@ fn interrupted_classifier_cold_bootstrap_leaves_no_schema() {
             ..
         } => Authorization::Deny,
         _ => Authorization::Allow,
-    }));
+    }))
+    .unwrap();
     let error = SystemOneStore::initialize_schema(&mut conn).unwrap_err();
     assert!(error.0.contains("not authorized"), "{error}");
     drop(conn);

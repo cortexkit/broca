@@ -80,7 +80,7 @@ cortexkit-log = { workspace = true }
 sha2.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 # Offline cache selection reads the run index without creating or migrating it.
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true

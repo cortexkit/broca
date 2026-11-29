@@ -25,7 +25,7 @@ sha2.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 # Test scratch paths live under one owned, self-reclaiming root; see that crate.
 broca-test-support = { path = "../broca-test-support" }
 tokio = { workspace = true, features = ["test-util"] }

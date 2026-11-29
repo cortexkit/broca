@@ -14,7 +14,7 @@ thread_local! {
 // transactions can keep winning the lock between those polls, especially on Windows,
 // even though no writer holds it for the full timeout. Poll at a fixed short interval,
 // retaining the store's bounded wait rather than retrying a failed batch.
-pub(crate) fn configure_writer_connection(conn: &Connection) -> rusqlite::Result<()> {
+pub(crate) fn configure_writer_connection(conn: &mut Connection) -> rusqlite::Result<()> {
     conn.busy_handler(Some(wait_for_write_lock))
 }
 

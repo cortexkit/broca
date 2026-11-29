@@ -123,7 +123,10 @@ pub fn extract(db: &Path, session: &str, out_dir: &Path) -> Result<Extracted> {
         let messages = connection.query_row(
             "SELECT COUNT(*) FROM message WHERE session_id=?1",
             [session],
-            |row| row.get(0),
+            |row| {
+                let count: i64 = row.get(0)?;
+                u64::try_from(count).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, count))
+            },
         )?;
         let newest_mid = connection.query_row("SELECT id FROM message WHERE session_id=?1 ORDER BY time_created DESC, id DESC LIMIT 1", [session], |row| row.get(0)).optional()?;
         let sha256 = sha256_file(&temp)?;

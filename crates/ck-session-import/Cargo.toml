@@ -13,7 +13,7 @@ broca-protocol = { path = "../broca-protocol" }
 broca-owner-only = { path = "../broca-owner-only" }
 broca-records = { path = "../broca-records" }
 cortexkit-role-llm-runner.workspace = true
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 serde_json.workspace = true
 sha2.workspace = true
 

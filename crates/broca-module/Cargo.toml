@@ -26,7 +26,7 @@ broca-session-store = { path = "../broca-session-store" }
 broca-session-loop = { path = "../broca-session-loop" }
 ck-session-import = { path = "../ck-session-import" }
 # The intake's registration store is SQLite, written only on dispatch groups and prunes.
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 # The late-results wire types: entry kinds, cursors and the custodian's dedupe key.
 cortexkit-role-tool-provider = { workspace = true }
 # Step-transform subscriptions: the approve phase gate for refresh admission.

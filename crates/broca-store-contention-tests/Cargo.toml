@@ -12,5 +12,5 @@ description = "Test-only deterministic SQLite VFS harness for store lock content
 broca-core = { path = "../broca-core" }
 broca-protocol = { path = "../broca-protocol" }
 broca-test-support = { path = "../broca-test-support" }
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 tokio = { workspace = true, features = ["test-util"] }

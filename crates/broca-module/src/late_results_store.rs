@@ -378,7 +378,8 @@ impl LateResultsStore {
                 params![
                     after.map(|key| canonical_module(&key.0)),
                     after.map(|key| key.1.as_str()),
-                    limit as u64
+                    i64::try_from(limit)
+                        .map_err(|_| "registration page limit exceeds SQLite INTEGER")?
                 ],
                 |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
             )
@@ -845,7 +846,14 @@ impl LateResultsStore {
     pub fn withdrawal_counts(&self) -> Result<(usize, usize, usize, usize), String> {
         self.lock()?.query_row(
             &format!("SELECT count(CASE WHEN state='watching' THEN 1 END), count(CASE WHEN state='pending' THEN 1 END), count(CASE WHEN state='failed' AND NOT ({WITHDRAWAL_SCOPE_GONE}) THEN 1 END), count(CASE WHEN state='failed' AND ({WITHDRAWAL_SCOPE_GONE}) THEN 1 END) FROM held_withdrawals"),
-            [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            [], |row| {
+                let count = |column: usize| {
+                    let value: i64 = row.get(column)?;
+                    usize::try_from(value)
+                        .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(column, value))
+                };
+                Ok((count(0)?, count(1)?, count(2)?, count(3)?))
+            },
         ).map_err(|error| error.to_string())
     }
 

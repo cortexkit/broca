@@ -43,8 +43,8 @@ fn fixture(tag: &str) -> (std::path::PathBuf, Arc<SqliteStore>) {
 /// All store writers share short lock polls so the census and foreground commits
 /// can find gaps in one another's write traffic.
 fn census_connection(path: &std::path::Path) -> Connection {
-    let conn = Connection::open(path).unwrap();
-    crate::busy::configure_writer_connection(&conn).unwrap();
+    let mut conn = Connection::open(path).unwrap();
+    crate::busy::configure_writer_connection(&mut conn).unwrap();
     conn.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
     conn
 }
@@ -174,7 +174,7 @@ fn interrupted_candidate_batch_is_replayed_before_census_completion() {
         conn.query_row(
             "SELECT count(*) FROM agent_data_census_inflight",
             [],
-            |row| row.get::<_, u64>(0)
+            |row| row.get::<_, i64>(0)
         )
         .unwrap(),
         0

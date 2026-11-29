@@ -7,8 +7,8 @@ use std::time::Duration;
 
 #[test]
 fn ref_index_write_finds_gaps_missed_by_default_backoff() {
-    let (result, stored, expected) = with_regrabbing_writer("ref-index", |conn| {
-        configure_writer_connection(&conn).unwrap();
+    let (result, stored, expected) = with_regrabbing_writer("ref-index", |mut conn| {
+        configure_writer_connection(&mut conn).unwrap();
         let store = super::SqliteStore {
             conn: std::sync::Mutex::new(conn),
         };
@@ -37,9 +37,10 @@ fn ref_index_write_finds_gaps_missed_by_default_backoff() {
 #[test]
 fn migration_busy_poll_finds_gaps_missed_by_default_backoff() {
     for migration_policy in [false, true] {
-        let result = with_regrabbing_writer(&format!("migration-{migration_policy}"), |conn| {
+        let label = format!("migration-{migration_policy}");
+        let result = with_regrabbing_writer(&label, |mut conn| {
             if migration_policy {
-                configure_writer_connection(&conn).unwrap();
+                configure_writer_connection(&mut conn).unwrap();
             } else {
                 conn.busy_timeout(STORE_BUSY_TIMEOUT).unwrap();
             }
@@ -48,7 +49,7 @@ fn migration_busy_poll_finds_gaps_missed_by_default_backoff() {
             if result.is_ok() {
                 assert_eq!(
                     conn.query_row("SELECT count(*) FROM sample", [], |row| row
-                        .get::<_, u64>(0))
+                        .get::<_, i64>(0))
                         .unwrap(),
                     1
                 );
@@ -143,8 +144,8 @@ fn with_regrabbing_writer<T>(tag: &str, write: impl FnOnce(Connection) -> T) -> 
 
 #[test]
 fn ref_index_terminal_sql_error_does_not_poll() {
-    let conn = Connection::open_in_memory().unwrap();
-    configure_writer_connection(&conn).unwrap();
+    let mut conn = Connection::open_in_memory().unwrap();
+    configure_writer_connection(&mut conn).unwrap();
     let store = super::SqliteStore {
         conn: std::sync::Mutex::new(conn),
     };

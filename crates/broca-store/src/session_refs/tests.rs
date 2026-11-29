@@ -191,7 +191,7 @@ fn overlapping_census_late_unreadable_cannot_undo_committed_coverage() {
             // the repaired head and commits Covered before A resumes its write.
             std::fs::write(path, original).unwrap();
             let mut conn_b = rusqlite::Connection::open(db_b).unwrap();
-            crate::busy::configure_writer_connection(&conn_b).unwrap();
+            crate::busy::configure_writer_connection(&mut conn_b).unwrap();
             let covered =
                 census::run(&mut conn_b, &StoredSessions::new(&root_b), None, false).unwrap();
             assert!(covered.complete);
@@ -199,12 +199,12 @@ fn overlapping_census_late_unreadable_cannot_undo_committed_coverage() {
         }))
     });
     let mut conn_a = rusqlite::Connection::open(&db).unwrap();
-    crate::busy::configure_writer_connection(&conn_a).unwrap();
+    crate::busy::configure_writer_connection(&mut conn_a).unwrap();
     let late = census::run(&mut conn_a, &StoredSessions::new(&root), None, false).unwrap();
     assert!(b_completed.get());
     assert!(late.complete);
     assert_eq!(late.unreadable, 0);
-    let unreadable: u64 = conn_a
+    let unreadable: i64 = conn_a
         .query_row(
             "SELECT count(*) FROM agent_data_census_unreadable",
             [],
@@ -338,7 +338,7 @@ fn census_quarantines_damage_and_commits_healthy_coverage_across_restarts() {
     assert_eq!(first.unreadable, 1);
     {
         let conn = store.conn.lock().unwrap();
-        let covered: u64 = conn
+        let covered: i64 = conn
             .query_row(
                 "SELECT count(*) FROM agent_data_census WHERE covered=1",
                 [],
@@ -395,7 +395,7 @@ fn census_quarantines_damage_and_commits_healthy_coverage_across_restarts() {
         assert_eq!(&refs.sessions[&reference].1, session);
     }
     let conn = reopened.conn.lock().unwrap();
-    let covered: u64 = conn
+    let covered: i64 = conn
         .query_row(
             "SELECT count(*) FROM agent_data_census WHERE covered=1",
             [],
@@ -403,7 +403,7 @@ fn census_quarantines_damage_and_commits_healthy_coverage_across_restarts() {
         )
         .unwrap();
     assert_eq!(covered, 2);
-    let inflight: u64 = conn
+    let inflight: i64 = conn
         .query_row(
             "SELECT count(*) FROM agent_data_census_inflight",
             [],
