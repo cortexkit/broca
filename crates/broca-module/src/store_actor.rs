@@ -2924,14 +2924,26 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     &self.key,
                 ))
             };
-            Some(match read().await {
-                Ok(anchors) => anchors,
-                Err(_) => read().await.map_err(|error| {
-                    SendOutcome::Transient(format!(
-                        "the plan-note request preview could not read the session: {error:?}"
-                    ))
-                })?,
-            })
+            match read().await {
+                Ok(anchors) => Some(anchors),
+                // The preview rebuilds the next request from the actor's in-memory session, which
+                // can't read history sealed below its window (`NotHeld`). Without the preview the
+                // note rules fall back to the documented coarser test, an anchor at or after the
+                // window's start still renders, so the send goes on rather than being refused on
+                // every attempt.
+                Err(_) => match read().await {
+                    Ok(anchors) => Some(anchors),
+                    Err(error) => {
+                        tracing::warn!(
+                            session = %self.key.session,
+                            error = ?error,
+                            "plan-note preview could not read the session; deciding note delivery \
+                             from the window start"
+                        );
+                        None
+                    }
+                },
+            }
         } else {
             None
         };
