@@ -20,7 +20,11 @@ use crate::fanout::{ControlEvent, Delivery, FromCursor, ResumeCursorProof};
 /// A store actor's command channel, as the subscribe and read helpers use it.
 type Sender = mpsc::UnboundedSender<LineageCmd>;
 
-async fn subscribe(commands: &Sender, from: FromCursor, live: bool) -> mpsc::Receiver<Delivery> {
+pub(super) async fn subscribe(
+    commands: &Sender,
+    from: FromCursor,
+    live: bool,
+) -> mpsc::Receiver<Delivery> {
     let (sink, deliveries) = mpsc::channel(4096);
     let (reply, answer) = oneshot::channel();
     commands
@@ -36,7 +40,7 @@ async fn subscribe(commands: &Sender, from: FromCursor, live: bool) -> mpsc::Rec
 }
 
 /// A resume from `cursor` as a client sends it back: its wire form, parsed again.
-fn resume(cursor: Cursor) -> FromCursor {
+pub(super) fn resume(cursor: Cursor) -> FromCursor {
     let wire = broca_wire::CursorWire::from(cursor);
     resume_wire(&wire)
 }

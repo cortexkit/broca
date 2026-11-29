@@ -474,6 +474,14 @@ impl broca_core::tool_plane::ToolPlane for GatedTools {
         self.inner.dispatch(ctx, call).await
     }
 
+    fn dispatch_target(
+        &self,
+        _ctx: &broca_core::tool_plane::BatchCtx,
+        _call_id: &broca_protocol::ToolCallId,
+    ) -> Option<String> {
+        self.major_changed.as_ref().map(|_| "aft".into())
+    }
+
     async fn batch_finished(
         &self,
         ctx: &broca_core::tool_plane::BatchCtx,

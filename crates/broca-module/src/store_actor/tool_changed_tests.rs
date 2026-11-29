@@ -5,9 +5,12 @@
 use broca_protocol::caller::ControlUnit;
 use cortexkit_role_llm_runner::live::{LiveEvent, ToolChanged};
 use serde_json::json;
+use std::sync::Arc;
 
+use super::subscribe_tests::{resume, subscribe};
 use super::tests::{actor, executor, idle, read_step, send, text_step};
 use crate::actor::SendOutcome;
+use crate::fanout::{ControlEvent, Delivery, FromCursor};
 use crate::store_control::StoreControl;
 
 #[tokio::test]
@@ -43,5 +46,137 @@ async fn a_major_change_refusal_raises_tool_changed_on_its_calls_message() {
     assert!(
         matches!(unit, ControlUnit::MessageBoundary { .. }),
         "it rides the boundary of the call's message: {unit:?}"
+    );
+}
+
+async fn through_run_finished(
+    stream: &mut tokio::sync::mpsc::Receiver<Delivery>,
+) -> Vec<Arc<ControlEvent>> {
+    tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, async {
+        let mut controls = Vec::new();
+        loop {
+            match stream.recv().await.expect("subscription remains open") {
+                Delivery::Control(control) => {
+                    let finished = matches!(control.1, ControlUnit::RunFinished { .. });
+                    controls.push(control);
+                    if finished {
+                        return controls;
+                    }
+                }
+                Delivery::Display(_) => {}
+                other => panic!("unexpected delivery: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("receive the run's terminal control")
+}
+
+async fn observe_major_change_refusal(
+    call_id: &'static str,
+    refusal: serde_json::Value,
+    expected_event: Option<ToolChanged>,
+) -> Vec<broca_test_support::LogEvent> {
+    let logs = broca_test_support::LogCapture::observe(move |event| {
+        event.target == "broca.store_control"
+            && event.level == tracing::Level::WARN
+            && event
+                .fields
+                .get("tool_call_id")
+                .is_some_and(|id| id == call_id)
+    });
+    let mut step = read_step("a1");
+    let broca_protocol::NormalizedEvent::Control(
+        broca_protocol::ProviderControl::AssistantMessage { message },
+    ) = &mut step[0]
+    else {
+        panic!("scripted assistant message");
+    };
+    let broca_protocol::content::ContentBlock::ToolCall(call) = &mut message.content[0] else {
+        panic!("scripted tool call");
+    };
+    call.tool_call_id.0 = call_id.into();
+    let mut executor = executor(vec![step, text_step("a2", "done")], None);
+    executor.planes.major_changed = Some(refusal);
+    let (commands, served, _) = actor(executor).await;
+    let mut live = subscribe(&commands, FromCursor::Start, true).await;
+    assert!(matches!(
+        send(&commands, "r1", "read it").await,
+        SendOutcome::Active { .. }
+    ));
+    let live_controls = through_run_finished(&mut live).await;
+    let warnings = logs.events();
+    let run_start = live_controls
+        .iter()
+        .find(|control| matches!(control.1, ControlUnit::RunStarted { .. }))
+        .expect("live run start")
+        .0;
+    let mut replay = subscribe(&commands, resume(run_start), false).await;
+    let replay_controls = through_run_finished(&mut replay).await;
+    for controls in [&live_controls, &replay_controls] {
+        assert!(controls.iter().any(|control| matches!(&control.1,
+            ControlUnit::ToolResult { result } if result.tool_call_id.0 == call_id && result.is_error
+        )));
+        let events: Vec<_> = controls
+            .iter()
+            .filter_map(|control| match &control.2 {
+                Some(LiveEvent::ToolChanged(event)) => Some(event),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(events.as_slice(), expected_event.iter().collect::<Vec<_>>());
+    }
+    assert_eq!(
+        logs.events().len(),
+        warnings.len(),
+        "cursor replay must stay quiet"
+    );
+    idle(&commands).await;
+    drop(commands);
+    let session = served.await.unwrap();
+    crate::store_fanout::measure_seed(&session).await.unwrap();
+    assert_eq!(
+        logs.events().len(),
+        warnings.len(),
+        "seeding from history must stay quiet"
+    );
+    warnings
+}
+
+#[tokio::test]
+async fn malformed_major_change_refusal_warns_once_even_with_cursor_replay() {
+    let warnings = observe_major_change_refusal(
+        "major-change-without-current",
+        json!({"tool": "read", "expected": "private-expected-pin"}),
+        None,
+    )
+    .await;
+    let [warning] = warnings.as_slice() else {
+        panic!("one WARN for the missing current pin, got {warnings:?}");
+    };
+    assert_eq!(warning.fields["dispatched_provider"], "aft");
+    assert_eq!(warning.fields["missing_or_invalid"], "refusal.current");
+    assert!(!warning
+        .fields
+        .values()
+        .any(|value| value.contains("private-expected-pin")));
+}
+
+#[tokio::test]
+async fn complete_major_change_refusal_raises_event_without_warn() {
+    let warnings = observe_major_change_refusal(
+        "major-change-with-complete-detail",
+        json!({"tool": "read", "expected": "tp2:read:abc:2", "current": "tp2:read:def:3"}),
+        Some(ToolChanged::new(
+            "aft",
+            "read",
+            "tp2:read:abc:2",
+            "tp2:read:def:3",
+        )),
+    )
+    .await;
+    assert!(
+        warnings.is_empty(),
+        "a raisable refusal must not warn: {warnings:?}"
     );
 }

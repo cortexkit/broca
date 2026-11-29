@@ -125,9 +125,14 @@ impl LiveProjection {
         record: &Record,
         next: Option<&Record>,
         identity: &CursorIdentity,
+        appended: bool,
     ) -> Result<Vec<Arc<ControlEvent>>, String> {
         self.step.observe(record);
-        let units = self.control.project(seq, record, next)?;
+        let units = if appended {
+            self.control.project_live(seq, record, next)?
+        } else {
+            self.control.project(seq, record, next)?
+        };
         let digest = identity.key.digest(record);
         let mut visible = Vec::new();
         for unit in units {
@@ -336,7 +341,7 @@ fn publish(
 ) -> Result<(), String> {
     for (offset, record) in records.iter().enumerate() {
         let seq = first + offset as u64;
-        for event in projection.project(seq, record, records.get(offset + 1), identity)? {
+        for event in projection.project(seq, record, records.get(offset + 1), identity, true)? {
             ring.send(LiveItem::Unit(event));
         }
         projection.answer_attaches(attaches);
@@ -871,7 +876,7 @@ fn project_log_with_labels(
     };
     for (at, (seq, record)) in log.records.iter().enumerate() {
         let next = log.records.get(at + 1).map(|(_, next)| next);
-        projection.project(*seq, record, next, identity)?;
+        projection.project(*seq, record, next, identity, false)?;
     }
     Ok(projection)
 }

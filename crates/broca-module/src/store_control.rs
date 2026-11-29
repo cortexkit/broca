@@ -99,11 +99,12 @@ impl Units<'_> {
     }
 }
 
-/// What a call's dispatch recorded that its start and end events carry.
+/// What a call's dispatch recorded for lifecycle events and diagnostics.
 #[derive(Debug, Clone, Default)]
 struct CallIdentity {
     key: Option<String>,
     schema_pin: Option<String>,
+    module_id: Option<String>,
 }
 
 impl CallIdentity {
@@ -136,7 +137,7 @@ enum Waiting {
 
 impl broca_session_store::held::HeldBytes for CallIdentity {
     fn heap_bytes(&self) -> usize {
-        self.key.heap_bytes() + self.schema_pin.heap_bytes()
+        self.key.heap_bytes() + self.schema_pin.heap_bytes() + self.module_id.heap_bytes()
     }
 }
 
@@ -310,6 +311,7 @@ impl StoreControl {
                         CallIdentity {
                             key: call.key.clone(),
                             schema_pin: None,
+                            module_id: None,
                         },
                     );
                 }
@@ -344,6 +346,26 @@ impl StoreControl {
         record: &Record,
         next: Option<&Record>,
     ) -> Result<Vec<StoreUnit>, String> {
+        self.project_record(seq, record, next, false)
+    }
+
+    /// Projects a newly durable record, rather than reading it from history for a subscriber.
+    pub(crate) fn project_live(
+        &mut self,
+        seq: u64,
+        record: &Record,
+        next: Option<&Record>,
+    ) -> Result<Vec<StoreUnit>, String> {
+        self.project_record(seq, record, next, true)
+    }
+
+    fn project_record(
+        &mut self,
+        seq: u64,
+        record: &Record,
+        next: Option<&Record>,
+        live: bool,
+    ) -> Result<Vec<StoreUnit>, String> {
         self.wait.record(record)?;
         let mut out = Vec::new();
         let mut units = Units { seq, out: &mut out };
@@ -352,7 +374,7 @@ impl StoreControl {
             self.input_owners.clear();
         }
         self.last_was_input = is_input;
-        self.before_folds(record, next, &mut units)?;
+        self.before_folds(record, next, live, &mut units)?;
         match record.stream() {
             Stream::Transcript => {
                 self.conversation
@@ -402,6 +424,7 @@ impl StoreControl {
         &mut self,
         record: &Record,
         next: Option<&Record>,
+        live: bool,
         units: &mut Units<'_>,
     ) -> Result<(), String> {
         match record {
@@ -490,9 +513,10 @@ impl StoreControl {
                     let own = outcome.call_key.as_ref().map(|key| CallIdentity {
                         key: Some(key.clone()),
                         schema_pin: None,
+                        module_id: None,
                     });
                     self.terminal(&result, name, outcome.finished_at_ms, own, units);
-                    self.tool_changed(outcome, units);
+                    self.tool_changed(outcome, live, units);
                 }
                 let status = self
                     .held
@@ -741,6 +765,9 @@ impl StoreControl {
             .record_dispatch_intent(&intent.tool_call_id);
         self.held
             .intent(&intent.tool_call_id, intent.tool_name.as_deref());
+        // Even without an assistant message id, a warning can name the provider we called.
+        let identity = self.calls.entry(intent.tool_call_id.clone()).or_default();
+        identity.module_id.clone_from(&intent.module_id);
         let Some(call) = self
             .assistant_calls
             .iter()
@@ -753,19 +780,17 @@ impl StoreControl {
             return;
         };
         let name = intent.tool_name.as_deref().unwrap_or(&call.tool_name);
-        let identity = CallIdentity {
-            key: intent.call_key.clone(),
-            schema_pin: intent
-                .schema_pin
-                .as_ref()
-                .and_then(|pin| {
-                    serde_json::from_value::<broca_records::record::DispatchSchemaPin>(
-                        pin.clone().parse(),
-                    )
-                    .ok()
-                })
-                .and_then(|pin| schema_pin_text(name, &pin)),
-        };
+        identity.key.clone_from(&intent.call_key);
+        identity.schema_pin = intent
+            .schema_pin
+            .as_ref()
+            .and_then(|pin| {
+                serde_json::from_value::<broca_records::record::DispatchSchemaPin>(
+                    pin.clone().parse(),
+                )
+                .ok()
+            })
+            .and_then(|pin| schema_pin_text(name, &pin));
         if self.started_tools.insert(intent.tool_call_id.clone()) {
             let mut event = tool_started_event_at(
                 mid.clone(),
@@ -777,7 +802,6 @@ impl StoreControl {
             identity.stamp(&mut event);
             units.boundary(&mid, event);
         }
-        self.calls.insert(intent.tool_call_id.clone(), identity);
     }
 
     /// A call's terminal: its result unit, and its lifecycle in the assistant message that made
@@ -839,6 +863,7 @@ impl StoreControl {
     fn tool_changed(
         &self,
         outcome: &broca_session_store::record::ToolOutcome,
+        live: bool,
         units: &mut Units<'_>,
     ) {
         if outcome.reason.as_deref()
@@ -846,28 +871,55 @@ impl StoreControl {
         {
             return;
         }
-        let Some(mid) = self.assistant_mid.clone() else {
-            return;
-        };
-        let Some(detail) = outcome.detail.as_ref().map(|detail| detail.parse()) else {
-            return;
-        };
-        let text = |value: &serde_json::Value| value.as_str().map(str::to_owned);
-        let refusal = &detail["refusal"];
-        let (Some(provider), Some(tool), Some(expected), Some(current)) = (
-            text(&detail["provider"]),
-            text(&refusal["tool"]),
-            text(&refusal["expected"]),
-            text(&refusal["current"]),
-        ) else {
-            return;
-        };
-        units.boundary(
-            &mid,
+        match self.tool_changed_event(outcome) {
+            Ok((mid, event)) => units.boundary(mid, event),
+            // Log at publication, not when seeding or replaying the projection from history.
+            // The dispatched provider comes from the intent, never the refusal detail.
+            Err(member) if live => tracing::warn!(
+                target: "broca.store_control",
+                tool_call_id = %outcome.tool_call_id.0,
+                dispatched_provider = self.calls.get(&outcome.tool_call_id)
+                    .and_then(|call| call.module_id.as_deref())
+                    .unwrap_or("<unrecorded>"),
+                missing_or_invalid = member,
+                "cannot emit tool_changed for a tool_major_changed refusal",
+            ),
+            Err(_) => {}
+        }
+    }
+
+    fn tool_changed_event(
+        &self,
+        outcome: &broca_session_store::record::ToolOutcome,
+    ) -> Result<(&str, LiveEvent), &'static str> {
+        let mid = self.assistant_mid.as_deref().ok_or("assistant_mid")?;
+        let detail = outcome.detail.as_ref().ok_or("detail")?.parse();
+        let detail = detail.as_object().ok_or("detail")?;
+        let provider = detail
+            .get("provider")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("provider")?;
+        let refusal = detail
+            .get("refusal")
+            .and_then(serde_json::Value::as_object)
+            .ok_or("refusal")?;
+        let [tool, expected, current] = [
+            ("tool", "refusal.tool"),
+            ("expected", "refusal.expected"),
+            ("current", "refusal.current"),
+        ]
+        .map(|(key, member)| {
+            refusal
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .ok_or(member)
+        });
+        Ok((
+            mid,
             LiveEvent::ToolChanged(cortexkit_role_llm_runner::live::ToolChanged::new(
-                provider, tool, expected, current,
+                provider, tool?, expected?, current?,
             )),
-        );
+        ))
     }
 
     fn batch_end(&mut self, units: &mut Units<'_>) {

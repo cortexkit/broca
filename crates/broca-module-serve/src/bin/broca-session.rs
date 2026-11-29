@@ -2018,13 +2018,125 @@ fn display_line(event: &broca_protocol::DisplayEvent) -> serde_json::Value {
 }
 
 fn emit_unknown_control_unit(json: bool, wal_seq: u64, sub_index: u32, unit_type: &str) {
-    emit(
+    emit_unknown_control_unit_to(json, wal_seq, sub_index, unit_type, &mut |line| {
+        println!("{line}")
+    });
+}
+
+fn emit_unknown_control_unit_to(
+    json: bool,
+    wal_seq: u64,
+    sub_index: u32,
+    unit_type: &str,
+    output: &mut impl FnMut(String),
+) {
+    emit_to(
         json,
         &serde_json::json!({
             "event":"unknown_control_unit", "wal_seq":wal_seq, "sub_index":sub_index, "type":unit_type,
         }),
         || format!("UNKNOWN_CONTROL_UNIT type={unit_type} cursor={wal_seq}:{sub_index}"),
+        output,
     );
+}
+
+fn emit_control_event_to(
+    json: bool,
+    seq: u64,
+    event: &serde_json::Value,
+    output: &mut impl FnMut(String),
+) {
+    let kind = event["type"].as_str().unwrap_or("unknown");
+    if let ("tool_changed", Some(provider), Some(tool), Some(expected), Some(current)) = (
+        kind,
+        event["provider"].as_str(),
+        event["tool"].as_str(),
+        event["expected"].as_str(),
+        event["current"].as_str(),
+    ) {
+        emit_to(
+            json,
+            &serde_json::json!({
+                "event": "tool_changed", "seq": seq, "provider": provider, "tool": tool,
+                "expected": expected, "current": current,
+            }),
+            || {
+                format!("TOOL_CHANGED seq={seq} provider={provider} tool={tool} expected={expected} current={current}")
+                .replace('\n', "\\n")
+            },
+            output,
+        );
+    } else {
+        // Keep the kind even if a newer runner adds an event this client doesn't know yet.
+        emit_to(
+            json,
+            &serde_json::json!({"event": "control_event", "seq": seq, "type": kind}),
+            || format!("CONTROL_EVENT seq={seq} type={kind}").replace('\n', "\\n"),
+            output,
+        );
+    }
+}
+
+/// Render the unit and its sibling event before handing back the cursor that covers both.
+fn render_subscribe_frame(
+    body: &[u8],
+    json: bool,
+    display: bool,
+    output: &mut impl FnMut(String),
+) -> Result<Option<(broca_wire::CursorWire, bool)>, String> {
+    let decode_error = |error| format!("decode subscribe event: {error}");
+    let mut frame: serde_json::Value = serde_json::from_slice(body).map_err(decode_error)?;
+    // The shared unit decoder doesn't retain the sibling event. Keep it open by type name so
+    // even an unfamiliar reliable event is visible; leave the display lane's payload alone.
+    let event = if frame["kind"] == "control" {
+        frame
+            .as_object_mut()
+            .and_then(|frame| frame.remove("event"))
+    } else {
+        None
+    };
+    let (cursor, finished) = match serde_json::from_value(frame).map_err(decode_error)? {
+        SubscribeEvent::Control { cursor, unit } => {
+            emit_control_to(
+                ControlRenderMode::Subscribe,
+                json,
+                cursor.wal_seq,
+                &unit,
+                output,
+            );
+            (cursor, matches!(unit, ControlUnit::RunFinished { .. }))
+        }
+        SubscribeEvent::UnrecognizedRunState { cursor, state } => {
+            emit_unrecognized_run_state_to(json, cursor.wal_seq, &state, output);
+            (
+                cursor,
+                matches!(state, UnrecognizedRunState::Finished { .. }),
+            )
+        }
+        SubscribeEvent::UnknownControlUnit {
+            cursor, unit_type, ..
+        } => {
+            emit_unknown_control_unit_to(
+                json,
+                cursor.wal_seq,
+                cursor.sub_index,
+                &unit_type,
+                output,
+            );
+            (cursor, false)
+        }
+        SubscribeEvent::Display(event) => {
+            if display {
+                let line = display_line(&event);
+                emit_to(json, &line, || line.to_string(), output);
+            }
+            return Ok(None);
+        }
+    };
+    if let Some(event) = event.filter(|event| !event.is_null()) {
+        emit_control_event_to(json, cursor.wal_seq, &event, output);
+    }
+    Ok(Some((cursor, finished)))
 }
 
 fn observed_event(finished: u32, cursor: Option<&broca_wire::CursorWire>) -> serde_json::Value {
@@ -2061,37 +2173,14 @@ async fn observe(
             Ok(None) => break, // the stream ended cleanly (or its underlying connection closed)
             Err(e) => return Err(format!("subscribe stream: {e}")),
         };
-        match decode_subscribe_event(&event)? {
-            SubscribeEvent::Control { cursor, unit } => {
-                emit_control(ControlRenderMode::Subscribe, json, cursor.wal_seq, &unit);
-                last_cursor = Some(cursor);
-                if matches!(unit, ControlUnit::RunFinished { .. }) {
-                    finished += 1;
-                    if until_runs != 0 && finished >= until_runs {
-                        break;
-                    }
-                }
-            }
-            SubscribeEvent::UnrecognizedRunState { cursor, state } => {
-                emit_unrecognized_run_state(json, cursor.wal_seq, &state);
-                last_cursor = Some(cursor);
-                if matches!(state, UnrecognizedRunState::Finished { .. }) {
-                    finished += 1;
-                    if until_runs != 0 && finished >= until_runs {
-                        break;
-                    }
-                }
-            }
-            SubscribeEvent::UnknownControlUnit {
-                cursor, unit_type, ..
-            } => {
-                emit_unknown_control_unit(json, cursor.wal_seq, cursor.sub_index, &unit_type);
-                last_cursor = Some(cursor);
-            }
-            SubscribeEvent::Display(event) => {
-                if display {
-                    let line = display_line(&event);
-                    emit(json, &line, || line.to_string());
+        if let Some((cursor, run_finished)) =
+            render_subscribe_frame(&event, json, display, &mut |line| println!("{line}"))?
+        {
+            last_cursor = Some(cursor);
+            if run_finished {
+                finished += 1;
+                if until_runs != 0 && finished >= until_runs {
+                    break;
                 }
             }
         }
@@ -3682,6 +3771,68 @@ mod tests {
             decode_subscribe_event(br#"{"kind":"display","event":{"type":"display_reset"}}"#)
                 .unwrap();
         assert!(matches!(display, SubscribeEvent::Display(_)));
+    }
+
+    #[test]
+    fn subscribe_renders_tool_changed_from_control_frame_in_both_modes() {
+        let body = br#"{
+            "kind":"control", "seq":1,
+            "cursor":{"wal_seq":41,"sub_index":2,"incarnation":"lineage","digest":"0123456789abcdef"},
+            "unit":{"type":"message_boundary","mid":"message"},
+            "event":{"type":"tool_changed","provider":"aft","tool":"bash",
+                     "expected":"tp2:bash:abc:2","current":"tp2:bash:def:1"}
+        }"#;
+        let mut lines = Vec::new();
+        let (cursor, finished) = super::render_subscribe_frame(body, false, false, &mut |line| {
+            lines.push(line);
+        })
+        .unwrap()
+        .expect("a reliable cursor");
+        assert_eq!(lines, ["TOOL_CHANGED seq=41 provider=aft tool=bash expected=tp2:bash:abc:2 current=tp2:bash:def:1"]);
+        assert!(!finished);
+        assert_eq!(cursor.wal_seq, 41);
+        assert_eq!(cursor.sub_index, 2);
+        assert_eq!(cursor.incarnation.as_deref(), Some("lineage"));
+        assert_eq!(cursor.digest.as_deref(), Some("0123456789abcdef"));
+
+        let mut lines = Vec::new();
+        assert_eq!(
+            super::render_subscribe_frame(body, true, false, &mut |line| {
+                lines.push(serde_json::from_str::<serde_json::Value>(&line).unwrap());
+            })
+            .unwrap(),
+            Some((cursor, false))
+        );
+        assert_eq!(
+            lines,
+            [serde_json::json!({
+                "event":"tool_changed", "seq":41, "provider":"aft", "tool":"bash",
+                "expected":"tp2:bash:abc:2", "current":"tp2:bash:def:1",
+            })]
+        );
+    }
+
+    #[test]
+    fn subscribe_names_unfamiliar_sibling_event_even_on_a_terminal() {
+        let body = br#"{
+            "kind":"control", "cursor":{"wal_seq":42,"sub_index":0},
+            "unit":{"type":"run_finished","run_id":"r1","reason":"future_finish"},
+            "event":{"type":"future_event","detail":"not rendered"}
+        }"#;
+        let mut lines = Vec::new();
+        let (cursor, finished) = super::render_subscribe_frame(body, false, false, &mut |line| {
+            lines.push(line);
+        })
+        .unwrap()
+        .expect("a reliable cursor");
+        assert_eq!(
+            lines.len(),
+            2,
+            "show the terminal unit and its sibling event"
+        );
+        assert_eq!(lines[1], "CONTROL_EVENT seq=42 type=future_event");
+        assert_eq!(cursor.wal_seq, 42);
+        assert!(finished);
     }
 
     #[test]
