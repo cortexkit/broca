@@ -427,6 +427,11 @@ https://github.com/openai/codex/blob/ffda54f5b8d5595eb0963594de32e206f98cc77f/co
 HTTP 429, `insufficient_quota` / `credit_balance_exhausted`. OpenAI's tool-media
 follow-up-user carrier remains a marker; acceptance and cache stability are
 unmeasured with a funded key.
+On 2026-11-29 a funded key reached Chat Completions, and `gpt-6-luna` refused the probe's
+first request before reading any media, because it sets `max_tokens` (HTTP 400,
+`unsupported_parameter`). No media was checked, so this profile is unverified and keeps
+markers. broca sends OpenAI's own models through `openai_responses`, which carries tool
+media natively, so this profile serves only other routes on the OpenAI quirk.
 
 Sources: https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create ·
 https://developers.openai.com/api/docs/guides/images-vision ·
@@ -451,8 +456,9 @@ OpenAI's own Chat Completions endpoint.
 
 ### `openai_chat` profile: OpenRouter (quirk `openrouter`)
 
-**Live check:** pending operator-run acceptance and cache-stability results; tool media
-remain markers. Another provider's pass does not enable this profile.
+**Live check, 2026-11-29:** `google/gemini-3.8-flash` with `apikey:openrouter` was not
+verified: HTTP 402, because OpenRouter requires a $0.50 balance for requests carrying files.
+Tool media remain markers. Another provider's pass does not enable this profile.
 
 Sources: https://openrouter.ai/docs/guides/overview/multimodal/image-understanding ·
 https://openrouter.ai/docs/guides/overview/multimodal/pdfs ·
@@ -477,8 +483,11 @@ https://openrouter.ai/docs/api/reference/overview
 
 ### `openai_chat` profile: xAI (quirk `xai`)
 
-**Live check:** pending operator-run acceptance and cache-stability results; tool media
-remain markers. Another provider's pass does not enable this profile.
+**Live check, 2026-11-29:** `grok-4.3` with `oauth:xai` passed a person PNG and a tool PNG
+carried as a follow-up user message: the model read the value drawn in each. The second and
+third requests read 12,672 and 13,440 cached input tokens, with the rendered prefix unchanged. The
+follow-up-user carrier is on for tool images (`LIVE_CHECKED_GATES`); other kinds stay as
+the table says.
 
 Sources: https://docs.x.ai/developers/model-capabilities/images/understanding ·
 https://docs.x.ai/developers/rest-api-reference/inference/chat-completions
@@ -499,8 +508,11 @@ https://docs.x.ai/developers/rest-api-reference/inference/chat-completions
 
 ### `openai_chat` profile: DeepSeek (quirk `deepseek`)
 
-**Live check:** pending operator-run acceptance and cache-stability results; tool media
-remain markers. Another provider's pass does not enable this profile.
+**Live check, 2026-11-29:** `deepseek-v4-flash` with `apikey:deepseek` passed a person PNG and a tool PNG
+carried as a follow-up user message: the model read the value drawn in each. The second and
+third requests read 13,568 and 13,696 cached input tokens, with the rendered prefix unchanged. The
+follow-up-user carrier is on for tool images (`LIVE_CHECKED_GATES`); other kinds stay as
+the table says.
 
 Sources: https://api-docs.deepseek.com/guides/vision ·
 https://api-docs.deepseek.com/api/create-chat-completion
@@ -521,8 +533,11 @@ https://api-docs.deepseek.com/api/create-chat-completion
 
 ### `openai_chat` profile: Kimi (quirk `kimi`)
 
-**Live check:** pending operator-run acceptance and cache-stability results; tool media
-remain markers. Another provider's pass does not enable this profile.
+**Live check, 2026-11-29:** `k3.1-pro` with `apikey:kimi-for-coding` passed a person PNG and a tool PNG
+carried as a follow-up user message: the model read the value drawn in each. The second and
+third requests read 12,544 and 12,800 cached input tokens, with the rendered prefix unchanged. The
+follow-up-user carrier is on for tool images (`LIVE_CHECKED_GATES`); other kinds stay as
+the table says.
 
 Sources: https://platform.kimi.ai/docs/guide/use-kimi-vision-model ·
 https://platform.kimi.ai/docs/api/chat

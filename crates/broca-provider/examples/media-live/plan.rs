@@ -335,7 +335,14 @@ mod tests {
         for route in routes {
             route.frozen().unwrap();
         }
-        assert!(broca_provider::media_profile::LIVE_CHECKED_GATES.is_empty());
+        // The probe renders candidate carriers on its own; the production list holds only what
+        // an operator recorded after a passing live check, and none of the six plan routes.
+        let checked: Vec<_> = broca_provider::media_profile::LIVE_CHECKED_GATES
+            .iter()
+            .map(|(id, _)| *id)
+            .collect();
+        use broca_provider::media_profile::MediaProfileId as P;
+        assert_eq!(checked, [P::Kimi, P::Xai, P::Deepseek]);
     }
 
     #[test]

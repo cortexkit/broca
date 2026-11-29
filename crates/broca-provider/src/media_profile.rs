@@ -276,7 +276,21 @@ impl LiveGates {
 /// The live checks that have passed, per profile. A profile not listed has every gate unset.
 /// Adding an entry changes only runs admitted afterwards, because the gates are frozen into each
 /// run's profile.
-pub const LIVE_CHECKED_GATES: &[(MediaProfileId, LiveGates)] = &[];
+///
+/// The follow-up user message was checked on 29 Nov 2026 with `media-live-check`: the model read
+/// the value drawn in a tool's image carried that way, and the next request read the cached prefix
+/// (Kimi Code `k3.1-pro`, xAI `grok-4.3`, DeepSeek `deepseek-v4-flash`). OpenRouter and OpenAI
+/// Chat were not verified, so they keep markers. `docs/media-families.md` records each check.
+pub const LIVE_CHECKED_GATES: &[(MediaProfileId, LiveGates)] = &[
+    (MediaProfileId::Kimi, FOLLOW_UP_CHECKED),
+    (MediaProfileId::Xai, FOLLOW_UP_CHECKED),
+    (MediaProfileId::Deepseek, FOLLOW_UP_CHECKED),
+];
+
+const FOLLOW_UP_CHECKED: LiveGates = LiveGates {
+    follow_up_user_message: true,
+    ..LiveGates::UNSET
+};
 
 fn live_gates(id: MediaProfileId) -> LiveGates {
     LIVE_CHECKED_GATES
@@ -1113,7 +1127,6 @@ mod tests {
 
     #[test]
     fn live_gated_follow_up_and_code_assist_rows_stay_markers_until_checked() {
-        assert!(LIVE_CHECKED_GATES.is_empty());
         let chat = select(WireFamilyId::OpenAiChat, Some(MediaQuirk::Openai), "gpt-4o");
         assert_eq!(chat.image.user_message, MediaCarrier::Native);
         assert_eq!(chat.image.tool_result, MediaCarrier::Marker);
@@ -1145,6 +1158,46 @@ mod tests {
         );
         assert_eq!(checked.image.tool_result, MediaCarrier::Native);
         assert_eq!(checked.video.user_message, MediaCarrier::Native);
+    }
+
+    /// Only the follow-up user message is switched on, and only where a live check passed. A
+    /// change to this list is a production change, so it must change this test too.
+    #[test]
+    fn checked_profiles_carry_tool_images_as_a_follow_up_message() {
+        let checked: Vec<_> = LIVE_CHECKED_GATES.iter().map(|(id, _)| *id).collect();
+        assert_eq!(
+            checked,
+            [
+                MediaProfileId::Kimi,
+                MediaProfileId::Xai,
+                MediaProfileId::Deepseek
+            ]
+        );
+        for (_, gates) in LIVE_CHECKED_GATES {
+            assert_eq!(*gates, FOLLOW_UP_CHECKED);
+        }
+        for (quirk, model) in [
+            (MediaQuirk::Kimi, "k3.1-pro"),
+            (MediaQuirk::Xai, "grok-4.3"),
+            (MediaQuirk::Deepseek, "deepseek-v4-flash"),
+        ] {
+            let profile = select(WireFamilyId::OpenAiChat, Some(quirk), model);
+            assert_eq!(
+                profile.image.tool_result,
+                MediaCarrier::FollowUpUserMessage,
+                "{quirk:?}"
+            );
+            assert_eq!(
+                profile.image.user_message,
+                MediaCarrier::Native,
+                "{quirk:?}"
+            );
+            assert!(profile.live_gated.follow_up_user_message, "{quirk:?}");
+        }
+        for quirk in [MediaQuirk::Openai, MediaQuirk::Openrouter] {
+            let profile = select(WireFamilyId::OpenAiChat, Some(quirk), "gpt-6-luna");
+            assert_eq!(profile.image.tool_result, MediaCarrier::Marker, "{quirk:?}");
+        }
     }
 
     #[test]

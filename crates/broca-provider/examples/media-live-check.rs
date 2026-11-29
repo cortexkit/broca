@@ -907,7 +907,7 @@ mod tests {
             &probe_identity().unwrap(),
         )
         .unwrap();
-        assert_eq!(frozen.cache, production);
+        assert_eq!(frozen.cache, Some(production));
         assert!(matches!(
             frozen.cache.as_ref().map(|policy| &policy.class),
             Some(broca_provider::wire::CacheClass::Markers { .. })
