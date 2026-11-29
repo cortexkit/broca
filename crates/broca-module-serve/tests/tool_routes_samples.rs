@@ -542,6 +542,10 @@ async fn tool_routes_crash_cut_after_send_does_not_resend() {
     transport.release.notify_one();
     rig.wait_for_finished(1).await;
     rig.finish().await;
+    // The session's project root sits inside the rig folder, so the copy must move back to the
+    // same path. On Windows a file that a closing session actor still holds stays in the folder
+    // until the actor drops it, and the folder can't be removed until then.
+    remove_once_released(&dir).await;
     std::fs::rename(image, &dir).unwrap();
 
     let mut rig = Rig::open_existing_as(dir, Duration::from_millis(100), false, "runner").await;
@@ -565,6 +569,21 @@ async fn tool_routes_crash_cut_after_send_does_not_resend() {
         "recovery re-sent a dispatched call"
     );
     rig.finish().await;
+}
+
+/// Remove `dir`, retrying while files in it are still held open, and fail after ten seconds.
+async fn remove_once_released(dir: &std::path::Path) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match std::fs::remove_dir_all(dir) {
+            Ok(()) => return,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) if std::time::Instant::now() >= deadline => {
+                panic!("remove {}: {error}", dir.display())
+            }
+            Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+        }
+    }
 }
 
 fn copy_crash_image(from: &std::path::Path, to: &std::path::Path) {
