@@ -1898,6 +1898,10 @@ struct BrocaSubject {
     bus_events_enabled: bool,
     process_kills_disabled: bool,
     service_tier_enabled: bool,
+    /// Whether the daemon admits per-item tool routes through the debug-only test switch. The
+    /// switch also adds `tool_routes` to `role.describe`, so a check of the released describe
+    /// bytes turns it off.
+    test_tool_routes: bool,
     reserved_reader: bool,
     #[cfg(feature = "test-clock")]
     bus: Option<Arc<bus::BusRig>>,
@@ -1921,6 +1925,7 @@ impl BrocaSubject {
             bus_events_enabled: true,
             process_kills_disabled: false,
             service_tier_enabled: std::env::var_os("BROCA_CONFORMANCE_SERVICE_TIER").is_some(),
+            test_tool_routes: true,
             reserved_reader: false,
             #[cfg(feature = "test-clock")]
             bus: None,
@@ -2093,7 +2098,7 @@ impl BrocaSubject {
             .map_err(|error| fail(error.to_string()))?;
         config["modules"]["broca"]["env"]["BROCA_CONFIG_PATH"] = json!(broca_config);
         #[cfg(all(debug_assertions, feature = "test-clock"))]
-        {
+        if self.test_tool_routes {
             config["modules"]["broca"]["env"]["BROCA_TEST_TOOL_ROUTES"] = json!("1");
         }
         #[cfg(unix)]
@@ -6658,7 +6663,9 @@ async fn production_executor_installs_hooks_and_describes_ordered_phases() {
         broca_test_support::scratch_root().join(format!("production-hooks-{}", std::process::id()));
     broca_test_support::remove_rig_dir(&scratch);
     std::fs::create_dir_all(&scratch).unwrap();
-    let subject = BrocaSubject::new(&scratch).await;
+    let mut subject = BrocaSubject::new(&scratch).await;
+    // The golden is the released describe, which doesn't declare tool routes yet.
+    subject.test_tool_routes = false;
     let root = scratch.join("root");
     std::fs::create_dir_all(&root).unwrap();
     let state = State::new(vec![
@@ -7065,6 +7072,7 @@ mod held_call_tests {
             bus_events_enabled: false,
             process_kills_disabled: true,
             service_tier_enabled: false,
+            test_tool_routes: false,
             reserved_reader: false,
             #[cfg(feature = "test-clock")]
             bus: None,
