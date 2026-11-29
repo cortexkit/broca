@@ -241,6 +241,7 @@ fn render(
     frozen: &FrozenRenderConfig,
     history: &[Message],
     fixtures: &[Fixture],
+    tool_choice: &ToolChoice,
 ) -> Result<Vec<u8>, &'static str> {
     let family = wire_family(frozen.family_id).ok_or("wire family unavailable")?;
     let mut options = CallOptions::new(history.to_vec());
@@ -253,7 +254,7 @@ fn render(
         max_output_tokens: None,
     });
     options.tools = Arc::new(vec![tool()]);
-    options.tool_choice = Arc::new(ToolChoice::None);
+    options.tool_choice = Arc::new(tool_choice.clone());
     let mut prepared = bundle(
         history,
         frozen.media.as_ref().ok_or("media profile missing")?,
@@ -647,7 +648,7 @@ fn preview(
                 )],
             ));
         }
-        let body = render(&preview, &history, fixtures)?;
+        let body = render(&preview, &history, fixtures, &route.tool_choice())?;
         let prepared = bundle(
             &history,
             frozen.media.as_ref().ok_or("media profile missing")?,
@@ -728,7 +729,7 @@ async fn run_live(
                 )],
             ));
         }
-        let body = render(frozen, &history, fixtures)?;
+        let body = render(frozen, &history, fixtures, &route.tool_choice())?;
         if let Some(previous) = &previous_body {
             prefixes_stable &= prefix_stable(previous, &body, route.family);
         }
@@ -927,7 +928,7 @@ mod tests {
                     )],
                 ));
             }
-            let body = render(&frozen, &history, &fixtures).unwrap();
+            let body = render(&frozen, &history, &fixtures, &ToolChoice::None).unwrap();
             let paths = cache_control_paths(&body).unwrap();
             assert!(paths.iter().any(|path| path.starts_with("$.system[")));
             assert!(paths.iter().any(|path| path.starts_with("$.messages[")));
@@ -1087,7 +1088,7 @@ mod tests {
         let request = family.endpoint(
             &frozen,
             &auth(&route, "synthetic-oauth-token".into()).unwrap(),
-            render(&frozen, &history, &fixtures).unwrap(),
+            render(&frozen, &history, &fixtures, &ToolChoice::None).unwrap(),
         );
         let header = |name: &str| {
             request
@@ -1120,7 +1121,7 @@ mod tests {
         let request = family.endpoint(
             &frozen,
             &auth(&api, "synthetic-api-key".into()).unwrap(),
-            render(&frozen, &history, &fixtures).unwrap(),
+            render(&frozen, &history, &fixtures, &ToolChoice::None).unwrap(),
         );
         assert!(request
             .headers

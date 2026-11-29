@@ -338,6 +338,58 @@ const CATALOG_PROVIDER_MEDIA_QUIRKS: &[(&str, MediaQuirk)] = &[
     ("meta", MediaQuirk::Meta),
 ];
 
+/// Gateways whose media were live-checked on one wire family and one kind only. The gateway
+/// takes the profile of the provider its endpoint speaks for (`quirk`) on that family, with every
+/// other kind kept a marker, because the kinds it forwards depend on the model behind it.
+///
+/// OpenCode Go on OpenAI Responses was checked on 29 Nov 2026 with `media-live-check` on
+/// `muse-spark-1.3-contributor`: a person's PNG and a tool's PNG both reached the model natively,
+/// and the next request read the cached prefix. A request with a PDF in it failed (the model read
+/// neither file, then a 503), so documents stay markers. Its other families keep the conservative
+/// profile.
+const GATEWAY_CHECKED_ROUTES: &[(&str, WireFamilyId, MediaQuirk, MediaKind)] = &[(
+    "opencode-go",
+    WireFamilyId::OpenAiResponses,
+    MediaQuirk::Openai,
+    MediaKind::Image,
+)];
+
+/// The profile an admitted run freezes for `provider` on `family`. The provider's spec quirk
+/// wins; otherwise a gateway route checked for one kind, then the catalog provider table.
+pub fn select_provider_media_profile(
+    family: WireFamilyId,
+    provider: &ProviderSpec,
+    wire_model_id: &str,
+    model: &ModelSpec,
+) -> MediaProfile {
+    if provider.quirks.media.is_none() {
+        if let Some((_, _, quirk, kind)) = GATEWAY_CHECKED_ROUTES
+            .iter()
+            .find(|(id, routed, _, _)| *id == provider.id && *routed == family)
+        {
+            let mut profile =
+                select_model_media_profile(family, Some(*quirk), wire_model_id, model);
+            for (other, entry) in [
+                (MediaKind::Image, &mut profile.image),
+                (MediaKind::Document, &mut profile.document),
+                (MediaKind::Audio, &mut profile.audio),
+                (MediaKind::Video, &mut profile.video),
+            ] {
+                if other != *kind {
+                    entry.user_message = MediaCarrier::Marker;
+                    entry.tool_result = MediaCarrier::Marker;
+                }
+            }
+            return profile;
+        }
+    }
+    let quirk = provider
+        .quirks
+        .media
+        .or_else(|| media_quirk_for_catalog_provider(&provider.id));
+    select_model_media_profile(family, quirk, wire_model_id, model)
+}
+
 /// The media quirk for a catalog provider id, when the provider has a profile entry.
 pub fn media_quirk_for_catalog_provider(provider_id: &str) -> Option<MediaQuirk> {
     CATALOG_PROVIDER_MEDIA_QUIRKS
@@ -868,13 +920,9 @@ pub fn freeze_media_profile(
     provider: &ProviderSpec,
     model: &ModelSpec,
 ) {
-    let quirk = provider
-        .quirks
-        .media
-        .or_else(|| media_quirk_for_catalog_provider(&provider.id));
-    frozen.media = Some(select_model_media_profile(
+    frozen.media = Some(select_provider_media_profile(
         frozen.family_id,
-        quirk,
+        provider,
         &frozen.wire_model_id,
         model,
     ));
@@ -1158,6 +1206,57 @@ mod tests {
         );
         assert_eq!(checked.image.tool_result, MediaCarrier::Native);
         assert_eq!(checked.video.user_message, MediaCarrier::Native);
+    }
+
+    /// OpenCode Go carries images natively on OpenAI Responses only; every other kind there,
+    /// and every kind on its other families, stays a marker.
+    #[test]
+    fn opencode_go_carries_only_images_and_only_on_responses() {
+        let muse = model(
+            "muse-spark-1.3-contributor",
+            serde_json::json!(["image", "pdf", "text"]),
+            Some(200_000),
+        );
+        let go = provider("opencode-go", WireFamilyId::OpenAiResponses, None);
+        let profile = select_provider_media_profile(
+            WireFamilyId::OpenAiResponses,
+            &go,
+            "muse-spark-1.3-contributor",
+            &muse,
+        );
+        assert_eq!(profile.profile, MediaProfileId::OpenaiResponses);
+        assert_eq!(profile.image.user_message, MediaCarrier::Native);
+        assert_eq!(profile.image.tool_result, MediaCarrier::Native);
+        for (kind, entry) in [
+            ("document", &profile.document),
+            ("audio", &profile.audio),
+            ("video", &profile.video),
+        ] {
+            assert_eq!(entry.user_message, MediaCarrier::Marker, "{kind}");
+            assert_eq!(entry.tool_result, MediaCarrier::Marker, "{kind}");
+        }
+        for family in [WireFamilyId::OpenAiChat, WireFamilyId::AnthropicMessages] {
+            let profile = select_provider_media_profile(
+                family,
+                &provider("opencode-go", family, None),
+                "glm-5",
+                &muse,
+            );
+            assert_eq!(profile.profile, MediaProfileId::Conservative, "{family:?}");
+        }
+        // A provider spec's own quirk still wins over the gateway entry.
+        let pinned = provider(
+            "opencode-go",
+            WireFamilyId::OpenAiResponses,
+            Some(MediaQuirk::Meta),
+        );
+        let profile = select_provider_media_profile(
+            WireFamilyId::OpenAiResponses,
+            &pinned,
+            "muse-spark-1.3-contributor",
+            &muse,
+        );
+        assert_eq!(profile.profile, MediaProfileId::MetaResponses);
     }
 
     /// Only the follow-up user message is switched on, and only where a live check passed. A

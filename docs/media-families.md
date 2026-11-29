@@ -261,6 +261,14 @@ provider. Today's frozen quirks cannot do this alone: DeepSeek and Kimi carry id
 A provider on any family with no profile entry gets the conservative profile: a
 person's media is refused (`carrier`) and tool media renders as markers.
 
+One gateway has a narrower entry. OpenCode Go (`opencode-go`) on `openai_responses`
+takes the OpenAI Responses profile for images only: a person's image and a tool's image
+are sent natively, and every other kind renders as a marker. It was live-checked on
+29 Nov 2026 on `muse-spark-1.3-contributor`. Both images were read and the prompt
+cache held, while a request carrying a PDF failed. OpenCode Go's other families keep
+the conservative profile (`GATEWAY_CHECKED_ROUTES` in
+`crates/broca-provider/src/media_profile.rs`).
+
 At admission, Fusiform's `limit.images_per_request` overrides the table's image
 count when known. A known `limit.image_long_edge_px` replaces the table's image
 dimensions with that unconditional longest-side bound and every known

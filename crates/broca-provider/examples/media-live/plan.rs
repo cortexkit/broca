@@ -138,6 +138,22 @@ pub struct Route {
     pub project_id: Option<String>,
     #[serde(default)]
     pub aws_region: Option<String>,
+    /// OpenCode Go refuses a request without its routing session header. A synthetic id here
+    /// makes the probe send the same identity headers production derives for the route.
+    #[serde(default)]
+    pub opencode_go_session_id: Option<String>,
+    /// The probe asks for text answers with `tool_choice: none`. A route that accepts only
+    /// `auto` (OpenCode Go's Muse) names `auto` here; its prompts still ask for text.
+    #[serde(default)]
+    pub tool_choice: ProbeToolChoice,
+    /// The input kinds to check, as catalog modality names. Defaults to image, pdf, audio and
+    /// video; a narrower list isolates which kind a route refuses.
+    #[serde(default)]
+    pub modalities: Option<Vec<String>>,
+    /// Output cap per request (default 512). A reasoning model can spend 512 tokens thinking
+    /// and never write the answer the check reads.
+    #[serde(default)]
+    pub max_output_tokens: Option<u32>,
     /// Optional complete non-secret serving config, to preserve endpoint-specific quirks and
     /// identity. Its media profile is replaced only in memory with the probe candidates.
     #[serde(default)]
@@ -173,7 +189,22 @@ fn validate_routes(routes: &[Route]) -> Result<(), &'static str> {
     Ok(())
 }
 
+#[derive(Deserialize, Default, Clone, Copy, PartialEq, Eq, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeToolChoice {
+    #[default]
+    None,
+    Auto,
+}
+
 impl Route {
+    pub fn tool_choice(&self) -> broca_protocol::ToolChoice {
+        match self.tool_choice {
+            ProbeToolChoice::None => broca_protocol::ToolChoice::None,
+            ProbeToolChoice::Auto => broca_protocol::ToolChoice::Auto,
+        }
+    }
+
     pub fn is_anthropic_oauth(&self) -> bool {
         self.family == WireFamilyId::AnthropicMessages
             && self
@@ -206,8 +237,9 @@ impl Route {
                     identity: broca_provider::families::CLAUDE_CODE_IDENTITY.into(),
                 };
         }
-        frozen.max_output_tokens = 512;
-        frozen.caller_max_output_tokens = Some(512);
+        let cap = self.max_output_tokens.unwrap_or(512).clamp(1, 8192);
+        frozen.max_output_tokens = cap;
+        frozen.caller_max_output_tokens = Some(cap);
         frozen.prompt_cache_key = Some("broca-synthetic-media-live".into());
         if self.family == WireFamilyId::AnthropicMessages && frozen.cache.is_none() {
             // Use the same no-override default as production cache routing. A prompt cache
@@ -224,6 +256,9 @@ impl Route {
         if let Some(region) = &self.aws_region {
             frozen.aws_region = Some(region.clone());
         }
+        if let Some(session) = &self.opencode_go_session_id {
+            frozen.opencode_go_session_id = Some(session.clone());
+        }
         let quirk = self.quirk.or(match self.family {
             WireFamilyId::AnthropicMessages => Some(MediaQuirk::Anthropic),
             WireFamilyId::OpenAiChat
@@ -236,7 +271,11 @@ impl Route {
             self.family,
             quirk,
             &self.model,
-            InputModalities::from_value(&json!(["image", "pdf", "audio", "video"])),
+            InputModalities::from_value(&json!(self.modalities.clone().unwrap_or_else(|| [
+                "image", "pdf", "audio", "video"
+            ]
+            .map(String::from)
+            .to_vec()))),
             Some(200_000),
         );
         if profile.profile == MediaProfileId::Conservative {
@@ -279,6 +318,16 @@ impl Route {
         // production gate, and audio/video tool results on Gemini remain markers.
         profile.video.user_message = Marker;
         profile.video.tool_result = Marker;
+        if let Some(kinds) = &self.modalities {
+            if !kinds.iter().any(|kind| kind == "pdf") {
+                profile.document.user_message = Marker;
+                profile.document.tool_result = Marker;
+            }
+            if !kinds.iter().any(|kind| kind == "audio") {
+                profile.audio.user_message = Marker;
+                profile.audio.tool_result = Marker;
+            }
+        }
         frozen.media = Some(profile);
         Ok(frozen)
     }

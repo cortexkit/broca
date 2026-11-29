@@ -4466,13 +4466,8 @@ impl RunExecutor for LiveLoopExecutor {
         };
         let family = method.and_then(family_for_method).unwrap_or(catalog_family);
         Ok(Some(Box::new(
-            broca_provider::media_profile::select_model_media_profile(
-                family,
-                provider.quirks.media.or_else(|| {
-                    broca_provider::media_profile::media_quirk_for_catalog_provider(&provider.id)
-                }),
-                &model.id,
-                &model,
+            broca_provider::media_profile::select_provider_media_profile(
+                family, &provider, &model.id, &model,
             ),
         )))
     }
