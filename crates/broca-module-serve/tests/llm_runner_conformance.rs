@@ -626,6 +626,89 @@ impl Shared {
             false
         }
     }
+
+    async fn cut_when_reached(
+        &self,
+        point: &'static str,
+        state_root: &Path,
+        mut trigger: Trigger<'_>,
+        check: impl AsyncFnOnce(&str) -> Result<(), String>,
+        cut: impl FnOnce() -> bool,
+    ) -> Result<(), HarnessError> {
+        let reached = Arc::new(Notify::new());
+        let session = Arc::new(Mutex::new(None));
+        *self.armed.lock().unwrap() = Some(Armed {
+            point,
+            reached: reached.clone(),
+            session: session.clone(),
+        });
+        tokio::select! {
+            () = &mut trigger => {
+                *self.armed.lock().unwrap() = None;
+                return Err(HarnessError::new(format!(
+                    "the trigger finished without the runner reaching {point}"
+                )));
+            }
+            () = reached.notified() => {}
+        }
+        let session = session.lock().unwrap().take().expect("set when reached");
+        // A held tool can see `killed` without a wakeup. Publishing it before the log check or
+        // before Windows confirms process exit would let the live runner record the error reply.
+        let checked = check(&session).await;
+        let killed = cut();
+        if killed {
+            self.release_killed(state_root);
+        }
+        checked.map_err(HarnessError::new)?;
+        if !killed {
+            return Err(HarnessError::new("no ck-broca process was found to kill"));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn dispatch_intent_reply_stays_held_until_exit_is_confirmed() {
+    use std::future::Future;
+    use std::task::{Context, Waker};
+
+    let shared = Shared::default();
+    let root = Path::new("cut-rig");
+    let session = "dispatch-intent";
+    shared
+        .session_roots
+        .lock()
+        .unwrap()
+        .insert(session.into(), root.to_owned());
+    let reply_is_held = || {
+        std::pin::pin!(shared.until_killed(session))
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    };
+    for exit_confirmed in [false, true] {
+        let result = shared
+            .cut_when_reached(
+                points::DISPATCH_INTENT,
+                root,
+                Box::pin(async {
+                    assert!(shared.reach(points::DISPATCH_INTENT, session));
+                    std::future::pending().await
+                }),
+                async |reached| {
+                    assert_eq!(reached, session);
+                    assert!(reply_is_held(), "still held while checking the WAL");
+                    Ok(())
+                },
+                || {
+                    assert!(reply_is_held(), "still held before confirming exit");
+                    exit_confirmed
+                },
+            )
+            .await;
+        assert_eq!(result.is_ok(), exit_confirmed);
+        assert_eq!(reply_is_held(), !exit_confirmed);
+    }
 }
 
 // ---- the scripted model -------------------------------------------------------------------------
@@ -1757,6 +1840,7 @@ impl Live {
         }
         #[cfg(unix)]
         let killed = process.signal(subc_os::Signal::Kill);
+        // TerminateProcess starts termination; force_stop waits on the same handle for exit.
         #[cfg(windows)]
         let killed = process.force_stop(birth, Duration::from_secs(5));
         killed.map_err(|e| fail(e.to_string()))
@@ -2485,9 +2569,6 @@ impl Harness for BrocaSubject {
             .copied()
             .find(|known| *known == point.as_str())
             .ok_or_else(|| HarnessError::new(format!("{point} is not a declared point")))?;
-        let reached = Arc::new(Notify::new());
-        let session = Arc::new(Mutex::new(None));
-        let mut trigger = trigger;
         if name == points::TERMINAL {
             // A run's terminal is the last thing it writes, and the suite's trigger returns once
             // it reads the run as ended, which it does from that durable record.
@@ -2503,35 +2584,20 @@ impl Harness for BrocaSubject {
                 handle.kill_all();
                 return Err(HarnessError::new(problem));
             }
+            if !handle.kill_all() {
+                return Err(HarnessError::new("no ck-broca process was found to kill"));
+            }
+            self.shared.release_killed(&handle.state_root);
         } else {
-            *self.shared.armed.lock().unwrap() = Some(Armed {
-                point: name,
-                reached: reached.clone(),
-                session: session.clone(),
-            });
-            tokio::select! {
-                () = &mut trigger => {
-                    *self.shared.armed.lock().unwrap() = None;
-                    return Err(HarnessError::new(format!(
-                        "the trigger finished without the runner reaching {point}"
-                    )));
-                }
-                () = reached.notified() => {}
-            }
-            let session = session.lock().unwrap().clone().expect("set when reached");
-            // The session that reached the point is the killed rig's, whichever rig opened it.
-            self.shared.killed.lock().unwrap().insert(session.clone());
-            if let Err(problem) = self.holds_point(&handle, &session, name).await {
-                handle.kill_all();
-                self.shared.release_killed(&handle.state_root);
-                return Err(HarnessError::new(problem));
-            }
-        }
-        let killed = handle.kill_all();
-        self.shared.release_killed(&handle.state_root);
-        drop(handle);
-        if !killed {
-            return Err(HarnessError::new("no ck-broca process was found to kill"));
+            self.shared
+                .cut_when_reached(
+                    name,
+                    &handle.state_root,
+                    trigger,
+                    async |session| self.holds_point(&handle, session, name).await,
+                    || handle.stop(true),
+                )
+                .await?;
         }
         Ok(KillReport {
             point: point.clone(),

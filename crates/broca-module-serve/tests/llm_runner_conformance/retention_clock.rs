@@ -13,6 +13,31 @@ fn wall_ms() -> u64 {
         .as_millis() as u64
 }
 
+#[cfg(windows)]
+async fn replace_clock_with_retry(
+    mut rename: impl FnMut() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    // The daemon opens test-clock with std's default delete sharing, but Windows can still
+    // refuse a replacement while a handle is open. Retry only the atomic rename, so each
+    // reader sees a complete control file even when replacement has to wait for a handle.
+    const ACCESS_DENIED: i32 = 5;
+    const SHARING_VIOLATION: i32 = 32;
+    for _ in 0..10 {
+        match rename() {
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(ACCESS_DENIED | SHARING_VIOLATION)
+                ) =>
+            {
+                sleep(Duration::from_millis(10)).await;
+            }
+            result => return result,
+        }
+    }
+    rename()
+}
+
 /// How many lines across the daemon's log files under `logs` contain `text`.
 fn log_count(logs: &Path, text: &str) -> usize {
     std::fs::read_dir(logs)
@@ -93,8 +118,18 @@ impl BrocaSubject {
                     &temp,
                     json!({"now_ms":target,"offset_ms":pulse}).to_string(),
                 )
-                .and_then(|()| std::fs::rename(&temp, state.join("test-clock")))
-                .map_err(|error| HarnessError::new(error.to_string()))?;
+                .map_err(|error| {
+                    HarnessError::new(format!("writing {}: {error}", temp.display()))
+                })?;
+                let clock = state.join("test-clock");
+                let rename = || std::fs::rename(&temp, &clock);
+                #[cfg(windows)]
+                let replaced = replace_clock_with_retry(rename).await;
+                #[cfg(not(windows))]
+                let replaced = rename();
+                replaced.map_err(|error| {
+                    HarnessError::new(format!("replacing {}: {error}", clock.display()))
+                })?;
                 // Toggling the clock control's offset_ms wakes another deletion pass after
                 // an expiring actor releases its lease. now_ms fixes the daemon's actual time
                 // at the requested target, so these notifications do not advance it further.
@@ -223,6 +258,38 @@ fn head_rename_waits_until_the_windows_cut_barrier_is_released() {
     drop(barrier);
     std::fs::rename(&head, &deleting).unwrap();
     assert_eq!(std::fs::read(&deleting).unwrap(), b"session head");
+    broca_test_support::remove_rig_dir(root);
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn clock_replacement_retries_after_a_conflicting_reader_closes() {
+    let root = broca_test_support::scratch_root().join("clock-rename-contention");
+    std::fs::create_dir(&root).unwrap();
+    let clock = root.join("test-clock");
+    let temp = root.join("test-clock.tmp");
+    let old = br#"{"now_ms":100}"#;
+    let new = br#"{"now_ms":200}"#;
+    std::fs::write(&clock, old).unwrap();
+    std::fs::write(&temp, new).unwrap();
+
+    let mut reader = Some(block_head_rename(&clock).unwrap());
+    let mut attempts = 0;
+    replace_clock_with_retry(|| {
+        attempts += 1;
+        let result = std::fs::rename(&temp, &clock);
+        if let Some(reader) = reader.take() {
+            assert!(result.is_err(), "the held reader denies replacement");
+            assert_eq!(std::fs::read(&clock).unwrap(), old);
+            drop(reader);
+        }
+        result
+    })
+    .await
+    .unwrap();
+    assert_eq!(attempts, 2);
+    assert_eq!(std::fs::read(&clock).unwrap(), new);
+    assert!(!temp.exists());
     broca_test_support::remove_rig_dir(root);
 }
 
