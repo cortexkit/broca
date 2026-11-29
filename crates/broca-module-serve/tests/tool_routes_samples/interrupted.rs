@@ -14,7 +14,7 @@ async fn tool_routes_interrupted_reader_clears_attribution() {
     read_interrupted_successor().await;
 }
 
-pub(super) async fn read_interrupted_successor() -> [Vec<u8>; 3] {
+pub(super) async fn read_interrupted_successor() -> [Vec<u8>; 4] {
     broca_protocol::serve_tool_routes_for_test();
     let mut rig = Rig::start("routes-interrupted-samples").await;
     let transport = Arc::new(FedFixture::default());
@@ -25,7 +25,8 @@ pub(super) async fn read_interrupted_successor() -> [Vec<u8>; 3] {
         call("held-for-sample", "read", args.clone()),
         call("unsent-successor", "read", args),
     ])]);
-    let run = send_with_catalog(&mut rig, plan(true), true, Catalog { sequential: true }).await;
+    let plan = entries_samples::compacting_plan(&rig);
+    let run = send_with_catalog(&mut rig, plan, true, Catalog { sequential: true }).await;
     let parked = rig.wait_for_finished(1).await;
     assert!(parked.iter().any(|record| matches!(record, Record::ToolHeld(held) if held.sequential && held.module == REMOTE)));
     assert!(parked
@@ -105,6 +106,13 @@ pub(super) async fn read_interrupted_successor() -> [Vec<u8>; 3] {
     assert!(successor.get("dispatched_to").is_none());
     assert!(successor.get("tool_route").is_none());
     let terminal = serde_json::to_vec(terminal).unwrap();
+    let entries = entries_samples::read_entries(
+        &mut rig,
+        "unsent-successor",
+        "error",
+        "tool not run: the run was interrupted before this call was dispatched",
+    )
+    .await;
     rig.finish().await;
-    [read.body.to_vec(), calls.body.to_vec(), terminal]
+    [read.body.to_vec(), calls.body.to_vec(), terminal, entries]
 }

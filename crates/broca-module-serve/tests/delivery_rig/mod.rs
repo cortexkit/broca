@@ -654,6 +654,9 @@ impl RunExecutor for CoreExec {
             ..
         } = job;
         control.hook_plane = self.hook_plane();
+        if control.new_log_compaction_plan_version.is_some() {
+            control.admitted_context_limit = control.admitted_context_limit.or(req.context_limit);
+        }
         if matches!(mode, StoreRunMode::Fresh) {
             self.script.run_caches.lock().unwrap().push(RunCache {
                 cache: req.cache.clone(),

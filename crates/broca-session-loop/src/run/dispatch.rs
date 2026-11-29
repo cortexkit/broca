@@ -83,8 +83,8 @@ pub(crate) struct Known {
     /// The provider held it while its batch ran one call at a time (`ToolHeld::sequential`), so
     /// the calls after it wait for its result.
     pub held_sequential: bool,
-    /// The input its intent recorded, when an approval policy narrowed it; sent instead of the
-    /// model's.
+    /// The input its intent recorded when a hook, an approval or a routing selection changed the
+    /// model's call; sent instead of the model's.
     pub args: Option<serde_json::Value>,
 }
 

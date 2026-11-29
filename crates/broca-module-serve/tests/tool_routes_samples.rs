@@ -3,6 +3,8 @@
 //! Serve-path checks and reader samples for routed tool calls.
 
 mod delivery_rig;
+#[path = "tool_routes_samples/entries.rs"]
+mod entries_samples;
 #[path = "tool_routes_samples/interrupted.rs"]
 mod interrupted_samples;
 
@@ -154,6 +156,16 @@ impl ToolPlane for FedFixture {
             call.input.parse(),
         ));
         match call.tool_call_id.0.as_str() {
+            entries_samples::ANSWERED_ERROR => DispatchResult::Completed(ToolResult {
+                tool_call_id: call.tool_call_id.clone(),
+                output: entries_samples::answered_error(),
+                is_error: true,
+            }),
+            entries_samples::PARTS => DispatchResult::Completed(ToolResult {
+                tool_call_id: call.tool_call_id.clone(),
+                output: entries_samples::parts(),
+                is_error: false,
+            }),
             "never" => DispatchResult::NotSent {
                 reason: "fed_peer_away".into(),
             },
@@ -250,6 +262,12 @@ async fn send_with_catalog(rig: &mut Rig, plan: Value, resume: bool, catalog: Ca
         "model":{"provider":"fake","model":"fake"}});
     if resume {
         params["on_restart"] = json!("resume");
+    }
+    if params["plan"]
+        .get("compaction_item")
+        .is_some_and(|item| !item.is_null())
+    {
+        params["context_limit"] = json!(200_000);
     }
     let reply = rig
         .request(7, json!({"method":"session.send","params":params}))
@@ -410,8 +428,12 @@ async fn tool_routes_serve_reads_keep_the_transcript_and_stripped_intents() {
     assert_eq!(find("maybe")["dispatched_to"], REMOTE);
     if std::env::var_os("BROCA_CAPTURE_TOOL_ROUTES").is_some() {
         let terminal = serde_json::to_vec(unsent).unwrap();
-        let [interrupted_read, interrupted_calls, interrupted_terminal] =
+        let [interrupted_read, interrupted_calls, interrupted_terminal, interrupted_entries] =
             interrupted_samples::read_interrupted_successor().await;
+        let [parts_read, parts_calls, parts_entries] =
+            entries_samples::read_answer(entries_samples::PARTS).await;
+        let [error_read, error_calls, error_entries] =
+            entries_samples::read_answer(entries_samples::ANSWERED_ERROR).await;
         write_samples(&[
             ("session_read.reply.json", &read.body),
             ("run_tool_calls.reply.json", &tool_calls.body),
@@ -422,6 +444,13 @@ async fn tool_routes_serve_reads_keep_the_transcript_and_stripped_intents() {
                 "interrupted_tool_outcome.record.json",
                 &interrupted_terminal,
             ),
+            ("entries_parts.json", &parts_entries),
+            ("entries_answered_error.json", &error_entries),
+            ("entries_interrupted.json", &interrupted_entries),
+            ("session_read_parts.reply.json", &parts_read),
+            ("run_tool_calls_parts.reply.json", &parts_calls),
+            ("session_read_answered_error.reply.json", &error_read),
+            ("run_tool_calls_answered_error.reply.json", &error_calls),
         ]);
     }
     rig.finish().await;
