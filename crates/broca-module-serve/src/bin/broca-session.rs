@@ -1533,7 +1533,14 @@ fn memory_table(report: &broca_module_serve::wire::MemoryReport) -> String {
     for (name, cache) in [
         ("closed-session views", &report.closed_session_views),
         ("settled runs", &report.settled_runs),
-    ] {
+    ]
+    .into_iter()
+    .chain(
+        report
+            .media_indices
+            .iter()
+            .map(|cache| ("session media indexes", cache)),
+    ) {
         out.push_str(&format!(
             "{:<22} {:>7} {:>12} {:>14} {:>12} {:>8} {:>9}\n",
             name,
@@ -1559,6 +1566,13 @@ fn memory_table(report: &broca_module_serve::wire::MemoryReport) -> String {
     if let Some(hits) = views.hits {
         out.push_str(&format!(
             "closed-session view reads served without a load since start: {hits}\n"
+        ));
+    }
+    if let Some(media) = &report.media_indices {
+        out.push_str(&format!(
+            "session media index scans since start: {}; cache hits: {}\n",
+            media.loads.unwrap_or(0),
+            media.hits.unwrap_or(0),
         ));
     }
     out

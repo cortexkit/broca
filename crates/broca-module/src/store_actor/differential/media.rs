@@ -21,6 +21,8 @@ use crate::executor::{RunExecutor, RunKind, StoreRunEnd, StoreRunJob};
 use crate::registry::LineageRegistry;
 use crate::serve::ServeHandler;
 
+mod album;
+
 cipher_tests!(
     uploads_and_media_reads_answer_alike,
     a_store_sessions_media_survives_a_restart_and_stays_its_own,

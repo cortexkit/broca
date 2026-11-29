@@ -1390,7 +1390,7 @@ mod media;
 use media::OpenLogIndex;
 pub use media::{
     message_media, record_objects, sent_messages, stored_media, MediaError, MediaObjects,
-    NamedMedium, NewMedia,
+    NamedMediaIndex, NamedMedium, NewMedia,
 };
 mod import;
 pub use import::{is_broca_id_form, NewInputMedia, PreparedImport, MAX_BATCH_RECORDS};

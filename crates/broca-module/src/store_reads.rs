@@ -34,6 +34,8 @@ use broca_session_store::session::{Position, Session, SessionView, StoredEntry};
 use crate::serve::ServeError;
 use crate::store_status::SettledRuns;
 
+pub(crate) mod media_index;
+
 /// A read of a session kept in the session store.
 #[derive(Debug, Clone)]
 pub enum StoreReadRequest {
@@ -372,7 +374,7 @@ pub async fn execute<B: SessionBackend>(
     ctx: &ReadContext<'_>,
     request: &StoreReadRequest,
 ) -> StoreReadReply {
-    execute_with_actor(session, ctx, request, None).await
+    execute_with_actor(session, ctx, request, None, true).await
 }
 
 pub(crate) async fn execute_head<B: SessionBackend>(
@@ -418,6 +420,7 @@ async fn execute_with_actor<B: SessionBackend>(
     ctx: &ReadContext<'_>,
     request: &StoreReadRequest,
     compaction: Option<&broca_core::compaction_v2::session::Session>,
+    from_store: bool,
 ) -> StoreReadReply {
     let reader = ctx.reader();
     match request {
@@ -504,7 +507,7 @@ async fn execute_with_actor<B: SessionBackend>(
             crate::store_entries::history_head_of(session, mid.as_deref()).await,
         ),
         StoreReadRequest::Media { sha256 } => {
-            StoreReadReply::Media(stored_media(session, sha256, ctx.settled).await)
+            StoreReadReply::Media(stored_media(session, sha256, ctx.settled, from_store).await)
         }
         StoreReadRequest::TagLocation(tag) => StoreReadReply::TagLocation(
             crate::store_output_refs::tag_location(session, ctx.parts, *tag)
@@ -567,6 +570,7 @@ async fn stored_media<B: SessionBackend>(
     session: &Session<B>,
     sha256: &str,
     settled: Option<(&SettledRuns, &str)>,
+    from_store: bool,
 ) -> Result<Option<StoredMedia>, ServeError> {
     let key = settled.map(|(_, addr)| {
         (
@@ -584,14 +588,20 @@ async fn stored_media<B: SessionBackend>(
         found => {
             let medium = match found {
                 Some((medium, None)) => medium,
-                _ => match session
-                    .named_media(sha256)
-                    .await
-                    .map_err(crate::store_read::read_failed)?
-                {
-                    Some(medium) => medium,
-                    None => return Ok(None),
-                },
+                _ => {
+                    // An actor tries its own memory first; only a read delegated to storage
+                    // starts or waits for a shared scan of the stored records.
+                    let found = match settled.filter(|_| from_store) {
+                        Some((settled, addr)) => {
+                            settled.media_indices.get(addr, session, sha256).await
+                        }
+                        None => session.named_media(sha256).await,
+                    };
+                    match found.map_err(crate::store_read::read_failed)? {
+                        Some(medium) => medium,
+                        None => return Ok(None),
+                    }
+                }
             };
             let bytes = session
                 .named_media_bytes(&medium)
@@ -664,7 +674,7 @@ pub async fn answer_in_memory<B: SessionBackend>(
     let memory = session.in_memory();
     // From memory only, a read never waits: a read that would have waited on storage refused
     // instead, and is answered from storage by the caller.
-    let reply = execute_with_actor(session, ctx, request, compaction).now_or_never();
+    let reply = execute_with_actor(session, ctx, request, compaction, false).now_or_never();
     let needs_storage = memory.refused();
     let refused_at = memory.refused_at();
     drop(memory);

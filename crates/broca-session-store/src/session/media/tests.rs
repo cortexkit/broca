@@ -23,6 +23,7 @@ cipher_tests!(
     a_seal_keeps_the_windows_media_and_forgets_media_it_moved_out,
     a_revert_forgets_the_abandoned_branchs_media,
     a_named_medium_is_found_by_digest_in_sealed_history_and_the_open_log,
+    a_named_medium_read_still_checks_later_sealed_blocks,
     a_sends_media_are_stored_under_its_record_and_its_copies_point_at_them,
     a_sends_media_that_dont_match_are_refused_before_anything_is_written,
     a_crash_while_storing_a_sends_media_never_leaves_a_record_without_its_bytes,
@@ -496,7 +497,23 @@ fn a_named_medium_is_found_by_digest_in_sealed_history_and_the_open_log(cipher: 
         let mut session = Session::create(&backend, addr(), triple(), &deployment(cipher), false)
             .await
             .unwrap();
+        session
+            .append(&[queued("unstored-a", &[a])], true)
+            .await
+            .unwrap();
         photo_run(&mut session, "r0", 1, &[a]).await;
+        let Record::QueuedSend(mut later) = queued("also-stored-a", &[a]) else {
+            unreachable!()
+        };
+        let ContentBlock::Media(reference) = &mut later.input[0].content[1] else {
+            unreachable!()
+        };
+        reference.width = Some(2);
+        // The sealed ledger is visited first, but its later stored reference must not win.
+        session
+            .append_input_media(&[Record::QueuedSend(later)], blocks(0, 0, &[a]), true)
+            .await
+            .unwrap();
         let cut = session.next_seq() + 1;
         photo_run(&mut session, "r1", 5, &[b]).await;
         session.seal(Some(cut), 0).await.unwrap();
@@ -556,6 +573,69 @@ fn a_named_medium_is_found_by_digest_in_sealed_history_and_the_open_log(cipher: 
                 .unwrap(),
             None
         );
+        let index = session.named_media_index().await.unwrap();
+        for bytes in [a, b, c, b"never named"] {
+            let digest = image(bytes).sha256;
+            assert_eq!(
+                index.get(&digest).cloned(),
+                session.named_media(&digest).await.unwrap()
+            );
+        }
+    });
+}
+
+fn a_named_medium_read_still_checks_later_sealed_blocks(cipher: Cipher) {
+    let backend = MemoryBackend::default();
+    block_on(async {
+        let mut session = Session::create(&backend, addr(), triple(), &deployment(cipher), false)
+            .await
+            .unwrap();
+        let bytes = b"image in an earlier block";
+        photo_run(&mut session, "r0", 1, &[bytes]).await;
+        let later = "x".repeat(2 * crate::segment::BLOCK_TARGET);
+        let mid = session.message_id(2);
+        session
+            .append(
+                &[
+                    start("r1", "send-r1"),
+                    input("r1", &later),
+                    facts(5, mid),
+                    end("r1"),
+                ],
+                true,
+            )
+            .await
+            .unwrap();
+        let cut = session.next_seq() + 1;
+        photo_run(&mut session, "r2", 6, &[]).await;
+        let sealed = session.seal(Some(cut), 0).await.unwrap();
+        let object = format!("{}/t", hex(&sealed.change.0));
+        let key = session.key.frame_key();
+        let layout = crate::session::stored::read_layout(&backend, &addr(), &object, &key)
+            .await
+            .unwrap()
+            .unwrap();
+        let position = layout.index.blocks.len() - 1;
+        assert!(position > 0);
+        let (at, len) = layout.block_span(position).unwrap();
+        let mut segment = backend.get_object(&addr(), &object).await.unwrap().unwrap();
+        segment[(at + len - 1) as usize] ^= 1;
+        backend.set_object(&addr(), &object, segment);
+
+        let digest = image(bytes).sha256;
+        use crate::segment::SegmentError::Authentication;
+        assert!(matches!(
+            session.records_from(0).await,
+            Err(SessionError::Segment(Authentication))
+        ));
+        assert!(matches!(
+            session.named_media(&digest).await,
+            Err(SessionError::Segment(Authentication))
+        ));
+        assert!(matches!(
+            session.named_media_index().await,
+            Err(SessionError::Segment(Authentication))
+        ));
     });
 }
 

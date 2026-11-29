@@ -34,6 +34,9 @@ pub struct MemoryReport {
     /// Read-only loads of sessions no actor holds (each a session's open log and the folds built
     /// from it), kept so the next read of the same session needn't load it again.
     pub closed_session_views: MemoryCache,
+    /// The metadata-only media indexes built on demand by stored session media reads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_indices: Option<MemoryCache>,
     /// Facts of runs that finished, kept for status reads.
     pub settled_runs: MemoryCache,
     /// Each setup-part store's held bytes and how often it read the disk since broca started:
@@ -263,18 +266,19 @@ pub struct MemoryCache {
     /// closed loads it again. Absent for other caches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub views_over_cap: Option<u64>,
-    /// For the closed-session view cache: views loaded from storage since broca started, and
-    /// their walked bytes. Absent for other caches.
+    /// Views loaded from storage or media index scans started, since broca started. Absent for
+    /// other caches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loads: Option<u64>,
+    /// The walked bytes of views loaded from storage since broca started. Absent for other caches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loaded_bytes: Option<u64>,
     /// Of those loads, the ones that replaced a kept view of the same session because the
     /// session was written since that view loaded. Absent for other caches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reloads: Option<u64>,
-    /// For the closed-session view cache: reads served a kept view, or a load another read had
-    /// already started, instead of loading one. Absent for other caches.
+    /// Reads that found a kept view or media index, or joined an in-flight load of one of them.
+    /// Absent for other caches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hits: Option<u64>,
     /// For the closed-session view cache: the same counts by the read or check that loaded each

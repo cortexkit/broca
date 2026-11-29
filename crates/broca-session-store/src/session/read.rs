@@ -33,6 +33,7 @@ use crate::segment::SegmentLayout;
 use super::{Session, SessionError};
 
 mod range;
+mod visit;
 use range::SealedRange;
 
 /// One message as `session.entries` reads it. A window entry shares its message and facts with
@@ -1269,55 +1270,11 @@ impl<B: SessionBackend> Session<B> {
         first: u64,
         last: u64,
     ) -> Result<BTreeMap<u64, Record>, SessionError> {
-        let key = self.key.frame_key();
-        let pages = Pages {
-            backend: &self.backend,
-            addr: &self.addr,
-            session: self.head.session_id,
-            key: &key,
-            fanout: crate::directory::FANOUT,
-        };
         let mut records = BTreeMap::new();
-        for dir in [&self.head.ledger_dir, &self.head.transcript_dir] {
-            if dir.as_ref().is_none_or(|root| root.last_seq < first) {
-                continue;
-            }
-            for entry in pages
-                .entries_between(dir.as_ref(), first, last)
-                .await
-                .map_err(SessionError::Directory)?
-            {
-                let layout = self
-                    .sealed_layout(&entry.object, &key)
-                    .await?
-                    .ok_or_else(|| {
-                        SessionError::Fold(format!(
-                            "the directory names a missing segment {}",
-                            entry.object
-                        ))
-                    })?;
-                let blocks = &layout.index.blocks;
-                for position in 0..blocks.len() {
-                    // A block whose successor starts at or before `first` ends before it, and a
-                    // block that starts after `last` holds nothing in the range.
-                    if blocks
-                        .get(position + 1)
-                        .is_some_and(|next| next.first_seq <= first)
-                        || blocks[position].first_seq > last
-                    {
-                        continue;
-                    }
-                    for (seq, record) in self
-                        .sealed_block(&entry.object, &layout, position, &key)
-                        .await?
-                    {
-                        if (first..=last).contains(&seq) && entry.keeps(seq) {
-                            records.insert(seq, record);
-                        }
-                    }
-                }
-            }
-        }
+        self.visit_sealed(first, last, |seq, record| {
+            records.insert(seq, record);
+        })
+        .await?;
         Ok(records)
     }
 

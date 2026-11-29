@@ -112,6 +112,7 @@ pub fn assemble(
         largest,
         setup_parts,
         closed_session_views,
+        media_indices: None,
         settled_runs,
         setup_stores: Vec::new(),
         kept_heads: None,
@@ -145,10 +146,11 @@ impl crate::LineageRegistry {
                 Some(MemoryAnswer::Closing) | None => unanswered += 1,
             }
         }
-        let (views, settled, setup_stores, kept_heads) = match self.store_runtime() {
+        let (views, settled, media_indices, setup_stores, kept_heads) = match self.store_runtime() {
             Some(store) => (
                 store.views().memory(|view| view.held_bytes().total()),
                 store.settled_runs().memory(),
+                Some(store.settled_runs().media_indices.memory()),
                 store.setup_store_usage(),
                 Some(broca_wire::KeptHeadCounts {
                     authorization: Some(store.authorization().memory()),
@@ -160,6 +162,7 @@ impl crate::LineageRegistry {
             None => Default::default(),
         };
         let mut report = assemble(answers, unanswered, views, settled);
+        report.media_indices = media_indices;
         report.setup_stores = setup_stores;
         report.kept_heads = kept_heads;
         report.parked_subscribers = self.parked_subscriber_counts();

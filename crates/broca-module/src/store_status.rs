@@ -153,6 +153,7 @@ pub struct SettledRuns {
     inner: Mutex<SettledInner>,
     admissions: Mutex<KeptAdmissions>,
     media: Mutex<KeptMedia>,
+    pub(crate) media_indices: crate::store_reads::media_index::MediaIndices,
     capacity: usize,
     max_bytes: usize,
 }
@@ -299,6 +300,7 @@ impl SettledRuns {
             inner: Mutex::new(SettledInner::default()),
             admissions: Mutex::new(KeptAdmissions::default()),
             media: Mutex::new(KeptMedia::default()),
+            media_indices: Default::default(),
             capacity: capacity.max(1),
             max_bytes,
         }

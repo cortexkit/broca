@@ -19,7 +19,7 @@ use crate::frame::{FrameHeader, FrameKey, FrameRead, FrameStream};
 use crate::head::Head;
 use crate::idindex::{self, IdKind, IndexPages, IndexRoot};
 use crate::keys::DataKey;
-use crate::log::{LogReader, ReadLog};
+use crate::log::{LogReader, ReadBatch, ReadLog};
 use crate::record::{Record, RunStart, Stream};
 use crate::segment::{SegmentLayout, FOOTER, OPEN_PREFIX};
 
@@ -106,6 +106,29 @@ impl<B: SessionBackend> Place<'_, B> {
     /// them, so a log that no longer reads clean means something else wrote it, and the read
     /// refuses.
     pub(super) async fn open_log(&self) -> Result<ReadLog, SessionError> {
+        let mut records = Vec::new();
+        let mut batches = Vec::new();
+        let mut batch_starts = Vec::new();
+        let mut read = self
+            .visit_open_batches(|batch| {
+                let start = records.len();
+                records.extend(batch.records);
+                batches.push(start..records.len());
+                batch_starts.push(batch.at);
+            })
+            .await?;
+        read.records = records;
+        read.batches = batches;
+        read.batch_starts = batch_starts;
+        Ok(read)
+    }
+
+    /// Visits complete batches without collecting their records. Keep the encoded log for the
+    /// damage analyser, which may have to look past the first damaged frame to classify it.
+    pub(super) async fn visit_open_batches(
+        &self,
+        mut visit: impl FnMut(ReadBatch),
+    ) -> Result<ReadLog, SessionError> {
         let open =
             self.head
                 .open_log
@@ -116,9 +139,15 @@ impl<B: SessionBackend> Place<'_, B> {
         let end = self.backend.log_end(self.addr, self.log).await?;
         let bytes = self.backend.read_log(self.addr, self.log, 0..end).await?;
         let bind = log_bind(&self.head.session_id, self.log);
-        match crate::damage::analyse(
+        let key = self.key.frame_key();
+        let mut reader = LogReader::new(&bytes, &key, &bind, open.synced_len, chain_base);
+        while let Some(batch) = reader.next_batch()? {
+            visit(batch);
+        }
+        match crate::damage::verdict(
+            reader.finish(),
             &bytes,
-            &self.key.frame_key(),
+            &key,
             &bind,
             open.synced_len,
             chain_base,

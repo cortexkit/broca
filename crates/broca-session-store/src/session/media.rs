@@ -10,7 +10,7 @@
 //! created on the abandoned one. The copy that places a queued send's or a steer's message points
 //! at the object its accepting record stored.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use broca_protocol::content::{MediaRef, ToolOutput, ToolOutputPart, ToolResult};
 use sha2::{Digest as _, Sha256};
@@ -238,6 +238,37 @@ impl NamedMedium {
     }
 }
 
+/// The preferred naming record for each digest, with no media bytes.
+#[derive(Default)]
+pub struct NamedMediaIndex(HashMap<String, (u64, NamedMedium)>);
+
+impl NamedMediaIndex {
+    pub fn get(&self, sha256: &str) -> Option<&NamedMedium> {
+        self.0.get(sha256).map(|(_, medium)| medium)
+    }
+
+    /// An estimate of the table's heap size, including spare buckets and strings.
+    pub fn estimated_bytes(&self) -> usize {
+        self.0.capacity() * (std::mem::size_of::<(String, (u64, NamedMedium))>() + 1)
+            + self
+                .0
+                .iter()
+                .map(|(digest, (_, medium))| {
+                    digest.capacity()
+                        + medium.reference.sha256.capacity()
+                        + medium.reference.mime.capacity()
+                })
+                .sum::<usize>()
+    }
+}
+
+/// Prefer a stored medium to an unstored one. Within each group choose the earliest naming
+/// record by seq, not visitation order: ledger and transcript records can interleave. Keep the
+/// first reference within a record when several have the same digest and storage status.
+fn prefer(seq: u64, stored: Option<StoredAt>, old: &(u64, NamedMedium)) -> bool {
+    (stored.is_none(), seq) < (old.1.stored.is_none(), old.0)
+}
+
 /// The media parts of a tool result, with their positions in its parts.
 fn media_parts(result: &ToolResult) -> impl Iterator<Item = (u32, &MediaRef)> {
     let parts: &[ToolOutputPart] = match &result.output {
@@ -257,29 +288,29 @@ fn media_parts(result: &ToolResult) -> impl Iterator<Item = (u32, &MediaRef)> {
 /// named by.
 type StoredAt = (crate::codec::Id128, crate::codec::Id128, u64);
 
-/// Every place the input message `message` names the medium with digest `sha256`, each with
-/// where `stored` says the bytes at that content block (and tool result part) are.
+/// Every selected medium of `message`, with where `stored` says the bytes at that content block
+/// (and tool result part) are.
 fn named_in_message(
     message: &broca_protocol::content::Message,
-    sha256: &str,
+    sha256: Option<&str>,
     stored: impl Fn(u32, Option<u32>) -> Option<StoredAt>,
-    named: &mut Vec<NamedMedium>,
+    visit: &mut impl FnMut(&MediaRef, Option<StoredAt>),
 ) {
     for (block, part, media) in message_media(message) {
-        if media.sha256 == sha256 {
-            named.push(NamedMedium {
-                reference: media.clone(),
-                stored: stored(block, part),
-            });
+        if sha256.is_none_or(|digest| media.sha256 == digest) {
+            visit(media, stored(block, part));
         }
     }
 }
 
-/// Every place `record` names the medium with digest `sha256`, each with where the record stored
-/// its bytes, if it did: an input message, a queued send's or a steer's messages, or a tool
+/// Every medium `record` names (optionally filtered by digest), each with where the record
+/// stored its bytes, if it did: an input message, a queued send's or a steer's messages, or a tool
 /// result.
-fn named_in(record: &Record, sha256: &str) -> Vec<NamedMedium> {
-    let mut named = Vec::new();
+fn visit_named_in(
+    record: &Record,
+    sha256: Option<&str>,
+    mut visit: impl FnMut(&MediaRef, Option<StoredAt>),
+) {
     match record {
         Record::Input(input) => {
             let stored = |block, part| {
@@ -289,19 +320,18 @@ fn named_in(record: &Record, sha256: &str) -> Vec<NamedMedium> {
                     .find(|object| object.block == block && object.part == part)
                     .map(|object| (object.log, object.generation, object.seq))
             };
-            named_in_message(&input.message, sha256, stored, &mut named);
+            named_in_message(&input.message, sha256, stored, &mut visit);
         }
         Record::ToolReply(reply) => {
-            for (part, media) in media_parts(&reply.result).filter(|(_, m)| m.sha256 == sha256) {
+            for (part, media) in media_parts(&reply.result)
+                .filter(|(_, m)| sha256.is_none_or(|digest| m.sha256 == digest))
+            {
                 let stored = reply
                     .media
                     .iter()
                     .find(|object| object.part == part)
                     .map(|object| (object.log, object.generation, object.seq));
-                named.push(NamedMedium {
-                    reference: media.clone(),
-                    stored,
-                });
+                visit(media, stored);
             }
         }
         _ => {
@@ -317,12 +347,11 @@ fn named_in(record: &Record, sha256: &str) -> Vec<NamedMedium> {
                             })
                             .map(|object| (object.log, object.generation, object.seq))
                     };
-                    named_in_message(message, sha256, stored, &mut named);
+                    named_in_message(message, sha256, stored, &mut visit);
                 }
             }
         }
     }
-    named
 }
 
 pub(crate) fn matches(media: &MediaRef, bytes: &[u8]) -> bool {
@@ -691,16 +720,50 @@ impl<B: SessionBackend> Session<B> {
     /// medium's bytes is preferred; when none did, the first record naming the digest is
     /// returned, with no bytes to read. `None` when no record names the digest.
     pub async fn named_media(&self, sha256: &str) -> Result<Option<NamedMedium>, SessionError> {
-        let mut unstored = None;
-        for (_, record) in self.records_from(0).await? {
-            for medium in named_in(&record, sha256) {
-                if medium.stored.is_some() {
-                    return Ok(Some(medium));
+        let mut found = None;
+        self.visit_records(|seq, record| {
+            visit_named_in(record, Some(sha256), |reference, stored| {
+                if found.as_ref().is_none_or(|old| prefer(seq, stored, old)) {
+                    found = Some((
+                        seq,
+                        NamedMedium {
+                            reference: reference.clone(),
+                            stored,
+                        },
+                    ));
                 }
-                unstored.get_or_insert(medium);
-            }
-        }
-        Ok(unstored)
+            });
+        })
+        .await?;
+        Ok(found.map(|(_, medium)| medium))
+    }
+
+    /// Finds every medium named by this session, selecting each one as [`Self::named_media`]
+    /// would. Reads no media objects.
+    pub async fn named_media_index(&self) -> Result<NamedMediaIndex, SessionError> {
+        let mut index = NamedMediaIndex::default();
+        self.visit_records(|seq, record| {
+            visit_named_in(record, None, |reference, stored| {
+                let picked = || {
+                    (
+                        seq,
+                        NamedMedium {
+                            reference: reference.clone(),
+                            stored,
+                        },
+                    )
+                };
+                match index.0.get_mut(&reference.sha256) {
+                    Some(old) if prefer(seq, stored, old) => *old = picked(),
+                    Some(_) => {}
+                    None => {
+                        index.0.insert(reference.sha256.clone(), picked());
+                    }
+                }
+            });
+        })
+        .await?;
+        Ok(index)
     }
 
     /// The bytes of `medium`, checked against its reference: `Missing` when no record stored
