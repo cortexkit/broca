@@ -120,7 +120,7 @@ compile_error!("test-attachments is a non-shipping feature");
 pub const FORK_ANSWER_SERVED: bool = true;
 
 /// Whether admission accepts new plans with per-tool-item routing.
-pub const TOOL_ROUTES_SERVED: bool = false;
+pub const TOOL_ROUTES_SERVED: bool = true;
 
 #[cfg(all(debug_assertions, feature = "test-tool-routes"))]
 static TEST_TOOL_ROUTES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

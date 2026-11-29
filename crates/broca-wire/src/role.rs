@@ -1590,7 +1590,7 @@ mod pinned_reply_bytes {
         assert_golden(
             broca_role_describe("0.0.0-reader-golden"),
             "role_describe_reader.json",
-            "b8837faa9cec14be5c7450384199b2c98a67f4b8d789674646a3e0a0b7c6feab",
+            "9fd482425812038314c4e4bd4112ba9633a589a83e891b20a0573c2fb56c2411",
         );
     }
 
@@ -1790,7 +1790,7 @@ mod pinned_reply_bytes {
     const SEND_REPLY_PENDING_SHA256: &str =
         "64757351eb175035f70b80cb349f0ecc17f83549bd912d17a739a5351f628772";
     const ROLE_DESCRIBE_SHA256: &str =
-        "8116756bce0255c2cd8bc8f73af3c0d578fe22ef531bd71efbcba81c4ace11b8";
+        "224e296110ecbaa2665c800d200df4d339fd82a15aa94c0ce735fa5a7b34ef98";
     const RUN_TOOL_CALLS_PAGE_SHA256: &str =
         "6978763bd48c30edffbf61a4b4a0966d7efdfc146b94023f4a36cca4bda0881d";
     const DELIVERED_STEP_SHA256: &str =
