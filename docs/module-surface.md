@@ -265,6 +265,9 @@ and `anthropic-platform` account provider ids. OpenCode routes are not placed on
 Broca reads the loaded catalog and its own vault listing for this answer. If it cannot give a
 harness's complete list yet, it omits that harness rather than claiming it serves nothing.
 Routing uses the lists, usable vault logins and the catalog's model login facts to place routes.
+An unresolved URL template in a catalog row excludes that model from its direct provider's
+list. A login or gateway that supplies a separate endpoint can still serve the model. Discovery
+does not consider local operator URL overrides; admission checks the URL it actually selects.
 Other describe calls advertise the `serves` capability but do not return the lists.
 
 This is a clean cut: deploy this build with routing 0.8.0 and the corresponding Agent Runner

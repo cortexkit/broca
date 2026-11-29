@@ -120,6 +120,12 @@ pub fn admission_refusal(error: &ServeError) -> Option<AdmissionRefusal> {
             "tool_alias_invalid",
             Some(json!({"tool": refusal.tool, "class": "permanent"})),
         ),
+        ServeError::ProviderUrlUnresolved(refusal) => (
+            broca_core::run::ProviderUrlUnresolved::CODE,
+            Some(json!({
+                "class": "permanent", "provider": refusal.provider, "placeholder": refusal.placeholder,
+            })),
+        ),
         ServeError::DeliveryRefused { code, .. } => (*code, Some(json!({"field": "delivery"}))),
         ServeError::NotServedOnNewStorage { feature } => (
             crate::store_entries::NOT_SERVED_ON_NEW_STORAGE,
@@ -208,6 +214,7 @@ pub(crate) fn queued_admission_error(error: RunError) -> (ProviderError, Option<
         },
         RunError::VariantUnsupported(refusal) => ServeError::VariantUnsupported(refusal),
         RunError::ToolAliasInvalid(refusal) => ServeError::ToolAliasInvalid(refusal),
+        RunError::ProviderUrlUnresolved(refusal) => ServeError::ProviderUrlUnresolved(refusal),
         RunError::AccountSelectionRefused(refusal) => ServeError::AccountSelectionRefused(refusal),
         RunError::RoutingUnavailable(unavailable) => ServeError::RoutingUnavailable(unavailable),
         RunError::SendIdReuse { differing } => ServeError::SendIdReuse {
@@ -231,6 +238,9 @@ pub(crate) fn queued_admission_error(error: RunError) -> (ProviderError, Option<
                 .map(|detail| json!({"routing_detail": detail})),
         ),
         AdmissionRefusal::RoutingUnavailable(body) => (body.code, body.message, None, None, None),
+        AdmissionRefusal::Other(body) if matches!(served, ServeError::ProviderUrlUnresolved(_)) => {
+            (body.code, body.message, None, None, body.detail)
+        }
         AdmissionRefusal::Other(body) => (body.code, body.message, None, None, None),
     };
     (
@@ -421,6 +431,27 @@ mod tests {
         assert_eq!(
             transient.message,
             ServeError::Transient("catalog offline".into()).to_string()
+        );
+    }
+
+    #[test]
+    fn queued_unresolved_provider_url_keeps_the_provider_and_placeholder() {
+        let (error, detail) = queued_admission_error(RunError::ProviderUrlUnresolved(
+            broca_core::run::ProviderUrlUnresolved {
+                provider: "fixture".into(),
+                placeholder: "${ACCOUNT_ID}".into(),
+            },
+        ));
+        assert_eq!(error.class, ErrorClass::Permanent);
+        assert_eq!(
+            error.provider_code.as_deref(),
+            Some("provider_url_unresolved")
+        );
+        assert_eq!(
+            detail,
+            Some(json!({
+                "class": "permanent", "provider": "fixture", "placeholder": "${ACCOUNT_ID}"
+            }))
         );
     }
 }

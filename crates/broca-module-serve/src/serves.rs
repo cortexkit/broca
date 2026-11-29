@@ -110,10 +110,16 @@ fn capped_list(
 ) -> Result<Vec<ServesEntry>, String> {
     let mut models = CatalogModels::new();
     let mut api_key_models = CatalogModels::new();
+    let mut gateway_models = CatalogModels::new();
     for (provider, model) in catalog.published_models() {
         let present_chat = catalog.contains_model(provider, model)
             && broca_catalog::live::refuse_non_chat_model(catalog, provider, model).is_ok();
-        let catalog_route = present_chat && catalog.resolve_route(provider, model).is_ok();
+        let catalog_route = present_chat
+            .then(|| catalog.resolve_route(provider, model).ok())
+            .flatten();
+        let direct_route = catalog_route.as_ref().is_some_and(|(_, url)| {
+            broca_provider::wire::unresolved_url_placeholder(url).is_none()
+        });
         // These logins bring their own request protocol and endpoint. An absent wire.api is
         // not a refusal on either path; admission uses the same persona or Code Assist facts.
         let login_route = present_chat
@@ -127,13 +133,15 @@ fn capped_list(
             &mut models,
             provider,
             model,
-            served && (catalog_route || login_route),
+            served && (direct_route || login_route),
         );
+        record(&mut api_key_models, provider, model, served && direct_route);
+        // A gateway replaces the catalog URL, so only the underlying renderer needs a route.
         record(
-            &mut api_key_models,
+            &mut gateway_models,
             provider,
             model,
-            served && catalog_route,
+            served && catalog_route.is_some(),
         );
     }
 
@@ -175,7 +183,7 @@ fn capped_list(
             };
             // The gateway supplies the address and key but uses the borrowed Anthropic model's
             // renderer and other catalog facts, just as a fresh run on the gateway does.
-            if let Some(model_lists) = api_key_models.get(served) {
+            if let Some(model_lists) = gateway_models.get(served) {
                 add_entry(&mut entries, provider, model_lists)?;
             }
         }

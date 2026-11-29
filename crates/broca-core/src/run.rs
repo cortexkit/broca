@@ -273,6 +273,7 @@ pub enum RunError {
     /// error and writes NOTHING durable (no ghost run). Distinct from a mid-run failure
     /// (which is a normal short terminal run).
     Config(String),
+    ProviderUrlUnresolved(ProviderUrlUnresolved),
     /// The cached vault listing has not arrived; admission must not guess a credential.
     CredentialsUnavailable,
     /// More than one active vault row serves the requested key.
@@ -330,6 +331,27 @@ pub enum RunError {
     /// Numbering the transcript's tags would pass `u64::MAX` (llm-runner
     /// `tags::try_number_parts`): the run is refused rather than show two parts one number.
     TagNumbering(broca_protocol::tags::NumberingOverflow),
+}
+
+/// The selected provider endpoint still contains a template marker after resolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderUrlUnresolved {
+    pub provider: String,
+    pub placeholder: String,
+}
+
+impl ProviderUrlUnresolved {
+    pub const CODE: &'static str = "provider_url_unresolved";
+}
+
+impl std::fmt::Display for ProviderUrlUnresolved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "provider '{}' has an unresolved base URL placeholder '{}'",
+            self.provider, self.placeholder
+        )
+    }
 }
 
 /// Why broca could not get a usable account decision from routing for a send.
@@ -412,6 +434,7 @@ impl RunError {
         match self {
             Self::Upload(error) => error.error_class(),
             Self::Config(_)
+            | Self::ProviderUrlUnresolved(_)
             | Self::CredentialAmbiguous { .. }
             | Self::CompactionContextLimitMissing
             | Self::MediaUnsupported(_)
@@ -447,6 +470,7 @@ impl std::fmt::Display for RunError {
             RunError::TagNumbering(overflow) => write!(f, "{overflow}"),
             RunError::VariantUnsupported(s) => write!(f, "run resolution failed: {s}"),
             RunError::ToolAliasInvalid(s) => write!(f, "{s}"),
+            RunError::ProviderUrlUnresolved(s) => write!(f, "{s}"),
             RunError::Config(s) => write!(f, "run resolution failed: {s}"),
             RunError::CompactionContextLimitMissing => write!(f, "context_limit is required for mode-3 compaction"),
             RunError::MediaUnsupported(s) => write!(f, "{s}"),

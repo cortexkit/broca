@@ -659,6 +659,19 @@ pub struct HttpRequest {
     pub body: Vec<u8>,
 }
 
+/// Finds an unresolved URL template marker without exposing the surrounding URL. Report only
+/// the marker itself for malformed templates, which may have no closing brace before a secret.
+pub fn unresolved_url_placeholder(url: &str) -> Option<&str> {
+    let marker = &url[url.find("${")?..];
+    if let Some(end) = marker.find('}') {
+        let name = &marker[2..end];
+        if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return Some(&marker[..=end]);
+        }
+    }
+    Some("${")
+}
+
 impl std::fmt::Debug for HttpRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let headers: Vec<(&str, &str)> = self

@@ -303,6 +303,7 @@ pub enum SendOutcome {
     },
     VariantUnsupported(broca_core::run::VariantRefusal),
     ToolAliasInvalid(broca_core::run::ToolAliasInvalid),
+    ProviderUrlUnresolved(broca_core::run::ProviderUrlUnresolved),
     Upload(broca_core::media_uploads::UploadError),
     MediaTooLarge(cortexkit_role_llm_runner::errors::MediaTooLargeDetail),
     /// The run started immediately (the lineage was idle).

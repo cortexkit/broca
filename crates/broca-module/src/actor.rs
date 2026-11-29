@@ -311,6 +311,7 @@ pub(crate) fn admission_refusal_outcome(error: RunError) -> SendOutcome {
         RunError::SendIdReuse { differing } => SendOutcome::SendIdReuse { differing },
         RunError::VariantUnsupported(e) => SendOutcome::VariantUnsupported(e),
         RunError::ToolAliasInvalid(e) => SendOutcome::ToolAliasInvalid(e),
+        RunError::ProviderUrlUnresolved(e) => SendOutcome::ProviderUrlUnresolved(e),
         error @ RunError::CompactionContextLimitMissing => SendOutcome::DeliveryRefused {
             code: "invalid_params",
             field: "context_limit",

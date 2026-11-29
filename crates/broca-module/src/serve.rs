@@ -1541,6 +1541,7 @@ pub enum ServeError {
     RetentionRefused(crate::retention::policy::Refusal),
     VariantUnsupported(broca_core::run::VariantRefusal),
     ToolAliasInvalid(broca_core::run::ToolAliasInvalid),
+    ProviderUrlUnresolved(broca_core::run::ProviderUrlUnresolved),
     ServiceTierInvalid {
         reason: &'static str,
         message: String,
@@ -1706,6 +1707,7 @@ impl std::fmt::Display for ServeError {
             ServeError::SessionHeld(s) => write!(f, "session '{s}' held by a live writer"),
             ServeError::VariantUnsupported(e) => write!(f, "open failed: run resolution failed: {e}"),
             ServeError::ToolAliasInvalid(e) => write!(f, "{e}"),
+            ServeError::ProviderUrlUnresolved(e) => write!(f, "{e}"),
             ServeError::ServiceTierInvalid { message, .. } => f.write_str(message),
             ServeError::Open(s, _) => write!(f, "open failed: {s}"),
             ServeError::ReplyTooLarge(_) => {
@@ -3157,6 +3159,7 @@ impl ServeHandler for crate::LineageRegistry {
             }),
             SendOutcome::VariantUnsupported(e) => Err(ServeError::VariantUnsupported(e)),
             SendOutcome::ToolAliasInvalid(e) => Err(ServeError::ToolAliasInvalid(e)),
+            SendOutcome::ProviderUrlUnresolved(e) => Err(ServeError::ProviderUrlUnresolved(e)),
             SendOutcome::RouteDecisionFixed => Err(ServeError::InvalidParams {
                 field: "route_decision_id".into(),
                 message: "route_decision_id is fixed for the active run".into(),

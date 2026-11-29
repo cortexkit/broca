@@ -491,6 +491,14 @@ fn cases() -> Vec<Case> {
             ),
             body: r#"{"code":"open_failed","message":"open failed: run resolution failed: catalog model 'acme/model-1': unsupported wire.npm '@acme/sdk' / wire.shape None","detail":{"class":"permanent"}}"#,
         },
+        Case {
+            name: "provider_url_unresolved",
+            error: RunError::ProviderUrlUnresolved(broca_core::run::ProviderUrlUnresolved {
+                provider: "cloudflare-workers-ai".into(),
+                placeholder: "${CLOUDFLARE_ACCOUNT_ID}".into(),
+            }),
+            body: r#"{"code":"provider_url_unresolved","message":"provider 'cloudflare-workers-ai' has an unresolved base URL placeholder '${CLOUDFLARE_ACCOUNT_ID}'","detail":{"class":"permanent","placeholder":"${CLOUDFLARE_ACCOUNT_ID}","provider":"cloudflare-workers-ai"}}"#,
+        },
         // broca-catalog live.rs, resolve_provider: the model id names no provider.
         Case {
             name: "model_not_a_catalog_id",

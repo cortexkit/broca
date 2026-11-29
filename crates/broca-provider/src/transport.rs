@@ -142,6 +142,8 @@ use step_stream::drive_live_body;
 mod http_error_body;
 pub use http_error_body::OAUTH_NOT_ALLOWED_FOR_ORGANIZATION;
 use http_error_body::{extract_provider_code, normalize_oauth_policy_code, parse_http_error_body};
+mod failure;
+use failure::{check_endpoint_url, transport_error};
 
 pub use responses_websocket::Connections as ChatgptConnections;
 
@@ -811,6 +813,7 @@ impl<F: WireFamily + 'static> RenderJob<F> {
             body,
             crate::turn_system::tool_addition::renders_native(&self.opts),
         );
+        check_endpoint_url(&endpoint.url)?;
         self.credential_hosts.check(&self.auth, &endpoint.url)?;
         let mut request = PreparedHttpRequest::from(endpoint);
         request.ephemeral_session = self.opts.ephemeral_session;
@@ -1033,6 +1036,7 @@ impl<F: WireFamily + 'static> LiveProvider<F> {
             body,
             native_tools,
         );
+        check_endpoint_url(&request.url).map_err(broca_core::WarmFailure::Provider)?;
         served
             .hosts
             .check(&served.auth, &request.url)
@@ -2282,6 +2286,7 @@ fn attempt_request_builder(
     gzip: bool,
     journaled: bool,
 ) -> reqwest::RequestBuilder {
+    debug_assert!(!url.contains("${"), "unresolved provider URL template");
     let mut builder = client
         .for_model_host(anthropic_api_host, journaled)
         .post(url);
@@ -5037,27 +5042,6 @@ fn stream_too_slow_error(measured_bytes_per_sec: f64, floor: StreamFloor) -> Pro
             floor.window.as_secs(),
             floor.bytes_per_sec
         ),
-        status: None,
-        retry_after_secs: None,
-        provider_code: None,
-        resets_at_ms: None,
-        resets_at_source: None,
-        limit_window: None,
-        account_ref: None,
-        credential_id: None,
-        affordable_max_tokens: None,
-        account_continue: None,
-    }
-}
-
-fn transport_error(message: &str) -> ProviderError {
-    ProviderError {
-        provider_details: None,
-        cause: None,
-        provider_subcode: None,
-        refusal: None,
-        class: ErrorClass::ProviderUnavailable,
-        message: message.to_owned(),
         status: None,
         retry_after_secs: None,
         provider_code: None,

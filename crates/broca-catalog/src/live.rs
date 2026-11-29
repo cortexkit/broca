@@ -36,6 +36,9 @@ pub use broca_provider::wire::{
 
 pub use broca_protocol::AuthMethod;
 
+mod unresolved_endpoint;
+use unresolved_endpoint::refuse_unresolved_base_url;
+
 /// Variant admission must use the same immutable snapshot that selected the default route.
 struct CodeAssistRoute<'a> {
     catalog: &'a crate::CatalogSnapshot,
@@ -235,10 +238,11 @@ pub struct ProviderResolution {
     pub context_limit: Option<u64>,
 }
 
-/// Resolution failures retain unsupported variants for admission-time wire errors.
+/// Resolution failures retain typed refusals for admission-time wire errors.
 #[derive(Debug, Clone)]
 pub enum ResolutionError {
     Config(String),
+    ProviderUrlUnresolved(broca_core::run::ProviderUrlUnresolved),
     ToolAliasInvalid(broca_core::run::ToolAliasInvalid),
     VariantUnsupported(broca_provider::variant::VariantRefusal),
 }
@@ -256,6 +260,7 @@ impl std::fmt::Display for ResolutionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Config(s) => f.write_str(s),
+            Self::ProviderUrlUnresolved(e) => e.fmt(f),
             Self::ToolAliasInvalid(e) => e.fmt(f),
             Self::VariantUnsupported(e) => e.fmt(f),
         }
@@ -285,10 +290,12 @@ pub fn refuse_non_chat_model(
         _ => Ok(()),
     }
 }
+
 impl From<ResolutionError> for broca_core::RunError {
     fn from(value: ResolutionError) -> Self {
         match value {
             ResolutionError::Config(s) => Self::Config(s),
+            ResolutionError::ProviderUrlUnresolved(e) => Self::ProviderUrlUnresolved(e),
             ResolutionError::ToolAliasInvalid(e) => Self::ToolAliasInvalid(e),
             ResolutionError::VariantUnsupported(e) => Self::VariantUnsupported(e),
         }
@@ -540,6 +547,8 @@ pub fn provider_for_recorded_config_with_quota_observer(
     quota_observer: Option<Arc<dyn broca_provider::quota::QuotaObserver>>,
 ) -> Result<Box<dyn broca_core::provider::Provider>, String> {
     let model = format!("{provider_id}/{model_id}");
+    refuse_unresolved_base_url(provider_id, frozen.base_url.as_deref())
+        .map_err(|error| error.to_string())?;
     let provider_id = recorded_auth_provider(&frozen, &model, provider_id);
     let auth_kind = provider_route_auth_kind(
         provider_id,
@@ -945,6 +954,7 @@ fn resolve_provider_inner(
         let model_provider = model
             .split_once('/')
             .map_or("openai-compatible", |(provider, _)| provider);
+        refuse_unresolved_base_url(model_provider, recorded.base_url.as_deref())?;
         let provider_id = recorded_auth_provider(recorded, model, model_provider);
         let mut frozen = recorded.clone();
         frozen.opencode_go_session_id = episode_render.opencode_go_session_id.map(str::to_owned);
@@ -1030,6 +1040,10 @@ fn resolve_provider_inner(
     };
 
     if let Some(base_url) = base_url.filter(|s| !s.is_empty()) {
+        refuse_unresolved_base_url(
+            "openai-compatible",
+            episode_render.base_url.or(Some(base_url)),
+        )?;
         // No catalog model on this path: the endpoint is opaque, so the default is the fallback.
         let max_tokens = max_tokens_for(WireFamilyId::OpenAiChat, None, None);
         // Mode 1: explicit base_url override — OpenAI-Chat, model id verbatim.
@@ -1231,6 +1245,10 @@ fn resolve_provider_inner(
         if let Some(base_url) = catalog_base_url {
             frozen.base_url = Some(catalog_override_base_url(base_url, family));
         }
+        refuse_unresolved_base_url(
+            provider_id,
+            episode_render.base_url.or(frozen.base_url.as_deref()),
+        )?;
         if family == WireFamilyId::GoogleCodeAssist {
             frozen.caller_max_output_tokens = caller_max_tokens;
         }
@@ -1441,6 +1459,10 @@ fn resolve_provider_inner(
     if let Some(base_url) = catalog_base_url {
         frozen.base_url = Some(catalog_override_base_url(base_url, family));
     }
+    refuse_unresolved_base_url(
+        provider_id,
+        episode_render.base_url.or(frozen.base_url.as_deref()),
+    )?;
     // GPT-6.2 never caches a Responses request's top-level `instructions`, so a fresh run on
     // OpenAI's own API sends the system prompt as a leading developer message instead. Other
     // providers on the Responses wire keep `instructions`: nobody has checked that they accept

@@ -58,9 +58,13 @@ fn catalog(cache: &CatalogCache, version: i64, extra_provider: bool) {
         row
     }
     let anthropic = || row("@ai-sdk/anthropic", Some("https://anthropic.example/v1"));
+    let templated_anthropic = row(
+        "@ai-sdk/anthropic",
+        Some("https://anthropic.example/${ACCOUNT}/v1"),
+    );
     let openai = || row("@ai-sdk/openai", Some("https://openai.example/v1"));
     let gemini = || row("@ai-sdk/google", Some("https://gemini.example"));
-    let mut antigravity = row("@ai-sdk/google", None);
+    let mut antigravity = row("@ai-sdk/google", Some("https://gemini.example/${PROJECT}"));
     antigravity.insert(
         "route.reasoning_wire_ids".into(),
         json!({"low":"fixture-low"}),
@@ -75,6 +79,16 @@ fn catalog(cache: &CatalogCache, version: i64, extra_provider: bool) {
     go_free.insert("rate.output".into(), zero);
     let mut models = BTreeMap::from([
         ("anthropic/claude-fixture".into(), anthropic()),
+        ("anthropic/templated".into(), templated_anthropic),
+        (
+            "cloudflare-workers-ai/@cf/deepseek-ai/deepseek-v4.1-flash-1017".into(),
+            row(
+                "@ai-sdk/openai-compatible",
+                Some(
+                    "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/ai/v1",
+                ),
+            ),
+        ),
         ("openai/gpt-fixture".into(), openai()),
         ("google/gemini-fixture".into(), gemini()),
         ("google/antigravity-fixture".into(), antigravity),
@@ -89,6 +103,13 @@ fn catalog(cache: &CatalogCache, version: i64, extra_provider: bool) {
         ("opencode-go/hosted-free".into(), go_free),
         ("meta/muse-fixture".into(), row("other-sdk", None)),
         ("mixed/fixture".into(), openai()),
+        (
+            "mixed/templated".into(),
+            row(
+                "@ai-sdk/openai",
+                Some("https://openai.example/${RESOURCE}/v1"),
+            ),
+        ),
         (
             "mixed/unsupported".into(),
             row("other-sdk", Some("https://other.example")),
@@ -168,6 +189,27 @@ fn save_samples(hello: &[u8], describe: &[u8]) {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("hello-routing-slot.json"), slot.get()).unwrap();
     std::fs::write(dir.join("role-describe-serves.json"), reply.result.get()).unwrap();
+}
+
+fn check_serves_golden(wire: &[u8]) {
+    #[derive(serde::Deserialize)]
+    struct Describe<'a> {
+        #[serde(borrow)]
+        serves: &'a RawValue,
+    }
+    let reply: Reply<'_> = serde_json::from_slice(wire).unwrap();
+    let describe: Describe<'_> = serde_json::from_str(reply.result.get()).unwrap();
+    let actual = describe.serves.get();
+    if std::env::var_os("BROCA_UPDATE_GOLDEN").is_some() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/golden/role_describe.serves.json");
+        std::fs::write(path, format!("{actual}\n")).unwrap();
+    } else {
+        assert_eq!(
+            actual,
+            include_str!("../golden/role_describe.serves.json").trim_end()
+        );
+    }
 }
 
 #[tokio::test]
@@ -280,10 +322,20 @@ async fn role_describe_serves_tracks_complete_catalog_and_gateway_snapshots() {
     ));
     assert!(!capped.iter().any(|entry| entry.provider == "openai"));
     assert!(!capped.iter().any(|entry| entry.provider == "opencode"));
+    assert_eq!(capped[0].except.as_deref().unwrap(), ["templated"]);
     assert_eq!(capped[1].models, ServesModels::All);
+    assert!(
+        capped[1].except.is_none(),
+        "the gateway supplies its own URL"
+    );
+    assert_eq!(capped[2].except.as_deref().unwrap(), ["templated"]);
     assert_eq!(capped[3].except.as_deref().unwrap(), ["no-endpoint"]);
-    assert_eq!(capped[5].except.as_deref().unwrap(), ["unsupported"]);
+    assert_eq!(
+        capped[5].except.as_deref().unwrap(),
+        ["templated", "unsupported"]
+    );
     assert_eq!(capped[7].except.as_deref().unwrap(), ["hosted-free"]);
+    check_serves_golden(&wire);
     save_samples(&hello.body, &wire);
 
     catalog(&catalog_cache, 2, false);

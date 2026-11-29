@@ -3383,6 +3383,7 @@ fn refused_send_code(error: &ServeError) -> String {
         ServeError::RetentionRefused(refusal) => refusal.code().into(),
         ServeError::VariantUnsupported(_) => "variant_unsupported".into(),
         ServeError::ToolAliasInvalid(_) => "tool_alias_invalid".into(),
+        ServeError::ProviderUrlUnresolved(_) => broca_core::run::ProviderUrlUnresolved::CODE.into(),
         ServeError::ServiceTierInvalid { .. } => "invalid_params".into(),
         ServeError::SessionHeld(_) => "session_held".into(),
         ServeError::Open(_, _) => "open_failed".into(),
@@ -3593,6 +3594,7 @@ async fn send_serve_error(
         | ServeError::Open(_, _)
         | ServeError::VariantUnsupported(_)
         | ServeError::ToolAliasInvalid(_)
+        | ServeError::ProviderUrlUnresolved(_)
         | ServeError::DeliveryRefused { .. }
         | ServeError::NotServedOnNewStorage { .. }
         | ServeError::MediaTooLarge(_)

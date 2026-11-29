@@ -322,6 +322,75 @@ async fn a_store_session_runs_through_the_production_executor() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[tokio::test]
+async fn a_store_run_with_unresolved_provider_url_is_refused_before_start() {
+    if !run_catalog_drift_child("a_store_run_with_unresolved_provider_url_is_refused_before_start") {
+        return;
+    }
+    let server = resume_http_fixture().await;
+    let root = fresh_vault_root("store-unresolved-url");
+    let daemon = CapturingVaultDaemon::start(&root).await;
+    let executor = executor_with_capturing_vault(&root, &daemon).await;
+    let row = serde_json::json!({
+        "existence": "present",
+        "wire.npm": {"value": "@ai-sdk/openai-compatible", "from": "test"},
+        "wire.api": {"value": format!("{}/${{FIXTURE_ACCOUNT}}", server.url), "from": "test"},
+        "limit.context": 32000,
+        "capability.attachment": false,
+        "capability.reasoning": false,
+        "capability.tool_call": true,
+    });
+    let cache = Arc::new(broca_catalog::CatalogCache::empty());
+    cache.install_for_test(
+        broca_catalog::FusiformCatalogResponse {
+            source: "test".into(),
+            resolved_at_ms: 1,
+            catalog_version: 1,
+            models: [("deepseek/unresolved-fixture".into(), serde_json::from_value(row).unwrap())].into(),
+            withheld: vec![],
+            uncertain: vec![],
+            wire_corrections: vec![],
+        },
+        broca_catalog::CatalogSource::Fusiform,
+    ).unwrap();
+    let _catalog = install_catalog(cache);
+    let mut session = store_session().await;
+    let parts = broca_session_loop::parts::SharedParts::new(Box::new(
+        broca_session_loop::parts::MemoryParts::default(),
+    ));
+    let mut req = drift_request(&root);
+    req.model = broca_protocol::request::ModelHandle::new("deepseek", "unresolved-fixture");
+    req.input = vec![broca_protocol::Message::new(
+        broca_protocol::Role::User,
+        vec![broca_protocol::ContentBlock::Text { text: "hello".into() }],
+    )];
+    use broca_module::executor::StoreRunMode;
+    let end = serve_store_run(&executor, &mut session, &parts, req.clone(), StoreRunMode::Fresh).await;
+    let error = match end.result {
+        Err(broca_module::executor::StoreRunError::Admission(error)) => error,
+        other => panic!("the unresolved URL must be refused before RunStart: {other:?}"),
+    };
+    assert_eq!(error.admission_error_class(), ErrorClass::Permanent);
+    assert!(matches!(&error, RunError::ProviderUrlUnresolved(refusal)
+        if refusal.provider == "deepseek" && refusal.placeholder == "${FIXTURE_ACCOUNT}"), "{error}");
+    let records = session.open_log_records().await.unwrap();
+    assert!(
+        !records.iter().any(|(_, record)| matches!(record, broca_session_store::record::Record::RunStart(_))),
+        "the refusal must not write RunStart"
+    );
+    assert!(server.requests.lock().unwrap().is_empty(), "the refusal must not send a request");
+
+    // Admission checks the selected URL, not the discarded catalog template.
+    let executor = executor.with_provider_overrides(runtime_overrides(&server.url));
+    let end = serve_store_run(&executor, &mut session, &parts, req, StoreRunMode::Fresh).await;
+    assert_eq!(end.result.unwrap().reason, RunFinishReason::Completed);
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
+    daemon.assert_healthy();
+    drop(executor);
+    drop(daemon);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// On the session store, a run on a paid key filed under `anthropic-platform` stores the provider
 /// whose rows it borrowed with its config, so the next admission (and a resume, and the run's
 /// spend) reads `anthropic` back rather than resolving it again; both runs go to Anthropic's
