@@ -263,6 +263,7 @@ fn compacting_plan() -> SendPlan {
     SendPlan {
         identity: "plan-1".into(),
         manifest: Some(Arc::new(broca_records::record::PlanManifest {
+            route_providers: Vec::new(),
             rich_ui: None,
             plan: broca_records::record::OpaqueJson::from_json_text(plan.to_string()).unwrap(),
             plan_identity: "plan-1".into(),

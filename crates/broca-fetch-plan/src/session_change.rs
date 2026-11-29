@@ -132,10 +132,11 @@ pub fn check_applying_model(
 ) -> Result<(), crate::Refusal> {
     let value: serde_json::Value =
         serde_json::from_str(pending.manifest.plan.as_json_text()).expect("admitted plan JSON");
-    let plan = crate::parse_plan_with(
+    let plan = crate::plan::parse_plan_supporting_routes(
         &value,
         crate::CompactionSupport::Supported,
         crate::OutputRefsSupport::Supported,
+        true,
     )?;
     crate::admit::check_plan_model(&plan, &model.provider_module_id, &model.model_id, variant)
         .map_err(|mismatch| crate::Refusal::PendingPlanModelMismatch {
@@ -205,6 +206,7 @@ mod tests {
     fn test_manifest(plan_identity: &str, composition_digest: &str) -> PlanManifest {
         let plan_text = format!(r#"{{"id":"{plan_identity}"}}"#);
         PlanManifest {
+            route_providers: Vec::new(),
             rich_ui: None,
             plan: broca_records::record::OpaqueJson::from_json_text(plan_text).unwrap(),
             plan_identity: plan_identity.into(),

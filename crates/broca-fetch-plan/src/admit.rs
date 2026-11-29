@@ -30,6 +30,8 @@ use tokio::time::Instant;
 use crate::plan::{sha256_hex, Item, Plan};
 use crate::refusal::{Refusal, Unanswered};
 
+mod tool_routes;
+
 #[derive(Debug, Clone)]
 struct FetchMiss {
     unanswered: Unanswered,
@@ -1040,6 +1042,7 @@ fn frozen_provider_declarations(
         })
         .collect();
     let declarations = FrozenProviderDeclarations {
+        routed_tools: None,
         yield_tools: (call_yield
             && answer.declares(
                 cortexkit_role_tool_provider::catalog::session_capabilities::LATE_RESULTS,
@@ -1382,6 +1385,11 @@ pub async fn admit(
                 yield_promises.insert(fetch.provider);
             }
         }
+        if let (Some(routes), Ok(fetched)) =
+            (tool_routes::for_provider(plan, fetch.provider), &decoded)
+        {
+            routes.check_tools(&fetched.answer.tools)?;
+        }
         if fetch.tool_item.is_some_and(|item| item.optional)
             && decoded
                 .as_ref()
@@ -1624,13 +1632,21 @@ pub async fn admit(
         let Some(Ok(fetched)) = outcomes.get(item.provider.as_str()) else {
             continue;
         };
+        let routes = tool_routes::for_provider(plan, &item.provider);
+        if let Some(routes) = &routes {
+            routes.check_tools(&fetched.answer.tools)?;
+        }
         for tool in &fetched.answer.tools {
             let providers = offered_by.entry(tool.name.as_str()).or_default();
             if providers.is_empty() {
                 names_in_order.push(tool.name.as_str());
             }
             providers.push(&item.provider);
-            tools.push(session_tool(&item.provider, tool));
+            let mut offered = session_tool(&item.provider, tool);
+            if let Some(routes) = &routes {
+                routes.augment(tool, &mut offered);
+            }
+            tools.push(offered);
         }
     }
     if let Some(name) = names_in_order
@@ -1725,10 +1741,14 @@ pub async fn admit(
                             })
                             .collect(),
                     ),
-                    declarations_frozen: frozen_provider_declarations(
-                        &fetched.answer,
-                        keepalive_promises.contains(provider),
-                        yield_promises.contains(provider),
+                    declarations_frozen: tool_routes::freeze_marks(
+                        frozen_provider_declarations(
+                            &fetched.answer,
+                            keepalive_promises.contains(provider),
+                            yield_promises.contains(provider),
+                        ),
+                        tool_routes::for_provider(plan, provider),
+                        &fetched.answer.tools,
                     ),
                 },
                 Err(missed) => FetchOutcome::Absent {
@@ -1747,6 +1767,7 @@ pub async fn admit(
     }
     Ok(Admitted {
         manifest: PlanManifest {
+            route_providers: plan.routes.keys().cloned().collect(),
             rich_ui,
             declarations: frozen_declarations,
             plan: OpaqueJson::from_json_text(plan.text.clone())
@@ -2089,6 +2110,7 @@ mod tests {
 
     fn plan_with_declaration(provider: &str) -> Plan {
         Plan {
+            routes: BTreeMap::new(),
             render_tags: false,
             text: "{}".into(),
             identity: "test-plan".into(),

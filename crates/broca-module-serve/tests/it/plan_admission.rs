@@ -1113,6 +1113,9 @@ async fn undeclared_tool_upfront_is_refused_before_fetch_or_write() {
 
 #[tokio::test]
 async fn undeclared_tool_routes_is_refused_before_fetch_or_write() {
+    if broca_protocol::TOOL_ROUTES_SERVED {
+        return;
+    }
     assert_undeclared_tool_member_refused(
         "routes",
         json!({

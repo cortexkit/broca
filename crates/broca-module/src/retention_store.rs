@@ -236,7 +236,10 @@ impl RetentionService {
         else {
             return Ok(false);
         };
-        let backend = LocalBackend::new(class.store_root(runtime.state_root()));
+        let backend = LocalBackend::for_state_root(
+            class.store_root(runtime.state_root()),
+            runtime.state_root(),
+        );
         self.delete_expired_store_session(
             runtime,
             &backend,
@@ -409,7 +412,10 @@ impl RetentionService {
             // A backend of its own for each session: a backend keeps every log it opens open
             // until it is dropped, and one shared across the whole pass held a file open for
             // each of the tens of thousands of sessions it read.
-            let session_backend = LocalBackend::new(class.store_root(runtime.state_root()));
+            let session_backend = LocalBackend::for_state_root(
+                class.store_root(runtime.state_root()),
+                runtime.state_root(),
+            );
             match self
                 .expire_store_session(runtime, &session_backend, class, &addr, now_ms)
                 .await
@@ -856,7 +862,7 @@ impl RetentionService {
             return Ok(OperatorDeletion::Held);
         };
         let deleting = Deleting::start(&self.store.deleting, key);
-        let backend = LocalBackend::new(class.store_root(state_root));
+        let backend = LocalBackend::for_state_root(class.store_root(state_root), state_root);
         let triple = crate::store_open::triple(key);
         let deployment = runtime.deployment();
         let Some(position) = Session::stored_position(&backend, &addr, deployment)

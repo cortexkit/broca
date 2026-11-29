@@ -185,6 +185,7 @@ fn checking(id: &str) -> Arc<broca_fetch_plan::Plan> {
         text: "{}".into(),
         identity: "plan-1".into(),
         tool_items: Vec::new(),
+        routes: Default::default(),
         system_text_items: vec![broca_fetch_plan::plan::Item {
             provider: "persona".into(),
             preset: None,

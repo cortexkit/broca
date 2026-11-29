@@ -242,6 +242,7 @@ fn intent(run: &str, batch: &str, id: &str, module: &str, call_key: Option<&str>
         schema_pin: None,
         hooks: None,
         key_derived: None,
+        tool_route: None,
     })
 }
 
@@ -261,6 +262,7 @@ fn held(batch: &str, id: &str, call_key: &str, module: &str) -> Record {
 fn outcome(run: &str, batch: &str, id: &str, outcome: CallOutcome) -> Record {
     Record::ToolOutcome(ToolOutcome {
         yielded_by: None,
+        unsent_intent_key: None,
         run_id: run.into(),
         batch_id: batch.into(),
         tool_call_id: ToolCallId(id.into()),
@@ -458,6 +460,7 @@ fn registration(call_key: &str, module: &str, session: &BindIdentity) -> LateRes
         module: module.to_owned(),
         bind: session.clone(),
         scope: None,
+        routed: false,
     }
 }
 

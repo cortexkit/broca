@@ -52,7 +52,10 @@ impl FileCutArtifacts {
             .into_iter()
             .find(|item| item.name() == class)
             .ok_or_else(|| unavailable("unknown store class"))?;
-        Ok(LocalBackend::new(class.store_root(&self.state_root)))
+        Ok(LocalBackend::for_state_root(
+            class.store_root(&self.state_root),
+            &self.state_root,
+        ))
     }
     pub(super) async fn store_check(
         &self,
@@ -212,7 +215,10 @@ impl FileCutArtifacts {
         if op == Op::Abort {
             if let Some(class) = runtime.class_of(&plan.session).map_err(unavailable)? {
                 moves::abort(
-                    &LocalBackend::new(class.store_root(&self.state_root)),
+                    &LocalBackend::for_state_root(
+                        class.store_root(&self.state_root),
+                        &self.state_root,
+                    ),
                     &addr,
                     cut,
                     runtime.deployment(),
@@ -361,6 +367,8 @@ impl FileCutArtifacts {
                             .unwrap()
                             .store_root(&self.state_root),
                         &addr,
+                        runtime.deployment(),
+                        &self.state_root,
                     )
                     .map_err(failure)?;
                 move_fence::unlink(&sidecar.with_extension("moved")).map_err(unavailable)?;

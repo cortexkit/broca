@@ -300,6 +300,7 @@ impl broca_fetch_plan::PlanAdmitter for HeadSelectionAdmitter {
     ) -> Result<broca_fetch_plan::Admitted, broca_fetch_plan::Refusal> {
         Ok(broca_fetch_plan::Admitted {
             manifest: broca_records::record::PlanManifest {
+                route_providers: Vec::new(),
                 rich_ui: None,
                 plan: broca_records::record::OpaqueJson::from_json_text(plan.text.clone()).unwrap(),
                 plan_identity: plan.identity.clone(),

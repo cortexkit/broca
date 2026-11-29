@@ -463,6 +463,7 @@ fn plan(identity: &str, callers: Value) -> SendPlan {
 
 fn manifest(identity: &str, plan: Value) -> broca_records::record::PlanManifest {
     broca_records::record::PlanManifest {
+        route_providers: Vec::new(),
         rich_ui: None,
         plan: broca_records::record::OpaqueJson::from_json_text(plan.to_string()).unwrap(),
         plan_identity: identity.into(),

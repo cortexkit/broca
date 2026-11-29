@@ -283,6 +283,7 @@ fn manifest_format(format: Option<&str>, late_results: bool) -> ToolManifest {
 
 fn manifest_with_yield(format: Option<&str>, late_results: bool, yieldable: bool) -> ToolManifest {
     let declarations = FrozenProviderDeclarations {
+        routed_tools: None,
         yield_tools: yieldable.then(|| std::collections::BTreeSet::from(["tool".into()])),
         call_keepalive: None,
         result_formats: format.map(|format| {
@@ -295,6 +296,7 @@ fn manifest_with_yield(format: Option<&str>, late_results: bool, yieldable: bool
         schema_pins: None,
     };
     let plan = PlanManifest {
+        route_providers: Vec::new(),
         rich_ui: None,
         declarations: Vec::new(),
         plan: OpaqueJson::from_json_text(
@@ -328,6 +330,54 @@ fn manifest_with_yield(format: Option<&str>, late_results: bool, yieldable: bool
 
 fn manifest() -> ToolManifest {
     manifest_declaring(false, false)
+}
+
+#[tokio::test]
+async fn tool_routes_registration_marks_actual_selection_not_a_federated_default() {
+    let default = "fed:0123456789abcdef0123456789abcdef:aft";
+    let remote = "fed:abcdef0123456789abcdef0123456789:aft";
+    let plan: PlanManifest = serde_json::from_value(json!({
+        "plan":json!({"tool_items":[{"provider":default,"routes":{"argument":"machine","description":"Paired computer",
+            "values":[{"value":"here","provider":default},{"value":"remote","provider":remote}]}}]}).to_string(),
+        "route_providers":[default],"plan_identity":"p","composition_digest":"c","system_text":"","system_digest":"s","join_version":1,"role_versions":{},
+        "tools":[{"name":"tool","module":default,"description":"","input_schema":{}}],
+        "fetches":[{"provider":default,"tools":[],"catalog_digest":"c","declarations_frozen":{"routed_tools":["tool"],"late_results":true}}],
+    })).unwrap();
+    let tools = ToolManifest::from_shared_tools(plan.tools.clone())
+        .with_plan_manifest(&plan)
+        .unwrap();
+    let rig = Rig::new(true, true, true, true);
+    let plane = rig.plane(true);
+    let ctx = ctx();
+    let mut local = call("local");
+    local.input = json!({"machine":"here"}).into();
+    let mut other = call("other");
+    other.input = json!({"machine":"remote"}).into();
+    assert!(tools.route_call(&local).unwrap().unwrap().fact.is_none());
+    assert!(tools.route_call(&other).unwrap().unwrap().fact.is_some());
+    plane
+        .batch_started(&ctx, &[local.clone(), other.clone()], &tools)
+        .await
+        .unwrap();
+    plane
+        .register_dispatch_group(
+            &ctx,
+            &[
+                registration(&local, "lineage:1", false),
+                registration(&other, "lineage:2", false),
+            ],
+        )
+        .await
+        .unwrap();
+    let groups = rig.groups.lock().unwrap();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(
+        groups[0]
+            .iter()
+            .map(|r| (r.module.as_str(), r.routed))
+            .collect::<Vec<_>>(),
+        [(default, false), (remote, true)]
+    );
 }
 fn registration(call: &ToolCall, key: &str, approved: bool) -> DispatchRegistration {
     DispatchRegistration {
@@ -973,6 +1023,7 @@ fn manifest_pinning(
     >,
 ) -> ToolManifest {
     let plan = PlanManifest {
+        route_providers: Vec::new(),
         rich_ui: None,
         declarations: Vec::new(),
         plan: OpaqueJson::from_json_text(
@@ -1101,6 +1152,7 @@ async fn dispatch_without_the_manifest_role_stays_roleless_and_reopens_after_rol
 async fn the_dispatch_route_declares_tool_provider_v1_with_or_without_a_plan() {
     let fetched_without_declarations = {
         let plan = PlanManifest {
+            route_providers: Vec::new(),
             rich_ui: None,
             declarations: Vec::new(),
             plan: OpaqueJson::from_json_text(
@@ -1162,6 +1214,7 @@ async fn the_dispatch_route_declares_tool_provider_v1_with_or_without_a_plan() {
 #[tokio::test]
 async fn the_compaction_providers_tool_route_binds_the_sessions_identity() {
     let plan = PlanManifest {
+        route_providers: Vec::new(),
         rich_ui: None,
         declarations: Vec::new(),
         plan: OpaqueJson::from_json_text(

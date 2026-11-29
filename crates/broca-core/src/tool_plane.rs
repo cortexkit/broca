@@ -60,6 +60,9 @@ pub struct LateResultRegistration {
     pub module: String,
     pub bind: BindIdentity,
     pub scope: Option<SessionScope>,
+    /// An explicit selection of a different provider, not a directly named `fed:` provider.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub routed: bool,
 }
 
 /// The intake implementation must commit and sync the entire group before returning success.
@@ -720,6 +723,23 @@ pub trait ToolPlane: Send + Sync {
             Some(key) => self.dispatch_keyed(ctx, call, key).await,
             None => self.dispatch(ctx, call).await,
         }
+    }
+
+    /// Send a routed call only if the open batch still resolves to the recorded target.
+    async fn dispatch_to_recorded_target(
+        &self,
+        ctx: &BatchCtx,
+        call: &ToolCall,
+        target: &str,
+        key: DispatchKey<'_>,
+        guard: &ToolOpenGuard,
+    ) -> DispatchResult {
+        if self.dispatch_target(ctx, &call.tool_call_id).as_deref() != Some(target) {
+            return DispatchResult::NotSent {
+                reason: "recorded tool target could not be verified".into(),
+            };
+        }
+        self.dispatch_guarded(ctx, call, Some(key), guard).await
     }
 }
 

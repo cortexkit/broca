@@ -1747,6 +1747,7 @@ async fn dispatch_uses_the_routed_providers_frozen_preset() {
     );
     let plane = SubcToolPlane::with_connection(conn.clone(), "aft");
     let mut frozen = broca_records::record::PlanManifest {
+        route_providers: Vec::new(),
         rich_ui: None,
         declarations: Vec::new(),
         plan: broca_records::record::OpaqueJson::from_json_text(
@@ -1810,6 +1811,7 @@ async fn dispatch_uses_the_routed_providers_frozen_preset() {
 /// for `tool`, which it declares as served by `provider`.
 fn pinned_plan(provider: &str, tool: &str) -> ToolManifest {
     let plan = broca_records::record::PlanManifest {
+        route_providers: Vec::new(),
         rich_ui: None,
         declarations: Vec::new(),
         plan: broca_records::record::OpaqueJson::from_json_text(
@@ -3339,6 +3341,7 @@ async fn a_non_compaction_hook_providers_tool_and_hook_routes_share_one_identity
         .extend([("dual".into(), 1), ("only-tools".into(), 1)]);
     let ctx = batch_ctx("hook-tool-identity");
     let manifest = broca_records::record::PlanManifest {
+        route_providers: Vec::new(),
         rich_ui: None,
         declarations: Vec::new(),
         plan: broca_records::record::OpaqueJson::from_json_text(

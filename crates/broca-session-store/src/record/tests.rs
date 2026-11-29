@@ -34,6 +34,38 @@ fn cache_write_lifetimes_roundtrip_in_step_end_record() {
     assert_eq!(Record::decode(record.kind(), &bytes).unwrap(), record);
 }
 
+#[test]
+fn tool_routes_unsent_terminal_intent_correlation_is_optional_and_skippable() {
+    for outcome in [CallOutcome::NotDispatched, CallOutcome::Interrupted] {
+        pin_unsent_marker(outcome);
+    }
+}
+
+fn pin_unsent_marker(end: CallOutcome) {
+    let mut record = one_of_each()
+        .into_iter()
+        .find(|r| matches!(r, Record::ToolOutcome(_)))
+        .unwrap();
+    let Record::ToolOutcome(outcome) = &mut record else {
+        unreachable!()
+    };
+    outcome.outcome = end;
+    let before = record.encode_body();
+    let Record::ToolOutcome(outcome) = &mut record else {
+        unreachable!()
+    };
+    outcome.unsent_intent_key = Some("lineage:5".into());
+    let after = record.encode_body();
+    assert!(after.starts_with(&before));
+    let field = crate::codec::Fields::new(&after[before.len()..], "ToolOutcome")
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(field.number, 13);
+    assert!(!field.must);
+    assert_eq!(Record::decode(record.kind(), &after).unwrap(), record);
+}
+
 /// One record of every kind, with optional members set, so a kind that fails to round-trip or
 /// is missing from this list shows up here.
 fn one_of_each() -> Vec<Record> {
@@ -239,9 +271,11 @@ fn one_of_each() -> Vec<Record> {
             schema_pin: None,
             hooks: None,
             key_derived: None,
+            tool_route: None,
         }),
         Record::ToolOutcome(ToolOutcome {
             yielded_by: None,
+            unsent_intent_key: None,
             run_id: "run-1".into(),
             batch_id: "b1".into(),
             tool_call_id: ToolCallId("c1".into()),

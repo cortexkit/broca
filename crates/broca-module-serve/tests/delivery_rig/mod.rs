@@ -180,6 +180,7 @@ pub struct Script {
     pub model_url: Mutex<Option<String>>,
     /// Optional real tool transport for serve-path tests; ordinary scripts keep their fake plane.
     pub tool_plane: Mutex<Option<Arc<dyn broca_core::ToolPlane>>>,
+    pub held_lifecycle: Mutex<Option<Arc<dyn broca_core::tool_plane::ProviderHeldLifecycle>>>,
     /// A synthetic tool's catalog schema and semantics pin; absent for legacy direct tools.
     pub schema_pin: Mutex<Option<broca_records::record::DispatchSchemaPin>>,
     pub hold_stream: Mutex<bool>,
@@ -483,6 +484,18 @@ impl ToolPlane for ScriptedTools {
         self.0.schema_pin.lock().unwrap().clone()
     }
 
+    async fn register_dispatch_group(
+        &self,
+        ctx: &BatchCtx,
+        calls: &[broca_core::tool_plane::DispatchRegistration],
+    ) -> Result<(), ToolPlaneError> {
+        let real = self.0.tool_plane.lock().unwrap().clone();
+        if let Some(real) = real {
+            return real.register_dispatch_group(ctx, calls).await;
+        }
+        Ok(())
+    }
+
     async fn dispatch(&self, ctx: &BatchCtx, call: &ToolCall) -> DispatchResult {
         let real = self.0.tool_plane.lock().unwrap().clone();
         if let Some(real) = real {
@@ -523,6 +536,20 @@ impl ToolPlane for ScriptedTools {
             },
             is_error: false,
         })
+    }
+
+    async fn dispatch_guarded(
+        &self,
+        ctx: &BatchCtx,
+        call: &ToolCall,
+        key: Option<broca_core::tool_plane::DispatchKey<'_>>,
+        guard: &broca_core::tool_plane::ToolOpenGuard,
+    ) -> DispatchResult {
+        let real = self.0.tool_plane.lock().unwrap().clone();
+        if let Some(real) = real {
+            return real.dispatch_guarded(ctx, call, key, guard).await;
+        }
+        self.dispatch(ctx, call).await
     }
 
     async fn batch_finished(&self, ctx: &BatchCtx) -> Result<(), ToolPlaneError> {
@@ -567,6 +594,11 @@ struct CoreExec {
 
 #[async_trait]
 impl RunExecutor for CoreExec {
+    fn provider_held_lifecycle(
+        &self,
+    ) -> Option<Arc<dyn broca_core::tool_plane::ProviderHeldLifecycle>> {
+        self.script.held_lifecycle.lock().unwrap().clone()
+    }
     async fn media_profile(
         &self,
         _request: &broca_protocol::request::SubmissionRequest,
@@ -751,7 +783,7 @@ impl RunExecutor for CoreExec {
                 cancel: control.cancel.clone().unwrap_or_default(),
                 // As the module's own runs do: a graceful stop ends the run at its next boundary.
                 stop: control.stop_requested.clone().unwrap_or_default(),
-                held: None,
+                held: control.provider_held_lifecycle.as_deref(),
                 approval: &approval,
                 hook_plane: control.hook_plane.clone(),
                 now_ms: &now,
@@ -942,7 +974,7 @@ impl Rig {
         Self::open_existing_as(dir, broca_module::actor::IDLE_TTL, false, harness).await
     }
 
-    async fn open_existing_as(
+    pub async fn open_existing_as(
         dir: PathBuf,
         idle_ttl: Duration,
         daemon_scopes: bool,

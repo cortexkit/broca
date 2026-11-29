@@ -103,12 +103,14 @@ fn intent(id: &str) -> Record {
         schema_pin: None,
         hooks: None,
         key_derived: None,
+        tool_route: None,
     })
 }
 
 fn outcome(id: &str, outcome: CallOutcome) -> Record {
     Record::ToolOutcome(ToolOutcome {
         yielded_by: None,
+        unsent_intent_key: None,
         run_id: "r".into(),
         batch_id: "b".into(),
         tool_call_id: ToolCallId(id.into()),

@@ -332,6 +332,7 @@ impl Daemon {
 pub fn frozen(state: &State) -> Arc<broca_records::record::PlanManifest> {
     let tool: broca_protocol::Tool = serde_json::from_value(json!({"name":"work","description":"does work","input_schema":state.schema.lock().unwrap().clone(),"module":MODULE,"execution_mode":"sequential"})).unwrap();
     Arc::new(broca_records::record::PlanManifest {
+        route_providers: Vec::new(),
         rich_ui: None,
         plan: broca_records::record::OpaqueJson::from_json_text(
             plan(&state.subscriptions, false).to_string(),

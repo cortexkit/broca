@@ -482,6 +482,16 @@ pub fn broca_role_describe_with_writers(
     ]
     .map(String::from)
     .to_vec();
+    if broca_protocol::tool_routes_served() {
+        let at = capabilities
+            .iter()
+            .position(|name| name == DELIVERY_ORDER_GROUP)
+            .unwrap();
+        capabilities.insert(
+            at,
+            cortexkit_role_llm_runner::capabilities::TOOL_ROUTES.into(),
+        );
+    }
     if broca_core::delivery_order::RIDES_V2_WRITER_ENABLED {
         // Historical envelope reads are supported before this build can record new notices.
         let at = capabilities

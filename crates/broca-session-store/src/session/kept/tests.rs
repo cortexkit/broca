@@ -753,12 +753,14 @@ fn tool_step(run: &str, step: u64, ordinal: &mut u64) -> Vec<Vec<Record>> {
                 schema_pin: None,
                 hooks: None,
                 key_derived: None,
+                tool_route: None,
             }),
             event(&format!("{run}-dispatched-{step}")),
         ],
         vec![
             Record::ToolOutcome(ToolOutcome {
                 yielded_by: None,
+                unsent_intent_key: None,
                 run_id: run.into(),
                 batch_id: batch.clone(),
                 tool_call_id: ToolCallId(call),

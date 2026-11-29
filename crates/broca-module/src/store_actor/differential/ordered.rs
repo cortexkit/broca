@@ -96,6 +96,7 @@ fn plan() -> Arc<PlanManifest> {
         {"module": OCCI, "interrupt": true},
     ]});
     Arc::new(PlanManifest {
+        route_providers: Vec::new(),
         rich_ui: None,
         plan: OpaqueJson::from_json_text(plan.to_string()).unwrap(),
         plan_identity: "plan-1".into(),

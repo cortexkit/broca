@@ -419,6 +419,7 @@ async fn a_planned_session_heads_alike() {
         "senders": [{"module": "occipital", "idle_start": true}],
     });
     let manifest = broca_records::record::PlanManifest {
+        route_providers: Vec::new(),
         rich_ui: Some(
             serde_json::from_value(
                 serde_json::json!({"dialect": "1.0", "catalog_digest": "a".repeat(64)}),

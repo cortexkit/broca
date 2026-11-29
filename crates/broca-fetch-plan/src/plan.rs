@@ -70,6 +70,7 @@ pub struct Plan {
     /// SHA-256, as 64 lowercase hex characters, of the plan's RFC 8785 (JCS) bytes.
     pub identity: String,
     pub tool_items: Vec<Item>,
+    pub routes: BTreeMap<String, (usize, cortexkit_role_llm_runner::tool_routes::ToolRoutes)>,
     pub system_text_items: Vec<Item>,
     pub compaction_item: Option<Item>,
     pub step_items: Vec<StepItem>,
@@ -466,6 +467,20 @@ pub fn parse_plan_with(
     compaction: CompactionSupport,
     output_refs: OutputRefsSupport,
 ) -> Result<Plan, Refusal> {
+    parse_plan_supporting_routes(
+        plan,
+        compaction,
+        output_refs,
+        broca_protocol::tool_routes_served(),
+    )
+}
+
+pub(crate) fn parse_plan_supporting_routes(
+    plan: &Value,
+    compaction: CompactionSupport,
+    output_refs: OutputRefsSupport,
+    tool_routes: bool,
+) -> Result<Plan, Refusal> {
     if let Some(object) = plan.as_object() {
         cortexkit_role_llm_runner::sender_succession::check_plan(
             object,
@@ -479,10 +494,23 @@ pub fn parse_plan_with(
             .map_err(Refusal::invalid)?;
     }
     cortexkit_role_llm_runner::upfront::check_plan(plan, false).map_err(Refusal::invalid)?;
-    cortexkit_role_llm_runner::tool_routes::check_plan(plan, false).map_err(Refusal::invalid)?;
+    cortexkit_role_llm_runner::tool_routes::check_plan(plan, tool_routes)
+        .map_err(Refusal::invalid)?;
     check_output_refs(plan, output_refs)?;
     let object = plan.as_object().ok_or_else(|| Refusal::invalid("plan"))?;
     let tool_items = items(object, "tool_items", true)?;
+    let routes = object["tool_items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .zip(&tool_items)
+        .enumerate()
+        .filter_map(|(index, (raw, item))| {
+            let routes = serde_json::from_value(raw.get("routes")?.clone())
+                .expect("the tool routes were checked above");
+            Some((item.provider.clone(), (index, routes)))
+        })
+        .collect();
     let mut system_text_items = items(object, "system_text_items", true)?;
     read_system_text_facts(object, &mut system_text_items)?;
     if let Some((index, _)) = system_text_items.iter().enumerate().find(|(_, item)| {
@@ -650,6 +678,7 @@ pub fn parse_plan_with(
         text: serde_json::to_string(plan).expect("a JSON value serializes"),
         identity: plan_identity(plan)?,
         tool_items,
+        routes,
         system_text_items,
         compaction_item,
         step_items,

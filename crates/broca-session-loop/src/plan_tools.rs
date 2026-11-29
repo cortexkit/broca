@@ -8,6 +8,7 @@
 
 use std::sync::Arc;
 
+use broca_core::capability::ToolManifest;
 use broca_core::tool_plane::CompatibleTool;
 use broca_protocol::request::Tool;
 use broca_records::{record::FetchOutcome, record::PlanManifest};
@@ -21,6 +22,63 @@ pub fn take_compatible_tools(
     offered: &Arc<Vec<Tool>>,
     changes: &[CompatibleTool],
 ) -> Option<(PlanManifest, Arc<Vec<Tool>>)> {
+    if changes.is_empty() {
+        return None;
+    }
+    let dispatch = if manifest.has_marked_tools() {
+        Some(
+            ToolManifest::from_shared_tools(Arc::clone(&manifest.tools))
+                .with_plan_manifest(manifest)
+                .ok()?,
+        )
+    } else {
+        None
+    };
+    // A compatible minor can refresh the provider schema but cannot drop or take over the
+    // runner's frozen routing field. Keep the old pin together with the old schema on a clash.
+    let mut augmented = std::collections::HashMap::new();
+    let changes = changes
+        .iter()
+        .filter(|change| {
+            let Some(routes) = dispatch
+                .as_ref()
+                .and_then(|d| d.tool_routes(&change.tool.name))
+            else {
+                return true;
+            };
+            if let Some(tool) = manifest.tools.iter().find(|tool| {
+                tool.name == change.tool.name
+                    && tool.module.as_deref() == Some(change.provider.as_str())
+            }) {
+                let raw = manifest.raw_routed_tool(&change.provider, tool);
+                let pin = dispatch
+                    .as_ref()
+                    .and_then(|d| d.provider_declarations(&change.provider))
+                    .and_then(|d| d.schema_pins.as_ref())
+                    .and_then(|pins| pins.get(&tool.name));
+                if raw.description == change.tool.description
+                    && raw.has_same_input_schema(&change.tool)
+                    && pin == Some(&change.pin)
+                {
+                    return false;
+                }
+            }
+            let schema = change.tool.input_schema.parse();
+            if routes.check_schema(&schema, 0).is_err()
+                || !schema.is_object()
+                || schema
+                    .get("properties")
+                    .is_some_and(|properties| !properties.is_object())
+            {
+                return false;
+            }
+            augmented.insert(
+                change.tool.name.as_str(),
+                broca_protocol::json::Json::from(routes.offer(&schema)),
+            );
+            true
+        })
+        .collect::<Vec<_>>();
     let change_of = |provider: Option<&str>, name: &str| {
         changes
             .iter()
@@ -31,7 +89,14 @@ pub fn take_compatible_tools(
         for tool in tools {
             if let Some(change) = change_of(provider.or(tool.module.as_deref()), &tool.name) {
                 tool.description.clone_from(&change.tool.description);
-                tool.input_schema.clone_from(&change.tool.input_schema);
+                let schema = if provider.is_none() {
+                    augmented
+                        .get(tool.name.as_str())
+                        .unwrap_or(&change.tool.input_schema)
+                } else {
+                    &change.tool.input_schema
+                };
+                tool.input_schema.clone_from(schema);
                 took = true;
             }
         }
@@ -95,6 +160,7 @@ mod tests {
 
     fn manifest() -> PlanManifest {
         PlanManifest {
+            route_providers: Vec::new(),
             rich_ui: None,
             plan: broca_records::record::OpaqueJson::from_json_text(json!({}).to_string()).unwrap(),
             plan_identity: "plan-1".into(),
@@ -186,5 +252,72 @@ mod tests {
         ] {
             assert_eq!(take_compatible_tools(&manifest, &offered, &[change]), None);
         }
+    }
+
+    #[test]
+    fn tool_routes_compatible_minor_preserves_the_argument_and_clash_preserves_the_pin() {
+        let mut manifest = manifest();
+        manifest.route_providers.push("aft".into());
+        manifest.plan = broca_records::record::OpaqueJson::from_json_text(json!({"tool_items":[{
+            "provider":"aft", "params":{}, "routes":{"argument":"machine","description":"Pick a machine",
+                "values":[{"value":"office","provider":"other"}]}
+        }]}).to_string()).unwrap();
+        let FetchOutcome::Answered {
+            declarations_frozen: Some(frozen),
+            ..
+        } = &mut manifest.fetches[0].outcome
+        else {
+            panic!("missing frozen catalog")
+        };
+        frozen.routed_tools = Some(["read".into()].into());
+        let property = json!({"type":"string","description":"Pick a machine"});
+        Arc::make_mut(&mut manifest.tools)[0].input_schema =
+            json!({"type":"object","properties":{"machine":property}}).into();
+        // No taken shape means no advance of the signed floor at the prefix rebuild.
+        assert!(take_compatible_tools(
+            &manifest,
+            &manifest.tools,
+            &[CompatibleTool {
+                provider: "aft".into(),
+                tool: tool("read", Some("aft"), "Read a file."),
+                pin: pin('a', 2)
+            }]
+        )
+        .is_none());
+        let mut newer = tool("read", Some("aft"), "Read a range.");
+        newer.input_schema =
+            json!({"type":"object","properties":{"start":{"type":"integer"}}}).into();
+        let change = CompatibleTool {
+            provider: "aft".into(),
+            tool: newer.clone(),
+            pin: pin('c', 2),
+        };
+        let (new, offered) = take_compatible_tools(&manifest, &manifest.tools, &[change]).unwrap();
+        let expected =
+            json!({"type":"object","properties":{"start":{"type":"integer"}, "machine":property}});
+        assert_eq!(new.tools[0].input_schema.parse(), expected);
+        assert_eq!(offered[0].input_schema.parse(), expected);
+        let FetchOutcome::Answered {
+            tools,
+            declarations_frozen: Some(frozen),
+            ..
+        } = &new.fetches[0].outcome
+        else {
+            panic!("missing refreshed catalog")
+        };
+        assert_eq!(tools[0].input_schema, newer.input_schema);
+        assert_eq!(frozen.schema_pins.as_ref().unwrap()["read"], pin('c', 2));
+
+        newer.input_schema =
+            json!({"type":"object","properties":{"machine":{"type":"integer"}}}).into();
+        let clash = CompatibleTool {
+            provider: "aft".into(),
+            tool: newer,
+            pin: pin('d', 2),
+        };
+        assert!(
+            take_compatible_tools(&new, &offered, &[clash]).is_none(),
+            "a clash must not take the new schema or pin"
+        );
     }
 }

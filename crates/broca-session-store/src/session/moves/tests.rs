@@ -39,11 +39,23 @@ async fn history<'a>(
     store: &'a LocalBackend,
     deployment: &DeploymentKey,
 ) -> Session<&'a LocalBackend> {
+    history_with_setup(store, deployment, None).await
+}
+
+async fn history_with_setup<'a>(
+    store: &'a LocalBackend,
+    deployment: &DeploymentKey,
+    route_floor: Option<&Path>,
+) -> Session<&'a LocalBackend> {
     let setup_key = deployment.setup_key_for(deployment.new_sessions()).unwrap();
-    let (setup, _) = SetupStore::new(store, &setup_key)
+    let (mut setup, _) = SetupStore::new(store, &setup_key)
         .put(PartKind::SystemText, b"synthetic system")
         .await
         .unwrap();
+    if route_floor.is_some() {
+        // Reuse the existing digest without a second blob write. The record changes its kind.
+        setup.kind = PartKind::RoutedPlan;
+    }
     let mut session = Session::create(store, addr(), triple(), deployment, false)
         .await
         .unwrap();
@@ -87,6 +99,13 @@ async fn history<'a>(
         .append(&[Record::RunStart(Box::new(start))], true)
         .await
         .unwrap();
+    if let Some(floor) = route_floor {
+        assert_routed_floor(floor);
+        assert_eq!(
+            session.head().features,
+            [broca_records::floor::TOOL_ROUTES_FEATURE]
+        );
+    }
     let media = b"synthetic image";
     let image = serde_json::from_value(serde_json::json!({"kind":"image", "mime":"image/png", "byte_size":media.len(), "sha256":hex(&Sha256::digest(media)), "width":1, "height":1})).unwrap();
     session
@@ -137,8 +156,188 @@ async fn history<'a>(
         )
         .await
         .unwrap();
-    session.seal(None, 100).await.unwrap();
+    if route_floor.is_none() {
+        session.seal(None, 100).await.unwrap();
+    }
     session
+}
+
+fn assert_routed_floor(floor: &Path) {
+    assert_eq!(std::fs::read_to_string(floor).unwrap(), "tool-routes/v1\n");
+}
+
+#[test]
+fn tool_routes_marked_head_rechecks_a_fresh_floor_on_append_without_rewriting_the_head() {
+    block_on(async {
+        let source = Root::new();
+        let fresh = Root::new();
+        let deployment = DeploymentKey::new(7, &[4; 32]).creating(Cipher::None);
+        let store = LocalBackend::new(&source.0);
+        let basename = broca_records::floor::FEATURE_FLOOR_FILENAME;
+        drop(history_with_setup(&store, &deployment, Some(&source.0.join(basename))).await);
+        std::fs::create_dir_all(&fresh.0).unwrap();
+        let store = LocalBackend::for_state_root(&source.0, &fresh.0);
+        let mut session = Session::load(&store, addr(), &triple(), &deployment)
+            .await
+            .unwrap();
+        let key = deployment.setup_key_for(Cipher::None).unwrap();
+        let (plan, _) = SetupStore::new(&store, &key)
+            .put(PartKind::RoutedPlan, b"synthetic system")
+            .await
+            .unwrap();
+        let version = session.head_version();
+        session
+            .append(
+                &[Record::SetupStub(crate::record::SetupStub {
+                    parts: vec![plan],
+                    model: broca_protocol::ModelHandle {
+                        provider_module_id: "p".into(),
+                        model_id: "m".into(),
+                    },
+                    tool_names: Vec::new(),
+                    render_key: None,
+                })],
+                true,
+            )
+            .await
+            .unwrap();
+        assert_routed_floor(&fresh.0.join(basename));
+        assert_eq!(session.head_version(), version);
+    });
+}
+
+#[test]
+fn tool_routes_queued_first_plan_fences_its_receipt_before_a_crash_and_drain() {
+    block_on(async {
+        let source = Root::new();
+        let deployment = DeploymentKey::new(7, &[4; 32]).creating(Cipher::None);
+        let store = LocalBackend::new(&source.0);
+        let mut session = history(&store, &deployment).await;
+        let mut start = session
+            .records_from(0)
+            .await
+            .unwrap()
+            .into_iter()
+            .find_map(|(_, r)| match r {
+                Record::RunStart(start) => Some(start),
+                _ => None,
+            })
+            .unwrap();
+        start.run_id = "active".into();
+        session
+            .append(&[Record::RunStart(start)], true)
+            .await
+            .unwrap();
+
+        let key = deployment.setup_key_for(Cipher::None).unwrap();
+        let (plan, _) = SetupStore::new(&store, &key).put(PartKind::RoutedPlan,
+            br#""{\"tool_items\":[{\"provider\":\"aft\",\"routes\":{\"argument\":\"machine\",\"description\":\"Paired computer\",\"values\":[{\"value\":\"here\",\"provider\":\"aft\"}]}}]}""#,
+        ).await.unwrap();
+        let queued = Record::QueuedSend(crate::record::QueuedSend {
+            submission_id: "queued-first-plan".into(),
+            send_id: Some("first-plan".into()),
+            input: vec![Message::new(
+                Role::User,
+                vec![ContentBlock::Text {
+                    text: "wait until the active run finishes".into(),
+                }],
+            )],
+            setup: Vec::new(),
+            written_at_ms: None,
+            ts_ms: None,
+            request: None,
+            receipt: Some(serde_json::json!({"manifest":{"parts":[plan],"rest":null}}).into()),
+            delivery: None,
+            media: Vec::new(),
+            message_marks: None,
+            named_speaker: None,
+            kept_notice: None,
+        });
+        let floor = source.0.join(broca_records::floor::FEATURE_FLOOR_FILENAME);
+        assert!(!floor.exists());
+        std::fs::create_dir(&floor).unwrap();
+        assert!(session
+            .append(std::slice::from_ref(&queued), true)
+            .await
+            .is_err());
+        assert!(
+            session.operations.queue.is_empty(),
+            "a receipt cannot commit without its floor"
+        );
+        std::fs::remove_dir(&floor).unwrap();
+        session.append(&[queued], true).await.unwrap();
+        assert_routed_floor(&floor);
+        drop(session);
+
+        let recovered = Session::load(&store, addr(), &triple(), &deployment)
+            .await
+            .unwrap();
+        assert_eq!(
+            recovered.operations.queue[0].submission_id,
+            "queued-first-plan"
+        );
+        assert_eq!(recovered.operations.run.as_ref().unwrap().run_id, "active");
+        assert!(recovered
+            .head()
+            .features
+            .iter()
+            .any(|f| f == broca_records::floor::TOOL_ROUTES_FEATURE));
+    });
+}
+
+#[test]
+fn tool_routes_floor_fences_deduplicated_append_checkpoint_and_move_activation() {
+    block_on(async {
+        let source = Root::new();
+        let staged = Root::new();
+        let destination = Root::new();
+        let checkpoint_floor = Root::new();
+        let deployment = DeploymentKey::new(7, &[4; 32]).creating(Cipher::None);
+        let store = LocalBackend::new(&source.0);
+        let basename = broca_records::floor::FEATURE_FLOOR_FILENAME;
+        let session = history_with_setup(&store, &deployment, Some(&source.0.join(basename))).await;
+        drop(session);
+        // Re-open the same stored log against a fresh placement floor. A checkpoint still
+        // has to fence its publication even when the source head already listed the feature.
+        let replacement = LocalBackend::for_state_root(&source.0, &checkpoint_floor.0);
+        std::fs::create_dir_all(&checkpoint_floor.0).unwrap();
+        let mut session = Session::load(&replacement, addr(), &triple(), &deployment)
+            .await
+            .unwrap();
+        session.seal(None, 100).await.unwrap();
+        assert_routed_floor(&checkpoint_floor.0.join(basename));
+        drop(session);
+        let (_, version) = store.read_head(&addr()).await.unwrap().unwrap();
+        let export = Export::pinned(&store, &addr(), version, "durable", &deployment)
+            .await
+            .unwrap();
+        export.stage(&staged.0, &addr(), &deployment).await.unwrap();
+        let floor = destination.0.join(basename);
+        std::fs::create_dir_all(&floor).unwrap();
+        assert!(export
+            .activate(
+                &staged.0,
+                &destination.0,
+                &addr(),
+                &deployment,
+                &destination.0
+            )
+            .is_err());
+        let receiver = LocalBackend::new(&destination.0);
+        assert!(receiver.read_head(&addr()).await.unwrap().is_none());
+        std::fs::remove_dir(&floor).unwrap();
+        export
+            .activate(
+                &staged.0,
+                &destination.0,
+                &addr(),
+                &deployment,
+                &destination.0,
+            )
+            .unwrap();
+        assert_routed_floor(&floor);
+        assert!(receiver.read_head(&addr()).await.unwrap().is_some());
+    });
 }
 
 #[test]
@@ -201,10 +400,22 @@ fn ciphertext_and_plain_exports_roundtrip_with_setup_deduplication() {
             std::fs::write(&setup_file, &incoming.files[setup_path]).unwrap();
             let modified = setup_file.metadata().unwrap().modified().unwrap();
             incoming
-                .activate(&staging.0, &destination.0, &addr())
+                .activate(
+                    &staging.0,
+                    &destination.0,
+                    &addr(),
+                    &deployment,
+                    &destination.0,
+                )
                 .unwrap();
             incoming
-                .activate(&staging.0, &destination.0, &addr())
+                .activate(
+                    &staging.0,
+                    &destination.0,
+                    &addr(),
+                    &deployment,
+                    &destination.0,
+                )
                 .unwrap();
             assert_eq!(setup_file.metadata().unwrap().modified().unwrap(), modified);
             let receiver = LocalBackend::new(&destination.0);
@@ -383,7 +594,13 @@ fn activation_resumes_after_each_file_rename_and_rejects_unreachable_files_befor
                 assert!(!destination.0.join(&head_path).exists());
             }
             export
-                .activate(&staging.0, &destination.0, &addr())
+                .activate(
+                    &staging.0,
+                    &destination.0,
+                    &addr(),
+                    &deployment,
+                    &destination.0,
+                )
                 .unwrap();
             let receiver = LocalBackend::new(&destination.0);
             assert!(

@@ -432,6 +432,7 @@ impl<B: SessionBackend> Session<B> {
                 checkpoint.transcript_base,
             )
         };
+        self.fence_checkpoint(&settled)?;
         let checkpoint_body = Checkpoint {
             covers_through: reverted_seq,
             next_seq: reverted_seq + 1,

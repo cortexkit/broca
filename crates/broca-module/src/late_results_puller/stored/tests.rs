@@ -16,6 +16,7 @@ fn fixture(held: bool) -> (StoredLineage, RegistrationRow, LateEntry) {
         schema_pin: None,
         hooks: None,
         key_derived: None,
+        tool_route: None,
     });
     let mut records = vec![(1, intent)];
     if held {
@@ -46,6 +47,7 @@ fn fixture(held: bool) -> (StoredLineage, RegistrationRow, LateEntry) {
                 module: "tools".into(),
                 bind: BindIdentity::new("/project", "h", "s"),
                 scope: None,
+                routed: false,
             },
             state: RegistrationState::Registered,
         },

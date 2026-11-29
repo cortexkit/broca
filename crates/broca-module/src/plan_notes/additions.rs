@@ -55,6 +55,14 @@ pub(super) fn append_to(
     }
     for tool in facts.pending.tools.iter() {
         let name = tool.name.as_str();
+        if tool.module.as_deref().is_some_and(|provider| {
+            routed_addition(facts.pending, provider, || {
+                facts.pending.marks_tool(provider, name)
+            })
+        }) {
+            // An inline note cannot freeze the pending item's route table. Wait for full apply.
+            continue;
+        }
         if !seen.insert(name) || refused.contains(name) {
             continue;
         }
@@ -95,4 +103,25 @@ pub(super) fn append_to(
             tool_dispatch: Some(tool_dispatch),
         });
     }
+}
+
+fn routed_addition(plan: &PlanManifest, provider: &str, marked: impl FnOnce() -> bool) -> bool {
+    plan.has_tool_routes()
+        && (plan
+            .route_providers
+            .iter()
+            .any(|route| broca_protocol::same_module(route, provider))
+            || marked())
+}
+
+#[test]
+fn tool_routes_inline_notes_do_not_probe_marks_for_a_route_free_plan() {
+    let plan: PlanManifest = serde_json::from_value(serde_json::json!({
+        "plan":"{}","plan_identity":"p","composition_digest":"c","fetches":[],
+        "tools":[],"system_text":"","system_digest":"s","join_version":1,"role_versions":{}
+    }))
+    .unwrap();
+    assert!(!routed_addition(&plan, "provider", || panic!(
+        "route-free plan must not scan marks"
+    )));
 }

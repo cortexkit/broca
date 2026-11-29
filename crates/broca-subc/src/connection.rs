@@ -177,7 +177,11 @@ impl RejectedMessage {
     }
 
     pub fn code(&self) -> &str {
-        self.code.as_deref().unwrap_or("")
+        self.structured_code().unwrap_or("")
+    }
+
+    pub(crate) fn structured_code(&self) -> Option<&str> {
+        self.code.as_deref()
     }
 
     pub fn provider_detail(&self) -> Option<&serde_json::Value> {
@@ -4693,7 +4697,12 @@ pub(crate) fn classify_tool_route_refusal(rejection: &RejectedMessage) -> ToolRo
     if rejection_is_unknown_channel(rejection) {
         return ToolRouteRefusal::Reopen;
     }
-    match rejection.code() {
+    classify_tool_route_code(rejection.code())
+}
+
+pub(crate) fn classify_tool_route_code(code: &str) -> ToolRouteRefusal {
+    match code {
+        "unknown_channel" => ToolRouteRefusal::Reopen,
         "stale_route_epoch" | "route_not_bound" | "route_reclaimed" => ToolRouteRefusal::Reopen,
         "outcome_unknown_root_reclaimed" => ToolRouteRefusal::OutcomeUnknown,
         _ => ToolRouteRefusal::Other,

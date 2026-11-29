@@ -170,6 +170,10 @@ pub(super) async fn take_deposited<W: Writer, P, T>(
             seal: None,
         });
     let planned = planned_calls(writer);
+    let routed_plan = admission
+        .manifest
+        .as_ref()
+        .is_some_and(|manifest| manifest.has_tool_routes());
     // The batch as it reads once the deposited results are written.
     let mut after = batch.clone();
     let mut records = Vec::new();
@@ -184,9 +188,29 @@ pub(super) async fn take_deposited<W: Writer, P, T>(
         else {
             continue;
         };
+        let intent = if routed_plan {
+            writer.tool_intent(&held.call_key).await?
+        } else {
+            None
+        };
+        let call = deposited_input(
+            call,
+            intent.as_ref().and_then(|intent| intent.args.as_ref()),
+        );
+        let call = call.as_ref();
         let resolved = match checked(&ctx, DispatchResult::Completed(result)) {
             DispatchResult::Completed(result) => {
-                post_tool(hooks.as_ref(), batch.step_id, call, &held.call_key, result).await
+                let fact = intent
+                    .as_ref()
+                    .and_then(|intent| intent.tool_route.as_ref())
+                    .and_then(|route| serde_json::from_value(route.parse()).ok());
+                let answered = dispatch::target_answered(&result);
+                let mut resolved =
+                    post_tool(hooks.as_ref(), batch.step_id, call, &held.call_key, result).await;
+                if let Some(fact) = fact.filter(|_| answered) {
+                    dispatch::append_route_part(&mut resolved.result, &fact);
+                }
+                resolved
             }
             other => resolve(call, other).into(),
         };
@@ -219,6 +243,10 @@ pub(super) async fn take_deposited<W: Writer, P, T>(
         if batch.state(position) == CallState::HeldSuccessor
             && after.state(position) == CallState::Dispatched
         {
+            let unsent_intent_key = batch.calls[position]
+                .routed
+                .then(|| batch.key(position).map(str::to_owned))
+                .flatten();
             terminal_with_reason(
                 &mut records,
                 &admission.run_id,
@@ -228,6 +256,9 @@ pub(super) async fn take_deposited<W: Writer, P, T>(
                 None,
                 Some((seams.now_ms)()),
             );
+            if let Some(Record::ToolOutcome(record)) = records.last_mut() {
+                record.unsent_intent_key = unsent_intent_key;
+            }
         }
     }
     writer.append(&records, true).await?;
@@ -235,6 +266,33 @@ pub(super) async fn take_deposited<W: Writer, P, T>(
         lifecycle.terminal_synced(&ctx, &id).await;
     }
     Ok(true)
+}
+
+fn deposited_input<'a>(
+    call: &'a ToolCall,
+    args: Option<&broca_protocol::json::Json>,
+) -> std::borrow::Cow<'a, ToolCall> {
+    match args {
+        None => std::borrow::Cow::Borrowed(call),
+        Some(args) => std::borrow::Cow::Owned(ToolCall {
+            input: args.clone(),
+            ..call.clone()
+        }),
+    }
+}
+
+#[test]
+fn tool_routes_deposited_input_borrows_original_when_no_args_were_rewritten() {
+    let call = ToolCall {
+        tool_call_id: ToolCallId("one".into()),
+        tool_name: "read".into(),
+        input: serde_json::json!({"path":"notes.txt"}).into(),
+        thought_signature: None,
+        provider_state: None,
+    };
+    assert!(
+        matches!(deposited_input(&call, None), std::borrow::Cow::Borrowed(original) if std::ptr::eq(original, &call))
+    );
 }
 
 /// Pauses the run at a boundary, durably, before the run reports it. A caller's cancel wins

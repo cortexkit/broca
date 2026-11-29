@@ -31,9 +31,12 @@ pub const FEATURE_FLOOR_FILENAME: &str = "feature-floor";
 /// refuses every build that predates the session store.
 pub const SESSION_STORAGE_FEATURE: &str = "session-storage/v1";
 
+/// Sessions with a frozen tool-routing plan, whose setup part is must-understand.
+pub const TOOL_ROUTES_FEATURE: &str = "tool-routes/v1";
+
 /// Every feature name this build knows, which `ck-broca --known-features` prints for release
 /// placement to check against the floor.
-pub const KNOWN_FEATURES: &[&str] = &[SESSION_STORAGE_FEATURE];
+pub const KNOWN_FEATURES: &[&str] = &[SESSION_STORAGE_FEATURE, TOOL_ROUTES_FEATURE];
 
 /// Serializes raises within this process, so two raises at once cannot each read the old floor
 /// and have one rename drop the other's name.

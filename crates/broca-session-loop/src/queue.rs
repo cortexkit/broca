@@ -252,6 +252,7 @@ fn part_ref(value: &Value) -> Result<PartRef, String> {
         PartKind::ProviderAnswer,
         PartKind::SystemText,
         PartKind::Plan,
+        PartKind::RoutedPlan,
         PartKind::Declarations,
         PartKind::ResponseFormat,
         PartKind::GlobalSystem,

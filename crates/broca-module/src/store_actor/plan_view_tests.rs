@@ -61,6 +61,7 @@ fn manifest(label: &str, extras: bool) -> broca_records::record::PlanManifest {
     let composition_digest =
         cortexkit_role_tool_provider::catalog::composition_digest(&composition).unwrap();
     broca_records::record::PlanManifest {
+        route_providers: Vec::new(),
         rich_ui: None,
         plan: broca_records::record::OpaqueJson::from_json_text(
             json!({

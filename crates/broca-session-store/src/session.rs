@@ -446,6 +446,8 @@ pub struct Session<B: SessionBackend> {
     reply_fallbacks: model_fallback::ReplyFallbacks,
 }
 
+mod store_features;
+
 /// Where a session stood when it was read: the head version, the open log, and how many of the
 /// log's bytes were read. A view loaded at a position never changes, so it can be kept and served
 /// again for as long as the session stays there.
@@ -1016,9 +1018,6 @@ impl<B: SessionBackend> Session<B> {
         records: &[Record],
         barrier: bool,
     ) -> Result<(u64, MediaFeed), SessionError> {
-        let timing = crate::metrics::Phase::Append
-            .start()
-            .with_session(|| Some(self.addr.0.clone()));
         if self.poisoned {
             return Err(SessionError::Poisoned);
         }
@@ -1028,6 +1027,12 @@ impl<B: SessionBackend> Session<B> {
         {
             return Err(SessionError::ChangeOpen);
         }
+        if records.iter().any(store_features::record_has_routes) {
+            self.require_routed_plan().await?;
+        }
+        let timing = crate::metrics::Phase::Append
+            .start()
+            .with_session(|| Some(self.addr.0.clone()));
         let encoded = self.encoder.batch(records)?;
         let first = encoded.first_seq.expect("a batch holds records");
         // The fold and the kept records hold the batch's facts with what they repeat interned:

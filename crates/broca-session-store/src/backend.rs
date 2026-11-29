@@ -55,6 +55,14 @@ impl From<io::Error> for BackendError {
 
 #[allow(async_fn_in_trait)]
 pub trait SessionBackend {
+    /// Durably admit reader features before publishing any record or head that requires them.
+    fn require_features(&self, features: &[&str]) -> Result<(), BackendError> {
+        if features.is_empty() {
+            Ok(())
+        } else {
+            Err(BackendError::Corrupt("backend has no feature floor"))
+        }
+    }
     /// The stored head and its version, or `None` when the session has no head.
     async fn read_head(&self, s: &SessionAddr) -> Result<Option<(Vec<u8>, Version)>, BackendError>;
     /// Stores `head` as version `next` if the stored head is still at `expected` (`None`: there
@@ -196,6 +204,9 @@ pub trait SessionBackend {
 /// A borrowed backend is a backend, so a session can borrow one for a short task (a test, a
 /// converter pass) or own a handle for its whole life (a session actor).
 impl<T: SessionBackend + ?Sized> SessionBackend for &T {
+    fn require_features(&self, features: &[&str]) -> Result<(), BackendError> {
+        (**self).require_features(features)
+    }
     async fn read_head(&self, s: &SessionAddr) -> Result<Option<(Vec<u8>, Version)>, BackendError> {
         (**self).read_head(s).await
     }
@@ -512,6 +523,9 @@ impl MemoryBackend {
 }
 
 impl SessionBackend for MemoryBackend {
+    fn require_features(&self, _features: &[&str]) -> Result<(), BackendError> {
+        Ok(())
+    }
     async fn read_head(&self, s: &SessionAddr) -> Result<Option<(Vec<u8>, Version)>, BackendError> {
         let sessions = self.sessions.lock().unwrap();
         Ok(sessions.get(s).and_then(|session| session.head.clone()))
@@ -816,6 +830,7 @@ impl SessionBackend for MemoryBackend {
 /// memory, loaded from the head file the first time a session is touched.
 pub struct LocalBackend {
     root: PathBuf,
+    feature_floor: Option<PathBuf>,
     fences: Mutex<HashMap<SessionAddr, Version>>,
     open_logs: Mutex<HashMap<(SessionAddr, Id128), File>>,
     /// Counts of actual file reads, for tests: reads of a log, and reads of only a log's
@@ -851,8 +866,18 @@ const PLAIN_SETUP_DIR: &str = "setup-plain";
 
 impl LocalBackend {
     pub fn new(root: impl Into<PathBuf>) -> Self {
+        let root = root.into();
+        let class_root = broca_records::session_storage::StorageClass::ALL
+            .iter()
+            .any(|class| {
+                root.file_name()
+                    .is_some_and(|name| name == class.store_dir())
+            });
+        let feature_floor =
+            (!class_root).then(|| root.join(broca_records::floor::FEATURE_FLOOR_FILENAME));
         Self {
-            root: root.into(),
+            root,
+            feature_floor,
             fences: Mutex::new(HashMap::new()),
             open_logs: Mutex::new(HashMap::new()),
             #[cfg(feature = "fs-override")]
@@ -862,6 +887,13 @@ impl LocalBackend {
             #[cfg(feature = "fs-override")]
             object_reads: None,
         }
+    }
+
+    /// A store under a deployed state root must share that root's placement floor.
+    pub fn for_state_root(root: impl Into<PathBuf>, state_root: &Path) -> Self {
+        let mut backend = Self::new(root);
+        backend.feature_floor = Some(state_root.join(broca_records::floor::FEATURE_FLOOR_FILENAME));
+        backend
     }
 
     /// Count actual file reads across handles belonging to one test runtime: in `reads` the reads
@@ -1335,6 +1367,15 @@ fn prune_versions(versions: &Path, now: std::time::SystemTime) -> io::Result<usi
 }
 
 impl SessionBackend for LocalBackend {
+    fn require_features(&self, features: &[&str]) -> Result<(), BackendError> {
+        if !features.is_empty() {
+            let floor = self.feature_floor.as_deref().ok_or(BackendError::Corrupt(
+                "class store has no state-root feature floor",
+            ))?;
+            broca_records::floor::raise_floor(floor, features)?;
+        }
+        Ok(())
+    }
     async fn read_head(&self, s: &SessionAddr) -> Result<Option<(Vec<u8>, Version)>, BackendError> {
         #[cfg(feature = "fs-override")]
         if let Some(reads) = &self.head_reads {

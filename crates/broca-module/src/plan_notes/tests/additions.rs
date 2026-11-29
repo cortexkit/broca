@@ -36,6 +36,28 @@ fn recorded(note: &DeliveredNote) -> PlanNotes {
 }
 
 #[test]
+fn tool_routes_pending_tool_waits_for_full_apply_without_an_inline_machine_argument() {
+    let applied = manifest(&["read"], "same");
+    let mut pending = manifest(&["read", "write"], "same");
+    let new = &mut std::sync::Arc::make_mut(&mut pending.tools)[1];
+    new.module = Some("other".into());
+    new.input_schema =
+        serde_json::json!({"type":"object","properties":{"machine":{"type":"string"}}}).into();
+    assert_eq!(
+        addition(at_start(&proposed(&applied, &pending)))
+            .tool
+            .unwrap()
+            .name,
+        "write"
+    );
+    pending.route_providers.push("other".into());
+    let mut facts = proposed(&applied, &pending);
+    assert_eq!(at_start(&facts), AtStart::Wait(None));
+    facts.cache_lost = true;
+    assert_eq!(at_start(&facts), AtStart::Apply { reason: None });
+}
+
+#[test]
 fn an_exact_tool_addition_is_only_repeated_if_its_anchor_is_cut() {
     let applied = manifest(&["read"], "same");
     let pending = manifest(&["read", "write"], "same");

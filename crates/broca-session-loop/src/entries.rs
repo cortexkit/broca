@@ -109,6 +109,7 @@ pub struct Terminal {
     /// The key the outcome recorded for a call answered without a dispatch intent
     /// (`ToolOutcome::call_key`).
     call_key: Option<String>,
+    unsent_intent_key: Option<String>,
 }
 
 impl Terminal {
@@ -151,6 +152,7 @@ impl Terminal {
             refused: outcome.outcome == CallOutcome::NotDispatched,
             seq,
             call_key: outcome.call_key.clone(),
+            unsent_intent_key: outcome.unsent_intent_key.clone(),
         }
     }
 }
@@ -1165,6 +1167,7 @@ pub fn turn_facts(ordinal: u64, assistant: &Message, events: &[CallEvent]) -> Tu
         key: Option<String>,
         schema_pin: Option<String>,
         dispatched_to: Option<String>,
+        tool_route: Option<broca_protocol::json::Json>,
         dispatched: bool,
         closed: bool,
         started: Option<u64>,
@@ -1181,6 +1184,7 @@ pub fn turn_facts(ordinal: u64, assistant: &Message, events: &[CallEvent]) -> Tu
                 key: None,
                 schema_pin: None,
                 dispatched_to: None,
+                tool_route: None,
                 dispatched: false,
                 closed: false,
                 started: None,
@@ -1207,6 +1211,7 @@ pub fn turn_facts(ordinal: u64, assistant: &Message, events: &[CallEvent]) -> Tu
                         slot.key.clone_from(&intent.call_key);
                     }
                     slot.dispatched_to.clone_from(&intent.module_id);
+                    slot.tool_route.clone_from(&intent.tool_route);
                     slot.schema_pin = intent.schema_pin.as_ref().and_then(|pin| {
                         served_schema_pin(
                             intent.tool_name.as_deref().unwrap_or(slot.tool_name),
@@ -1221,7 +1226,11 @@ pub fn turn_facts(ordinal: u64, assistant: &Message, events: &[CallEvent]) -> Tu
             CallEvent::Terminal(terminal) => {
                 let id = &terminal.tool_call_id;
                 let open = |slot: &Slot<'_>| slot.id == id && !slot.closed;
-                let position = if terminal.refused {
+                let position = if let Some(key) = terminal.unsent_intent_key.as_deref() {
+                    slots
+                        .iter()
+                        .position(|slot| open(slot) && slot.key.as_deref() == Some(key))
+                } else if terminal.refused {
                     slots
                         .iter()
                         .position(|slot| open(slot) && slot.key.is_none())
@@ -1234,6 +1243,11 @@ pub fn turn_facts(ordinal: u64, assistant: &Message, events: &[CallEvent]) -> Tu
                         slot.key.clone_from(&terminal.call_key);
                     }
                     slot.closed = true;
+                    if (terminal.refused || terminal.unsent_intent_key.is_some())
+                        && slot.tool_route.take().is_some()
+                    {
+                        slot.dispatched_to = None;
+                    }
                 }
                 if let Some(first) = slots.iter_mut().find(|slot| slot.id == id) {
                     if terminal.answered {
@@ -1259,6 +1273,7 @@ pub fn turn_facts(ordinal: u64, assistant: &Message, events: &[CallEvent]) -> Tu
                 dispatched_at_ms: slot.started,
                 finished_at_ms: slot.finished,
                 unanswered: slot.unanswered,
+                tool_route: slot.tool_route,
             })
         })
         .collect();
@@ -2251,6 +2266,7 @@ mod open_calls_tests {
             schema_pin: None,
             hooks: None,
             key_derived: None,
+            tool_route: None,
         })
     }
 

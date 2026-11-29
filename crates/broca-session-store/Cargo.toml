@@ -13,6 +13,7 @@ broca-owner-only = { path = "../broca-owner-only" }
 # Content types and renderer inputs only. This crate must never depend on broca-store or
 # broca-core: the session store is built standalone.
 broca-protocol = { path = "../broca-protocol" }
+broca-records = { path = "../broca-records" }
 serde.workspace = true
 serde_json.workspace = true
 # XChaCha20-Poly1305 on every platform, with random 192-bit nonces. Frames seal

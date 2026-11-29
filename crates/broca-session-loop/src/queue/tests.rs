@@ -100,6 +100,7 @@ fn a_queued_send_keeps_its_receipt_and_marks() {
 /// A plan manifest as a send's admission fetched it: a plan, a tool and system text.
 fn manifest() -> broca_records::record::PlanManifest {
     broca_records::record::PlanManifest {
+        route_providers: Vec::new(),
         rich_ui: None,
         plan: broca_records::record::OpaqueJson::from_json_text(
             serde_json::json!({"senders": [{"module": "aft"}]}).to_string(),

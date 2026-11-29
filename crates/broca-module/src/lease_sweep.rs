@@ -118,7 +118,7 @@ fn live_lease_files(
 ) -> io::Result<HashSet<String>> {
     let mut live = HashSet::new();
     for class in StorageClass::ALL {
-        let backend = LocalBackend::new(class.store_root(state_root));
+        let backend = LocalBackend::for_state_root(class.store_root(state_root), state_root);
         let (sessions, deletions) = backend.stored_sessions_and_deletions().map_err(described)?;
         let heads = sessions
             .iter()

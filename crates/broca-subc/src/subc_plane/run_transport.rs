@@ -24,11 +24,14 @@ struct Key {
     request: String,
     session: SessionKey,
     scope: ScopeKey,
+    run: Option<String>,
+    route: Option<RouteHandle>,
 }
 #[derive(Default)]
 struct Entry {
     state: Mutex<State>,
     refresh: tokio::sync::Mutex<()>,
+    routed: tokio::sync::OnceCell<FrozenProviderDeclarations>,
 }
 #[derive(Default)]
 struct State {
@@ -44,6 +47,7 @@ struct Cached {
 }
 type Cache = Mutex<HashMap<Key, Cached>>;
 static CACHE: LazyLock<Cache> = LazyLock::new(Cache::default);
+static ROUTED_CACHE: LazyLock<Cache> = LazyLock::new(Cache::default);
 static WARNINGS: LazyLock<Mutex<HashSet<(String, &'static str)>>> = LazyLock::new(Mutex::default);
 
 struct Snapshot {
@@ -136,6 +140,8 @@ fn cache_key(
         request: serde_json::to_string(request).ok()?,
         session: SubcToolPlane::session_key(bind),
         scope: scope_key(scope),
+        run: None,
+        route: None,
     })
 }
 
@@ -153,6 +159,7 @@ fn warn(provider: &str, cause: &'static str) {
 
 fn transport_only(mut facts: FrozenProviderDeclarations) -> FrozenProviderDeclarations {
     facts.schema_pins = None;
+    facts.routed_tools = None;
     facts
 }
 
@@ -175,6 +182,7 @@ fn drifted_tool<'a>(
             else {
                 return Some(tool.name.as_str());
             };
+            let raw = manifest.raw_routed_tool(provider, tool);
             let unchanged = match (
                 old.schema_pins
                     .as_ref()
@@ -189,8 +197,8 @@ fn drifted_tool<'a>(
                 (Some(before), Some(after)) => before == after,
                 _ => {
                     now.name == tool.name
-                        && now.description == tool.description
-                        && now.has_same_input_schema(tool)
+                        && now.description == raw.description
+                        && now.has_same_input_schema(raw)
                 }
             };
             (!unchanged).then_some(tool.name.as_str())
@@ -237,8 +245,9 @@ pub(super) fn compatible_tools(
                 .tools
                 .iter()
                 .find(|now| now.name == tool.name)?;
-            let unchanged = now.description == tool.description
-                && now.has_same_input_schema(tool)
+            let raw = manifest.raw_routed_tool(provider, tool);
+            let unchanged = now.description == raw.description
+                && now.has_same_input_schema(raw)
                 && pin.schema_digest == frozen.schema_digest;
             (!unchanged).then(|| CompatibleTool {
                 provider: provider.to_owned(),
@@ -333,6 +342,49 @@ impl SubcToolPlane {
         overrides
     }
 
+    pub(super) async fn routed_transport(
+        &self,
+        ctx: &BatchCtx,
+        provider: &str,
+        request: &cortexkit_role_tool_provider::catalog::CatalogRequest,
+        route: &RouteHandle,
+    ) -> Result<FrozenProviderDeclarations, ToolPlaneError> {
+        let mut key = cache_key(provider, request, &ctx.bind, ctx.scope.as_ref())
+            .ok_or_else(|| ToolPlaneError::Unavailable("invalid routed catalog request".into()))?;
+        key.run = Some(ctx.run_id.0.clone());
+        // A replacement route may reach another provider incarnation with different promises.
+        key.route = Some(*route);
+        let entry = slot(key, &ROUTED_CACHE);
+        entry
+            .routed
+            .get_or_try_init(|| async {
+                tokio::time::timeout(OPTIONAL_TOOL_BUDGET, async {
+                    let catalog = self.catalog_snapshot().await?;
+                    let catalog =
+                        if crate::provider_catalog::find_module(&catalog, provider).is_none() {
+                            self.refresh_catalog_snapshot().await?
+                        } else {
+                            catalog
+                        };
+                    let listed = crate::provider_catalog::find_module(&catalog, provider)
+                        .ok_or_else(|| {
+                            ToolPlaneError::Unavailable(
+                                "provider absent from daemon catalog".into(),
+                            )
+                        })?;
+                    self.read_transport_on_route(provider, request, route, listed)
+                        .await
+                        .map(|s| s.declarations)
+                })
+                .await
+                .map_err(|_| {
+                    ToolPlaneError::Unavailable(format!("{provider} transport discovery timed out"))
+                })?
+            })
+            .await
+            .cloned()
+    }
+
     async fn read_transport(
         &self,
         bind: &BindIdentity,
@@ -345,14 +397,6 @@ impl SubcToolPlane {
         let entry = crate::provider_catalog::find_module(&catalog, provider).ok_or_else(|| {
             ToolPlaneError::Unavailable("provider absent from daemon catalog".into())
         })?;
-        let keepalive = crate::provider_catalog::catalog_entry_provides(
-            entry,
-            cortexkit_role_tool_provider::CALL_KEEPALIVE_CAPABILITY,
-        );
-        let call_yield = crate::provider_catalog::catalog_entry_provides(
-            entry,
-            cortexkit_role_tool_provider::CALL_YIELD_V1,
-        );
         // A daemon without `scopes/v1` would drop the selector and bind the route unscoped,
         // so a scoped session's catalog is read only where the scope is attested.
         let selector = match scope {
@@ -387,12 +431,31 @@ impl SubcToolPlane {
             }
         }
         let _close = Close(self, route);
+        self.read_transport_on_route(provider, request, &route, entry)
+            .await
+    }
+
+    async fn read_transport_on_route(
+        &self,
+        provider: &str,
+        request: &cortexkit_role_tool_provider::catalog::CatalogRequest,
+        route: &RouteHandle,
+        entry: &subc_control::CatalogEntry,
+    ) -> Result<Snapshot, ToolPlaneError> {
+        let keepalive = crate::provider_catalog::catalog_entry_provides(
+            entry,
+            cortexkit_role_tool_provider::CALL_KEEPALIVE_CAPABILITY,
+        );
+        let call_yield = crate::provider_catalog::catalog_entry_provides(
+            entry,
+            cortexkit_role_tool_provider::CALL_YIELD_V1,
+        );
         let args = serde_json::to_value(request)
             .map_err(|error| ToolPlaneError::Unavailable(error.to_string()))?;
         let answer = self
             .conn
             .tool_call(
-                &route,
+                route,
                 broca_fetch_plan::CATALOG_OP,
                 &args,
                 None,
@@ -421,6 +484,8 @@ mod cache_tests {
             request: n.to_string(),
             session: SubcToolPlane::session_key(&BindIdentity::new("/project", "test", "capacity")),
             scope: None,
+            run: None,
+            route: None,
         }
     }
 

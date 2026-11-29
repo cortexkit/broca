@@ -506,6 +506,7 @@ mod records {
         PartKind::ProviderAnswer,
         PartKind::SystemText,
         PartKind::Plan,
+        PartKind::RoutedPlan,
         PartKind::Declarations,
         PartKind::ResponseFormat,
         PartKind::GlobalSystem,
@@ -643,6 +644,7 @@ mod records {
         dispatched_at_ms,
         finished_at_ms,
         unanswered,
+        tool_route,
     });
     crate::fuzzing::gen::fields!(ResultAppend {
         run_id,
@@ -838,6 +840,7 @@ mod records {
         schema_pin,
         hooks,
         key_derived,
+        tool_route,
     });
     crate::fuzzing::gen::fields!(ToolOutcome {
         run_id,
@@ -852,6 +855,7 @@ mod records {
         hooks,
         call_key,
         yielded_by,
+        unsent_intent_key,
     });
     crate::fuzzing::gen::fields!(Compaction { version, body });
     crate::fuzzing::gen::fields!(Marker {
@@ -1239,7 +1243,8 @@ mod operations {
         terminal,
         key,
         held_reply,
-        args
+        args,
+        routed
     });
     crate::fuzzing::gen::fields!(OpenBatch {
         batch_id,

@@ -431,6 +431,7 @@ impl Writer {
                 schema_pin: Some(Self::schema_pin(name).into()),
                 hooks: None,
                 key_derived: None,
+                tool_route: None,
             }));
             answers.push(Record::ToolReply(ToolReply {
                 run_id: run_id.to_owned(),
@@ -448,6 +449,7 @@ impl Writer {
             }));
             answers.push(Record::ToolOutcome(ToolOutcome {
                 yielded_by: None,
+                unsent_intent_key: None,
                 run_id: run_id.to_owned(),
                 batch_id: batch_id.clone(),
                 tool_call_id: id.clone(),
@@ -469,6 +471,7 @@ impl Writer {
                 dispatched_at_ms: Some(self.now()),
                 finished_at_ms: Some(self.now() + 700),
                 unanswered: None,
+                tool_route: None,
             });
         }
         self.ordinal = results_ordinal;

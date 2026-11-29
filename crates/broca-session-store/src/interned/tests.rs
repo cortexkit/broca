@@ -148,6 +148,7 @@ fn the_interner_keeps_only_what_records_hold() {
                 dispatched_at_ms: None,
                 finished_at_ms: None,
                 unanswered: None,
+                tool_route: None,
             }],
         }));
         interner.record(&mut record);

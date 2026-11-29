@@ -182,6 +182,7 @@ fn dispatched_at(run: &str, id: &str, step_id: u64, batch_id: &str) -> [Record; 
             schema_pin: None,
             hooks: None,
             key_derived: None,
+            tool_route: None,
         }),
     ]
 }
@@ -208,6 +209,7 @@ fn answered_in(run: &str, id: &str, batch_id: &str) -> [Record; 2] {
         }),
         Record::ToolOutcome(ToolOutcome {
             yielded_by: None,
+            unsent_intent_key: None,
             run_id: run.into(),
             batch_id: batch_id.into(),
             tool_call_id: ToolCallId(id.into()),

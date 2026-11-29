@@ -75,6 +75,10 @@ pub struct FrozenProviderDeclarations {
     /// using `tool-result/v1`. Missing or empty means no call is yieldable.
     #[serde(default, skip_serializing_if = "no_yield_tools")]
     pub yield_tools: Option<std::collections::BTreeSet<String>>,
+    /// Catalog tools marked remote whose plan item gave them a routing argument.
+    /// Route values are in the frozen plan, not in this set or in a live catalog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routed_tools: Option<std::collections::BTreeSet<String>>,
 }
 
 fn no_yield_tools(tools: &Option<std::collections::BTreeSet<String>>) -> bool {
@@ -89,6 +93,7 @@ impl FrozenProviderDeclarations {
             && self.late_results.is_none()
             && self.schema_pins.is_none()
             && no_yield_tools(&self.yield_tools)
+            && self.routed_tools.is_none()
     }
 }
 
@@ -326,6 +331,9 @@ pub struct PlanManifest {
     pub rich_ui: Option<broca_protocol::RichUiStamp>,
     /// The `plan` member of the session's first `session.send`, exactly as received.
     pub plan: OpaqueJson,
+    /// Providers whose checked plan items include routing, even when no tool was marked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub route_providers: Vec<String>,
     /// The plan's identity: SHA-256, as 64 lowercase hex characters, of the RFC 8785 (JCS)
     /// canonical bytes of `plan`. A later send's plan is the same plan exactly when its
     /// identity is equal.
@@ -376,6 +384,54 @@ pub enum FrozenFetchOutcome {
 }
 
 impl PlanManifest {
+    /// Even a route-bearing item with no marked tools is a plan an older build cannot admit.
+    pub fn has_tool_routes(&self) -> bool {
+        !self.route_providers.is_empty()
+    }
+
+    pub fn has_marked_tools(&self) -> bool {
+        self.has_tool_routes()
+            && self.fetches.iter().any(|f| {
+                matches!(&f.outcome,
+            FetchOutcome::Answered { declarations_frozen: Some(declarations), .. }
+                if declarations.routed_tools.as_ref().is_some_and(|tools| !tools.is_empty()))
+            })
+    }
+
+    pub fn marks_tool(&self, provider: &str, name: &str) -> bool {
+        self.fetches.iter().any(|f| {
+            f.provider == provider
+                && matches!(&f.outcome,
+            FetchOutcome::Answered { declarations_frozen: Some(declarations), .. }
+                if declarations.routed_tools.as_ref().is_some_and(|tools| tools.contains(name)))
+        })
+    }
+
+    /// The fetched provider definition, before runner-only fields were added for rendering.
+    pub fn raw_routed_tool<'a>(&'a self, provider: &str, offered: &'a Tool) -> &'a Tool {
+        if !self.has_tool_routes() {
+            return offered;
+        }
+        self.fetches
+            .iter()
+            .find_map(|f| match &f.outcome {
+                FetchOutcome::Answered {
+                    tools,
+                    declarations_frozen: Some(declarations),
+                    ..
+                } if f.provider == provider
+                    && declarations
+                        .routed_tools
+                        .as_ref()
+                        .is_some_and(|marked| marked.contains(&offered.name)) =>
+                {
+                    tools.iter().find(|tool| tool.name == offered.name)
+                }
+                _ => None,
+            })
+            .unwrap_or(offered)
+    }
+
     pub fn frozen_plan(&self) -> FrozenPlan {
         FrozenPlan {
             plan: self.plan.clone(),

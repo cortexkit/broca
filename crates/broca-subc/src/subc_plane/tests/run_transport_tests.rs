@@ -27,6 +27,7 @@ pub(in crate::subc_plane) fn plan(provider: &str, pinned: bool) -> PlanManifest 
     )
     .unwrap();
     PlanManifest {
+        route_providers: Vec::new(),
         rich_ui: None,
         plan: OpaqueJson::from_json_text(
             json!({"tool_items":[{"provider":provider,"preset":"worker"}]}).to_string(),
@@ -353,6 +354,31 @@ fn versioned_plan(provider: &str, version: &str) -> PlanManifest {
         reference_slots: None,
     };
     plan
+}
+
+#[tokio::test(start_paused = true)]
+async fn tool_routes_unchanged_provider_schema_is_neither_drift_nor_compatible_change() {
+    let provider = "transport-routed-unchanged";
+    let mut plan = versioned_plan(provider, "2.1.0");
+    plan.route_providers.push(provider.into());
+    let FetchOutcome::Answered {
+        declarations_frozen: Some(declarations),
+        ..
+    } = &mut plan.fetches[0].outcome
+    else {
+        panic!("no declarations")
+    };
+    declarations.routed_tools = Some(["bash".into()].into());
+    Arc::make_mut(&mut plan.tools)[0].input_schema =
+        json!({"type":"object","properties":{"machine":{"type":"string"}}}).into();
+    let conn = ScriptedToolPlaneConnection::new(
+        vec![inventory(provider)],
+        vec![Ok(versioned_catalog("2.1.0", "Run work", 'a'))],
+    );
+    let plane = SubcToolPlane::with_connection(conn, provider);
+    let bind = BindIdentity::new("/project", "test", "routed-versions");
+    plane.run_transport(&bind, None, &plan).await;
+    assert!(plane.compatible_tools(&bind, None, &plan).await.is_empty());
 }
 
 /// The newest catalog read for a run names the versioned tools a run at a prefix rebuild may

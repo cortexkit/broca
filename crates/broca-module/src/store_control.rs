@@ -871,7 +871,16 @@ impl StoreControl {
         {
             return;
         }
-        match self.tool_changed_event(outcome) {
+        let detail = outcome.detail.as_ref().map(|detail| detail.parse());
+        // A routed refusal says nothing about the default provider's frozen definition.
+        // Suppressing its event is intentional, even if the target omitted a pin.
+        if detail
+            .as_ref()
+            .is_some_and(|detail| detail["routed_target"] == true)
+        {
+            return;
+        }
+        match self.tool_changed_event(detail.as_ref()) {
             Ok((mid, event)) => units.boundary(mid, event),
             // Log at publication, not when seeding or replaying the projection from history.
             // The dispatched provider comes from the intent, never the refusal detail.
@@ -890,11 +899,12 @@ impl StoreControl {
 
     fn tool_changed_event(
         &self,
-        outcome: &broca_session_store::record::ToolOutcome,
+        detail: Option<&serde_json::Value>,
     ) -> Result<(&str, LiveEvent), &'static str> {
         let mid = self.assistant_mid.as_deref().ok_or("assistant_mid")?;
-        let detail = outcome.detail.as_ref().ok_or("detail")?.parse();
-        let detail = detail.as_object().ok_or("detail")?;
+        let detail = detail
+            .and_then(serde_json::Value::as_object)
+            .ok_or("detail")?;
         let provider = detail
             .get("provider")
             .and_then(serde_json::Value::as_str)

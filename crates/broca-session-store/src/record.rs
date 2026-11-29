@@ -518,6 +518,10 @@ message! {
         /// Why the call has no answer from its tool, when it has none: reads serve it as the
         /// call's `unanswered`. Absent for a call its tool answered.
         8 opt unanswered: Unanswered,
+        /// A copy of the intent's display-only routing fact, so history reads can show it
+        /// after the tool turn's results have been placed without rereading the intent.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        9 opt tool_route: broca_protocol::json::Json,
     }
 }
 
@@ -580,6 +584,15 @@ values! {
         /// The provider's frozen render config, from which the renderer of each of the run's
         /// requests is rebuilt. Opaque to the store and the run loop.
         8 RenderConfig,
+        /// A plan that carries tool routes. An older reader refuses this unknown part kind
+        /// rather than resuming and sending the routing argument to the default provider.
+        9 RoutedPlan,
+    }
+}
+
+impl PartKind {
+    pub fn is_plan(self) -> bool {
+        matches!(self, Self::Plan | Self::RoutedPlan)
     }
 }
 
@@ -1010,6 +1023,10 @@ message! {
         /// be derived from a position again; this marks it as derived, so the record converts
         /// back exactly.
         13 opt key_derived: bool,
+        /// Display only: an older reader may skip it because module_id, args and schema_pin
+        /// already say what was dispatched, and the transcript stores the call as asked.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        14 opt tool_route: broca_protocol::json::Json,
     }
 }
 
@@ -1059,6 +1076,11 @@ message! {
         /// steer (llm-runner `call_yield`), whose later terminal for it becomes a notice. Absent
         /// for every other call. A build without it skips it and settles that terminal unread.
         12 opt yielded_by: String,
+        /// Display correlation for a routed call proven never sent (`NotDispatched`, or
+        /// `Interrupted` before send).
+        /// It does not mint a new key. Older readers can still settle the outcome by call order.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        13 opt unsent_intent_key: String,
     }
 }
 

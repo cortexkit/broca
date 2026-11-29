@@ -150,6 +150,7 @@ fn pin(digest: char) -> DispatchSchemaPin {
 fn manifest() -> PlanManifest {
     let tools = Arc::new(vec![bash(FROZEN)]);
     PlanManifest {
+        route_providers: Vec::new(),
         rich_ui: None,
         plan: broca_records::record::OpaqueJson::from_json_text(
             json!({"tool_items": [{"provider": "aft"}]}).to_string(),

@@ -30,9 +30,12 @@ pub async fn withdraw_held_call(
     serde_json::Value,
 ) {
     if conn.consumer_module_id().is_none() {
-        return withdraw_error(ConnError::Protocol(
-            "tool.withdraw requires the original carrier's consumer identity".into(),
-        ));
+        return withdraw_error(
+            false,
+            ConnError::Protocol(
+                "tool.withdraw requires the original carrier's consumer identity".into(),
+            ),
+        );
     }
     let selector = match call
         .scope
@@ -41,16 +44,17 @@ pub async fn withdraw_held_call(
         .transpose()
     {
         Ok(selector) => selector,
-        Err(message) => return withdraw_error(ConnError::Protocol(message)),
+        Err(message) => return withdraw_error(false, ConnError::Protocol(message)),
     };
+    let federated = routed_withdrawal(call);
     if selector.is_some() {
         if let Err(error) = scoped_withdrawal_admitted(conn).await {
-            return withdraw_error(error);
+            return withdraw_error(federated, error);
         }
     }
     let catalog = match conn.catalog_list().await {
         Ok(catalog) => crate::provider_catalog::ProviderCatalog::from(catalog),
-        Err(error) => return withdraw_error(error),
+        Err(error) => return withdraw_error(federated, error),
     };
     let policy = crate::connection::ToolProviderRoutePolicy::for_provider(
         &catalog,
@@ -62,11 +66,15 @@ pub async fn withdraw_held_call(
         .await
     {
         Ok(route) => route,
-        Err(error) => return withdraw_error(error),
+        Err(error) => return withdraw_error(federated, error),
     };
-    let result = withdraw_on_route(conn, &route, &call.call_key).await;
+    let result = withdraw_on_route(conn, &route, &call.call_key, federated).await;
     let _ = conn.route_close(&route).await;
     result
+}
+
+fn routed_withdrawal(call: &broca_core::tool_plane::LateResultRegistration) -> bool {
+    call.routed && call.module.starts_with("fed:")
 }
 
 /// Whether the daemon admits a scoped withdrawal: one without scopes/v1 drops the selector and
@@ -91,6 +99,7 @@ async fn withdraw_on_route(
     conn: &SubcConnection,
     route: &RouteHandle,
     call_key: &str,
+    federated: bool,
 ) -> (
     cortexkit_role_tool_provider::withdraw::WithdrawVerdict,
     serde_json::Value,
@@ -113,19 +122,25 @@ async fn withdraw_on_route(
             let error = serde_json::from_slice::<subc_protocol::ErrorBody>(&bytes).unwrap_or_else(
                 |error| subc_protocol::ErrorBody::new("invalid_withdraw_reply", error.to_string()),
             );
-            (caller_verdict(Err(&error)), raw)
+            let verdict = withdrawal_refusal(federated, error);
+            (verdict, raw)
         }
-        Err(error) => withdraw_error(error),
+        Err(error) => withdraw_error(federated, error),
     }
 }
 
 fn withdraw_error(
+    federated: bool,
     error: ConnError,
 ) -> (
     cortexkit_role_tool_provider::withdraw::WithdrawVerdict,
     serde_json::Value,
 ) {
-    use cortexkit_role_tool_provider::withdraw::caller_verdict;
+    use cortexkit_role_tool_provider::withdraw::WithdrawVerdict;
+    let lost = matches!(
+        error,
+        ConnError::Transport(_) | ConnError::StaleRouteHandle(_)
+    );
     let body = match error {
         ConnError::Rejected(refusal) => {
             let mut body = subc_protocol::ErrorBody::new(refusal.code(), refusal.to_string());
@@ -138,7 +153,55 @@ fn withdraw_error(
         other => subc_protocol::ErrorBody::new("target_unavailable", other.to_string()),
     };
     let raw = serde_json::to_value(&body).expect("error serializes");
-    (caller_verdict(Err(&body)), raw)
+    let verdict = if federated && lost {
+        WithdrawVerdict::Retry(body)
+    } else {
+        withdrawal_refusal(federated, body)
+    };
+    (verdict, raw)
+}
+
+/// Refusals that reject the withdrawal as written, so repeating it cannot help.
+const PERMANENT_FED_WITHDRAWAL_REFUSALS: &[&str] = &[
+    "fed_bad_call",
+    "fed_bad_route",
+    "fed_body_too_large",
+    "fed_claim_mismatch",
+    "fed_claim_unsupported",
+    "fed_duplicate_effect",
+    "fed_effects_unsupported",
+    "fed_limits_unsupported",
+    "fed_not_authorized",
+    "fed_not_deferrable",
+    "fed_not_exposed",
+    "fed_outcome_expired",
+    "fed_payload_not_accepted",
+    "fed_payload_too_large",
+    "fed_subscription_unsupported",
+    "fed_tombstoned",
+    "fed_unknown_module",
+];
+
+fn withdrawal_refusal(
+    federated: bool,
+    error: subc_protocol::ErrorBody,
+) -> cortexkit_role_tool_provider::withdraw::WithdrawVerdict {
+    use crate::connection::{classify_tool_route_code, ToolRouteRefusal};
+    use cortexkit_role_tool_provider::withdraw::{caller_verdict, WithdrawVerdict};
+
+    // The request can be repeated even if the federation layer might have forwarded it.
+    if federated
+        && ((error.code.starts_with("fed_")
+            && !PERMANENT_FED_WITHDRAWAL_REFUSALS.contains(&error.code.as_str()))
+            || matches!(
+                classify_tool_route_code(&error.code),
+                ToolRouteRefusal::Reopen | ToolRouteRefusal::OutcomeUnknown
+            ))
+    {
+        WithdrawVerdict::Retry(error)
+    } else {
+        caller_verdict(Err(&error))
+    }
 }
 
 /// Pull once. Served by a provider that declares the `late_results` session capability.
@@ -418,7 +481,7 @@ mod tests {
             matches!(feed, LateResultsError::Refused { code, detail, .. }
             if code == "tool_role_not_declared" && detail == refusal.detail)
         );
-        let (verdict, raw) = withdraw_error(error());
+        let (verdict, raw) = withdraw_error(false, error());
         assert!(!verdict.retries());
         assert_eq!(raw["code"], "tool_role_not_declared");
         assert_eq!(
@@ -498,7 +561,7 @@ mod tests {
             );
             module.reply(&request, br#"{"answer":"withdrawn"}"#.to_vec());
         });
-        let (verdict, raw) = withdraw_on_route(&feed.conn, &feed.route, "lineage:4").await;
+        let (verdict, raw) = withdraw_on_route(&feed.conn, &feed.route, "lineage:4", false).await;
         assert_eq!(
             verdict,
             cortexkit_role_tool_provider::withdraw::WithdrawVerdict::NeverRan
@@ -520,7 +583,8 @@ mod tests {
                 let request = module.next_request().await;
                 module.reply(&request, serde_json::to_vec(&answer).unwrap());
             });
-            let (verdict, body) = withdraw_on_route(&feed.conn, &feed.route, "lineage:4").await;
+            let (verdict, body) =
+                withdraw_on_route(&feed.conn, &feed.route, "lineage:4", false).await;
             assert!(!verdict.retries());
             assert_eq!(body, raw);
             provider.await.unwrap();
@@ -540,11 +604,105 @@ mod tests {
                 let request = module.next_request().await;
                 module.refuse(&request, code);
             });
-            let (verdict, raw) = withdraw_on_route(&feed.conn, &feed.route, "lineage:4").await;
+            let (verdict, raw) =
+                withdraw_on_route(&feed.conn, &feed.route, "lineage:4", false).await;
             assert_eq!(verdict.retries(), retries, "{code}");
             assert_eq!(raw["code"], code);
             provider.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn routed_withdrawal_retries_until_a_refusal_rules_out_repeating_it() {
+        use cortexkit_role_tool_provider::withdraw::WithdrawVerdict;
+
+        for (code, retries) in [
+            ("fed_peer_away", true),
+            ("fed_partition", true),
+            ("fed_busy", true),
+            ("fed_not_ready", true),
+            ("fed_deadline", true),
+            ("fed_unlisted_code", true),
+            ("fed_ledger_full", true),
+            ("fed_not_exposed", false),
+            ("fed_tombstoned", false),
+            ("fed_unknown_module", false),
+            ("fed_not_authorized", false),
+            ("executor_error", false),
+            ("withdraw_not_permitted", false),
+        ] {
+            let (feed, mut module) = feed(Duration::from_millis(500));
+            let ((verdict, raw), ()) = tokio::join!(
+                withdraw_on_route(&feed.conn, &feed.route, "lineage:4", true),
+                async {
+                    let request = module.next_request().await;
+                    module.refuse(&request, code);
+                }
+            );
+            assert_eq!(verdict.retries(), retries, "{code}");
+            assert_eq!(raw["code"], code);
+        }
+
+        let (feed, mut module) = feed(Duration::from_millis(500));
+        let ((verdict, raw), ()) = tokio::join!(
+            withdraw_on_route(&feed.conn, &feed.route, "lineage:4", true),
+            async {
+                let request = module.next_request().await;
+                module.reply(&request, br#"{"answer":"withdrawn"}"#.to_vec());
+            }
+        );
+        assert_eq!(verdict, WithdrawVerdict::NeverRan);
+        assert_eq!(raw, json!({"answer":"withdrawn"}));
+        assert!(
+            withdraw_error(true, ConnError::Transport("route closed".into()))
+                .0
+                .retries()
+        );
+        assert!(
+            !withdraw_error(true, ConnError::Protocol("missing scopes/v1".into()))
+                .0
+                .retries()
+        );
+        for code in [
+            "tool_role_not_declared",
+            "scope_ended",
+            "scope_not_live",
+            "unknown_module",
+        ] {
+            let refusal =
+                crate::connection::RejectedMessage::structured(code.into(), "permanent".into());
+            assert!(
+                !withdraw_error(true, ConnError::Rejected(refusal))
+                    .0
+                    .retries(),
+                "{code}"
+            );
+        }
+    }
+
+    #[test]
+    fn direct_federated_held_call_keeps_legacy_withdrawal_policy_and_bytes() {
+        let call = broca_core::tool_plane::LateResultRegistration {
+            module: "fed:paired:aft".into(),
+            lineage: "lineage".into(),
+            call_key: "lineage:4".into(),
+            bind: BindIdentity::new("/project", "runner", "session"),
+            scope: None,
+            routed: false,
+        };
+        let value = serde_json::to_value(&call).unwrap();
+        assert!(value.get("routed").is_none());
+        assert_eq!(
+            serde_json::from_value::<broca_core::tool_plane::LateResultRegistration>(value)
+                .unwrap(),
+            call
+        );
+        let error = ConnError::Rejected(crate::connection::RejectedMessage::structured(
+            "tool_role_not_declared".into(),
+            "not a provider".into(),
+        ));
+        assert!(!routed_withdrawal(&call));
+        assert!(!withdraw_error(routed_withdrawal(&call), error).0.retries());
     }
 
     #[tokio::test]

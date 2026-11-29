@@ -136,6 +136,7 @@ mod tests {
 
     fn manifest(plan: serde_json::Value, system_text: &str) -> PlanManifest {
         PlanManifest {
+            route_providers: Vec::new(),
             rich_ui: None,
             plan: OpaqueJson::from_json_text(plan.to_string()).unwrap(),
             plan_identity: "plan".into(),

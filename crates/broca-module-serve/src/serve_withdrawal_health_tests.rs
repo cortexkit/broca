@@ -56,6 +56,7 @@ async fn scope_gone_withdrawals_do_not_degrade_health_but_other_failures_do() {
             module: "tools".into(),
             bind: BrocaBindIdentity::new("/project", "broca", code),
             scope: None,
+            routed: false,
         };
         store.register_calls(std::slice::from_ref(&call)).unwrap();
         // Existing outbox rows keep their terminal state; only health accounting changes.

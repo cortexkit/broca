@@ -78,8 +78,11 @@ use close_out::{
 mod call_plan;
 use call_plan::{hook_plan, plan_calls, CallPlan};
 mod dispatch;
+mod dispatch_records;
+use dispatch_records::{terminal, terminal_with_reason};
 mod live_step;
-use dispatch::{dispatch_all, tool_open_guard, DispatchPlan, Dispatched};
+pub(crate) use dispatch::Known;
+use dispatch::{dispatch_all, known_calls, tool_open_guard, DispatchPlan, Dispatched};
 mod pause;
 use pause::{pause, sign_in_at_start, sign_in_refused, take_deposited};
 pub(crate) mod plan_notes;
@@ -1353,35 +1356,6 @@ fn planned_calls<W: Writer>(writer: &W) -> Vec<ToolCall> {
         .unwrap_or_default()
 }
 
-/// The open batch's calls that already have intents and are still to be answered: a call a
-/// provider holds, with its held reply, and a call queued behind one, never sent.
-fn known_calls<W: Writer>(writer: &W) -> Vec<Known> {
-    let Some(batch) = run_state(writer).open_batch.as_ref() else {
-        return Vec::new();
-    };
-    (0..batch.calls.len())
-        .filter(|position| {
-            matches!(
-                batch.state(*position),
-                CallState::ProviderHeld | CallState::HeldSuccessor
-            )
-        })
-        .map(|position| Known {
-            id: batch.id(position).clone(),
-            key: batch.key(position).map(str::to_owned),
-            held_sequential: batch.calls[position].held == Some(true),
-            args: batch.args(position).map(broca_protocol::json::Json::parse),
-            held: batch.held_reply(position).map(|held| ProviderHeldReply {
-                tool_call_id: held.tool_call_id.clone(),
-                call_key: held.call_key.clone(),
-                module: held.module.clone(),
-                reason: held.reason.clone(),
-                detail_digest: held.detail_digest.clone(),
-            }),
-        })
-        .collect()
-}
-
 /// What a resume rebuilt, what it does again, and which calls it will never send again.
 /// What a resume rebuilt, what it does again, and which calls it will never send again.
 ///
@@ -1436,42 +1410,7 @@ fn decode<T: serde::de::DeserializeOwned>(value: Option<Value>) -> Result<Option
         .map_err(|e| LoopError::Parts(e.to_string()))
 }
 
-/// Stores a plan manifest's shared members as setup parts, in a fixed order: the plan, each
-/// provider's answer, the manifest's tools, its system text and its hook declarations. Returns
-/// what remains of the manifest, or `None` when nothing does.
-pub fn manifest_parts(
-    manifest: &broca_records::record::PlanManifest,
-    parts: &mut dyn Parts,
-    setup: &mut Vec<broca_session_store::record::PartRef>,
-) -> Result<Option<Value>, LoopError> {
-    let Value::Object(mut members) =
-        serde_json::to_value(manifest).map_err(|e| LoopError::Parts(e.to_string()))?
-    else {
-        return Err(LoopError::Parts("a manifest isn't an object".into()));
-    };
-    let mut put = |kind: PartKind, value: &Value| -> Result<(), LoopError> {
-        setup.push(parts.put(kind, value).map_err(LoopError::Parts)?);
-        Ok(())
-    };
-    if let Some(plan) = members.remove("plan") {
-        put(PartKind::Plan, &plan)?;
-    }
-    if let Some(Value::Array(fetches)) = members.remove("fetches") {
-        for fetch in &fetches {
-            put(PartKind::ProviderAnswer, fetch)?;
-        }
-    }
-    for (key, kind) in [
-        ("tools", PartKind::Tools),
-        ("system_text", PartKind::SystemText),
-        ("declarations", PartKind::Declarations),
-    ] {
-        if let Some(value) = members.remove(key) {
-            put(kind, &value)?;
-        }
-    }
-    Ok((!members.is_empty()).then_some(Value::Object(members)))
-}
+pub use setup::manifest_parts;
 
 /// The plan manifest a run's start froze, rebuilt from the setup parts from its plan on and the
 /// remainder its choices keep. `None` for a run admitted without a plan.
@@ -1510,8 +1449,8 @@ pub fn stored_manifest(
             }
             let value = parts.get(part)?;
             match part.kind {
-                PartKind::Plan => {
-                    members.insert("plan".into(), value);
+                PartKind::Plan | PartKind::RoutedPlan => {
+                    setup::read_plan_part(&mut members, part.kind, value)?
                 }
                 PartKind::ProviderAnswer => fetches.push(value),
                 PartKind::SystemText => {
@@ -4325,21 +4264,6 @@ async fn model_step<W: Writer, P: Provider, T>(
     Ok(outcome)
 }
 
-/// A call of a batch that already has an intent, from before the run paused or crashed: it is
-/// sent with the key its intent recorded, and a call a provider holds is waited on again, never
-/// sent again.
-pub(crate) struct Known {
-    pub id: ToolCallId,
-    pub key: Option<String>,
-    pub held: Option<ProviderHeldReply>,
-    /// The provider held it while its batch ran one call at a time (`ToolHeld::sequential`), so
-    /// the calls after it wait for its result.
-    pub held_sequential: bool,
-    /// The input its intent recorded, when an approval policy narrowed it; sent instead of the
-    /// model's.
-    pub args: Option<serde_json::Value>,
-}
-
 /// How a tool batch ended.
 enum BatchOutcome {
     /// Every call has a durable outcome; the run proceeds to its next step boundary.
@@ -4490,24 +4414,27 @@ where
             .map(BatchOutcome::Stopped);
     };
     let calls = &calls[..];
+    let route_facts = dispatch::route_facts(manifest, planned);
+    let recorded_targets = dispatch::recorded_targets(
+        writer,
+        known,
+        &route_facts,
+        refusal.is_some(),
+        manifest.has_routed_tools(),
+    )
+    .await?;
     let session = writer.session_id();
     let now = (seams.now_ms)();
     let mut prepared = Vec::with_capacity(calls.len());
     for (call, plan) in calls.iter().zip(&plans) {
         let intent = match plan {
             CallPlan::Dispatch(_) if known_of(call).is_none() => {
-                // Arguments are stored again only when they differ from the input the message
-                // last gave this call id.
-                let last = planned
-                    .iter()
-                    .rev()
-                    .find(|other| other.tool_call_id == call.tool_call_id)
-                    .map(|other| &other.input);
+                let original = dispatch::original_input(manifest, planned, call);
                 Some((
                     canonical(&(call.input).parse())
                         .map_err(LoopError::Parts)?
                         .1,
-                    (last != Some(&call.input)).then(|| call.input.clone()),
+                    (original != Some(&call.input)).then(|| call.input.clone()),
                     seams.tools.dispatch_target(&ctx, &call.tool_call_id),
                     seams
                         .tools
@@ -4580,6 +4507,11 @@ where
                                 .map(Into::into),
                                 hooks: (hooks.clone()).map(Into::into),
                                 key_derived: None,
+                                tool_route: route_facts.get(&call.tool_call_id).map(|fact| {
+                                    serde_json::to_value(fact)
+                                        .expect("route fact serializes")
+                                        .into()
+                                }),
                             }));
                         }
                         (CallPlan::NoDispatch(reason, hooks), _) => {
@@ -4729,6 +4661,8 @@ where
         ctx: &ctx,
         calls: &sending,
         keys: &keys,
+        route_facts: &route_facts,
+        recorded_targets: &recorded_targets,
         held: &held,
         registration_error: registration_error.as_deref(),
         scope_end,
@@ -4912,6 +4846,7 @@ fn no_dispatch(
     }));
     records.push(Record::ToolOutcome(ToolOutcome {
         yielded_by: None,
+        unsent_intent_key: None,
         run_id: run_id.into(),
         batch_id: batch_id.into(),
         tool_call_id: id.clone(),
@@ -4950,57 +4885,6 @@ fn hook_terminal(
     if let Some(Record::ToolOutcome(outcome)) = records.last_mut() {
         outcome.hooks = (hooks).map(Into::into);
     }
-}
-
-/// A call's reply in the transcript and its outcome in the ledger.
-fn terminal(
-    records: &mut Vec<Record>,
-    run_id: &str,
-    batch_id: &str,
-    result: ToolResult,
-    outcome: CallOutcome,
-    now: u64,
-) {
-    terminal_with_reason(records, run_id, batch_id, result, outcome, None, Some(now));
-}
-
-/// `terminal`, with the reason code the outcome records, such as why a held call was closed.
-/// A terminal written without a time, such as a synthesized one, has none here.
-fn terminal_with_reason(
-    records: &mut Vec<Record>,
-    run_id: &str,
-    batch_id: &str,
-    result: ToolResult,
-    outcome: CallOutcome,
-    reason: Option<String>,
-    now: Option<u64>,
-) {
-    let digest = Digest(Sha256::digest(result.encode()).into());
-    let tool_call_id = result.tool_call_id.clone();
-    let is_error = result.is_error;
-    records.push(Record::ToolReply(ToolReply {
-        run_id: run_id.into(),
-        batch_id: Some(batch_id.into()),
-        result,
-        finished_at_ms: now,
-        tags_v1: None,
-        media: Vec::new(),
-    }));
-    records.push(Record::ToolOutcome(ToolOutcome {
-        yielded_by: None,
-        run_id: run_id.into(),
-        batch_id: batch_id.into(),
-        tool_call_id,
-        outcome,
-        result_digest: digest,
-        is_error,
-        reason,
-        finished_at_ms: now,
-        detail: None,
-        hooks: None,
-        // Minted by the entry-facts writer for a call without a dispatch intent.
-        call_key: None,
-    }));
 }
 
 /// A stop condition held on a step that asked for tools. The calls are never dispatched: each

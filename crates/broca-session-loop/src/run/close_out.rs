@@ -25,6 +25,10 @@ pub(super) fn open_batch_close_out<W: Writer>(
             .unwrap_or_default()
         {
             let id = &call.tool_call_id;
+            let unsent_intent_key = position
+                .filter(|&at| batch.state(at) == CallState::HeldSuccessor && batch.calls[at].routed)
+                .and_then(|at| batch.key(at))
+                .map(str::to_owned);
             let (result, outcome, reason) = match position.map(|position| batch.state(position)) {
                 Some(CallState::Dispatched) => (
                     error_result(id, OUTCOME_UNKNOWN),
@@ -62,6 +66,9 @@ pub(super) fn open_batch_close_out<W: Writer>(
                 reason,
                 Some(now),
             );
+            if let Some(Record::ToolOutcome(record)) = records.last_mut() {
+                record.unsent_intent_key = unsent_intent_key;
+            }
         }
         records.push(Record::BatchEnd(BatchEnd {
             run_id: run_id.into(),

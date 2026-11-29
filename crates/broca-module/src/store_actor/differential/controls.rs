@@ -380,6 +380,7 @@ impl broca_core::CompactionPlane for Compactor {
 /// planes answer, a system text, and what each subscribed provider declared.
 pub(super) fn manifest(plan: Value, declarations: Vec<FrozenDeclaration>) -> Arc<PlanManifest> {
     Arc::new(PlanManifest {
+        route_providers: Vec::new(),
         rich_ui: None,
         plan: OpaqueJson::from_json_text(plan.to_string()).unwrap(),
         plan_identity: "plan-1".into(),

@@ -837,6 +837,7 @@ fn compacting_manifest(renders: bool) -> broca_records::record::PlanManifest {
         plan["render_tags"] = json!(true);
     }
     broca_records::record::PlanManifest {
+        route_providers: Vec::new(),
         rich_ui: None,
         plan: broca_records::record::OpaqueJson::from_json_text(plan.to_string()).unwrap(),
         plan_identity: "plan-1".into(),
@@ -2358,6 +2359,7 @@ fn core_head_plan(params: &Value) -> crate::actor::SendPlan {
     .expect("broca's plan reader takes core's plan");
     let subscriptions = plan["step_transform_items"][0]["subscriptions"].clone();
     let manifest = broca_records::record::PlanManifest {
+        route_providers: Vec::new(),
         rich_ui: None,
         plan: broca_records::record::OpaqueJson::from_json_text(plan.to_string()).unwrap(),
         plan_identity: parsed.identity.clone(),

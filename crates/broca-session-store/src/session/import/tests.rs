@@ -438,6 +438,7 @@ fn turn_facts_attach_to_their_message(cipher: Cipher) {
                 dispatched_at_ms: None,
                 finished_at_ms: None,
                 unanswered: None,
+                tool_route: None,
             }],
         };
         let records = vec![

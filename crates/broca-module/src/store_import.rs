@@ -685,6 +685,7 @@ pub fn seed(history: HeadHistory, at: &SeedFacts<'_>) -> Result<Seed, ImportRefu
                             .map(|pin| serde_json::Value::String(pin).into()),
                         carrier: Some(call.carrier.as_str().into()),
                         dispatched_to: None,
+                        tool_route: None,
                         dispatched_at_ms: call.started_at,
                         finished_at_ms: call.finished_at,
                         unanswered: call

@@ -72,19 +72,7 @@ async fn through_run_finished(
     .expect("receive the run's terminal control")
 }
 
-async fn observe_major_change_refusal(
-    call_id: &'static str,
-    refusal: serde_json::Value,
-    expected_event: Option<ToolChanged>,
-) -> Vec<broca_test_support::LogEvent> {
-    let logs = broca_test_support::LogCapture::observe(move |event| {
-        event.target == "broca.store_control"
-            && event.level == tracing::Level::WARN
-            && event
-                .fields
-                .get("tool_call_id")
-                .is_some_and(|id| id == call_id)
-    });
+fn major_change_step(call_id: &str) -> Vec<broca_protocol::NormalizedEvent> {
     let mut step = read_step("a1");
     let broca_protocol::NormalizedEvent::Control(
         broca_protocol::ProviderControl::AssistantMessage { message },
@@ -96,7 +84,30 @@ async fn observe_major_change_refusal(
         panic!("scripted tool call");
     };
     call.tool_call_id.0 = call_id.into();
-    let mut executor = executor(vec![step, text_step("a2", "done")], None);
+    step
+}
+
+fn capture_refusal_warnings(call_id: &'static str) -> broca_test_support::LogCapture {
+    broca_test_support::LogCapture::observe(move |event| {
+        event.target == "broca.store_control"
+            && event.level == tracing::Level::WARN
+            && event
+                .fields
+                .get("tool_call_id")
+                .is_some_and(|id| id == call_id)
+    })
+}
+
+async fn observe_major_change_refusal(
+    call_id: &'static str,
+    refusal: serde_json::Value,
+    expected_event: Option<ToolChanged>,
+) -> Vec<broca_test_support::LogEvent> {
+    let logs = capture_refusal_warnings(call_id);
+    let mut executor = executor(
+        vec![major_change_step(call_id), text_step("a2", "done")],
+        None,
+    );
     executor.planes.major_changed = Some(refusal);
     let (commands, served, _) = actor(executor).await;
     let mut live = subscribe(&commands, FromCursor::Start, true).await;
@@ -179,4 +190,63 @@ async fn complete_major_change_refusal_raises_event_without_warn() {
         warnings.is_empty(),
         "a raisable refusal must not warn: {warnings:?}"
     );
+}
+
+#[tokio::test]
+async fn routed_schema_refusal_neither_emits_tool_changed_nor_warns() {
+    use broca_session_store::record::Record;
+
+    let call_id = "routed-major-change-no-refresh";
+    let mut executor = executor(
+        vec![major_change_step(call_id), text_step("a2", "done")],
+        None,
+    );
+    executor.planes.major_changed =
+        Some(json!({"tool":"read","expected":"default-pin","current":"remote-pin"}));
+    let (commands, served, _) = actor(executor).await;
+    assert!(matches!(
+        send(&commands, "r1", "read it").await,
+        SendOutcome::Active { .. }
+    ));
+    idle(&commands).await;
+    drop(commands);
+    let session = served.await.unwrap();
+    let original = session.open_log_records().await.unwrap();
+    // A complete routed refusal must not emit an event. A routed refusal missing a pin
+    // must not warn, unlike a malformed refusal from the item's own provider.
+    for current in [None, Some("remote-pin")] {
+        let mut records = original.clone();
+        let outcome = records
+            .iter_mut()
+            .find_map(|(_, record)| match record {
+                Record::ToolOutcome(outcome) if outcome.tool_call_id.0 == call_id => Some(outcome),
+                _ => None,
+            })
+            .expect("the provider refused the call");
+        assert_eq!(outcome.reason.as_deref(), Some("tool_major_changed"));
+        let mut detail = outcome.detail.as_ref().unwrap().parse();
+        detail["provider"] = json!("fed:0123456789abcdef0123456789abcdef:aft");
+        detail["routed_target"] = json!(true);
+        let refusal = detail["refusal"].as_object_mut().unwrap();
+        if let Some(current) = current {
+            refusal.insert("current".into(), json!(current));
+        } else {
+            assert!(refusal.remove("current").is_some());
+        }
+        outcome.detail = Some(detail.into());
+
+        let logs = capture_refusal_warnings(call_id);
+        let mut control = StoreControl::default();
+        for (at, (seq, record)) in records.iter().enumerate() {
+            let next = records.get(at + 1).map(|(_, record)| record);
+            for unit in control.project_live(*seq, record, next).unwrap() {
+                assert!(!matches!(unit.event, Some(LiveEvent::ToolChanged(_))));
+            }
+        }
+        assert!(
+            logs.events().is_empty(),
+            "a routed refusal is not a missing-detail case: {:?}",
+            logs.events()
+        );
+    }
 }

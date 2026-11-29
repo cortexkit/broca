@@ -40,6 +40,10 @@ use crate::serve::{
     ServeError,
 };
 
+#[cfg(test)]
+#[path = "store_tool_calls/routed_interrupt_tests.rs"]
+mod routed_interrupt_tests;
+
 /// The `run.tool_calls` page `request` asks of `session`.
 pub async fn run_tool_calls<B: SessionBackend>(
     session: &Session<B>,
@@ -292,6 +296,8 @@ fn walk(
                         call.call.args = args.clone().parse();
                     }
                     call.call.dispatched_to = intent.module_id.clone();
+                    call.call.tool_route =
+                        crate::store_calls::route_fact(intent.tool_route.as_ref());
                     call.call.call_key = intent.call_key.clone();
                 }
             }
@@ -303,20 +309,32 @@ fn walk(
                     .ok_or_else(|| damaged("a tool outcome has no reply"))?;
                 let id = outcome.tool_call_id.0.as_str();
                 if outcome.outcome == CallOutcome::NotDispatched {
-                    let at = active
-                        .iter()
-                        .position(|call| {
+                    let at = if let Some(key) = outcome.unsent_intent_key.as_deref() {
+                        active.iter().position(|call| {
                             call.call.tool_call_id == id
                                 && !call.terminal
-                                && !call.has_intent
-                                && call.call.call_key.is_none()
+                                && call.has_intent
+                                && call.call.call_key.as_deref() == Some(key)
                         })
-                        .or_else(|| {
-                            active
-                                .iter()
-                                .position(|call| call.call.tool_call_id == id && !call.terminal)
-                        });
+                    } else {
+                        active
+                            .iter()
+                            .position(|call| {
+                                call.call.tool_call_id == id
+                                    && !call.terminal
+                                    && !call.has_intent
+                                    && call.call.call_key.is_none()
+                            })
+                            .or_else(|| {
+                                active
+                                    .iter()
+                                    .position(|call| call.call.tool_call_id == id && !call.terminal)
+                            })
+                    };
                     if let Some(call) = at.and_then(|at| active.get_mut(at)) {
+                        if call.call.tool_route.take().is_some() {
+                            call.call.dispatched_to = None;
+                        }
                         if call.call.call_key.is_none() {
                             call.call.call_key = outcome.call_key.clone();
                         }
@@ -330,11 +348,18 @@ fn walk(
                         call.call.result_ordinal = Some(0);
                         call.terminal = true;
                     }
-                } else if let Some(call) = active
-                    .iter_mut()
-                    .find(|call| call.call.tool_call_id == id && !call.terminal)
-                {
+                } else if let Some(call) = active.iter_mut().find(|call| {
+                    call.call.tool_call_id == id
+                        && !call.terminal
+                        && outcome.unsent_intent_key.as_deref().is_none_or(|key| {
+                            call.has_intent && call.call.call_key.as_deref() == Some(key)
+                        })
+                }) {
                     use broca_records::record::DispatchOutcome;
+                    if outcome.unsent_intent_key.is_some() {
+                        call.call.tool_route = None;
+                        call.call.dispatched_to = None;
+                    }
                     if call.call.call_key.is_none() {
                         call.call.call_key = outcome.call_key.clone();
                     }

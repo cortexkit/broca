@@ -239,7 +239,9 @@ impl StoreCollectSweep {
     fn sessions(&self, pass: &mut SweepPass) -> Vec<(StorageClass, SessionAddr)> {
         let mut sessions = Vec::new();
         for class in StorageClass::ALL {
-            match LocalBackend::new(class.store_root(&self.state_root)).session_folders() {
+            match LocalBackend::for_state_root(class.store_root(&self.state_root), &self.state_root)
+                .session_folders()
+            {
                 Ok(listed) => sessions.extend(listed.into_iter().map(|addr| (class, addr))),
                 Err(error) => {
                     pass.failed += 1;
@@ -268,7 +270,8 @@ impl StoreCollectSweep {
         let _timing = broca_session_store::metrics::Phase::Collection
             .start()
             .with_session(|| Some(addr.0.clone()));
-        let store = LocalBackend::new(class.store_root(&self.state_root));
+        let store =
+            LocalBackend::for_state_root(class.store_root(&self.state_root), &self.state_root);
         let bytes = match store.read_stored_head(addr) {
             Ok(Some((bytes, _))) => bytes,
             // A folder without a head: deleted since the listing, or one a creation or move left.

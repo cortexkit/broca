@@ -70,6 +70,8 @@ crate::message! {
         /// The input its intent recorded when it differs from the model's message (an approval
         /// policy narrowed it); a resume that sends the call again sends this.
         7 opt args: broca_protocol::json::Json,
+        /// The intent selected a different provider through the plan's routing argument.
+        8 req routed: bool,
     }
 }
 
@@ -165,13 +167,17 @@ impl OpenBatch {
         if call.held.is_some() {
             return CallState::ProviderHeld;
         }
-        let behind_held = self.calls[..position].iter().any(|earlier| {
-            earlier.held == Some(true)
-                && matches!(
-                    earlier.terminal,
-                    None | Some(CallOutcome::Interrupted | CallOutcome::MaxSteps)
-                )
-        });
+        let behind_held = self.calls[..position]
+            .iter()
+            .enumerate()
+            .any(|(at, earlier)| {
+                earlier.held == Some(true)
+                    && (!call.routed || self.first_copy(at))
+                    && matches!(
+                        earlier.terminal,
+                        None | Some(CallOutcome::Interrupted | CallOutcome::MaxSteps)
+                    )
+            });
         if behind_held {
             CallState::HeldSuccessor
         } else {
@@ -1180,10 +1186,7 @@ impl ManifestRef {
     /// The manifest `start` froze, as its setup parts from its plan on and the rest its choices
     /// keep; `None` for a run started without a plan.
     pub fn of_start(start: &crate::record::RunStart) -> Option<Self> {
-        let first = start
-            .setup
-            .iter()
-            .position(|part| part.kind == crate::record::PartKind::Plan)?;
+        let first = start.setup.iter().position(|part| part.kind.is_plan())?;
         Some(Self {
             parts: start.setup[first..].to_vec(),
             rest: start
@@ -2264,6 +2267,7 @@ impl Operations {
                             key: None,
                             held_reply: None,
                             args: None,
+                            routed: false,
                             terminal: None,
                         })
                         .collect(),
@@ -2279,6 +2283,10 @@ impl Operations {
                         call.intent = true;
                         call.key = intent.call_key.clone();
                         call.args = intent.args.clone();
+                        if intent.tool_route.is_some() {
+                            call.routed = true;
+                            break;
+                        }
                     }
                 }
             }
@@ -2287,6 +2295,9 @@ impl Operations {
                     for call in batch.calls.iter_mut().filter(|c| c.id == held.tool_call_id) {
                         call.held = Some(held.sequential);
                         call.held_reply = Some(held.clone());
+                        if call.routed {
+                            break;
+                        }
                     }
                 }
             }

@@ -4,7 +4,162 @@
 
 use super::*;
 use broca_core::tool_plane::ToolOpenGuard;
+use cortexkit_role_llm_runner::tool_routes::{ToolRoute, ToolRoutes};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+pub(super) fn route_facts(
+    manifest: &ToolManifest,
+    calls: &[ToolCall],
+) -> HashMap<ToolCallId, ToolRoute> {
+    if !manifest.has_routed_tools() {
+        return HashMap::new();
+    }
+    let mut seen = std::collections::HashSet::new();
+    calls
+        .iter()
+        .filter(|call| seen.insert(&call.tool_call_id))
+        .filter_map(|call| {
+            let fact = manifest.route_call(call).ok()??.fact?;
+            Some((call.tool_call_id.clone(), fact))
+        })
+        .collect()
+}
+
+pub(super) fn original_input<'a>(
+    manifest: &ToolManifest,
+    planned: &'a [ToolCall],
+    call: &ToolCall,
+) -> Option<&'a broca_protocol::json::Json> {
+    let same_id = |other: &&ToolCall| other.tool_call_id == call.tool_call_id;
+    let call = if manifest.tool_routes(&call.tool_name).is_some() {
+        // The first occurrence owns dispatch. A duplicate can happen to equal the stripped input.
+        planned.iter().find(same_id)
+    } else {
+        // Preserve the existing record bytes for tools without a routing argument.
+        planned.iter().rev().find(same_id)
+    }?;
+    Some(&call.input)
+}
+
+/// The open batch's calls that already have intents and are still to be answered: a call a
+/// provider holds, with its held reply, and a call queued behind one, never sent.
+pub(super) fn known_calls<W: Writer>(writer: &W) -> Vec<Known> {
+    let Some(batch) = run_state(writer).open_batch.as_ref() else {
+        return Vec::new();
+    };
+    (0..batch.calls.len())
+        .filter(|position| {
+            matches!(
+                batch.state(*position),
+                CallState::ProviderHeld | CallState::HeldSuccessor
+            )
+        })
+        .map(|position| Known {
+            id: batch.id(position).clone(),
+            routed: batch.calls[position].routed,
+            key: batch.key(position).map(str::to_owned),
+            held_sequential: batch.calls[position].held == Some(true),
+            args: batch.args(position).map(broca_protocol::json::Json::parse),
+            held: batch.held_reply(position).map(|held| ProviderHeldReply {
+                tool_call_id: held.tool_call_id.clone(),
+                call_key: held.call_key.clone(),
+                module: held.module.clone(),
+                reason: held.reason.clone(),
+                detail_digest: held.detail_digest.clone(),
+            }),
+        })
+        .collect()
+}
+
+/// A call of a batch that already has an intent, from before the run paused or crashed: it is
+/// sent with the key its intent recorded, and a call a provider holds is waited on again, never
+/// sent again.
+pub(crate) struct Known {
+    pub id: ToolCallId,
+    pub routed: bool,
+    pub key: Option<String>,
+    pub held: Option<ProviderHeldReply>,
+    /// The provider held it while its batch ran one call at a time (`ToolHeld::sequential`), so
+    /// the calls after it wait for its result.
+    pub held_sequential: bool,
+    /// The input its intent recorded, when an approval policy narrowed it; sent instead of the
+    /// model's.
+    pub args: Option<serde_json::Value>,
+}
+
+/// A resumed successor may send for the first time, but only to the module its intent named.
+pub(super) async fn recorded_targets<W: Writer>(
+    writer: &W,
+    known: &[Known],
+    route_facts: &HashMap<ToolCallId, ToolRoute>,
+    batch_refused: bool,
+    may_have_routed_intents: bool,
+) -> Result<HashMap<ToolCallId, Option<String>>, LoopError> {
+    let mut targets = HashMap::new();
+    for entry in known.iter().filter(|entry| entry.held.is_none()) {
+        let verifiable = !batch_refused && route_facts.contains_key(&entry.id);
+        let intent = match &entry.key {
+            Some(key)
+                if (entry.routed && verifiable) || (!entry.routed && may_have_routed_intents) =>
+            {
+                writer.tool_intent(key).await?
+            }
+            _ => None,
+        };
+        if entry.routed
+            || intent
+                .as_ref()
+                .is_some_and(|intent| intent.tool_route.is_some())
+        {
+            // The fact can be missing on a damaged or older setup; that never authorizes
+            // falling back to the caller's default provider.
+            let target = if verifiable {
+                intent.and_then(|intent| intent.module_id)
+            } else {
+                None
+            };
+            targets.insert(entry.id.clone(), target);
+        }
+    }
+    Ok(targets)
+}
+
+#[tokio::test]
+async fn tool_routes_durable_provenance_without_a_rebuilt_fact_blocks_resume() {
+    use broca_session_store::{
+        backend::{MemoryBackend, SessionAddr},
+        head::SessionTriple,
+        keys::{Cipher, DeploymentKey},
+        session::Session,
+    };
+    let key = DeploymentKey::new(1, &[4; 32]).creating(Cipher::None);
+    let writer = Session::create(
+        MemoryBackend::default(),
+        SessionAddr("0123456789abcdef".into()),
+        SessionTriple {
+            project_root: "/project".into(),
+            harness: "test".into(),
+            session: "resume".into(),
+        },
+        &key,
+        false,
+    )
+    .await
+    .unwrap();
+    let known = Known {
+        id: ToolCallId("successor".into()),
+        routed: true,
+        key: Some("lineage:2".into()),
+        held: None,
+        held_sequential: false,
+        args: None,
+    };
+    let targets = recorded_targets(&writer, &[known], &HashMap::new(), false, false)
+        .await
+        .unwrap();
+    assert_eq!(targets.get(&ToolCallId("successor".into())), Some(&None));
+}
 
 pub(super) fn tool_open_guard<P, T>(seams: &Seams<'_, P, T>) -> ToolOpenGuard {
     ToolOpenGuard::new(Some(&seams.cancel), Some(&seams.stop))
@@ -40,6 +195,8 @@ pub(super) struct DispatchPlan<'p> {
     pub(super) ctx: &'p BatchCtx,
     pub(super) calls: &'p [ToolCall],
     pub(super) keys: &'p [(ToolCallId, String)],
+    pub(super) route_facts: &'p HashMap<ToolCallId, ToolRoute>,
+    pub(super) recorded_targets: &'p HashMap<ToolCallId, Option<String>>,
     /// Per call, in order: the provider's held reply when the call was held before the run
     /// paused; that call waits for its late result again instead of being sent.
     pub(super) held: &'p [Option<&'p ProviderHeldReply>],
@@ -55,6 +212,12 @@ pub(super) struct DispatchPlan<'p> {
     pub(super) step_id: u64,
     /// Tells the compaction provider once a held call's result is durable.
     pub(super) changes: Option<&'p crate::compaction::Changes<'p>>,
+}
+
+impl DispatchPlan<'_> {
+    fn selected_target(&self, id: &ToolCallId) -> bool {
+        self.route_facts.contains_key(id) || self.recorded_targets.contains_key(id)
+    }
 }
 
 /// How a batch's dispatch ended. A paused batch reports which calls still need an answer.
@@ -192,25 +355,26 @@ pub(super) async fn dispatch_all<W: Writer, P, T: ToolPlane>(
                         None => std::future::pending().await,
                     }
                 } else if let Some(reason) = scope_end {
-                    Resolved {
-                        reason: Some(reason.clone()),
-                        ..resolve(
-                            call,
-                            DispatchResult::ScopeDrained {
-                                reason,
-                                sent: false,
-                            },
-                        )
-                        .into()
-                    }
-                } else if let Some(reason) = plan.registration_error {
-                    resolve(
+                    answered(
+                        plan,
                         call,
+                        key,
+                        DispatchResult::ScopeDrained {
+                            reason,
+                            sent: false,
+                        },
+                    )
+                    .await
+                } else if let Some(reason) = plan.registration_error {
+                    answered(
+                        plan,
+                        call,
+                        key,
                         DispatchResult::NotSent {
                             reason: reason.into(),
                         },
                     )
-                    .into()
+                    .await
                 } else {
                     dispatch_one(seams.tools, plan, call, key, recorder, &returned[index]).await
                 }
@@ -323,6 +487,14 @@ async fn settle<W: Writer, P, T: ToolPlane>(
         yielded_by,
     } = resolved;
     let id = plan.calls[index].tool_call_id.clone();
+    let intent_key = (outcome == CallOutcome::NotDispatched && plan.selected_target(&id))
+        .then(|| {
+            plan.keys
+                .iter()
+                .find(|(call, _)| call == &id)
+                .map(|(_, key)| key.clone())
+        })
+        .flatten();
     // A handed-back call is durable at once too, naming its provider: from then on the
     // provider's terminal for it is a notice, even across a crash before the batch ends.
     let yielded = yielded_by.is_some();
@@ -342,6 +514,7 @@ async fn settle<W: Writer, P, T: ToolPlane>(
             record.hooks = hooks.map(Into::into);
             record.detail = detail.map(Into::into);
             record.yielded_by = yielded_by.clone();
+            record.unsent_intent_key = intent_key;
         }
         writer.append(&records, true).await?;
         open_held.retain(|held| *held != id);
@@ -374,6 +547,7 @@ async fn settle<W: Writer, P, T: ToolPlane>(
         if let Some(Record::ToolOutcome(record)) = records.last_mut() {
             record.hooks = hooks.map(Into::into);
             record.detail = detail.map(Into::into);
+            record.unsent_intent_key = intent_key;
         }
         writer.append(&records, true).await?;
     }
@@ -426,9 +600,21 @@ async fn dispatch_one<T: ToolPlane>(
         call_key,
         held_recorder: Some(recorder),
     };
-    let sent = tools
-        .dispatch_guarded(plan.ctx, call, Some(key), plan.guard)
-        .await;
+    let sent = match plan.recorded_targets.get(&call.tool_call_id) {
+        Some(Some(target)) => {
+            tools
+                .dispatch_to_recorded_target(plan.ctx, call, target, key, plan.guard)
+                .await
+        }
+        Some(None) => DispatchResult::NotSent {
+            reason: "recorded tool target could not be verified".into(),
+        },
+        None => {
+            tools
+                .dispatch_guarded(plan.ctx, call, Some(key), plan.guard)
+                .await
+        }
+    };
     returned.store(true, Ordering::Relaxed);
     answered(plan, call, call_key, checked(plan.ctx, sent)).await
 }
@@ -451,13 +637,11 @@ async fn answered(
                 ..(result, CallOutcome::Unknown).into()
             }
         }
-        DispatchResult::Completed(result) => {
-            post_tool(plan.hooks, plan.step_id, call, call_key, result).await
-        }
+        DispatchResult::Completed(result) => routed_result(plan, call, call_key, result).await,
         // The interim content a hand-back answered with is the call's result, as any result is.
         DispatchResult::Yielded { result, carrier } => Resolved {
             yielded_by: Some(carrier),
-            ..post_tool(plan.hooks, plan.step_id, call, call_key, result).await
+            ..routed_result(plan, call, call_key, result).await
         },
         // The refusal's code is the outcome's reason unless a post-tool hook gave one.
         DispatchResult::Refused {
@@ -465,12 +649,15 @@ async fn answered(
             code,
             detail,
         } => {
-            let resolved = post_tool(plan.hooks, plan.step_id, call, call_key, result).await;
+            let resolved = routed_result(plan, call, call_key, result).await;
             Resolved {
                 reason: resolved.reason.clone().or(Some(code)),
                 detail: Some(detail),
                 ..resolved
             }
+        }
+        DispatchResult::NotSent { .. } if plan.selected_target(&call.tool_call_id) => {
+            (resolve(call, answer).0, CallOutcome::NotDispatched).into()
         }
         DispatchResult::ScopeDrained { ref reason, sent } => {
             let scope_end = (plan.ctx.scope.is_some()
@@ -481,10 +668,14 @@ async fn answered(
             } else {
                 reason.clone()
             });
+            let mut resolved: Resolved = resolve(call, answer).into();
+            if !sent && plan.selected_target(&call.tool_call_id) {
+                resolved.outcome = CallOutcome::NotDispatched;
+            }
             Resolved {
                 reason,
                 scope_end,
-                ..resolve(call, answer).into()
+                ..resolved
             }
         }
         DispatchResult::SentButOutcomeUnknown { .. } => Resolved {
@@ -493,4 +684,136 @@ async fn answered(
         },
         other => resolve(call, other).into(),
     }
+}
+
+async fn routed_result(
+    plan: &DispatchPlan<'_>,
+    call: &ToolCall,
+    call_key: &str,
+    result: ToolResult,
+) -> Resolved {
+    let answered = target_answered(&result);
+    let mut resolved = post_tool(plan.hooks, plan.step_id, call, call_key, result).await;
+    if let Some(fact) = plan
+        .route_facts
+        .get(&call.tool_call_id)
+        .filter(|_| answered)
+    {
+        append_route_part(&mut resolved.result, fact);
+    }
+    resolved
+}
+
+pub(super) fn target_answered(result: &ToolResult) -> bool {
+    !matches!(
+        &result.output,
+        ToolOutput::Error {
+            nothing_sent: Some(true),
+            ..
+        }
+    ) && !matches!(&result.output, ToolOutput::Error { code: Some(code), .. }
+        if matches!(code.as_str(), "outcome_unknown" | "not_started" | "module_unavailable"))
+}
+
+pub(super) fn append_route_part(result: &mut ToolResult, fact: &ToolRoute) {
+    use broca_protocol::content::ToolOutputPart;
+    let suffix = ToolRoutes::ran_on_text(&fact.value);
+    match &mut result.output {
+        ToolOutput::Error { message, .. } => {
+            // llm-runner §9.25 puts the label last in the message, not after rendered metadata.
+            *message = format!("{message}\n\n{suffix}");
+        }
+        ToolOutput::Parts { parts } => parts.push(ToolOutputPart::Text {
+            text: suffix.into(),
+        }),
+        output => {
+            let text = output.model_text().into();
+            *output = ToolOutput::Parts {
+                parts: vec![
+                    ToolOutputPart::Text { text },
+                    ToolOutputPart::Text {
+                        text: suffix.into(),
+                    },
+                ],
+            };
+        }
+    }
+}
+
+#[test]
+fn tool_routes_answer_suffix_preserves_structured_error_and_existing_parts() {
+    let route = ToolRoute::new("machine", "laptop");
+    let mut result = ToolResult {
+        tool_call_id: ToolCallId("test".into()),
+        output: ToolOutput::Error {
+            code: Some("tool_schema_changed".into()),
+            detail: Some("{\"pin\":1}".into()),
+            message: "use a different provider".into(),
+            module: Some("fed:pair:aft".into()),
+            nothing_sent: None,
+            retry: None,
+        },
+        is_error: true,
+    };
+    assert!(target_answered(&result));
+    append_route_part(&mut result, &route);
+    assert!(
+        matches!(result.output, ToolOutput::Error { ref code, ref detail, ref message, .. }
+        if code.as_deref() == Some("tool_schema_changed") && detail.as_deref() == Some("{\"pin\":1}")
+            && message == "use a different provider\n\nRan on laptop.")
+    );
+    assert_eq!(result.output.model_text(), "use a different provider\n\nRan on laptop.\nmodule: fed:pair:aft\ncode: tool_schema_changed\ndetail: {\"pin\":1}");
+    result.output = ToolOutput::Parts {
+        parts: vec![broca_protocol::content::ToolOutputPart::Text {
+            text: "result".into(),
+        }],
+    };
+    append_route_part(&mut result, &route);
+    assert_eq!(result.output.model_text(), "result\nRan on laptop.");
+    for code in ["not_started", "outcome_unknown", "module_unavailable"] {
+        result.output = ToolOutput::Error {
+            message: "not executed".into(),
+            module: None,
+            code: Some(code.into()),
+            detail: None,
+            nothing_sent: None,
+            retry: None,
+        };
+        assert!(!target_answered(&result), "{code}");
+    }
+}
+
+#[test]
+fn tool_routes_an_oversized_target_refusal_keeps_where_it_ran() {
+    let detail = serde_json::to_string(
+        &cortexkit_role_llm_runner::tool_result_limit::refusal_size_error(&"x".repeat(65_537))
+            .unwrap(),
+    )
+    .unwrap();
+    let message = "The provider refused the tool call, but its refusal message exceeded 64 KiB and was discarded. Do not repeat the call just to see that message.";
+    let mut answer = ToolResult {
+        tool_call_id: ToolCallId("read".into()),
+        is_error: true,
+        output: ToolOutput::Error {
+            message: message.into(),
+            module: None,
+            code: Some("permission_denied".into()),
+            detail: Some(detail.clone()),
+            nothing_sent: None,
+            retry: None,
+        },
+    };
+    assert!(target_answered(&answer));
+    append_route_part(&mut answer, &ToolRoute::new("machine", "laptop"));
+    assert_eq!(
+        answer.output,
+        ToolOutput::Error {
+            message: format!("{message}\n\nRan on laptop."),
+            module: None,
+            code: Some("permission_denied".into()),
+            detail: Some(detail),
+            nothing_sent: None,
+            retry: None,
+        }
+    );
 }

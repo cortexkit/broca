@@ -80,6 +80,7 @@ async fn marked_session(catalog: Result<Vec<String>, ()>) -> (Module, Arc<Catalo
     })
     .await;
     let manifest = broca_records::record::PlanManifest {
+        route_providers: Vec::new(),
         rich_ui: None,
         plan: broca_records::record::OpaqueJson::from_json_text(
             json!({"compaction_item":{"provider":"magic","preset":"default"}}).to_string(),

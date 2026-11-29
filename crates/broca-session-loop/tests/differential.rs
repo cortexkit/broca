@@ -7079,6 +7079,7 @@ async fn every_cut_of_a_narrowed_call_behind_a_held_call_resumes_alike() {
 fn planned_manifest(tools: &[Tool]) -> Arc<broca_records::record::PlanManifest> {
     let tools = Arc::new(tools.to_vec());
     Arc::new(broca_records::record::PlanManifest {
+        route_providers: Vec::new(),
         rich_ui: None,
         plan: broca_records::record::OpaqueJson::from_json_text(
             json!({"tool_items": [{"provider": "provider"}]}).to_string(),
@@ -12963,3 +12964,6 @@ async fn a_repeated_id_beside_a_held_call_waits_for_the_held_result() {
         .expect("the run ends");
     assert_eq!(end, RunFinishReason::Completed);
 }
+
+#[path = "differential/tool_routes_holds.rs"]
+mod tool_routes_holds;

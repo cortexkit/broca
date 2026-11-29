@@ -88,6 +88,7 @@ impl Intake {
                 module: "tools".into(),
                 bind: side.key.clone(),
                 scope: None,
+                routed: false,
             }])
             .await
             .unwrap();

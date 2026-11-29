@@ -92,6 +92,7 @@ fn served_call(
         served.call_key = Some(call.call_key.clone());
         served.call_carrier = call.carrier.as_deref().map(str::to_owned);
         served.dispatched_to = call.dispatched_to.as_deref().map(str::to_owned);
+        served.tool_route = route_fact(call.tool_route.as_ref());
     }
     served
 }
@@ -137,10 +138,11 @@ async fn open_call<B: SessionBackend>(
     let Some(key) = call.key.clone() else {
         return Ok(unattributed(id));
     };
-    let intent = session
+    let records = session
         .find_id(broca_session_store::idindex::IdKind::CallKey, &key)
-        .await?
-        .into_iter()
+        .await?;
+    let intent = records
+        .iter()
         .find_map(|(_, record)| match record {
             broca_session_store::record::Record::ToolIntent(intent) => Some(intent),
             _ => None,
@@ -149,9 +151,20 @@ async fn open_call<B: SessionBackend>(
             SessionError::Fold(format!("no dispatch intent records the call key {key}"))
         })?;
     let mut served = SessionReadToolCall::new(id).with_call_key(key);
-    served.dispatched_to = intent.module_id;
+    let not_sent = intent.tool_route.is_some()
+        && call.terminal == Some(broca_session_store::record::CallOutcome::NotDispatched);
+    if !not_sent {
+        served.dispatched_to.clone_from(&intent.module_id);
+        served.tool_route = route_fact(intent.tool_route.as_ref());
+    }
     served.indeterminate = !answered;
     Ok(served)
+}
+
+pub(crate) fn route_fact(
+    value: Option<&broca_protocol::json::Json>,
+) -> Option<cortexkit_role_llm_runner::tool_routes::ToolRoute> {
+    serde_json::from_value(value?.parse()).ok()
 }
 
 /// Fills each message's `tool_calls`, and the carrier call's key of a tool result delivered as a

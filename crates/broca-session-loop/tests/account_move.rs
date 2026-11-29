@@ -1848,6 +1848,7 @@ const COMPACTED_LIMIT: u64 = 200_000;
 fn compacted_manifest(tools: &[broca_protocol::Tool]) -> Arc<broca_records::record::PlanManifest> {
     let tools = Arc::new(tools.to_vec());
     Arc::new(broca_records::record::PlanManifest {
+        route_providers: Vec::new(),
         rich_ui: None,
         plan: broca_records::record::OpaqueJson::from_json_text(
             json!({

@@ -1371,6 +1371,7 @@ async fn a_deletion_withdraws_the_calls_a_provider_still_holds_first() {
             schema_pin: None,
             hooks: None,
             key_derived: None,
+            tool_route: None,
         })
     };
     let held = |id: &str| {
@@ -1388,6 +1389,7 @@ async fn a_deletion_withdraws_the_calls_a_provider_still_holds_first() {
     let outcome = |id: &str, outcome: CallOutcome| {
         Record::ToolOutcome(ToolOutcome {
             yielded_by: None,
+            unsent_intent_key: None,
             run_id: "r1".into(),
             batch_id: "b".into(),
             tool_call_id: ToolCallId(id.into()),

@@ -73,6 +73,7 @@ async fn controlled_hook_deadlines() {
     ] {
         let sub = subscription("pre_user", None, "refuse", budget);
         let frozen = broca_records::record::PlanManifest {
+            route_providers: Vec::new(),
             rich_ui: None,
             plan: broca_records::record::OpaqueJson::from_json_text(
                 plan(std::slice::from_ref(&sub), false).to_string(),

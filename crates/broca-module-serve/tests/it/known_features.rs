@@ -30,7 +30,7 @@ fn known_features_prints_the_sorted_table_and_nothing_else() {
     // Also compare with a literal list: deriving both the probe output and the expectation
     // from `KNOWN_FEATURES` alone would let an unintended table change pass unnoticed. The
     // session store is the one storage format this build reads.
-    assert_eq!(expected, "session-storage/v1\n");
+    assert_eq!(expected, "session-storage/v1\ntool-routes/v1\n");
     assert!(output.stderr.is_empty(), "{:?}", output.stderr);
     assert!(
         !data_home.exists(),

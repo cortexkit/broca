@@ -74,6 +74,19 @@ pub(super) async fn gate_hooked(
 ) -> Result<Option<CallPlan>, LoopError> {
     use broca_core::hooks::{Subject, Trace};
     use cortexkit_role_step_transform_provider::subscription::Phase;
+    if let Ok(Some(routed)) = manifest.route_call(call) {
+        call.input = routed.arguments.into();
+    }
+    let reserved = manifest
+        .tool_routes(&call.tool_name)
+        .map(|routes| &routes.argument);
+    let reintroduced = |call: &ToolCall| {
+        let key = reserved.filter(|name| call.input.parse().get(*name).is_some())?;
+        Some(routing_error(
+            call,
+            &format!("{key} is reserved for tool routing"),
+        ))
+    };
     let original = call.input.clone();
     let mut trace = Trace::default();
     let metadata = |trace: &Trace, input: &Value, intentless: bool| {
@@ -107,6 +120,9 @@ pub(super) async fn gate_hooked(
             )));
         }
     }
+    if let Some(refused) = reintroduced(call) {
+        return Ok(Some(refused));
+    }
     if let Err(invalid) = manifest.validate_call(call) {
         return Ok(Some(CallPlan::NoDispatch(
             NoDispatchReason::ValidationFailed {
@@ -124,6 +140,9 @@ pub(super) async fn gate_hooked(
                 metadata(&trace, &(call.input).parse(), true),
             )));
         }
+    }
+    if let Some(refused) = reintroduced(call) {
+        return Ok(Some(refused));
     }
     if let Some(runtime) = hooks {
         let output = runtime
@@ -153,6 +172,13 @@ pub(super) async fn gate_hooked(
         &(call.input).parse(),
         false,
     ))))
+}
+
+fn routing_error(call: &ToolCall, reason: &str) -> CallPlan {
+    CallPlan::Synthetic {
+        result: error_result(&call.tool_call_id, reason),
+        reason: None,
+    }
 }
 
 /// The plan for a call a pre-tool hook refused: its refusal result and reason code.
@@ -229,6 +255,9 @@ pub(super) fn gate_call(
             ),
             reason: None,
         });
+    }
+    if let Err(reason) = manifest.route_call(call) {
+        return Some(routing_error(call, &reason));
     }
     match refusal {
         None => {}

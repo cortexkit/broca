@@ -140,6 +140,7 @@ impl broca_fetch_plan::PlanAdmitter for EmptyAdmitter {
 
 fn manifest(plan: &broca_fetch_plan::Plan) -> broca_records::record::PlanManifest {
     broca_records::record::PlanManifest {
+        route_providers: Vec::new(),
         rich_ui: None,
         plan: broca_records::record::OpaqueJson::from_json_text(plan.text.clone()).unwrap(),
         plan_identity: plan.identity.clone(),

@@ -79,6 +79,7 @@ fn registration(key: String, bind: &BindIdentity) -> LateResultRegistration {
         module: "basal".into(),
         bind: bind.clone(),
         scope: None,
+        routed: false,
     }
 }
 

@@ -119,6 +119,28 @@ compile_error!("test-attachments is a non-shipping feature");
 /// `fork_callers`, exactly when it is set; without it the member stays uninterpreted.
 pub const FORK_ANSWER_SERVED: bool = true;
 
+/// Whether admission accepts new plans with per-tool-item routing.
+pub const TOOL_ROUTES_SERVED: bool = false;
+
+#[cfg(all(debug_assertions, feature = "test-tool-routes"))]
+static TEST_TOOL_ROUTES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The reader-first release leaves admission closed; debug conformance rigs can exercise it.
+pub fn tool_routes_served() -> bool {
+    #[cfg(all(debug_assertions, feature = "test-tool-routes"))]
+    if TEST_TOOL_ROUTES.load(std::sync::atomic::Ordering::Relaxed)
+        || std::env::var_os("BROCA_TEST_TOOL_ROUTES").is_some_and(|v| v == "1")
+    {
+        return true;
+    }
+    TOOL_ROUTES_SERVED
+}
+
+#[cfg(all(debug_assertions, feature = "test-tool-routes"))]
+pub fn serve_tool_routes_for_test() {
+    TEST_TOOL_ROUTES.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// `fork_idle_s`: how long a fork lives after its prepare or its last answered ask.
 pub const FORK_IDLE_S: u64 = 600;
 

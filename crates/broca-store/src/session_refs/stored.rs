@@ -26,7 +26,7 @@ impl StoredSessions {
         Self {
             stores: StorageClass::ALL
                 .into_iter()
-                .map(|class| LocalBackend::new(class.store_root(state_root)))
+                .map(|class| LocalBackend::for_state_root(class.store_root(state_root), state_root))
                 .collect(),
         }
     }

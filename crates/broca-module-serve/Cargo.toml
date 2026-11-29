@@ -159,7 +159,7 @@ libc = "0.2"
 test-route-close = ["broca-subc/test-route-close"]
 test-attachments = ["broca-protocol/test-attachments", "broca-core/test-attachments", "broca-provider/test-attachments", "broca-module/test-attachments", "broca-subc/test-attachments"]
 heap-profile = ["dep:broca-heap-profile"]
-test-clock = ["broca-module/test-clock", "broca-core/test-clock"]
+test-clock = ["broca-module/test-clock", "broca-core/test-clock", "broca-protocol/test-tool-routes"]
 # Native rigs can withhold the resume HELLO to exercise the real deadline and shutdown path.
 test-hooks = []
 # Real-daemon rigs only (the native release suites turn it on): credentials may also reach the

@@ -247,13 +247,16 @@ impl StoreRuntime {
         let deployment = Arc::new(DeploymentKey::unloaded(configured_id).creating(new_sessions));
         let mut roots = Vec::with_capacity(StorageClass::ALL.len());
         for class in StorageClass::ALL {
-            let backend = LocalBackend::new(class.store_root(state_root));
+            let backend = LocalBackend::for_state_root(class.store_root(state_root), state_root);
             recovery_index::prepare(&class.store_root(state_root))
                 .map_err(|error| format!("prepare {class} recovery candidates: {error}"))?;
             roots.push(RootParts {
                 parts: SharedParts::new(Box::new(EncryptedParts {
                     parts: DeploymentParts::stored(Arc::new(EncryptedSetupSource {
-                        backend: LocalBackend::new(class.store_root(state_root)),
+                        backend: LocalBackend::for_state_root(
+                            class.store_root(state_root),
+                            state_root,
+                        ),
                         deployment: Arc::clone(&deployment),
                     })),
                     deployment: Arc::clone(&deployment),
@@ -554,7 +557,8 @@ impl StoreRuntime {
 
     /// The store of the root of `class`.
     pub(crate) fn backend(&self, class: StorageClass) -> LocalBackend {
-        let backend = LocalBackend::new(class.store_root(&self.state_root));
+        let backend =
+            LocalBackend::for_state_root(class.store_root(&self.state_root), &self.state_root);
         #[cfg(all(test, feature = "test-clock"))]
         let backend = backend
             .with_log_reads_for_test(
@@ -1877,7 +1881,7 @@ fn stored_cipher(
             "the new storage's head of this session could not be read: {error}"
         ))
     };
-    let (stored, _) = LocalBackend::new(class.store_root(state_root))
+    let (stored, _) = LocalBackend::for_state_root(class.store_root(state_root), state_root)
         .read_stored_head(&SessionAddr(broca_core::session_addr(key)))
         .map_err(|error| unreadable(format!("{error:?}")))?
         .ok_or_else(|| unreadable("it no longer exists".into()))?;

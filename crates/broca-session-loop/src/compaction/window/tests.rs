@@ -66,6 +66,7 @@ impl broca_core::CompactionPlane for Quiet {
 
 fn manifest() -> Arc<broca_records::record::PlanManifest> {
     Arc::new(broca_records::record::PlanManifest {
+        route_providers: Vec::new(),
         rich_ui: None,
         plan: broca_records::record::OpaqueJson::from_json_text(
             json!({"compaction_item": {"provider": "compactor", "preset": "head", "params": {}}})

@@ -86,7 +86,29 @@ impl Export {
 
     /// Publishes setup first, then session data, and the authoritative head last. Repeating
     /// after a crash accepts an already-renamed file only when its bytes match the cut.
-    pub fn activate(&self, staged: &Path, root: &Path, addr: &SessionAddr) -> Result<(), Error> {
+    pub fn activate(
+        &self,
+        staged: &Path,
+        root: &Path,
+        addr: &SessionAddr,
+        deployment: &DeploymentKey,
+        state_root: &Path,
+    ) -> Result<(), Error> {
+        let (incoming, _) = self.head(addr, deployment)?;
+        let features: Vec<_> = incoming.features.iter().map(String::as_str).collect();
+        for feature in &features {
+            if !broca_records::floor::KNOWN_FEATURES.contains(feature) {
+                return Err(invalid(format!(
+                    "unsupported reader feature in store format: {feature}"
+                )));
+            }
+        }
+        if !features.is_empty() {
+            broca_records::floor::raise_floor(
+                &state_root.join(broca_records::floor::FEATURE_FLOOR_FILENAME),
+                &features,
+            )?;
+        }
         let head = format!("heads/{}/head", addr.0);
         let paths = self
             .files

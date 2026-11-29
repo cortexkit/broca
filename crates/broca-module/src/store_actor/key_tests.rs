@@ -407,6 +407,7 @@ async fn a_worker_plan_with_readers_is_refused_transient_until_the_key_loads() {
         "readers": ["occipital"],
     });
     let manifest = Arc::new(broca_records::record::PlanManifest {
+        route_providers: Vec::new(),
         rich_ui: None,
         plan: broca_records::record::OpaqueJson::from_json_text(plan.to_string()).unwrap(),
         plan_identity: "plan-1".into(),

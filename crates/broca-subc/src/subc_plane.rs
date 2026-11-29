@@ -60,6 +60,7 @@ use crate::route_close::{CloseTarget, RouteCloser};
 
 mod daemon_upgrade;
 mod run_transport;
+mod tool_routes;
 
 #[cfg(all(feature = "test-route-close", not(debug_assertions)))]
 compile_error!("test-route-close must never be enabled in a shipping build");
@@ -382,13 +383,14 @@ type BatchComposedRoutes = HashMap<String, (RouteHandle, ScopeStamp)>;
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum ToolRoute {
     Module(String),
+    Routed { module: String, default: String },
     Failure(String),
 }
 
 impl ToolRoute {
     fn module(&self) -> Option<&str> {
         match self {
-            ToolRoute::Module(module) => Some(module.as_str()),
+            ToolRoute::Module(module) | ToolRoute::Routed { module, .. } => Some(module.as_str()),
             ToolRoute::Failure(_) => None,
         }
     }
@@ -1312,11 +1314,12 @@ impl SubcToolPlane {
             .get(&Self::batch_route_key(ctx))
             .and_then(|calls| calls.get(&call.tool_call_id))
             .cloned();
-        let preset = self.frozen_preset(ctx, module);
+        let default = self.contract_module(ctx, &call.tool_call_id, module);
+        let preset = self.frozen_preset(ctx, &default);
         let schema_pin = self
             .dispatch_schema_pin(ctx, &call.tool_call_id, &call.tool_name)
             .and_then(|pin| broca_core::projection::schema_pin_text(&call.tool_name, &pin));
-        let late_results = self.frozen_contract(ctx, module).late_results;
+        let late_results = self.frozen_contract(ctx, &default).late_results;
         let plain_key = key.filter(|_| {
             self.held_reply_declared() && late_results && self.conn.consumer_module_id().is_some()
         });
@@ -1332,7 +1335,7 @@ impl SubcToolPlane {
                 .lock()
                 .unwrap()
                 .get(&Self::batch_route_key(ctx))
-                .and_then(|manifest| manifest.provider_declarations(module))
+                .and_then(|manifest| manifest.provider_declarations(&default))
                 .is_some_and(|declarations| {
                     declarations
                         .yield_tools
@@ -1346,7 +1349,7 @@ impl SubcToolPlane {
                 });
         let deadline = crate::connection::ToolReplyDeadline {
             duration: deadline,
-            declared: self.declared_reply(ctx, module, call).is_some(),
+            declared: self.declared_reply(ctx, &default, call).is_some(),
             yield_provider: yieldable.then(|| module.to_owned()),
         };
         if self.held_reply_declared()
@@ -1605,7 +1608,7 @@ impl SubcToolPlane {
     async fn refresh_catalog_snapshot(
         &self,
     ) -> Result<Arc<crate::provider_catalog::ProviderCatalog>, ToolPlaneError> {
-        self.clear_catalog_memo();
+        // Other calls can keep using the current generation while the refresh is in flight.
         let generation = self.conn.catalog_generation();
         let fetched: Arc<crate::provider_catalog::ProviderCatalog> = Arc::new(
             self.conn
@@ -2080,10 +2083,12 @@ impl SubcToolPlane {
         let scope = ctx.scope.as_ref();
         // Taken whatever the outcome, so a yield accepted for a call that then failed is forgotten.
         let person_yield = key.is_some_and(|key| self.conn.took_steer_yield(key.call_key));
+        let routed_default = self.routed_default(ctx, &call.tool_call_id);
+        let default = routed_default.as_deref().unwrap_or(module_id);
         match outcome {
             Ok(raw) => {
-                let content_v1 = self.frozen_tool_is_content_v1(ctx, module_id, &call.tool_name);
-                let late_results = self.frozen_contract(ctx, module_id).late_results;
+                let content_v1 = self.frozen_tool_is_content_v1(ctx, default, &call.tool_name);
+                let late_results = self.frozen_contract(ctx, default).late_results;
                 let has_held = raw.get("held").is_some();
                 let decoded = (sent_on.reads_tool_result && content_v1).then(|| {
                     serde_json::from_value::<cortexkit_role_tool_provider::result::ToolResult>(
@@ -2203,6 +2208,13 @@ impl SubcToolPlane {
                             return terminal;
                         }
                     }
+                    // This request already left broca. An unusable held reply is not a result
+                    // from the target, and does not prove that the call never ran.
+                    if routed_default.is_some() {
+                        return DispatchResult::SentButOutcomeUnknown {
+                            reason: "the routed call returned an unusable held reply".into(),
+                        };
+                    }
                 }
                 if let Some(key) = key {
                     // Accepted holds return above. Only inline answers can retire a watch at
@@ -2304,8 +2316,13 @@ impl SubcToolPlane {
                 DispatchResult::Completed(result)
             }
             Err(ConnError::Rejected(msg)) => {
-                if crate::connection::classify_tool_route_refusal(&msg)
-                    == crate::connection::ToolRouteRefusal::OutcomeUnknown
+                let routed = routed_default.is_some();
+                let federated = routed && module_id.starts_with("fed:");
+                let local = crate::connection::classify_tool_route_refusal(&msg);
+                // llm-runner §9.25 counts only structured `fed_*` codes as federation refusals.
+                // Keep local route failures separate from answers returned by the target.
+                if local == crate::connection::ToolRouteRefusal::OutcomeUnknown
+                    || (routed && msg.structured_code().is_none_or(str::is_empty))
                 {
                     self.remove_batch_call_route(ctx, &call.tool_call_id);
                     let _ = self.invalidate_route_for_module(&ctx.bind, scope, module_id, sent_on);
@@ -2313,13 +2330,33 @@ impl SubcToolPlane {
                         reason: msg.to_string(),
                     };
                 }
-                if crate::connection::classify_tool_route_refusal(&msg)
-                    == crate::connection::ToolRouteRefusal::Reopen
-                {
+                if local == crate::connection::ToolRouteRefusal::Reopen {
                     // The transparent retry also lost its route. Keep the model-visible error,
                     // but discard the known-dead replacement so the next call opens afresh.
                     self.remove_batch_call_route(ctx, &call.tool_call_id);
                     let _ = self.invalidate_route_for_module(&ctx.bind, scope, module_id, sent_on);
+                    if routed {
+                        return DispatchResult::NotSent {
+                            reason: msg.to_string(),
+                        };
+                    }
+                }
+                if federated {
+                    if let Some(code) = msg
+                        .structured_code()
+                        .filter(|code| code.starts_with("fed_"))
+                    {
+                        return tool_routes::federation_refusal(code, msg.to_string());
+                    }
+                }
+                // A reloading module did not receive the request. The refusal's size does
+                // not turn this local route failure into an answer from the target.
+                if routed && msg.code() == subc_protocol::error_codes::MODULE_RELOADING {
+                    self.remove_batch_call_route(ctx, &call.tool_call_id);
+                    let _ = self.invalidate_route_for_module(&ctx.bind, scope, module_id, sent_on);
+                    return DispatchResult::NotSent {
+                        reason: broca_protocol::bound_module_unavailable_detail(msg.as_ref()),
+                    };
                 }
                 if let Some(output) =
                     crate::content_v1::oversized_refusal(msg.code(), msg.message())
@@ -2365,6 +2402,15 @@ impl SubcToolPlane {
                             msg.code(),
                             msg.provider_detail(),
                         )
+                    } else if routed {
+                        ToolOutput::Error {
+                            code: msg.structured_code().map(str::to_owned),
+                            message: msg.message().to_owned(),
+                            detail: msg.provider_detail().map(|_| msg.detail()),
+                            module: Some(module_id.to_owned()),
+                            nothing_sent: None,
+                            retry: None,
+                        }
                     } else {
                         ToolOutput::error(format!("tool/route rejected: {msg}"))
                     };
@@ -2379,14 +2425,21 @@ impl SubcToolPlane {
                     .insert(&ctx.batch_id, fence_key, result.clone());
                 // A new major is recorded by code and detail, so the call's outcome names the
                 // pin it carried and the provider's current one.
-                if msg.code() == cortexkit_role_tool_provider::errors::TOOL_MAJOR_CHANGED {
+                use cortexkit_role_tool_provider::errors::{
+                    TOOL_MAJOR_CHANGED, TOOL_SCHEMA_CHANGED,
+                };
+                if msg.code() == TOOL_MAJOR_CHANGED || (routed && msg.code() == TOOL_SCHEMA_CHANGED)
+                {
+                    let mut detail =
+                        broca_core::tool_plane::refusal_detail(module_id, msg.provider_detail());
+                    if routed {
+                        // Refreshing the default provider cannot repair a remote schema refusal.
+                        detail["routed_target"] = serde_json::Value::Bool(true);
+                    }
                     return DispatchResult::Refused {
                         result,
                         code: msg.code().to_owned(),
-                        detail: broca_core::tool_plane::refusal_detail(
-                            module_id,
-                            msg.provider_detail(),
-                        ),
+                        detail,
                     };
                 }
                 DispatchResult::Completed(result)
@@ -3287,7 +3340,10 @@ impl SubcToolPlane {
             catalog.as_ref(),
             self.default_module_id.as_deref(),
         );
-        if resolved.values().any(|route| route.module().is_none()) {
+        if resolved
+            .values()
+            .any(|route| matches!(route, ToolRoute::Failure(_)))
+        {
             // A cached snapshot must never turn a call that would resolve against the current
             // catalog into a failure. A provider can appear after the snapshot was captured,
             // and ambiguity can disappear when one provider unregisters, so every resolution
@@ -3302,7 +3358,10 @@ impl SubcToolPlane {
         }
         let modules = resolved
             .values()
-            .filter_map(ToolRoute::module)
+            .filter_map(|route| match route {
+                ToolRoute::Module(module) => Some(module.as_str()),
+                _ => None,
+            })
             .map(ToOwned::to_owned)
             .collect::<BTreeSet<_>>();
 
@@ -3448,6 +3507,7 @@ impl SubcToolPlane {
         call: &ToolCall,
         key: Option<broca_core::tool_plane::DispatchKey<'_>>,
         guard: &ToolOpenGuard,
+        recorded_target: Option<&str>,
     ) -> DispatchResult {
         // Fence: a repeated (session, tool_call_id) returns the prior result (at-most-once).
         // Keyed by session so the same provider id minted by two sessions can't false-dedup.
@@ -3463,8 +3523,15 @@ impl SubcToolPlane {
             .unwrap()
             .get(&Self::batch_route_key(ctx))
             .and_then(|routes| routes.get(&call.tool_call_id))
-            .cloned()
-            .unwrap_or_else(|| match self.default_module_id.clone() {
+            .cloned();
+        if let Some(target) = recorded_target {
+            if !matches!(&route, Some(ToolRoute::Routed { module, .. }) if module == target) {
+                return DispatchResult::NotSent {
+                    reason: "recorded tool target could not be verified".into(),
+                };
+            }
+        }
+        let route = route.unwrap_or_else(|| match self.default_module_id.clone() {
                 Some(module_id) => ToolRoute::Module(module_id),
                 None => ToolRoute::Failure(format!(
                     "tool '{}' could not be resolved: no caller module hint, no catalog provider, and no default module configured",
@@ -3473,6 +3540,11 @@ impl SubcToolPlane {
             });
         let module_id = match route {
             ToolRoute::Module(module_id) => module_id,
+            ToolRoute::Routed { module, default } => {
+                return self
+                    .dispatch_routed(ctx, call, &module, &default, key, guard, fence_key)
+                    .await;
+            }
             ToolRoute::Failure(message) => {
                 let result = route_failure_result(call, message);
                 self.fence
@@ -3959,12 +4031,30 @@ impl SubcToolPlane {
             .and_then(|routes| routes.get(&call.tool_call_id))
             .cloned()
             .or_else(|| self.default_module_id.clone().map(ToolRoute::Module));
-        if !matches!(route, Some(ToolRoute::Module(_))) {
+        if !matches!(route, Some(ToolRoute::Module(_) | ToolRoute::Routed { .. })) {
             return DispatchResult::NotSent {
                 reason: "route_unresolved".into(),
             };
         }
-        if serde_json::from_str::<serde_json::Value>(args_jcs).is_err() {
+        let Ok(approved) = serde_json::from_str::<serde_json::Value>(args_jcs) else {
+            return DispatchResult::NotSent {
+                reason: "approval_args_invalid".into(),
+            };
+        };
+        let selected = match &route {
+            Some(ToolRoute::Routed { module, .. }) => Some(module.as_str()),
+            _ => None,
+        };
+        let invalid = self
+            .batch_manifests
+            .lock()
+            .unwrap()
+            .get(&Self::batch_route_key(ctx))
+            .and_then(|manifest| manifest.tool_routes(&call.tool_name))
+            .map_or(selected.is_some(), |routes| {
+                approved.get(&routes.argument).is_some()
+            });
+        if invalid {
             return DispatchResult::NotSent {
                 reason: "approval_args_invalid".into(),
             };
@@ -3982,8 +4072,14 @@ impl SubcToolPlane {
                     signals: signals.clone(),
                 },
             );
-        self.dispatch_inner(ctx, call, Some(key), &ToolOpenGuard::from(signals))
-            .await
+        self.dispatch_inner(
+            ctx,
+            call,
+            Some(key),
+            &ToolOpenGuard::from(signals),
+            selected,
+        )
+        .await
     }
 
     async fn batch_finished_inner(&self, ctx: &BatchCtx) -> Result<(), ToolPlaneError> {
@@ -4107,6 +4203,7 @@ impl ToolPlane for SubcToolPlane {
         tool: &str,
     ) -> Option<broca_core::tool_plane::DispatchSchemaPin> {
         let module = self.dispatch_target_inner(ctx, id)?;
+        let module = self.contract_module(ctx, id, &module);
         // Use the admitted plan or standalone discovery snapshot, never a catalog fetched
         // during dispatch: a later schema must not change the identity of a composed call.
         self.batch_manifests
@@ -4125,7 +4222,7 @@ impl ToolPlane for SubcToolPlane {
             })
     }
     async fn dispatch(&self, ctx: &BatchCtx, call: &ToolCall) -> DispatchResult {
-        self.dispatch_inner(ctx, call, None, &ToolOpenGuard::default())
+        self.dispatch_inner(ctx, call, None, &ToolOpenGuard::default(), None)
             .await
     }
     async fn dispatch_keyed(
@@ -4134,7 +4231,7 @@ impl ToolPlane for SubcToolPlane {
         call: &ToolCall,
         key: broca_core::tool_plane::DispatchKey<'_>,
     ) -> DispatchResult {
-        self.dispatch_inner(ctx, call, Some(key), &ToolOpenGuard::default())
+        self.dispatch_inner(ctx, call, Some(key), &ToolOpenGuard::default(), None)
             .await
     }
     async fn dispatch_guarded(
@@ -4144,7 +4241,19 @@ impl ToolPlane for SubcToolPlane {
         key: Option<broca_core::tool_plane::DispatchKey<'_>>,
         guard: &ToolOpenGuard,
     ) -> DispatchResult {
-        self.dispatch_inner(ctx, call, key, guard).await
+        self.dispatch_inner(ctx, call, key, guard, None).await
+    }
+
+    async fn dispatch_to_recorded_target(
+        &self,
+        ctx: &BatchCtx,
+        call: &ToolCall,
+        target: &str,
+        key: broca_core::tool_plane::DispatchKey<'_>,
+        guard: &ToolOpenGuard,
+    ) -> DispatchResult {
+        self.dispatch_inner(ctx, call, Some(key), guard, Some(target))
+            .await
     }
     async fn dispatch_approved(
         &self,
@@ -4194,7 +4303,10 @@ impl ToolPlane for SubcToolPlane {
             let Some(module) = self.dispatch_target(ctx, &call.tool_call_id) else {
                 continue;
             };
-            let late_results = self.frozen_contract(ctx, &module).late_results;
+            let routed_from = self.routed_default(ctx, &call.tool_call_id);
+            let late_results = self
+                .frozen_contract(ctx, routed_from.as_deref().unwrap_or(&module))
+                .late_results;
             if !late_results || (!call.approved && self.conn.consumer_module_id().is_none()) {
                 continue;
             }
@@ -4209,6 +4321,7 @@ impl ToolPlane for SubcToolPlane {
                 module: module.clone(),
                 bind: ctx.bind.clone(),
                 scope: ctx.scope.clone(),
+                routed: routed_from.is_some(),
             });
             keys.push((call.tool_call_id.clone(), (module, call.call_key.clone())));
         }
@@ -4320,7 +4433,9 @@ fn resolve_batch_routes(
         // dispatches only the first occurrence. Later duplicates never dispatch, so they
         // must not replace the surviving call's route or trigger needless resolution.
         routes.entry(call.tool_call_id.clone()).or_insert_with(|| {
-            resolve_tool_module(&call.tool_name, manifest, catalog, default_module)
+            tool_routes::resolve_routed_call(call, manifest).unwrap_or_else(|| {
+                resolve_tool_module(&call.tool_name, manifest, catalog, default_module)
+            })
         });
     }
     routes

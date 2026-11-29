@@ -332,6 +332,8 @@ mod bus;
 mod catalog;
 #[path = "llm_runner_conformance/plan_notes.rs"]
 mod plan_notes;
+#[path = "llm_runner_conformance/tool_routes.rs"]
+mod tool_routes;
 
 #[path = "llm_runner_conformance/boundary_cancel.rs"]
 mod boundary_cancel;
@@ -433,6 +435,7 @@ struct Armed {
 
 #[derive(Default)]
 struct Shared {
+    route_calls: Mutex<tool_routes::ObservedCalls>,
     fork_head_keys: Mutex<HashMap<String, String>>,
     fork_asks: Mutex<fork_answer::PendingAsks>,
     fork_raw_requests: Mutex<fork_answer::RawRequests>,
@@ -1326,6 +1329,7 @@ fn scripted_tool_argument_prefixes_remain_incomplete_on_the_wire() {
 // ---- the scripted tool provider -----------------------------------------------------------------
 
 struct ToolProvider {
+    module_id: &'static str,
     shared: Arc<Shared>,
     /// The session each bound route channel serves, from its bind.
     routes: Mutex<HashMap<(u16, u32), String>>,
@@ -1407,6 +1411,9 @@ impl subc_client_rs::ModuleHandler for ToolProvider {
             .get(&(handle.channel, handle.epoch))
             .cloned()
             .unwrap_or_default();
+        if let Some(calls) = self.shared.route_calls.lock().unwrap().get_mut(&session) {
+            calls.push((self.module_id.into(), request.clone()));
+        }
         *self
             .shared
             .invocations
@@ -1500,8 +1507,12 @@ impl subc_client_rs::ModuleHandler for ToolProvider {
 }
 
 fn tool_manifest() -> subc_protocol::manifest::ModuleManifest {
+    tool_manifest_for(TOOL_MODULE)
+}
+
+fn tool_manifest_for(module_id: &str) -> subc_protocol::manifest::ModuleManifest {
     use subc_protocol::manifest::{Concurrency, ExecutionMode, IdentityScope, ProviderRole, Tool};
-    subc_protocol::manifest::ModuleManifest::builder(TOOL_MODULE, env!("CARGO_PKG_VERSION"))
+    subc_protocol::manifest::ModuleManifest::builder(module_id, env!("CARGO_PKG_VERSION"))
         .capabilities(Some(subc_protocol::manifest::CapabilityDeclarations {
             provides: vec!["call-yield/v1".into()],
             requires: vec![],
@@ -1696,6 +1707,7 @@ struct Live {
     logs_dir: PathBuf,
     roster: PathBuf,
     tools: tokio::task::JoinHandle<()>,
+    route_target: Option<tokio::task::JoinHandle<()>>,
     #[cfg(feature = "test-clock")]
     bus_credentials: Option<tokio::task::JoinHandle<()>>,
     connections: tokio::sync::Mutex<HashMap<String, Arc<SubcConnection>>>,
@@ -1770,6 +1782,9 @@ impl Live {
             broca_test_support::kill_and_reap_tree(&mut daemon);
         }
         self.tools.abort();
+        if let Some(tool) = &self.route_target {
+            tool.abort();
+        }
         #[cfg(feature = "test-clock")]
         if let Some(task) = &self.bus_credentials {
             task.abort();
@@ -2077,6 +2092,10 @@ impl BrocaSubject {
         std::fs::write(&broca_config, serde_json::to_vec(&settings).unwrap())
             .map_err(|error| fail(error.to_string()))?;
         config["modules"]["broca"]["env"]["BROCA_CONFIG_PATH"] = json!(broca_config);
+        #[cfg(all(debug_assertions, feature = "test-clock"))]
+        {
+            config["modules"]["broca"]["env"]["BROCA_TEST_TOOL_ROUTES"] = json!("1");
+        }
         #[cfg(unix)]
         if let Some(upgrade) = upgrade {
             config["privileged_operator_prompt"] = json!("log");
@@ -2133,6 +2152,16 @@ impl BrocaSubject {
             sleep(Duration::from_millis(25)).await;
         }
         let tools = self.start_tool_provider(&connection_file).await?;
+        let route_target = if broca_protocol::TOOL_ROUTES_SERVED
+            || cfg!(all(debug_assertions, feature = "test-clock"))
+        {
+            Some(
+                self.start_named_tool_provider(&connection_file, tool_routes::TARGET)
+                    .await?,
+            )
+        } else {
+            None
+        };
         let routed_services = match routed_session {
             Some(session) => Some(
                 routed_accounts::register(
@@ -2168,6 +2197,7 @@ impl BrocaSubject {
             logs_dir: data_home.join("cortexkit/broca/logs"),
             roster: data_home.join("cortexkit/run/live-children.json"),
             tools,
+            route_target,
             #[cfg(feature = "test-clock")]
             bus_credentials,
             connections: tokio::sync::Mutex::new(HashMap::new()),
@@ -2180,14 +2210,24 @@ impl BrocaSubject {
         &self,
         connection_file: &Path,
     ) -> Result<tokio::task::JoinHandle<()>, HarnessError> {
+        self.start_named_tool_provider(connection_file, TOOL_MODULE)
+            .await
+    }
+
+    async fn start_named_tool_provider(
+        &self,
+        connection_file: &Path,
+        module_id: &'static str,
+    ) -> Result<tokio::task::JoinHandle<()>, HarnessError> {
         let fail = HarnessError::new;
         let stop = subc_client_rs::ModuleStopHandle::new();
         let (_, serve) = subc_client_rs::ServeOptions::default()
             .with_stop_handle(stop.clone())
             .serve_with_handle(
                 connection_file,
-                tool_manifest(),
+                tool_manifest_for(module_id),
                 ToolProvider {
+                    module_id,
                     shared: self.shared.clone(),
                     routes: Mutex::new(HashMap::new()),
                     stop,
@@ -3102,6 +3142,42 @@ fn place_cache_once(fields: &mut Map<String, Value>, first: bool, planned: bool)
 
 #[async_trait]
 impl LlmRunnerSubject for BrocaSubject {
+    fn tool_routes_plan_fields(
+        &self,
+        session: &str,
+        routes: &Value,
+        clash: bool,
+    ) -> Option<Map<String, Value>> {
+        Some(tool_routes::plan_fields(self, session, routes, clash))
+    }
+
+    fn tool_routes_schema_pin(&self) -> Option<String> {
+        Some(tool_routes::pin())
+    }
+
+    async fn tool_routes_offered_schema(&self, session: &str) -> Result<Value, HarnessError> {
+        tool_routes::offered_schema(&self.shared, session)
+    }
+
+    async fn tool_routes_calls(&self, session: &str) -> Result<Vec<(String, Value)>, HarnessError> {
+        Ok(self
+            .shared
+            .route_calls
+            .lock()
+            .unwrap()
+            .get(session)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    async fn tool_routes_durable_state(
+        &self,
+        live: &Live,
+        session: &str,
+    ) -> Result<Vec<u8>, HarnessError> {
+        serde_json::to_vec(&self.records(live, session).await)
+            .map_err(|error| HarnessError::new(error.to_string()))
+    }
     fn serves_harnesses(&self) -> Option<Vec<String>> {
         Some(
             broca_module_serve::manifest::BROCA_HARNESSES
@@ -7137,6 +7213,7 @@ mod held_call_tests {
                 .collect();
             Ok(broca_fetch_plan::Admitted {
                 manifest: broca_records::record::PlanManifest {
+                    route_providers: Vec::new(),
                     rich_ui: None,
                     plan: broca_records::record::OpaqueJson::from_json_text(plan.text.clone())
                         .unwrap(),
@@ -7269,6 +7346,7 @@ mod held_call_tests {
     async fn held_catalog_declarations_do_not_leak_to_other_bound_sessions() {
         let shared = Arc::new(Shared::default());
         let provider = ToolProvider {
+            module_id: TOOL_MODULE,
             shared: shared.clone(),
             stop: subc_client_rs::ModuleStopHandle::new(),
             routes: Mutex::new(HashMap::from([

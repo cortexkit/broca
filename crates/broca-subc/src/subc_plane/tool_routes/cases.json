@@ -1,0 +1,288 @@
+{
+  "cases": [
+    {
+      "class": "module answer",
+      "error": {
+        "code": "executor_error",
+        "detail": {
+          "code": "fed_busy",
+          "message": "try again later"
+        },
+        "message": "module used a reserved federation error code"
+      }
+    },
+    {
+      "class": "possibly forwarded",
+      "error": {
+        "code": "fed_admission_fenced",
+        "message": "authority changed before ledger admission"
+      }
+    },
+    {
+      "class": "never sent",
+      "error": {
+        "code": "fed_bad_call",
+        "message": "body 'arguments' must be an object"
+      }
+    },
+    {
+      "class": "never sent",
+      "error": {
+        "code": "fed_bad_route",
+        "message": "route has no bound surface"
+      }
+    },
+    {
+      "class": "possibly forwarded",
+      "error": {
+        "code": "fed_body_too_large",
+        "message": "call body (4097 bytes) exceeds the peer's advertised cap (4096)"
+      }
+    },
+    {
+      "class": "never sent",
+      "error": {
+        "code": "fed_busy",
+        "message": "peer mutation admission queue is full"
+      }
+    },
+    {
+      "class": "possibly forwarded",
+      "error": {
+        "code": "fed_cancelled",
+        "message": "cancelled by local consumer"
+      }
+    },
+    {
+      "class": "possibly forwarded",
+      "error": {
+        "code": "fed_claim_mismatch",
+        "message": "effect claim differs from the original call"
+      }
+    },
+    {
+      "class": "never sent",
+      "error": {
+        "code": "fed_claim_unsupported",
+        "message": "route has no accepted scope attribution"
+      }
+    },
+    {
+      "class": "possibly forwarded",
+      "error": {
+        "code": "fed_deadline",
+        "message": "deadline exceeded"
+      }
+    },
+    {
+      "class": "never sent",
+      "error": {
+        "code": "fed_deferred_quota_full",
+        "message": "deferred serving ledger quota is exhausted for this peer"
+      }
+    },
+    {
+      "class": "possibly forwarded",
+      "error": {
+        "code": "fed_dispatch_ambiguous",
+        "message": "effect replay state is unavailable"
+      }
+    },
+    {
+      "class": "never sent",
+      "error": {
+        "code": "fed_duplicate_effect",
+        "message": "effect id already used"
+      }
+    },
+    {
+      "class": "never sent",
+      "error": {
+        "code": "fed_effects_unsupported",
+        "message": "peer did not negotiate effects-v1 for a mutating federated call"
+      }
+    },
+    {
+      "class": "possibly forwarded",
+      "error": {
+        "code": "fed_internal",
+        "message": "peer sent an undecodable error body"
+      }
+    },
+    {
+      "class": "never sent",
+      "error": {
+        "code": "fed_ledger_full",
+        "message": "serving ledger quota is exhausted for this peer"
+      }
+    },
+    {
+      "class": "never sent",
+      "error": {
+        "code": "fed_limits_unsupported",
+        "message": "peer omitted its serving subscription cap"
+      }
+    },
+    {
+      "class": "never sent",
+      "error": {
+        "code": "fed_mutability_stale",
+        "message": "caller mutability declaration is stale for the current local surface"
+      }
+    },
+    {
+      "class": "never sent",
+      "error": {
+        "code": "fed_not_authorized",
+        "message": "restricted re-exports require an authorized local caller"
+      }
+    },
+    {
+      "class": "never sent",
+      "error": {
+        "code": "fed_not_deferrable",
+        "message": "claim placement unavailable"
+      }
+    },
+    {
+      "class": "possibly forwarded",
+      "error": {
+        "code": "fed_not_exposed",
+        "message": "operation is not exposed to this peer"
+      }
+    },
+    {
+      "class": "never sent",
+      "error": {
+        "code": "fed_not_ready",
+        "message": "this module is not available yet"
+      }
+    },
+    {
+      "class": "never sent",
+      "error": {
+        "code": "fed_not_sent",
+        "message": "recovery proved the call was not sent [effect:00000000000000000000000000000001:7]"
+      }
+    },
+    {
+      "class": "possibly forwarded",
+      "error": {
+        "code": "fed_outcome_expired",
+        "message": "outcome expired from the serving ledger"
+      }
+    },
+    {
+      "class": "possibly forwarded",
+      "error": {
+        "code": "fed_partition",
+        "message": "re-export provider generation is not active"
+      }
+    },
+    {
+      "class": "never sent",
+      "error": {
+        "code": "fed_payload_not_accepted",
+        "message": "operation does not accept a payload"
+      }
+    },
+    {
+      "class": "never sent",
+      "error": {
+        "code": "fed_payload_too_large",
+        "message": "payload exceeds the operation's 4096-byte limit"
+      }
+    },
+    {
+      "class": "never sent",
+      "error": {
+        "code": "fed_peer_away",
+        "detail": {
+          "away_since_ms": 1700000000000,
+          "machine": "peer"
+        },
+        "message": "“peer” is away. Calls to its modules fail until it reconnects."
+      }
+    },
+    {
+      "class": "possibly forwarded",
+      "error": {
+        "code": "fed_seq_fenced",
+        "message": "effect sequence is fenced by the serving ledger"
+      }
+    },
+    {
+      "class": "possibly forwarded",
+      "error": {
+        "code": "fed_session_closed",
+        "message": "this peer session ended while the call was in flight"
+      }
+    },
+    {
+      "class": "possibly forwarded",
+      "error": {
+        "code": "fed_shutdown",
+        "message": "federation service is shutting down"
+      }
+    },
+    {
+      "class": "possibly forwarded",
+      "error": {
+        "code": "fed_subscription_ended",
+        "detail": {
+          "reason": "session_closed"
+        },
+        "message": "remote subscription ended"
+      }
+    },
+    {
+      "class": "never sent",
+      "error": {
+        "code": "fed_subscription_limit",
+        "message": "peer subscription cap reached"
+      }
+    },
+    {
+      "class": "never sent",
+      "error": {
+        "code": "fed_subscription_unsupported",
+        "message": "peer cannot serve subscriptions on this session"
+      }
+    },
+    {
+      "class": "possibly forwarded",
+      "error": {
+        "code": "fed_suspended",
+        "message": "peer membership is suspended"
+      }
+    },
+    {
+      "class": "possibly forwarded",
+      "error": {
+        "code": "fed_target_unavailable",
+        "message": "target module is unavailable"
+      }
+    },
+    {
+      "class": "never sent",
+      "error": {
+        "code": "fed_tombstoned",
+        "message": "peer admission was revoked"
+      }
+    },
+    {
+      "class": "never sent",
+      "error": {
+        "code": "fed_unknown_module",
+        "message": "module 'example-module' is not exposed to this peer"
+      }
+    },
+    {
+      "class": "module answer",
+      "error": {
+        "code": "invalid_argument",
+        "message": "limit must be positive"
+      }
+    }
+  ]
+}

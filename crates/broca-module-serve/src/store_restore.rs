@@ -80,7 +80,8 @@ impl StoreRestore {
         }
         let mut targets = Vec::new();
         for class in StorageClass::ALL {
-            let store = LocalBackend::new(class.store_root(&self.state_root));
+            let store =
+                LocalBackend::for_state_root(class.store_root(&self.state_root), &self.state_root);
             let sessions = store.stored_sessions().map_err(|error| {
                 MoveRefusal::new(
                     "unavailable",
@@ -99,7 +100,8 @@ impl StoreRestore {
         class: StorageClass,
         addr: &SessionAddr,
     ) -> Value {
-        let store = LocalBackend::new(class.store_root(&self.state_root));
+        let store =
+            LocalBackend::for_state_root(class.store_root(&self.state_root), &self.state_root);
         let mut report = Report::new(class, addr);
         // The session as its head names it: the fence holds a session by that identity.
         let head = match store.read_stored_head(addr) {
@@ -123,7 +125,10 @@ impl StoreRestore {
         match restore::check(&store, addr, deployment).await {
             Ok(None) => {
                 let view = broca_session_store::session::Session::view(
-                    LocalBackend::new(class.store_root(&self.state_root)),
+                    LocalBackend::for_state_root(
+                        class.store_root(&self.state_root),
+                        &self.state_root,
+                    ),
                     addr.clone(),
                     &triple,
                     deployment,

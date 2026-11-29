@@ -115,6 +115,7 @@ async fn a_parked_held_run_cancels_alike(cipher: Cipher) {
                 module: "tools".into(),
                 bind: side.key.clone(),
                 scope: None,
+                routed: false,
             };
             db.register_calls(std::slice::from_ref(&call)).unwrap();
             let transport = Arc::new(Withdrawals::default());
@@ -223,6 +224,7 @@ async fn withdrawal_recovery_reads_an_encrypted_session_once_the_key_loads(ciphe
         module: "tools".into(),
         bind: side.key.clone(),
         scope: None,
+        routed: false,
     };
     db.register_calls(std::slice::from_ref(&call)).unwrap();
     let reply = side

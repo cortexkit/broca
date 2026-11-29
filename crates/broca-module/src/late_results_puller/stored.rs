@@ -24,7 +24,7 @@ pub async fn rebuild_store_from_sessions_with_progress(
     let inventory = || {
         let mut sessions = Vec::new();
         for class in broca_records::session_storage::StorageClass::ALL {
-            let backend = LocalBackend::new(class.store_root(state_root));
+            let backend = LocalBackend::for_state_root(class.store_root(state_root), state_root);
             for address in backend
                 .stored_sessions()
                 .map_err(|error| format!("{error:?}"))?
@@ -43,7 +43,7 @@ pub async fn rebuild_store_from_sessions_with_progress(
             .join("head");
         let scanned = async {
             let runtime = runtime.ok_or("session store runtime is unavailable")?;
-            let backend = LocalBackend::new(class.store_root(state_root));
+            let backend = LocalBackend::for_state_root(class.store_root(state_root), state_root);
             let (bytes, _) = backend
                 .read_stored_head(address)
                 .map_err(|error| format!("{error:?}"))?
@@ -234,6 +234,9 @@ async fn rebuild_registrations(
             module: module.to_owned(),
             bind: bind.clone(),
             scope,
+            // The intent records this fact only for a selection that differs from the plan
+            // item's provider. An explicit selector for that provider is still default dispatch.
+            routed: call.intent.tool_route.is_some(),
         });
     }
     Ok(registrations)

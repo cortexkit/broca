@@ -1178,6 +1178,7 @@ impl broca_core::CompactionPlane for Compactor {
 /// A fetch plan's manifest naming a compaction provider, `compactor` with preset `head`.
 fn compacted_manifest() -> broca_records::record::PlanManifest {
     broca_records::record::PlanManifest {
+        route_providers: Vec::new(),
         rich_ui: None,
         plan: broca_records::record::OpaqueJson::from_json_text(
             serde_json::json!({

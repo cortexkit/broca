@@ -517,6 +517,7 @@ impl<B: SessionBackend> Session<B> {
             .last()
             .map(|(seq, _)| *seq)
             .or(checkpoint.transcript_base);
+        self.fence_checkpoint(&settled)?;
         let checkpoint_body = Checkpoint {
             covers_through: intent_seq,
             next_seq: self.encoder.next_seq(),

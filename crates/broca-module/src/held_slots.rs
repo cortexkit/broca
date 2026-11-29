@@ -324,9 +324,12 @@ impl HeldDelivery for SlotDelivery {
         tool_call_id: &ToolCallId,
         entry: &LateEntry,
     ) -> Result<(), String> {
-        let Some(result) = (self.mapper)(tool_call_id, entry) else {
+        let Some(mut result) = (self.mapper)(tool_call_id, entry) else {
             return Err(format!("a {} entry settles no call", entry.kind));
         };
+        if registration.routed {
+            annotate_routed_late_result(entry.kind(), &mut result);
+        }
         let delivered = self.slots.deposit(
             &registration.bind,
             tool_call_id,
@@ -363,10 +366,42 @@ impl HeldDelivery for SlotDelivery {
     }
 }
 
+fn annotate_routed_late_result(
+    kind: cortexkit_role_tool_provider::late_results::EntryKind,
+    result: &mut ToolResult,
+) {
+    use cortexkit_role_tool_provider::late_results::EntryKind;
+    // The provider accepted the hold, but the tool never ran. Keep that distinction
+    // for routed result decoration without changing earlier route-free results.
+    if let (EntryKind::NotStarted, broca_protocol::ToolOutput::Error { code, .. }) =
+        (kind, &mut result.output)
+    {
+        *code = Some("not_started".into());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use broca_protocol::{BatchId, RunId, ToolOutput};
+
+    #[test]
+    fn tool_routes_late_not_started_is_typed_without_overwriting_target_answers() {
+        use cortexkit_role_tool_provider::late_results::EntryKind;
+        let result = ToolResult {
+            tool_call_id: ToolCallId("call".into()),
+            output: ToolOutput::error("The tool never ran."),
+            is_error: true,
+        };
+        let mut not_started = result.clone();
+        annotate_routed_late_result(EntryKind::NotStarted, &mut not_started);
+        assert!(
+            matches!(not_started.output, ToolOutput::Error { code: Some(code), message, .. } if code == "not_started" && message == "The tool never ran.")
+        );
+        let mut answered = result.clone();
+        annotate_routed_late_result(EntryKind::Result, &mut answered);
+        assert_eq!(answered, result);
+    }
 
     fn ctx() -> BatchCtx {
         BatchCtx {

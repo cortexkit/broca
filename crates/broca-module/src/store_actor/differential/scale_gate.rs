@@ -78,6 +78,7 @@ where
 fn plan() -> crate::session_cmd::SendPlan {
     let plan = serde_json::json!({"senders": []});
     let manifest = broca_records::record::PlanManifest {
+        route_providers: Vec::new(),
         rich_ui: None,
         plan: broca_records::record::OpaqueJson::from_json_text(plan.to_string()).unwrap(),
         plan_identity: "scale-gate-plan".into(),

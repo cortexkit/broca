@@ -11,7 +11,9 @@ use async_trait::async_trait;
 use broca_protocol::{ApprovalResponse, Tool, ToolCall};
 
 mod added_tool;
+mod tool_routes;
 pub use added_tool::{AddedToolDispatch, ProviderTransport};
+pub use tool_routes::RoutedCall;
 
 /// Default cap on a single tool call's serialized input (oversized-payload guard).
 pub const DEFAULT_MAX_INPUT_BYTES: usize = 256 * 1024;
@@ -48,6 +50,8 @@ pub struct ToolManifest {
     name_to_index: HashMap<String, usize>,
     max_input_bytes: usize,
     provider_presets: HashMap<String, String>,
+    provider_routes: HashMap<String, cortexkit_role_llm_runner::tool_routes::ToolRoutes>,
+    routed_catalog_params: HashMap<String, serde_json::Map<String, serde_json::Value>>,
     provider_replies:
         HashMap<String, HashMap<String, cortexkit_role_tool_provider::catalog::Reply>>,
     /// Per-tool result formats and session capabilities frozen for this run. A resume uses
@@ -83,6 +87,8 @@ impl ToolManifest {
             name_to_index,
             max_input_bytes: DEFAULT_MAX_INPUT_BYTES,
             provider_presets: HashMap::new(),
+            provider_routes: HashMap::new(),
+            routed_catalog_params: HashMap::new(),
             provider_replies: HashMap::new(),
             provider_declarations: HashMap::new(),
             fetched_providers: HashSet::new(),
@@ -108,6 +114,16 @@ impl ToolManifest {
             .collect();
         if let Some(items) = plan["tool_items"].as_array() {
             for item in items {
+                if let (Some(provider), Some(routes)) =
+                    (item["provider"].as_str(), item.get("routes"))
+                {
+                    self.provider_routes
+                        .insert(provider.to_owned(), serde_json::from_value(routes.clone())?);
+                    if let Some(params) = item["params"].as_object() {
+                        self.routed_catalog_params
+                            .insert(provider.to_owned(), params.clone());
+                    }
+                }
                 if let (Some(provider), Some(preset)) =
                     (item["provider"].as_str(), item["preset"].as_str())
                 {

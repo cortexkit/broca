@@ -144,11 +144,17 @@ impl Driver {
         let addr = SessionAddr(broca_core::session_addr(&session));
         let export = Export::decode(frame, &addr, runtime.deployment()).map_err(failure)?;
         let (head, _) = export.head(&addr, runtime.deployment()).map_err(failure)?;
-        if !head.features.is_empty() {
+        let known = broca_records::floor::KNOWN_FEATURES;
+        let unknown: Vec<_> = head
+            .features
+            .iter()
+            .filter(|feature| !known.contains(&feature.as_str()))
+            .collect();
+        if !unknown.is_empty() {
             return Err(refusal(
                 "incompatible_version",
                 "store cut requires unknown reader features",
-                json!({"found":head.features,"required":[]}),
+                json!({"found":head.features,"required":unknown}),
             ));
         }
         export
@@ -243,7 +249,7 @@ impl Driver {
                 Value::Null,
             ));
         }
-        let backend = LocalBackend::new(class.store_root(&self.root));
+        let backend = LocalBackend::for_state_root(class.store_root(&self.root), &self.root);
         let addr = SessionAddr(broca_core::session_addr(session));
         let (_, current) = backend
             .read_stored_head(&addr)

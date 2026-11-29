@@ -150,6 +150,9 @@ fn write_unsynced(dir: &Path, temp: &str, name: &str, parts: &[&[u8]]) -> io::Re
 }
 
 impl SessionBackend for UnpublishedBackend<'_> {
+    fn require_features(&self, features: &[&str]) -> Result<(), BackendError> {
+        self.local.require_features(features)
+    }
     async fn read_head(&self, s: &SessionAddr) -> Result<Option<(Vec<u8>, Version)>, BackendError> {
         if self.staging {
             if let Some(head) = self.heads.lock().unwrap().get(s) {

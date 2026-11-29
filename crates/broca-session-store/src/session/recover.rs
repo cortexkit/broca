@@ -478,6 +478,7 @@ impl<B: SessionBackend> Session<B> {
                         };
                     closing_ledger.push(Record::ToolOutcome(ToolOutcome {
                         yielded_by: None,
+                        unsent_intent_key: None,
                         run_id: run_id.to_owned(),
                         batch_id: call.batch_id.unwrap_or_default().to_owned(),
                         tool_call_id: id.clone(),
@@ -645,6 +646,7 @@ impl<B: SessionBackend> Session<B> {
             interner: Default::default(),
             reply_fallbacks,
         };
+        session.fence_checkpoint(&settled)?;
         let checkpoint_body = Checkpoint {
             covers_through: intent_seq,
             next_seq: intent_seq + 1,
