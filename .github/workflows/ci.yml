@@ -349,6 +349,10 @@ jobs:
           workspaces: broca -> target
           shared-key: production-features
           cache-on-failure: 'true'
+      # The log policy test reads the whole dependency graph with `cargo metadata --offline`,
+      # which needs every platform's sources, not only those this job builds.
+      - name: Prefetch locked dependencies for offline graph checks
+        run: cargo fetch --locked
       - name: Clippy without test-clock
         run: cargo clippy --locked -p broca-core -p broca-module -p broca-module-serve --all-targets -- -D warnings
       - name: Lib/bin tests without test-clock
