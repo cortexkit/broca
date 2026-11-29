@@ -2777,7 +2777,10 @@ async fn a_provider_401_evicts_the_current_real_vault_credential_from_process_ca
 
     assert_ne!(uncached.exit_code, 0);
     assert!(
-        uncached.saw("transient") && uncached.saw("credentials service unreachable"),
+        // The refusal names no cause any more (broca logs it); the run not starting below is
+        // what shows the evicted token was not used.
+        uncached.saw("transient")
+            && uncached.saw("broca could not start a run for your message right now"),
         "evicting the current served version leaves no token for connectivity fallback: {:?}",
         uncached.lines
     );

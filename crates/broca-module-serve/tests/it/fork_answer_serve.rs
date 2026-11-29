@@ -1641,7 +1641,8 @@ async fn a_disconnected_fork_ask_is_recovered_on_the_next_ask_without_restart() 
     // If the old loaded slot were still open, the manager would not need to acquire the lease.
     let ask_again = || rig.manager_ask(&fork, "cut", "cut question");
     assert!(matches!(ask_again().await,
-        Err(broca_module::fork_answer::ForkError::Transient(message)) if message.contains("the fork's lease")
+        Err(broca_module::fork_answer::ForkError::Transient(message))
+            if message == "broca could not open this fork. Try again."
     ));
     drop(lease);
     let recovered =
