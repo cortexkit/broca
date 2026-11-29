@@ -3806,6 +3806,7 @@ fn call_options<W: Writer>(
     whole: Option<&broca_session_store::fold::conversation::Conversation>,
 ) -> Result<CallOptions, LoopError> {
     let contract = admission.compaction_plan_version.is_some();
+    let conversation = whole.unwrap_or_else(|| writer.conversation());
     let overflow = |_| LoopError::Unsupported("part numbers past the numbering limit");
     let mut kept = kept.filter(|_| contract && compacted);
     let mut prompt = match kept.as_mut() {
@@ -3821,9 +3822,9 @@ fn call_options<W: Writer>(
         }
         // A session on the current compaction contract renders its numbers from the entries.
         None if contract => {
-            crate::compaction::prompt::taken(writer.conversation().messages.len());
+            crate::compaction::prompt::taken(conversation.messages.len());
             crate::compaction::prompt::contract_prompt(
-                writer.conversation(),
+                conversation,
                 episodes,
                 enrollment,
                 crate::repetition::after_input(&admission.render_config),
@@ -3832,8 +3833,7 @@ fn call_options<W: Writer>(
         }
         None => {
             // The request's one copy of the window, which the render inputs below are written into.
-            let mut prompt: Vec<Message> = writer
-                .conversation()
+            let mut prompt: Vec<Message> = conversation
                 .held_messages()
                 .map_err(crate::compaction::not_held)?
                 .iter()
@@ -3841,23 +3841,19 @@ fn call_options<W: Writer>(
                 .collect();
             // Off the compaction contract, a ride renders into its result's copy here, before
             // anything else edits the results. On the contract, the entries render it.
-            crate::entries::render_rides(
-                &mut prompt,
-                writer.conversation(),
-                rides_after_results(admission),
-            );
+            crate::entries::render_rides(&mut prompt, conversation, rides_after_results(admission));
             crate::repetition::repetition_guidance(
                 &mut prompt,
                 episodes,
-                writer.conversation().window_start() - 1,
-                writer.conversation().window_repetition.as_ref(),
+                conversation.window_start() - 1,
+                conversation.window_repetition.as_ref(),
                 crate::repetition::after_input(&admission.render_config)
-                    .then_some((writer.conversation(), writer.session_id())),
+                    .then_some((conversation, writer.session_id())),
             )?;
             // Each message keeps its place in the session, which the window starts after once
             // history is sealed: the window's first message has the 0-based position
             // `window_start - 1`.
-            let first = writer.conversation().window_start() - 1;
+            let first = conversation.window_start() - 1;
             for (index, message) in prompt.iter_mut().enumerate() {
                 message.ordinal = Some(first + index as u64);
             }
@@ -3945,7 +3941,6 @@ fn call_options<W: Writer>(
     // This render copies the stored prompt rather than rendering through a view's plan, so the
     // placeholders the prompt holds for the global system messages an enrollment suppressed
     // (`compaction::prompt::contract_prompt`) come out of it.
-    let conversation = writer.conversation();
     let entries = broca_session_store::session::EnrollmentOverlay::serve(
         enrollment,
         broca_session_store::session::window_entries(conversation, 1, usize::MAX)

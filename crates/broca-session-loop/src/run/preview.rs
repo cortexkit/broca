@@ -183,6 +183,13 @@ async fn base_request<W: Writer>(
     let run_rules = run_tag_rules(writer, &episodes, &mut TagRulesCache::default()).await?;
     let tools = Arc::clone(&admission.tools);
     let enrollment = writer.enrollment().await?;
+    // Like a live step rebuilding its stored prompt, read back only released window content.
+    // The view renderer reads any sealed entries it names separately, through the writer.
+    let whole = if writer.conversation().released_ordinals().is_empty() {
+        None
+    } else {
+        Some(Box::pin(crate::writer::whole_conversation(writer)).await?)
+    };
     let mut opts = call_options(
         writer,
         &admission,
@@ -195,8 +202,9 @@ async fn base_request<W: Writer>(
         defer_media_tags,
         enrollment.as_ref(),
         None,
-        None,
+        whole.as_ref(),
     )?;
+    drop(whole);
     if crate::responses_reasoning::ResponsesReasoningRemovals::applies(&admission.render_config) {
         writer
             .responses_reasoning_removals(&admission.run_id, None)

@@ -200,6 +200,7 @@ fn damaged_note_history(error: &SessionError) -> bool {
         | SessionError::Segment(_)
         | SessionError::Fold(_)
         | SessionError::Damaged(_)
+        | SessionError::NotHeld(_)
         | SessionError::Corrupt { .. } => true,
         _ => false,
     }
