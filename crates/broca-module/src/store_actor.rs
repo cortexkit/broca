@@ -80,6 +80,20 @@ fn unserved(what: &str) -> String {
     format!("{what} is not served yet for a session kept in the new storage")
 }
 
+const READ_PLAN_RETRY: &str = "broca could not read this session's plan. Try again.";
+const READ_SEND_FAILED: &str = "broca could not read the record of this send. Retrying won't help.";
+const SAVE_SEND_FAILED: &str = "broca could not save your message. Retrying won't help.";
+const READ_RUN_FAILED: &str = "broca could not read this run's settings. Retrying won't help.";
+
+fn warn_refusal(
+    session: &BindIdentity,
+    run_id: Option<&str>,
+    operation: &str,
+    error: impl std::fmt::Debug,
+) {
+    tracing::warn!(target: "broca.store_actor", ?session, ?run_id, ?error, "{operation}");
+}
+
 enum ActorSetupStore<B> {
     Fixed(SetupParts<B>),
     Configured {
@@ -1476,7 +1490,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 {
                     Ok(run_id) => run_id,
                     Err(error) => {
-                        let _ = reply.send(SendOutcome::Error(error));
+                        warn_refusal(
+                            &self.key,
+                            Some(&run_id.0),
+                            "resolve the sender's run id",
+                            error,
+                        );
+                        let _ = reply.send(SendOutcome::Error(READ_SEND_FAILED.into()));
                         return false;
                     }
                 };
@@ -1485,7 +1505,16 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 let queue_starts_runs = match self.queue_starts_runs().await {
                     Ok(starts) => starts,
                     Err(error) => {
-                        let _ = reply.send(SendOutcome::Transient(error));
+                        warn_refusal(
+                            &self.key,
+                            Some(&run_id.0),
+                            "check queued sends before admission",
+                            error,
+                        );
+                        let _ = reply.send(SendOutcome::Transient(
+                            "broca could not check this session's queued messages. Try again."
+                                .into(),
+                        ));
                         return false;
                     }
                 };
@@ -1629,9 +1658,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                                     request.variant = admitted.variant;
                                 }
                                 Err(error) => {
-                                    let _ = reply.send(SendOutcome::Transient(format!(
-                                        "the imported head's admitting run: {error:?}"
-                                    )));
+                                    warn_refusal(
+                                        &self.key,
+                                        Some(&run_id.0),
+                                        "read the imported head's admitting run",
+                                        error,
+                                    );
+                                    let _ = reply.send(SendOutcome::Transient("broca could not read this session's model settings. Try again.".into()));
                                     return false;
                                 }
                             }
@@ -1688,7 +1721,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                             return false;
                         }
                         Err(error) => {
-                            let _ = reply.send(SendOutcome::Error(error));
+                            warn_refusal(
+                                &self.key,
+                                Some(&run_id.0),
+                                "read an earlier send to answer a keyed retry",
+                                error,
+                            );
+                            let _ = reply.send(SendOutcome::Error(READ_SEND_FAILED.into()));
                             return false;
                         }
                     }
@@ -2856,13 +2895,35 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let plan = self.session.operations().plan.as_ref().unwrap_or(&default);
         let stored = |manifest| {
             broca_session_loop::run::stored_manifest(manifest, &self.parts).map_err(|error| {
-                SendOutcome::Transient(format!("a plan manifest the session froze: {error:?}"))
+                warn_refusal(
+                    &self.key,
+                    self.session
+                        .operations()
+                        .run
+                        .as_ref()
+                        .map(|run| run.run_id.as_str()),
+                    "read the session's stored plan manifest",
+                    error,
+                );
+                SendOutcome::Transient(READ_PLAN_RETRY.into())
             })
         };
         // The latest run's manifest; a session whose runs froze none has none.
         let current = match &plan.current {
             Some(current) => Some(stored(current)?),
-            None => self.frozen_manifest().map_err(SendOutcome::Transient)?,
+            None => self.frozen_manifest().map_err(|error| {
+                warn_refusal(
+                    &self.key,
+                    self.session
+                        .operations()
+                        .run
+                        .as_ref()
+                        .map(|run| run.run_id.as_str()),
+                    "read the latest run's plan",
+                    error,
+                );
+                SendOutcome::Transient(READ_PLAN_RETRY.into())
+            })?,
         };
         let pending = plan
             .pending
@@ -3180,29 +3241,55 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             hooks: None,
             refused: None,
         };
-        let Some((plan, plane)) = pre_user::input_transforms(manifest, self.executor.hook_plane())?
+        let run_id = self.run.as_ref().map(|active| active.run_id.clone());
+        let Some((plan, plane)) = pre_user::input_transforms(manifest, self.executor.hook_plane())
+            .map_err(|outcome| {
+                warn_refusal(&self.key, run_id.as_ref().map(|run| run.0.as_str()), "load input transforms", outcome);
+                SendOutcome::Error("broca could not use the input hooks in this session's plan. Retrying won't help.".into())
+            })?
         else {
             return Ok(prepared);
         };
         let scope = match scope {
             Some(scope) => Some(scope.clone()),
-            None => self.ownership().map_err(SendOutcome::Transient)?.scope,
+            None => {
+                self.ownership()
+                    .map_err(|error| {
+                        warn_refusal(
+                            &self.key,
+                            run_id.as_ref().map(|run| run.0.as_str()),
+                            "read ownership for input transforms",
+                            error,
+                        );
+                        SendOutcome::Transient(
+                            "broca could not check who owns this session. Try again.".into(),
+                        )
+                    })?
+                    .scope
+            }
         };
         let seal = self.seal.clone();
         let abandon = async move {
             tokio::select! {
                 biased;
                 _ = seal.cancelled() => SendOutcome::ModuleStopping(crate::serve::StoppingAt::Admission),
-                _ = reply.closed() => SendOutcome::Transient("send cancelled".into()),
+                _ = reply.closed() => SendOutcome::Transient("Sending your message was canceled. Try again.".into()),
             }
         };
         let key = self.key.clone();
         let transform = async move {
             pre_user::transform_input(
-                &plan,
-                &plane,
-                &key,
-                scope.as_ref(),
+                broca_core::hooks::HookRuntime {
+                    scope: scope.as_ref(),
+                    plan: &plan,
+                    plane: &plane,
+                    bind: &key,
+                    // A stop or interrupt aimed at the active run cannot cancel a different send.
+                    cancel: None,
+                    stop: None,
+                    seal: None,
+                },
+                run_id.as_ref(),
                 delivery,
                 prepared,
                 abandon,
@@ -3597,7 +3684,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     "a refused queued send could not be ended",
                 );
                 if let Some(reply) = active.admitting {
-                    let _ = reply.send(SendOutcome::Error(error));
+                    let _ = reply.send(SendOutcome::Error(SAVE_SEND_FAILED.into()));
                 }
                 drain = false;
             } else if let Some(reply) = active.admitting {
@@ -3609,16 +3696,44 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             }
         } else if let Some(reply) = active.admitting {
             let _ = reply.send(match result {
-                Ok(_) => SendOutcome::Error("the run ended without writing its start".into()),
+                Ok(_) => {
+                    warn_refusal(
+                        &self.key,
+                        Some(&active.run_id.0),
+                        "start a run",
+                        "the run ended without writing its start",
+                    );
+                    SendOutcome::Error(
+                        "broca could not start a run for your message. Retrying won't help.".into(),
+                    )
+                }
                 Err(StoreRunError::Admission(error)) if task_failed => {
-                    SendOutcome::Error(error.to_string())
+                    warn_refusal(
+                        &self.key,
+                        Some(&active.run_id.0),
+                        "the run task failed before admission",
+                        error,
+                    );
+                    SendOutcome::Error(
+                        "broca could not start a run for your message. Retrying won't help.".into(),
+                    )
                 }
                 // A run refused before its start is answered with the refusal's own code,
                 // detail and class, never as an unclassified open failure.
                 Err(StoreRunError::Admission(error)) => {
-                    crate::actor::admission_refusal_outcome(error)
+                    crate::actor::admission_refusal_outcome(error, &self.key, &active.run_id)
                 }
-                Err(StoreRunError::Loop(error)) => SendOutcome::Error(format!("{error:?}")),
+                Err(StoreRunError::Loop(error)) => {
+                    warn_refusal(
+                        &self.key,
+                        Some(&active.run_id.0),
+                        "the session loop failed before admission",
+                        error,
+                    );
+                    SendOutcome::Error(
+                        "broca could not start a run for your message. Retrying won't help.".into(),
+                    )
+                }
             });
         } else if let Err(error) = result {
             if restart_error.is_none() {
@@ -3750,6 +3865,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         run_id: &RunId,
         error: broca_core::RunError,
     ) -> Result<(), String> {
+        warn_refusal(&self.key, Some(&run_id.0), "admit a queued send", &error);
         let (error, detail) = crate::serve::admission_refusal::queued_admission_error(error);
         let failure = broca_records::record::QueuedAdmissionFailure {
             run_id: run_id.clone(),
@@ -4230,167 +4346,6 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             Err(error) => SessionFlushPrefixOutcome::Error(error),
         }
     }
-
-    /// Joins `start` to the running run as a steer. It is refused if it names a setting the run
-    /// froze; otherwise, it is queued as a steer if the run has already written its end, before
-    /// its transforms run, or while they run. Otherwise, its input goes through the session's
-    /// `pre_user` transforms, and its record is written durably before the reply; the run
-    /// places its messages at its next step boundary. The actor writes nothing while the run
-    /// builds a batch, so the run either takes the steer or has ended before it. `reply` is the
-    /// sender's; the transforms stop for it when the sender stops waiting.
-    async fn steer(
-        &mut self,
-        start: Start,
-        stop_sequences_named: bool,
-        reply: &mut oneshot::Sender<SendOutcome>,
-    ) -> SendOutcome {
-        let Some(active) = self.run.as_ref().map(|active| active.run_id.clone()) else {
-            return SendOutcome::Error("a steer needs a running run".into());
-        };
-        let run = self.session.operations().run.as_ref();
-        if run.is_some_and(|run| run.finished.is_some()) {
-            return self
-                .queue(start, broca_protocol::Delivery::Steer, reply)
-                .await;
-        }
-        let Some(run_start) = run.and_then(|run| run.start.as_ref()) else {
-            return SendOutcome::Transient("the running run has no start yet".into());
-        };
-        // The settings a steer must match are the run's start's, except the account: a running
-        // run's `AuthRefrozen` (a move to another account at a quota wall, or a resume on the
-        // account routing gave it) replaces the start's, so a steer's auth pin is checked against
-        // the account the run sends on now.
-        let frozen = match broca_session_loop::run::admission_of_start(run_start, &self.parts) {
-            Ok(frozen) => frozen,
-            Err(error) => return SendOutcome::Error(format!("{error:?}")),
-        };
-        let current_auth = match run
-            .map(|run| broca_session_loop::account_move::current_auth_selection(run, &self.parts))
-        {
-            Some(Ok(selection)) => selection,
-            Some(Err(error)) => return SendOutcome::Error(format!("{error:?}")),
-            None => frozen.auth_selection.clone(),
-        };
-        let settings = crate::actor::SteerFrozen {
-            model: &frozen.model,
-            variant: frozen.variant.as_deref(),
-            generation: &frozen.generation,
-            joining_temperature: start
-                .request
-                .generation
-                .temperature
-                .filter(|_| {
-                    !start
-                        .request
-                        .inherit_frozen
-                        .contains(&broca_protocol::request::InheritedParam::Generation)
-                })
-                .and_then(|requested| {
-                    self.executor.joining_temperature(
-                        &frozen.model,
-                        &frozen.render_config,
-                        requested,
-                    )
-                }),
-            stop_when: &frozen.stop_when,
-            directives: frozen.directives.as_deref(),
-            auth_selection: current_auth.as_ref(),
-        };
-        if let Some(field) =
-            crate::actor::steer_settings_conflict(&start.request, settings, stop_sequences_named)
-        {
-            return SendOutcome::SteerSettingsConflict { field };
-        }
-        // The attachments are checked against the media supported by the running run's model,
-        // as frozen at its start.
-        let mut start = start;
-        let staged = match self
-            .stage_media(&mut start.request, Some(frozen_media(&frozen)))
-            .await
-        {
-            Ok(staged) => staged,
-            Err(outcome) => return outcome,
-        };
-        // The running run already has its system prompt; a steer adds conversation only.
-        let input = start
-            .request
-            .input
-            .iter()
-            .filter(|message| message.role != broca_protocol::content::Role::System)
-            .cloned()
-            .collect();
-        let manifest = match self.frozen_manifest() {
-            Ok(manifest) => manifest,
-            Err(error) => return SendOutcome::Error(error),
-        };
-        let prepared = match self
-            .transform_input(
-                input,
-                broca_protocol::Delivery::Steer,
-                manifest.as_deref(),
-                None,
-                self.retention_timestamp()
-                    .or_else(broca_core::clock::epoch_millis),
-                reply,
-            )
-            .await
-        {
-            Ok(prepared) => prepared,
-            Err(outcome) => return outcome,
-        };
-        if let Some(provider) = prepared.refused.clone() {
-            return SendOutcome::PreUserUnavailable { provider };
-        }
-        // The run went on while the transforms ran, and may have ended meanwhile: the steer then
-        // queues with the input they left, as a steer that meets an ended run queues.
-        if self
-            .session
-            .operations()
-            .run
-            .as_ref()
-            .is_some_and(|run| run.finished.is_some())
-        {
-            return self
-                .queue_transformed(start, broca_protocol::Delivery::Steer, prepared, &staged)
-                .await;
-        }
-        let hand_back = self.steer_yield(
-            start.request.urgent_yield,
-            start.sent_by.as_ref(),
-            start.message_marks.as_ref(),
-        );
-        let receipt = queue::SteerReceipt {
-            sent_by: start.sent_by,
-            send_id: start.send_id,
-            request_identity_digest: start.identity,
-            title: start.title,
-            delivery: Some(broca_protocol::Delivery::Steer),
-            hooks: prepared.hooks,
-            ts_ms: self.retention_timestamp(),
-            ..queue::SteerReceipt::default()
-        };
-        let record = match queue::steer(
-            prepared.input,
-            prepared.at_ms,
-            &receipt,
-            start.message_marks.as_ref(),
-        ) {
-            Ok(steer) => Record::Steer(steer),
-            Err(error) => return SendOutcome::Error(error),
-        };
-        let batch = self.with_retention_set(record, start.prepared.retention_policy);
-        if let Err(error) = self.append_own_batch_with_media(&batch, &staged).await {
-            return SendOutcome::Error(format!("{error:?}"));
-        }
-        if let Some(reason) = hand_back {
-            self.request_call_yield(reason);
-        }
-        SendOutcome::Active {
-            run_id: active,
-            delivered: None,
-        }
-    }
-
     /// Stages the attachments named by a send's `content` into its last user message, then
     /// checks every medium in the input against the media supported by the model: `frozen`'s
     /// profile and model for a steer joining a running run, or the profile the executor quotes
@@ -4405,7 +4360,15 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         )>,
     ) -> Result<Vec<crate::person_media::StagedMedia>, SendOutcome> {
         let staged = crate::person_media::stage(self.uploads.as_ref(), &self.key, request)
-            .map_err(crate::person_media::outcome)?;
+            .map_err(|error| {
+                warn_refusal(
+                    &self.key,
+                    self.run.as_ref().map(|run| run.run_id.0.as_str()),
+                    "read the send's attachments",
+                    &error,
+                );
+                crate::person_media::outcome(error)
+            })?;
         let (profile, model) = match frozen {
             Some(frozen) => frozen,
             None => {
@@ -4883,6 +4846,7 @@ mod retention;
 mod retries;
 mod scopes;
 mod service_tier;
+mod steer;
 mod warm;
 pub(crate) use warm::run_config as warm_run_config;
 

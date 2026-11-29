@@ -51,7 +51,8 @@ fn go_rows_without_wire_api_refuse_by_name_without_a_guessed_fallback() {
             .expect("a Go row without wire.api must not construct a provider");
         let message = error.to_string();
         assert!(
-            message.contains(model) && message.contains("missing wire.api"),
+            message.contains(model)
+                && message.contains("using its catalog entry. Retrying won't help."),
             "{message}"
         );
         assert_eq!(

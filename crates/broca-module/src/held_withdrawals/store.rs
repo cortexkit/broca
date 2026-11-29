@@ -125,7 +125,7 @@ pub(super) async fn cancellation_identities(
     }
     let ledger = StoredLedger::open(backend, addr, &triple(bind), runtime.deployment())
         .await
-        .map_err(|error| view_error(error).to_string())?
+        .map_err(|error| view_error(bind, error).to_string())?
         .ok_or("withdrawal session is missing")?;
     if !identities.is_empty() && memo_position != Some(ledger.position()) {
         // The writer advanced between the memo probe and pinning the ledger. Keep the whole
@@ -148,7 +148,7 @@ pub(super) async fn cancellation_identities(
             _ => false,
         })
         .await
-        .map_err(|error| view_error(error).to_string())?;
+        .map_err(|error| view_error(bind, error).to_string())?;
     for call in calls {
         if identities.contains_key(&call.call_key) {
             continue;

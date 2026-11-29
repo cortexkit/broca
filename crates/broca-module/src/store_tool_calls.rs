@@ -58,9 +58,9 @@ pub async fn run_tool_calls<B: SessionBackend>(
         .map(|(ordinal, _, _)| ordinal);
     match request.after.as_deref() {
         None => {
-            let Some(records) = run_records(session, run_id)
-                .await
-                .map_err(crate::store_read::read_failed)?
+            let Some(records) = run_records(session, run_id).await.map_err(|error| {
+                crate::store_read::read_failed(&session.head().triple, Some(run_id), error)
+            })?
             else {
                 return Err(ServeError::UnknownRun(run_id.to_owned()));
             };
@@ -93,7 +93,9 @@ pub async fn run_tool_calls<B: SessionBackend>(
             let records = session
                 .records_between(cursor.step_seq, cursor.batch_end_seq)
                 .await
-                .map_err(crate::store_read::read_failed)?;
+                .map_err(|error| {
+                    crate::store_read::read_failed(&session.head().triple, Some(run_id), error)
+                })?;
             let entries = walk(&records, run_id, true, open_ordinal)?;
             run_tool_calls_answer(
                 entries,

@@ -144,7 +144,7 @@ impl StoreRuntime {
             Some(class) => self
                 .current_view_in(key, class, "expiry")
                 .await
-                .map_err(view_error)?,
+                .map_err(|error| view_error(key, error))?,
             None => None,
         };
         let Some(view) = view else {
@@ -173,7 +173,10 @@ impl StoreRuntime {
         // A run this session never ran isn't expired with it. Only a session already due pays
         // for reading its records to tell.
         if let Some(run) = run {
-            let records = view.records_from(0).await.map_err(view_error)?;
+            let records = view
+                .records_from(0)
+                .await
+                .map_err(|error| view_error(key, error))?;
             if !records.iter().any(|(_, record)| {
                 matches!(record, broca_session_store::record::Record::RunStart(start) if start.run_id == run)
             }) {
@@ -234,7 +237,10 @@ impl StoreRuntime {
         if let Some(deadline) = retention.and_then(|known| known.kept_deadline(&addr, &position)) {
             return Ok(deadline);
         }
-        let records = view.records_from(0).await.map_err(view_error)?;
+        let records = view
+            .records_from(0)
+            .await
+            .map_err(|error| view_error(key, error))?;
         // A frozen policy that no longer decodes can't be decided, so it expires nothing, as the
         // pass deletes nothing it can't decide.
         let Ok(deadline) = crate::retention::store::session_deadline(&records, operations) else {

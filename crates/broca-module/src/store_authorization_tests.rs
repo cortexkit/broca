@@ -140,8 +140,9 @@ fn closed_authorization_compacts_mason_and_head_fixtures() {
             "the cache must not retain the manifest"
         );
         let kept = cache.get(&key, class, position()).unwrap();
-        let StoreReadReply::AuthorizationChecks(Ok(checks)) =
-            kept.reply(&StoreReadRequest::AuthorizationChecks).unwrap()
+        let StoreReadReply::AuthorizationChecks(Ok(checks)) = kept
+            .reply("session", &StoreReadRequest::AuthorizationChecks)
+            .unwrap()
         else {
             panic!("ownership is retained");
         };

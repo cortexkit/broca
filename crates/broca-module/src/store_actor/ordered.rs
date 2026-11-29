@@ -26,7 +26,10 @@ use cortexkit_role_llm_runner::delivery_order as role;
 use cortexkit_role_llm_runner::errors;
 use tokio::sync::oneshot;
 
-use super::{retry_of_queued, Start, StoreActor};
+use super::{
+    retry_of_queued, warn_refusal, Start, StoreActor, READ_PLAN_RETRY, READ_RUN_FAILED,
+    READ_SEND_FAILED, SAVE_SEND_FAILED,
+};
 use crate::actor::{SendOutcome, StringSender};
 
 /// One ordered send waiting in the queue, read back from its records.
@@ -64,9 +67,19 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     fn sender_ownership(&self) -> Result<broca_core::SessionOwnershipV1, SendOutcome> {
         broca_session_loop::owner::ownership_with_plan(self.session.operations(), &self.parts)
             .map_err(|error| {
-                SendOutcome::Transient(format!(
-                    "cannot read the session's history for the sender check: {error}"
-                ))
+                warn_refusal(
+                    &self.key,
+                    self.session
+                        .operations()
+                        .run
+                        .as_ref()
+                        .map(|run| run.run_id.as_str()),
+                    "read the session's history for the sender check",
+                    error,
+                );
+                SendOutcome::Transient(
+                    "broca could not check who can send to this session. Try again.".into(),
+                )
             })
     }
 
@@ -78,9 +91,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         Ok(PlanSenders {
             senders: broca_session_loop::plan::senders(operations, &self.parts).map_err(
                 |error| {
-                    SendOutcome::Transient(format!(
-                        "cannot read the session's plan senders: {error}"
-                    ))
+                    warn_refusal(
+                        &self.key,
+                        operations.run.as_ref().map(|run| run.run_id.as_str()),
+                        "read the session's plan senders",
+                        error,
+                    );
+                    SendOutcome::Transient(READ_PLAN_RETRY.into())
                 },
             )?,
             refreshed: broca_session_loop::plan::refreshed(operations),
@@ -327,18 +344,42 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             let run_id = self
                 .sender_run_id(run_id, key, request.principal.as_ref())
                 .await
-                .map_err(SendOutcome::Error)?;
+                .map_err(|error| {
+                    warn_refusal(
+                        &self.key,
+                        Some(&run_id.0),
+                        "look up a keyed ordered send's run id",
+                        error,
+                    );
+                    SendOutcome::Error(READ_SEND_FAILED.into())
+                })?;
             let records = self
                 .session
                 .find_id(IdKind::SubmissionId, &format!("sub-{}", run_id.0))
                 .await
-                .map_err(|error| SendOutcome::Error(format!("{error:?}")))?;
+                .map_err(|error| {
+                    warn_refusal(
+                        &self.key,
+                        Some(&run_id.0),
+                        "find the queued record for an ordered send",
+                        error,
+                    );
+                    SendOutcome::Error(READ_SEND_FAILED.into())
+                })?;
             if let Some(send) = records.iter().find_map(|(_, record)| match record {
                 Record::QueuedSend(send) => Some(send),
                 _ => None,
             }) {
                 request.input = queue::request_of(send, &self.parts)
-                    .map_err(SendOutcome::Error)?
+                    .map_err(|error| {
+                        warn_refusal(
+                            &self.key,
+                            Some(&run_id.0),
+                            "read an ordered send's queued request",
+                            error,
+                        );
+                        SendOutcome::Error(READ_SEND_FAILED.into())
+                    })?
                     .input;
                 return Ok(());
             }
@@ -791,8 +832,24 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             message_marks.as_ref(),
             &mut self.parts,
         )
-        .map_err(SendOutcome::Error)?;
-        let json = |error: serde_json::Error| SendOutcome::Error(error.to_string());
+        .map_err(|error| {
+            warn_refusal(
+                &self.key,
+                Some(&run_id.0),
+                "create an ordered queued send",
+                error,
+            );
+            SendOutcome::Error(SAVE_SEND_FAILED.into())
+        })?;
+        let save_error = |error: &dyn std::fmt::Debug| {
+            warn_refusal(
+                &self.key,
+                Some(&run_id.0),
+                "encode an ordered send record",
+                error,
+            );
+            SendOutcome::Error(SAVE_SEND_FAILED.into())
+        };
         let mut records = Vec::with_capacity(4);
         if let Some(old) = &superseded {
             records.push(
@@ -802,22 +859,23 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         by: submission_id.clone(),
                     },
                 )
-                .map_err(SendOutcome::Error)?,
+                .map_err(|error| save_error(&error))?,
             );
         }
         records.push(Record::DeliveryOrdered(DeliveryOrdered {
             submission_id: submission_id.0.clone(),
-            order: serde_json::to_value(&order).map_err(json)?,
+            order: serde_json::to_value(&order).map_err(|error| save_error(&error))?,
             sent_by: ordered_by
                 .as_ref()
                 .map(serde_json::to_value)
                 .transpose()
-                .map_err(json)?,
+                .map_err(|error| save_error(&error))?,
         }));
         records.push(Record::QueuedSend(queued));
         if expired {
             records.push(
-                ended(&submission_id.0, &SendEndReason::Expired).map_err(SendOutcome::Error)?,
+                ended(&submission_id.0, &SendEndReason::Expired)
+                    .map_err(|error| save_error(&error))?,
             );
         } else {
             // A send refused as expired freezes nothing; one queued freezes its policy with it.
@@ -826,11 +884,27 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         // The queued record keeps the send's media, stored as the session's own objects before
         // the batch, as a queued send's are.
         if self.is_accepting_drain() && !expired && order.starts_runs() {
-            self.track_recovery().map_err(SendOutcome::Transient)?;
+            self.track_recovery().map_err(|error| {
+                warn_refusal(
+                    &self.key,
+                    Some(&run_id.0),
+                    "register an ordered send for recovery",
+                    error,
+                );
+                SendOutcome::Transient("broca could not queue your message. Try again.".into())
+            })?;
         }
         self.append_own_batch_with_media(&records, &staged)
             .await
-            .map_err(|error| SendOutcome::Error(format!("{error:?}")))?;
+            .map_err(|error| {
+                warn_refusal(
+                    &self.key,
+                    Some(&run_id.0),
+                    "write the ordered send records",
+                    error,
+                );
+                SendOutcome::Error(SAVE_SEND_FAILED.into())
+            })?;
         if !expired && order.modes.first() == Some(&DeliveryMode::Steer) {
             if let Some(reason) = self.steer_yield(
                 request.urgent_yield,
@@ -883,7 +957,15 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .map(|start| {
                 broca_session_loop::run::admission_of_start(start, &self.parts)
                     .map(|admission| super::frozen_media(&admission))
-                    .map_err(|error| SendOutcome::Error(format!("{error:?}")))
+                    .map_err(|error| {
+                        warn_refusal(
+                            &self.key,
+                            Some(&start.run_id),
+                            "read the active run's media settings",
+                            error,
+                        );
+                        SendOutcome::Error(READ_RUN_FAILED.into())
+                    })
             })
             .transpose()?;
         let staged = self.stage_media(request, frozen).await?;

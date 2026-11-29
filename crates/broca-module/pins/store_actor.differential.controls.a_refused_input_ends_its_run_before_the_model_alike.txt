@@ -62,7 +62,7 @@ Active {
     "unit": {
       "error": {
         "class": "permanent",
-        "message": "pre_user unavailable: noter",
+        "message": "An input hook did not accept your message. Retrying won't help until the hook is available.",
         "provider_code": "pre_user_unavailable"
       },
       "type": "error"
@@ -104,7 +104,7 @@ Object {
     "lineage_state": Object {
         "error": Object {
             "class": String("permanent"),
-            "message": String("pre_user unavailable: noter"),
+            "message": String("An input hook did not accept your message. Retrying won't help until the hook is available."),
             "provider_code": String("pre_user_unavailable"),
         },
         "last_run_id": String("r1"),
@@ -165,7 +165,7 @@ Object {
     "lineage_state": Object {
         "error": Object {
             "class": String("permanent"),
-            "message": String("pre_user unavailable: noter"),
+            "message": String("An input hook did not accept your message. Retrying won't help until the hook is available."),
             "provider_code": String("pre_user_unavailable"),
         },
         "last_run_id": String("r1"),
@@ -204,7 +204,7 @@ Object {
     "lineage_state": Object {
         "error": Object {
             "class": String("permanent"),
-            "message": String("pre_user unavailable: noter"),
+            "message": String("An input hook did not accept your message. Retrying won't help until the hook is available."),
             "provider_code": String("pre_user_unavailable"),
         },
         "last_run_id": String("r1"),
@@ -238,80 +238,13 @@ Object {
     ],
 }
 == display facts, tools, rich ui (false, true, false), page (None, None)
-Object {
-    "lineage_state": Object {
-        "error": Object {
-            "class": String("permanent"),
-            "message": String("pre_user unavailable: noter"),
-            "provider_code": String("pre_user_unavailable"),
-        },
-        "last_run_id": String("r1"),
-        "reason": String("error"),
-        "state": String("error"),
-    },
-    "messages": Array [
-        Object {
-            "message": Object {
-                "content": Array [
-                    Object {
-                        "text": String("you are a worker"),
-                        "type": String("text"),
-                    },
-                ],
-                "role": String("system"),
-            },
-            "ordinal": Number(1),
-            "part_keys": Array [
-                String("m0#0"),
-            ],
-            "role": String("system"),
-            "run": Object {
-                "episode": String("r1"),
-                "final": Bool(false),
-                "run_id": String("r1"),
-            },
-            "written_at": Bool(true),
-        },
-        Object {
-            "message": Object {
-                "content": Array [
-                    Object {
-                        "text": String("first"),
-                        "type": String("text"),
-                    },
-                ],
-                "role": String("user"),
-            },
-            "ordinal": Number(2),
-            "part_keys": Array [
-                String("m1#0"),
-            ],
-            "role": String("user"),
-            "run": Object {
-                "episode": String("r1"),
-                "final": Bool(true),
-                "run_id": String("r1"),
-            },
-            "written_at": Bool(true),
-        },
-    ],
-    "tools": Array [
-        Object {
-            "description": String("reads a file"),
-            "input_schema": Object {
-                "type": String("object"),
-            },
-            "name": String("read"),
-        },
-    ],
-    "tools_run_id": String("r1"),
-}
+sha256:a88a847d650f9b860a7e853df24c01eb0061960081bf121e41344c1721ec38da (2071 bytes)
 == display facts, tools, rich ui (false, true, false), page (Some(1), Some(1))
 Object {
     "lineage_state": Object {
         "error": Object {
             "class": String("permanent"),
-            "message": String("pre_user unavailable: noter"),
+            "message": String("An input hook did not accept your message. Retrying won't help until the hook is available."),
             "provider_code": String("pre_user_unavailable"),
         },
         "last_run_id": String("r1"),
@@ -359,7 +292,7 @@ Object {
     "lineage_state": Object {
         "error": Object {
             "class": String("permanent"),
-            "message": String("pre_user unavailable: noter"),
+            "message": String("An input hook did not accept your message. Retrying won't help until the hook is available."),
             "provider_code": String("pre_user_unavailable"),
         },
         "last_run_id": String("r1"),
@@ -406,7 +339,7 @@ Object {
     "lineage_state": Object {
         "error": Object {
             "class": String("permanent"),
-            "message": String("pre_user unavailable: noter"),
+            "message": String("An input hook did not accept your message. Retrying won't help until the hook is available."),
             "provider_code": String("pre_user_unavailable"),
         },
         "last_run_id": String("r1"),
@@ -465,7 +398,7 @@ Object {
     "lineage_state": Object {
         "error": Object {
             "class": String("permanent"),
-            "message": String("pre_user unavailable: noter"),
+            "message": String("An input hook did not accept your message. Retrying won't help until the hook is available."),
             "provider_code": String("pre_user_unavailable"),
         },
         "last_run_id": String("r1"),
@@ -503,7 +436,7 @@ Object {
     "lineage_state": Object {
         "error": Object {
             "class": String("permanent"),
-            "message": String("pre_user unavailable: noter"),
+            "message": String("An input hook did not accept your message. Retrying won't help until the hook is available."),
             "provider_code": String("pre_user_unavailable"),
         },
         "last_run_id": String("r1"),
@@ -536,13 +469,13 @@ Object {
     ],
 }
 == display facts, tools, rich ui (true, true, true), page (None, None)
-sha256:c8464b003c3d8d4f6cd2396e21fe9c3142e53c86f4c85a29a5be8e822973c86a (2083 bytes)
+sha256:c11c151d0eefb056a65ba552b376e5378466b0083400aedbcf58bdce49744238 (2147 bytes)
 == display facts, tools, rich ui (true, true, true), page (Some(1), Some(1))
 Object {
     "lineage_state": Object {
         "error": Object {
             "class": String("permanent"),
-            "message": String("pre_user unavailable: noter"),
+            "message": String("An input hook did not accept your message. Retrying won't help until the hook is available."),
             "provider_code": String("pre_user_unavailable"),
         },
         "last_run_id": String("r1"),
@@ -591,7 +524,7 @@ Object {
     "lineage_state": Object {
         "error": Object {
             "class": String("permanent"),
-            "message": String("pre_user unavailable: noter"),
+            "message": String("An input hook did not accept your message. Retrying won't help until the hook is available."),
             "provider_code": String("pre_user_unavailable"),
         },
         "last_run_id": String("r1"),
@@ -639,7 +572,7 @@ Object {
     Object {
         "error": Object {
             "class": String("permanent"),
-            "message": String("pre_user unavailable: noter"),
+            "message": String("An input hook did not accept your message. Retrying won't help until the hook is available."),
             "provider_code": String("pre_user_unavailable"),
         },
         "reason": String("error"),

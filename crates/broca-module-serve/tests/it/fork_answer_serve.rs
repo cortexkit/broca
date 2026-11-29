@@ -1286,6 +1286,14 @@ async fn refusals_before_a_model_call_store_nothing_and_each_retry_is_a_new_atte
             .await
             .unwrap_err();
         assert_eq!(code(&error), *expected_code);
+        if *expected_code == "fork_base_unavailable" {
+            assert_eq!(error.get("class"), None);
+            assert_eq!(error.get("detail"), None);
+            let message = error["message"].as_str().unwrap();
+            assert_eq!(message, "broca could not recover the earlier request needed for this fork. Retrying won't help.");
+            assert!(!message.contains(['(', '{']) && !message.contains("::"));
+            assert!(!message.contains("base request") && !message.contains("rendered differently"));
+        }
         if !detail.is_null() {
             assert_eq!(&error["detail"], detail);
         }

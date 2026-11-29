@@ -236,7 +236,7 @@ async fn a_fork_declines_a_legacy_head_then_accepts_the_next_fresh_head() {
         .fork_prepare(&module.key, Some(&caller))
         .await;
     assert!(
-        matches!(old, Err(crate::fork_answer::ForkError::BaseUnavailable(ref reason)) if reason.contains("cannot be reproduced") && reason.contains("retired last-assistant")),
+        matches!(old, Err(crate::fork_answer::ForkError::BaseUnavailable(ref reason)) if reason == "broca could not recover the earlier request needed for this fork. Retrying won't help."),
         "{old:?}"
     );
     send_claude(&module, "r2", None).await;

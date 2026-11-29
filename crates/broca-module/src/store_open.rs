@@ -469,7 +469,12 @@ impl StoreRuntime {
             .state_root
             .join("session-store-moves/fences")
             .join(broca_core::session_addr(key));
-        let read = |error: std::io::Error| OpenError::Open(error.to_string());
+        let read = |error: std::io::Error| {
+            tracing::warn!(session = ?key, ?error, "read the session's move fence");
+            OpenError::Open(
+                "broca could not check whether this session has moved. Try again.".into(),
+            )
+        };
         // The session's head, when a root keeps it.
         let head = || -> Result<Option<broca_session_store::head::Head>, OpenError> {
             let Some(class) = self.class_of(key)? else {
@@ -478,12 +483,15 @@ impl StoreRuntime {
             let Some((stored, _)) = self
                 .backend(class)
                 .read_stored_head(&SessionAddr(broca_core::session_addr(key)))
-                .map_err(|error| OpenError::Open(format!("{error:?}")))?
+                .map_err(|error| {
+                    tracing::warn!(session = ?key, ?error, "read the session's stored head to check its move");
+                    OpenError::Open("broca could not check whether this session has moved. Try again.".into())
+                })?
             else {
                 return Ok(None);
             };
             let (head, _) = broca_session_store::head::open(&stored, self.deployment())
-                .map_err(|error| open_error(SessionError::Head(error), false))?;
+                .map_err(|error| open_error(key, SessionError::Head(error), false))?;
             Ok(Some(head))
         };
         if broca_records::move_fence::read_json::<broca_records::move_fence::Moved>(
@@ -620,7 +628,7 @@ impl StoreRuntime {
             Some(class) => self
                 .current_view_in(key, class, reason)
                 .await
-                .map_err(view_error),
+                .map_err(|error| view_error(key, error)),
             None => Ok(None),
         }
     }
@@ -844,10 +852,10 @@ impl StoreRuntime {
                 // The actor sealed after naming its position: ask it again.
                 Err(SessionError::Moved) => continue,
                 Err(SessionError::Missing) => return Ok(None),
-                Err(error) => return Err(view_error(error).into()),
+                Err(error) => return Err(view_error(key, error).into()),
             }
         }
-        Err(view_error(SessionError::Moved).into())
+        Err(view_error(key, SessionError::Moved).into())
     }
 
     /// [`read`](Self::read), keeping in `served` the view a closed session's read was served
@@ -947,7 +955,7 @@ impl StoreRuntime {
                 }
                 Ok(None) => return Ok(None),
                 Err(SessionError::NeedsRecovery) => true,
-                Err(error) => return Err(view_error(error).into()),
+                Err(error) => return Err(view_error(key, error).into()),
             };
             if needs_actor {
                 // The background inventory is only a liveness aid. This session's actor
@@ -981,7 +989,7 @@ impl StoreRuntime {
                     self.deployment(),
                 )
                 .await
-                .map_err(view_error)?;
+                .map_err(|error| view_error(key, error))?;
                 position
                     .filter(|position| *position == view.position())
                     .map(|_| view)
@@ -1008,7 +1016,7 @@ impl StoreRuntime {
                 if let Some(reply) = self
                     .authorization
                     .get(key, class, at)
-                    .and_then(|facts| facts.reply(&request))
+                    .and_then(|facts| facts.reply(&broca_core::session_addr(key), &request))
                 {
                     return Ok(Some((reply, Some(at))));
                 }
@@ -1024,7 +1032,7 @@ impl StoreRuntime {
                     stored_view_reason(&request, head_close_race),
                 )
                 .await
-                .map_err(view_error)?,
+                .map_err(|error| view_error(key, error))?,
         };
         let Some(view) = current else {
             return Ok(None);
@@ -1032,7 +1040,7 @@ impl StoreRuntime {
         if !request.is_authorization() && recovery_changes_reads(&view) {
             // The actor closed before answering. Refuse rather than serve a pre-recovery
             // snapshot; a later read will reopen it through the same barrier.
-            return Err(view_error(SessionError::NeedsRecovery).into());
+            return Err(view_error(key, SessionError::NeedsRecovery).into());
         }
         let slot = registry.slot_state(key);
         let served_at = slot.is_none().then(|| view.position());
@@ -1054,7 +1062,9 @@ impl StoreRuntime {
                 None,
             )
         });
-        let reply = match retained.and_then(|facts| facts.reply(&request)) {
+        let reply = match retained
+            .and_then(|facts| facts.reply(&broca_core::session_addr(key), &request))
+        {
             Some(reply) => reply,
             None => self.read_stored(key, class, &view, slot, &request).await,
         };
@@ -1108,12 +1118,12 @@ impl StoreRuntime {
             return self
                 .read_held_calls(key, class, call_keys, None)
                 .await
-                .map_err(|error| view_error(error).into());
+                .map_err(|error| view_error(key, error).into());
         }
         let Some(view) = self
             .current_view_in(key, class, request.name())
             .await
-            .map_err(view_error)?
+            .map_err(|error| view_error(key, error))?
         else {
             return Ok(None);
         };
@@ -1197,7 +1207,9 @@ impl StoreRuntime {
                             Ok(Some(reply)) => return ByActor::Answered(Ok(Box::new(reply))),
                             Ok(None) => return ByActor::Closed,
                             Err(SessionError::Moved) => continue,
-                            Err(error) => return ByActor::Answered(Err(view_error(error).into())),
+                            Err(error) => {
+                                return ByActor::Answered(Err(view_error(key, error).into()))
+                            }
                         }
                     }
                     let reason = match request {
@@ -1247,7 +1259,7 @@ impl StoreRuntime {
                         }
                         // The actor sealed since it answered: ask it again.
                         Err(SessionError::Moved) => continue,
-                        Err(error) => return ByActor::Answered(Err(view_error(error).into())),
+                        Err(error) => return ByActor::Answered(Err(view_error(key, error).into())),
                     }
                 }
                 // The actor closed under the read: read the session as no actor holds it.
@@ -1327,7 +1339,7 @@ impl StoreRuntime {
             Some(class) => class,
             None => self
                 .class_of(key)?
-                .ok_or_else(|| open_error(SessionError::Missing, false))?,
+                .ok_or_else(|| open_error(key, SessionError::Missing, false))?,
         };
         let backend = self.backend(class);
         let floors = self.expiry_markers(key)?;
@@ -1345,7 +1357,8 @@ impl StoreRuntime {
                 &[broca_records::floor::SESSION_STORAGE_FEATURE],
             )
             .map_err(|error| {
-                OpenError::Open(format!("the feature floor could not be raised: {error}"))
+                tracing::warn!(session = ?key, ?error, "raise the feature floor for new storage");
+                OpenError::Open("broca could not create this session. Try again. If it keeps failing, broca's log has the cause.".into())
             })?;
             // A session on the current compaction contract keeps text delivered with a tool
             // result apart from the result, as every new session is. It is created in the mode
@@ -1379,13 +1392,13 @@ impl StoreRuntime {
                         crate::store_awaits::now_ms(),
                     ))
                     .await
-                    .map_err(|error| open_error(error, false))?;
+                    .map_err(|error| open_error(key, error, false))?;
                     Session::load(self.backend(class), addr, &triple, self.deployment()).await
                 }
                 result => result,
             }
         }
-        .map_err(|error| open_error(error, create.is_some()))?;
+        .map_err(|error| open_error(key, error, create.is_some()))?;
         session.raise_retired_tag_floor(
             floors
                 .iter()
@@ -1439,7 +1452,10 @@ impl StoreRuntime {
         actor = actor.with_run_outcomes();
         let first_episode = actor
             .first_episode_handle(&registry)
-            .map_err(OpenError::Open)?;
+            .map_err(|error| {
+                tracing::warn!(session = ?key, ?error, "read the first episode while opening a session");
+                OpenError::Open("broca could not read this session's history. Retrying won't help.".into())
+            })?;
         let actor = actor.with_parked(registry.take_parked_subscribers(key));
         let (tx, commands) = mpsc::channel(COMMANDS);
         let run_in_flight = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -1807,10 +1823,14 @@ pub fn is_key_unavailable(error: &OpenError) -> bool {
 /// The refusal of a session whose head is in two of the session store's roots: damage, which an
 /// operator must look at, so it is permanent and never served from either root.
 fn session_in_two_classes(
+    key: &BindIdentity,
     refusal: &broca_records::session_storage::SessionInTwoClasses,
 ) -> OpenError {
+    tracing::error!(session = ?key, error = ?refusal.to_string(), "session exists in two storage classes");
     OpenError::Classified {
-        reason: refusal.to_string(),
+        reason:
+            "broca found conflicting copies of this session. Retrying won't help. broca's log has the cause."
+                .into(),
         class: broca_protocol::ErrorClass::Permanent,
     }
 }
@@ -1831,10 +1851,11 @@ fn head_class(state_root: &Path, key: &BindIdentity) -> Result<Option<StorageCla
     )
     .map_err(
         |error| match broca_records::session_storage::SessionInTwoClasses::of(&error) {
-            Some(refusal) => session_in_two_classes(refusal),
-            None => OpenError::Open(format!(
-                "the new storage's head of this session could not be checked: {error}"
-            )),
+            Some(refusal) => session_in_two_classes(key, refusal),
+            None => {
+                tracing::warn!(session = ?key, ?error, "check which storage root contains the session's head");
+                OpenError::Open("broca could not locate this session. Try again.".into())
+            }
         },
     )
 }
@@ -1849,7 +1870,7 @@ fn recovery_changes_reads(view: &Session<LocalBackend>) -> bool {
 }
 
 /// A view that couldn't be loaded, as the opener reports it.
-pub(crate) fn view_error(error: SessionError) -> OpenError {
+pub(crate) fn view_error(key: &BindIdentity, error: SessionError) -> OpenError {
     if needs_deployment_key(&error) {
         return stored_key_unavailable();
     }
@@ -1862,9 +1883,20 @@ pub(crate) fn view_error(error: SessionError) -> OpenError {
                 .into(),
             class: broca_protocol::ErrorClass::Transient,
         },
-        error => OpenError::Open(format!(
-            "the session could not be read from the new storage: {error:?}"
-        )),
+        error => {
+            tracing::warn!(session = ?key, ?error, "load the session's stored view");
+            OpenError::Open(
+                if matches!(
+                    error,
+                    SessionError::Head(broca_session_store::head::HeadError::Authentication)
+                ) {
+                    "broca could not verify this session's saved data. Retrying won't help."
+                } else {
+                    "broca could not read this session. Try again. If it keeps failing, broca's log has the cause."
+                }
+                .into(),
+            )
+        }
     }
 }
 
@@ -1876,17 +1908,17 @@ fn stored_cipher(
     class: StorageClass,
     key: &BindIdentity,
 ) -> Result<Cipher, OpenError> {
-    let unreadable = |error: String| {
-        OpenError::Open(format!(
-            "the new storage's head of this session could not be read: {error}"
-        ))
+    let unreadable = |error: &dyn std::fmt::Debug| {
+        tracing::warn!(session = ?key, ?error, "read the session's stored cipher");
+        OpenError::Open(
+            "broca could not open this session. Try again. If it keeps failing, broca's log has the cause.".into(),
+        )
     };
     let (stored, _) = LocalBackend::for_state_root(class.store_root(state_root), state_root)
         .read_stored_head(&SessionAddr(broca_core::session_addr(key)))
-        .map_err(|error| unreadable(format!("{error:?}")))?
-        .ok_or_else(|| unreadable("it no longer exists".into()))?;
-    broca_session_store::head::stored_cipher(&stored)
-        .map_err(|error| unreadable(format!("{error:?}")))
+        .map_err(|error| unreadable(&error))?
+        .ok_or_else(|| unreadable(&"the session's head no longer exists"))?;
+    broca_session_store::head::stored_cipher(&stored).map_err(|error| unreadable(&error))
 }
 
 /// The triple a session is created and loaded under: the bind identity's, spelled as
@@ -1900,7 +1932,7 @@ pub fn triple(key: &BindIdentity) -> SessionTriple {
     }
 }
 
-fn open_error(error: SessionError, create: bool) -> OpenError {
+fn open_error(key: &BindIdentity, error: SessionError, create: bool) -> OpenError {
     if needs_deployment_key(&error) {
         return stored_key_unavailable();
     }
@@ -1909,9 +1941,18 @@ fn open_error(error: SessionError, create: bool) -> OpenError {
         SessionError::SessionMoved { holder } => return OpenError::SessionMoved { holder },
         _ => {}
     }
-    let action = if create { "created" } else { "opened" };
+    tracing::warn!(session = ?key, create, ?error, "open a session in the session store");
+    if matches!(
+        error,
+        SessionError::Head(broca_session_store::head::HeadError::Authentication)
+    ) {
+        return OpenError::Open(
+            "broca could not verify this session's saved data. Retrying won't help.".into(),
+        );
+    }
+    let action = if create { "create" } else { "open" };
     OpenError::Open(format!(
-        "the session could not be {action} in the new storage: {error:?}"
+        "broca could not {action} this session. Try again. If it keeps failing, broca's log has the cause."
     ))
 }
 

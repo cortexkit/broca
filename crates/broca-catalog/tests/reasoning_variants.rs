@@ -459,7 +459,7 @@ mod gated {
             resolve_with_typed(model, AuthMethod::Antigravity, None, None, None)
                 .unwrap_err()
                 .to_string()
-                .contains("missing route.reasoning_wire_ids")
+                .contains("Choose a supported model or variant and try again.")
         );
         let error = resolve_with_typed(model, AuthMethod::Antigravity, Some("high"), None, None)
             .unwrap_err();
@@ -675,10 +675,13 @@ mod gated {
             "minimal",
         );
         assert!(
-            error.contains("route.reasoning_wire_ids has no tier 'minimal'"),
+            error.contains("cannot use reasoning variant minimal"),
             "{error}"
         );
-        assert!(error.contains("available tiers are [low, high]"), "{error}");
+        assert!(
+            error.contains("Choose one of these variants and try again: low, high."),
+            "{error}"
+        );
         let high = resolved(
             "google/antigravity-fixture-tier-model",
             AuthMethod::Antigravity,
@@ -710,7 +713,7 @@ mod gated {
             resolve_with_typed(model, AuthMethod::Antigravity, None, None, None)
                 .unwrap_err()
                 .to_string()
-                .contains("missing route.reasoning_wire_ids")
+                .contains("Choose a supported model or variant and try again.")
         );
         let error = resolve_with_typed(model, AuthMethod::Antigravity, Some("high"), None, None)
             .unwrap_err();
@@ -720,7 +723,9 @@ mod gated {
         };
         assert_eq!(refusal.model, model);
         assert_eq!(refusal.defined, ["low", "medium", "high", "max"]);
-        assert!(refusal.reason.contains("missing route.reasoning_wire_ids"));
+        assert!(refusal
+            .reason
+            .contains("does not have any usable reasoning variants"));
         let error = self::refusal(model, AuthMethod::Antigravity, "xhigh");
         assert!(error.contains("does not define variant 'xhigh'"), "{error}");
     }

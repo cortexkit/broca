@@ -493,13 +493,21 @@ async fn media_runtime_child() {
         .iter()
         .any(|bytes| String::from_utf8_lossy(bytes).contains(&STANDARD.encode(PNG))));
     sample(mode, "media-read-success", &[media]);
+    let missing_digest = "0".repeat(64);
     let missing = call(
         &mut rig,
         "session.media_read",
-        json!({"sha256":"0".repeat(64),"offset":0,"length":0}),
+        json!({"sha256":missing_digest,"offset":0,"length":0}),
     )
     .await;
-    assert_eq!(refusal(&missing)["code"], "unknown_media");
+    assert_eq!(
+        refusal(&missing),
+        json!({
+            "code":"unknown_media",
+            "message":format!("This session does not contain the attachment {missing_digest}. Check which attachment you requested and try again."),
+            "detail":{}
+        })
+    );
     sample(mode, "media-read-refusal", &[missing]);
     media_read_boundaries(&mut rig).await;
     assert!(rig.registry().stop_and_seal().await);

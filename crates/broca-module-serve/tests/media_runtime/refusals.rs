@@ -231,14 +231,16 @@ async fn upload_refusals(rig: &mut Rig) {
         .await;
         result(&append(rig, &id, 0, PNG).await);
         let failed = call(rig, "session.upload_commit", json!({"upload_id":id})).await;
+        let error = refusal(&failed);
         assert_eq!(
-            refusal(&failed)["code"],
+            error["code"],
             if size_bad {
                 "upload_size_mismatch"
             } else {
                 "upload_sha256_mismatch"
             }
         );
+        assert!(error["message"].as_str().unwrap().contains(&id), "{error}");
         cases.push((id, "upload_not_committed"));
     }
     for (index, (id, code)) in cases.into_iter().enumerate() {
@@ -255,6 +257,7 @@ async fn upload_refusals(rig: &mut Rig) {
         let error = refusal(&reply);
         assert_eq!(error["code"], code, "{error}");
         assert_eq!(error["detail"]["class"], "permanent", "{error}");
+        assert!(error["message"].as_str().unwrap().contains(&id), "{error}");
         assert_eq!(rig.records().await, before);
         assert_eq!(rig.script.rendered.lock().unwrap().len(), calls);
     }

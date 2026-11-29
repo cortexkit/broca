@@ -9,7 +9,9 @@ use broca_session_store::record::Record;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-use super::{frozen_media, unserved, Start, StoreActor};
+use super::{
+    frozen_media, unserved, warn_refusal, Start, StoreActor, READ_RUN_FAILED, SAVE_SEND_FAILED,
+};
 use crate::actor::SendOutcome;
 use crate::executor::StoreRunMode;
 
@@ -95,8 +97,24 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
         let frozen = match self.latest_admission() {
             Ok(Some(frozen)) => frozen,
-            Ok(None) => return SendOutcome::Error("the paused run has no start yet".into()),
-            Err(error) => return SendOutcome::Error(error),
+            Ok(None) => {
+                warn_refusal(
+                    &self.key,
+                    Some(&paused.0),
+                    "read settings for a paused steer",
+                    "the paused run has no start yet",
+                );
+                return SendOutcome::Error(READ_RUN_FAILED.into());
+            }
+            Err(error) => {
+                warn_refusal(
+                    &self.key,
+                    Some(&paused.0),
+                    "read settings for a paused steer",
+                    error,
+                );
+                return SendOutcome::Error(READ_RUN_FAILED.into());
+            }
         };
         let staged = match self
             .stage_media(&mut start.request, Some(frozen_media(&frozen)))
@@ -115,7 +133,17 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .collect();
         let manifest = match self.frozen_manifest() {
             Ok(manifest) => manifest,
-            Err(error) => return SendOutcome::Error(error),
+            Err(error) => {
+                warn_refusal(
+                    &self.key,
+                    Some(&paused.0),
+                    "read the paused run's plan for a steer",
+                    error,
+                );
+                return SendOutcome::Error(
+                    "broca could not read this run's plan. Retrying won't help.".into(),
+                );
+            }
         };
         let prepared = match self
             .transform_input(
@@ -152,13 +180,27 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             start.message_marks.as_ref(),
         ) {
             Ok(steer) => Record::Steer(steer),
-            Err(error) => return SendOutcome::Error(error),
+            Err(error) => {
+                warn_refusal(
+                    &self.key,
+                    Some(&paused.0),
+                    "create the paused steer record",
+                    error,
+                );
+                return SendOutcome::Error(SAVE_SEND_FAILED.into());
+            }
         };
         // The storage policy the send freezes is written with its steer, as every other record
         // that takes a send writes it, so the two are durable together or not at all.
         let batch = self.with_retention_set(record, start.prepared.retention_policy);
         if let Err(error) = self.append_own_batch_with_media(&batch, &staged).await {
-            return SendOutcome::Error(format!("{error:?}"));
+            warn_refusal(
+                &self.key,
+                Some(&paused.0),
+                "write the paused steer record",
+                error,
+            );
+            return SendOutcome::Error(SAVE_SEND_FAILED.into());
         }
         SendOutcome::Paused {
             run_id: paused,

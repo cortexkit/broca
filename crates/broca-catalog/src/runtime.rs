@@ -572,11 +572,15 @@ impl CatalogSnapshot {
         provider: &str,
         model: &str,
     ) -> Result<(WireFamilyId, String), String> {
+        let refused = |error: &str| {
+            tracing::warn!(target: "catalog", model_id = %format_args!("{provider}/{model}"), ?error, "could not resolve the model's catalog route");
+            format!("broca cannot reach {provider}/{model} using its catalog entry. Retrying won't help.")
+        };
         let (family, api) = self
             .routing_facts(provider, model)
-            .ok_or_else(|| format!("catalog model '{provider}/{model}': missing routing facts"))?
+            .ok_or_else(|| refused("missing routing facts"))?
             .route()
-            .map_err(|reason| format!("catalog model '{provider}/{model}': {reason}"))?;
+            .map_err(|error| refused(&error))?;
         Ok((self.wire_family(provider, model).unwrap_or(family), api))
     }
 
@@ -591,6 +595,10 @@ impl CatalogSnapshot {
         model: &str,
         level: Option<&str>,
     ) -> Result<(String, String), String> {
+        let refused = |error: &str| {
+            tracing::warn!(target: "catalog", model_id = %format_args!("{provider}/{model}"), variant = ?level, ?error, "could not resolve the model's Google Code Assist route");
+            format!("broca cannot use {provider}/{model} with Google Code Assist. Choose a supported model or variant and try again.")
+        };
         if let Some(facts) = self.routing_facts(provider, model) {
             if !self.contains_model(provider, model) {
                 return Err(format!("catalog model '{provider}/{model}': no served row"));
@@ -598,7 +606,7 @@ impl CatalogSnapshot {
             return facts
                 .tier(level)
                 .map(|wire| (model.to_owned(), wire))
-                .map_err(|reason| format!("catalog model '{provider}/{model}': {reason}"));
+                .map_err(|error| refused(&error));
         }
         let prefix = format!("{provider}/");
         let wire = model.strip_prefix("antigravity-").unwrap_or(model);
@@ -616,16 +624,13 @@ impl CatalogSnapshot {
                         alias.to_string(),
                         level.map_or_else(
                             || Ok(wire.to_string()),
-                            |level| facts.tier(Some(level)),
+                            |level| facts.tier(Some(level)).map_err(|error| refused(&error)),
                         )?,
                     ));
                 }
             }
         }
-        Err(format!(
-            "catalog model '{provider}/{model}': {}",
-            crate::routing::MISSING_CODE_ASSIST_TIERS
-        ))
+        Err(refused(crate::routing::MISSING_CODE_ASSIST_TIERS))
     }
     pub fn resolved_at_ms(&self) -> i64 {
         self.0.resolved_at_ms

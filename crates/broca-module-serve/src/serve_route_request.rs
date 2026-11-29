@@ -175,6 +175,7 @@ where
                         level.map(|level| level.as_str().to_owned())
                     }
                     Err(problem) => {
+                        tracing::warn!(?session, error = ?problem.detail(), service_tier = ?req.params.get("service_tier"), "invalid requested service tier");
                         return send_error_body(
                             writer,
                             ver,
@@ -183,7 +184,7 @@ where
                             corr,
                             ErrorBody::new(
                                 "invalid_params",
-                                format!("unsupported service_tier {}", req.params["service_tier"]),
+                                "Choose a service tier of standard, fast, or ultrafast and try again.",
                             )
                             .with_detail(problem.detail()),
                         )
@@ -203,16 +204,14 @@ where
                     let field = broca_wire::send_budget_refusal_field(&req.params)
                         .or_else(|| broca_wire::send_structured_output_refusal_field(&req.params))
                         .or_else(|| broca_wire::failing_field::<SendParams>(&req.params, &e));
-                    return send_invalid_params(
-                        writer,
-                        ver,
-                        channel,
-                        epoch,
-                        corr,
-                        field,
-                        &e.to_string(),
-                    )
-                    .await;
+                    let message = if field.as_deref() == Some("service_tier") {
+                        tracing::warn!(?session, error = ?e, "invalid requested service tier");
+                        "Choose a service tier of flex, default, or priority and try again.".into()
+                    } else {
+                        e.to_string()
+                    };
+                    return send_invalid_params(writer, ver, channel, epoch, corr, field, &message)
+                        .await;
                 }
             };
             if params

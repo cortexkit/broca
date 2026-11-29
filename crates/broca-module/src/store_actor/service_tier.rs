@@ -27,8 +27,15 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let selection = if operations.owner.needs_admission() {
             manifest.and_then(broca_core::head::manifest_selection)
         } else {
-            broca_session_loop::plan::selection(operations, &self.parts)
-                .map_err(SendOutcome::Transient)?
+            broca_session_loop::plan::selection(operations, &self.parts).map_err(|error| {
+                super::warn_refusal(
+                    &self.key,
+                    operations.run.as_ref().map(|run| run.run_id.as_str()),
+                    "read the session's model selection",
+                    error,
+                );
+                SendOutcome::Transient(super::READ_PLAN_RETRY.into())
+            })?
         };
         if !broca_protocol::service_tier_enabled() && selection.is_none() {
             return Ok(());
@@ -38,16 +45,28 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .as_deref()
             .is_some_and(|tier| ServiceTier::parse(tier).is_none())
         {
+            super::warn_refusal(
+                &self.key,
+                operations.run.as_ref().map(|run| run.run_id.as_str()),
+                "parse the requested service tier",
+                &request.service_tier_level,
+            );
             return Err(SendOutcome::ServiceTierInvalid {
                 reason: "unsupported_tier",
-                message: format!("unknown service_tier {:?}", request.service_tier_level),
+                message: "broca does not recognize the requested service tier. Choose a supported tier and try again.".into(),
             });
         }
         let latest = match operations.run.as_ref() {
             Some(run) => match run.start.as_ref() {
                 Some(start) => Some(super::warm::run_config(run, start, &self.parts).map_err(
                     |error| {
-                        SendOutcome::Error(format!("the session's latest run start: {error:?}"))
+                        super::warn_refusal(
+                            &self.key,
+                            Some(&run.run_id),
+                            "read the latest run's settings for service tier admission",
+                            error,
+                        );
+                        SendOutcome::Error(super::READ_RUN_FAILED.into())
                     },
                 )?),
                 None => None,
@@ -84,15 +103,15 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             &wire,
             &broca_wire::broca_role_describe(env!("CARGO_PKG_VERSION")).role,
         )
-        .map_err(|problem| SendOutcome::ServiceTierInvalid {
-            reason: problem.reason(),
-            message: format!(
-                "service_tier {:?} cannot be applied to {}/{}: {}",
-                request.service_tier_level,
-                effective.model.provider_module_id,
-                effective.model.model_id,
-                problem.reason()
-            ),
+        .map_err(|problem| {
+            tracing::warn!(session = ?self.key, run_id = ?operations.run.as_ref().map(|run| &run.run_id), service_tier = ?request.service_tier_level, provider = %effective.model.provider_module_id, model = %effective.model.model_id, error = ?problem.reason(), "service tier refused");
+            SendOutcome::ServiceTierInvalid {
+                reason: problem.reason(),
+                message: match request.service_tier_level.as_deref() {
+                    Some(tier) => format!("The {tier} service tier is not available for {}/{} in this send. Choose a supported tier and try again.", effective.model.provider_module_id, effective.model.model_id),
+                    None => "The session's service tier is not available for this send. Choose a supported tier and try again.".into(),
+                },
+            }
         })?;
         request.service_tier_level = (!applied.is_standard()
             || request.service_tier_level.is_some())

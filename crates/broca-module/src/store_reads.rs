@@ -394,7 +394,17 @@ pub(crate) async fn execute_head<B: SessionBackend>(
                     .and_then(|step| step.retry_awaits.as_deref()),
             )
             .await
-            .map_err(crate::store_head::head_failed)?;
+            .map_err(|error| {
+                crate::store_head::head_failed(
+                    &session.head().triple,
+                    session
+                        .operations
+                        .run
+                        .as_ref()
+                        .map(|run| run.run_id.as_str()),
+                    error,
+                )
+            })?;
             // This is the cursor a page of the same session carries now, which a subscribe
             // resumes from. A seeding actor can project it without making another session view.
             head.reply.head = cursor.await?.map(broca_wire::CursorWire::from);
@@ -462,7 +472,9 @@ async fn execute_with_actor<B: SessionBackend>(
         StoreReadRequest::Entries { from, limit } => StoreReadReply::Entries(
             crate::store_read::served_entries(session, *from, *limit)
                 .await
-                .map_err(crate::store_read::read_failed),
+                .map_err(|error| {
+                    crate::store_read::read_failed(&session.head().triple, None, error)
+                }),
         ),
         StoreReadRequest::AuthorizationOwnership => StoreReadReply::AuthorizationOwnership(
             broca_session_loop::owner::ownership_with_plan(&session.operations, ctx.parts)
@@ -481,7 +493,7 @@ async fn execute_with_actor<B: SessionBackend>(
             StoreReadReply::AuthorizationSubmissionSender(
                 crate::store_status::authorization_submission_sender(session, id)
                     .await
-                    .map_err(Into::into),
+                    .map_err(|error| error.serve(&session.head().triple, None)),
             )
         }
         StoreReadRequest::Compaction {
@@ -597,7 +609,9 @@ async fn stored_media<B: SessionBackend>(
                         }
                         None => session.named_media(sha256).await,
                     };
-                    match found.map_err(crate::store_read::read_failed)? {
+                    match found.map_err(|error| {
+                        crate::store_read::read_failed(&session.head().triple, None, error)
+                    })? {
                         Some(medium) => medium,
                         None => return Ok(None),
                     }

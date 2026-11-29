@@ -20,9 +20,10 @@ fn fork_sessions_are_named_after_their_head() {
 
 #[test]
 fn only_minted_fork_ids_name_a_session() {
-    let minted = mint_fork_id().unwrap();
+    let session = BindIdentity::new("project", "harness", "session");
+    let minted = mint_fork_id(&session, "run").unwrap();
     assert!(minted_fork_id(&minted), "{minted}");
-    assert_ne!(minted, mint_fork_id().unwrap());
+    assert_ne!(minted, mint_fork_id(&session, "run").unwrap());
     for foreign in [
         "",
         "fork-",

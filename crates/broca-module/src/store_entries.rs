@@ -639,7 +639,7 @@ pub async fn history_head_of<B: SessionBackend>(
         Some(mid) => session
             .find_message(mid)
             .await
-            .map_err(crate::store_read::read_failed)?,
+            .map_err(|error| crate::store_read::read_failed(&session.head().triple, None, error))?,
         None => None,
     };
     let head = session.head();

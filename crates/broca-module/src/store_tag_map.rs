@@ -64,7 +64,7 @@ pub async fn page<B: SessionBackend>(
         // numbers the messages placed before it as the enrollment decided.
         let entries = crate::store_read::served_compaction_entries(session, from, limit)
             .await
-            .map_err(crate::store_read::read_failed)?;
+            .map_err(|error| crate::store_read::read_failed(&session.head().triple, None, error))?;
         let rows = if latest_renders {
             contract_rows(&entries)?
         } else {
@@ -74,7 +74,7 @@ pub async fn page<B: SessionBackend>(
     } else {
         let entries = crate::store_read::served_entries(session, from, limit)
             .await
-            .map_err(crate::store_read::read_failed)?;
+            .map_err(|error| crate::store_read::read_failed(&session.head().triple, None, error))?;
         let rows = runner_rows(session, parts, &entries).await?;
         (entries, rows)
     };

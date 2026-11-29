@@ -35,7 +35,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 )
                 .await
                 .map_err(|outcome| {
-                    SendOutcome::Error(format!("input preparation failed: {outcome:?}"))
+                    warn_refusal(&self.key, Some(&start.run_id.0), "input preparation failed", &outcome);
+                    match outcome {
+                        SendOutcome::Error(_) => outcome,
+                        SendOutcome::ModuleStopping(_) => SendOutcome::Error("broca is stopping and could not accept your message. Try again after it restarts.".into()),
+                        SendOutcome::Transient(message) => SendOutcome::Error(message),
+                        _ => SendOutcome::Error("broca could not accept your message. Retrying won't help.".into()),
+                    }
                 })?;
             Ok((staged, at_ms, prepared))
         }
@@ -65,7 +71,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         start.prepared.pre_model_error = prepared
             .refused
             .as_ref()
-            .map(|provider| crate::actor::pre_user::refusal_error(provider));
+            .map(|_| crate::actor::pre_user::refusal_error());
         start.request.input = prepared.input;
         start.prepared.hooks = prepared.hooks;
         self.start_run(start, None, Some(reply), StoreRunMode::Fresh)
@@ -143,7 +149,17 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         };
         let manifest = match self.frozen_manifest() {
             Ok(manifest) => manifest,
-            Err(error) => return SendOutcome::Error(error),
+            Err(error) => {
+                warn_refusal(
+                    &self.key,
+                    Some(&start.run_id.0),
+                    "read the session's plan for a queued send",
+                    error,
+                );
+                return SendOutcome::Error(
+                    "broca could not read this session's plan. Retrying won't help.".into(),
+                );
+            }
         };
         let first_deferred =
             self.is_accepting_drain() && self.session.operations().owner.needs_admission();
@@ -186,12 +202,28 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     ) -> Option<SendOutcome> {
         let submission_id = broca_protocol::SubmissionId(format!("sub-{}", start.run_id.0));
         let existing = match self.queued(&submission_id.0).await {
-            Err(error) => return Some(SendOutcome::Error(error)),
+            Err(error) => {
+                warn_refusal(
+                    &self.key,
+                    Some(&start.run_id.0),
+                    "look up a queued send",
+                    error,
+                );
+                return Some(SendOutcome::Error(READ_SEND_FAILED.into()));
+            }
             Ok(existing) => existing?,
         };
         // A plain retry of an ordered send asks for another delivery.
         match self.queued_order(&submission_id.0).await {
-            Err(error) => return Some(SendOutcome::Error(error)),
+            Err(error) => {
+                warn_refusal(
+                    &self.key,
+                    Some(&start.run_id.0),
+                    "read a queued send's order",
+                    error,
+                );
+                return Some(SendOutcome::Error(READ_SEND_FAILED.into()));
+            }
             Ok(Some(_)) => {
                 return Some(SendOutcome::SendIdReuse {
                     differing: "delivery",
@@ -249,7 +281,15 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 .transpose()
             {
                 Ok(manifest) => manifest,
-                Err(error) => return SendOutcome::Error(error),
+                Err(error) => {
+                    warn_refusal(
+                        &self.key,
+                        Some(&run_id.0),
+                        "save a deferred send's plan",
+                        error,
+                    );
+                    return SendOutcome::Error(SAVE_SEND_FAILED.into());
+                }
             };
             (scope, manifest)
         } else {
@@ -257,7 +297,15 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         };
         if self.is_accepting_drain() {
             if let Err(error) = self.track_recovery() {
-                return SendOutcome::Transient(error);
+                warn_refusal(
+                    &self.key,
+                    Some(&run_id.0),
+                    "register a queued send for recovery",
+                    error,
+                );
+                return SendOutcome::Transient(
+                    "broca could not queue your message. Try again.".into(),
+                );
             }
         }
         let receipt = queue::Receipt {
@@ -288,11 +336,25 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             &mut self.parts,
         ) {
             Ok(send) => Record::QueuedSend(send),
-            Err(error) => return SendOutcome::Error(error),
+            Err(error) => {
+                warn_refusal(
+                    &self.key,
+                    Some(&run_id.0),
+                    "create the queued send record",
+                    error,
+                );
+                return SendOutcome::Error(SAVE_SEND_FAILED.into());
+            }
         };
         let batch = self.with_retention_set(record, start_prepared.retention_policy);
         if let Err(error) = self.append_own_batch_with_media(&batch, staged).await {
-            return SendOutcome::Error(format!("{error:?}"));
+            warn_refusal(
+                &self.key,
+                Some(&run_id.0),
+                "write the queued send record",
+                error,
+            );
+            return SendOutcome::Error(SAVE_SEND_FAILED.into());
         }
         if one_shot {
             self.one_shot_submissions.insert(submission_id.clone());

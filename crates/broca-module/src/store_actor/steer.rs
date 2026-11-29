@@ -1,0 +1,201 @@
+//! Joining a new message to an active run.
+
+use super::*;
+
+impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
+    /// Joins `start` to the running run as a steer. It is refused if it names a setting the run
+    /// froze; otherwise, it is queued as a steer if the run has already written its end, before
+    /// its transforms run, or while they run. Otherwise, its input goes through the session's
+    /// `pre_user` transforms, and its record is written durably before the reply; the run
+    /// places its messages at its next step boundary. The actor writes nothing while the run
+    /// builds a batch, so the run either takes the steer or has ended before it. `reply` is the
+    /// sender's; the transforms stop for it when the sender stops waiting.
+    pub(super) async fn steer(
+        &mut self,
+        start: Start,
+        stop_sequences_named: bool,
+        reply: &mut oneshot::Sender<SendOutcome>,
+    ) -> SendOutcome {
+        let Some(active) = self.run.as_ref().map(|active| active.run_id.clone()) else {
+            return SendOutcome::Error("a steer needs a running run".into());
+        };
+        let run = self.session.operations().run.as_ref();
+        if run.is_some_and(|run| run.finished.is_some()) {
+            return self
+                .queue(start, broca_protocol::Delivery::Steer, reply)
+                .await;
+        }
+        let Some(run_start) = run.and_then(|run| run.start.as_ref()) else {
+            warn_refusal(
+                &self.key,
+                Some(&active.0),
+                "look up active run settings for a steer",
+                "the running run has no start yet",
+            );
+            return SendOutcome::Transient("This run is still starting. Try again shortly.".into());
+        };
+        // The settings a steer must match are the run's start's, except the account: a running
+        // run's `AuthRefrozen` (a move to another account at a quota wall, or a resume on the
+        // account routing gave it) replaces the start's, so a steer's auth pin is checked against
+        // the account the run sends on now.
+        let frozen = match broca_session_loop::run::admission_of_start(run_start, &self.parts) {
+            Ok(frozen) => frozen,
+            Err(error) => {
+                warn_refusal(
+                    &self.key,
+                    Some(&active.0),
+                    "read the active run's admission for a steer",
+                    error,
+                );
+                return SendOutcome::Error(READ_RUN_FAILED.into());
+            }
+        };
+        let current_auth = match run
+            .map(|run| broca_session_loop::account_move::current_auth_selection(run, &self.parts))
+        {
+            Some(Ok(selection)) => selection,
+            Some(Err(error)) => {
+                warn_refusal(
+                    &self.key,
+                    Some(&active.0),
+                    "read current auth selection for a steer",
+                    error,
+                );
+                return SendOutcome::Error(READ_RUN_FAILED.into());
+            }
+            None => frozen.auth_selection.clone(),
+        };
+        let settings = crate::actor::SteerFrozen {
+            model: &frozen.model,
+            variant: frozen.variant.as_deref(),
+            generation: &frozen.generation,
+            joining_temperature: start
+                .request
+                .generation
+                .temperature
+                .filter(|_| {
+                    !start
+                        .request
+                        .inherit_frozen
+                        .contains(&broca_protocol::request::InheritedParam::Generation)
+                })
+                .and_then(|requested| {
+                    self.executor.joining_temperature(
+                        &frozen.model,
+                        &frozen.render_config,
+                        requested,
+                    )
+                }),
+            stop_when: &frozen.stop_when,
+            directives: frozen.directives.as_deref(),
+            auth_selection: current_auth.as_ref(),
+        };
+        if let Some(field) =
+            crate::actor::steer_settings_conflict(&start.request, settings, stop_sequences_named)
+        {
+            return SendOutcome::SteerSettingsConflict { field };
+        }
+        // The attachments are checked against the media supported by the running run's model,
+        // as frozen at its start.
+        let mut start = start;
+        let staged = match self
+            .stage_media(&mut start.request, Some(frozen_media(&frozen)))
+            .await
+        {
+            Ok(staged) => staged,
+            Err(outcome) => return outcome,
+        };
+        // The running run already has its system prompt; a steer adds conversation only.
+        let input = start
+            .request
+            .input
+            .iter()
+            .filter(|message| message.role != broca_protocol::content::Role::System)
+            .cloned()
+            .collect();
+        let manifest = match self.frozen_manifest() {
+            Ok(manifest) => manifest,
+            Err(error) => {
+                warn_refusal(
+                    &self.key,
+                    Some(&active.0),
+                    "read the active run's plan for a steer",
+                    error,
+                );
+                return SendOutcome::Error(
+                    "broca could not read this run's plan. Retrying won't help.".into(),
+                );
+            }
+        };
+        let prepared = match self
+            .transform_input(
+                input,
+                broca_protocol::Delivery::Steer,
+                manifest.as_deref(),
+                None,
+                self.retention_timestamp()
+                    .or_else(broca_core::clock::epoch_millis),
+                reply,
+            )
+            .await
+        {
+            Ok(prepared) => prepared,
+            Err(outcome) => return outcome,
+        };
+        if let Some(provider) = prepared.refused.clone() {
+            return SendOutcome::PreUserUnavailable { provider };
+        }
+        // The run went on while the transforms ran, and may have ended meanwhile: the steer then
+        // queues with the input they left, as a steer that meets an ended run queues.
+        if self
+            .session
+            .operations()
+            .run
+            .as_ref()
+            .is_some_and(|run| run.finished.is_some())
+        {
+            return self
+                .queue_transformed(start, broca_protocol::Delivery::Steer, prepared, &staged)
+                .await;
+        }
+        let hand_back = self.steer_yield(
+            start.request.urgent_yield,
+            start.sent_by.as_ref(),
+            start.message_marks.as_ref(),
+        );
+        let receipt = queue::SteerReceipt {
+            sent_by: start.sent_by,
+            send_id: start.send_id,
+            request_identity_digest: start.identity,
+            title: start.title,
+            delivery: Some(broca_protocol::Delivery::Steer),
+            hooks: prepared.hooks,
+            ts_ms: self.retention_timestamp(),
+            ..queue::SteerReceipt::default()
+        };
+        let record = match queue::steer(
+            prepared.input,
+            prepared.at_ms,
+            &receipt,
+            start.message_marks.as_ref(),
+        ) {
+            Ok(steer) => Record::Steer(steer),
+            Err(error) => {
+                warn_refusal(&self.key, Some(&active.0), "create the steer record", error);
+                return SendOutcome::Error(SAVE_SEND_FAILED.into());
+            }
+        };
+        let batch = self.with_retention_set(record, start.prepared.retention_policy);
+        if let Err(error) = self.append_own_batch_with_media(&batch, &staged).await {
+            warn_refusal(&self.key, Some(&active.0), "write the steer record", error);
+            return SendOutcome::Error(SAVE_SEND_FAILED.into());
+        }
+        if let Some(reason) = hand_back {
+            self.request_call_yield(reason);
+        }
+        SendOutcome::Active {
+            run_id: active,
+            delivered: None,
+        }
+    }
+}

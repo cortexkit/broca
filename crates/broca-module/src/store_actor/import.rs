@@ -25,11 +25,17 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// Serves a command only this storage serves. Returns the outcome, and whether the actor
     /// must go away: after a failed write the session is poisoned, and the next open reloads it.
     pub(super) async fn store_command(&mut self, command: StoreCommand) -> (StoreOutcome, bool) {
-        if self.run.is_some() {
+        if let Some(active) = &self.run {
+            super::warn_refusal(
+                &self.key,
+                Some(&active.run_id.0),
+                "refuse import commands while a run is active",
+                "session is busy",
+            );
             return (
                 StoreOutcome::Refused(ImportRefusal::new(
                     "session_busy",
-                    "the session is running a run",
+                    "This session is busy. Try again after its current run ends.",
                 )),
                 false,
             );
@@ -51,13 +57,16 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             }
             StoreCommand::InstallView(command) => (self.install_view(*command).await, false),
             // Served by the command loop, which applies a view while a run runs too.
-            StoreCommand::ApplyView(_) => (
-                StoreOutcome::Refused(ImportRefusal::new(
-                    "internal_error",
-                    "session.apply_view reached the import commands",
-                )),
-                false,
-            ),
+            StoreCommand::ApplyView(_) => {
+                tracing::error!(session = ?self.key, error = "session.apply_view reached the import commands", "misrouted request to apply a view");
+                (
+                    StoreOutcome::Refused(ImportRefusal::new(
+                        "internal_error",
+                        "broca could not apply the update to this session. Retrying won't help.",
+                    )),
+                    false,
+                )
+            }
         }
     }
 
@@ -87,10 +96,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 "session_exists",
                 "the session exists and holds no import",
             )),
-            Err(error) => StoreOutcome::Refused(ImportRefusal::new(
-                "session_needs_recovery",
-                format!("the session's import receipt could not be read: {error:?}"),
-            )),
+            Err(error) => {
+                super::warn_refusal(&self.key, None, "read the session's import receipt", error);
+                StoreOutcome::Refused(ImportRefusal::new(
+                    "session_needs_recovery",
+                    "broca could not read this session's previous import. Wait for the session to recover before trying again.",
+                ))
+            }
         }
     }
 
@@ -108,10 +120,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let entries = match self.session.entries(receipt.imported_messages, 1).await {
             Ok(entries) => entries,
             Err(error) => {
+                super::warn_refusal(&self.key, None, "read the import's newest entry", error);
                 return StoreOutcome::Refused(ImportRefusal::new(
                     "session_needs_recovery",
-                    format!("the import's newest entry could not be read: {error:?}"),
-                ))
+                    "broca could not read the last message imported into this session. Wait for the session to recover before trying again.",
+                ));
             }
         };
         let Some(entry) = entries.first().filter(|entry| {
@@ -122,9 +135,15 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     .as_ref()
                     .is_some_and(|facts| expected.is_some_and(|row| row.mid == facts.mid))
         }) else {
+            super::warn_refusal(
+                &self.key,
+                None,
+                "look up the last imported entry",
+                "the import's newest entry is no longer retained under its recorded id",
+            );
             return StoreOutcome::Refused(ImportRefusal::new(
                 "session_needs_recovery",
-                "the import's newest entry is no longer retained under its recorded id",
+                "The last message imported into this session is no longer available. Retrying won't help.",
             ));
         };
         let newest = match newest_of_entry(entry) {
@@ -157,13 +176,14 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             let receipt = match self.session.import_receipt().await {
                 Ok(Some(receipt)) => receipt,
                 other => {
+                    super::warn_refusal(&self.key, None, "read the import receipt", other);
                     return (
                         StoreOutcome::Refused(ImportRefusal::new(
                             "session_needs_recovery",
-                            format!("the import receipt could not be read: {other:?}"),
+                            "broca could not read this session's previous import. Wait for the session to recover before trying again.",
                         )),
                         false,
-                    )
+                    );
                 }
             };
             if receipt.import_id == params.import_id {
@@ -238,23 +258,25 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             Ok(Ok(read)) => read,
             Ok(Err(refusal)) => return (StoreOutcome::Refused(refusal), false),
             Err(error) => {
+                super::warn_refusal(&self.key, None, "the import source reader stopped", error);
                 return (
                     StoreOutcome::Refused(ImportRefusal::new(
                         "import_source_unreadable",
-                        format!("reading the source stopped: {error}"),
+                        "broca could not read the conversation you want to import. Try again.",
                     )),
                     false,
-                )
+                );
             }
         };
         // The import is written into a replacement of this empty session in a private staging
         // folder, in as many batches as it needs, and published whole over it (see
         // `store_import_stage`).
         let Some(staging) = self.import_staging.clone() else {
+            tracing::error!(session = ?self.key, error = "this session has nowhere to stage an import", "import staging unavailable");
             return (
                 StoreOutcome::Refused(ImportRefusal::new(
                     "internal_error",
-                    "this session has nowhere to stage an import",
+                    "broca cannot import into this session. Retrying won't help.",
                 )),
                 false,
             );
@@ -291,17 +313,19 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         history: ck_session_import::head::HeadHistory,
         facts: &ImportFacts<'_>,
     ) -> Result<broca_session_store::record::ImportReceipt, (ImportRefusal, bool)> {
+        let key = self.key.clone();
         let write_failed = |error: String| {
+            super::warn_refusal(&key, None, "write an import", error);
             ImportRefusal::new(
                 "import_write_failed",
-                format!("the import could not be written: {error}"),
+                "broca could not save this import. Try again.",
             )
         };
         let refused = |error: SessionError| match error {
-            SessionError::Media(media) => ImportRefusal::new(
-                "import_media_refused",
-                format!("a medium could not be stored: {media:?}"),
-            ),
+            SessionError::Media(media) => {
+                super::warn_refusal(&key, None, "store media from an import", media);
+                ImportRefusal::new("import_media_refused", "broca could not save an attachment from this import. Try again. If it keeps failing, broca's log has the cause.")
+            }
             other => write_failed(format!("{other:?}")),
         };
         // Until the publication, nothing is written to the live session, so it stays as it
@@ -359,10 +383,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let triple = self.session.head().triple.clone();
         let published = staging.load(addr, &triple).await.map_err(|error| {
             self.created = None;
+            super::warn_refusal(&key, None, "load the published import", error);
             (
                 ImportRefusal::new(
                     "session_needs_recovery",
-                    format!("the published import could not be loaded: {error:?}"),
+                    "broca could not read the session it imported. Wait for the session to recover before trying again.",
                 ),
                 true,
             )
@@ -420,10 +445,16 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         {
             Ok(received) => received,
             Err(error) => {
+                super::warn_refusal(
+                    &self.key,
+                    None,
+                    "parse a compaction view from an install request",
+                    error,
+                );
                 return refuse(
                     "invalid_params",
-                    &format!("view is not a compaction view: {error}"),
-                )
+                    "The requested update is not a valid compaction view. Correct it and try again.",
+                );
             }
         };
         let view = received.view();
@@ -484,9 +515,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let mut records = carry.clone();
         records.extend(marker.clone().map(Record::Marker));
         if let Err(error) = self.session.append(&records, true).await {
+            super::warn_refusal(&self.key, None, "write the installed view", error);
             return refuse(
                 "install_view_failed",
-                &format!("the view could not be written: {error:?}"),
+                "broca could not save this session's update. Try again.",
             );
         }
         if let Some(marker) = marker {
@@ -530,7 +562,15 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         view: &broca_core::compaction_v2::protocol::view::View,
     ) -> Result<Vec<broca_core::compaction_v2::protocol::read::Entry>, String> {
         use broca_core::compaction_v2::protocol::view::{EditOp, InsertAt};
-        let read_error = |error| format!("the imported history could not be read: {error:?}");
+        let read_error = |error| {
+            super::warn_refusal(
+                &self.key,
+                None,
+                "read imported history for an installed view",
+                error,
+            );
+            "broca could not read the imported conversation. Try again. If it keeps failing, broca's log has the cause.".to_owned()
+        };
         let project = |stored: &[broca_session_store::session::StoredEntry]| {
             stored
                 .iter()
@@ -597,7 +637,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         entries.sort_by_key(|entry| entry.ordinal);
         entries.dedup_by_key(|entry| entry.ordinal);
         cortexkit_compaction_view::render::plan(&entries, &view.edits)
-            .map_err(|refusal| format!("the view doesn't fit the imported history: {refusal:?}"))?;
+            .map_err(|error| {
+                super::warn_refusal(&self.key, None, "check an installed view against imported history", error);
+                "The update names messages or attachments that do not match the imported conversation. Correct it and try again.".to_owned()
+            })?;
         Ok(entries)
     }
 }

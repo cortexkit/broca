@@ -300,14 +300,24 @@ pub(crate) fn warm_error_outcome(
 /// own typed outcome, so the caller gets the same code, detail and class whichever storage the
 /// session is kept in; any other admission error is answered with the class its `RunError`
 /// states.
-pub(crate) fn admission_refusal_outcome(error: RunError) -> SendOutcome {
+pub(crate) fn admission_refusal_outcome(
+    error: RunError,
+    session: &broca_protocol::BindIdentity,
+    run_id: &RunId,
+) -> SendOutcome {
     match error {
         RunError::MediaUnsupported(message) => {
             crate::person_media::outcome(RunError::MediaUnsupported(message))
         }
         RunError::MediaTooLarge(detail) => SendOutcome::MediaTooLarge(detail),
-        RunError::Upload(error) => SendOutcome::Upload(error),
-        RunError::Transient(message) => SendOutcome::Transient(message),
+        RunError::Upload(error) => {
+            tracing::warn!(?session, run_id = %run_id.0, ?error, "refused a send with an upload");
+            SendOutcome::Upload(error)
+        }
+        error @ RunError::Transient(_) => {
+            tracing::warn!(?session, run_id = %run_id.0, ?error, "run admission dependency unavailable");
+            SendOutcome::Transient(crate::serve::RUN_ADMISSION_RETRY.into())
+        }
         RunError::SendIdReuse { differing } => SendOutcome::SendIdReuse { differing },
         RunError::VariantUnsupported(e) => SendOutcome::VariantUnsupported(e),
         RunError::ToolAliasInvalid(e) => SendOutcome::ToolAliasInvalid(e),

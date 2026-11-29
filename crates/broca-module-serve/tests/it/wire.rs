@@ -1658,13 +1658,15 @@ async fn session_send_refuses_an_unknown_service_tier_before_starting_a_run() {
         );
         let error: ErrorBody = serde_json::from_slice(&response.body).unwrap();
         assert_eq!(error.code, "invalid_params", "{value}: {error:?}");
-        assert!(
-            error
-                .message
-                .contains("service_tier must be \"flex\", \"default\" or \"priority\"",)
-                && error.message.contains(&value.to_string()),
-            "the refusal names the field and the value: {error:?}"
+        assert_eq!(
+            error.detail,
+            Some(serde_json::json!({"field": "service_tier"}))
         );
+        assert_eq!(
+            error.message,
+            "Choose a service tier of flex, default, or priority and try again."
+        );
+        assert!(!error.message.contains(['(', '{']) && !error.message.contains("::"));
     }
     assert!(
         no_durable_records(&sessions, &session).await,

@@ -114,15 +114,12 @@ impl ReadPlan {
         Self::Json(Value::Object(projection).to_string().into_boxed_str())
     }
 
-    fn decode(&self) -> Result<Map<String, Value>, ServeError> {
+    fn decode(&self) -> Result<Map<String, Value>, String> {
         match self {
             Self::Missing => Ok(Map::new()),
             Self::Json(json) => serde_json::from_str(json).map_err(|error| error.to_string()),
             Self::Invalid(error) => Err(error.to_string()),
         }
-        .map_err(|error| {
-            ServeError::Transient(format!("the stored read policy is invalid: {error}"))
-        })
     }
 
     fn heap_bytes(&self) -> usize {
@@ -163,11 +160,14 @@ impl ReadPolicy {
                 .owner
                 .first_start
                 .as_ref()
-                .map(|start| broca_session_loop::run::frozen_manifest(start, parts))
+                .map(|start| {
+                    broca_session_loop::run::frozen_manifest(start, parts).map_err(|error| {
+                        tracing::warn!(session = %session.address().0, run_id = %start.run_id, error = ?error, "could not read the first run's plan for read admission");
+                        ServeError::Transient("broca could not read this session's plan. Try again.".into())
+                    })
+                })
                 .transpose()
-                .map_err(|error| {
-                    ServeError::Transient(format!("the first read policy: {error:?}"))
-                })?
+                ?
                 .flatten(),
         };
         Ok(Self::from_plans(
@@ -213,18 +213,29 @@ pub(crate) fn read_policy<B: SessionBackend>(
     parts: &dyn Parts,
 ) -> Result<ReadPolicy, ServeError> {
     let ownership = broca_session_loop::owner::ownership(&session.operations.owner)
-        .map_err(ServeError::Transient)?;
+        .map_err(|error| {
+            tracing::warn!(session = %session.address().0, run_id = ?session.operations.run.as_ref().map(|run| &run.run_id), ?error, "read session ownership for read admission");
+            ServeError::Transient("broca could not check who owns this session. Try again.".into())
+        })?;
     let latest = session
         .operations
         .run
         .as_ref()
         .and_then(|run| run.start.as_ref())
-        .map(|start| broca_session_loop::run::frozen_manifest(start, parts))
+        .map(|start| {
+            broca_session_loop::run::frozen_manifest(start, parts).map_err(|error| {
+                tracing::warn!(session = %session.address().0, run_id = %start.run_id, error = ?error, "could not read the latest run's plan for read admission");
+                ServeError::Transient("broca could not read this session's plan. Try again.".into())
+            })
+        })
         .transpose()
-        .map_err(|error| ServeError::Transient(format!("the effective read policy: {error:?}")))?
+        ?
         .flatten();
     let accepted = broca_session_loop::plan::sender_manifest(&session.operations, parts)
-        .map_err(ServeError::Transient)?;
+        .map_err(|error| {
+            tracing::warn!(session = %session.address().0, run_id = ?session.operations.run.as_ref().map(|run| &run.run_id), ?error, "read the accepted plan for read admission");
+            ServeError::Transient("broca could not read this session's plan. Try again.".into())
+        })?;
     ReadPolicy::new(session, parts, ownership, latest, accepted)
 }
 
@@ -236,7 +247,7 @@ pub async fn admit<B: SessionBackend>(
     access: &ReadAccess,
 ) -> Result<(), ServeError> {
     let policy = read_policy(session, parts)?;
-    if let Some(decided) = decide(&policy, access, None) {
+    if let Some(decided) = decide(&session.address().0, &policy, access, None) {
         return decided;
     }
     let own_send = match &access.send {
@@ -252,13 +263,15 @@ pub async fn admit<B: SessionBackend>(
         }
         None => false,
     };
-    decide(&policy, access, Some(own_send)).unwrap_or(Err(ServeError::ReadAccessRefused))
+    decide(&session.address().0, &policy, access, Some(own_send))
+        .unwrap_or(Err(ServeError::ReadAccessRefused))
 }
 
 /// Admits `access` under `policy`. `own_send` says whether the send `access` names is the
 /// caller's own; `None` when it isn't known, and then the decision is `None` when it depends on
 /// it, which only the session's records tell.
 pub fn decide(
+    session: &str,
     policy: &ReadPolicy,
     access: &ReadAccess,
     own_send: Option<bool>,
@@ -268,13 +281,19 @@ pub fn decide(
         access.principal.as_ref(),
         (ownership.episodes > 0).then_some(ownership.first_principal.as_ref()),
     );
+    let invalid_plan = |error| {
+        tracing::warn!(%session, run_id = ?access.send.as_ref().map(|(run, _)| run), ?error, "decode the stored read policy");
+        Some(Err(ServeError::Transient(
+            "broca could not read this session's stored plan. Retrying won't help.".into(),
+        )))
+    };
     let effective = match policy.effective.decode() {
         Ok(effective) => effective,
-        Err(error) => return Some(Err(error)),
+        Err(error) => return invalid_plan(error),
     };
     let accepted = match policy.accepted.decode() {
         Ok(accepted) => accepted,
-        Err(error) => return Some(Err(error)),
+        Err(error) => return invalid_plan(error),
     };
     let restricted = accepted.contains_key(app_readers::PLAN_READERS);
     if !restricted {
@@ -402,7 +421,7 @@ mod tests {
                     op: (*op).into(),
                     send: (*op != read).then(|| (RunId("r1".into()), "s1".into())),
                 };
-                let outcome = |policy| match decide(policy, &access, *own_send) {
+                let outcome = |policy| match decide("session", policy, &access, *own_send) {
                     Some(Ok(())) => Some(true),
                     Some(Err(ServeError::ReadAccessRefused)) => Some(false),
                     None => None,
@@ -454,7 +473,7 @@ mod tests {
         let malformed = opaque(json!({"readers": null}));
         let policy = ReadPolicy::from_plans(Default::default(), None, Some(&malformed));
         assert!(matches!(
-            decide(&policy, &access, None),
+            decide("session", &policy, &access, None),
             Some(Err(ServeError::InvalidParams { field, .. })) if field == "plan.readers"
         ));
         // A sender list that doesn't parse (here a module named twice) keeps its stored form,
@@ -477,21 +496,19 @@ mod tests {
         let projected =
             ReadPolicy::from_plans(Default::default(), Some(&duplicate), Some(&duplicate));
         assert_eq!(
-            format!("{:?}", decide(&projected, &status, Some(true))),
-            format!("{:?}", decide(&full, &status, Some(true)))
+            format!("{:?}", decide("session", &projected, &status, Some(true))),
+            format!("{:?}", decide("session", &full, &status, Some(true)))
         );
         assert!(matches!(
-            decide(&projected, &status, Some(true)),
+            decide("session", &projected, &status, Some(true)),
             Some(Err(ServeError::InvalidParams { .. }))
         ));
         let non_object = opaque(json!(123));
         let policy = ReadPolicy::from_plans(Default::default(), Some(&non_object), None);
-        let expected_error =
-            serde_json::from_str::<Map<String, Value>>(non_object.as_json_text()).unwrap_err();
         assert!(matches!(
-            decide(&policy, &access, None),
+            decide("session", &policy, &access, None),
             Some(Err(ServeError::Transient(message)))
-                if message == format!("the stored read policy is invalid: {expected_error}")
+                if message == "broca could not read this session's stored plan. Retrying won't help."
         ));
     }
 }

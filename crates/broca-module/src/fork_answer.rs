@@ -121,10 +121,7 @@ impl ForkError {
             Self::AskIdReuse => {
                 "the ask id was used for a different question or effort hint".into()
             }
-            Self::BaseUnavailable(reason) => {
-                format!("the fork's base request is unavailable: {reason}")
-            }
-            Self::Unsupported(reason) => format!("forks are not served here: {reason}"),
+            Self::BaseUnavailable(reason) | Self::Unsupported(reason) => reason.clone(),
             Self::AccountHeld { .. } => "the head's account is held; retry later".into(),
             Self::AccountBlocked { .. } => "routing refused the head's account".into(),
             Self::Transient(reason) => reason.clone(),
@@ -154,9 +151,33 @@ impl ForkError {
     }
 }
 
-fn transient(what: &str) -> impl Fn(SessionError) -> ForkError + '_ {
-    move |error| ForkError::Transient(format!("{what}: {error:?}"))
+fn transient(
+    session: &BindIdentity,
+    run_id: Option<&str>,
+    operation: &str,
+    message: &str,
+    error: impl std::fmt::Debug,
+) -> ForkError {
+    tracing::warn!(target: "fork", ?session, ?run_id, ?error, "{operation}");
+    ForkError::Transient(message.into())
 }
+
+fn base_unavailable(
+    session: &BindIdentity,
+    run_id: &str,
+    error: impl std::fmt::Debug,
+) -> ForkError {
+    tracing::warn!(target: "fork", ?session, %run_id, ?error, "could not reconstruct the fork's base request");
+    ForkError::BaseUnavailable(
+        "broca could not recover the earlier request needed for this fork. Retrying won't help."
+            .into(),
+    )
+}
+
+const FORK_READ_FAILED: &str = "broca could not read this fork. Try again.";
+const FORK_WRITE_FAILED: &str = "broca could not save this fork. Try again.";
+const FORK_OPEN_FAILED: &str = "broca could not open this fork. Try again.";
+const FORK_CREATE_FAILED: &str = "broca could not create this fork. Try again.";
 
 /// The session a fork of `head` with id `fork_id` lives in.
 pub fn fork_session(head: &BindIdentity, fork_id: &str) -> BindIdentity {
@@ -178,10 +199,17 @@ fn minted_fork_id(fork_id: &str) -> bool {
     })
 }
 
-fn mint_fork_id() -> Result<String, ForkError> {
+fn mint_fork_id(head: &BindIdentity, run_id: &str) -> Result<String, ForkError> {
     let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes)
-        .map_err(|error| ForkError::Transient(format!("no randomness for a fork id: {error}")))?;
+    getrandom::fill(&mut bytes).map_err(|error| {
+        transient(
+            head,
+            Some(run_id),
+            "no randomness for a fork id",
+            FORK_CREATE_FAILED,
+            error,
+        )
+    })?;
     Ok(bytes
         .iter()
         .fold(String::from(FORK_ID_PREFIX), |mut id, byte| {
@@ -259,16 +287,52 @@ struct OpenFork {
 }
 
 impl OpenFork {
+    fn base(&self, run_id: Option<&str>) -> Result<Base, ForkError> {
+        serde_json::from_value(self.state.base.clone()).map_err(|error| {
+            transient(
+                &self.key,
+                run_id,
+                "decode the fork's base",
+                "broca could not read the earlier request for this fork. Retrying won't help.",
+                error,
+            )
+        })
+    }
+
     /// Appends `facts` durably and folds them into the fork's state.
     async fn append(&mut self, facts: Vec<Fork>) -> Result<(), ForkError> {
         let records: Vec<Record> = facts.into_iter().map(Record::Fork).collect();
         broca_session_loop::writer::Writer::append(&mut self.session, &records, true)
             .await
-            .map_err(transient("write the fork's session"))?;
+            .map_err(|error| {
+                transient(
+                    &self.key,
+                    None,
+                    "write the fork's session",
+                    FORK_WRITE_FAILED,
+                    error,
+                )
+            })?;
         self.records.extend(records);
         self.state = ForkState::fold(&self.records)
-            .map_err(ForkError::Transient)?
-            .ok_or_else(|| ForkError::Transient("the fork's session holds no fork".into()))?;
+            .map_err(|error| {
+                transient(
+                    &self.key,
+                    None,
+                    "fold the fork's records",
+                    FORK_READ_FAILED,
+                    error,
+                )
+            })?
+            .ok_or_else(|| {
+                transient(
+                    &self.key,
+                    None,
+                    "fold the fork's records",
+                    FORK_READ_FAILED,
+                    "the fork's session holds no fork",
+                )
+            })?;
         Ok(())
     }
 }
@@ -342,10 +406,8 @@ struct Rebuilt {
 }
 
 impl Rebuilt {
-    fn digest(&self) -> Result<String, ForkError> {
-        Ok(broca_core::render::request_digest_hex(
-            &self.render().map_err(ForkError::BaseUnavailable)?,
-        ))
+    fn digest(&self) -> Result<String, String> {
+        Ok(broca_core::render::request_digest_hex(&self.render()?))
     }
 
     fn render(&self) -> Result<Vec<u8>, String> {
@@ -408,20 +470,26 @@ impl ForkManager {
 
     /// The head `key` as it stands now, read-only.
     async fn head(&self, key: &BindIdentity) -> Result<Option<Head>, ForkError> {
-        let class = self
-            .runtime
-            .class_of(key)
-            .map_err(|error| ForkError::Transient(format!("{error:?}")))?;
+        let read_failed = "broca could not read the session you want to fork. Try again.";
+        let class = self.runtime.class_of(key).map_err(|error| {
+            transient(
+                key,
+                None,
+                "read the head's storage class",
+                read_failed,
+                error,
+            )
+        })?;
         let Some(class) = class else {
             return Err(ForkError::Unsupported(
-                "the session isn't kept in the new storage".into(),
+                "This session does not support forks. Retrying won't help.".into(),
             ));
         };
         let view = self
             .runtime
             .current_view_for(key, "fork")
             .await
-            .map_err(|error| ForkError::Transient(format!("read the head: {error:?}")))?;
+            .map_err(|error| transient(key, None, "read the head", read_failed, error))?;
         Ok(view.map(|view| Head {
             key: key.clone(),
             class,
@@ -436,14 +504,30 @@ impl ForkManager {
 
     /// Whether the head's plan at acceptance lists `caller` in `fork_callers`.
     fn admits(&self, head: &Head, caller: &str) -> Result<bool, ForkError> {
+        let message = "broca could not read the plan for the session you want to fork. Try again.";
+        let run_id = head
+            .view
+            .operations
+            .run
+            .as_ref()
+            .map(|run| run.run_id.as_str());
         let manifest =
             broca_session_loop::plan::sender_manifest(&head.view.operations, self.parts(head))
-                .map_err(ForkError::Transient)?;
+                .map_err(|error| {
+                    transient(
+                        &head.key,
+                        run_id,
+                        "read the head's accepted plan",
+                        message,
+                        error,
+                    )
+                })?;
         let Some(manifest) = manifest else {
             return Ok(false);
         };
-        let plan: Value = serde_json::from_str(manifest.plan.as_json_text())
-            .map_err(|error| ForkError::Transient(format!("the head's plan: {error}")))?;
+        let plan: Value = serde_json::from_str(manifest.plan.as_json_text()).map_err(|error| {
+            transient(&head.key, run_id, "decode the head's plan", message, error)
+        })?;
         let Some(plan) = plan.as_object() else {
             return Ok(false);
         };
@@ -461,13 +545,19 @@ impl ForkManager {
         let rebuilt = self
             .rebuild_through(head, run_id, step, Through::Request, None)
             .await?;
-        let digest = rebuilt.digest()?;
+        let digest = rebuilt
+            .digest()
+            .map_err(|error| base_unavailable(&head.key, run_id, error))?;
         let request = &rebuilt.request;
         if digest != request.request_body_sha256 {
-            return Err(ForkError::BaseUnavailable(format!(
-                "the head's request rebuilds to {digest}, not the {} it sent",
-                request.request_body_sha256
-            )));
+            return Err(base_unavailable(
+                &head.key,
+                run_id,
+                format_args!(
+                    "the head's request rebuilds to {digest}, not the {} it sent",
+                    request.request_body_sha256
+                ),
+            ));
         }
         Ok(rebuilt)
     }
@@ -479,8 +569,10 @@ impl ForkManager {
     async fn rebuild_base(&self, head: &Head, base: &Base) -> Result<Rebuilt, ForkError> {
         let request = self.rebuild(head, &base.run_id, base.step_id).await?;
         if request.request.request_body_sha256 != base.request_body_sha256 {
-            return Err(ForkError::BaseUnavailable(
-                "the head's recorded request is not the fork's base".into(),
+            return Err(base_unavailable(
+                &head.key,
+                &base.run_id,
+                "the head's recorded request is not the fork's base",
             ));
         }
         let Some(prepared) = &base.prepared_sha256 else {
@@ -490,10 +582,14 @@ impl ForkManager {
             .answered(head, &base.run_id, base.step_id, request.media)
             .await?;
         if &answered.request.request_body_sha256 != prepared {
-            return Err(ForkError::BaseUnavailable(format!(
-                "the head's request and answer rebuild to {}, not the fork's base {prepared}",
-                answered.request.request_body_sha256
-            )));
+            return Err(base_unavailable(
+                &head.key,
+                &base.run_id,
+                format_args!(
+                    "the head's request and answer rebuild to {}, not the fork's base {prepared}",
+                    answered.request.request_body_sha256
+                ),
+            ));
         }
         Ok(answered)
     }
@@ -510,7 +606,9 @@ impl ForkManager {
         let mut answered = self
             .rebuild_through(head, run_id, step, Through::Answer, media)
             .await?;
-        answered.request.request_body_sha256 = answered.digest()?;
+        answered.request.request_body_sha256 = answered
+            .digest()
+            .map_err(|error| base_unavailable(&head.key, run_id, error))?;
         Ok(answered)
     }
 
@@ -534,7 +632,7 @@ impl ForkManager {
             through,
         )
         .await
-        .map_err(ForkError::BaseUnavailable)?;
+        .map_err(|error| base_unavailable(&head.key, run_id, error))?;
         let media = if let Some(media) = media {
             Some(media)
         } else if let Some(media) = replay.media {
@@ -546,7 +644,8 @@ impl ForkManager {
                 .media_history(media.before_attempt)
                 .await
                 .map_err(|error| {
-                    ForkError::BaseUnavailable(format!("read the head's media history: {error:?}"))
+                    tracing::warn!(target: "fork", session = ?head.key, %run_id, ?error, "read the head's media history");
+                    ForkError::BaseUnavailable("broca could not read the earlier attachments needed for this fork. Retrying won't help.".into())
                 })?;
             let index = crate::store_media::SessionIndex::from_history(
                 &**head.view,
@@ -612,7 +711,15 @@ impl ForkManager {
         let lease = self
             .leases
             .acquire(&broca_core::lease_key_for(&key))
-            .map_err(|error| ForkError::Transient(format!("the fork's lease: {error:?}")))?;
+            .map_err(|error| {
+                transient(
+                    &key,
+                    None,
+                    "acquire the fork's lease",
+                    FORK_OPEN_FAILED,
+                    error,
+                )
+            })?;
         let session = match Session::load(
             self.runtime.class_backend(StorageClass::Ephemeral),
             SessionAddr(addr.clone()),
@@ -623,16 +730,41 @@ impl ForkManager {
         {
             Ok(session) => session,
             Err(SessionError::Missing) => return Ok(None),
-            Err(error) => return Err(transient("open the fork's session")(error)),
+            Err(error) => {
+                return Err(transient(
+                    &key,
+                    None,
+                    "open the fork's session",
+                    FORK_OPEN_FAILED,
+                    error,
+                ))
+            }
         };
         let records: Vec<Record> = session
             .records_from(0)
             .await
-            .map_err(transient("read the fork's session"))?
+            .map_err(|error| {
+                transient(
+                    &key,
+                    None,
+                    "read the fork's session",
+                    FORK_READ_FAILED,
+                    error,
+                )
+            })?
             .into_iter()
             .map(|(_, record)| record)
             .collect();
-        let Some(state) = ForkState::fold(&records).map_err(ForkError::Transient)? else {
+        let Some(state) = ForkState::fold(&records).map_err(|error| {
+            transient(
+                &key,
+                None,
+                "fold the fork's records",
+                FORK_READ_FAILED,
+                error,
+            )
+        })?
+        else {
             return Ok(None);
         };
         let mut fork = OpenFork {
@@ -677,8 +809,7 @@ impl ForkManager {
         if unreleased.is_empty() {
             return Ok(());
         }
-        let base: Base = serde_json::from_value(fork.state.base.clone())
-            .map_err(|error| ForkError::Transient(format!("the fork's base: {error}")))?;
+        let base = fork.base(None)?;
         let head = head_of(&fork.key, &fork.state.fork_id);
         for admission_id in unreleased {
             let job = ForkReleaseJob {
@@ -828,7 +959,15 @@ impl ForkManager {
                 |record| matches!(record, Record::Attempt(attempt) if served(attempt)),
             )
             .await
-            .map_err(transient("read the head's last request"))?;
+            .map_err(|error| {
+                transient(
+                    head,
+                    None,
+                    "read the head's last request",
+                    "broca could not read the session history needed to create a fork. Try again.",
+                    error,
+                )
+            })?;
         let Some((run_id, step_id)) = tail.iter().find_map(|(_, record)| match record {
             Record::Attempt(attempt) if served(attempt) => {
                 Some((attempt.run_id.clone(), attempt.step_id))
@@ -836,7 +975,8 @@ impl ForkManager {
             _ => None,
         }) else {
             return Err(ForkError::BaseUnavailable(
-                "the head has no served model request".into(),
+                "This session has not sent a request to the model yet. Try again after it does."
+                    .into(),
             ));
         };
         let Rebuilt { request, media } = self.rebuild(&read, &run_id, step_id).await?;
@@ -868,13 +1008,21 @@ impl ForkManager {
             config: request.config,
             route: request.route,
         };
-        let fork_id = mint_fork_id()?;
+        let fork_id = mint_fork_id(head, &base.run_id)?;
         let key = fork_session(head, &fork_id);
         let addr = broca_core::session_addr(&key);
         let lease = self
             .leases
             .acquire(&broca_core::lease_key_for(&key))
-            .map_err(|error| ForkError::Transient(format!("the fork's lease: {error:?}")))?;
+            .map_err(|error| {
+                transient(
+                    &key,
+                    Some(&base.run_id),
+                    "acquire the fork's lease",
+                    FORK_CREATE_FAILED,
+                    error,
+                )
+            })?;
         let session = Session::create(
             self.runtime.class_backend(StorageClass::Ephemeral),
             SessionAddr(addr.clone()),
@@ -883,7 +1031,15 @@ impl ForkManager {
             false,
         )
         .await
-        .map_err(transient("create the fork's session"))?;
+        .map_err(|error| {
+            transient(
+                &key,
+                Some(&base.run_id),
+                "create the fork's session",
+                FORK_CREATE_FAILED,
+                error,
+            )
+        })?;
         let mut prepared = record(&fork_id, ForkEvent::Prepared, self.now_ms());
         prepared.principal = Some(caller.to_owned());
         prepared.base = Some(serde_json::to_value(&base).expect("a fork's base encodes"));
@@ -893,7 +1049,15 @@ impl ForkManager {
         let mut session = session;
         broca_session_loop::writer::Writer::append(&mut session, &records, true)
             .await
-            .map_err(transient("write the fork's prepare"))?;
+            .map_err(|error| {
+                transient(
+                    &key,
+                    Some(&base.run_id),
+                    "write the fork's prepare",
+                    FORK_CREATE_FAILED,
+                    error,
+                )
+            })?;
         drop(session);
         drop(lease);
         Ok(ForkPrepareReply::new(fork_id))
@@ -962,7 +1126,7 @@ impl ForkManager {
                 if ask.question != request.question || ask.effort != hint {
                     return Err(ForkError::AskIdReuse);
                 }
-                return stored_reply(answer);
+                return stored_reply(&fork.key, answer);
             }
         }
         if fork.state.in_flight.is_some() {
@@ -974,12 +1138,13 @@ impl ForkManager {
         if fork.state.ended_at_ms.is_some() {
             return Err(ForkError::ForkEnded);
         }
-        let base: Base = serde_json::from_value(fork.state.base.clone())
-            .map_err(|error| ForkError::Transient(format!("the fork's base: {error}")))?;
-        let read = self
-            .head(head)
-            .await?
-            .ok_or_else(|| ForkError::BaseUnavailable("the head is gone".into()))?;
+        let base = fork.base(None)?;
+        let read = self.head(head).await?.ok_or_else(|| {
+            ForkError::BaseUnavailable(
+                "The session this fork came from is no longer available. Retrying won't help."
+                    .into(),
+            )
+        })?;
         let Rebuilt {
             request: rebuilt,
             media,
@@ -1140,7 +1305,9 @@ impl ForkManager {
             }
             ForkCallOutcome::Refused(refusal) => {
                 let error = match refusal {
-                    ForkCallRefusal::BaseUnavailable(reason) => ForkError::BaseUnavailable(reason),
+                    ForkCallRefusal::BaseUnavailable(reason) => {
+                        base_unavailable(&fork.key, &admission_id, reason)
+                    }
                     ForkCallRefusal::AccountHeld {
                         routing_code,
                         mismatch,
@@ -1151,7 +1318,13 @@ impl ForkManager {
                     ForkCallRefusal::AccountBlocked { routing_code } => {
                         ForkError::AccountBlocked { routing_code }
                     }
-                    ForkCallRefusal::Unsupported(reason) => ForkError::Unsupported(reason),
+                    ForkCallRefusal::Unsupported(reason) => {
+                        tracing::warn!(target: "fork", session = ?fork.key, run_id = %admission_id, error = ?reason, "the executor does not support this fork");
+                        ForkError::Unsupported(
+                            "This session's model does not support this fork. Retrying won't help."
+                                .into(),
+                        )
+                    }
                 };
                 let mut refused = record(&fork_id, ForkEvent::AskRefused, now);
                 refused.ask_id = Some(request.ask_id.clone());
@@ -1209,9 +1382,19 @@ impl ForkManager {
 }
 
 /// A stored answer, replayed as it was given.
-fn stored_reply(answer: &crate::fork_state::StoredAnswer) -> Result<ForkAskReply, ForkError> {
-    let usage: RunUsage = serde_json::from_value(answer.usage.clone())
-        .map_err(|error| ForkError::Transient(format!("a stored answer's usage: {error}")))?;
+fn stored_reply(
+    session: &BindIdentity,
+    answer: &crate::fork_state::StoredAnswer,
+) -> Result<ForkAskReply, ForkError> {
+    let usage: RunUsage = serde_json::from_value(answer.usage.clone()).map_err(|error| {
+        transient(
+            session,
+            None,
+            "decode a stored answer's usage",
+            "broca could not read this fork's saved answer. Retrying won't help.",
+            error,
+        )
+    })?;
     Ok(with_effort(
         ForkAskReply::new(
             answer.answer.clone(),
@@ -1316,16 +1499,22 @@ impl ForkManager {
         published: Option<u64>,
     ) -> Result<(), ForkError> {
         let fork_id = fork.state.fork_id.clone();
-        let facts = attempt_facts(&fork.records, ask_id, attempt)
-            .ok_or_else(|| ForkError::Transient("the fork attempt has no start".into()))?;
+        let run_id = fork_admission_id(&fork_id, ask_id, attempt);
+        let facts = attempt_facts(&fork.records, ask_id, attempt).ok_or_else(|| {
+            transient(
+                &fork.key,
+                Some(&run_id),
+                "bill a fork attempt",
+                "broca could not recover this fork's saved answer. Retrying won't help.",
+                "the fork attempt has no start",
+            )
+        })?;
         if let Some(spend) = &facts.spend {
             let Some(billing) = self.runtime.billing() else {
                 // No usage export to write: the attempt stays owed, as a run's spend does.
                 return Ok(());
             };
-            let base: Base = serde_json::from_value(fork.state.base.clone())
-                .map_err(|error| ForkError::Transient(format!("the fork's base: {error}")))?;
-            let run_id = fork_admission_id(&fork_id, ask_id, attempt);
+            let base = fork.base(Some(&run_id))?;
             let attempt_spend = crate::fork_spend::AttemptSpend {
                 session: &fork.key,
                 run_id: &run_id,
@@ -1339,7 +1528,15 @@ impl ForkManager {
             billing
                 .insert_records(attempt_spend.records(), &run_id)
                 .await
-                .map_err(ForkError::Transient)?;
+                .map_err(|error| {
+                    transient(
+                        &fork.key,
+                        Some(&run_id),
+                        "record a fork attempt's usage",
+                        "broca could not save this fork's usage. Try again.",
+                        error,
+                    )
+                })?;
             if let (Some(seq), Some(events)) = (published, &self.step_events) {
                 let model = base
                     .route

@@ -209,7 +209,7 @@ async fn times<B: SessionBackend>(
             false
         })
         .await
-        .map_err(crate::store_read::read_failed)?;
+        .map_err(|error| crate::store_read::read_failed(&session.head().triple, None, error))?;
     let applied_at_ms = if generation == 0 {
         session
             .operations
@@ -247,7 +247,13 @@ async fn times<B: SessionBackend>(
             if session
                 .entry_by_mid(mid)
                 .await
-                .map_err(crate::store_read::read_failed)?
+                .map_err(|error| {
+                    crate::store_read::read_failed(
+                        &session.head().triple,
+                        Some(&start.run_id),
+                        error,
+                    )
+                })?
                 .is_some()
             {
                 reply_mid = Some(mid.clone());
@@ -264,11 +270,9 @@ async fn times<B: SessionBackend>(
                         .then_some(next.saturating_sub(1))
                 })
                 .unwrap_or(u64::MAX);
-            for (_, record) in session
-                .records_between(seq, end)
-                .await
-                .map_err(crate::store_read::read_failed)?
-            {
+            for (_, record) in session.records_between(seq, end).await.map_err(|error| {
+                crate::store_read::read_failed(&session.head().triple, Some(&attempt.run_id), error)
+            })? {
                 match record {
                     Record::Assistant(message)
                         if message.run_id == attempt.run_id

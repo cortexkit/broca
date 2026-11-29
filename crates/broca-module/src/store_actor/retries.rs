@@ -10,7 +10,7 @@ use broca_session_store::backend::SessionBackend;
 use broca_session_store::idindex::IdKind;
 use broca_session_store::record::Record;
 
-use super::{finished, with_turn_receipt, Keyed, StoreActor};
+use super::{finished, warn_refusal, with_turn_receipt, Keyed, StoreActor, READ_SEND_FAILED};
 use crate::actor::{SendKey, SendOutcome};
 
 /// What a keyed send's retry is compared on.
@@ -165,10 +165,15 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 _ => None,
             }) {
                 Some(reason) => finished(run_id, reason),
-                None => SendOutcome::Error(format!(
-                    "the run {} that a recorded send started has no end, yet a later run started",
-                    run_id.0
-                )),
+                None => {
+                    warn_refusal(
+                        &self.key,
+                        Some(&run_id.0),
+                        "look up an earlier run's result",
+                        "the run has no end, yet a later run started",
+                    );
+                    SendOutcome::Error(READ_SEND_FAILED.into())
+                }
             },
         };
         // An ordered send that started its own run was delivered as that run's turn, so its
@@ -301,7 +306,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 self.recorded_outcome(send.run_id, send_id, true)
                     .await?
                     .unwrap_or_else(|| {
-                        SendOutcome::Error("the recorded steer disappeared from the session".into())
+                        warn_refusal(
+                            &self.key,
+                            Some(&send.run_id.0),
+                            "read an earlier steer",
+                            "the recorded steer disappeared from the session",
+                        );
+                        SendOutcome::Error(READ_SEND_FAILED.into())
                     }),
             ));
         }

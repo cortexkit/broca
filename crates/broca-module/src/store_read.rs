@@ -651,6 +651,9 @@ async fn page_from<B: SessionBackend>(
 ) -> Result<crate::store_reads::PageAnswer, crate::serve::ServeError> {
     use crate::serve::ServeError;
     let head = source.head();
+    let run_id = source.latest().map(|(run, _)| run);
+    let read_failed = |error| read_failed(&head.triple, run_id, error);
+    let refused = |error| refused(&head.triple, run_id, error);
     let served_version = crate::store_exposure::served_history_version(head.history_version);
     if request
         .history_version
@@ -846,31 +849,56 @@ fn empty_page() -> SessionReadPage {
 
 /// A store read that failed. Only a backend failure is worth a retry: anything else is the
 /// session's stored bytes or state being wrong, which reading again won't change.
-pub(crate) fn read_failed(error: SessionError) -> crate::serve::ServeError {
+pub(crate) fn read_failed(
+    session: &broca_session_store::head::SessionTriple,
+    run_id: Option<&str>,
+    error: SessionError,
+) -> crate::serve::ServeError {
+    tracing::warn!(
+        ?session,
+        ?run_id,
+        ?error,
+        "read records from the session store"
+    );
     if crate::store_open::needs_deployment_key(&error) {
         return crate::store_open::stored_key_unavailable().into();
     }
-    let class = match error {
-        SessionError::Backend(_) => broca_protocol::ErrorClass::Transient,
-        _ => broca_protocol::ErrorClass::Permanent,
+    let (class, message) = match error {
+        SessionError::Backend(_) => (
+            broca_protocol::ErrorClass::Transient,
+            "broca could not read this session's history. Try again.",
+        ),
+        _ => (
+            broca_protocol::ErrorClass::Permanent,
+            "broca could not read this session's saved history. Retrying won't help.",
+        ),
     };
-    crate::serve::ServeError::Open(
-        format!("the session could not be read from the new storage: {error:?}"),
-        Some(class),
-    )
+    crate::serve::ServeError::Open(message.into(), Some(class))
 }
 
 /// The serve error for a store read that refused.
-fn refused(error: StoreReadError) -> crate::serve::ServeError {
+fn refused(
+    session: &broca_session_store::head::SessionTriple,
+    run_id: Option<&str>,
+    error: StoreReadError,
+) -> crate::serve::ServeError {
     match error {
-        StoreReadError::Session(error) => read_failed(error),
+        StoreReadError::Session(error) => read_failed(session, run_id, error),
         StoreReadError::Setup(error) if error == crate::store_open::SETUP_KEY_UNAVAILABLE => {
             crate::store_open::stored_key_unavailable().into()
         }
-        other => crate::serve::ServeError::Open(
-            format!("the session's stored facts can't be read: {other:?}"),
-            Some(broca_protocol::ErrorClass::Permanent),
-        ),
+        error => {
+            tracing::warn!(
+                ?session,
+                ?run_id,
+                ?error,
+                "read information stored with the session's messages"
+            );
+            crate::serve::ServeError::Open(
+                "broca could not read this session's saved messages. Retrying won't help.".into(),
+                Some(broca_protocol::ErrorClass::Permanent),
+            )
+        }
     }
 }
 

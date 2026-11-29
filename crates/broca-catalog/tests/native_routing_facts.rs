@@ -38,7 +38,7 @@ fn native_routes_follow_curated_facts_while_recorded_runs_keep_bytes() {
             .err()
             .unwrap()
             .to_string()
-            .contains("missing wire.api"),
+            .contains("using its catalog entry. Retrying won't help."),
         "native routes cannot guess SDK defaults after the hold is removed"
     );
     response.catalog_version += 1;

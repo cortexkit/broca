@@ -1939,7 +1939,7 @@ async fn a_send_whose_start_write_fails_is_never_answered_active() {
     backend.crash_after(Some(0));
     let outcome = send(&commands, "r1", "first").await;
     assert!(
-        matches!(&outcome, SendOutcome::Error(error) if error.contains("crashed")),
+        matches!(&outcome, SendOutcome::Error(error) if error == "broca could not start a run for your message. Retrying won't help."),
         "{outcome:?}"
     );
     drop(commands);

@@ -57,24 +57,12 @@ pub(crate) fn input_transforms(
 /// `abandon` stops the work early with its answer, for a module that is stopping or a sender
 /// that stopped waiting; nothing a provider answered after that is kept.
 pub(crate) async fn transform_input(
-    plan: &HookPlan,
-    plane: &Arc<dyn broca_core::HookPlane>,
-    bind: &broca_protocol::BindIdentity,
-    scope: Option<&broca_protocol::SessionScope>,
+    runtime: HookRuntime<'_>,
+    run_id: Option<&broca_protocol::RunId>,
     delivery: broca_protocol::Delivery,
     mut prepared: PreparedInput,
     abandon: impl std::future::Future<Output = SendOutcome>,
 ) -> Result<PreparedInput, SendOutcome> {
-    let runtime = HookRuntime {
-        scope,
-        plan,
-        plane,
-        bind,
-        // A stop or interrupt aimed at the active run cannot cancel a different send.
-        cancel: None,
-        stop: None,
-        seal: None,
-    };
     let at_ms = prepared.at_ms;
     let original = serde_json::to_value(&prepared.input).expect("message JSON");
     let mut trace = Trace::default();
@@ -108,9 +96,13 @@ pub(crate) async fn transform_input(
         };
         trace = output.trace;
         broca_core::hooks::apply_message_ops(&mut message.content, &output.operations).map_err(
-            |error| SendOutcome::Error(format!("invalid input hook operation: {error:?}")),
+            |error| {
+                tracing::warn!(session = ?runtime.bind, run_id = ?run_id, error = ?error, "could not apply input hook operation");
+                SendOutcome::Error("The input hook returned an operation broca could not apply. Retrying won't help.".into())
+            },
         )?;
-        if let Some((provider, _, _)) = output.refusal {
+        if let Some((provider, error, unavailable)) = output.refusal {
+            tracing::warn!(session = ?runtime.bind, run_id = ?run_id, %provider, ?error, unavailable, "input hook refused the send");
             prepared.refused = Some(provider);
             break;
         }
@@ -125,10 +117,10 @@ pub(crate) async fn transform_input(
 
 /// The error a fresh run ends with when a `pre_user` provider refused its input: the run is
 /// admitted, then ends with this error before any model call.
-pub(crate) fn refusal_error(provider: &str) -> broca_protocol::ProviderError {
+pub(crate) fn refusal_error() -> broca_protocol::ProviderError {
     serde_json::from_value(serde_json::json!({
         "class": "permanent", "provider_code": cortexkit_role_llm_runner::errors::PRE_USER_UNAVAILABLE,
-        "message": format!("pre_user unavailable: {provider}"),
+        "message": crate::serve::INPUT_HOOK_REFUSED,
     }))
     .expect("input refusal error JSON")
 }

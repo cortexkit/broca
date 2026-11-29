@@ -236,7 +236,7 @@ impl Module {
 /// Whether `error` is the open refusing a head as damage: it failed its check in the mode it
 /// names.
 fn refused_as_damage(error: &OpenError) -> bool {
-    matches!(error, OpenError::Open(reason) if reason.contains("Head(Authentication)"))
+    matches!(error, OpenError::Open(reason) if reason == "broca could not verify this session's saved data. Retrying won't help.")
 }
 
 /// A plain session is served while the deployment key hasn't loaded, by the runtime the module

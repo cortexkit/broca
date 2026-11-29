@@ -654,8 +654,13 @@ impl KeptHeads {
 
 /// A head that couldn't be built. Only a backend failure is worth a retry: anything else is the
 /// session's stored bytes or state being wrong, which reading again won't change.
-pub(crate) fn head_failed(error: StoreHeadError) -> crate::serve::ServeError {
+pub(crate) fn head_failed(
+    session: &broca_session_store::head::SessionTriple,
+    run_id: Option<&str>,
+    error: StoreHeadError,
+) -> crate::serve::ServeError {
     use broca_protocol::ErrorClass;
+    tracing::warn!(?session, ?run_id, ?error, "build the session's head");
     if matches!(&error, StoreHeadError::Session(error) | StoreHeadError::Read(crate::store_read::StoreReadError::Session(error))
         if crate::store_open::needs_deployment_key(error))
         || matches!(&error, StoreHeadError::Setup(error) if error == crate::store_open::SETUP_KEY_UNAVAILABLE)
@@ -676,10 +681,12 @@ pub(crate) fn head_failed(error: StoreHeadError) -> crate::serve::ServeError {
             ),
             _ => ErrorClass::Permanent,
         };
-    crate::serve::ServeError::Open(
-        format!("session.head could not be read from the new storage: {error:?}"),
-        Some(class),
-    )
+    let message = if class == ErrorClass::Transient {
+        "broca could not read this session's summary. Try again."
+    } else {
+        "broca could not read this session's saved summary. Retrying won't help."
+    };
+    crate::serve::ServeError::Open(message.into(), Some(class))
 }
 
 /// The plan manifest `start` froze, from the setup parts it names; `None` without a plan.

@@ -54,7 +54,9 @@ pub async fn serve(
         .stored_records(&readers)
         .records_between(1, view.next_seq().saturating_sub(1))
         .await
-        .map_err(crate::store_read::read_failed)?;
+        .map_err(|error| {
+            crate::store_read::read_failed(&view.head().triple, Some(run_id), error)
+        })?;
     if !starts(&records, run_id) {
         return Err(ServeError::UnknownRun(run_id.to_owned()));
     }
@@ -70,7 +72,10 @@ pub async fn serve(
     // The state root's own folder failing to appear is the machine's state (a full disk, a
     // transient I/O failure), not the session's, so a later try may succeed.
     broca_owner_only::create_dir_all(&folder)
-        .map_err(|error| ServeError::Transient(format!("create the dump folder: {error}")))?;
+        .map_err(|error| {
+            tracing::warn!(session = ?key, %run_id, folder = %folder.display(), ?error, "create the dump folder");
+            ServeError::Transient("broca could not save a copy of this run's requests. Try again.".into())
+        })?;
     let mut dumps = Vec::with_capacity(steps.len());
     for (step, recorded_sha256, recorded_len) in steps {
         dumps.push(

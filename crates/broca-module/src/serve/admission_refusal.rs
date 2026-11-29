@@ -40,8 +40,47 @@ pub fn upload_refusal(
     }
     RefusalBody {
         code: error.code.into(),
-        message: error.to_string(),
+        message: upload_message(error),
         detail: Some(detail),
+    }
+}
+
+pub(super) fn upload_message(error: &broca_core::media_uploads::UploadError) -> String {
+    let subject = error.subject.as_str();
+    let digest = subject.len() == 64 && subject.bytes().all(|byte| byte.is_ascii_hexdigit());
+    // Some codes also carry diagnostic prose. Use the ID only in the arms whose subject
+    // comes from the request, or in upload_size_mismatch where begin has no upload ID.
+    let upload_id = !subject.is_empty()
+        && subject.len() <= 128
+        && subject
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-');
+    match error.code {
+        "unknown_media" if digest => format!("This session does not contain the attachment {subject}. Check which attachment you requested and try again."),
+        "unknown_media" => "This session does not contain the requested attachment. Check which attachment you requested and try again.".into(),
+        "unknown_upload" if upload_id => format!("broca could not find the upload {subject}. Check which upload you requested and try again."),
+        "unknown_upload" => "broca could not find the requested upload. Check which upload you requested and try again.".into(),
+        "upload_gone" if upload_id => format!("Upload {subject} is no longer available. Start a new upload and try again."),
+        "upload_gone" => "This upload is no longer available. Start a new upload and try again.".into(),
+        "upload_not_committed" if upload_id => format!("Upload {subject} has not been completed. Finish it before trying again."),
+        "upload_not_committed" => "This upload has not been completed. Finish it before trying again.".into(),
+        "upload_size_mismatch" if upload_id => format!("The amount of data sent for upload {subject} does not match the declared size. Correct it and try again."),
+        "upload_size_mismatch" => "The amount of data uploaded does not match the declared size. Correct it and try again.".into(),
+        "upload_offset_mismatch" if upload_id => format!("The data sent for upload {subject} does not start at the next expected position. Continue from the position broca returned."),
+        "upload_offset_mismatch" => "The uploaded data does not start at the next expected position. Continue from the position broca returned.".into(),
+        "upload_sha256_mismatch" if upload_id => format!("The data for upload {subject} does not match the declared checksum. Correct it and try again."),
+        "upload_chunk_too_large" if upload_id => format!("This piece of upload {subject} is too large. Send smaller pieces and try again."),
+        "upload_staging_full" | "upload_session_full" => "There is not enough room for this upload right now. Try again later.".into(),
+        "upload_store_failed" => "broca could not store this upload. Try again.".into(),
+        "invalid_params" => match error.field {
+            Some("data") if upload_id => format!("The data field for upload {subject} must be valid base64. Correct it and try again."),
+            Some("data") => "The upload's data field must be valid base64. Correct it and try again.".into(),
+            Some("upload_id") if upload_id => format!("The upload_id field names upload {subject}, which has already been completed. Start a new upload to add data."),
+            Some(field @ ("offset" | "length")) if digest => format!("The {field} field for attachment {subject} is invalid. Correct it and try again."),
+            Some(field) => format!("The upload's {field} field is invalid. Correct it and try again."),
+            None => "The upload has invalid settings. Correct them and try again.".into(),
+        },
+        _ => "broca could not accept this upload. Retrying with the same data won't help.".into(),
     }
 }
 
@@ -203,7 +242,7 @@ pub(crate) fn queued_admission_error(error: RunError) -> (ProviderError, Option<
             code: "media_unsupported",
             message,
         },
-        RunError::Transient(message) => ServeError::Transient(message),
+        RunError::Transient(_) => ServeError::Transient(super::RUN_ADMISSION_RETRY.into()),
         RunError::CredentialsUnavailable => ServeError::CredentialsUnavailable,
         RunError::CredentialAmbiguous {
             credential,
@@ -269,6 +308,43 @@ pub(crate) fn queued_admission_error(error: RunError) -> (ProviderError, Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upload_messages_echo_request_identifiers_but_not_storage_errors() {
+        use broca_core::media_uploads::UploadError;
+
+        let id = "missing-upload";
+        let missing = upload_refusal(&UploadError::new("unknown_upload", id), true);
+        assert_eq!(missing.code, "unknown_upload");
+        assert_eq!(missing.detail, Some(json!({"class":"permanent"})));
+        assert_eq!(missing.message, "broca could not find the upload missing-upload. Check which upload you requested and try again.");
+
+        let storage = upload_refusal(
+            &UploadError::new(
+                "upload_store_failed",
+                "/private/refs/secret: permission denied",
+            ),
+            false,
+        );
+        assert_eq!(storage.detail, Some(json!({"class":"transient"})));
+        assert_eq!(
+            storage.message,
+            "broca could not store this upload. Try again."
+        );
+
+        let reservation = upload_refusal(
+            &UploadError::new(
+                "upload_size_mismatch",
+                "upload for private-session exceeds the limit",
+            ),
+            false,
+        );
+        assert_eq!(reservation.message, "The amount of data uploaded does not match the declared size. Correct it and try again.");
+
+        let invalid = upload_refusal(&UploadError::invalid("data", "media-upload"), false);
+        assert_eq!(invalid.detail, Some(json!({"field":"data"})));
+        assert_eq!(invalid.message, "The data field for upload media-upload must be valid base64. Correct it and try again.");
+    }
 
     /// A send continuing a session compacted under the first compaction protocol, which moved
     /// read-only, is refused `not_served_on_new_storage`, permanent, naming that feature, and
@@ -430,7 +506,7 @@ mod tests {
         assert_eq!(transient.provider_code.as_deref(), Some("transient"));
         assert_eq!(
             transient.message,
-            ServeError::Transient("catalog offline".into()).to_string()
+            ServeError::Transient(super::super::RUN_ADMISSION_RETRY.into()).to_string()
         );
     }
 

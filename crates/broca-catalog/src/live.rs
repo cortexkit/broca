@@ -2204,7 +2204,10 @@ pub fn check_service_tier_level(
         wire_ids: mode_wire_ids,
     };
     apply_queued_service_tier(&mut frozen, level, provider_id, catalog_model, modes).map_err(
-        |error| format!("service_tier {level:?} is unsupported for {catalog_model}: {error}"),
+        |error| {
+            tracing::warn!(target: "catalog", model_id = catalog_model, service_tier = ?level, ?error, "could not apply the requested service tier");
+            format!("The {level} service tier is not available for {catalog_model}. Choose a supported tier and try again.")
+        },
     )
 }
 
@@ -2263,15 +2266,17 @@ fn apply_code_assist_variant(
         .cloned()
         .collect();
     if tiers.is_empty() {
+        tracing::warn!(target: "catalog", model_id = catalog_model, variant = requested, error = "missing route.reasoning_wire_ids; the Google Code Assist route has no tiers", "could not apply the requested reasoning variant");
         return Err(ResolutionError::VariantUnsupported(broca_provider::variant::VariantRefusal {
             model: catalog_model.into(), variant: requested.into(), defined,
-            reason: format!("model '{catalog_model}' cannot use variant '{requested}': missing route.reasoning_wire_ids; the Google Code Assist route has no tiers"),
+            reason: format!("{catalog_model} does not have any usable reasoning variants. Omit the requested variant or choose a different model and try again."),
         }));
     }
     let tier = route.tier(&variant.name).ok_or_else(|| {
+        tracing::warn!(target: "catalog", model_id = catalog_model, variant = requested, ?tiers, error = "route.reasoning_wire_ids does not contain the requested tier", "could not apply the requested reasoning variant");
         ResolutionError::VariantUnsupported(broca_provider::variant::VariantRefusal {
             model: catalog_model.into(), variant: requested.into(), defined,
-            reason: format!("model '{catalog_model}' cannot use variant '{requested}': route.reasoning_wire_ids has no tier '{requested}'; available tiers are [{}]", tiers.join(", ")),
+            reason: format!("{catalog_model} cannot use reasoning variant {requested}. Choose one of these variants and try again: {}.", tiers.join(", ")),
         })
     })?;
     frozen.wire_model_id = tier;
@@ -4037,7 +4042,7 @@ mod tests {
         assert!(catalog
             .code_assist_route("google", "antigravity-gemini-3.8-flash", Some("minimal"))
             .unwrap_err()
-            .contains("no tier 'minimal'"));
+            .contains("Choose a supported model or variant and try again."));
     }
 
     #[test]

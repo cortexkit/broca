@@ -68,7 +68,12 @@ fn facts_drive_admission_and_recorded_bytes_survive_refresh() {
         .err()
         .expect("withheld endpoint refuses");
     assert!(error.to_string().contains("opencode-go/minimax-m2.7"));
-    assert!(error.to_string().contains("missing wire.api"), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("using its catalog entry. Retrying won't help."),
+        "{error}"
+    );
     let meta = resolve(
         "meta/muse-wonder-full-1.0",
         &ResolveOptions {

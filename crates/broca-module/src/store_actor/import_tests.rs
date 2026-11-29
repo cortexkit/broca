@@ -2311,20 +2311,17 @@ async fn an_installed_view_naming_what_the_import_never_had_is_refused_by_name()
     let source = Source::of("unknown-view", exchanges(), None);
     let (commands, served) = serve(create(backend).await.unwrap());
     imported(ask(&commands, source.import(source.params("imp-1"))).await);
-    for (op, named) in [
-        (
-            EditOp::Drop {
-                mid: "msg_never".into(),
-                part: None,
-            },
-            "msg_never",
-        ),
-        (drop_part("msg_a1", "9"), "\"9\""),
+    for op in [
+        EditOp::Drop {
+            mid: "msg_never".into(),
+            part: None,
+        },
+        drop_part("msg_a1", "9"),
     ] {
         match ask(&commands, install_view(&view_of(1, vec![(1, op)]))).await {
             StoreOutcome::Refused(refusal) => {
                 assert_eq!(refusal.code, "invalid_params");
-                assert!(refusal.message.contains(named), "{}", refusal.message);
+                assert_eq!(refusal.message, "The update names messages or attachments that do not match the imported conversation. Correct it and try again.");
             }
             other => panic!("installed: {other:?}"),
         }
@@ -3174,7 +3171,7 @@ async fn an_imported_runs_result_serves_the_last_imported_reply() {
         .await
         .unwrap_err();
     assert!(
-        refused.contains("the completed run has no assistant message"),
+        refused.contains("This run finished without a reply. Retrying won't help."),
         "{refused}"
     );
 }

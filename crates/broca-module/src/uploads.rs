@@ -38,11 +38,22 @@ pub(crate) async fn upload(
     let store = registry.upload_store().ok_or_else(|| {
         ServeError::Upload(UploadError::new("upload_store_failed", &session.session))
     })?;
-    let session = session.clone();
+    let upload_session = session.clone();
     let method = method.to_owned();
-    tokio::task::spawn_blocking(move || apply(store, &session, &method, params))
+    tokio::task::spawn_blocking(move || apply(store, &upload_session, &method, params))
         .await
-        .map_err(|error| ServeError::Open(format!("upload worker failed: {error}"), None))?
+        .map_err(|error| {
+            tracing::warn!(?session, ?error, "upload worker failed");
+            ServeError::Open(
+                "broca could not finish handling the upload. Try again.".into(),
+                None,
+            )
+        })?
+        .inspect_err(|error| {
+            if matches!(error, ServeError::Upload(_)) {
+                tracing::warn!(?session, ?error, "refused an upload request");
+            }
+        })
 }
 
 fn apply(
@@ -53,7 +64,14 @@ fn apply(
 ) -> Result<serde_json::Value, ServeError> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|error| ServeError::Open(error.to_string(), None))?
+        .map_err(|error| {
+            tracing::warn!(?session, ?error, "read the clock for an upload");
+            ServeError::Open(
+                "broca could not process the upload. Try again. If it keeps failing, broca's log has the cause."
+                    .into(),
+                None,
+            )
+        })?
         .as_secs();
     let result = match method {
         "session.upload_begin" => {
@@ -98,7 +116,13 @@ fn apply(
             })
         }
     };
-    result.map_err(|error| ServeError::Open(error.to_string(), None))
+    result.map_err(|error| {
+        tracing::warn!(?session, ?error, "encode an upload reply");
+        ServeError::Open(
+            "broca could not return the upload result. Retrying won't help.".into(),
+            None,
+        )
+    })
 }
 
 fn decode<T: DeserializeOwned>(params: serde_json::Value) -> Result<T, ServeError> {
@@ -158,7 +182,11 @@ async fn store_media_read(
         .check(media.reference.byte_size)
         .map_err(|field| ServeError::Upload(UploadError::invalid(field, &request.sha256)))?;
     let bytes = media.bytes.map_err(|error| {
-        ServeError::Open(format!("read media {}: {error}", request.sha256), None)
+        tracing::warn!(?session, digest = %request.sha256, ?error, "read stored media");
+        ServeError::Open(
+            format!("broca could not read the attachment {}. Try again. If it keeps failing, broca's log has the cause.", request.sha256),
+            None,
+        )
     })?;
     media_reply(request, media.reference, &bytes)
 }

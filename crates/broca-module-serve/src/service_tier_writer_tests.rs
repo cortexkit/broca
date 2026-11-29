@@ -986,7 +986,7 @@ async fn service_tier_writer_admits_maps_refuses_and_describes_through_serve() {
             value["detail"],
             serde_json::json!({"field":"service_tier","reason":"unsupported_tier"})
         );
-        assert!(value["message"].as_str().unwrap().contains(tier));
+        assert_eq!(value["message"], "Choose a service tier of standard, fast, or ultrafast and try again.");
         if tier == "future-tier" {
             tier_sample("unsupported-level.json", &refusal.body);
         }

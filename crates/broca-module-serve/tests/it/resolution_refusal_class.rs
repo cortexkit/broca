@@ -444,10 +444,9 @@ fn cases() -> Vec<Case> {
                 "google/antigravity-gemini-3.8-flash",
                 "minimal",
                 &["minimal", "low", "high"],
-                "model 'google/antigravity-gemini-3.8-flash' cannot use variant 'minimal': \
-                 route.reasoning_wire_ids has no tier 'minimal'; available tiers are [low, high]",
+                "google/antigravity-gemini-3.8-flash cannot use reasoning variant minimal. Choose one of these variants and try again: low, high.",
             ),
-            body: r#"{"code":"variant_unsupported","message":"open failed: run resolution failed: model 'google/antigravity-gemini-3.8-flash' cannot use variant 'minimal': route.reasoning_wire_ids has no tier 'minimal'; available tiers are [low, high]","detail":{"class":"permanent","defined":["minimal","low","high"],"model":"google/antigravity-gemini-3.8-flash","variant":"minimal"}}"#,
+            body: r#"{"code":"variant_unsupported","message":"open failed: run resolution failed: google/antigravity-gemini-3.8-flash cannot use reasoning variant minimal. Choose one of these variants and try again: low, high.","detail":{"class":"permanent","defined":["minimal","low","high"],"model":"google/antigravity-gemini-3.8-flash","variant":"minimal"}}"#,
         },
         // broca-catalog live.rs, resolve_provider: no served row for the model.
         Case {
@@ -480,16 +479,16 @@ fn cases() -> Vec<Case> {
         // broca-catalog runtime.rs, resolve_route: the row names no endpoint.
         Case {
             name: "route_no_endpoint",
-            error: config("catalog model 'acme/model-1': missing wire.api"),
-            body: r#"{"code":"open_failed","message":"open failed: run resolution failed: catalog model 'acme/model-1': missing wire.api","detail":{"class":"permanent"}}"#,
+            error: config("broca cannot reach acme/model-1 using its catalog entry. Retrying won't help."),
+            body: r#"{"code":"open_failed","message":"open failed: run resolution failed: broca cannot reach acme/model-1 using its catalog entry. Retrying won't help.","detail":{"class":"permanent"}}"#,
         },
         // broca-catalog runtime.rs, resolve_route: the row's wire family is unknown.
         Case {
             name: "route_unknown_wire_family",
             error: config(
-                "catalog model 'acme/model-1': unsupported wire.npm '@acme/sdk' / wire.shape None",
+                "broca cannot reach acme/model-1 using its catalog entry. Retrying won't help.",
             ),
-            body: r#"{"code":"open_failed","message":"open failed: run resolution failed: catalog model 'acme/model-1': unsupported wire.npm '@acme/sdk' / wire.shape None","detail":{"class":"permanent"}}"#,
+            body: r#"{"code":"open_failed","message":"open failed: run resolution failed: broca cannot reach acme/model-1 using its catalog entry. Retrying won't help.","detail":{"class":"permanent"}}"#,
         },
         Case {
             name: "provider_url_unresolved",
@@ -517,13 +516,13 @@ fn cases() -> Vec<Case> {
                  last-known-good catalog is configured"
                     .into(),
             ),
-            body: r#"{"code":"transient","message":"transient admission failure: model catalog unavailable: no in-memory fusiform catalog and no last-known-good catalog is configured","detail":{"class":"transient"}}"#,
+            body: r#"{"code":"transient","message":"transient admission failure: broca could not start a run for your message right now. Try again.","detail":{"class":"transient"}}"#,
         },
         // broca-module-serve main.rs, auth decision: a credential lookup that may succeed later.
         Case {
             name: "credential_lookup_unavailable",
             error: RunError::Transient("vault credential lookup timed out".into()),
-            body: r#"{"code":"transient","message":"transient admission failure: vault credential lookup timed out","detail":{"class":"transient"}}"#,
+            body: r#"{"code":"transient","message":"transient admission failure: broca could not start a run for your message right now. Try again.","detail":{"class":"transient"}}"#,
         },
         // broca-module-serve main.rs, account selection: the vault listing has not loaded.
         Case {
@@ -550,6 +549,14 @@ async fn each_resolution_refusal_has_one_body_on_every_path() {
             for (plan_name, plan) in [("plain", false), ("plan", true)] {
                 let session = format!("{}-{plan_name}", case.name);
                 let body = rig.refused_body(&session, case.error.clone(), plan).await;
+                if case.name == "catalog_not_loaded" {
+                    let error: Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(error["code"], "transient");
+                    assert_eq!(error["detail"]["class"], "transient");
+                    let message = error["message"].as_str().unwrap();
+                    assert!(!message.contains(['(', '{']) && !message.contains("::"));
+                    assert!(!message.contains("in-memory fusiform catalog"));
+                }
                 if let Some(samples) = &samples {
                     std::fs::write(
                         samples.join(format!("{}.{storage}.{plan_name}.json", case.name)),

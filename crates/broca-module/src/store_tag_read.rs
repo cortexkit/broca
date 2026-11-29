@@ -45,7 +45,9 @@ pub async fn resolve<B: SessionBackend>(
     let present = session
         .entries_by_mid(std::slice::from_ref(&call_mid))
         .await
-        .map_err(crate::store_read::read_failed)?;
+        .map_err(|error| {
+            crate::store_read::read_failed(&session.head().triple, Some(&intent.run_id), error)
+        })?;
     if present.is_empty() {
         return Err(refused(
             UNKNOWN_CALL,
@@ -68,7 +70,7 @@ pub async fn resolve<B: SessionBackend>(
     if let Some(receipt) = session
         .import_receipt()
         .await
-        .map_err(crate::store_read::read_failed)?
+        .map_err(|error| crate::store_read::read_failed(&session.head().triple, None, error))?
     {
         if resolved.ordinal <= receipt.imported_messages {
             return Err(refused(
@@ -89,7 +91,7 @@ async fn intent_of<B: SessionBackend>(
     session
         .find_id(IdKind::CallKey, call_key)
         .await
-        .map_err(crate::store_read::read_failed)?
+        .map_err(|error| crate::store_read::read_failed(&session.head().triple, None, error))?
         .into_iter()
         .find_map(|(seq, record)| match record {
             Record::ToolIntent(intent) => Some((seq, intent)),
@@ -109,14 +111,18 @@ async fn request_of<B: SessionBackend>(
     let run_start = session
         .find_id(IdKind::RunId, &intent.run_id)
         .await
-        .map_err(crate::store_read::read_failed)?
+        .map_err(|error| {
+            crate::store_read::read_failed(&session.head().triple, Some(&intent.run_id), error)
+        })?
         .into_iter()
         .find_map(|(seq, record)| matches!(record, Record::RunStart(_)).then_some(seq))
         .ok_or_else(|| damaged(format!("run {} has no start", intent.run_id)))?;
     let records = session
         .records_between(run_start, intent_seq)
         .await
-        .map_err(crate::store_read::read_failed)?;
+        .map_err(|error| {
+            crate::store_read::read_failed(&session.head().triple, Some(&intent.run_id), error)
+        })?;
     let mut records = records.into_iter().rev().map(|(_, record)| record);
     let batch = records
         .by_ref()
@@ -152,7 +158,7 @@ async fn part_numbered<B: SessionBackend>(
 ) -> Result<Option<Resolved>, ServeError> {
     let entries = crate::store_read::served_compaction_entries_by_tag(session, &[tag])
         .await
-        .map_err(crate::store_read::read_failed)?;
+        .map_err(|error| crate::store_read::read_failed(&session.head().triple, None, error))?;
     for stored in &entries {
         let entry = broca_session_loop::entries::project(stored).map_err(damaged)?;
         let Some(part) = entry.parts.iter().find(|part| part.tag == Some(tag)) else {

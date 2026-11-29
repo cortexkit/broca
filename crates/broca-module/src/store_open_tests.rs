@@ -1401,7 +1401,7 @@ async fn a_head_in_two_roots_is_refused_by_name() {
     }
     let named = |error: String| {
         assert!(
-            error.contains(broca_records::session_storage::SESSION_IN_TWO_CLASSES),
+            error.contains("conflicting copies of this session"),
             "not refused by name: {error}"
         );
     };

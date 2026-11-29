@@ -1519,6 +1519,11 @@ pub enum StoppingAt {
     Open,
 }
 
+pub(crate) const RUN_ADMISSION_RETRY: &str =
+    "broca could not start a run for your message right now. Try again.";
+pub(crate) const INPUT_HOOK_REFUSED: &str =
+    "An input hook did not accept your message. Retrying won't help until the hook is available.";
+
 /// An error from the serve surface (distinct from a successful per-request outcome). Opening
 /// failures describe lease or store problems; `SendIdReuse` is a typed request rejection.
 #[derive(Debug, Clone)]
@@ -1694,7 +1699,7 @@ impl std::fmt::Display for ServeError {
         match self {
             ServeError::CredentialsUnavailable => write!(f, "the vault credential listing has not loaded yet"),
             ServeError::CredentialAmbiguous { credential, candidate_ids } => write!(f, "credential {credential} is ambiguous: {}", candidate_ids.join(", ")),
-            Self::Upload(error) => error.fmt(f),
+            Self::Upload(error) => f.write_str(&admission_refusal::upload_message(error)),
             Self::MediaTooLarge(_) => f.write_str("committed image exceeds a reported image limit"),
             ServeError::UnknownSend => write!(f, "send_id is not recorded for this caller"),
             ServeError::SessionMoving { cut_id } => write!(f, "session is moving under cut {cut_id}"),
@@ -1764,7 +1769,7 @@ impl std::fmt::Display for ServeError {
                 refusal.reason.as_str()
             ),
             ServeError::PlanRefused(refusal) => f.write_str(&refusal.message()),
-            ServeError::PreUserUnavailable { provider } => write!(f, "pre_user_unavailable: {provider}"),
+            ServeError::PreUserUnavailable { .. } => f.write_str(INPUT_HOOK_REFUSED),
             ServeError::InvalidParams { message, .. } => f.write_str(message),
             ServeError::HistoryRewriting => f.write_str("history is being rewritten; retry after its writer finishes recovery"),
             ServeError::HistoryChanged => f.write_str("the session's history changed; read its newest page"),
@@ -2337,7 +2342,7 @@ pub trait ServeHandler: Send + Sync {
         crate::fork_answer::ForkError,
     > {
         Err(crate::fork_answer::ForkError::Unsupported(
-            "this runner serves no fork".into(),
+            "This runner does not support forks. Retrying won't help.".into(),
         ))
     }
 
@@ -2350,7 +2355,7 @@ pub trait ServeHandler: Send + Sync {
     ) -> Result<cortexkit_role_llm_runner::fork_answer::ForkAskReply, crate::fork_answer::ForkError>
     {
         Err(crate::fork_answer::ForkError::Unsupported(
-            "this runner serves no fork".into(),
+            "This runner does not support forks. Retrying won't help.".into(),
         ))
     }
 
@@ -2363,7 +2368,7 @@ pub trait ServeHandler: Send + Sync {
     ) -> Result<cortexkit_role_llm_runner::fork_answer::ForkEndReply, crate::fork_answer::ForkError>
     {
         Err(crate::fork_answer::ForkError::Unsupported(
-            "this runner serves no fork".into(),
+            "This runner does not support forks. Retrying won't help.".into(),
         ))
     }
 

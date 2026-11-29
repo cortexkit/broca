@@ -64,7 +64,7 @@ fn served_apis_freeze_to_equivalent_full_request_urls() {
                     snapshot
                         .resolve_route(provider, model)
                         .unwrap_err()
-                        .contains("missing wire.api"),
+                        .contains("using its catalog entry. Retrying won't help."),
                     "{identity}"
                 );
                 refused += 1;

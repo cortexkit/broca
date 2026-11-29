@@ -172,10 +172,9 @@ async fn a_fork_refuses_when_the_base_needs_a_missing_media_object() {
     remove_media(&head);
     let error = prepare(&head).await.unwrap_err();
     assert_eq!(error.code(), "fork_base_unavailable");
-    assert!(
-        error.message().contains("media_object_missing"),
-        "{}",
-        error.message()
+    assert_eq!(
+        error.message(),
+        "broca could not recover the earlier request needed for this fork. Retrying won't help."
     );
     assert!(fork_sent.lock().unwrap().is_empty());
 }

@@ -119,13 +119,18 @@ impl OwnershipChecks {
 }
 
 impl AuthorizationFacts {
-    pub(crate) fn reply(&self, request: &StoreReadRequest) -> Option<StoreReadReply> {
+    pub(crate) fn reply(
+        &self,
+        session: &str,
+        request: &StoreReadRequest,
+    ) -> Option<StoreReadReply> {
         match request {
             StoreReadRequest::AuthorizationChecks => Some(StoreReadReply::AuthorizationChecks(Ok(
                 Box::new(self.ownership.as_ref()?.clone()),
             ))),
             StoreReadRequest::AuthorizationRead(access) => {
-                let decision = reader_admission::decide(self.read_policy.as_ref()?, access, None)?;
+                let decision =
+                    reader_admission::decide(session, self.read_policy.as_ref()?, access, None)?;
                 Some(StoreReadReply::AuthorizationRead(decision))
             }
             _ => None,

@@ -2907,15 +2907,16 @@ where
                         .await;
                         return;
                     }
-                    if let Delivery::Error(message) = &delivery {
+                    if let Delivery::Error(error) = &delivery {
                         // A replay failure is a typed stream terminal, not an empty successful stream.
                         // `Error` is already terminal in the existing subc vocabulary, so do not append
                         // a clean `StreamEnd` that could overwrite its meaning for a client.
+                        tracing::warn!(?session, ?error, "replay the session's subscription history");
                         let _ = send_subscribe_error_body(
                             &writer,
                             (ver, channel, epoch, corr),
                             next_seq,
-                            ErrorBody::new("subscribe_replay_failed", message),
+                            ErrorBody::new("subscribe_replay_failed", "broca could not read the session's recent history. Reconnect. If it keeps failing, broca's log has the cause."),
                         )
                         .await;
                         return;
@@ -2931,16 +2932,18 @@ where
                         } {
                             Ok(identity) => message_identity = Some(identity),
                             Err(error) => {
+                                tracing::warn!(?session, ?error, "read the session's message identity for a subscription");
                                 let _ = send_subscribe_error_body(&writer, (ver, channel, epoch, corr), next_seq,
-                                    ErrorBody::new("subscribe_replay_failed", error.to_string())).await;
+                                    ErrorBody::new("subscribe_replay_failed", "broca could not read the session's recent history. Reconnect. If it keeps failing, broca's log has the cause.")).await;
                                 return;
                             }
                         }
                     }
                     if let Some((mode3, lineage)) = &message_identity {
                         if let Err(error) = public_delivery_mids(&mut delivery, *mode3, lineage.as_deref()) {
+                            tracing::warn!(?session, ?error, "project stored message ids for a subscription");
                             let _ = send_subscribe_error_body(&writer, (ver, channel, epoch, corr), next_seq,
-                                ErrorBody::new("subscribe_replay_failed", error)).await;
+                                ErrorBody::new("subscribe_replay_failed", "broca could not read the session's saved messages. Reconnecting won't help.")).await;
                             return;
                         }
                     }

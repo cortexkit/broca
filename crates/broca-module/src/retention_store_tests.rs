@@ -502,7 +502,7 @@ async fn session_read_racing_committed_retention_deletion_is_unknown_session() {
 async fn session_read_with_a_live_head_preserves_a_log_open_failure() {
     let read = read_across_log_removal(false).await;
     assert!(
-        matches!(&read, Err(crate::serve::ServeError::Open(reason, None)) if reason.contains("NoSuchLog")),
+        matches!(&read, Err(crate::serve::ServeError::Open(reason, None)) if reason == "broca could not read this session. Try again. If it keeps failing, broca's log has the cause."),
         "{read:?}"
     );
 }
