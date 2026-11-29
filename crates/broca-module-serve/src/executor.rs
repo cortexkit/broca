@@ -1464,6 +1464,9 @@ impl<'a> AccountMoves<'a> {
                 tracing::warn!(
                     target: "accounts",
                     run_id = wall.run_id,
+                    session = %self.req.session.session,
+                    credential_id = wall.credential_id,
+                    head_turn = wall.head_turn,
                     ?outcome,
                     limit_window = wall.limit_window,
                     "routing gave no answer to the run's account-continuation request"
@@ -1479,6 +1482,9 @@ impl<'a> AccountMoves<'a> {
                 tracing::info!(
                     target: "accounts",
                     run_id = wall.run_id,
+                    session = %self.req.session.session,
+                    credential_id = wall.credential_id,
+                    head_turn = wall.head_turn,
                     routing_code = %hold.routing_code,
                     until_ms = ?hold.until_ms,
                     limit_window = wall.limit_window,
@@ -1494,6 +1500,9 @@ impl<'a> AccountMoves<'a> {
                 tracing::warn!(
                     target: "accounts",
                     run_id = wall.run_id,
+                    session = %self.req.session.session,
+                    credential_id = wall.credential_id,
+                    head_turn = wall.head_turn,
                     routing_code = %refusal.routing_code,
                     limit_window = wall.limit_window,
                     "routing refused the run's account-continuation request"
