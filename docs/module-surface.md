@@ -1829,8 +1829,9 @@ keep their existing behavior and omit this diagnostic.
   before a model response record; `streaming` once records arrive; `running_tools` while tools
   execute or are held; `waiting` when the run's `reason` and `deadline_ms` describe a bounded
   context or compaction wait. Broca also uses `preparing` for setup and handoffs with no request
-  in flight, and `retrying` during retry backoff. No model deadlines apply in these four
-  non-model phases.
+  in flight, and `retrying` during retry backoff, including waits for a connection that could
+  not be established before sending a model request. Model deadlines apply only in
+  `awaiting_response` and `streaming`.
   `last_event_at_ms` is the latest complete model response record on this attempt, including
   keepalives, and is absent until the first record. `idle_deadline_ms` and `content_deadline_ms`
   are the transport's live deadlines in `awaiting_response` and `streaming`. The idle limit is

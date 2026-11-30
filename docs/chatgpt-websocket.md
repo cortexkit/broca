@@ -134,6 +134,16 @@ broca bounds connect failures (see **Counts**). Codex runs both families through
 Every other family keeps broca's schedule (six sends, 2 s doubling backoff, `Retry-After`
 capped at 120 s, 240 s waiting budget).
 
+Both schedules make an exception when no connection could be made and no model request was
+written. The step retries for up to 30 minutes from the first such failure, with jittered
+backoff capped at 60 seconds. The retries do not spend the ordinary send or waiting budgets.
+If the cutoff arrives without a connection, the step ends with transient `connection_failed`;
+no new attempt starts at or after the cutoff. A failed WebSocket upgrade followed by an HTTPS
+connect failure qualifies, since the upgrade carries no model input. A failed request that may
+have written its body or sent its WebSocket request frame does not qualify.
+The usual cancellation, receiver closure and shutdown seal stop the wait. An accepting drain
+does not stop an active step on its own.
+
 - **Server retry time.** Only the `Retry-After` header (whole seconds or an HTTP date) counts,
   read from an HTTPS answer, a refused upgrade, or the `headers` of a wrapped socket error frame
   (nested `error.headers` first, then the top-level `headers`). `retry-after-ms` is not read. A
@@ -152,16 +162,15 @@ capped at 120 s, 240 s waiting budget).
 - **Waiting.** A server time is waited out in full, never capped, and never cut short. There is
   no total waiting budget. If the caller's step deadline comes first, the step ends at once with
   `retry_after_exceeds_deadline`, and the error keeps the server's last retry time.
-- **Counts.** An HTTPS send first gets Codex's request-layer retries: a connect failure, header
-  timeout, failure before a status, or 5xx answer is re-sent up to 4 times, waiting for the
+- **Counts.** An HTTPS send first gets Codex's request-layer retries: a connect-tagged failure
+  that may have written a model request, header timeout, failure before a status, or 5xx
+  answer is re-sent up to 4 times, waiting for the
   server's time or 200 ms doubling (jittered the same way). A 429 skips that layer. After that,
-  up to 5 stream retries follow. Each one starts a fresh request layer. A connect failure waits
-  5 s, doubling to 60 s with no jitter, ignores any server time, and doesn't count against the 5
-  stream retries. Unlike Codex, which retries a connect failure without limit for a person
-  watching, broca ends the step after the sixth failed connect in it, counted across both layers
-  and across the HTTPS fallback, with a transient `connection_failed` error. A headless caller
-  can then retry or reroute rather than wait out an outage. From the first failed connect, the
-  step ends in under 5 minutes.
+  up to 5 stream retries follow. Each one starts a fresh request layer. A connect-tagged failure
+  that reaches the stream layer waits 5 s, doubling to 60 s with no jitter, and does not spend a
+  stream retry. Broca limits these ordinary connect-tagged failures to six across both layers
+  and the HTTPS fallback. A verified unsent failure instead enters the network wait above,
+  starting with a jittered 5 s delay (2 s on non-Responses routes).
 - **Fallback.** When the 5 stream retries are spent on the socket, the run switches to HTTPS
   for the rest of the run. It waits out the server's time if one was given, and starts a fresh
   count of 5 retries. A step already on HTTPS is not switched again, so the next exhausted

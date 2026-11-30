@@ -15,7 +15,7 @@ use crate::transport::{
 
 pub(crate) const MAX_ATTEMPTS: usize = 6;
 pub(crate) const RETRY_WALL_BUDGET: Duration = Duration::from_secs(240);
-const BASE_RETRY_DELAY: Duration = Duration::from_secs(2);
+pub(crate) const BASE_RETRY_DELAY: Duration = Duration::from_secs(2);
 const MAX_BACKOFF_DELAY: Duration = Duration::from_secs(30);
 pub(crate) const BACKOFF_JITTER: f64 = 0.2;
 pub(crate) const MAX_RETRY_AFTER_DELAY: Duration = Duration::from_secs(120);
@@ -40,8 +40,9 @@ pub(crate) struct AttemptInputs<J, D> {
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AttemptState {
-    /// Zero-based index of the attempt whose failure is being decided.
+    /// Zero-based index in the ordinary retry schedule.
     attempt_index: usize,
+    network_retries: usize,
     refreshes: usize,
     rejection_recovered: bool,
     decode_retries: usize,
@@ -60,11 +61,16 @@ impl AttemptState {
 
     /// Success returns the current index, including a rejected-token re-send.
     pub(crate) fn retries_used(&self) -> u32 {
-        self.attempt_index as u32
+        self.attempt_index() as u32
     }
 
     pub(crate) fn attempt_index(&self) -> usize {
-        self.attempt_index
+        self.attempt_index + self.network_retries
+    }
+
+    /// Reserve the next ordinal without spending an ordinary attempt or wait.
+    pub(crate) fn note_network_retry(&mut self) {
+        self.network_retries += 1;
     }
 
     fn end(&self, reason: EndReason) -> AttemptDecision {

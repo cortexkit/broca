@@ -10535,13 +10535,6 @@
       "case": "Case { seed: None, policy: CodexHttps, attempts: [Attempt { kind: Connect, elapsed: 0ns, server: None, jitter: 100 }], deadline: None, refresh: None, refresh_elapsed: 0ns, pre_changed_at: None, cancel_before: false, gzip: false }",
       "events": [
         {
-          "send": {
-            "index": 1,
-            "ordinal": 7,
-            "websocket": false
-          }
-        },
-        {
           "attempt": {
             "ordinal": 7,
             "outcome": "connect_failed"
@@ -10550,107 +10543,71 @@
         {
           "decision": {
             "action": "retrying",
-            "reason": "request_retry"
-          }
-        },
-        {
-          "wait_ns": 200000000
-        },
-        "escape_client",
-        {
-          "send": {
-            "index": 1,
-            "ordinal": 8,
-            "websocket": false
-          }
-        },
-        {
-          "attempt": {
-            "ordinal": 8,
-            "outcome": "connect_failed"
-          }
-        },
-        {
-          "decision": {
-            "action": "retrying",
-            "reason": "request_retry"
-          }
-        },
-        {
-          "wait_ns": 400000000
-        },
-        {
-          "send": {
-            "index": 1,
-            "ordinal": 9,
-            "websocket": false
-          }
-        },
-        {
-          "attempt": {
-            "ordinal": 9,
-            "outcome": "connect_failed"
-          }
-        },
-        {
-          "decision": {
-            "action": "retrying",
-            "reason": "request_retry"
-          }
-        },
-        {
-          "wait_ns": 800000000
-        },
-        {
-          "send": {
-            "index": 1,
-            "ordinal": 10,
-            "websocket": false
-          }
-        },
-        {
-          "attempt": {
-            "ordinal": 10,
-            "outcome": "connect_failed"
-          }
-        },
-        {
-          "decision": {
-            "action": "retrying",
-            "reason": "request_retry"
-          }
-        },
-        {
-          "wait_ns": 1600000000
-        },
-        {
-          "send": {
-            "index": 1,
-            "ordinal": 11,
-            "websocket": false
-          }
-        },
-        {
-          "attempt": {
-            "ordinal": 11,
-            "outcome": "connect_failed"
-          }
-        },
-        {
-          "decision": {
-            "action": "retrying",
-            "reason": "connection_failed"
+            "reason": "network_wait"
           }
         },
         {
           "wait_ns": 5000000000
         },
         {
-          "send": {
-            "index": 1,
-            "ordinal": 12,
-            "websocket": false
+          "attempt": {
+            "ordinal": 8,
+            "outcome": "connect_failed"
           }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 10000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 9,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 20000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 10,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 40000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 11,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
         },
         {
           "attempt": {
@@ -10660,15 +10617,429 @@
         },
         {
           "decision": {
-            "action": "attempts_exhausted",
-            "reason": "connection_attempt_limit"
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 13,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 14,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 15,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 16,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 17,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 18,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 19,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 20,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 21,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 22,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 23,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 24,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 25,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 26,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 27,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 28,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 29,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 30,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 31,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 32,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 33,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 34,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 35,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 36,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 37,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 38,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 39,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 45000000000
+        },
+        {
+          "decision": {
+            "action": "wall_exhausted",
+            "reason": "network_wait_expired"
           }
         },
         {
           "end": {
             "failed": true,
             "quiet": false,
-            "retries_used": 5
+            "retries_used": 32
           }
         }
       ]
@@ -14702,13 +15073,6 @@
       "case": "Case { seed: None, policy: Generic, attempts: [Attempt { kind: Connect, elapsed: 0ns, server: None, jitter: 100 }], deadline: None, refresh: None, refresh_elapsed: 0ns, pre_changed_at: None, cancel_before: false, gzip: false }",
       "events": [
         {
-          "send": {
-            "index": 1,
-            "ordinal": 7,
-            "websocket": false
-          }
-        },
-        {
           "attempt": {
             "ordinal": 7,
             "outcome": "connect_failed"
@@ -14717,20 +15081,12 @@
         {
           "decision": {
             "action": "retrying",
-            "reason": "transient_failure"
+            "reason": "network_wait"
           }
         },
         {
           "wait_ns": 2000000000
         },
-        "escape_client",
-        {
-          "send": {
-            "index": 1,
-            "ordinal": 8,
-            "websocket": false
-          }
-        },
         {
           "attempt": {
             "ordinal": 8,
@@ -14740,20 +15096,13 @@
         {
           "decision": {
             "action": "retrying",
-            "reason": "transient_failure"
+            "reason": "network_wait"
           }
         },
         {
           "wait_ns": 4000000000
         },
         {
-          "send": {
-            "index": 1,
-            "ordinal": 9,
-            "websocket": false
-          }
-        },
-        {
           "attempt": {
             "ordinal": 9,
             "outcome": "connect_failed"
@@ -14762,20 +15111,13 @@
         {
           "decision": {
             "action": "retrying",
-            "reason": "transient_failure"
+            "reason": "network_wait"
           }
         },
         {
           "wait_ns": 8000000000
         },
         {
-          "send": {
-            "index": 1,
-            "ordinal": 10,
-            "websocket": false
-          }
-        },
-        {
           "attempt": {
             "ordinal": 10,
             "outcome": "connect_failed"
@@ -14784,20 +15126,13 @@
         {
           "decision": {
             "action": "retrying",
-            "reason": "transient_failure"
+            "reason": "network_wait"
           }
         },
         {
           "wait_ns": 16000000000
         },
         {
-          "send": {
-            "index": 1,
-            "ordinal": 11,
-            "websocket": false
-          }
-        },
-        {
           "attempt": {
             "ordinal": 11,
             "outcome": "connect_failed"
@@ -14806,18 +15141,11 @@
         {
           "decision": {
             "action": "retrying",
-            "reason": "transient_failure"
+            "reason": "network_wait"
           }
         },
         {
-          "wait_ns": 30000000000
-        },
-        {
-          "send": {
-            "index": 1,
-            "ordinal": 12,
-            "websocket": false
-          }
+          "wait_ns": 32000000000
         },
         {
           "attempt": {
@@ -14827,15 +15155,444 @@
         },
         {
           "decision": {
-            "action": "attempts_exhausted",
-            "reason": "attempt_limit"
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 13,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 14,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 15,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 16,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 17,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 18,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 19,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 20,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 21,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 22,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 23,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 24,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 25,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 26,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 27,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 28,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 29,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 30,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 31,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 32,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 33,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 34,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 35,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 36,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 37,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 38,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 39,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 60000000000
+        },
+        {
+          "attempt": {
+            "ordinal": 40,
+            "outcome": "connect_failed"
+          }
+        },
+        {
+          "decision": {
+            "action": "retrying",
+            "reason": "network_wait"
+          }
+        },
+        {
+          "wait_ns": 58000000000
+        },
+        {
+          "decision": {
+            "action": "wall_exhausted",
+            "reason": "network_wait_expired"
           }
         },
         {
           "end": {
             "failed": true,
             "quiet": false,
-            "retries_used": 5
+            "retries_used": 33
           }
         }
       ]

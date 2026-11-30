@@ -207,6 +207,29 @@ fn end(trace: &mut Vec<Event>, retries_used: u32, quiet: bool, failed: bool) -> 
 }
 
 pub(super) fn expected(case: &Case) -> Vec<Event> {
+    if case.attempts.len() == 1 && case.attempts[0].kind == Kind::Connect {
+        // The repeating refusal fixture has zero dial time and a jitter factor of one.
+        // Its final wait reaches the cutoff without recording another attempt or any sends.
+        let (ramp, tail): (&[u64], u64) = if case.policy == Policy::Generic {
+            (&[2, 4, 8, 16, 32], 58)
+        } else {
+            (&[5, 10, 20, 40], 45)
+        };
+        let mut trace = Vec::new();
+        let delays = ramp.iter().copied().chain([60; 28]).chain([tail]);
+        let mut count = 0;
+        for delay in delays {
+            trace.push(Event::Attempt {
+                ordinal: FIRST_ATTEMPT + count,
+                outcome: AttemptOutcome::ConnectFailed,
+            });
+            decision(&mut trace, "retrying", "network_wait");
+            trace.push(Event::Wait(Duration::from_secs(delay)));
+            count += 1;
+        }
+        decision(&mut trace, "wall_exhausted", "network_wait_expired");
+        return end(&mut trace, count - 1, false, true);
+    }
     let mut trace = Vec::new();
     let mut state = model::AttemptState::new(case.policy != Policy::Generic);
     let mut now = Duration::ZERO;
@@ -599,6 +622,12 @@ pub(super) fn assert_trace(case: &Case, actual: &[Event]) {
             Event::Send {
                 ordinal, index: 2, ..
             } => assert_eq!(in_flight, Some(*ordinal)),
+            Event::Attempt {
+                outcome: AttemptOutcome::ConnectFailed,
+                ..
+            } if in_flight.is_none() => {
+                // A connect refusal can be recorded without a model send.
+            }
             Event::Attempt { ordinal, .. } => assert_eq!(in_flight.take(), Some(*ordinal)),
             Event::End { .. } => assert!(in_flight.is_none(), "A6: end before attempt record"),
             _ => {}

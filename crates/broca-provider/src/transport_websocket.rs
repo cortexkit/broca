@@ -1336,6 +1336,9 @@ async fn drive_socket(
         normalizer.content_deadline(),
     );
     let sent = before_expiry!(deadlines, async {
+        // The pump may write a frame before reporting that the send failed. The upgrade
+        // handshake above carries no model input and does not set this fact.
+        trace.model_request_may_be_written = true;
         socket
             .send
             .send(SendCommand {

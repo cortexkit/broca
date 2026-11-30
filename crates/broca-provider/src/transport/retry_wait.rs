@@ -3,6 +3,80 @@
 use super::*;
 use broca_protocol::provider::{AwaitParty, RunAwaits, RunStatusStepPhase};
 
+pub(super) struct Backoff<'a> {
+    pub(super) seal: &'a StepSeal<'a>,
+    pub(super) cancel: &'a CancellationToken,
+    pub(super) tx: &'a mpsc::Sender<NormalizedEvent>,
+    pub(super) clock: &'a RetryClock,
+}
+
+impl Backoff<'_> {
+    /// Cancel, a closed receiver or the shutdown seal interrupts a backoff. Accepting drain
+    /// and in-place upgrade do not interrupt the step on their own.
+    pub(super) async fn wait(
+        &self,
+        run_id: Option<&str>,
+        error: &ProviderError,
+        delay: Duration,
+        next_attempt: u32,
+    ) -> Option<Duration> {
+        let started = self.clock.mark();
+        let mut wait = Wait::new(self.seal, run_id, error, delay, next_attempt);
+        tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => return None,
+            _ = self.tx.closed() => return None,
+            _ = self.seal.tripped() => {
+                // No attempt is in flight; the seal owns the terminal record.
+                self.tx.closed().await;
+                return None;
+            }
+            _ = async {
+                if delay >= Duration::from_secs(1) {
+                    if let Some(wait) = &mut wait {
+                        wait.publish(self.tx).await;
+                    }
+                }
+                let sleep = self.clock.sleep(delay);
+                tokio::pin!(sleep);
+                if delay < Duration::from_secs(1) && wait.is_some() {
+                    tokio::select! {
+                        _ = &mut sleep => return,
+                        _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                            if let Some(wait) = &mut wait { wait.publish(self.tx).await; }
+                        }
+                    }
+                }
+                sleep.await;
+            } => {}
+        }
+        if let Some(wait) = wait {
+            tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => return None,
+                _ = self.seal.tripped() => {
+                    self.tx.closed().await;
+                    return None;
+                }
+                _ = wait.finish(self.tx) => {}
+            }
+        }
+        Some(self.clock.elapsed_since(started))
+    }
+
+    pub(super) async fn reset_display(&self) -> bool {
+        tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => false,
+            _ = self.seal.tripped() => {
+                self.tx.closed().await;
+                false
+            }
+            result = self.tx.send(NormalizedEvent::Display(DisplayEvent::DisplayReset)) => result.is_ok(),
+        }
+    }
+}
+
 pub(super) struct Wait {
     progress: broca_core::provider::LiveStepProgress,
     run_id: broca_protocol::RunId,

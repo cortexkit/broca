@@ -1,0 +1,151 @@
+//! A separate retry clock for model requests that could not be sent at all.
+
+use super::*;
+
+// Give short network outages time to recover. The first failure fixes the cutoff for the
+// whole step: no retry may start at or after it, but a send already in progress can finish.
+const NETWORK_RETRY_WINDOW: Duration = Duration::from_secs(30 * 60);
+// Back off to minute-scale probes so an outage does not keep all waiting runs dialing.
+pub(super) const NETWORK_RETRY_CAP: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+pub(super) struct NetworkRetry {
+    first_failure: Option<RetryMark>,
+    next_delay: Option<Duration>,
+    pending_error: Option<ProviderError>,
+    reported_exit: bool,
+}
+
+pub(super) fn is_unconnectable(failure: &AttemptFailure, trace: &AttemptTrace) -> bool {
+    failure.outcome == AttemptOutcome::ConnectFailed
+        && !trace.model_request_may_be_written
+        && !failure.retry_forbidden
+        && failure.error.class.step_reissuable()
+}
+
+impl NetworkRetry {
+    pub(super) fn in_outage(&self) -> bool {
+        self.next_delay.is_some()
+    }
+
+    pub(super) fn observe_recovery(&mut self, request: &PreparedHttpRequest) {
+        if self.next_delay.take().is_some() {
+            self.report_exit(request, "ordinary retry policy resumed");
+        }
+    }
+
+    pub(super) async fn wait(
+        &mut self,
+        backoff: &retry_wait::Backoff<'_>,
+        request: &PreparedHttpRequest,
+        failed_at: RetryMark,
+        error: ProviderError,
+        next_attempt: u32,
+    ) -> Result<bool, ProviderError> {
+        if self.first_failure.is_none() {
+            self.first_failure = Some(failed_at);
+            log_wait(request, "waiting for the network");
+        }
+        let use_codex = codex_retry::applies(request.family);
+        let nominal_delay = self.next_delay.unwrap_or(if use_codex {
+            codex_retry::INITIAL_CONNECTION_RETRY_DELAY
+        } else {
+            attempt_policy::BASE_RETRY_DELAY
+        });
+        self.next_delay = Some((nominal_delay * 2).min(NETWORK_RETRY_CAP));
+        let remaining = self.remaining(backoff.clock);
+        if !remaining.is_zero() {
+            let jitter = if use_codex {
+                codex_retry::jitter()
+            } else {
+                retry_jitter()
+            };
+            let delay = nominal_delay
+                .mul_f64(jitter)
+                .min(NETWORK_RETRY_CAP)
+                .min(remaining);
+            record_decision("retrying", "network_wait");
+            if backoff
+                .wait(request.run_id.as_deref(), &error, delay, next_attempt)
+                .await
+                .is_none()
+            {
+                return Ok(false);
+            }
+        }
+        self.pending_error = Some(error);
+        if let Some(error) = self.take_expired(backoff.clock, request) {
+            return Err(error);
+        }
+        Ok(backoff.reset_display().await)
+    }
+
+    /// Also checked just before a retry starts, since preparing it can take time.
+    pub(super) fn take_expired(
+        &mut self,
+        clock: &RetryClock,
+        request: &PreparedHttpRequest,
+    ) -> Option<ProviderError> {
+        if self.pending_error.is_none() || !self.remaining(clock).is_zero() {
+            return None;
+        }
+        let mut error = self.pending_error.take()?;
+        self.report_exit(request, "network wait expired");
+        record_decision("wall_exhausted", "network_wait_expired");
+        error.class = ErrorClass::Transient;
+        error.provider_code = Some("connection_failed".into());
+        error.message = format!(
+            "connection failed after waiting for the network: {}",
+            error.message
+        );
+        Some(error)
+    }
+
+    pub(super) fn starting_attempt(&mut self) {
+        self.pending_error = None;
+    }
+
+    fn remaining(&self, clock: &RetryClock) -> Duration {
+        NETWORK_RETRY_WINDOW.saturating_sub(
+            self.first_failure
+                .map_or(Duration::ZERO, |start| clock.elapsed_since(start)),
+        )
+    }
+
+    fn report_exit(&mut self, request: &PreparedHttpRequest, event: &'static str) {
+        if !self.reported_exit {
+            self.reported_exit = true;
+            log_wait(request, event);
+        }
+    }
+}
+
+fn log_wait(request: &PreparedHttpRequest, event: &'static str) {
+    let provider = request
+        .cache_model
+        .as_deref()
+        .and_then(|route| route.split_once('/'))
+        .map(|(provider, _)| provider)
+        .or_else(|| {
+            request
+                .family
+                .as_ref()
+                .map(crate::spec::WireFamilyId::wire_name)
+        });
+    tracing::info!(
+        target: "provider",
+        provider,
+        model = request.wire_model_id.as_deref(),
+        run_id = request.run_id.as_deref(),
+        event,
+        "model step network wait"
+    );
+}
+
+fn record_decision(_action: &str, _reason: &str) {
+    #[cfg(test)]
+    attempt_test_hooks::record(attempt_test_hooks::Event::Decision {
+        action: _action.to_owned(),
+        reason: _reason.to_owned(),
+    });
+}

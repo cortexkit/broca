@@ -25,11 +25,10 @@
 //!    that Codex does not name as terminal (its `RetryLimit`) and a `server_is_overloaded`
 //!    answer retry only when the server gave a retry time. Every other retryable error waits
 //!    for the server's time when there is one, and otherwise [`stream_backoff`].
-//! 2. A failure to connect waits 5 s, doubling to a 60 s cap. It ignores any server time and
-//!    does not count against the stream retries (`core/src/responses_retry.rs:93-118`). Unlike
-//!    Codex's interactive CLI, broca bounds connection failures across both layers to
-//!    `MAX_ATTEMPTS` sends per step so a headless caller can retry or reroute instead of waiting
-//!    indefinitely. The last failed send ends the step without another wait.
+//! 2. The driver gives a proven unsent connect failure a separate network wait. Neither retry
+//!    layer counts it. If a connect-tagged attempt may have sent a model request, it stays here:
+//!    the stream layer waits 5 s, doubling to 60 s without counting a stream retry, and the
+//!    `MAX_ATTEMPTS` guard bounds those failures across both layers.
 //! 3. Once `STREAM_MAX_RETRIES` retries are spent, a step still on the WebSocket switches the
 //!    rest of the run to HTTPS, waits out the server's deadline if one was given, and starts a
 //!    fresh retry count (`core/src/responses_retry.rs:120-139`).
@@ -40,7 +39,7 @@
 //! The server's time is never capped and there is no total waiting budget. The caller's step
 //! deadline still applies: the transport ends the step when a server-advised wait would pass it.
 
-use super::*;
+use super::{network_retry::NETWORK_RETRY_CAP, *};
 
 /// Codex `DEFAULT_STREAM_MAX_RETRIES` (`model-provider-info/src/lib.rs:67`).
 pub(super) const STREAM_MAX_RETRIES: u64 = 5;
@@ -52,10 +51,8 @@ const REQUEST_BASE_DELAY: Duration = Duration::from_millis(200);
 /// (`async-utils/src/backoff.rs:7-8`).
 const STREAM_INITIAL_DELAY_MS: u64 = 200;
 const STREAM_BACKOFF_FACTOR: f64 = 2.0;
-/// `INITIAL_CONNECTION_RETRY_DELAY` and `MAX_CONNECTION_RETRY_DELAY`
-/// (`core/src/responses_retry.rs:23-24`).
+/// `INITIAL_CONNECTION_RETRY_DELAY` (`core/src/responses_retry.rs:23`).
 pub(super) const INITIAL_CONNECTION_RETRY_DELAY: Duration = Duration::from_secs(5);
-pub(super) const MAX_CONNECTION_RETRY_DELAY: Duration = Duration::from_secs(60);
 
 /// Whether `family` takes this module's retry decision.
 pub(super) fn applies(family: Option<crate::spec::WireFamilyId>) -> bool {
@@ -309,7 +306,7 @@ impl CodexRetryState {
         // `core/src/responses_retry.rs:93-118`.
         if *failure.outcome == AttemptOutcome::ConnectFailed {
             let delay = self.connection_retry_delay;
-            self.connection_retry_delay = delay.saturating_mul(2).min(MAX_CONNECTION_RETRY_DELAY);
+            self.connection_retry_delay = delay.saturating_mul(2).min(NETWORK_RETRY_CAP);
             return CodexDecision::Retry {
                 delay,
                 server_advised: false,

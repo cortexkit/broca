@@ -125,6 +125,8 @@ use tool_name_restore::ToolNameRestoringNormalizer;
 mod completion;
 #[path = "transport/content_gaps.rs"]
 mod content_gaps;
+#[path = "transport/network_retry.rs"]
+mod network_retry;
 #[path = "transport/retry_wait.rs"]
 mod retry_wait;
 use completion::{
@@ -572,6 +574,7 @@ struct AttemptTrace {
     socket_age: Option<Duration>,
     socket_since_last_completed: Option<Duration>,
     output_seen: bool,
+    model_request_may_be_written: bool,
     defer_failure_warning: bool,
     chunk_warning: Option<ChunkWarning>,
     served_account_ref: Option<String>,
@@ -2437,33 +2440,14 @@ impl StreamRateWindow {
     }
 }
 
-// The retry schedule for one model step.
-//
-// A transient failure (a 429 included) is re-sent up to MAX_ATTEMPTS sends in total. Between
-// sends the loop waits 2 s, doubling per failed attempt and capped at 30 s, each wait scaled by a
-// random factor in 0.8..=1.2 so concurrent runs that failed together do not re-send together. A
-// provider's Retry-After, when present, replaces the computed wait, up to MAX_RETRY_AFTER_DELAY.
-//
-// Worst case: the computed waits alone are 2 + 4 + 8 + 16 + 30 = 60 s nominal, 72 s with the
-// jitter at its top, so they never reach RETRY_WALL_BUDGET. Retry-After waits can, and the budget
-// stops them: failed attempts with no response bytes plus waits may consume at most 240 s.
-// Streamed generation time is excluded: progress followed by a cut is not time spent waiting
-// for an unavailable provider.
-//
-// Some failures are never re-sent at all, whatever the budget: permanent, auth and context
-// overflow classes, `x-should-retry: false`, an exhausted account, a refused service tier, and a
-// second deterministic decode failure.
-//
-// One exception adds a send: a 401 answered by a fresh token for the same credential is re-sent
-// once, outside MAX_ATTEMPTS but inside RETRY_WALL_BUDGET.
-// `attempt_policy` owns the counters and decisions; `drive_step_attempts` performs their effects.
-//
-// The two OpenAI Responses families (`openai_responses` and `openai_responses_chatgpt`) do not
-// use this schedule. They take Codex's retry decision instead: see `codex_retry`. For them
-// only connection failures share MAX_ATTEMPTS across both retry layers; there is no cap on
-// the server's time or waiting budget. The permanent-class, `x-should-retry: false`,
-// exhausted-account and second-decode-failure vetoes and the 401
-// re-send apply to them unchanged.
+// Both schedules give an unsent connect failure up to 30 minutes for the network to recover.
+// Those waits double with jitter up to 60 s and spend none of the ordinary retry budgets.
+// Otherwise a transient failure (including 429) gets MAX_ATTEMPTS sends and a 2 s jittered
+// doubling delay with a 30 s nominal cap. The worst computed wait total is 72 s. Longer
+// Retry-After delays are bounded per wait and by RETRY_WALL_BUDGET (240 s, excluding streamed
+// generation). One 401 with a fresh token can re-send outside the send count, not the budget.
+// The two Responses families use `codex_retry` for ordinary failures; server times there are
+// not capped by a waiting budget. `attempt_policy` owns the ordinary counts and retry vetoes.
 // All observed ChatGPT response cuts fell in 901.1–901.3 s after send; allow a small
 // timing margin when recognizing the backend's 900 s response deadline.
 const CHATGPT_RESPONSE_DEADLINE_THRESHOLD: Duration = Duration::from_secs(895);
@@ -3205,6 +3189,13 @@ where
 {
     let use_codex = codex_retry::applies(request.family);
     let mut attempts = AttemptState::new(use_codex);
+    let mut network = network_retry::NetworkRetry::default();
+    let backoff = retry_wait::Backoff {
+        seal: &step_seal,
+        cancel,
+        tx,
+        clock: retry_clock,
+    };
     let mut use_escape_client = false;
     // Every attempt sends the same body, so its cache-evidence fingerprint is computed once.
     let step_fingerprint = cache_runtime::StepFingerprint::default();
@@ -3231,7 +3222,9 @@ where
         if cancel.is_cancelled() || tx.is_closed() {
             return Ok((Vec::new(), 0));
         }
-        if deadline.is_some_and(|deadline| attempt_deadline_now!() >= deadline) {
+        if !network.in_outage()
+            && deadline.is_some_and(|deadline| attempt_deadline_now!() >= deadline)
+        {
             cancel.cancel();
             return Ok((Vec::new(), 0));
         }
@@ -3319,10 +3312,14 @@ where
         // Once the shutdown seal has tripped no new attempt starts. The seal is aborting the
         // run task, so go quiet: ending the stream here would make the run loop read a failed
         // step and decide the run's terminal itself, and that terminal belongs to the seal.
+        if let Some(error) = network.take_expired(retry_clock, &request) {
+            return Err((error, attempts.retries_used().saturating_sub(1)));
+        }
         if !step_seal.begin_attempt() {
             tx.closed().await;
             return Ok((Vec::new(), 0));
         }
+        network.starting_attempt();
         number_attempt(&mut request.headers, attempt_index);
         let mut trace = AttemptTrace {
             live_progress: step_seal.progress.cloned(),
@@ -3378,6 +3375,18 @@ where
         }
         // Sample the network retry budget before joining diagnostics for the terminal record.
         let attempt_elapsed = retry_clock.attempt_elapsed(attempt_started);
+        let unconnectable_at = match &stop {
+            AttemptStop::Ended(result) => match result.as_ref() {
+                Err(failure) if network_retry::is_unconnectable(failure, &trace) => {
+                    Some(retry_clock.mark())
+                }
+                _ => {
+                    network.observe_recovery(&request);
+                    None
+                }
+            },
+            _ => None,
+        };
         // A caller's cancel must not wait for request hashing or a store load.
         trace.cache_evidence = if matches!(stop, AttemptStop::Cancelled) {
             trace.cache_work.finish_without_waiting(
@@ -3491,6 +3500,25 @@ where
             Err(mut failure) => {
                 #[cfg(test)]
                 attempt_effect_hooks::at(attempt_effect_hooks::Boundary::FailedAttempt);
+                if let Some(failed_at) = unconnectable_at {
+                    let retries = attempts.retries_used();
+                    match network
+                        .wait(
+                            &backoff,
+                            &request,
+                            failed_at,
+                            failure.error,
+                            trace.attempt_ordinal.saturating_add(2),
+                        )
+                        .await
+                    {
+                        Ok(true) => attempts.note_network_retry(),
+                        Ok(false) => return Ok((Vec::new(), 0)),
+                        Err(error) => return Err((error, retries)),
+                    }
+                    use_escape_client = false;
+                    continue;
+                }
                 let facts = AttemptFacts {
                     error: &failure.error,
                     cause: failure.cause,
@@ -3741,61 +3769,21 @@ where
                         // A rejected-token resend resets the display without entering the sleep
                         // effect, unlike an ordinary retry whose server-advised delay is zero.
                         if !recovering {
-                            let wait_started = retry_clock.mark();
-                            let mut wait = retry_wait::Wait::new(
-                                &step_seal,
-                                request.run_id.as_deref(),
-                                &failure.error,
-                                delay,
-                                step_seal
-                                    .first_attempt
-                                    .saturating_add(attempt_index as u32)
-                                    .saturating_add(2),
-                            );
-                            if delay >= Duration::from_secs(1) {
-                                if let Some(wait) = &mut wait {
-                                    wait.publish(tx).await;
-                                }
-                            }
-                            tokio::select! {
-                                biased;
-                                _ = cancel.cancelled() => return Ok((Vec::new(), 0)),
-                                _ = tx.closed() => return Ok((Vec::new(), 0)),
-                                // No attempt is in flight; the seal owns the terminal record.
-                                _ = step_seal.tripped() => {
-                                    tx.closed().await;
-                                    return Ok((Vec::new(), 0));
-                                }
-                                _ = async {
-                                    let sleep = retry_clock.sleep(delay);
-                                    tokio::pin!(sleep);
-                                    if delay < Duration::from_secs(1) && wait.is_some() {
-                                        tokio::select! {
-                                            _ = &mut sleep => return,
-                                            _ = tokio::time::sleep(Duration::from_secs(1)) => {
-                                                if let Some(wait) = &mut wait { wait.publish(tx).await; }
-                                            }
-                                        }
-                                    }
-                                    sleep.await;
-                                } => {}
-                            }
-                            if let Some(wait) = wait {
-                                wait.finish(tx).await;
-                            }
-                            attempt_policy::note_waited(
-                                &mut attempts,
-                                retry_clock.elapsed_since(wait_started),
-                            );
+                            let Some(elapsed) = backoff
+                                .wait(
+                                    request.run_id.as_deref(),
+                                    &failure.error,
+                                    delay,
+                                    trace.attempt_ordinal.saturating_add(2),
+                                )
+                                .await
+                            else {
+                                return Ok((Vec::new(), 0));
+                            };
+                            attempt_policy::note_waited(&mut attempts, elapsed);
                         }
-                        tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => return Ok((Vec::new(), 0)),
-                            result = tx.send(NormalizedEvent::Display(DisplayEvent::DisplayReset)) => {
-                                if result.is_err() {
-                                    return Ok((Vec::new(), 0));
-                                }
-                            }
+                        if !backoff.reset_display().await {
+                            return Ok((Vec::new(), 0));
                         }
                     }
                     AttemptDecision::RefreshAndResend | AttemptDecision::SwitchToHttps(_) => {
@@ -4329,6 +4317,7 @@ async fn drive_http_attempt(
                     })?;
             }
             *trace = unsent_trace;
+            trace.model_request_may_be_written = true; // The rejected gzip send already reached the provider.
             trace.cache_work.prepare(request);
             trace.send_index = 2;
             (resp, deadlines) =
@@ -4484,8 +4473,6 @@ async fn send_attempt(
     if trace.attempt_hook.is_some() {
         trace.reserve_send(request, body.len(), compressed).await?;
     }
-    #[cfg(test)]
-    attempt_test_hooks::send(trace.attempt_ordinal, trace.send_index, false);
     // A deterministic connect refusal still reserves an attempt, but never stamps a send.
     #[cfg(test)]
     if client
@@ -4500,6 +4487,8 @@ async fn send_attempt(
             AttemptOutcome::ConnectFailed,
         ));
     }
+    #[cfg(test)]
+    attempt_test_hooks::send(trace.attempt_ordinal, trace.send_index, false);
     // Stamped as the request is handed to the client: a provider's prompt cache counts its
     // lifetime from the request, and after a restart this stamp is what dates it.
     trace.sent_at_ms = Some(now_millis());
@@ -4508,9 +4497,14 @@ async fn send_attempt(
     let header_timeout = content_deadline::first_response_timeout(&request.url, header_timeout);
     let mut deadlines =
         StepDeadlines::start(trace.live_progress.clone(), header_timeout, content_limit);
+    let prior_write = std::mem::replace(&mut trace.model_request_may_be_written, true);
     let response = before_expiry!(deadlines, builder.body(body).send());
-    // A connect error put no bytes on any server; anything else may have reached one.
-    if !matches!(&response, Some(Err(error)) if error.is_connect()) {
+    // No redirects or reqwest protocol retries are enabled here. Hyper can retry a stale
+    // pooled connection only if its dispatcher returns the request unsent. A final connector
+    // error therefore did not write this body. Any other result might have written it.
+    if matches!(&response, Some(Err(error)) if error.is_connect()) {
+        trace.model_request_may_be_written = prior_write;
+    } else {
         trace.note_reached_server();
     }
     trace.cache_work.start(request);
@@ -4529,8 +4523,6 @@ async fn send_attempt(
             }
         })?
         .map_err(|e| {
-            // A connect error means no request bytes reached a server. Anything else before a
-            // status line leaves it unknown whether the body was written, so it is not guessed.
             let outcome = if e.is_connect() {
                 if trace.attempt_hook.is_some() {
                     trace.sent_at_ms = None;
