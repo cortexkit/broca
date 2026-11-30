@@ -33,6 +33,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use broca_module_serve::{client::SessionClient, wire::VaultAuditResponse};
 use broca_protocol::caller::PauseReason;
 use broca_protocol::BindIdentity;
 use broca_session_store::record::Record;
@@ -1288,8 +1289,7 @@ impl Daemon {
         .expect("run ck-auth put --replace");
         assert!(
             out.status.success(),
-            "repairing the credential failed, so the resume leg cannot be attributed to the \
-             engine: {}",
+            "ck-auth could not restore {credential_id} to active: {}",
             String::from_utf8_lossy(&out.stderr)
         );
     }
@@ -2681,10 +2681,26 @@ const VAULT_REJECTION_FIXTURES: &str = r#"{
   ]
 }"#;
 
+async fn audited_credential_state(client: &SessionClient, credential_id: &str) -> String {
+    let audit = client.vault_audit().await.expect("request vault audit");
+    match audit {
+        VaultAuditResponse::Checked { rows, .. } => {
+            rows.into_iter()
+                .find(|row| row.credential_id == credential_id)
+                .unwrap_or_else(|| panic!("broca's scoped listing did not include {credential_id}"))
+                .state
+        }
+        VaultAuditResponse::Unanswered { reason } => {
+            panic!("broca could not list the vault: {reason}")
+        }
+    }
+}
+
 /// A provider 401 evicts the CURRENT real-vault credential from the process cache.
 ///
-/// After the first run, the vault is made unreachable while broca stays alive. With a correctly
-/// evicted entry, a second fresh run has no last-known-good token and fails admission transiently.
+/// After the first run, broca is given an active listing but the vault is made unreachable. With
+/// a correctly evicted entry, broca has no token and temporarily refuses the second send before
+/// it starts a run.
 /// If the rejected entry survived, connectivity fallback would serve it and aimock would produce
 /// another durable auth pause. Those run outcomes expose cache state without inspecting logs.
 ///
@@ -2694,6 +2710,7 @@ const VAULT_REJECTION_FIXTURES: &str = r#"{
 /// the process. The version-mismatch arm therefore remains unit-covered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_provider_401_evicts_the_current_real_vault_credential_from_process_cache() {
+    const CREDENTIAL_ID: &str = "apikey:atomic-chat";
     // The rig's synthetic catalog points `atomic-chat` at this loopback port, and real desktop apps
     // listen on it too. Keep it occupied for the whole test -- by this listener when it is free,
     // by whatever already holds it otherwise -- so the arm passes only when aimock boots on its
@@ -2715,7 +2732,7 @@ async fn a_provider_401_evicts_the_current_real_vault_credential_from_process_ca
     let Some(daemon) = required_vault_daemon(
         Daemon::start_with_live_vault_credential(
             "vault-provider-401",
-            "apikey:atomic-chat",
+            CREDENTIAL_ID,
             &aimock.base_url,
         )
         .await,
@@ -2754,6 +2771,23 @@ async fn a_provider_401_evicts_the_current_real_vault_credential_from_process_ca
     assert!(
         daemon.wait_for_vault_needs_reauth().await,
         "the vault must apply the first run's provider-auth-failure report before the outage"
+    );
+
+    // Routing only offers active rows. The audit refreshes broca's cached listing without
+    // reading a token. Observe the rejected row, then replace it and confirm the refreshed
+    // listing is active before the outage, without reopening the paused run.
+    let conn = SubcConnection::connect(&daemon.connection_file)
+        .await
+        .expect("connect the vault audit client");
+    let audit = SessionClient::bind(conn, "broca", client_identity("vault-provider-401-audit"))
+        .await
+        .expect("bind the vault audit client");
+    let rejected_state = audited_credential_state(&audit, CREDENTIAL_ID).await;
+    assert_eq!(rejected_state, "needs_reauth");
+    daemon.repair_vault_credential(CREDENTIAL_ID);
+    assert_eq!(
+        audited_credential_state(&audit, CREDENTIAL_ID).await,
+        "active"
     );
 
     // Keep only claustrum unavailable across supervisor respawns. Broca must remain alive because
