@@ -85,6 +85,16 @@ class Workflow(unittest.TestCase):
         sign_step, = [step for step in build['steps'] if 'macos-sign-notarize.sh' in step.get('run', '')]
         self.assertEqual(sign_step['if'], "runner.os == 'macOS'")
         self.assertEqual(sign_step['env'], SIGNING_SECRETS)
+        # Linux builds run in a digest-pinned Debian bookworm image and must pass the glibc floor;
+        # every other runner builds natively with the same script.
+        image = workflow['env']['LINUX_BUILD_IMAGE']
+        self.assertRegex(image, r'^rust:[0-9.]+-bookworm@sha256:[0-9a-f]{64}$')
+        builds = {step['if']: step['run'] for step in build['steps'] if 'build-binaries.sh' in step.get('run', '')}
+        self.assertEqual(set(builds), {"runner.os != 'Linux'", "runner.os == 'Linux'"})
+        linux = builds["runner.os == 'Linux'"]
+        self.assertIn('"$LINUX_BUILD_IMAGE" bash scripts/release/build-binaries.sh', linux)
+        self.assertIn('scripts/release/check-glibc-floor.sh', linux)
+        self.assertLess(linux.index('build-binaries.sh'), linux.index('check-glibc-floor.sh'))
 
     def test_rehearsal_checks_version_and_uses_the_release_build(self):
         workflow = self.workflow('release-rehearsal.yml')
@@ -120,7 +130,8 @@ class ReleaseSteps(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         for name in ('scripts/release/github-assets.sh', 'scripts/release/macos-sign-notarize.sh',
-                     'scripts/release/wait-workflow.sh', 'scripts/release/release.py', 'scripts/lib/exit-guard.sh'):
+                     'scripts/release/wait-workflow.sh', 'scripts/release/release.py',
+                     'scripts/release/check-glibc-floor.sh', 'scripts/lib/exit-guard.sh'):
             (self.root / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / name, self.root / name)
         self.notes = self.root / '.cortexkit/release-notes' / (TAG + '.md')
@@ -303,6 +314,18 @@ print(json.dumps({'id': 'fixture', 'status': os.getenv('NOTARY_RESULT', 'Accepte
             executable.write_text(f'#!/bin/sh\necho "{binary} {VERSION}"\n')
             executable.chmod(0o755)
         return {name: 'Zml4dHVyZQ==' if name.endswith('BASE64') else 'fixture' for name in SECRETS}
+
+    def test_glibc_floor_admits_2_34_and_refuses_newer_or_unversioned(self):
+        executable = self.root / 'ck-broca'
+        executable.write_bytes(b'fixture')
+        for needed, accepted in [('GLIBC_2.17 GLIBC_2.34', True), ('GLIBC_2.34 GLIBC_2.39', False),
+                                 ('GLIBC_2.4 GLIBC_2.28', True), ('', False)]:
+            with self.subTest(needed=needed):
+                self.stub('objdump', f'print({needed!r})\n')
+                run = self.run_step('check-glibc-floor', str(executable))
+                self.assertEqual(run.returncode == 0, accepted, run.stdout + run.stderr)
+                if not accepted:
+                    self.assertIn('::error::', run.stderr)
 
     def test_macos_notarizes_each_signed_binary_before_writing_checksums(self):
         credentials = self.prepare_macos()

@@ -23,6 +23,8 @@ permissions:
 
 env:
   CARGO_INCREMENTAL: '0'
+  # Debian bookworm (glibc 2.34), pinned by digest like the actions above.
+  LINUX_BUILD_IMAGE: rust:1.99-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c
 
 jobs:
   build:
@@ -60,14 +62,22 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
+        if: runner.os != 'Linux'
         with:
           targets: ${{ matrix.target }}
-      # Check each shipping binary separately; test builds may unify dev-only features.
       - name: Check standalone binaries and build without dev features
+        if: runner.os != 'Linux'
+        run: bash scripts/release/build-binaries.sh
+      # Linux builds run in Debian bookworm so the executables need glibc 2.34 at
+      # most; the runner's own Ubuntu 24.04 would raise that to 2.39. Each Linux
+      # runner matches its target's architecture, so the image runs natively.
+      - name: Check standalone binaries and build without dev features (bookworm)
+        if: runner.os == 'Linux'
         run: |
-          cargo check --locked -p broca-module-serve --bin ck-broca --target "$TARGET"
-          cargo check --locked -p broca-module-serve --bin broca-session --target "$TARGET"
-          cargo build --locked --release -p broca-module-serve --bin ck-broca --bin broca-session --target "$TARGET"
+          docker run --rm -v "$PWD:/src" -w /src -e TARGET -e CARGO_INCREMENTAL \
+            "$LINUX_BUILD_IMAGE" bash scripts/release/build-binaries.sh
+          sudo chown -R "$(id -u):$(id -g)" target
+          bash scripts/release/check-glibc-floor.sh "target/$TARGET/release/ck-broca" "target/$TARGET/release/broca-session"
       - name: Sign, notarize and checksum macOS ZIPs
         if: runner.os == 'macOS'
         env:
