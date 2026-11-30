@@ -115,7 +115,7 @@ fn capped_list(
         let present_chat = catalog.contains_model(provider, model)
             && broca_catalog::live::refuse_non_chat_model(catalog, provider, model).is_ok();
         let catalog_route = present_chat
-            .then(|| catalog.resolve_route(provider, model).ok())
+            .then(|| catalog.catalog_route(provider, model).ok())
             .flatten();
         let direct_route = catalog_route.as_ref().is_some_and(|(_, url)| {
             broca_provider::wire::unresolved_url_placeholder(url).is_none()
@@ -125,7 +125,9 @@ fn capped_list(
         let login_route = present_chat
             && (broca_catalog::family::credential_persona_route(provider, "oauth").is_some()
                 || (provider == "google"
-                    && catalog.code_assist_route(provider, model, None).is_ok()));
+                    && catalog
+                        .code_assist_route_quiet(provider, model, None)
+                        .is_ok()));
         // OpenCode's free models run through Thalamus (Third-Party Harnesses), not broca. On
         // OpenCode Go they share the provider with its paid plan, so they go on its except list.
         let served = !free_opencode_go(catalog, provider, model);

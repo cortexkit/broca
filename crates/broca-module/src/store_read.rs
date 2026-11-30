@@ -652,8 +652,17 @@ async fn page_from<B: SessionBackend>(
     use crate::serve::ServeError;
     let head = source.head();
     let run_id = source.latest().map(|(run, _)| run);
-    let read_failed = |error| read_failed(&head.triple, run_id, error);
-    let refused = |error| refused(&head.triple, run_id, error);
+    // A page from a parked session's sealed facts is a first try: on any error the caller reads
+    // the whole session instead, so a failure here isn't one worth a warning.
+    let warn = source.folded().is_some();
+    let read_failed = |error| {
+        if warn {
+            read_failed(&head.triple, run_id, error)
+        } else {
+            read_failed_quietly(error)
+        }
+    };
+    let refused = |error| refused(&head.triple, run_id, error, warn);
     let served_version = crate::store_exposure::served_history_version(head.history_version);
     if request
         .history_version
@@ -865,6 +874,11 @@ pub(crate) fn read_failed(
             "read records from the session store"
         );
     }
+    read_failed_quietly(error)
+}
+
+/// [`read_failed`]'s reply, without its warning.
+fn read_failed_quietly(error: SessionError) -> crate::serve::ServeError {
     if crate::store_open::needs_deployment_key(&error) {
         return crate::store_open::stored_key_unavailable().into();
     }
@@ -881,24 +895,29 @@ pub(crate) fn read_failed(
     crate::serve::ServeError::Open(message.into(), Some(class))
 }
 
-/// The serve error for a store read that refused.
+/// The serve error for a store read that refused. `warn` is false for a first try whose caller
+/// answers the read another way on any error.
 fn refused(
     session: &broca_session_store::head::SessionTriple,
     run_id: Option<&str>,
     error: StoreReadError,
+    warn: bool,
 ) -> crate::serve::ServeError {
     match error {
-        StoreReadError::Session(error) => read_failed(session, run_id, error),
+        StoreReadError::Session(error) if warn => read_failed(session, run_id, error),
+        StoreReadError::Session(error) => read_failed_quietly(error),
         StoreReadError::Setup(error) if error == crate::store_open::SETUP_KEY_UNAVAILABLE => {
             crate::store_open::stored_key_unavailable().into()
         }
         error => {
-            tracing::warn!(
-                ?session,
-                ?run_id,
-                ?error,
-                "read information stored with the session's messages"
-            );
+            if warn {
+                tracing::warn!(
+                    ?session,
+                    ?run_id,
+                    ?error,
+                    "read information stored with the session's messages"
+                );
+            }
             crate::serve::ServeError::Open(
                 "broca could not read this session's saved messages. Retrying won't help.".into(),
                 Some(broca_protocol::ErrorClass::Permanent),

@@ -567,20 +567,30 @@ impl CatalogSnapshot {
     }
 
     /// Admission refuses an unknown endpoint or grammar rather than borrowing another model's.
+    /// The refusal's cause is logged here, where a send is refused.
     pub fn resolve_route(
         &self,
         provider: &str,
         model: &str,
     ) -> Result<(WireFamilyId, String), String> {
-        let refused = |error: &str| {
+        self.catalog_route(provider, model).map_err(|error| {
             tracing::warn!(target: "catalog", model_id = %format_args!("{provider}/{model}"), ?error, "could not resolve the model's catalog route");
             format!("broca cannot reach {provider}/{model} using its catalog entry. Retrying won't help.")
-        };
+        })
+    }
+
+    /// The model's request protocol and endpoint, or why its catalog entry gives none, without
+    /// logging. The serves list asks this of every catalog model, most of which broca can't serve,
+    /// so a warning there would repeat for each of them on every list it builds.
+    pub fn catalog_route(
+        &self,
+        provider: &str,
+        model: &str,
+    ) -> Result<(WireFamilyId, String), String> {
         let (family, api) = self
             .routing_facts(provider, model)
-            .ok_or_else(|| refused("missing routing facts"))?
-            .route()
-            .map_err(|error| refused(&error))?;
+            .ok_or_else(|| "missing routing facts".to_owned())?
+            .route()?;
         Ok((self.wire_family(provider, model).unwrap_or(family), api))
     }
 
@@ -589,14 +599,38 @@ impl CatalogSnapshot {
     }
 
     /// Historical tier spellings are recognized only by a published backend id, not a suffix guess.
+    /// The refusal's cause is logged here, where a send is refused.
     pub fn code_assist_route(
         &self,
         provider: &str,
         model: &str,
         level: Option<&str>,
     ) -> Result<(String, String), String> {
+        self.code_assist_route_of(provider, model, level, true)
+    }
+
+    /// [`Self::code_assist_route`] without logging, for the serves list, which asks it of every
+    /// Google model.
+    pub fn code_assist_route_quiet(
+        &self,
+        provider: &str,
+        model: &str,
+        level: Option<&str>,
+    ) -> Result<(String, String), String> {
+        self.code_assist_route_of(provider, model, level, false)
+    }
+
+    fn code_assist_route_of(
+        &self,
+        provider: &str,
+        model: &str,
+        level: Option<&str>,
+        log: bool,
+    ) -> Result<(String, String), String> {
         let refused = |error: &str| {
-            tracing::warn!(target: "catalog", model_id = %format_args!("{provider}/{model}"), variant = ?level, ?error, "could not resolve the model's Google Code Assist route");
+            if log {
+                tracing::warn!(target: "catalog", model_id = %format_args!("{provider}/{model}"), variant = ?level, ?error, "could not resolve the model's Google Code Assist route");
+            }
             format!("broca cannot use {provider}/{model} with Google Code Assist. Choose a supported model or variant and try again.")
         };
         if let Some(facts) = self.routing_facts(provider, model) {
