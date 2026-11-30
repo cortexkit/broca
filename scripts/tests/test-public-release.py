@@ -275,6 +275,8 @@ elif args[:4] != ['fetch', '--quiet', '--no-tags', 'origin']:
         self.stub('security', '''
 if args[0] == 'create-keychain':
     pathlib.Path(args[-1]).touch()
+elif args[0] == 'list-keychains' and '-s' not in args:
+    print('    "/fixture/login.keychain-db"')
 elif args[0] == 'find-identity':
     print('1) ' + 'A' * 40 + ' "Developer ID Application: fixture"')
 ''')
@@ -316,6 +318,13 @@ print(json.dumps({'id': 'fixture', 'status': os.getenv('NOTARY_RESULT', 'Accepte
             with zipfile.ZipFile(archive) as bundle:
                 self.assertEqual(bundle.namelist(), [binary])
         self.assertEqual(self.events('security')[-1][0], 'delete-keychain')
+        # codesign only finds an identity in a keychain on the search list: the temporary
+        # keychain goes first while signing, and the original list comes back on exit.
+        searches = [args[3:] for args in self.events('security') if args[:3] == ['list-keychains', '-d', 'user'] and '-s' in args]
+        self.assertEqual(len(searches), 2, searches)
+        self.assertTrue(searches[0][1].endswith('developer-id.keychain-db'), searches)
+        self.assertEqual(searches[0][2:], ['/fixture/login.keychain-db'])
+        self.assertEqual(searches[1], ['-s', '/fixture/login.keychain-db'])
         self.assertEqual(list(self.root.glob('broca-sign.*')), [])
 
     def test_macos_refuses_intel_target_without_touching_a_keychain(self):

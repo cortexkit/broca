@@ -7,8 +7,12 @@ source "$(dirname "$0")/../lib/exit-guard.sh"
 umask 077
 credentials_dir=""
 keychain=""
+# The user's keychain search list before ours went first; restored on exit.
+search_list=()
+search_list_changed=false
 cleanup() {
     local status=0
+    if $search_list_changed; then security list-keychains -d user -s ${search_list[@]+"${search_list[@]}"} || status=$?; fi
     if [[ -n $keychain && -f $keychain ]]; then security delete-keychain "$keychain" || status=$?; fi
     if [[ -n $credentials_dir ]]; then rm -rf "$credentials_dir" || status=$?; fi
     return "$status"
@@ -44,6 +48,15 @@ security set-keychain-settings -lut 7200 "$keychain"
 security unlock-keychain -p "$keychain_password" "$keychain"
 security import "$certificate" -k "$keychain" -P "$DEVELOPER_ID_APPLICATION_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
 security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" >/dev/null
+# codesign finds a signing identity only in a keychain on the user's search list, even with
+# --keychain naming it; without this it answers "<hash>: no identity found".
+while IFS= read -r entry; do
+    entry=${entry//\"/}
+    entry=${entry#"${entry%%[![:space:]]*}"}
+    [[ -n $entry ]] && search_list+=("$entry")
+done < <(security list-keychains -d user)
+security list-keychains -d user -s "$keychain" ${search_list[@]+"${search_list[@]}"}
+search_list_changed=true
 rm -f "$certificate"
 unset DEVELOPER_ID_APPLICATION_CERTIFICATE_BASE64 DEVELOPER_ID_APPLICATION_CERTIFICATE_PASSWORD APP_STORE_CONNECT_API_KEY
 identity_list=$(security find-identity -v -p codesigning "$keychain")
