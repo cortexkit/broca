@@ -854,12 +854,17 @@ pub(crate) fn read_failed(
     run_id: Option<&str>,
     error: SessionError,
 ) -> crate::serve::ServeError {
-    tracing::warn!(
-        ?session,
-        ?run_id,
-        ?error,
-        "read records from the session store"
-    );
+    // A read the session's owner tries from memory first refuses `NotInMemory` when it would
+    // touch storage, and `answer_in_memory` then answers it from storage, so that reply is
+    // discarded and the read hasn't failed. Only real failures are worth a warning.
+    if !matches!(error, SessionError::NotInMemory) {
+        tracing::warn!(
+            ?session,
+            ?run_id,
+            ?error,
+            "read records from the session store"
+        );
+    }
     if crate::store_open::needs_deployment_key(&error) {
         return crate::store_open::stored_key_unavailable().into();
     }
