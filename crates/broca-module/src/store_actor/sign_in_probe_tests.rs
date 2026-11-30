@@ -41,16 +41,21 @@ struct ProbeFixture {
 }
 
 async fn paused_probe(label: &str) -> ProbeFixture {
-    paused_on(label, true).await
+    paused_on(label, true, 0).await
 }
 
 /// A session whose first run paused for sign-in, its account routed or not, and an actor over it
 /// that hasn't opened yet.
-async fn paused_on(label: &str, routed: bool) -> ProbeFixture {
+/// A session whose run paused for sign-in, on an account routing chose when `routed`, and
+/// started `started_ms_ago` before the wall clock the recovery sweep reads.
+async fn paused_on(label: &str, routed: bool, started_ms_ago: u64) -> ProbeFixture {
     let backend: &'static MemoryBackend = Box::leak(Box::default());
     let parts = SharedParts::new(Box::new(MemoryParts::default()));
+    let mut inner = executor(vec![auth_failure(), text_step("answer", "done")], None);
+    let started = broca_core::clock::epoch_millis().unwrap() - started_ms_ago;
+    inner.start_time = Some(Arc::new(std::sync::Mutex::new(Some(started))));
     let runner = Arc::new(CountAdmissions {
-        inner: executor(vec![auth_failure(), text_step("answer", "done")], None),
+        inner,
         calls: AtomicUsize::new(0),
         routed,
     });
@@ -102,13 +107,21 @@ async fn paused_on(label: &str, routed: bool) -> ProbeFixture {
 /// A run paused for sign-in on an account routing didn't choose owes a boot nothing: opening
 /// leaves the pause as it is, so the actor retires the session's recovery registration and the
 /// next boot doesn't open it. The same pause on a routed account stays registered, since opening
-/// asks routing to move the run.
+/// asks routing to move the run, and so does one on a run started longer ago than a sign-in may
+/// be waited for, since opening ends that run if its pause is as old.
 #[tokio::test]
-async fn only_a_routed_sign_in_pause_stays_registered_for_recovery() {
-    for routed in [false, true] {
-        let fixture = paused_on(&format!("registered-{routed}"), routed).await;
+async fn only_a_routed_or_old_sign_in_pause_stays_registered_for_recovery() {
+    const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+    for (routed, started_ms_ago, registered) in [
+        (false, 0, false),
+        (true, 0, true),
+        (false, 13 * DAY_MS, false),
+        (false, 15 * DAY_MS, true),
+    ] {
+        let label = format!("{routed}-{started_ms_ago}");
+        let fixture = paused_on(&format!("registered-{label}"), routed, started_ms_ago).await;
         let index = broca_test_support::scratch_root()
-            .join(format!("sign-in-index-{routed}-{}", std::process::id()));
+            .join(format!("sign-in-index-{label}-{}", std::process::id()));
         // The actor registers and retires the session under its key's address.
         let addr = SessionAddr(broca_core::session_addr(&bind()));
         crate::store_open::recovery::register_candidate(&index, &addr).unwrap();
@@ -119,8 +132,8 @@ async fn only_a_routed_sign_in_pause_stays_registered_for_recovery() {
         idle(&commands).await;
         assert_eq!(
             crate::store_open::recovery_index::registered_for_test(&index, &addr),
-            routed,
-            "routed: {routed}: whether the session is still registered after its open"
+            registered,
+            "{label}: whether the session is still registered after its open"
         );
         drop(commands);
         drop(task.await.unwrap());

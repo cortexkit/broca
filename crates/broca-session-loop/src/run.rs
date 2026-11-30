@@ -71,10 +71,11 @@ mod close_out;
 mod limits;
 pub use close_out::{
     end_restart_resume_refused, end_run_with_error, end_run_with_error_and_interrupt_reason,
+    SIGN_IN_WAIT_LIMIT_MS,
 };
 use close_out::{
-    end_with_error, held_close_result, missing_sign_in_end, never_dispatched_close_out,
-    open_batch_close_out, synced_closed, turn_positions,
+    end_with_error, finished, held_close_result, missing_sign_in_end, never_dispatched_close_out,
+    open_batch_close_out, run_end, stale_sign_in_end, synced_closed, turn_positions,
 };
 mod call_plan;
 use call_plan::{hook_plan, plan_calls, CallPlan};
@@ -754,6 +755,11 @@ where
         && !cancelling_held
     {
         return finish(writer, seams, &admission.run_id, RunFinishReason::Cancelled).await;
+    }
+    if resolution == Resolution::Paused(PauseReason::AuthRequired) && !cancelling_held {
+        if let Some(finished) = stale_sign_in_end(writer, seams, &admission).await? {
+            return Ok(finished);
+        }
     }
     if resolution == Resolution::Paused(PauseReason::AuthRequired)
         && seams
@@ -5439,33 +5445,6 @@ pub(crate) fn run_state<W: Writer>(writer: &W) -> &broca_session_store::fold::op
         .run
         .as_ref()
         .expect("the run's start is appended before any step")
-}
-
-/// The run's end record. Its usage is the run's total, present once a step completed.
-fn run_end<W: Writer>(writer: &W, run_id: &str, reason: RunFinishReason, now: u64) -> Record {
-    let run = run_state(writer);
-    // The end record always carries the run's usage, empty when it took no step.
-    Record::RunEnd(RunEnd {
-        run_id: run_id.into(),
-        reason,
-        usage: Some(run.usage),
-        ts_ms: Some(now),
-        retries_used: run.retries_used,
-        interrupt_reason: None,
-        error: None,
-    })
-}
-
-/// How the run ended, as its end record states it.
-fn finished<W: Writer>(writer: &W, reason: RunFinishReason) -> Finished {
-    let run = run_state(writer);
-    Finished {
-        reason,
-        usage: (run.completed_steps > 0).then_some(run.usage),
-        retries_used: run.retries_used,
-        paused: None,
-        sign_in: None,
-    }
 }
 
 /// Names, in each `Resumed` record of a batch, the record just before the batch: the seq before

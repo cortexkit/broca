@@ -1515,6 +1515,129 @@ async fn a_pause_lift_binds_the_offered_transport_after_its_durable_batch() {
     assert!(durable < bound, "{log:?}");
 }
 
+/// Pauses a run for sign-in at `NOW`, then resumes it `waited_ms` later with its login still
+/// unusable. Returns how the resume finished, the run's end record and the requests sent.
+async fn resume_sign_in_pause_after(
+    waited_ms: u64,
+) -> (
+    broca_session_loop::run::Finished,
+    Option<broca_session_store::record::RunEnd>,
+    usize,
+) {
+    let backend = MemoryBackend::default();
+    let mut session = session(&backend).await;
+    let mut parts = MemoryParts::default();
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let log: Log = Arc::default();
+    let provider: Box<dyn Provider> = Box::new(Account::new(
+        "A",
+        vec![Reply::Auth, Reply::Auth],
+        &sent,
+        &log,
+    ));
+    let selection = routed("A", "decision-A");
+    let control = broca_core::RunControl {
+        auth_selection: Some(selection.clone()),
+        ..Default::default()
+    };
+    let mut request = request();
+    let admission = broca_session_loop::admit::admission(
+        &mut request,
+        &control,
+        &provider,
+        Writer::operations(&session),
+        Some(NOW),
+    )
+    .unwrap();
+    let tools = StubToolPlane::new();
+    let now = || NOW;
+    let first = seams(
+        &provider,
+        &tools,
+        &now,
+        None,
+        &log,
+        selection.clone(),
+        Default::default(),
+        Default::default(),
+    );
+    let mut writer = Logging {
+        session: &mut session,
+        log: log.clone(),
+        refuse_moves: false,
+        stop_after_batches: None,
+    };
+    let paused = broca_session_loop::run::run(&mut writer, &mut parts, admission, &first)
+        .await
+        .unwrap();
+    assert_eq!(
+        paused.paused,
+        Some(broca_protocol::PauseReason::AuthRequired)
+    );
+    drop(first);
+    let later = move || NOW + waited_ms;
+    let mut second = seams(
+        &provider,
+        &tools,
+        &later,
+        None,
+        &log,
+        selection,
+        Default::default(),
+        Default::default(),
+    );
+    second.pause_for_auth_at_start = Some(serde_json::from_value(json!({"class":"auth_required","provider_code":"needs_reauth","message":"vault needs sign-in"})).unwrap());
+    let finished = broca_session_loop::resume(&mut writer, &parts, &second)
+        .await
+        .unwrap();
+    let end = Writer::open_log_records(&writer)
+        .await
+        .unwrap()
+        .into_iter()
+        .find_map(|(_, record)| match record {
+            Record::RunEnd(end) => Some(end),
+            _ => None,
+        });
+    let sent = sent.lock().unwrap().len();
+    (finished, end, sent)
+}
+
+const DAY_MS: u64 = 24 * 60 * 60 * 1000;
+
+#[tokio::test]
+async fn a_sign_in_pause_older_than_fourteen_days_ends_interrupted_without_sending() {
+    let (finished, end, sent) = resume_sign_in_pause_after(15 * DAY_MS).await;
+    assert_eq!(finished.reason, RunFinishReason::Interrupted);
+    assert_eq!(finished.paused, None);
+    let end = end.expect("the stale pause ends the run");
+    assert_eq!(end.reason, RunFinishReason::Interrupted);
+    let error = end.error.unwrap().parse();
+    assert_eq!(
+        error["message"],
+        "this run waited 15 days for a sign-in, longer than the 14-day limit, and was ended"
+    );
+    // The error kept is the one that paused the run, with only its message replaced.
+    assert_eq!(error["class"], "auth_required");
+    assert_eq!(sent, 1, "the resume sends nothing");
+}
+
+#[tokio::test]
+async fn a_sign_in_pause_within_fourteen_days_keeps_its_resume() {
+    let (finished, end, sent) = resume_sign_in_pause_after(13 * DAY_MS).await;
+    assert_ne!(
+        end.as_ref()
+            .and_then(|end| end.error.as_ref())
+            .map(|error| error.parse()["message"].clone()),
+        Some(json!(
+            "this run waited 13 days for a sign-in, longer than the 14-day limit, and was ended"
+        ))
+    );
+    assert!(
+        finished.paused == Some(broca_protocol::PauseReason::AuthRequired) || sent > 1,
+        "a young pause resumes as before: {finished:?}, {sent} sent"
+    );
+}
+
 #[tokio::test]
 async fn a_session_whose_executor_cant_ask_does_not_ask() {
     let mut case = Case::new(vec![("A", vec![Reply::Tool, wall()])], vec![]);

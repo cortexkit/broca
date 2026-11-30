@@ -49,6 +49,95 @@ pub(super) async fn missing_sign_in_end<W: Writer, P, T>(
 }
 
 /// Ends the run as `reason` with an error on its terminal record.
+/// The run's end record. Its usage is the run's total, present once a step completed.
+pub(super) fn run_end<W: Writer>(
+    writer: &W,
+    run_id: &str,
+    reason: RunFinishReason,
+    now: u64,
+) -> Record {
+    let run = run_state(writer);
+    // The end record always carries the run's usage, empty when it took no step.
+    Record::RunEnd(RunEnd {
+        run_id: run_id.into(),
+        reason,
+        usage: Some(run.usage),
+        ts_ms: Some(now),
+        retries_used: run.retries_used,
+        interrupt_reason: None,
+        error: None,
+    })
+}
+
+/// How the run ended, as its end record states it.
+pub(super) fn finished<W: Writer>(writer: &W, reason: RunFinishReason) -> Finished {
+    let run = run_state(writer);
+    Finished {
+        reason,
+        usage: (run.completed_steps > 0).then_some(run.usage),
+        retries_used: run.retries_used,
+        paused: None,
+        sign_in: None,
+    }
+}
+
+/// How long a run may wait for a sign-in. A run paused longer ends, interrupted, the next time
+/// its session opens: whoever started it stopped waiting long ago, and continuing work that old
+/// would only spend money. broca's start opens every such session (see the recovery sweep).
+pub const SIGN_IN_WAIT_LIMIT_MS: u64 = 14 * 24 * 60 * 60 * 1000;
+
+/// End a sign-in pause older than [`SIGN_IN_WAIT_LIMIT_MS`], measured from the run's latest
+/// pause record in the open log, with the error that paused it. A pause whose record, time or
+/// error can't be read keeps waiting.
+pub(super) async fn stale_sign_in_end<W: Writer, P, T>(
+    writer: &mut W,
+    seams: &Seams<'_, P, T>,
+    admission: &Admission,
+) -> Result<Option<Finished>, LoopError> {
+    let run_id = &admission.run_id;
+    let paused_at = writer
+        .open_log_records()
+        .await?
+        .iter()
+        .rev()
+        .find_map(|(_, record)| match record {
+            Record::Pause(pause) if pause.run_id == *run_id => Some(pause),
+            _ => None,
+        })
+        .filter(|pause| pause.reason == PauseReason::AuthRequired)
+        .and_then(|pause| pause.ts_ms);
+    let Some(paused_at) = paused_at else {
+        return Ok(None);
+    };
+    let waited_ms = (seams.now_ms)().saturating_sub(paused_at);
+    if waited_ms <= SIGN_IN_WAIT_LIMIT_MS {
+        return Ok(None);
+    }
+    let paused_by = run_state(writer)
+        .end_error
+        .clone()
+        .and_then(|error| serde_json::from_value::<ProviderError>(error).ok())
+        .or_else(|| seams.pause_for_auth_at_start.clone());
+    let Some(mut error) = paused_by else {
+        return Ok(None);
+    };
+    let days = waited_ms / (24 * 60 * 60 * 1000);
+    error.message = format!(
+        "this run waited {days} days for a sign-in, longer than the 14-day limit, and was ended"
+    );
+    error.provider_code = None;
+    let finished =
+        end_with_error(writer, seams, run_id, RunFinishReason::Interrupted, &error).await?;
+    tracing::info!(
+        target: "accounts",
+        %run_id,
+        session = %seams.bind.session,
+        days,
+        "ended a sign-in pause older than 14 days"
+    );
+    Ok(Some(finished))
+}
+
 pub(super) async fn end_with_error<W: Writer, P, T>(
     writer: &mut W,
     seams: &Seams<'_, P, T>,

@@ -116,8 +116,10 @@ pub(crate) fn opening_drains(
 }
 
 /// Whether `run` is paused for sign-in with nothing opening could do for it: no cancel to
-/// finish, and an account routing didn't choose, so there is no move to ask routing for
-/// (see [`sign_in_move_routed`]).
+/// finish, an account routing didn't choose, so there is no move to ask routing for (see
+/// [`sign_in_move_routed`]), and a run young enough that it can't have waited past
+/// [`broca_session_loop::run::SIGN_IN_WAIT_LIMIT_MS`]. The run's start bounds its pause from
+/// below, so an older run is opened, and opening ends its pause if the pause itself is that old.
 fn waits_only_on_a_sign_in(
     run: &broca_session_store::fold::operations::Run,
     parts: &dyn broca_session_loop::parts::Parts,
@@ -129,6 +131,39 @@ fn waits_only_on_a_sign_in(
             Resolution::Paused(broca_protocol::PauseReason::AuthRequired)
         )
         && !sign_in_move_routed(run, parts)
+        && !started_before_the_sign_in_limit(
+            run.start.as_ref().and_then(|start| start.ts_ms),
+            now_ms(),
+        )
+}
+
+/// Whether a run that started at `started_at` started longer ago than a sign-in may be waited
+/// for, at `now`. A run whose start time isn't recorded is taken as young.
+fn started_before_the_sign_in_limit(started_at: Option<u64>, now: u64) -> bool {
+    started_at.is_some_and(|started| {
+        now.saturating_sub(started) > broca_session_loop::run::SIGN_IN_WAIT_LIMIT_MS
+    })
+}
+
+#[cfg(test)]
+mod sign_in_limit_tests {
+    use super::started_before_the_sign_in_limit;
+    use broca_session_loop::run::SIGN_IN_WAIT_LIMIT_MS;
+
+    #[test]
+    fn only_a_run_started_before_the_limit_is_opened_for_its_sign_in() {
+        let now = 100 * SIGN_IN_WAIT_LIMIT_MS;
+        assert!(started_before_the_sign_in_limit(
+            Some(now - SIGN_IN_WAIT_LIMIT_MS - 1),
+            now
+        ));
+        assert!(!started_before_the_sign_in_limit(
+            Some(now - SIGN_IN_WAIT_LIMIT_MS),
+            now
+        ));
+        assert!(!started_before_the_sign_in_limit(Some(now), now));
+        assert!(!started_before_the_sign_in_limit(None, now));
+    }
 }
 
 /// Whether `run`'s current account is one routing chose for its admission, the only kind a run
