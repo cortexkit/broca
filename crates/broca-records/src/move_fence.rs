@@ -1,7 +1,7 @@
 //! Content-free files that stop writes to a session while it moves to another computer, and
 //! the small durable-file helpers they are written with.
 //! A cut id identifies one move batch. `.moving` names the batch freezing writes; `.moved`
-//! names the destination computer holding the session and hides the session from reads as
+//! names the destination computer or archive and hides the session from reads as
 //! well. Unfinished release or activate operations recorded in a cut's JSON under
 //! `agent-data/cuts/` also freeze writes, including to a session with no fence file yet. Older
 //! builds that only enforce these protections inspect the files without completing or undoing
@@ -38,16 +38,48 @@ pub struct Moved {
     pub lineage_id: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Archived {
+    #[serde(rename = "cutId")]
+    pub cut_id: String,
+    pub archive: String,
+    pub lineage_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Tombstone {
+    Moved(Moved),
+    // Omit `holder` entirely: readers that require it must refuse the archive fence.
+    Archived(Archived),
+}
+
+impl Tombstone {
+    fn refusal(&self) -> MoveRefusal {
+        match self {
+            Self::Moved(moved) => MoveRefusal::Moved {
+                holder: moved.holder.clone(),
+            },
+            Self::Archived(archived) => MoveRefusal::Archived {
+                archive: archived.archive.clone(),
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MoveRefusal {
     Moving { cut_id: String },
     Moved { holder: String },
+    Archived { archive: String },
 }
 impl std::fmt::Display for MoveRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Moving { cut_id } => write!(f, "session_moving {{cutId: {cut_id}}}"),
             Self::Moved { holder } => write!(f, "session_moved {{holder: {holder}}}"),
+            Self::Archived { archive } => write!(f, "session_archived {{archive: {archive}}}"),
         }
     }
 }
@@ -312,10 +344,8 @@ pub fn freeze(
     sidecar: &Path,
     wanted: &Freeze,
 ) -> io::Result<Result<Freeze, MoveRefusal>> {
-    if let Some(moved) = read_json::<Moved>(&sidecar.with_extension("moved"))? {
-        return Ok(Err(MoveRefusal::Moved {
-            holder: moved.holder,
-        }));
+    if let Some(tombstone) = read_json::<Tombstone>(&sidecar.with_extension("moved"))? {
+        return Ok(Err(tombstone.refusal()));
     }
     let path = sidecar.with_extension("moving");
     let parent = path.parent().unwrap_or(Path::new("."));
@@ -366,9 +396,43 @@ pub fn release(
     cut_id: &str,
     holder: &str,
 ) -> io::Result<Result<(), MoveRefusal>> {
+    release_to(state_root, sidecar, cut_id, |lineage_id| {
+        Tombstone::Moved(Moved {
+            cut_id: cut_id.to_owned(),
+            holder: holder.to_owned(),
+            lineage_id,
+        })
+    })
+}
+
+pub fn release_to_archive(
+    state_root: &Path,
+    sidecar: &Path,
+    cut_id: &str,
+    archive: &str,
+) -> io::Result<Result<(), MoveRefusal>> {
+    release_to(state_root, sidecar, cut_id, |lineage_id| {
+        Tombstone::Archived(Archived {
+            cut_id: cut_id.to_owned(),
+            archive: archive.to_owned(),
+            lineage_id,
+        })
+    })
+}
+
+fn release_to(
+    state_root: &Path,
+    sidecar: &Path,
+    cut_id: &str,
+    tombstone: impl FnOnce(String) -> Tombstone,
+) -> io::Result<Result<(), MoveRefusal>> {
     let moved_path = sidecar.with_extension("moved");
-    if let Some(moved) = read_json::<Moved>(&moved_path)? {
-        if moved.cut_id == cut_id && moved.holder == holder {
+    if let Some(existing) = read_json::<Tombstone>(&moved_path)? {
+        let lineage_id = match &existing {
+            Tombstone::Moved(moved) => &moved.lineage_id,
+            Tombstone::Archived(archived) => &archived.lineage_id,
+        };
+        if existing == tombstone(lineage_id.clone()) {
             if let Some(owner) = read_json::<Freeze>(&sidecar.with_extension("moving"))? {
                 if owner.cut_id != cut_id {
                     return Ok(Err(MoveRefusal::Moving {
@@ -379,9 +443,7 @@ pub fn release(
             unlink(&sidecar.with_extension("moving"))?;
             return Ok(Ok(()));
         }
-        return Ok(Err(MoveRefusal::Moved {
-            holder: moved.holder,
-        }));
+        return Ok(Err(existing.refusal()));
     }
     let owner = read_json::<Freeze>(&sidecar.with_extension("moving"))?
         .ok_or_else(|| invalid("release has no owned freeze"))?;
@@ -392,15 +454,7 @@ pub fn release(
     }
     // Publish the tombstone first. A crash before unlink still refuses both reads
     // and writes; tombstone precedence keeps the moved session hidden.
-    atomic_json(
-        state_root,
-        &moved_path,
-        &Moved {
-            cut_id: cut_id.to_owned(),
-            holder: holder.to_owned(),
-            lineage_id: owner.lineage_id,
-        },
-    )?;
+    atomic_json(state_root, &moved_path, &tombstone(owner.lineage_id))?;
     unlink(&sidecar.with_extension("moving"))?;
     Ok(Ok(()))
 }

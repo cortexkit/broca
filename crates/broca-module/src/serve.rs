@@ -1538,6 +1538,9 @@ pub enum ServeError {
     SessionMoved {
         holder: Option<String>,
     },
+    SessionArchived {
+        archive: String,
+    },
     Expired {
         expired_at_ms: u64,
     },
@@ -1673,6 +1676,7 @@ impl From<OpenError> for ServeError {
         match e {
             OpenError::SessionMoving { cut_id } => Self::SessionMoving { cut_id },
             OpenError::SessionMoved { holder } => Self::SessionMoved { holder },
+            OpenError::SessionArchived { archive } => Self::SessionArchived { archive },
             OpenError::Expired { expired_at_ms } => ServeError::Expired { expired_at_ms },
             OpenError::RetentionInvalid(detail) => ServeError::RetentionInvalid(detail),
             OpenError::SessionClassInvalid(message) => ServeError::InvalidParams {
@@ -1705,6 +1709,9 @@ impl std::fmt::Display for ServeError {
             ServeError::SessionMoving { cut_id } => write!(f, "session is moving under cut {cut_id}"),
             ServeError::SessionMoved { .. } => {
                 write!(f, "this session moved to another computer and is held there")
+            }
+            ServeError::SessionArchived { archive } => {
+                write!(f, "The agent is archived in {archive}.")
             }
             ServeError::Expired { expired_at_ms } => write!(f, "lineage expired at {expired_at_ms}"),
             ServeError::RetentionInvalid(_) => write!(f, "invalid retention"),

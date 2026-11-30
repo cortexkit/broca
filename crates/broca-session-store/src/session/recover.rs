@@ -246,6 +246,11 @@ impl<B: SessionBackend> Session<B> {
                     holder: moved.holder_box,
                 })
             }
+            Residence::Archived(archived) => {
+                return Err(SessionError::SessionArchived {
+                    archive: archived.archive,
+                })
+            }
         };
         let open = head.open_log.clone().ok_or(SessionError::Backend(
             crate::backend::BackendError::Corrupt("local head without a log"),

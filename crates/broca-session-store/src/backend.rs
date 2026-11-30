@@ -1427,7 +1427,9 @@ impl SessionBackend for LocalBackend {
         // residence update until the move has aborted or the retained source is collected.
         if !matches!(
             crate::head::stored_residence(head),
-            Ok(crate::head::Residence::Moving(_) | crate::head::Residence::Moved(_))
+            Ok(crate::head::Residence::Moving(_)
+                | crate::head::Residence::Moved(_)
+                | crate::head::Residence::Archived(_))
         ) {
             let _ = prune_versions(&versions, std::time::SystemTime::now());
         }

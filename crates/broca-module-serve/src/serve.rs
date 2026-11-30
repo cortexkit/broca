@@ -3376,7 +3376,7 @@ fn refused_send_code(error: &ServeError) -> String {
         ServeError::UnknownSend => cortexkit_role_llm_runner::errors::UNKNOWN_SEND.into(),
         ServeError::UnknownSession => cortexkit_role_llm_runner::errors::UNKNOWN_SESSION.into(),
         ServeError::SessionMoving { .. } => "session_moving".into(),
-        ServeError::SessionMoved { .. } => {
+        ServeError::SessionMoved { .. } | ServeError::SessionArchived { .. } => {
             cortexkit_role_llm_runner::errors::SESSION_HELD_ELSEWHERE.into()
         }
         ServeError::Expired { .. } => broca_module::retention::EXPIRED.into(),
@@ -3455,6 +3455,7 @@ fn refused_send_class(error: &ServeError) -> &'static str {
         | ServeError::TagsAwaitSetup
         | ServeError::SessionMoving { .. }
         | ServeError::SessionMoved { .. }
+        | ServeError::SessionArchived { .. }
         | ServeError::SessionHeld(_)
         | ServeError::ScopeFreezeBusy { .. }
         | ServeError::ImportBusy => "transient",
@@ -3624,6 +3625,14 @@ async fn send_serve_error(
                 err.to_string(),
             )
             .with_detail(serde_json::to_value(detail).map_err(|e| ServeIoError(e.to_string()))?);
+            return send_error_body(writer, ver, channel, epoch, corr, body).await;
+        }
+        ServeError::SessionArchived { archive } => {
+            let body = ErrorBody::new(
+                cortexkit_role_llm_runner::errors::SESSION_HELD_ELSEWHERE,
+                err.to_string(),
+            )
+            .with_detail(serde_json::json!({"archive":archive}));
             return send_error_body(writer, ver, channel, epoch, corr, body).await;
         }
         ServeError::Expired { expired_at_ms } => {

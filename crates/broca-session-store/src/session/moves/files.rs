@@ -265,27 +265,58 @@ pub async fn release(
     holder_box: Option<&str>,
     deployment: &DeploymentKey,
 ) -> Result<(), Error> {
+    release_to(
+        store,
+        addr,
+        cut_id,
+        Residence::Moved(MoveResidence {
+            cut_id: cut_id.into(),
+            holder: holder.into(),
+            holder_box: holder_box.map(str::to_owned),
+        }),
+        deployment,
+    )
+    .await
+}
+
+pub async fn release_to_archive(
+    store: &LocalBackend,
+    addr: &SessionAddr,
+    cut_id: &str,
+    archive: &str,
+    deployment: &DeploymentKey,
+) -> Result<(), Error> {
+    release_to(
+        store,
+        addr,
+        cut_id,
+        Residence::Archived(head::ArchiveResidence {
+            archive: archive.into(),
+            cut_id: cut_id.into(),
+        }),
+        deployment,
+    )
+    .await
+}
+
+async fn release_to(
+    store: &LocalBackend,
+    addr: &SessionAddr,
+    cut_id: &str,
+    residence: Residence,
+    deployment: &DeploymentKey,
+) -> Result<(), Error> {
     let (bytes, at) = store
         .read_head(addr)
         .await?
         .ok_or_else(|| invalid("source head missing"))?;
     let (mut head, key) = head::open(&bytes, deployment).map_err(invalid)?;
     match &head.residence {
-        Residence::Moved(moved)
-            if moved.cut_id == cut_id
-                && moved.holder == holder
-                && moved.holder_box.as_deref() == holder_box =>
-        {
-            return Ok(())
-        }
+        existing if *existing == residence => return Ok(()),
         Residence::Moving(held) if held == cut_id => {}
         _ => return Err(invalid("release does not own the freeze")),
     }
-    head.residence = Residence::Moved(MoveResidence {
-        cut_id: cut_id.into(),
-        holder: holder.into(),
-        holder_box: holder_box.map(str::to_owned),
-    });
+    head.residence = residence;
     store
         .write_head(addr, &head::seal(&head, &key), Some(at), at + 1)
         .await?;

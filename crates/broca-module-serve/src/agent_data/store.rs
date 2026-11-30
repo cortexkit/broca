@@ -279,6 +279,7 @@ impl Driver {
             if matches!(
                 head.residence,
                 broca_session_store::head::Residence::Moved(_)
+                    | broca_session_store::head::Residence::Archived(_)
             ) {
                 for kept in backend
                     .head_versions(&addr)

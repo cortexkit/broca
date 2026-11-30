@@ -107,6 +107,10 @@ pub enum SessionError {
     SessionMoved {
         holder: Option<String>,
     },
+    /// The retained copy is fenced because the agent is in an archive file.
+    SessionArchived {
+        archive: String,
+    },
 }
 
 impl From<BackendError> for SessionError {
@@ -746,6 +750,9 @@ impl<B: SessionBackend> Session<B> {
                 Residence::Moved(moved) => Err(SessionError::SessionMoved {
                     holder: moved.holder_box,
                 }),
+                Residence::Archived(archived) => Err(SessionError::SessionArchived {
+                    archive: archived.archive,
+                }),
                 _ => Ok(None),
             };
         };
@@ -814,6 +821,11 @@ impl<B: SessionBackend> Session<B> {
         if let Residence::Moved(moved) = &head.residence {
             return Err(SessionError::SessionMoved {
                 holder: moved.holder_box.clone(),
+            });
+        }
+        if let Residence::Archived(archived) = &head.residence {
+            return Err(SessionError::SessionArchived {
+                archive: archived.archive.clone(),
             });
         }
         if let Residence::Creating(log) = head.residence {

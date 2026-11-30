@@ -398,9 +398,12 @@ impl crate::registry::LineageRegistry {
                             }
                             owed
                         }
-                        // The session lives on another machine now, which recovers it if anything
-                        // is owed; this machine can't open it.
-                        Err(SessionError::SessionMoved { .. }) => None,
+                        // Released sessions can't be opened here. Recover them where the move
+                        // installed them or once the archive is restored.
+                        Err(
+                            SessionError::SessionMoved { .. }
+                            | SessionError::SessionArchived { .. },
+                        ) => None,
                         Err(SessionError::NeedsRecovery) => Some("needs_recovery"),
                         Err(error) if super::needs_deployment_key(&error) => {
                             sweep.inspected -= 1;

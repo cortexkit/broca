@@ -6,7 +6,7 @@ use crate::{
 };
 use broca_core::{LeaseHandle, LeaseStore};
 use broca_protocol::BindIdentity;
-use broca_records::move_fence::{self, Freeze, Moved};
+use broca_records::move_fence::{self, Freeze, Tombstone};
 use broca_wire::agent_data::{errors::ErrorBody, refs::Refs, request::Request, Op};
 use serde_json::Value;
 use std::{
@@ -74,7 +74,7 @@ pub struct MoveObservation {
     pub reference: String,
     pub busy_reason: Option<String>,
     pub moving_cut: Option<String>,
-    pub moved_holder: Option<String>,
+    pub tombstone: Option<Tombstone>,
     pub open_actor: bool,
 }
 
@@ -164,25 +164,35 @@ fn cut_id(request: &Request) -> Result<String, ErrorBody> {
         .ok_or_else(|| unavailable("cut request has no cutId"))
 }
 
-/// The refusal of source operation `op` on a session that moved to `holder` at `cut_id`: the ref
-/// is no longer this computer's, so the driver stops rather than retries.
-pub(super) fn moved_source(plan: &PlannedSession, holder: &str, cut_id: &str, op: Op) -> ErrorBody {
+/// A released ref is no longer this computer's, so the driver stops rather than retries.
+fn released_source(plan: &PlannedSession, message: String) -> ErrorBody {
     use broca_wire::agent_data::errors::{Detail, RefusalCode, UnknownRefDetail};
-    let code = match op {
-        Op::Prepare => RefusalCode::UnknownRef,
-        Op::Export => RefusalCode::UnknownRef,
-        Op::Release => RefusalCode::UnknownRef,
-        _ => unreachable!("only source operations inspect moved ownership"),
-    };
     let mut error = ErrorBody::with_typed_detail(
         Detail::UnknownRef(UnknownRefDetail::new("broca-session", &plan.reference)),
-        format!(
-            "session {} is held by {} after cut {}",
-            plan.session.session, holder, cut_id
-        ),
+        message,
     );
-    error.code = code;
+    error.code = RefusalCode::UnknownRef;
     error
+}
+
+fn moved_source(plan: &PlannedSession, holder: &str, cut_id: &str) -> ErrorBody {
+    released_source(
+        plan,
+        format!(
+            "session {} is held by {holder} after cut {cut_id}",
+            plan.session.session
+        ),
+    )
+}
+
+fn archived_source(plan: &PlannedSession, archive: &str, cut_id: &str) -> ErrorBody {
+    released_source(
+        plan,
+        format!(
+            "session {} is archived in {archive} after cut {cut_id}",
+            plan.session.session
+        ),
+    )
 }
 
 fn foreign_owner(
@@ -251,10 +261,15 @@ impl FileCutArtifacts {
         step: broca_wire::agent_data::step::Step,
     ) -> Result<(), ErrorBody> {
         let live = self.move_sidecar(plan);
-        if let Some(moved) =
-            move_fence::read_json::<Moved>(&live.with_extension("moved")).map_err(unavailable)?
+        if let Some(tombstone) = move_fence::read_json::<Tombstone>(&live.with_extension("moved"))
+            .map_err(unavailable)?
         {
-            return Err(moved_source(plan, &moved.holder, &moved.cut_id, op));
+            return Err(match tombstone {
+                Tombstone::Moved(moved) => moved_source(plan, &moved.holder, &moved.cut_id),
+                Tombstone::Archived(archived) => {
+                    archived_source(plan, &archived.archive, &archived.cut_id)
+                }
+            });
         }
         match move_fence::read_json::<Freeze>(&live.with_extension("moving"))
             .map_err(unavailable)?
@@ -367,7 +382,7 @@ impl CutArtifacts for FileCutArtifacts {
             let live = self.move_sidecar(plan);
             let moving = move_fence::read_json::<Freeze>(&live.with_extension("moving"))
                 .map_err(unavailable)?;
-            let moved = move_fence::read_json::<Moved>(&live.with_extension("moved"))
+            let tombstone = move_fence::read_json::<Tombstone>(&live.with_extension("moved"))
                 .map_err(unavailable)?;
             let mut observation = MoveObservation {
                 reference: plan.reference.clone(),
@@ -379,7 +394,7 @@ impl CutArtifacts for FileCutArtifacts {
                 moving_cut: move_fence::cut_fence(&self.state_root, &plan.reference)
                     .map_err(unavailable)?
                     .or_else(|| moving.map(|f| f.cut_id)),
-                moved_holder: moved.map(|m| m.holder),
+                tombstone,
                 open_actor: actor_open(&plan.session),
             };
             if observation.busy_reason.is_none() {

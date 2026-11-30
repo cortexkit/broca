@@ -111,6 +111,9 @@ crate::oneof! {
         4 Moving(String),
         /// The session is held on another computer and refuses reads as well as writes.
         5 Moved(MoveResidence),
+        /// No computer holds the session. Older readers must reject this variant rather than
+        /// mistake the archive tombstone for a release to another computer.
+        6 Archived(ArchiveResidence),
     }
 }
 
@@ -126,6 +129,15 @@ crate::message! {
         /// The receiving computer's box id (agent-data `holderBox`), when the release named it:
         /// the computer a refused caller is told the session is held on.
         3 opt holder_box: String,
+    }
+}
+
+crate::message! {
+    /// The completed archive release that fences a retained source copy.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ArchiveResidence {
+        1 req archive: String,
+        2 req cut_id: String,
     }
 }
 

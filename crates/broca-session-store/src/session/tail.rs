@@ -111,6 +111,11 @@ impl<B: SessionBackend> StoredLedger<B> {
                     holder: moved.holder_box.clone(),
                 });
             }
+            Residence::Archived(archived) => {
+                return Err(SessionError::SessionArchived {
+                    archive: archived.archive.clone(),
+                });
+            }
         }
         let Some(open) = head.open_log.as_ref() else {
             // A committed local head always names its open log. With `require_log` (the

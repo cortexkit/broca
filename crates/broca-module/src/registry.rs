@@ -95,6 +95,9 @@ pub enum OpenError {
     SessionMoved {
         holder: Option<String>,
     },
+    SessionArchived {
+        archive: String,
+    },
     Expired {
         expired_at_ms: u64,
     },
@@ -138,6 +141,7 @@ impl std::fmt::Display for OpenError {
                 write!(f, "session_moved {{holder: {holder}}}")
             }
             Self::SessionMoved { holder: None } => f.write_str("session_moved"),
+            Self::SessionArchived { archive } => write!(f, "The agent is archived in {archive}."),
             OpenError::Expired { expired_at_ms } => write!(f, "lineage expired at {expired_at_ms}"),
             OpenError::RetentionInvalid(_) => write!(f, "invalid retention"),
             OpenError::SessionClassInvalid(message) => f.write_str(message),
@@ -1535,9 +1539,12 @@ impl LineageRegistry {
     ) -> Result<(), crate::serve::ServeError> {
         self.check_authorization_expired(key).await?;
         match self.check_move(key, true) {
-            Err(OpenError::SessionMoving { .. } | OpenError::SessionMoved { .. }) | Ok(()) => {
-                Ok(())
-            }
+            Err(
+                OpenError::SessionMoving { .. }
+                | OpenError::SessionMoved { .. }
+                | OpenError::SessionArchived { .. },
+            )
+            | Ok(()) => Ok(()),
             Err(error) => Err(error.into()),
         }
     }
@@ -1584,7 +1591,12 @@ impl LineageRegistry {
     ) -> Result<crate::store_authorization::OwnershipChecks, OpenError> {
         match self.check_move(key, true) {
             // A move freezes sends, not reads: who owns a moving session is still read from it.
-            Err(OpenError::SessionMoving { .. } | OpenError::SessionMoved { .. }) | Ok(()) => {}
+            Err(
+                OpenError::SessionMoving { .. }
+                | OpenError::SessionMoved { .. }
+                | OpenError::SessionArchived { .. },
+            )
+            | Ok(()) => {}
             Err(error) => return Err(error),
         }
         match self.store_holding(key)? {
@@ -3308,7 +3320,11 @@ impl LineageRegistry {
         match self.check_expired(key, None).await {
             // Ownership must be checked against the old copy before disclosing a move or cut.
             // The request's operation-specific move check runs after authorization succeeds.
-            Err(OpenError::SessionMoving { .. } | OpenError::SessionMoved { .. }) => Ok(()),
+            Err(
+                OpenError::SessionMoving { .. }
+                | OpenError::SessionMoved { .. }
+                | OpenError::SessionArchived { .. },
+            ) => Ok(()),
             result => result,
         }
     }

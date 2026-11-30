@@ -30,6 +30,7 @@ impl FloorEvidence {
             | SessionError::Moved
             | SessionError::SessionMoving { .. }
             | SessionError::SessionMoved { .. }
+            | SessionError::SessionArchived { .. }
             | SessionError::OwnerGone
             | SessionError::Poisoned
             | SessionError::ChangeOpen

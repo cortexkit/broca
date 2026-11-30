@@ -1051,9 +1051,10 @@ fn residence_blocks_deletion(
         Err(crate::registry::OpenError::SessionMoving { .. }) => {
             Ok(Some("the session is being moved to another computer"))
         }
-        Err(crate::registry::OpenError::SessionMoved { .. }) => {
-            Ok(Some("the session moved to another computer"))
-        }
+        Err(
+            crate::registry::OpenError::SessionMoved { .. }
+            | crate::registry::OpenError::SessionArchived { .. },
+        ) => Ok(Some("the session moved to another computer")),
         Err(error) => Err(format!("{error:?}")),
     }
 }

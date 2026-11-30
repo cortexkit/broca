@@ -41,7 +41,20 @@ first bind. Subscribe-before-send may create its first lineage, preserving the
 subscriber's cursor origin. A session the session store holds is served from its head. One it
 does not hold is unknown: reads answer it as unwritten, and only a creating send or an import
 starts it. Expired reads keep `expired`; move fences keep `session_moving` and
-`session_held_elsewhere`. A send after completed expiry can still start a fresh lineage.
+`session_held_elsewhere`. For a move to another Mac, the refusal's `detail.holder` is the
+release's `holderBox` when supplied, never the `holder` pseudonym. A send after completed
+expiry can still start a fresh lineage.
+
+The archive form of `agent_data.release` names an archive id instead of another Mac.
+An archive tombstone hides the retained copy and refuses both reads and writes with
+`session_held_elsewhere`. The message says that the agent is archived, and `detail.archive`
+names the archive id. A restore uses a new cut id for `diverged`, `import`, and `activate`,
+even on the original Mac.
+
+This release can read archive tombstones, but `agent_data.describe` omits `archive` and
+`agent_data.release` refuses the archive form. A later release will advertise and accept
+archive releases together, once older readers have been upgraded. Releases to another Mac
+are unchanged.
 
 Before a session's first record is written, its writer records the session's row. If the
 index can't take it, the writer creates and syncs the owner-only, content-free

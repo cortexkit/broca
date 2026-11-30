@@ -93,6 +93,31 @@ fn move_residences_roundtrip_and_older_readers_refuse_by_name() {
     }
 }
 
+#[test]
+fn archive_residence_roundtrips_and_pre_archive_readers_refuse_it() {
+    crate::oneof! {
+        #[derive(Debug, PartialEq, Eq)]
+        enum PreArchiveResidence {
+            1 Local(()),
+            2 Creating(crate::codec::Id128),
+            3 Recovering(crate::codec::Id128),
+            4 Moving(String),
+            5 Moved(MoveResidence),
+        }
+    }
+    let deployment = DeploymentKey::new(1, &[9; 32]);
+    for cipher in [Cipher::None, Cipher::XChaCha20Poly1305] {
+        let (mut head, key) = head(&deployment, cipher);
+        head.residence = Residence::Archived(super::ArchiveResidence {
+            archive: "0123456789abcdef0123456789abcdef".into(),
+            cut_id: "fedcba9876543210fedcba9876543210".into(),
+        });
+        let error = PreArchiveResidence::decode(&head.residence.encode()).unwrap_err();
+        assert_eq!(error.kind, crate::codec::DecodeErrorKind::UnknownVariant(6));
+        assert_eq!(open(&seal(&head, &key), &deployment).unwrap().0, head);
+    }
+}
+
 /// A head opens in its own mode, which its stored bytes name. A plain head opens without the
 /// deployment key; an encrypted one refuses until the key has loaded.
 fn a_sealed_head_opens_with_its_deployment_key(cipher: Cipher) {

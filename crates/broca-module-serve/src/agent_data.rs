@@ -151,6 +151,11 @@ impl AgentDataService {
         }
     }
 
+    #[cfg(feature = "test-hooks")]
+    pub fn enable_archive_releases_for_test(&mut self) {
+        self.cuts.enable_archive_releases_for_test();
+    }
+
     pub async fn reconcile_boot(&self) -> Result<(), ErrorBody> {
         if let Some((path, error)) =
             broca_records::move_fence::rebuild_fence_index_for_boot(&self.root)
@@ -691,8 +696,13 @@ impl MoveDriver for Driver {
                 if let Some(cut) = &observation.moving_cut {
                     return json!({"state":"busy","reason_code":"moving","reason":format!("session is frozen by cut {cut}")});
                 }
-                if let Some(holder) = &observation.moved_holder {
-                    return json!({"state":"unknown","reason":format!("session moved to {holder}")});
+                if let Some(tombstone) = &observation.tombstone {
+                    use broca_records::move_fence::Tombstone;
+                    let reason = match tombstone {
+                        Tombstone::Moved(moved) => format!("session moved to {}", moved.holder),
+                        Tombstone::Archived(archived) => format!("agent is archived in {}", archived.archive),
+                    };
+                    return json!({"state":"unknown","reason":reason});
                 }
                 if let Some(reason) = &observation.busy_reason {
                     return json!({"state":"busy","reason_code":reason,"reason":format!("session has pending {reason}")});

@@ -8,6 +8,7 @@ use broca_session_store::{
         Session,
     },
 };
+use broca_wire::agent_data::release::ReleaseTarget;
 
 pub fn failure(error: moves::Error) -> ErrorBody {
     match error {
@@ -92,17 +93,31 @@ impl FileCutArtifacts {
             .transpose()
             .map_err(|e| unavailable(format!("{e:?}")))?;
         if matches!(op, Op::Prepare | Op::Export | Op::Release) {
+            let target = match request {
+                Request::Release(release) => Some(&release.target),
+                _ => None,
+            };
             if let Some((head, _)) = &live {
-                if let Residence::Moved(moved) = &head.residence {
-                    if op == Op::Release
-                        && moved.cut_id == cut
-                        && request.params()["holder"] == moved.holder
-                        && request.params().get("holderBox").and_then(Value::as_str)
-                            == moved.holder_box.as_deref()
-                    {
-                        return Ok(());
+                match &head.residence {
+                    Residence::Moved(moved) => {
+                        if moved.cut_id == cut
+                            && matches!(target, Some(ReleaseTarget::Holder { holder, holder_box })
+                            if &moved.holder == holder && &moved.holder_box == holder_box)
+                        {
+                            return Ok(());
+                        }
+                        return Err(moved_source(plan, &moved.holder, &moved.cut_id));
                     }
-                    return Err(super::moved_source(plan, &moved.holder, &moved.cut_id, op));
+                    Residence::Archived(archived) => {
+                        if archived.cut_id == cut
+                            && matches!(target, Some(ReleaseTarget::Archive { archive })
+                            if archived.archive == archive.as_str())
+                        {
+                            return Ok(());
+                        }
+                        return Err(archived_source(plan, &archived.archive, &archived.cut_id));
+                    }
+                    _ => {}
                 }
             }
             self.owned_freeze(cut, plan, op != Op::Prepare, op, state.step)?;
@@ -196,7 +211,6 @@ impl FileCutArtifacts {
                 ));
             }
         }
-        let _ = request;
         Ok(())
     }
     pub(super) async fn store_apply(
@@ -253,27 +267,51 @@ impl FileCutArtifacts {
                     .map_err(failure)?;
             }
             Op::Release => {
-                let params = request.params();
-                let holder = params["holder"]
-                    .as_str()
-                    .ok_or_else(|| unavailable("release holder missing"))?
-                    .to_owned();
-                // The receiving computer's box id, which the contract's decoder has checked.
-                let holder_box = params.get("holderBox").and_then(Value::as_str);
-                moves::release(
-                    &backend,
-                    &addr,
-                    cut,
-                    &holder,
-                    holder_box,
-                    runtime.deployment(),
-                )
-                .await
-                .map_err(failure)?;
+                let Request::Release(release) = request else {
+                    return Err(unavailable("release request missing"));
+                };
+                let deployment = runtime.deployment();
+                match &release.target {
+                    ReleaseTarget::Holder { holder, holder_box } => {
+                        moves::release(
+                            &backend,
+                            &addr,
+                            cut,
+                            holder,
+                            holder_box.as_deref(),
+                            deployment,
+                        )
+                        .await
+                        .map_err(failure)?;
+                    }
+                    ReleaseTarget::Archive { archive } => {
+                        moves::release_to_archive(
+                            &backend,
+                            &addr,
+                            cut,
+                            archive.as_str(),
+                            deployment,
+                        )
+                        .await
+                        .map_err(failure)?;
+                    }
+                    _ => return Err(unavailable("unknown release target")),
+                }
                 self.registry.end_parked_subscribers(&plan.session);
-                move_fence::release(&self.state_root, &sidecar, cut, &holder)
-                    .map_err(unavailable)?
-                    .map_err(unavailable)?;
+                match &release.target {
+                    ReleaseTarget::Holder { holder, .. } => {
+                        move_fence::release(&self.state_root, &sidecar, cut, holder)
+                    }
+                    ReleaseTarget::Archive { archive } => move_fence::release_to_archive(
+                        &self.state_root,
+                        &sidecar,
+                        cut,
+                        archive.as_str(),
+                    ),
+                    _ => unreachable!("the head release checked the target"),
+                }
+                .map_err(unavailable)?
+                .map_err(unavailable)?;
             }
             Op::Import => {
                 self.driver.cache_store_stream(cut, plan, op).await?;

@@ -534,6 +534,12 @@ async fn check_version<B: SessionBackend>(
         Residence::Recovering(_) => return Err(refused("a recovery is in progress")),
         Residence::Moving(_) => return Err(refused("a move is in progress")),
         Residence::Moved(_) => return Err(refused("the session moved to another computer")),
+        Residence::Archived(archived) => {
+            return Err(refused(format!(
+                "the agent is archived in {}",
+                archived.archive
+            )))
+        }
     }
     let Some(open) = head.open_log.clone() else {
         return Err(refused("its head names no open log"));

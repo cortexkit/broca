@@ -494,12 +494,16 @@ impl StoreRuntime {
                 .map_err(|error| open_error(key, SessionError::Head(error), false))?;
             Ok(Some(head))
         };
-        if broca_records::move_fence::read_json::<broca_records::move_fence::Moved>(
-            &sidecar.with_extension("moved"),
-        )
-        .map_err(read)?
-        .is_some()
+        use broca_records::move_fence::Tombstone;
+        if let Some(tombstone) =
+            broca_records::move_fence::read_json::<Tombstone>(&sidecar.with_extension("moved"))
+                .map_err(read)?
         {
+            if let Tombstone::Archived(archived) = tombstone {
+                return Err(OpenError::SessionArchived {
+                    archive: archived.archive,
+                });
+            }
             // The fence names the new computer only by its backup author id, which a caller is
             // never told. The head names its box id when the release gave one; a head that
             // can't be read yet still leaves the session refused, naming no computer.
@@ -538,6 +542,11 @@ impl StoreRuntime {
             broca_session_store::head::Residence::Moved(moved) => Err(OpenError::SessionMoved {
                 holder: moved.holder_box,
             }),
+            broca_session_store::head::Residence::Archived(archived) => {
+                Err(OpenError::SessionArchived {
+                    archive: archived.archive,
+                })
+            }
             _ => Ok(()),
         }
     }
@@ -1877,6 +1886,7 @@ pub(crate) fn view_error(key: &BindIdentity, error: SessionError) -> OpenError {
     match error {
         SessionError::SessionMoving { cut_id } => OpenError::SessionMoving { cut_id },
         SessionError::SessionMoved { holder } => OpenError::SessionMoved { holder },
+        SessionError::SessionArchived { archive } => OpenError::SessionArchived { archive },
         SessionError::NeedsRecovery => OpenError::Classified {
             reason: "session_needs_recovery: the session's log must be repaired before it can be \
                      read; its next send repairs it"
@@ -1939,6 +1949,7 @@ fn open_error(key: &BindIdentity, error: SessionError, create: bool) -> OpenErro
     match error {
         SessionError::SessionMoving { cut_id } => return OpenError::SessionMoving { cut_id },
         SessionError::SessionMoved { holder } => return OpenError::SessionMoved { holder },
+        SessionError::SessionArchived { archive } => return OpenError::SessionArchived { archive },
         _ => {}
     }
     tracing::warn!(session = ?key, create, ?error, "open a session in the session store");
