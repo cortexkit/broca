@@ -72,12 +72,16 @@ impl StatusError {
         use broca_protocol::ErrorClass;
         match error {
             StatusError::Session(error) => {
-                tracing::warn!(
-                    ?session,
-                    ?run_id,
-                    ?error,
-                    "read the session for a status request"
-                );
+                // A status read the session's owner tries from memory first refuses
+                // `NotInMemory`, and is then answered from storage: not a failure.
+                if !matches!(error, SessionError::NotInMemory) {
+                    tracing::warn!(
+                        ?session,
+                        ?run_id,
+                        ?error,
+                        "read the session for a status request"
+                    );
+                }
                 let (class, message) = match error {
                     SessionError::Backend(_) => (
                         ErrorClass::Transient,
