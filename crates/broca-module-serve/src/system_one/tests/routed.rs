@@ -2401,6 +2401,9 @@ async fn routed_restart_mid_batch_reports_committed_usage_and_keeps_choice() {
         Arc::new(SystemOneStore::open(&path).unwrap()),
         router.clone(),
     );
+    // The panic reply does not wait for the detached batch release.
+    let (release_fallback, gate) = std::sync::mpsc::channel::<()>();
+    *rig.service.fallback_release_gate.lock().unwrap() = Some(gate);
     rig.provider
         .script("done", vec![Script::Answer(answered(Some(10)))]);
     rig.provider.script("unfinished", vec![Script::Panic]);
@@ -2410,11 +2413,19 @@ async fn routed_restart_mid_batch_reports_committed_usage_and_keeps_choice() {
         "internal_error"
     );
     assert!(router.bodies("route.report").is_empty());
-    // A disappeared owner releases its row before the new process recovers durable work.
-    rig.store
-        .release(STORE_ROLE, "routed", &rig.service.owner)
-        .unwrap();
+    let old_store = Arc::clone(&rig.store);
     drop(rig);
+    assert_eq!(Arc::strong_count(&old_store), 2);
+    drop(release_fallback);
+    wait_for("panic cleanup drops its store reference", || {
+        Arc::strong_count(&old_store) == 1
+    })
+    .await;
+    // Close the owner lock here before the restarted rig claims with the same owner name.
+    let Ok(old_store) = Arc::try_unwrap(old_store) else {
+        panic!("restart requires sole ownership of the old store");
+    };
+    drop(old_store);
     let restarted = routed_rig_with_store(
         Arc::new(SystemOneStore::open(&path).unwrap()),
         router.clone(),
