@@ -2742,6 +2742,10 @@ impl RunReporter {
                         // Only the observing process holds receipt evidence. After a restart,
                         // the abandoned run finishes as Interrupted, with no reconstructed
                         // transient report. Never substitute record or report time for a receipt.
+                        // An attempt that never connected (`ConnectFailed`) is left out: it got no
+                        // answer from the provider, so it says nothing about the login, and a
+                        // backoff on it would fence that login for every session. Routing agreed
+                        // these reports judge only the login.
                         last_failed_attempt_at_ms = matches!(
                             &attempt.outcome,
                             AttemptOutcome::EofBeforeCompletion
@@ -2753,7 +2757,6 @@ impl RunReporter {
                                 | AttemptOutcome::RateFloor
                                 | AttemptOutcome::HttpError
                                 | AttemptOutcome::ProviderError
-                                | AttemptOutcome::ConnectFailed
                                 | AttemptOutcome::HeaderTimeout
                                 | AttemptOutcome::NoStatus
                         )

@@ -1488,25 +1488,27 @@ async fn routed_terminal_transients_report_structured_or_default_backoff_for_eve
                 Some(429),
                 Some("rate_limited"),
                 Some(1.125),
-                43_125,
+                Some(43_125),
                 ErrorClass::Transient,
             ),
             (
                 Some(503),
                 Some("server_is_overloaded"),
                 Some(2.25),
-                44_250,
+                Some(44_250),
                 ErrorClass::Transient,
             ),
             (
                 Some(503),
                 Some("server_is_overloaded"),
                 None,
-                47_000,
+                Some(47_000),
                 ErrorClass::Transient,
             ),
-            (None, None, None, 47_000, ErrorClass::Transient),
-            (None, None, None, 47_000, ErrorClass::ProviderUnavailable),
+            // With no HTTP status the helper records the final attempt as `connect_failed`: it
+            // never connected, so it says nothing about the login and queues no backoff.
+            (None, None, None, None, ErrorClass::Transient),
+            (None, None, None, None, ErrorClass::ProviderUnavailable),
         ] {
             let mut error = err_with_status(status);
             error.class = class;
@@ -1520,6 +1522,15 @@ async fn routed_terminal_transients_report_structured_or_default_backoff_for_eve
                 error,
             )
             .await;
+            let Some(expected) = expected else {
+                let kinds: Vec<_> = reports.iter().map(|body| body["kind"].clone()).collect();
+                assert_eq!(
+                    kinds,
+                    ["attempt", "attempt", "run_finished"],
+                    "{method}: {status:?}"
+                );
+                continue;
+            };
             assert_eq!(reports.len(), 4, "{method}: {status:?}");
             assert_eq!(reports[2]["kind"], "transient_backoff");
             assert_eq!(reports[2]["retry_at_ms"], expected, "{method}: {status:?}");

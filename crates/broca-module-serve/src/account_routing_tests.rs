@@ -2816,7 +2816,8 @@ async fn terminal_transient_backoff_requires_a_failed_final_attempt_outcome() {
         (AttemptOutcome::SealedInFlight, None, false),
         (AttemptOutcome::Unknown("future".into()), None, false),
         (AttemptOutcome::ProviderError, Some(200), true),
-        (AttemptOutcome::ConnectFailed, None, true),
+        // A connection that never opened got no answer, so it says nothing about the login.
+        (AttemptOutcome::ConnectFailed, None, false),
         (AttemptOutcome::HttpError, Some(503), true),
     ] {
         let routing = Arc::new(FakeRouting {
