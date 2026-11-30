@@ -2,6 +2,7 @@
 
 use super::*;
 use broca_session_store::expired::{self, Marker};
+use std::io;
 
 #[derive(Default)]
 pub(crate) struct ExpiryRead {
@@ -14,15 +15,22 @@ pub(crate) struct ExpiryRead {
 impl StoreRuntime {
     /// Rechecks a failed read that may have used a head retention removed before the read could
     /// open its log or objects. A marker is written before the head is removed and can outlive
-    /// the session it names, so also check that no root has a live head. An I/O error on either
-    /// check does not prove deletion.
+    /// the session it names, so also check that no root has a live head. An inconclusive check
+    /// does not prove deletion.
     pub(crate) fn policy_deleted_without_head(&self, key: &BindIdentity) -> bool {
         self.expiry_markers(key).is_ok_and(|markers| {
             markers
                 .iter()
                 .max_by_key(|marker| marker.seq)
                 .is_some_and(|marker| marker.policy_deleted == Some(true))
-        }) && matches!(self.class_of(key), Ok(None))
+        }) && matches!(
+            broca_records::session_storage::session_storage_class_by(
+                &self.state_root,
+                &broca_core::session_addr(key),
+                head_present_after_delete,
+            ),
+            Ok(None)
+        )
     }
 
     pub(crate) fn expiry_markers(&self, key: &BindIdentity) -> Result<Vec<Marker>, OpenError> {
@@ -251,4 +259,36 @@ impl StoreRuntime {
         }
         Ok(deadline)
     }
+}
+
+fn head_present_after_delete(head: &Path) -> io::Result<bool> {
+    let error = match super::head_present(head) {
+        Ok(present) => return Ok(present),
+        Err(error) => error,
+    };
+    // On Windows a lookup through a directory pending deletion can fail with access denied
+    // rather than not found. Neither error proves deletion. Check the directory entries for
+    // the head itself, or, if that directory can't be listed, for the directory's own name.
+    let folder = head.parent().expect("head has an address directory");
+    match directory_lists(folder, head) {
+        Ok(present) => Ok(present),
+        Err(_) => {
+            let heads = folder.parent().expect("address directory has a parent");
+            if matches!(directory_lists(heads, folder), Ok(false)) {
+                Ok(false)
+            } else {
+                Err(error)
+            }
+        }
+    }
+}
+
+fn directory_lists(folder: &Path, path: &Path) -> io::Result<bool> {
+    let name = path.file_name().expect("head and address paths have names");
+    for entry in std::fs::read_dir(folder)? {
+        if entry?.file_name().eq_ignore_ascii_case(name) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }

@@ -1417,24 +1417,38 @@ impl LineageRegistry {
         params: Box<serde_json::value::RawValue>,
     ) -> Result<Box<serde_json::value::RawValue>, broca_core::compaction_v2::protocol::wire::Refusal>
     {
-        use broca_core::compaction_v2::protocol::wire::Refusal;
+        use broca_core::compaction_v2::protocol::wire::{not_permitted_reasons, Refusal};
         let internal = |message: String| Refusal::new("internal_error", message, None);
-        if let Some(store) = self
-            .store_holding(key)
-            .map_err(|error| internal(error.to_string()))?
-        {
+        let not_held =
+            || Refusal::compaction_not_permitted(not_permitted_reasons::SESSION_NOT_HELD);
+        let entries = method == "session.entries";
+        let store = self.store_holding(key).map_err(|error| {
+            if entries
+                && matches!(error, OpenError::Open(_) | OpenError::Classified { .. })
+                && self.policy_deleted_without_head(key)
+            {
+                not_held()
+            } else {
+                internal(error.to_string())
+            }
+        })?;
+        if let Some(store) = store {
             if method == "session.apply_view" {
                 return crate::store_entries::apply_view(self, &store, key, caller, params).await;
             }
-            return crate::store_entries::compaction_runner(
-                self, &store, key, caller, method, params,
-            )
-            .await;
+            let reply =
+                crate::store_entries::compaction_runner(self, &store, key, caller, method, params)
+                    .await;
+            if entries
+                && matches!(&reply, Err(error) if error.code == "internal_error")
+                && self.policy_deleted_without_head(key)
+            {
+                return Err(not_held());
+            }
+            return reply;
         }
         // A session the store doesn't hold exists nowhere, so no compaction provider holds it.
-        Err(Refusal::compaction_not_permitted(
-            broca_core::compaction_v2::protocol::wire::not_permitted_reasons::SESSION_NOT_HELD,
-        ))
+        Err(not_held())
     }
 
     /// Install the admitter for sends carrying a fetch plan. Set once, before serving; only the
@@ -2563,6 +2577,33 @@ impl LineageRegistry {
         key: &LineageKey,
     ) -> Result<Option<Arc<crate::store_open::StoreRuntime>>, OpenError> {
         self.inner.opener.store_holding(key)
+    }
+
+    pub(crate) fn read_store_holding(
+        &self,
+        key: &LineageKey,
+    ) -> Result<Option<Arc<crate::store_open::StoreRuntime>>, crate::serve::ServeError> {
+        self.store_holding(key)
+            .map_err(|error| self.read_error_after_retention(key, error.into()))
+    }
+
+    pub(crate) fn policy_deleted_without_head(&self, key: &LineageKey) -> bool {
+        self.store_runtime()
+            .is_some_and(|store| store.policy_deleted_without_head(key))
+    }
+
+    /// Preserve the original storage refusal unless retention has already removed the session.
+    pub(crate) fn read_error_after_retention(
+        &self,
+        key: &LineageKey,
+        error: crate::serve::ServeError,
+    ) -> crate::serve::ServeError {
+        use crate::serve::ServeError;
+        if matches!(error, ServeError::Open(..)) && self.policy_deleted_without_head(key) {
+            ServeError::UnknownSession
+        } else {
+            error
+        }
     }
 
     /// Expiring logs blocked from deletion because they are unreadable and the indexed

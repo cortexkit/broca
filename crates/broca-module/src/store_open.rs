@@ -1848,15 +1848,10 @@ fn session_in_two_classes(
 /// `symlink_metadata` of its head in each root. A head that can't be checked is an error, never
 /// read as absent, and a head in two roots is refused `session_in_two_classes`.
 fn head_class(state_root: &Path, key: &BindIdentity) -> Result<Option<StorageClass>, OpenError> {
-    let present = |head: &Path| match std::fs::symlink_metadata(head) {
-        Ok(_) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error),
-    };
     broca_records::session_storage::session_storage_class_by(
         state_root,
         &broca_core::session_addr(key),
-        present,
+        head_present,
     )
     .map_err(
         |error| match broca_records::session_storage::SessionInTwoClasses::of(&error) {
@@ -1867,6 +1862,49 @@ fn head_class(state_root: &Path, key: &BindIdentity) -> Result<Option<StorageCla
             }
         },
     )
+}
+
+fn head_present(head: &Path) -> std::io::Result<bool> {
+    #[cfg(all(test, feature = "test-clock"))]
+    if let Some((_, probe)) = HEAD_PROBE.with(|pending| {
+        let mut pending = pending.borrow_mut();
+        if pending.as_ref().is_some_and(|(path, _)| path == head) {
+            pending.take()
+        } else {
+            None
+        }
+    }) {
+        return probe();
+    }
+    match std::fs::symlink_metadata(head) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(all(test, feature = "test-clock"))]
+type HeadProbe = (
+    std::path::PathBuf,
+    Box<dyn FnOnce() -> std::io::Result<bool>>,
+);
+
+#[cfg(all(test, feature = "test-clock"))]
+thread_local! {
+    static HEAD_PROBE: std::cell::RefCell<Option<HeadProbe>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(test, feature = "test-clock"))]
+pub(crate) fn next_head_probe_for_test(
+    path: std::path::PathBuf,
+    probe: impl FnOnce() -> std::io::Result<bool> + 'static,
+) {
+    HEAD_PROBE.with(|pending| {
+        assert!(pending
+            .borrow_mut()
+            .replace((path, Box::new(probe)))
+            .is_none());
+    });
 }
 
 /// How many times a read probes the session's position again after a writer moved its head

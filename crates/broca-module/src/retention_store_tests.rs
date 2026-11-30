@@ -403,26 +403,16 @@ async fn an_expired_session_in_the_new_storage_is_deleted_with_everything_it_own
 }
 
 #[cfg(feature = "test-clock")]
-async fn read_across_log_removal(
-    deleting: bool,
-) -> Result<crate::serve::SessionReadResponse, crate::serve::ServeError> {
+async fn retained_read_fixture(
+    name: &str,
+    class: StorageClass,
+) -> (Rig, BindIdentity, impl FnOnce(bool)) {
     use broca_session_store::expired::{self, Marker};
     use broca_session_store::record::{Retention, RetentionEvent};
     use cortexkit_role_llm_runner::session_retention::{Keep, RetentionPolicy};
 
-    use crate::serve::{ServeHandler, SessionReadRequest};
-
-    let rig = Rig::new(
-        if deleting {
-            "read-deleting"
-        } else {
-            "read-live-io-error"
-        },
-        Duration::from_secs(600),
-    )
-    .await;
+    let rig = Rig::new(name, Duration::from_secs(600)).await;
     let key = rig.key("retained");
-    let class = StorageClass::Durable;
     rig.seed_in(
         class,
         &key,
@@ -442,26 +432,24 @@ async fn read_across_log_removal(
         false,
     )
     .await;
-    let view = rig.runtime.current_view(&key).await.unwrap().unwrap();
-    let session_id = view.head().session_id;
-    let cipher = view.head().cipher();
-    let history_version = view.head().history_version;
-    drop(view);
-
-    // The reader has the live head in hand. Reproduce the sweeper's marker, head rename and
-    // log removal before the reader can open the log. Leave the head in place for the control:
-    // a marker alone is not proof that deletion reached the head rename.
     let addr = addr(&key);
     let root = class.store_root(&rig.root);
+    let (stored, _) = LocalBackend::new(&root)
+        .read_stored_head(&addr)
+        .unwrap()
+        .unwrap();
+    let (head, _) = broca_session_store::head::open(&stored, &deployment()).unwrap();
     let heads = root.join("heads").join(&addr.0);
     let logs = root.join("logs").join(&addr.0);
     let ephemeral = rig.ephemeral();
     let triple = triple(&key);
-    broca_session_store::backend::after_next_head_read_for_test(move || {
+    // Reproduce retention's marker, head rename and log removal in the same order. For the
+    // control, leave the head in place: the marker alone does not prove that the session is gone.
+    let cut = move |deleting| {
         expired::write(
             &ephemeral,
             &addr,
-            &session_id,
+            &head.session_id,
             Marker {
                 format: 1,
                 triple,
@@ -470,10 +458,10 @@ async fn read_across_log_removal(
                 next_tag: 1,
                 next_notice_seq: 1,
                 runs: vec!["r1".into()],
-                history_version: Some(history_version),
+                history_version: Some(head.history_version),
                 policy_deleted: Some(true),
             },
-            cipher,
+            head.cipher(),
             &deployment(),
         )
         .unwrap();
@@ -481,7 +469,33 @@ async fn read_across_log_removal(
             std::fs::rename(heads.join("head"), heads.join("head.deleting")).unwrap();
         }
         std::fs::remove_dir_all(logs).unwrap();
+    };
+    (rig, key, cut)
+}
+
+#[cfg(feature = "test-clock")]
+fn cut_after_head_reads(skip: usize, cut: impl FnOnce() + 'static) {
+    broca_session_store::backend::after_next_head_read_for_test(move || {
+        if skip == 0 {
+            cut();
+        } else {
+            cut_after_head_reads(skip - 1, cut);
+        }
     });
+}
+
+#[cfg(feature = "test-clock")]
+async fn read_across_log_removal(
+    deleting: bool,
+) -> Result<crate::serve::SessionReadResponse, crate::serve::ServeError> {
+    use crate::serve::{ServeHandler, SessionReadRequest};
+    let name = if deleting {
+        "read-deleting"
+    } else {
+        "read-live-io-error"
+    };
+    let (rig, key, cut) = retained_read_fixture(name, StorageClass::Durable).await;
+    cut_after_head_reads(0, move || cut(deleting));
     rig.registry
         .read(SessionReadRequest::new(key, None, None))
         .await
@@ -505,6 +519,206 @@ async fn session_read_with_a_live_head_preserves_a_log_open_failure() {
         matches!(&read, Err(crate::serve::ServeError::Open(reason, None)) if reason == "broca could not read this session. Try again. If it keeps failing, broca's log has the cause."),
         "{read:?}"
     );
+}
+
+#[cfg(feature = "test-clock")]
+#[tokio::test]
+async fn session_head_racing_retention_deletion_is_unknown_session() {
+    use crate::serve::{ServeError, ServeHandler};
+    let (rig, key, cut) = retained_read_fixture("head-deleting", StorageClass::Durable).await;
+    // Let the cheap position probe finish; cut the head read that loads the full view.
+    cut_after_head_reads(1, move || cut(true));
+    let reply = rig.registry.head(&key).await;
+    assert!(
+        matches!(reply, Err(ServeError::UnknownSession)),
+        "{reply:?}"
+    );
+}
+
+#[cfg(feature = "test-clock")]
+fn fail_head_metadata_probe(head: PathBuf, code: i32, cut: impl FnOnce() + 'static) {
+    use crate::store_open::next_head_probe_for_test;
+    next_head_probe_for_test(head.clone(), move || {
+        cut();
+        next_head_probe_for_test(head, move || Err(std::io::Error::from_raw_os_error(code)));
+        Err(std::io::Error::from_raw_os_error(code))
+    });
+}
+
+#[cfg(feature = "test-clock")]
+#[tokio::test]
+async fn session_head_rechecks_ambiguous_windows_metadata_errors() {
+    use crate::serve::{ServeError, ServeHandler};
+
+    // Win32 ERROR_ACCESS_DENIED and ERROR_DELETE_PENDING. Inject both even when the test
+    // host's OS assigns those numbers a different meaning.
+    for code in [5, 303] {
+        for deleting in [true, false] {
+            let (rig, key, cut) =
+                retained_read_fixture("head-metadata", StorageClass::Durable).await;
+            let head = broca_records::session_storage::session_storage_head(
+                &rig.root,
+                StorageClass::Durable,
+                &addr(&key).0,
+            );
+            fail_head_metadata_probe(head, code, move || cut(deleting));
+            let reply = rig.registry.head(&key).await;
+            if deleting {
+                assert!(
+                    matches!(reply, Err(ServeError::UnknownSession)),
+                    "{code}: {reply:?}"
+                );
+            } else {
+                assert!(
+                    matches!(&reply, Err(ServeError::Open(reason, None)) if reason == "broca could not locate this session. Try again."),
+                    "{code}: {reply:?}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(feature = "test-clock")]
+#[tokio::test]
+async fn read_migration_preflight_defers_to_the_read_after_retention_deletion() {
+    use crate::serve::{ServeError, ServeHandler};
+    let (rig, key, cut) = retained_read_fixture("read-move-check", StorageClass::Durable).await;
+    let head = broca_records::session_storage::session_storage_head(
+        &rig.root,
+        StorageClass::Durable,
+        &addr(&key).0,
+    );
+    let folder = head.parent().unwrap().to_owned();
+    fail_head_metadata_probe(head, 5, move || {
+        cut(true);
+        std::fs::remove_dir_all(folder).unwrap();
+    });
+    rig.registry.check_migration(&key, false).await.unwrap();
+    assert!(matches!(
+        rig.registry.head(&key).await,
+        Err(ServeError::UnknownSession)
+    ));
+}
+
+#[cfg(feature = "test-clock")]
+#[tokio::test]
+async fn session_reader_admission_racing_retention_deletion_is_unknown_session() {
+    use crate::serve::{ServeError, ServeHandler};
+    let (rig, key, cut) = retained_read_fixture("authorize-deleting", StorageClass::Durable).await;
+    // Pass the authorization position probe so the subsequent view load sees the cut.
+    cut_after_head_reads(1, move || cut(true));
+    let access = crate::reader_admission::ReadAccess {
+        op: "session.head".into(),
+        ..Default::default()
+    };
+    let reply = rig.registry.authorize_session_read(&key, &access).await;
+    assert!(
+        matches!(reply, Err(ServeError::UnknownSession)),
+        "{reply:?}"
+    );
+}
+
+#[cfg(feature = "test-clock")]
+#[tokio::test]
+async fn run_status_racing_retention_deletion_is_unknown_session() {
+    use crate::serve::{ServeError, ServeHandler};
+    let (rig, key, cut) = retained_read_fixture("run-status-deleting", StorageClass::Durable).await;
+    cut_after_head_reads(0, move || cut(true));
+    let reply = rig
+        .registry
+        .run_status_reply(&key, broca_protocol::RunId("r1".into()))
+        .await;
+    assert!(
+        matches!(reply, Err(ServeError::UnknownSession)),
+        "{reply:?}"
+    );
+}
+
+#[cfg(feature = "test-clock")]
+#[tokio::test]
+async fn run_status_response_racing_retention_deletion_is_unknown_session() {
+    use crate::serve::{ServeError, ServeHandler};
+    let (rig, key, cut) =
+        retained_read_fixture("status-response-deleting", StorageClass::Durable).await;
+    cut_after_head_reads(0, move || cut(true));
+    let reply = rig
+        .registry
+        .run_status(&key, broca_protocol::RunId("r1".into()))
+        .await;
+    assert!(
+        matches!(reply, Err(ServeError::UnknownSession)),
+        "{reply:?}"
+    );
+}
+
+#[cfg(feature = "test-clock")]
+#[tokio::test]
+async fn status_without_run_id_racing_retention_deletion_is_unknown_session() {
+    use crate::serve::{ServeError, ServeHandler};
+    let (rig, key, cut) = retained_read_fixture("status-deleting", StorageClass::Durable).await;
+    cut_after_head_reads(0, move || cut(true));
+    let reply = rig.registry.status(&key).await;
+    assert!(
+        matches!(reply, Err(ServeError::UnknownSession)),
+        "{reply:?}"
+    );
+}
+
+#[cfg(feature = "test-clock")]
+#[tokio::test]
+async fn send_status_racing_retention_deletion_is_unknown_session() {
+    use crate::serve::{ServeError, ServeHandler};
+    let (rig, key, cut) =
+        retained_read_fixture("send-status-deleting", StorageClass::Durable).await;
+    cut_after_head_reads(0, move || cut(true));
+    let reply = rig
+        .registry
+        .send_status(&key, broca_protocol::RunId("r1".into()), "send", None)
+        .await;
+    assert!(
+        matches!(reply, Err(ServeError::UnknownSession)),
+        "{reply:?}"
+    );
+}
+
+#[cfg(feature = "test-clock")]
+#[tokio::test]
+async fn session_subscribe_racing_retention_deletion_is_unknown_session() {
+    use crate::serve::{ServeError, ServeHandler, SubscribeFrom};
+    let (rig, key, cut) =
+        retained_read_fixture("subscribe-deleting", StorageClass::Ephemeral).await;
+    // Cut the expiry view load, before attaching can take the session lease.
+    cut_after_head_reads(1, move || cut(true));
+    let (sink, _deliveries) = tokio::sync::mpsc::channel(4);
+    let reply = rig
+        .registry
+        .subscribe(&key, SubscribeFrom::Start, sink)
+        .await;
+    assert!(
+        matches!(reply, Err(ServeError::UnknownSession)),
+        "{reply:?}"
+    );
+}
+
+#[cfg(feature = "test-clock")]
+#[tokio::test]
+async fn session_entries_racing_retention_deletion_is_not_held() {
+    use crate::serve::ServeHandler;
+    let (rig, key, cut) = retained_read_fixture("entries-deleting", StorageClass::Durable).await;
+    cut_after_head_reads(0, move || cut(true));
+    let reply = rig
+        .registry
+        .compaction_runner(
+            &key,
+            Some("ck-mc".into()),
+            "session.entries".into(),
+            serde_json::value::to_raw_value(&serde_json::json!({"select": {"by": "after"}}))
+                .unwrap(),
+        )
+        .await;
+    let error = serde_json::to_value(reply.unwrap_err()).unwrap();
+    assert_eq!(error["code"], "compaction_not_permitted", "{error}");
+    assert_eq!(error["detail"]["reason"], "session_not_held", "{error}");
 }
 
 /// An executor that notes, for each transport it is told to retire, whether the session's lease

@@ -2649,16 +2649,19 @@ impl ServeHandler for crate::LineageRegistry {
         access: &crate::reader_admission::ReadAccess,
     ) -> Result<(), ServeError> {
         use crate::store_reads::{StoreReadReply, StoreReadRequest};
-        if let Some(store) = self.store_holding(session)? {
+        if let Some(store) = self.read_store_holding(session)? {
             return match store
                 .read(
                     self,
                     session,
                     StoreReadRequest::AuthorizationRead(access.clone()),
                 )
-                .await?
+                .await
+                .map_err(|error| self.read_error_after_retention(session, error))?
             {
-                Some(StoreReadReply::AuthorizationRead(result)) => result,
+                Some(StoreReadReply::AuthorizationRead(result)) => {
+                    result.map_err(|error| self.read_error_after_retention(session, error))
+                }
                 None => {
                     self.authorize_session(session, access.principal.as_ref())
                         .await
@@ -2731,7 +2734,16 @@ impl ServeHandler for crate::LineageRegistry {
         Some(crate::LineageRegistry::memory_report(self).await)
     }
     async fn check_migration(&self, session: &LineageKey, write: bool) -> Result<(), ServeError> {
-        self.check_move(session, write).map_err(Into::into)
+        let result = self.check_move(session, write).map_err(ServeError::from);
+        if !write
+            && matches!(&result, Err(ServeError::Open(..)))
+            && self.policy_deleted_without_head(session)
+        {
+            // There is no head to check for a move. Let the read answer for an absent session:
+            // for example, a media read refuses unknown_media rather than unknown_session.
+            return Ok(());
+        }
+        result
     }
     fn compaction_supported(&self) -> bool {
         crate::LineageRegistry::compaction_supported(self)
@@ -3234,10 +3246,11 @@ impl ServeHandler for crate::LineageRegistry {
         send_id: &str,
         principal: Option<&broca_protocol::BindPrincipal>,
     ) -> Result<broca_wire::SendReplyWire, ServeError> {
-        if let Some(store) = self.store_holding(session)? {
+        if let Some(store) = self.read_store_holding(session)? {
             return crate::store_status::StoreRead::new(&store, session, self)
                 .send_status(own_run, send_id, principal)
-                .await;
+                .await
+                .map_err(|error| self.read_error_after_retention(session, error));
         }
         Err(ServeError::UnknownSend)
     }
@@ -3543,18 +3556,15 @@ impl ServeHandler for crate::LineageRegistry {
     ) -> Result<(), ServeError> {
         use crate::actor::SubscribeOutcome;
         let outcome = match from {
-            SubscribeFrom::Start => {
-                self.route_subscribe(session, FromCursor::Start, sink)
-                    .await?
-            }
-            SubscribeFrom::Live => self.route_subscribe_live(session, sink).await?,
+            SubscribeFrom::Start => self.route_subscribe(session, FromCursor::Start, sink).await,
+            SubscribeFrom::Live => self.route_subscribe_live(session, sink).await,
             SubscribeFrom::After { wal_seq, sub_index } => {
                 self.route_subscribe(
                     session,
                     FromCursor::After(broca_core::Cursor::new(wal_seq, sub_index)),
                     sink,
                 )
-                .await?
+                .await
             }
             SubscribeFrom::Resume { cursor } => {
                 let (Some(incarnation), Some(digest)) =
@@ -3576,9 +3586,10 @@ impl ServeHandler for crate::LineageRegistry {
                     },
                     sink,
                 )
-                .await?
+                .await
             }
-        };
+        }
+        .map_err(|error| self.read_error_after_retention(session, error.into()))?;
         match outcome {
             SubscribeOutcome::Attached => Ok(()),
             SubscribeOutcome::Reopen => unreachable!("registry retry consumes Reopen"),
@@ -3599,14 +3610,7 @@ impl ServeHandler for crate::LineageRegistry {
                 .and_then(|()| crate::store_read::serve_unwritten(&req)),
             Err(error) => Err(error.into()),
         };
-        if matches!(&reply, Err(ServeError::Open(..)))
-            && self
-                .store_runtime()
-                .is_some_and(|store| store.policy_deleted_without_head(&req.session))
-        {
-            return Err(ServeError::UnknownSession);
-        }
-        reply
+        reply.map_err(|error| self.read_error_after_retention(&req.session, error))
     }
 
     async fn store_history_head(
@@ -3642,14 +3646,16 @@ impl ServeHandler for crate::LineageRegistry {
         principal: Option<&broca_protocol::BindPrincipal>,
         scope: &broca_protocol::SendScope,
     ) -> Result<broca_wire::HeadResponse, ServeError> {
-        match self.store_holding(session)? {
-            Some(store) => {
-                crate::store_head::serve_head(self, &store, session, principal, scope).await
-            }
+        match self.read_store_holding(session)? {
+            Some(store) => crate::store_head::serve_head(self, &store, session, principal, scope)
+                .await
+                .map_err(|error| self.read_error_after_retention(session, error)),
             // A session no send created: its head names nothing, as an unwritten one's does.
             // One retention deleted still answers expired.
             None => {
-                self.check_expired(session, None).await?;
+                self.check_expired(session, None)
+                    .await
+                    .map_err(|error| self.read_error_after_retention(session, error.into()))?;
                 Ok(broca_wire::HeadResponse::default())
             }
         }
@@ -4165,7 +4171,11 @@ impl ServeHandler for crate::LineageRegistry {
 
     async fn status(&self, session: &LineageKey) -> Result<StatusResponse, ServeError> {
         use crate::actor::LineageStatus;
-        match self.route_status(session).await? {
+        match self
+            .route_status(session)
+            .await
+            .map_err(|error| self.read_error_after_retention(session, error.into()))?
+        {
             // A run whose sign-in probe is still deciding answers as the paused run it is.
             LineageStatus::Idle | LineageStatus::Probing => Ok(StatusResponse::Idle),
             LineageStatus::Active { run_id, step } => Ok(StatusResponse::Active {
@@ -4181,12 +4191,15 @@ impl ServeHandler for crate::LineageRegistry {
         session: &LineageKey,
         run_id: broca_protocol::RunId,
     ) -> Result<RunStatusResponse, ServeError> {
-        if let Some(store) = self.store_holding(session)? {
+        if let Some(store) = self.read_store_holding(session)? {
             return crate::store_status::StoreRead::new(&store, session, self)
                 .run_status(&run_id)
-                .await;
+                .await
+                .map_err(|error| self.read_error_after_retention(session, error));
         }
-        self.check_expired(session, Some(&run_id.0)).await?;
+        self.check_expired(session, Some(&run_id.0))
+            .await
+            .map_err(|error| self.read_error_after_retention(session, error.into()))?;
         Ok(RunStatusResponse::Unknown)
     }
 
@@ -4209,12 +4222,15 @@ impl ServeHandler for crate::LineageRegistry {
         session: &LineageKey,
         run_id: broca_protocol::RunId,
     ) -> Result<broca_wire::RunStatusReply, ServeError> {
-        if let Some(store) = self.store_holding(session)? {
+        if let Some(store) = self.read_store_holding(session)? {
             return crate::store_status::StoreRead::new(&store, session, self)
                 .run_status_reply(&run_id)
-                .await;
+                .await
+                .map_err(|error| self.read_error_after_retention(session, error));
         }
-        self.check_expired(session, Some(&run_id.0)).await?;
+        self.check_expired(session, Some(&run_id.0))
+            .await
+            .map_err(|error| self.read_error_after_retention(session, error.into()))?;
         Ok(RunStatusResponse::Unknown.into())
     }
 }
