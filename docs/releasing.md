@@ -42,20 +42,32 @@ result, and then confirms `components.broca.version` and
 An index timeout after a successful workflow means the release may already be public.
 Do not move its tag or cut another release to work around an index delay.
 
+## Rehearsal
+
+Once the rehearsal workflow is on the default branch, run
+`gh workflow run release-rehearsal.yml --ref <branch> -f version=X.Y.Z` against a
+branch with the workflow and the matching crate version. It needs no release tag
+or passing push-triggered CI run. It runs the same builds, version smoke tests,
+and packaging as the release (including macOS signing and notarization). Download
+the two ZIPs and their SHA-256 sidecars for each platform from the run's
+`release-<platform>` Actions artifacts. The rehearsal creates no draft and
+publishes nothing to GitHub Releases.
+
 ## What is published
 
-For each `darwin`, `linux`, and `windows` target, on both `arm64` and `x64`, the
-release has `ck-broca-<os>-<arch>.zip` and `broca-session-<os>-<arch>.zip`. Each
-archive contains its executable at the root (`.exe` on Windows) and has a sibling
-`.zip.sha256` in `shasum -a 256` format. The release also has the exact tagged
-`release-manifest.json` with `requires_core` and `windows` status. Windows ZIPs are
+For each of `darwin-arm64`, `linux-x64`, `linux-arm64`, `windows-x64`, and
+`windows-arm64`, the release has `ck-broca-<os>-<arch>.zip` and
+`broca-session-<os>-<arch>.zip`. Each archive contains its executable at the
+root (`.exe` on Windows) and has a sibling `.zip.sha256` in `shasum -a 256` format.
+The release also has the exact tagged `release-manifest.json` with `requires_core`
+and `windows` status. Windows ZIPs are
 built, version-smoke-tested and checked like the others; they do **not** attest to
 passing the native suite. Readers can check `windows.status == "release incomplete"`
 and `windows.native_suite_passed == false`. Only change that status once native
 Windows release evidence is available and the release gates have been updated.
 
 The workflow first verifies the commit, tag, notes and manifest and creates a
-GitHub draft. After all six builds succeed, it uploads the complete asset set to
+GitHub draft. After all five builds succeed, it uploads the complete asset set to
 that draft, downloads each asset from GitHub Releases by ID, and compares the
 bytes and ZIP checksums against the builds. The publish job rechecks the draft's
 asset IDs and tag before making it public. Failed builds or asset checks leave

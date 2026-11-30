@@ -14,10 +14,9 @@ import zipfile
 VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 WINDOWS_NOTE = "Windows: release incomplete (native suite has not run)."
 ARCHIVES = {
-    f"{binary}-{os}-{arch}.zip"
+    f"{binary}-{platform}.zip"
     for binary in ("ck-broca", "broca-session")
-    for os in ("darwin", "linux", "windows")
-    for arch in ("arm64", "x64")
+    for platform in ("darwin-arm64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
 }
 ASSETS = ARCHIVES | {name + ".sha256" for name in ARCHIVES} | {"release-manifest.json"}
 

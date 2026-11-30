@@ -1052,7 +1052,8 @@ class WorkflowGraph(unittest.TestCase):
 
     def test_release_downloads_each_platform_artifact_into_the_shared_asset_directory(self):
         jobs = self.workflow('release.yml')['jobs']
-        platforms = [build['platform'] for build in jobs['build']['strategy']['matrix']['include']]
+        build = self.workflow(Path(jobs['build']['uses']).name)['jobs']['build']
+        platforms = [row['platform'] for row in build['strategy']['matrix']['include']]
         verify = next(step['run'] for step in jobs['verify-assets']['steps']
                       if 'scripts/download-ci-artifact.py' in step.get('run', ''))
         loop = re.search(r'^for platform in (.+); do$', verify, re.MULTILINE)

@@ -20,11 +20,11 @@ for name in DEVELOPER_ID_APPLICATION_CERTIFICATE_BASE64 DEVELOPER_ID_APPLICATION
     APP_STORE_CONNECT_API_KEY APP_STORE_CONNECT_API_KEY_ID APP_STORE_CONNECT_API_ISSUER_ID; do
     [[ -n ${!name:-} ]] || fail "missing Actions secret: $name"
 done
-source_dir=${1:?usage: macos-sign-notarize.sh SOURCE_DIR DIST_DIR darwin-ARCH VERSION}
+source_dir=${1:?usage: macos-sign-notarize.sh SOURCE_DIR DIST_DIR darwin-arm64 VERSION}
 dist_dir=${2:?missing output directory}
 platform=${3:?missing platform}
 version=${4:?missing version}
-[[ $platform == darwin-arm64 || $platform == darwin-x64 ]] || fail "invalid macOS release platform: $platform"
+[[ $platform == darwin-arm64 ]] || fail "invalid macOS release platform: $platform"
 credentials_dir=$(mktemp -d "${RUNNER_TEMP:?missing Actions runner temp}/broca-sign.XXXXXX")
 keychain="$credentials_dir/developer-id.keychain-db"
 keychain_password=$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')

@@ -13,8 +13,17 @@ import zipfile
 import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
+WORKFLOWS = ROOT / '.github/workflows'
+RELEASE_BUILD = './.github/workflows/release-build.yml'
 VERSION = '1.2.3'
 TAG = f'v{VERSION}'
+TARGETS = {
+    'darwin-arm64': 'aarch64-apple-darwin',
+    'linux-x64': 'x86_64-unknown-linux-gnu',
+    'linux-arm64': 'aarch64-unknown-linux-gnu',
+    'windows-x64': 'x86_64-pc-windows-msvc',
+    'windows-arm64': 'aarch64-pc-windows-msvc',
+}
 SECRETS = {
     'DEVELOPER_ID_APPLICATION_CERTIFICATE_BASE64',
     'DEVELOPER_ID_APPLICATION_CERTIFICATE_PASSWORD',
@@ -22,17 +31,35 @@ SECRETS = {
     'APP_STORE_CONNECT_API_KEY_ID',
     'APP_STORE_CONNECT_API_ISSUER_ID',
 }
+SIGNING_SECRETS = {name: '${{ secrets.' + name + ' }}' for name in SECRETS}
 
 
 class Workflow(unittest.TestCase):
+    @staticmethod
+    def workflow(name):
+        return yaml.load((WORKFLOWS / name).read_text(), Loader=yaml.BaseLoader)
+
+    def assert_version_input(self, workflow, trigger):
+        self.assertEqual(set(workflow['on']), {trigger})
+        version = workflow['on'][trigger]['inputs']['version']
+        self.assertEqual(version['required'], 'true')
+        self.assertEqual(version['type'], 'string')
+
+    def assert_build_call(self, job, prerequisite):
+        self.assertEqual(job, {
+            'needs': prerequisite,
+            'uses': RELEASE_BUILD,
+            'with': {'version': '${{ inputs.version }}'},
+            'secrets': SIGNING_SECRETS,
+        })
+
     def test_dispatch_only_and_publish_depends_on_verified_draft(self):
-        workflow = yaml.load((ROOT / '.github/workflows/release.yml').read_text(), Loader=yaml.BaseLoader)
-        self.assertEqual(set(workflow['on']), {'workflow_dispatch'})
-        self.assertEqual(workflow['on']['workflow_dispatch']['inputs']['version']['required'], 'true')
+        workflow = self.workflow('release.yml')
+        self.assert_version_input(workflow, 'workflow_dispatch')
         jobs = workflow['jobs']
         self.assertEqual(jobs['verify']['needs'], 'gate')
         self.assertEqual(jobs['draft']['needs'], 'verify')
-        self.assertEqual(jobs['build']['needs'], 'draft')
+        self.assert_build_call(jobs['build'], 'draft')
         self.assertEqual(set(jobs['verify-assets']['needs']), {'draft', 'build'})
         self.assertEqual(set(jobs['publish']['needs']), {'draft', 'verify-assets'})
         for name, mode in [('draft', 'draft'), ('verify-assets', 'verify'), ('publish', 'publish')]:
@@ -42,14 +69,47 @@ class Workflow(unittest.TestCase):
             self.assertEqual(len(steps), 1)
             self.assertNotIn('continue-on-error', steps[0])
             self.assertNotIn('if', steps[0])
-        matrix = jobs['build']['strategy']['matrix']['include']
-        self.assertEqual({row['target'] for row in matrix}, {
-            'aarch64-apple-darwin', 'x86_64-apple-darwin', 'aarch64-unknown-linux-gnu',
-            'x86_64-unknown-linux-gnu', 'aarch64-pc-windows-msvc', 'x86_64-pc-windows-msvc',
+
+    def test_shared_build_targets_and_macos_signing(self):
+        workflow = self.workflow(Path(RELEASE_BUILD).name)
+        self.assert_version_input(workflow, 'workflow_call')
+        self.assertEqual(workflow['on']['workflow_call']['secrets'], {
+            name: {'required': 'true'} for name in SECRETS
         })
-        sign_step, = [step for step in jobs['build']['steps'] if 'macos-sign-notarize.sh' in step.get('run', '')]
+        self.assertEqual(set(workflow['jobs']), {'build'})
+        build = workflow['jobs']['build']
+        self.assertNotIn('needs', build)
+        matrix = build['strategy']['matrix']
+        self.assertEqual(set(matrix), {'include'})
+        self.assertCountEqual([(row['platform'], row['target']) for row in matrix['include']], TARGETS.items())
+        sign_step, = [step for step in build['steps'] if 'macos-sign-notarize.sh' in step.get('run', '')]
         self.assertEqual(sign_step['if'], "runner.os == 'macOS'")
-        self.assertEqual(sign_step['env'], {name: '${{ secrets.' + name + ' }}' for name in SECRETS})
+        self.assertEqual(sign_step['env'], SIGNING_SECRETS)
+
+    def test_rehearsal_checks_version_and_uses_the_release_build(self):
+        workflow = self.workflow('release-rehearsal.yml')
+        self.assert_version_input(workflow, 'workflow_dispatch')
+        jobs = workflow['jobs']
+        self.assertEqual(set(jobs), {'verify-version', 'build'})
+        self.assert_build_call(jobs['build'], 'verify-version')
+        self.assertEqual(jobs['build']['uses'], self.workflow('release.yml')['jobs']['build']['uses'])
+        verify = jobs['verify-version']
+        self.assertNotIn('needs', verify)
+        self.assertNotIn('if', verify)
+        version_step, = [step for step in verify['steps'] if 'run' in step]
+        self.assertNotIn('if', version_step)
+        self.assertEqual(version_step['env'], {'VERSION': '${{ inputs.version }}'})
+        self.assertEqual(version_step['run'], 'python3 scripts/release/release.py version "$VERSION"')
+
+    def test_rehearsal_and_shared_build_cannot_publish(self):
+        for name in ('release-rehearsal.yml', Path(RELEASE_BUILD).name):
+            with self.subTest(workflow=name):
+                workflow = self.workflow(name)
+                self.assertEqual(workflow['permissions'], {'contents': 'read'})
+                for job in workflow['jobs'].values():
+                    self.assertIn(job.get('permissions', {}), ({}, {'contents': 'read'}))
+                    for step in job.get('steps', []):
+                        self.assertNotIn('github-assets.sh', step.get('run', ''))
 
 
 class ReleaseSteps(unittest.TestCase):
@@ -84,7 +144,7 @@ elif args[:2] == ['release', 'create']:
 elif args[:2] == ['release', 'view']:
     print(42)
 elif args[:2] == ['release', 'upload']:
-    assert len([arg for arg in args if arg.startswith('assets/')]) == 25
+    assert len([arg for arg in args if arg.startswith('assets/')]) == 21
 elif args == ['api', 'repos/cortexkit/broca/releases/42']:
     assets = json.loads(pathlib.Path('fixture-inventory.json').read_text())
     if os.getenv('REPLACE_ASSET'):
@@ -120,16 +180,15 @@ with open(os.environ['CALLS'], 'a') as log:
         rows = self.calls.read_text().splitlines() if self.calls.exists() else []
         return [args for executable, args in map(json.loads, rows) if executable == name]
 
-    def prepare_assets(self):
+    def prepare_assets(self, platforms=TARGETS):
         assets = self.root / 'assets'
         assets.mkdir()
         for binary in ('ck-broca', 'broca-session'):
-            for platform in ('darwin', 'linux', 'windows'):
-                for arch in ('arm64', 'x64'):
-                    name = f'{binary}-{platform}-{arch}.zip'
-                    data = f'fixture bytes for {name}'.encode()
-                    (assets / name).write_bytes(data)
-                    (assets / (name + '.sha256')).write_text(f'{hashlib.sha256(data).hexdigest()}  {name}\n')
+            for platform in platforms:
+                name = f'{binary}-{platform}.zip'
+                data = f'fixture bytes for {name}'.encode()
+                (assets / name).write_bytes(data)
+                (assets / (name + '.sha256')).write_text(f'{hashlib.sha256(data).hexdigest()}  {name}\n')
         names = sorted([asset.name for asset in assets.iterdir()] + ['release-manifest.json'])
         inventory = [{'id': idx, 'name': name, 'state': 'uploaded'} for idx, name in enumerate(names, 100)]
         (self.root / 'fixture-inventory.json').write_text(json.dumps(inventory))
@@ -154,13 +213,13 @@ with open(os.environ['CALLS'], 'a') as log:
         self.assertEqual([cmd[:2] for cmd in self.events('gh')],
                          [['api', '--paginate'], ['release', 'create'], ['release', 'view']])
 
-    def test_all_25_assets_are_downloaded_before_publish(self):
+    def test_all_21_assets_are_downloaded_before_publish(self):
         self.prepare_assets()
         run = self.run_step('github-assets', 'verify')
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         calls = self.events('gh')
         self.assertEqual(calls[0][:2], ['release', 'upload'])
-        self.assertEqual(len([call for call in calls if call[:2] == ['api', '-H']]), 25)
+        self.assertEqual(len([call for call in calls if call[:2] == ['api', '-H']]), 21)
         self.assertNotIn('PATCH', [arg for call in calls for arg in call])
         self.stub('git', '''
 if args[0] == 'rev-parse':
@@ -178,6 +237,13 @@ elif args[:4] != ['fetch', '--quiet', '--no-tags', 'origin']:
         run = self.run_step('github-assets', 'verify')
         self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertIn('wrong release asset set', run.stderr)
+        self.assertEqual(self.events('gh'), [])
+
+    def test_intel_macos_assets_refuse_before_upload(self):
+        self.prepare_assets((*TARGETS, 'darwin-x64'))
+        run = self.run_step('github-assets', 'verify')
+        self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn("unexpected ['broca-session-darwin-x64.zip'", run.stderr)
         self.assertEqual(self.events('gh'), [])
 
     def test_corrupt_download_does_not_produce_publish_inventory(self):
@@ -251,6 +317,13 @@ print(json.dumps({'id': 'fixture', 'status': os.getenv('NOTARY_RESULT', 'Accepte
                 self.assertEqual(bundle.namelist(), [binary])
         self.assertEqual(self.events('security')[-1][0], 'delete-keychain')
         self.assertEqual(list(self.root.glob('broca-sign.*')), [])
+
+    def test_macos_refuses_intel_target_without_touching_a_keychain(self):
+        credentials = self.prepare_macos()
+        run = self.run_step('macos-sign-notarize', 'source', 'dist', 'darwin-x64', VERSION, **credentials)
+        self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn('invalid macOS release platform: darwin-x64', run.stderr)
+        self.assertEqual(self.events('security'), [])
 
     def test_macos_refuses_an_invalid_notary_result_even_when_notarytool_exits_zero(self):
         credentials = self.prepare_macos()
