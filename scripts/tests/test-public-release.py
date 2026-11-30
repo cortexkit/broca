@@ -296,6 +296,8 @@ if args[0] == '--force':
     assert args[1:4] == ['--options', 'runtime', '--timestamp']
 elif args[0] == '--verify':
     assert '--strict' in args
+    # A requirement given without "=" is read as a file path and fails on a real Mac.
+    assert any(arg.startswith('-R=anchor apple generic') for arg in args), args
 elif args[0] == '--display':
     print('CodeDirectory flags=0x10000(runtime)', file=sys.stderr)
 else:

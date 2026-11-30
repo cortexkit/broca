@@ -70,7 +70,8 @@ for binary in ck-broca broca-session; do
     archive="$binary-$platform.zip"
     [[ ! -e $dist_dir/$archive ]] || fail "archive already exists: $archive"
     codesign --force --options runtime --timestamp --keychain "$keychain" --sign "$identity" "$executable"
-    codesign --verify --strict -R 'anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists' "$executable"
+    # -R takes a file path unless the requirement text starts with "=".
+    codesign --verify --strict -R='anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists' "$executable"
     details=$(codesign --display --verbose=4 "$executable" 2>&1)
     [[ $details =~ flags=[^[:space:]]*\(.*runtime ]] || fail "$binary is not signed with hardened runtime"
     [[ $("$executable" --version) == "$binary $version" ]] || fail "signed $binary does not report version $version"
