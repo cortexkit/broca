@@ -9,6 +9,7 @@ use std::{
 
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine};
+use broca_module_serve::{client::SessionClient, wire::VaultAuditResponse};
 use broca_subc::{RouteHandle, RouteOpenRetry, SubcConnection};
 use cortexkit_role_extractor::{
     describe::ImageLimits,
@@ -130,6 +131,10 @@ fn image_surface(path: PathBuf, optional: bool) -> Option<PathBuf> {
 
 impl Subject {
     async fn start() -> Option<Self> {
+        Self::start_with_vault("extractor-conformance", vault::Vault::default()).await
+    }
+
+    async fn start_with_vault(name: &str, vault: vault::Vault) -> Option<Self> {
         let daemon = broca_test_support::subc_bin("ck-subc", "SUBC_CORE_BIN");
         if !daemon.exists() {
             assert!(
@@ -154,7 +159,7 @@ impl Subject {
             cfg!(windows) && std::env::var_os("BROCA_REQUIRE_SUBC").is_none(),
         );
         let scratch = broca_test_support::scratch_root();
-        let root = scratch.join(format!("extractor-conformance-{}", std::process::id()));
+        let root = scratch.join(format!("{name}-{}", std::process::id()));
         broca_test_support::remove_rig_dir(&root);
         let config = root.join("config");
         let data = root.join("data-home");
@@ -285,7 +290,7 @@ impl Subject {
         })
         .await;
         Some(Self {
-            _vault: vault::register(&connection).await,
+            _vault: vault::register(&connection, vault).await,
             _daemon: daemon,
             provider,
             connection,
@@ -293,6 +298,36 @@ impl Subject {
             nonce,
             image_fixtures,
         })
+    }
+
+    async fn ready_workers_ai(&self) {
+        let connection = SubcConnection::connect(&self.connection).await.unwrap();
+        let identity =
+            broca_protocol::BindIdentity::new(self.project.clone(), "core", "extractor-audit");
+        let client = SessionClient::bind_with_timeout(
+            connection,
+            "broca",
+            identity,
+            broca_test_support::EVENT_HANG_GUARD,
+        )
+        .await
+        .expect("bind management route for extractor vault audit");
+        // The extractor route can bind before broca's background credential listing completes.
+        // A successful audit installs the same listing before replying, without sending an extraction.
+        let audit = client.vault_audit().await.expect("audit extractor vault");
+        let VaultAuditResponse::Checked { rows, .. } = audit else {
+            panic!("extractor rig needs a checked credential listing: {audit:?}");
+        };
+        assert!(
+            rows.iter().any(|row| {
+                row.credential_id == vault::CREDENTIAL_ID
+                    && row
+                        .referenced_by
+                        .iter()
+                        .any(|key| key == "apikey:cloudflare-workers-ai")
+            }),
+            "extractor rig needs the Workers AI credential in its listing: {rows:?}"
+        );
     }
 }
 
@@ -450,6 +485,7 @@ async fn extractor_conformance_suite_passes_against_the_real_daemon() {
     let Some(subject) = Subject::start().await else {
         return;
     };
+    subject.ready_workers_ai().await;
     let report = run_suite(&subject).await;
     print!("{}", report.render());
     let passed = report
@@ -489,6 +525,52 @@ async fn extractor_conformance_suite_passes_against_the_real_daemon() {
             report.render()
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn extractor_audit_makes_workers_ai_ready_while_boot_listings_are_held() {
+    let listings = Arc::new(vault::HeldListings::default());
+    let vault = vault::Vault {
+        startup_listings: Some(listings.clone()),
+    };
+    let Some(subject) = Subject::start_with_vault("extractor-startup-listing", vault).await else {
+        return;
+    };
+    broca_test_support::wait_for(
+        "broca's boot credential listings",
+        listings.arrived.notified(),
+        || "the vault has not received both startup credential.list_scoped calls".into(),
+    )
+    .await;
+    let route = subject.route().await.unwrap();
+    let request = json!({
+        "batch_id": "startup-mapping",
+        "model": CLAIRIC,
+        "fields": {"zeta": {"type": "text"}, "alpha": {"type": "number", "decimals": 2}},
+        "items": [{"state": "startup-first", "reference_date": "2026-03-10"}, {"state": "startup-second"}],
+        "options": {"quantiles": true},
+    })
+    .to_string();
+    let cold = route.request("extract.run", &request).await.unwrap();
+    let Reply::Response(body) = cold else {
+        panic!("expected an admitted batch while the listing is held: {cold:?}");
+    };
+    let cold: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(cold["items"][0]["error"]["code"], "provider_error");
+    assert_eq!(cold["items"][0]["error"]["class"], "transient");
+    assert!(cold["items"][0]["error"].get("retry_after_ms").is_none());
+    assert!(subject.received("startup-first").await.is_empty());
+
+    subject.ready_workers_ai().await;
+    let reply = route.request("extract.run", &request).await.unwrap();
+    for (index, state) in ["startup-first", "startup-second"].iter().enumerate() {
+        assert_eq!(
+            subject.received(state).await.len(),
+            1,
+            "item {index} never reached the stand-in after the audit: {reply:?}"
+        );
+    }
+    listings.release.send_replace(true);
 }
 
 #[test]
