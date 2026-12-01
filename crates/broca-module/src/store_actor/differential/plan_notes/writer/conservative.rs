@@ -6,6 +6,8 @@ use broca_provider::{
     wire::{FrozenRenderConfig, WireFamily},
 };
 
+mod sender_templates;
+
 const SIG: &str = "reasoning-from-the-old-prefix";
 
 fn signed(id: &str, text: Option<&str>) -> Vec<NormalizedEvent> {

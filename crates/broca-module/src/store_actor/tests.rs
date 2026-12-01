@@ -354,6 +354,8 @@ pub(super) struct LoopExecutor {
     pub(super) close_gate: Option<Arc<Notify>>,
     /// What the `read` tool answers.
     pub(super) tool_text: String,
+    /// What the catalog says can replace a frozen tool definition at a prefix rebuild.
+    pub(super) compatible_tools: std::sync::Mutex<Vec<broca_core::tool_plane::CompatibleTool>>,
     /// Whether each model call first waits for the media the actor sends the run, as a run
     /// whose provider renders media does.
     pub(super) waits_for_media: bool,
@@ -426,6 +428,7 @@ pub(super) struct GatedTools {
     inner: StubToolPlane,
     gate: Option<(Arc<Notify>, Arc<Notify>)>,
     major_changed: Option<serde_json::Value>,
+    compatible_tools: Vec<broca_core::tool_plane::CompatibleTool>,
 }
 
 impl GatedTools {
@@ -434,12 +437,22 @@ impl GatedTools {
             inner: StubToolPlane::new().with_canned_text("read", text),
             gate,
             major_changed: None,
+            compatible_tools: Vec::new(),
         }
     }
 }
 
 #[async_trait]
 impl broca_core::tool_plane::ToolPlane for GatedTools {
+    async fn compatible_tools(
+        &self,
+        _: &BindIdentity,
+        _: Option<&broca_protocol::SessionScope>,
+        _: &broca_records::record::PlanManifest,
+    ) -> Vec<broca_core::tool_plane::CompatibleTool> {
+        self.compatible_tools.clone()
+    }
+
     async fn batch_started(
         &self,
         ctx: &broca_core::tool_plane::BatchCtx,
@@ -511,6 +524,7 @@ pub(super) fn executor(
         approval_gate: None,
         close_gate: None,
         tool_text: "file contents".into(),
+        compatible_tools: Default::default(),
         waits_for_media: false,
         steer_yields: Default::default(),
         rebuild_points: Default::default(),
@@ -631,6 +645,9 @@ impl RunExecutor for LoopExecutor {
             };
             let mut tools = GatedTools::new(&self.tool_text, self.planes.tool_gate.clone());
             tools.major_changed.clone_from(&self.planes.major_changed);
+            tools
+                .compatible_tools
+                .clone_from(&self.compatible_tools.lock().unwrap());
             // The wall clock, as the module's executor reads it: a queued ordered send's expiry
             // is judged at a run's boundaries by the same clock the run reads.
             let now = || {
