@@ -51,10 +51,8 @@ An archive tombstone hides the retained copy and refuses both reads and writes w
 names the archive id. A restore uses a new cut id for `diverged`, `import`, and `activate`,
 even on the original Mac.
 
-This release can read archive tombstones, but `agent_data.describe` omits `archive` and
-`agent_data.release` refuses the archive form. A later release will advertise and accept
-archive releases together, once older readers have been upgraded. Releases to another Mac
-are unchanged.
+`agent_data.describe` advertises archive support with `archive: true`, and
+`agent_data.release` accepts releases to an archive. Releases to another Mac are unchanged.
 
 Before a session's first record is written, its writer records the session's row. If the
 index can't take it, the writer creates and syncs the owner-only, content-free

@@ -1,12 +1,15 @@
 use super::*;
 
 const ARCHIVE: &str = "11112222333344445555666677778888";
-pub(super) const DISABLED: &str = "This broca does not accept archive releases yet.";
 
-pub(super) fn enable_if_available(_rig: &mut Rig) {
-    #[cfg(feature = "test-hooks")]
-    _rig.enable_archive_releases();
-}
+// Published read-refused-archive.json and send-refused-archive.json are byte-identical.
+const READER_SAMPLE: &[u8] = br#"{
+  "code": "session_held_elsewhere",
+  "detail": {
+    "archive": "11112222333344445555666677778888"
+  },
+  "message": "The agent is archived in 11112222333344445555666677778888."
+}"#;
 
 async fn exported(rig: &Rig, mover: &mut Wire, session: &BindIdentity) -> Value {
     let params = rig.params(CUT, std::slice::from_ref(session));
@@ -21,64 +24,38 @@ fn release(params: &Value) -> Value {
 }
 
 #[tokio::test]
-async fn production_archive_release_gate_is_off() {
-    let rig = Rig::new("archive-gate-off", Arc::new(FakeDoor::default())).await;
+async fn production_describe_advertises_archive_and_release_succeeds() {
+    let rig = Rig::new("archive-release", Arc::new(FakeDoor::default())).await;
     let session = rig.session("archivable");
     rig.seed(&session, true).await;
     let mut mover = Wire::new(&rig, entorhinal(), true).await;
-    assert!(mover
-        .call("describe", json!({}))
-        .await
-        .unwrap()
-        .get("archive")
-        .is_none());
-
     let params = rig.params(CUT, std::slice::from_ref(&session));
     let sidecar = rig.fence(&session);
     let authority = broca_module::cut_state::CutStore::new(&rig.root).path(CUT);
-    let error = assert_code(
-        mover.call("release", release(&params)).await,
-        "invalid_request",
-    );
-    assert_eq!(error["message"], DISABLED);
+    assert_code(mover.call("release", release(&params)).await, "cut_unknown");
     assert!(!authority.exists());
     assert!(!sidecar.with_extension("moving").exists());
     assert!(!sidecar.with_extension("moved").exists());
 
-    let params = exported(&rig, &mut mover, &session).await;
-    let old_cut = std::fs::read(&authority).unwrap();
-    let old_freeze = std::fs::read(sidecar.with_extension("moving")).unwrap();
-    let old_store = rig.stored(&session);
-    let error = assert_code(
-        mover.call("release", release(&params)).await,
-        "invalid_request",
-    );
-    assert_eq!(error["message"], DISABLED);
-    assert_eq!(std::fs::read(&authority).unwrap(), old_cut);
-    assert_eq!(
-        std::fs::read(sidecar.with_extension("moving")).unwrap(),
-        old_freeze
-    );
-    assert_eq!(rig.stored(&session), old_store);
-    assert!(!sidecar.with_extension("moved").exists());
+    archive(&rig, &mut mover, &session).await;
+    assert!(authority.exists());
+    assert!(!sidecar.with_extension("moving").exists());
+    assert!(sidecar.with_extension("moved").exists());
 }
 
-#[cfg(feature = "test-hooks")]
 async fn archive(rig: &Rig, mover: &mut Wire, session: &BindIdentity) -> Value {
     assert_eq!(
         mover.call("describe", json!({})).await.unwrap()["archive"],
         true
     );
     let params = exported(rig, mover, session).await;
-    let request = release(&params);
     assert_eq!(
-        mover.call("release", request.clone()).await.unwrap(),
+        mover.call("release", release(&params)).await.unwrap(),
         json!({"enforced":true})
     );
     params
 }
 
-#[cfg(feature = "test-hooks")]
 #[tokio::test]
 async fn archive_tombstone_persists_across_restart_and_release_replays() {
     use broca_records::{move_fence, session_storage::StorageClass};
@@ -87,8 +64,7 @@ async fn archive_tombstone_persists_across_restart_and_release_replays() {
         head::{self, ArchiveResidence, Residence},
     };
 
-    let mut rig = Rig::new("archive-persistence", Arc::new(FakeDoor::default())).await;
-    rig.enable_archive_releases();
+    let rig = Rig::new("archive-persistence", Arc::new(FakeDoor::default())).await;
     let session = rig.session("archivable");
     rig.seed(&session, true).await;
     let mut mover = Wire::new(&rig, entorhinal(), true).await;
@@ -119,7 +95,7 @@ async fn archive_tombstone_persists_across_restart_and_release_replays() {
     assert!(serde_json::from_slice::<move_fence::Moved>(&bytes).is_err());
     assert!(!sidecar.with_extension("moving").exists());
 
-    // The restarted reader refuses the old copy even with archive writing still disabled.
+    // The tombstone still hides the retained copy after restart.
     let mut reader = Wire::new(&rig, Value::Null, false).await;
     reader.bind_session(&session).await;
     let error = assert_code(
@@ -129,8 +105,7 @@ async fn archive_tombstone_persists_across_restart_and_release_replays() {
     assert_eq!(error["detail"]["archive"], ARCHIVE);
     drop(reader);
 
-    let mut writer_rig = rig.reopen().await;
-    writer_rig.enable_archive_releases();
+    let writer_rig = rig.reopen().await;
     let mut mover = Wire::new(&writer_rig, entorhinal(), true).await;
     let request = release(&params);
     assert_eq!(
@@ -151,11 +126,9 @@ async fn archive_tombstone_persists_across_restart_and_release_replays() {
     );
 }
 
-#[cfg(feature = "test-hooks")]
 #[tokio::test]
 async fn archive_refuses_local_reads_and_sends_with_the_archive_id() {
-    let mut rig = Rig::new("archive-refusal", Arc::new(FakeDoor::default())).await;
-    rig.enable_archive_releases();
+    let rig = Rig::new("archive-refusal", Arc::new(FakeDoor::default())).await;
     let session = rig.session("archivable");
     rig.seed(&session, true).await;
     let mut reader = Wire::new(&rig, Value::Null, false).await;
@@ -179,23 +152,19 @@ async fn archive_refuses_local_reads_and_sends_with_the_archive_id() {
             format!("The agent is archived in {ARCHIVE}.")
         );
         assert_eq!(body["detail"], json!({"archive":ARCHIVE}));
+        let bytes = serde_json::to_vec_pretty(&body).unwrap();
+        assert_eq!(bytes, READER_SAMPLE, "{name} refusal differs: {body}");
         if let Some(dir) = std::env::var_os("BROCA_HELD_ELSEWHERE_SAMPLES") {
             let dir = PathBuf::from(dir);
             std::fs::create_dir_all(&dir).unwrap();
-            std::fs::write(
-                dir.join(format!("{name}-refused-archive.json")),
-                serde_json::to_vec_pretty(&body).unwrap(),
-            )
-            .unwrap();
+            std::fs::write(dir.join(format!("{name}-refused-archive.json")), bytes).unwrap();
         }
     }
 }
 
-#[cfg(feature = "test-hooks")]
 #[tokio::test]
 async fn archive_restores_its_transcript_to_the_same_store_under_a_new_cut() {
-    let mut rig = Rig::new("archive-restore", Arc::new(FakeDoor::default())).await;
-    rig.enable_archive_releases();
+    let rig = Rig::new("archive-restore", Arc::new(FakeDoor::default())).await;
     let session = rig.session("archivable");
     rig.seed(&session, true).await;
     let mut reader = Wire::new(&rig, Value::Null, false).await;

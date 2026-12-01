@@ -3628,11 +3628,14 @@ async fn send_serve_error(
             return send_error_body(writer, ver, channel, epoch, corr, body).await;
         }
         ServeError::SessionArchived { archive } => {
+            let detail =
+                cortexkit_role_llm_runner::session_retention::SessionHeldElsewhereDetail::new()
+                    .with_archive(archive.as_str());
             let body = ErrorBody::new(
                 cortexkit_role_llm_runner::errors::SESSION_HELD_ELSEWHERE,
                 err.to_string(),
             )
-            .with_detail(serde_json::json!({"archive":archive}));
+            .with_detail(serde_json::to_value(detail).map_err(|e| ServeIoError(e.to_string()))?);
             return send_error_body(writer, ver, channel, epoch, corr, body).await;
         }
         ServeError::Expired { expired_at_ms } => {

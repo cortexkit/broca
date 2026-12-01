@@ -151,11 +151,6 @@ impl AgentDataService {
         }
     }
 
-    #[cfg(feature = "test-hooks")]
-    pub fn enable_archive_releases_for_test(&mut self) {
-        self.cuts.enable_archive_releases_for_test();
-    }
-
     pub async fn reconcile_boot(&self) -> Result<(), ErrorBody> {
         if let Some((path, error)) =
             broca_records::move_fence::rebuild_fence_index_for_boot(&self.root)

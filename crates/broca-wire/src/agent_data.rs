@@ -53,4 +53,5 @@ pub fn describe_reply() -> describe::DescribeReply {
         )],
         false,
     )
+    .with_archive(true)
 }

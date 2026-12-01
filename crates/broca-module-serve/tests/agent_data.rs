@@ -199,12 +199,6 @@ impl Rig {
     async fn reopen(&self) -> Self {
         rig(self.root.clone(), self.door.clone(), deployment_key()).await
     }
-    #[cfg(feature = "test-hooks")]
-    fn enable_archive_releases(&mut self) {
-        Arc::get_mut(&mut self.service)
-            .unwrap()
-            .enable_archive_releases_for_test();
-    }
     fn session(&self, name: &str) -> BindIdentity {
         BindIdentity::new("/same/project", "broca", name)
     }
@@ -612,7 +606,7 @@ async fn describe_is_internal_and_declares_the_agent_owned_store() {
     let mut internal = Wire::new(&rig, entorhinal(), true).await;
     assert_eq!(
         internal.call("describe", json!({})).await.unwrap(),
-        json!({"ref_kinds":["broca-session"],"stores":[{"name":"broca/session-wals","sync_class":"agent"}],"external":false})
+        serde_json::from_str::<Value>(include_str!("golden/agent_data.describe.json")).unwrap()
     );
     let manifest = internal.manifest.clone();
     assert!(manifest["capabilities"]["provides"]
@@ -865,8 +859,7 @@ fn vectors(name: &str) -> Value {
 }
 #[tokio::test]
 async fn contract_request_vectors_pass_through_internal_serve() {
-    let mut rig = Rig::new("request-vectors", Arc::new(FakeDoor::default())).await;
-    archive::enable_if_available(&mut rig);
+    let rig = Rig::new("request-vectors", Arc::new(FakeDoor::default())).await;
     let mut wire = Wire::new(&rig, entorhinal(), true).await;
     let cases = vectors("requests.json");
     assert_code(wire.raw(serde_json::to_vec(&json!({"method":"agent_data.describe","params":{},"principal":"reserved:entorhinal"})).unwrap()).await,"invalid_request");
@@ -884,12 +877,11 @@ async fn contract_request_vectors_pass_through_internal_serve() {
             // declare. Those valid requests can be refused as unsupported kinds
             // after decoding, but must not fail the request decoder.
             if error["code"] == "invalid_request" {
-                let expected = if !cfg!(feature = "test-hooks") && params.get("archive").is_some() {
-                    archive::DISABLED
-                } else {
-                    "broca does not hold this session ref"
-                };
-                assert_eq!(error["message"], expected, "{}", case["name"]);
+                assert_eq!(
+                    error["message"], "broca does not hold this session ref",
+                    "{}",
+                    case["name"]
+                );
             }
         }
     }
@@ -984,8 +976,7 @@ async fn contract_step_vectors_pass_through_internal_serve() {
 async fn contract_idempotency_vectors_replay_before_resolving_sessions() {
     use broca_module::cut_state::{CutState, CutStore, Reply};
     for case in vectors("idempotency.json")["cases"].as_array().unwrap() {
-        let mut rig = Rig::new("idempotency-vector", Arc::new(FakeDoor::default())).await;
-        archive::enable_if_available(&mut rig);
+        let rig = Rig::new("idempotency-vector", Arc::new(FakeDoor::default())).await;
         let first = &case["first"];
         let mut state = CutState {
             refs: first["params"]
@@ -1011,13 +1002,6 @@ async fn contract_idempotency_vectors_replay_before_resolving_sessions() {
         }
         let mut wire = Wire::new(&rig, entorhinal(), true).await;
         let result = wire.raw(serde_json::to_vec(&case["again"]).unwrap()).await;
-        if !cfg!(feature = "test-hooks") && case["again"]["params"].get("archive").is_some() {
-            assert_eq!(
-                assert_code(result, "invalid_request")["message"],
-                archive::DISABLED
-            );
-            continue;
-        }
         match case["outcome"].as_str().unwrap() {
             "replay" => assert_eq!(result.unwrap(), witness, "{}", case["name"]),
             "id_reused" => {

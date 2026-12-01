@@ -115,28 +115,13 @@ pub trait CutArtifacts: Send + Sync {
 pub struct CutStore {
     root: PathBuf,
     locks: Mutex<HashMap<String, Weak<AsyncMutex<()>>>>,
-    archive_releases: bool,
 }
 impl CutStore {
     pub fn new(state_root: impl Into<PathBuf>) -> Self {
         Self {
             root: state_root.into(),
             locks: Mutex::new(HashMap::new()),
-            // Older broca cannot read an archive tombstone. Enable writing and advertising
-            // archive releases only after a release that can read the tombstone is live.
-            archive_releases: false,
         }
-    }
-    #[cfg(feature = "test-hooks")]
-    pub fn enable_archive_releases_for_test(&mut self) {
-        self.archive_releases = true;
-    }
-
-    fn archive_release_is_disabled(&self, request: &Request) -> bool {
-        use contract::release::ReleaseTarget;
-        !self.archive_releases
-            && matches!(request, Request::Release(release)
-                if matches!(release.target, ReleaseTarget::Archive { .. }))
     }
     pub fn path(&self, cut_id: &str) -> PathBuf {
         self.root
@@ -220,9 +205,6 @@ impl CutStore {
     ) -> Result<(), ErrorBody> {
         if let Some(intent) = &state.intent {
             let request = intent_request(intent)?;
-            if self.archive_release_is_disabled(&request) {
-                return Ok(());
-            }
             let reconciled = match artifacts.reconcile(state, read_only).await {
                 Ok(reply) => reply,
                 Err(error) => {
@@ -298,19 +280,9 @@ impl CutStore {
             ));
         }
         let request = Request::decode(method, params)?;
-        if self.archive_release_is_disabled(&request) {
-            return Err(refusal(
-                "invalid_request",
-                "This broca does not accept archive releases yet.",
-                Value::Null,
-            ));
-        }
         let op = request.op();
         if op == Op::Describe {
-            return serde_json::to_value(
-                contract::describe_reply().with_archive(self.archive_releases),
-            )
-            .map_err(unavailable);
+            return serde_json::to_value(contract::describe_reply()).map_err(unavailable);
         }
         let Some(cut_id) = params.get("cutId").and_then(Value::as_str) else {
             return artifacts.apply(&request, &CutState::default()).await;

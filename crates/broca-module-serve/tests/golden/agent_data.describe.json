@@ -1,0 +1,6 @@
+{
+  "archive": true,
+  "external": false,
+  "ref_kinds": ["broca-session"],
+  "stores": [{"name": "broca/session-wals", "sync_class": "agent"}]
+}

@@ -75,6 +75,7 @@ fn broca_describe_names_its_agent_owned_wal_store() {
     assert_eq!(
         serde_json::to_value(agent_data::describe_reply()).unwrap(),
         json!({
+            "archive": true,
             "ref_kinds": ["broca-session"],
             "stores": [{"name": "broca/session-wals", "sync_class": "agent"}],
             "external": false
