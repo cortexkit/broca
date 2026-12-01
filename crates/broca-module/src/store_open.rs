@@ -95,6 +95,8 @@ pub struct StoreRuntime {
     /// Whole objects read, as a medium's bytes are, in tests.
     #[cfg(all(test, feature = "test-clock"))]
     pub(crate) object_reads: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(test)]
+    held_reopen_projection: Option<(Arc<tokio::sync::Notify>, PathBuf)>,
 }
 
 /// One class root's setup parts.
@@ -308,7 +310,21 @@ impl StoreRuntime {
             class_probes: Arc::default(),
             #[cfg(all(test, feature = "test-clock"))]
             object_reads: Arc::default(),
+            #[cfg(test)]
+            held_reopen_projection: None,
         })
+    }
+
+    /// Holds background seeding on reopened actors and lets the test choose where their
+    /// projection readers look. The actor's session and closed reads still use the real root.
+    #[cfg(test)]
+    pub(crate) fn with_held_reopen_projection(
+        mut self,
+        gate: Arc<tokio::sync::Notify>,
+        readers_root: PathBuf,
+    ) -> Self {
+        self.held_reopen_projection = Some((gate, readers_root));
+        self
     }
 
     /// Whether a deployment key is available for new encrypted data.
@@ -1448,7 +1464,20 @@ impl StoreRuntime {
                 self.deployment_shared(),
             )));
         let readers_root = class.store_root(&self.state_root);
-        actor = actor.with_readers(Arc::new(move || LocalBackend::new(readers_root.clone())));
+        let readers = Arc::new(move || LocalBackend::new(readers_root.clone()));
+        #[cfg(not(test))]
+        let mut actor = actor.with_readers(readers);
+        #[cfg(test)]
+        let mut actor = match &self.held_reopen_projection {
+            Some((gate, root)) if create.is_none() => {
+                let root = root.clone();
+                actor.with_readers_held(
+                    Arc::new(move || LocalBackend::new(root.clone())),
+                    Arc::clone(gate),
+                )
+            }
+            _ => actor.with_readers(readers),
+        };
         if let Some(billing) = &self.billing {
             actor = actor.with_billing(billing.clone());
         }

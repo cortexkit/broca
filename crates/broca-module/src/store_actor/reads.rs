@@ -147,9 +147,6 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             }
         }
         let stream_head = self.fanout.as_ref().and_then(|fanout| fanout.head());
-        store
-            .parked_pages()
-            .keep(&addr, class, &self.session, stream_head.flatten());
         let context = crate::store_reads::ReadContext {
             labels: crate::store_awaits::Labels(Some(self.executor.clone())),
             token_counts: None,
@@ -165,12 +162,21 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             entry_speaks_for: crate::store_entries::EntryAttribution::Known(false),
             class: Some(class),
         };
-        let reply = Box::pin(crate::store_reads::execute_head(
-            &self.session,
-            &context,
-            Self::head_cursor(&self.session, self.fanout.as_ref(), stream_head),
-        ))
+        // Idle close can beat background seeding. Use the cursor the close head resolves,
+        // without rereading the log or changing which head error takes precedence. The
+        // actor still holds the lease, and both reads use the same immutable session position.
+        let session = &self.session;
+        let cursor = Self::head_cursor(session, self.fanout.as_ref(), stream_head);
+        let mut page_cursor = stream_head.flatten();
+        let reply = Box::pin(crate::store_reads::execute_head(session, &context, async {
+            let resolved = cursor.await;
+            page_cursor = resolved.as_ref().ok().copied().flatten();
+            resolved
+        }))
         .await;
+        store
+            .parked_pages()
+            .keep(&addr, class, session, page_cursor);
         match reply {
             crate::store_reads::StoreReadReply::Head(Ok(head)) => {
                 store

@@ -1478,14 +1478,32 @@ async fn paused_session_reads_stay_in_the_view_without_opening_an_actor() {
     }
 }
 
-#[tokio::test]
-async fn sealed_pages_after_a_paused_actor_closes_load_no_view_and_match_fresh_bytes() {
-    let m = module(vec![
-        read_step("a1"),
-        text_step("a2", "first reply"),
-        text_step("b1", "second reply"),
-        text_step("c1", "third reply"),
-    ])
+/// Reopens a sealed, paused session with its background projection held until the test runtime
+/// shuts down. The actor has to resolve the cursor at close without the background seed.
+async fn paused_actor_with_sealed_pages(cursor_read_fails: bool) -> (Module, String) {
+    let m = module_with_runtime(
+        |gate| {
+            Arc::new(executor(
+                vec![
+                    read_step("a1"),
+                    text_step("a2", "first reply"),
+                    text_step("b1", "second reply"),
+                    text_step("c1", "third reply"),
+                ],
+                Some(gate),
+            ))
+        },
+        |runtime| {
+            let root = if cursor_read_fails {
+                runtime.state_root().join("missing-projection-store")
+            } else {
+                runtime
+                    .state_root()
+                    .join(broca_records::SESSION_STORAGE_DIR)
+            };
+            runtime.with_held_reopen_projection(Arc::new(Notify::new()), root)
+        },
+    )
     .await;
     active(m.send("r1", "first").await);
     m.in_step("r1", 1).await;
@@ -1553,6 +1571,12 @@ async fn sealed_pages_after_a_paused_actor_closes_load_no_view_and_match_fresh_b
         .await
         .unwrap();
     assert_eq!(m.status("paused").await["state"], "paused");
+    (m, first_mid)
+}
+
+#[tokio::test]
+async fn sealed_pages_after_a_paused_actor_closes_load_no_view_and_match_fresh_bytes() {
+    let (m, first_mid) = paused_actor_with_sealed_pages(false).await;
     m.close().await;
     let runtime = m.runtime();
     let view_counts = || runtime.views().memory(|_| 0);
@@ -1656,6 +1680,56 @@ async fn sealed_pages_after_a_paused_actor_closes_load_no_view_and_match_fresh_b
     assert_eq!(counts.hits, 6);
     assert_eq!(counts.held.entries, 0);
     assert_eq!(counts.misses.get("position_changed"), Some(&1));
+    assert!(m.registry.stop_and_seal().await);
+}
+
+#[tokio::test]
+async fn sealed_page_falls_back_when_the_closing_actor_cannot_resolve_its_cursor() {
+    let (m, _) = paused_actor_with_sealed_pages(true).await;
+    let StoreReadOutcome::Served(head) = m.ask_actor(StoreReadRequest::Head).await else {
+        panic!("the actor answers the head request");
+    };
+    assert!(matches!(
+        *head,
+        StoreReadReply::Head(Err(crate::serve::ServeError::Open(reason, _)))
+            if reason.starts_with("the session's control stream can't be projected:")
+    ));
+
+    let runtime = m.runtime();
+    let failed = || {
+        runtime
+            .heads()
+            .counts()
+            .not_kept
+            .get("failed")
+            .copied()
+            .unwrap_or(0)
+    };
+    let before = failed();
+    m.close().await;
+    assert_eq!(failed(), before + 1);
+    assert_eq!(runtime.parked_pages().memory().held.entries, 0);
+
+    // Closed reads have a working reader. The failed close must not leave a partial page context.
+    let request = StoreReadRequest::Page(PageRequest {
+        from_ordinal: Some(1),
+        limit: Some(1),
+        ..Default::default()
+    });
+    let StoreReadReply::Page(Ok(fresh)) = m.fresh(&request).await else {
+        panic!("the view serves the sealed page");
+    };
+    let StoreReadReply::Page(Ok(served)) = m.served(&request).await else {
+        panic!("the stored read serves the sealed page");
+    };
+    assert_eq!(
+        serde_json::to_vec(&served.response).unwrap(),
+        serde_json::to_vec(&fresh.response).unwrap(),
+    );
+    let counts = runtime.parked_pages().memory();
+    assert_eq!(counts.hits, 0);
+    assert_eq!(counts.misses.get("not_kept"), Some(&1));
+    assert!(m.registry.slot_state(&m.key).is_none());
     assert!(m.registry.stop_and_seal().await);
 }
 
