@@ -585,7 +585,7 @@ fn comparable(mut value: Value) -> Value {
 cipher_tests!(
     held_status_and_late_continuation_match_after_restart,
     a_stop_yielded_hold_survives_the_seal_and_restart,
-    boot_sweep_seals_store_orphans_without_a_run_index,
+    boot_sweep_recovers_store_orphans_without_a_run_index,
     a_held_pause_keeps_a_queued_interrupt_parked_after_restart
 );
 
@@ -743,7 +743,7 @@ async fn held_restart(cipher: Cipher, yield_at_stop: bool) {
     }
 }
 
-async fn boot_sweep_seals_store_orphans_without_a_run_index(cipher: Cipher) {
+async fn boot_sweep_recovers_store_orphans_without_a_run_index(cipher: Cipher) {
     let mut restarted = Vec::new();
     let mut originals = Vec::new();
     for store in [true] {
@@ -763,10 +763,21 @@ async fn boot_sweep_seals_store_orphans_without_a_run_index(cipher: Cipher) {
         let side = original.restarted().await;
         if store {
             // Neither side has a run index. Discovery must come from the session store's heads.
+            // The orphan was cut mid model step: its seal pauses it, and with restart resumes
+            // enabled, as a starting process enables them, it continues.
+            side.registry.enable_restart_resumes();
             let sweep = side.registry.recover_store_crash_orphans().await.unwrap();
             assert_eq!(sweep.inspected, 1, "{sweep:?}");
             assert_eq!(sweep.recovered, 1, "{sweep:?}");
             assert!(sweep.failed.is_empty(), "{sweep:?}");
+            broca_test_support::wait_until("the continued orphan completes", || async {
+                match side.status().await["state"].as_str() {
+                    Some("completed") => Ok(()),
+                    other => Err(format!("{other:?}")),
+                }
+            })
+            .await;
+            side.idle().await;
             let again = side.registry.recover_store_crash_orphans().await.unwrap();
             assert_eq!(
                 again.recovered, 0,
@@ -775,16 +786,22 @@ async fn boot_sweep_seals_store_orphans_without_a_run_index(cipher: Cipher) {
         }
         assert_eq!(
             side.executor.provider.inner.calls().len(),
-            0,
-            "sealing must not call the model"
+            1,
+            "the cut step is sent once more"
         );
         assert_eq!(side.executor.tools.0.load(Ordering::SeqCst), 0);
         restarted.push(side);
         originals.push(original);
     }
     broca_test_support::pin!("alike", restarted[0].status().await);
-    broca_test_support::pin!("alike", restarted[0].result().await);
-    assert_eq!(restarted[0].status().await["state"], "interrupted");
+    // The message id is minted from the writer's generation, which each run draws anew.
+    let mut result = restarted[0].result().await;
+    result["final_message"]
+        .as_object_mut()
+        .unwrap()
+        .remove("mid");
+    broca_test_support::pin!("alike", result);
+    assert_eq!(restarted[0].status().await["state"], "completed");
     for side in originals.iter().chain(&restarted) {
         assert!(side.registry.stop_and_seal().await);
     }
@@ -876,7 +893,9 @@ async fn startup_read_is_served_while_background_recovery_is_pending() {
         sweep.recovered, 1,
         "an untouched orphan is recovered in the background"
     );
-    assert_eq!(restarted.status().await["state"], "interrupted");
+    // The orphan was cut mid model step, so its seal paused it for the restart. Restart resumes
+    // aren't enabled here, so it waits, sending nothing, and stays a recovery candidate.
+    assert_eq!(restarted.status().await["state"], "paused");
     assert_eq!(restarted.executor.provider.inner.calls().len(), 0);
     let again = restarted
         .registry
@@ -884,8 +903,8 @@ async fn startup_read_is_served_while_background_recovery_is_pending() {
         .await
         .unwrap();
     assert_eq!(
-        again.inspected, 0,
-        "the durable terminal retires its candidate: {again:?}"
+        again.inspected, 1,
+        "a run paused for the restart stays a candidate: {again:?}"
     );
     assert!(restarted.registry.stop_and_seal().await);
     original
@@ -1050,11 +1069,12 @@ async fn startup_read_recovers_its_own_orphan_without_global_sweep() {
         .unwrap()
         .unwrap();
     let view = runtime.current_view(&reboot.key).await.unwrap().unwrap();
-    assert_eq!(
-        view.operations.run.as_ref().unwrap().finished,
-        Some(broca_protocol::RunFinishReason::Interrupted)
-    );
-    assert_eq!(reboot.status().await["state"], "interrupted");
+    // The orphan was cut mid model step, so its seal paused it for the restart; it continues
+    // once restart resumes are enabled, which this module never does.
+    let run = view.operations.run.as_ref().unwrap();
+    assert_eq!(run.finished, None);
+    assert_eq!(run.paused, Some(broca_protocol::PauseReason::Restart));
+    assert_eq!(reboot.status().await["state"], "paused");
     assert_eq!(reboot.executor.provider.inner.calls().len(), 0);
     assert!(reboot.registry.stop_and_seal().await);
     original

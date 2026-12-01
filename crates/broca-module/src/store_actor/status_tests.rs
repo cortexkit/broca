@@ -723,12 +723,13 @@ async fn crash_with_a_queued_send(dir: std::path::PathBuf) {
     .unwrap();
 }
 
-/// A run a crash cut off, with a send queued behind it, on a session no actor holds.
-/// `run.status` opens the session, sealing the run and draining the queued send before any read
-/// observes the recovered state. The interrupted terminal is stable
-/// across later reads and completion of the queued run.
+/// A run a crash cut off mid model step, with a send queued behind it, on a session no actor
+/// holds. `run.status` opens the session, whose recovery pauses the run for the restart before
+/// any read observes the recovered state; the queued send waits behind the pause. With no restart
+/// resumes enabled in this module, the answers are stable across later reads and the actor's
+/// close.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_crashed_run_reads_as_its_seal_and_status_recovers_the_session() {
+async fn a_crashed_run_reads_as_paused_for_the_restart_once_status_recovers_the_session() {
     let store_dir = scratch();
     crash_with_a_queued_send(store_dir.clone()).await;
     let steps = || vec![text_step("a2", "again")];
@@ -743,48 +744,26 @@ async fn a_crashed_run_reads_as_its_seal_and_status_recovers_the_session() {
     ];
     assert!(
         store.registry.slot_state(&store.key).is_some(),
-        "the recovered actor holds r2's gated model call: {before:?}"
+        "the read opened the session: {before:?}"
     );
-    assert_eq!(before[0]["state"], json!("interrupted"), "{}", before[0]);
-    assert_eq!(before[0]["reason"], json!("runner_crash"), "{}", before[0]);
-    assert_eq!(
-        before[0]["error"]["provider_code"],
-        json!("previous_process_ended_unsealed"),
-        "{}",
-        before[0]
-    );
-    assert_eq!(before[2]["state"], json!("active"), "{}", before[2]);
-    same(
-        &before[0],
-        "run.status of the crashed run",
-        Some("interrupted"),
-    );
-    same(
-        &before[1],
-        "run.result of the crashed run",
-        Some("interrupted"),
-    );
-    // The session's own status recovers it; the queued send then runs, its model call held
-    // until the status is read.
+    assert_eq!(before[0]["state"], json!("paused"), "{}", before[0]);
+    assert_eq!(before[0]["reason"], json!("restart"), "{}", before[0]);
+    same(&before[0], "run.status of the crashed run", Some("paused"));
+    same(&before[1], "run.result of the crashed run", None);
+    same(&before[2], "run.status of the queued run", None);
     let statuses = [store.status().await];
     store_gate.notify_one();
     store.closed().await;
-    let after = [store.run_status("r1").await, store.run_result("r1").await];
+    let after = [
+        store.run_status("r1").await,
+        store.run_result("r1").await,
+        store.run_status("r2").await,
+    ];
     assert_eq!(
-        after[..],
-        before[..2],
-        "the crashed run's answers once it is sealed"
+        after, before,
+        "the crashed run's answers once its actor closed"
     );
-    for run in ["r1", "r2"] {
-        same(
-            &store.run_status(run).await,
-            &format!("run.status {run} once recovered"),
-            None,
-        );
-    }
-    assert_eq!(store.run_status("r2").await["state"], json!("completed"));
     broca_test_support::pin!("the session's status as it recovers", statuses[0]);
-    assert_eq!(statuses[0]["run_id"], json!("r2"), "{}", statuses[0]);
 }
 
 mod open_recovery {
@@ -933,9 +912,11 @@ mod open_recovery {
         assert_eq!(after["state"], json!("cancelled"), "{after}");
     }
 
-    /// A run cut off mid-step, with no cancel, reads as the crash seal its open writes.
+    /// A run cut off mid model step, with no cancel: its open pauses it for the restart and sends
+    /// the step again, so no read can know its end. The read is refused until the open records
+    /// the pause, and then reads as paused for the restart.
     #[tokio::test]
-    async fn a_run_cut_off_mid_step_reads_as_its_crash_seal() {
+    async fn a_run_cut_off_mid_step_is_refused_until_its_open_pauses_it() {
         let parts = SharedParts::new(Box::new(MemoryParts::default()));
         let (commands, served, backend) = actor_with(
             executor(Vec::new(), Some(Arc::new(Notify::new()))),
@@ -949,10 +930,46 @@ mod open_recovery {
         served.abort();
         let _ = served.await;
         drop(commands);
-        let before = read(backend, &parts, "r1").await.unwrap();
-        assert_eq!(before["state"], json!("interrupted"), "{before}");
-        assert_eq!(before["reason"], json!("runner_crash"), "{before}");
+        assert_eq!(
+            read(backend, &parts, "r1").await,
+            Err("unrecorded r1".into())
+        );
         recover(backend, &parts).await;
-        assert_eq!(read(backend, &parts, "r1").await.unwrap(), before);
+        let after = read(backend, &parts, "r1").await.unwrap();
+        assert_eq!(after["state"], json!("paused"), "{after}");
+        assert_eq!(after["reason"], json!("restart"), "{after}");
+    }
+
+    /// Records the refusal a stored read of a crash orphan gives before its open records the
+    /// pause, as the serve layer maps it, when `BROCA_RESTART_RESUME_SAMPLE_DIR` names a folder.
+    #[tokio::test]
+    async fn capture_run_end_unrecorded_sample() {
+        let Some(dir) = std::env::var_os("BROCA_RESTART_RESUME_SAMPLE_DIR") else {
+            return;
+        };
+        let parts = SharedParts::new(Box::new(MemoryParts::default()));
+        let (commands, served, backend) = actor_with(
+            executor(Vec::new(), Some(Arc::new(Notify::new()))),
+            parts.clone(),
+        )
+        .await;
+        send(&commands, "r1", "first").await;
+        served.abort();
+        let _ = served.await;
+        drop(commands);
+        let session = view(backend).await;
+        let Err(error) = run_facts(&session, &parts, "r1", false, None).await else {
+            panic!("a crash orphan's end is unrecorded");
+        };
+        let crate::serve::ServeError::Open(message, class) = error.serve(&triple(), Some("r1"))
+        else {
+            panic!("run_end_unrecorded is an open refusal");
+        };
+        let sample = json!({"serve_error": "Open", "message": message, "class": class});
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut bytes = serde_json::to_vec_pretty(&sample).unwrap();
+        bytes.push(b'\n');
+        std::fs::write(dir.join("05-crash-orphan.stored-read-refusal.json"), bytes).unwrap();
     }
 }

@@ -1,0 +1,192 @@
+//! What becomes of a run that a stopping or crashed broca process left running: it pauses for
+//! the restart and continues afterwards, or it ends `Interrupted`.
+
+use super::*;
+
+/// How many times in a row a restart may cut the same model step and have it sent again. A cut
+/// beyond this ends the run `Interrupted` (`restart_loop`): a step that keeps stopping
+/// broca, or keeps being cut by restarts, would otherwise be sent forever.
+pub const RESTART_RESENDS: usize = 2;
+
+/// Whether a run cut off where it stands, by a stopping broca or by a crash, continues after the
+/// restart rather than ending `Interrupted`, as far as the run's state folded from its records
+/// decides it: nobody asked it to stop, and no tool call of its current step was dispatched. That holds while its model
+/// step is in flight (awaiting the response, or streaming text or tool-call arguments) and while
+/// a tool turn's calls wait for their batch to start. A model request has no side effect, so a
+/// step cut mid-way is sent again from its start. A run with an open batch keeps the at-most-once
+/// rules of a tool call that may have run, and ends as it did before.
+///
+/// The restart cut bound ([`RESTART_RESENDS`]) is read from the log by [`seal`], so a run this
+/// says continues may still end at that bound.
+pub fn continues_after_cut(run: &broca_session_store::fold::operations::Run) -> bool {
+    run.finished.is_none()
+        && run.cancel.is_none()
+        && run.open_batch.is_none()
+        && run.resolution() == Resolution::Resume
+}
+
+/// How many times restarts already cut the run's current step: the restart pauses written after
+/// the step's first `StepStart`. Each continuation of a cut step writes a new `StepStart` with the
+/// same step id and each cut a new pause, so the count survives every crash it guards against.
+/// A step not yet started has none.
+async fn restart_cuts<W: Writer>(writer: &W, run_id: &str) -> Result<usize, LoopError> {
+    let step_id = run_state(writer).completed_steps + 1;
+    let records = writer.open_log_records().await?;
+    let Some(first) = records.iter().position(|(_, record)| {
+        matches!(record, Record::StepStart(start) if start.run_id == run_id && start.step_id == step_id)
+    }) else {
+        return Ok(0);
+    };
+    Ok(records[first..]
+        .iter()
+        .filter(|(_, record)| {
+            matches!(record, Record::Pause(pause)
+                if pause.run_id == run_id && pause.reason == PauseReason::Restart)
+        })
+        .count())
+}
+
+/// Ends or pauses the session's unfinished latest run, sending nothing: on a graceful stop
+/// (`SealCause::Shutdown`), or when a session opens on a run a crashed process left running
+/// (`SealCause::CrashOrphan`), which first records the resume.
+///
+/// A run that [`continues_after_cut`] pauses for the restart (`Pause{restart}`), as a run stopped
+/// at a step boundary does, and the restart resume sends its current step again from its start,
+/// rendered from the records as the cut attempt was. No record is written for the cut attempt
+/// itself: the step's `StepStart` without a `StepEnd`, followed by the pause, is its durable
+/// trace. The run's task is aborted with the attempt in flight, and nothing collects the record
+/// of it that the transport can hand over when stopped through `broca_core::ShutdownSeal`, so an
+/// attempt record written here would carry made-up digests; a crash can't write one at all.
+/// Usage the provider never reported stays absent. A cut past [`RESTART_RESENDS`] of the same
+/// step ends the run as below, naming `restart_loop`.
+///
+/// Any other run ends `Interrupted`. An open batch closes as a crash resume closes it
+/// ([`open_batch_close_out`]), whatever its calls' state. With no open batch, a tool turn whose
+/// calls were never dispatched is kept, each call answered as never run, so nothing already
+/// written is dropped. Then the run ends, all in one batch, naming the crash or the shutdown.
+///
+/// Only a run that was running is sealed here: a paused run waits for its own resume, and a run
+/// whose last step already ended is finished by [`resume`].
+pub async fn seal<W, P, T>(
+    writer: &mut W,
+    parts: &dyn Parts,
+    seams: &Seams<'_, P, T>,
+    cause: broca_core::seal::SealCause,
+) -> Result<Finished, LoopError>
+where
+    W: Writer,
+    P: Provider,
+    T: ToolPlane,
+{
+    use broca_core::seal::SealCause;
+    let run = writer
+        .operations()
+        .run
+        .as_ref()
+        .ok_or(LoopError::Unsupported("a session with no run to seal"))?;
+    if let Some(reason) = run.finished {
+        return Ok(finished(writer, reason));
+    }
+    let run_id = run.run_id.clone();
+    let resolution = run.resolution();
+    if !matches!(resolution, Resolution::Resume | Resolution::Interrupted(_)) {
+        return Err(LoopError::Unsupported("sealing a run that wasn't running"));
+    }
+    let continues = continues_after_cut(run);
+    let admission = frozen_admission(run, parts)?;
+    let runner = runner_of_start(writer, parts, &run_id).await?;
+    // The closing results message is placed with the facts its run's frozen rules give it, as a
+    // resume places it.
+    let mut placed = Placed {
+        calls: Default::default(),
+        floor_mid: Default::default(),
+        runner,
+        rich_ui: admission
+            .manifest
+            .as_ref()
+            .and_then(|manifest| manifest.rich_ui.as_ref())
+            .and_then(crate::entries::rich_ui),
+        facts: Tags::for_session(
+            admission.compaction_plan_version.is_some(),
+            admission.manifest.as_deref(),
+            &admission.render_config,
+        ),
+        inner: writer,
+    };
+    let writer = &mut placed;
+    let now = (seams.now_ms)();
+    let mut records = Vec::new();
+    if cause == SealCause::CrashOrphan {
+        let mut resumed = resumed_record(writer, &resolution);
+        resumed.redone.clear();
+        records.push(Record::Resumed(resumed));
+    }
+    let resend_limit = if continues {
+        let cuts = restart_cuts(writer, &run_id).await?;
+        if cuts < RESTART_RESENDS {
+            // Messages steered in stay unplaced, for the resume, as at a boundary pause.
+            records.push(Record::Pause(Pause {
+                run_id: run_id.clone(),
+                reason: PauseReason::Restart,
+                ts_ms: Some(now),
+                error: None,
+                account_limit: None,
+            }));
+            let mut batch = Some(records);
+            writer
+                .append_with(
+                    &mut |_, _, first_seq| {
+                        let mut batch = batch.take().expect("one batch");
+                        name_resumed_from(&mut batch, first_seq);
+                        batch
+                    },
+                    true,
+                )
+                .await?;
+            let mut paused = finished(writer, RunFinishReason::Interrupted);
+            paused.paused = Some(PauseReason::Restart);
+            return Ok(paused);
+        }
+        Some(broca_core::seal::restart_loop_error(
+            run_state(writer).completed_steps + 1,
+            cuts + 1,
+        ))
+    } else {
+        None
+    };
+    // An open batch closes regardless of its calls' state; only when there is no open batch is
+    // a never-dispatched tool turn kept.
+    let (close_out, withdrawn) =
+        open_batch_close_out(writer, &run_id, now, RunFinishReason::Interrupted);
+    if close_out.is_empty() {
+        records.extend(never_dispatched_close_out(writer, &run_id, now));
+    } else {
+        records.extend(close_out);
+    }
+    let mut end = run_end(writer, &run_id, RunFinishReason::Interrupted, now);
+    if let Record::RunEnd(end) = &mut end {
+        end.interrupt_reason = Some(
+            match (&resend_limit, cause) {
+                (Some(_), _) => "restart_loop",
+                (None, SealCause::CrashOrphan) => "runner_crash",
+                (None, SealCause::Shutdown) => "runner_shutdown",
+            }
+            .into(),
+        );
+        let error = match resend_limit {
+            Some(error) => Some(error),
+            None => (cause == SealCause::CrashOrphan).then(broca_core::seal::crash_orphan_error),
+        };
+        if let Some(error) = error {
+            end.error = Some(
+                serde_json::to_value(error)
+                    .map_err(|e| LoopError::Parts(e.to_string()))?
+                    .into(),
+            );
+        }
+    }
+    records.push(end);
+    append_end(writer, &run_id, records).await?;
+    withdraw(seams, &withdrawn).await;
+    Ok(finished(writer, RunFinishReason::Interrupted))
+}

@@ -1014,11 +1014,13 @@ impl broca_module_serve::account_routing::RoutingTransport for KeepsObservations
     }
 }
 
-/// A routed run a crash cut off mid-step is sealed when its session opens, and its end reaches
-/// routing as `run_finished` under the run's admission, so routing's lease on the account
-/// ends as it does for a run that ends any other way.
+/// A routed run whose seal ends it reports that end to routing as `run_finished` under the
+/// run's admission, so routing's lease on the account ends as it does for a run that ends any
+/// other way. A crash cut mid model step would continue after the restart, keeping the lease, so
+/// the run here has already been cut twice in that step: the third cut ends it
+/// `restart_loop`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_sealed_routed_run_reports_its_end_to_routing() {
+async fn a_routed_run_its_seal_ends_reports_its_end_to_routing() {
     let root = fresh_vault_root("sealed-run-finished");
     let daemon = CapturingVaultDaemon::start(&root).await;
     let mut executor = executor_with_capturing_vault(&root, &daemon).await;
@@ -1103,6 +1105,31 @@ async fn a_sealed_routed_run_reports_its_end_to_routing() {
         )
         .await;
         assert!(cut.is_err(), "the run is cut off inside its model call");
+    }
+    // Two earlier restarts cut the same step, each followed by the step sent again.
+    for _ in 0..2 {
+        broca_session_loop::writer::Writer::append(
+            &mut session,
+            &[
+                broca_session_store::record::Record::Pause(broca_session_store::record::Pause {
+                    run_id: "sealed-run".into(),
+                    reason: broca_protocol::PauseReason::Restart,
+                    ts_ms: Some(1_000),
+                    error: None,
+                    account_limit: None,
+                }),
+                broca_session_store::record::Record::StepStart(
+                    broca_session_store::record::StepStart {
+                        run_id: "sealed-run".into(),
+                        step_id: 1,
+                        mid: None,
+                    },
+                ),
+            ],
+            true,
+        )
+        .await
+        .unwrap();
     }
     let end = serve_store_run(
         &executor,

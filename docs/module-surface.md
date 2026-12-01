@@ -2615,24 +2615,29 @@ tools.
 
 ## Graceful restart policy
 
-`session.send` accepts `on_restart: "resume" | "interrupt"`. Omission means
-`interrupt`; there is no daemon-level default knob. Invalid values are refused as
-`invalid_params` naming `on_restart` before anything is written. The policy belongs to
-one send: durable queued submissions retain it in their request, and `RunStart`
-freezes it for the episode. It is not inherited from an earlier send and is part
-of keyed-send identity.
+`session.send` accepts `on_restart: "resume" | "interrupt"`, and omitting it is allowed.
+The key no longer changes what a run does at a restart: broca continues every run a restart
+stops or cuts, whatever the send named. Invalid values are still refused as `invalid_params`
+naming `on_restart` before anything is written. The value is still kept: durable queued
+submissions retain it in their request, `RunStart` freezes it for the episode, and it is part
+of keyed-send identity exactly as before (an omitted value and `"interrupt"` are the same
+identity, and `"resume"` another), so a retry of an existing send still matches its run.
 
 On the daemon's channel-0 `module.draining` push, broca stops new admission and
 queued dispatch immediately, without starting its final seal timer. Requests refused
 because broca is stopping answer code `transient` with
 `detail: {class: "transient", cause: "module_stopping"}` (see
-[module lifecycle and shutdown](module-lifecycle.md)). A resume-enabled
-run finishes its current work and writes a `Pause{reason: restart}` record at the next clean
-step-entry boundary. Interrupt-enabled runs seal `Interrupted` at the same boundary. GOODBYE (or
-connection loss) starts the final 10 s grace and 20 s total shutdown budget: a tool
-gets the daemon's drain window **plus** the grace to reach that boundary. A tool
-still in flight after grace is sealed `Interrupted` with `outcome_unknown` even
-when it opted into resume. Crashes keep their terminal interruption behavior.
+[module lifecycle and shutdown](module-lifecycle.md)). A run finishes its current work and
+writes a `Pause{reason: restart}` record at the next clean step-entry boundary, or between a
+model answer and its tool batch. GOODBYE (or connection loss) starts the final 10 s grace and
+20 s total shutdown budget: a tool gets the daemon's drain window **plus** the grace to reach
+that boundary. A run whose model step is still in flight after grace, with no call of that
+step dispatched, is paused for the restart too, and the replacement sends that step again from
+its start with the same request bytes; crash recovery does the same for a run a crash left
+mid-step. A step cut three times in a row ends the run `Interrupted` with reason
+`restart_loop`. A tool still in flight after grace is sealed `Interrupted` with
+`outcome_unknown`. A retry of a paused run's send while it waits for the restart is answered
+with the pause, naming the run.
 The manifest declares `runs_in_flight`, `opening`, `closing`, and
 `system_one_batches_in_flight` as busy health gauges; paused actors are idle, so a restart pause does not hold the drain open.
 See [module lifecycle and shutdown](module-lifecycle.md) for timings and the

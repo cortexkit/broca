@@ -1,0 +1,540 @@
+//! A restart that cuts a run in the middle of a model step: the run pauses for the restart and,
+//! once broca runs again, sends that step again from its start, rendered from the records as the
+//! cut attempt was, so its request bytes (and the provider's prompt cache) are the same. Runs go
+//! through the module's real registry, its short drain and its boot recovery, whatever restart
+//! policy their send named.
+
+use super::*;
+use crate::executor::{StoreRunEnd, StoreRunJob};
+use crate::serve::ServeHandler;
+use broca_protocol::content::Role;
+use broca_protocol::{DisplayEvent, MessageId, ToolCallId};
+use broca_session_store::keys::{Cipher, DeploymentKey};
+use broca_session_store::record::Record;
+use serde_json::Value;
+use std::sync::atomic::Ordering;
+
+/// A scripted provider whose first `cuts` calls stream `partial` and then never finish, as a
+/// reply does when broca stops while it streams. Every call keeps the digest of the request bytes
+/// it renders, as a transport records the body it sends.
+#[derive(Clone)]
+struct Cutting {
+    inner: broca_core::provider::StubProvider,
+    cuts: Arc<std::sync::Mutex<usize>>,
+    partial: Vec<NormalizedEvent>,
+    sent: Arc<std::sync::Mutex<Vec<String>>>,
+    /// Notified once a cut call has streamed its `partial` and hangs.
+    hung: Arc<Notify>,
+}
+
+impl Cutting {
+    fn new(cuts: usize, partial: Vec<NormalizedEvent>, steps: Vec<Vec<NormalizedEvent>>) -> Self {
+        Self {
+            inner: broca_core::provider::StubProvider::new(steps),
+            cuts: Arc::new(std::sync::Mutex::new(cuts)),
+            partial,
+            sent: Arc::default(),
+            hung: Arc::default(),
+        }
+    }
+
+    fn sent(&self) -> Vec<String> {
+        self.sent.lock().unwrap().clone()
+    }
+
+    /// Waits until a call has been cut off mid-way, failing by name if none is.
+    async fn hung(&self) {
+        tokio::time::timeout(Duration::from_secs(30), self.hung.notified())
+            .await
+            .expect("a model call is sent and cut off mid-way");
+    }
+}
+
+#[async_trait]
+impl broca_core::provider::Provider for Cutting {
+    async fn step(
+        &self,
+        step_id: broca_protocol::StepId,
+        opts: &broca_protocol::request::CallOptions,
+    ) -> mpsc::Receiver<NormalizedEvent> {
+        let body = broca_core::provider::Provider::render_request(self, opts);
+        self.sent
+            .lock()
+            .unwrap()
+            .push(broca_core::render::request_digest_hex(&body));
+        let cut = {
+            let mut cuts = self.cuts.lock().unwrap();
+            let cut = *cuts > 0;
+            *cuts = cuts.saturating_sub(1);
+            cut
+        };
+        if !cut {
+            return self.inner.step(step_id, opts).await;
+        }
+        let (tx, rx) = mpsc::channel(64);
+        let partial = self.partial.clone();
+        let hung = Arc::clone(&self.hung);
+        tokio::spawn(async move {
+            for event in partial {
+                if tx.send(event).await.is_err() {
+                    return;
+                }
+            }
+            hung.notify_one();
+            // The reply never finishes: broca stops first.
+            tx.closed().await;
+        });
+        rx
+    }
+}
+
+/// The module's runs over a [`Cutting`] provider.
+struct CutExecutor {
+    provider: Cutting,
+    base: super::super::tests::LoopExecutor,
+}
+
+#[async_trait]
+impl RunExecutor for CutExecutor {
+    async fn execute_on_store(
+        &self,
+        job: StoreRunJob,
+        out: mpsc::Sender<OutputEvent>,
+    ) -> StoreRunEnd {
+        self.base
+            .execute_with_provider(job, out, &self.provider, None)
+            .await
+    }
+}
+
+/// One process of the module over the state root `dir`.
+struct Rig {
+    dir: std::path::PathBuf,
+    key: BindIdentity,
+    registry: LineageRegistry,
+    provider: Cutting,
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Rig {
+    async fn at(dir: std::path::PathBuf, key: BindIdentity, provider: Cutting) -> Self {
+        let executor = Arc::new(CutExecutor {
+            provider: provider.clone(),
+            base: executor(Vec::new(), None),
+        });
+        let runtime = crate::store_open::StoreRuntime::open(
+            &dir,
+            DeploymentKey::new(1, &[7; 32]).creating(Cipher::None),
+            executor.clone(),
+            IDLE,
+        )
+        .await
+        .unwrap();
+        let opener = crate::opener::DefaultOpener::new(
+            Arc::new(FileLeaseStore::new(dir.join("leases"))),
+            executor,
+            Arc::new(crate::store_open::StoreSlot::loaded(Arc::new(runtime))),
+        )
+        .with_idle_ttl(IDLE);
+        Self {
+            dir,
+            key,
+            registry: LineageRegistry::new(Arc::new(opener)),
+            provider,
+        }
+    }
+
+    async fn new(provider: Cutting) -> Self {
+        let dir = scratch_dir();
+        let key = BindIdentity::new(dir.join("project"), "restart-cut", "s1");
+        Self::at(dir, key, provider).await
+    }
+
+    /// Sends `request` as `r1`, keyed by the send id `k1`, as a caller does.
+    async fn send(&self, request: SubmissionRequest) -> SendOutcome {
+        self.registry
+            .route_submission_with_order(
+                &self.key,
+                RunId("r1".into()),
+                request,
+                RunKind::FreshOrResume,
+                SendKey::SendId("k1".into()),
+                false,
+                broca_protocol::Delivery::Queue,
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+                None,
+            )
+            .await
+            .unwrap()
+    }
+
+    /// Sends `request` as `r1`, under the default restart policy, and waits until its first
+    /// model call is cut off mid-way.
+    async fn send_and_hang(&self, request: SubmissionRequest) {
+        let reply = self.send(request).await;
+        assert!(matches!(reply, SendOutcome::Active { .. }), "{reply:?}");
+        self.provider.hung().await;
+    }
+
+    /// A short drain: no grace for running runs, as a hand stop or a lost daemon connection
+    /// leaves the module, then the shutdown seal.
+    async fn stop(&self) {
+        assert!(
+            self.registry
+                .stop_and_seal_with_budget(Duration::ZERO, Duration::from_secs(20))
+                .await
+        );
+    }
+
+    /// The module started again over a copy of this one's state root, as a restart finds it,
+    /// with `provider`, after its boot recovery (see [`Self::recover`]).
+    async fn restarted(&self, provider: Cutting) -> Self {
+        let rig = self.restarted_unready(provider).await;
+        rig.recover().await;
+        rig
+    }
+
+    /// The boot recovery of a starting module once its routes are registered: restart resumes
+    /// enabled, then the sweep of unfinished sessions.
+    async fn recover(&self) {
+        self.registry.enable_restart_resumes();
+        self.registry.recover_store_crash_orphans().await.unwrap();
+    }
+
+    /// [`Self::restarted`] before its routes are registered: nothing is recovered yet.
+    async fn restarted_unready(&self, provider: Cutting) -> Self {
+        fn copy(from: &std::path::Path, to: &std::path::Path) {
+            if !from.exists() {
+                return;
+            }
+            std::fs::create_dir_all(to).unwrap();
+            for entry in std::fs::read_dir(from).unwrap() {
+                let entry = entry.unwrap();
+                let target = to.join(entry.file_name());
+                if entry.file_type().unwrap().is_dir() {
+                    copy(&entry.path(), &target);
+                } else {
+                    std::fs::copy(entry.path(), target).unwrap();
+                }
+            }
+        }
+        let dir = scratch_dir();
+        for folder in [broca_records::SESSION_STORAGE_DIR, "setup"] {
+            copy(&self.dir.join(folder), &dir.join(folder));
+        }
+        Self::at(dir, self.key.clone(), provider).await
+    }
+
+    async fn view(
+        &self,
+    ) -> Arc<crate::store_read::StoredView<broca_session_store::backend::LocalBackend>> {
+        self.registry
+            .store_runtime()
+            .unwrap()
+            .current_view(&self.key)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    /// Waits until `r1` has an end, read from storage without a session command.
+    async fn ended(&self) {
+        broca_test_support::wait_until("the continued run ends", || async {
+            let idle = self
+                .registry
+                .open_handle(&self.key)
+                .is_none_or(|handle| handle.run_in_flight.load(Ordering::Acquire) == 0);
+            let view = self.view().await;
+            match view.operations.run.as_ref() {
+                Some(run) if run.finished.is_some() && idle => Ok(()),
+                other => Err(format!("{other:?}")),
+            }
+        })
+        .await;
+    }
+
+    /// The session's records, each named by its kind and what tells it apart here.
+    async fn story(&self) -> Vec<String> {
+        self.view()
+            .await
+            .records_from(0)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|(_, record)| match record {
+                Record::RunStart(start) => Some(format!("start {}", start.run_id)),
+                Record::StepStart(start) => Some(format!("step start {}", start.step_id)),
+                Record::StepEnd(end) => Some(format!("step end {}", end.step_id)),
+                Record::Attempt(attempt) => Some(format!("attempt {}", attempt.step_id)),
+                Record::Pause(pause) => Some(format!("pause {:?}", pause.reason)),
+                Record::Resumed(_) => Some("resumed".into()),
+                Record::RunEnd(end) => Some(format!(
+                    "end {:?} {}",
+                    end.reason,
+                    end.interrupt_reason.unwrap_or_default()
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Every assistant message's text the session's transcript holds.
+    async fn replies(&self) -> Vec<String> {
+        self.view()
+            .await
+            .conversation
+            .held_messages_of(Role::Assistant)
+            .unwrap()
+            .iter()
+            .flat_map(|message| {
+                message.content.iter().filter_map(|block| match block {
+                    ContentBlock::Text { text } => Some(text.to_string()),
+                    _ => None,
+                })
+            })
+            .collect()
+    }
+
+    async fn status(&self) -> Value {
+        serde_json::to_value(
+            self.registry
+                .run_status(&self.key, RunId("r1".into()))
+                .await
+                .unwrap(),
+        )
+        .unwrap()
+    }
+
+    async fn result(&self) -> Value {
+        serde_json::to_value(
+            self.registry
+                .run_result(&self.key, RunId("r1".into()))
+                .await
+                .unwrap(),
+        )
+        .unwrap()
+    }
+}
+
+/// What a reply streams before it is cut: part of its text and part of a tool call's arguments.
+fn partial_reply() -> Vec<NormalizedEvent> {
+    vec![
+        NormalizedEvent::Display(DisplayEvent::TextDelta {
+            mid: None,
+            part: None,
+            message_id: MessageId("cut".into()),
+            tool_call_id: None,
+            delta: "half of an ans".into(),
+        }),
+        NormalizedEvent::Display(DisplayEvent::ToolInputDelta {
+            mid: None,
+            part: None,
+            tool_call_id: ToolCallId("cut-call".into()),
+            tool_name: Some("read".into()),
+            delta: "{\"pa".into(),
+        }),
+    ]
+}
+
+/// Cuts `r1`'s first step with `partial` streamed, by a short drain, and restarts the module: the
+/// run must have paused for the restart, and the restarted module finishes it with `steps`.
+/// Returns both modules and what a retry of `r1`'s send answered while the run was paused, before
+/// the restarted module's recovery.
+async fn cut_and_continue(
+    partial: Vec<NormalizedEvent>,
+    request: SubmissionRequest,
+    steps: Vec<Vec<NormalizedEvent>>,
+) -> (Rig, Rig, SendOutcome) {
+    let original = Rig::new(Cutting::new(1, partial, Vec::new())).await;
+    original.send_and_hang(request.clone()).await;
+    original.stop().await;
+    {
+        let view = original.view().await;
+        let run = view.operations.run.as_ref().unwrap();
+        assert_eq!(run.finished, None, "{run:?}");
+        assert_eq!(run.paused, Some(broca_protocol::PauseReason::Restart));
+    }
+    let restarted = original
+        .restarted_unready(Cutting::new(0, Vec::new(), steps))
+        .await;
+    let retried = restarted.send(request).await;
+    restarted.recover().await;
+    restarted.ended().await;
+    (original, restarted, retried)
+}
+
+fn whole_answer() -> Vec<Vec<NormalizedEvent>> {
+    vec![super::super::tests::text_step("a1", "the whole answer")]
+}
+
+/// A run stopped by a short drain while its model request awaits a response pauses for the
+/// restart, though its send named no restart policy, and afterwards sends the same request bytes
+/// again and completes. Its readers count the step once. A retry of its send while it is paused
+/// is answered with the pause.
+#[tokio::test]
+async fn a_short_drain_while_a_request_awaits_its_response_resends_the_step_after_the_restart() {
+    let (original, restarted, retried) =
+        cut_and_continue(Vec::new(), request("hello"), whole_answer()).await;
+    eprintln!("a retry of the paused run's send answered {retried:?}");
+    assert_eq!(
+        retried,
+        SendOutcome::Paused {
+            run_id: RunId("r1".into()),
+            reason: broca_protocol::PauseReason::Restart,
+            delivered: None,
+        }
+    );
+    let cut = original.provider.sent();
+    assert_eq!(cut.len(), 1, "the cut request");
+    assert_eq!(
+        restarted.provider.sent(),
+        cut,
+        "the step is sent again with the cut request's bytes"
+    );
+    assert_eq!(
+        restarted.story().await,
+        [
+            "start r1",
+            "step start 1",
+            "pause Restart",
+            "resumed",
+            "step start 1",
+            "step end 1",
+            "end Completed ",
+        ]
+    );
+    let status = restarted.status().await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert_eq!(status["usage"]["steps"], 1, "{status}");
+    let result = restarted.result().await;
+    assert_eq!(
+        result["final_message"]["text"], "the whole answer",
+        "{result}"
+    );
+    restarted.stop().await;
+}
+
+/// A reply cut while it streamed text and a tool call's arguments is dropped: the transcript
+/// holds only the reply the restarted module received for the step sent again.
+#[tokio::test]
+async fn a_reply_cut_mid_stream_is_dropped_and_only_the_resent_reply_is_kept() {
+    let (original, restarted, _) =
+        cut_and_continue(partial_reply(), request("hello"), whole_answer()).await;
+    assert_eq!(restarted.provider.sent(), original.provider.sent());
+    assert_eq!(restarted.replies().await, ["the whole answer"]);
+    let status = restarted.status().await;
+    assert_eq!(status["state"], "completed", "{status}");
+    restarted.stop().await;
+}
+
+/// A crash mid model step leaves the run running in the log: the next process's recovery pauses
+/// it for the restart and sends the step again, instead of sealing it interrupted.
+#[tokio::test]
+async fn a_run_a_crash_cut_mid_step_continues_on_recovery() {
+    let original = Rig::new(Cutting::new(1, partial_reply(), Vec::new())).await;
+    original.send_and_hang(request("hello")).await;
+    // The crash: the state root as it lies now, while the step is still in flight.
+    let restarted = original
+        .restarted(Cutting::new(
+            0,
+            Vec::new(),
+            vec![super::super::tests::text_step("a1", "the whole answer")],
+        ))
+        .await;
+    restarted.ended().await;
+    let story = restarted.story().await;
+    assert_eq!(story.last().unwrap(), "end Completed ", "{story:?}");
+    assert!(story.contains(&"pause Restart".to_owned()), "{story:?}");
+    assert_eq!(restarted.replies().await, ["the whole answer"]);
+    assert_eq!(restarted.provider.sent(), original.provider.sent());
+    restarted.stop().await;
+    original.stop().await;
+}
+
+/// A step cut by a restart is sent again at most twice in a row: the third cut of the same step
+/// ends the run interrupted, naming the loop, without another model call.
+#[tokio::test]
+async fn the_third_cut_of_the_same_step_ends_the_run_interrupted() {
+    let first = Rig::new(Cutting::new(1, Vec::new(), Vec::new())).await;
+    first.send_and_hang(request("hello")).await;
+    first.stop().await;
+    let second = first
+        .restarted(Cutting::new(1, Vec::new(), Vec::new()))
+        .await;
+    second.provider.hung().await;
+    second.stop().await;
+    let third = second
+        .restarted(Cutting::new(1, Vec::new(), Vec::new()))
+        .await;
+    third.provider.hung().await;
+    third.stop().await;
+    let fourth = third
+        .restarted(Cutting::new(0, Vec::new(), Vec::new()))
+        .await;
+    let status = fourth.status().await;
+    assert_eq!(status["state"], "interrupted", "{status}");
+    assert_eq!(status["reason"], "restart_loop", "{status}");
+    assert!(fourth.provider.sent().is_empty(), "no fourth send");
+    assert_eq!(
+        fourth.story().await,
+        [
+            "start r1",
+            "step start 1",
+            "pause Restart",
+            "resumed",
+            "step start 1",
+            "pause Restart",
+            "resumed",
+            "step start 1",
+            "end Interrupted restart_loop",
+        ]
+    );
+    fourth.stop().await;
+}
+
+/// A cut step never reached its `StepEnd`, so it doesn't count against the run's step limit:
+/// under a limit of two steps, the step sent again after the restart asks for a tool, and the
+/// run still takes its second step. Usage counts the two completed steps.
+#[tokio::test]
+async fn a_cut_step_does_not_count_against_the_step_limit() {
+    let mut limited = serde_json::to_value(request("hello")).unwrap();
+    limited["stop_when"] = serde_json::json!([{"type": "step_count", "n": 2}]);
+    let limited: SubmissionRequest = serde_json::from_value(limited).unwrap();
+    let (original, restarted, _) = cut_and_continue(
+        Vec::new(),
+        limited,
+        vec![
+            super::super::tests::read_step("a1"),
+            super::super::tests::text_step("a2", "the whole answer"),
+        ],
+    )
+    .await;
+    assert_eq!(original.provider.sent().len(), 1);
+    assert_eq!(restarted.provider.sent().len(), 2);
+    assert_eq!(restarted.provider.sent()[0], original.provider.sent()[0]);
+    let story = restarted.story().await;
+    assert_eq!(
+        story
+            .iter()
+            .filter(|record| record.starts_with("step end"))
+            .collect::<Vec<_>>(),
+        ["step end 1", "step end 2"],
+        "{story:?}"
+    );
+    let status = restarted.status().await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert_eq!(status["usage"]["steps"], 2, "{status}");
+    restarted.stop().await;
+}
+
+mod samples;

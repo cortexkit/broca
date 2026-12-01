@@ -58,9 +58,10 @@ broca asks already-dispatched yield-capable calls to hand back on their own rout
 runs `tool_held`; the replacement resumes the same runs when the providers' late
 results arrive. Streaming model steps and other dispatched tool calls still finish
 and record their results within the drain budget. Broca starts no new model step
-or tool batch. At the next boundary, an unfinished `on_restart: "resume"`
-run records `Pause{reason: restart}`; other unfinished runs end `interrupted`.
-A natural ending or a caller's cancellation still wins. An unanswered tool turn
+or tool batch. At the next boundary, an unfinished run records
+`Pause{reason: restart}`, whatever its send's `on_restart` says. A run whose
+model step is still in flight at the drain's deadline is cut and sealed as on an
+ordinary drain (below). A natural ending or a caller's cancellation still wins. An unanswered tool turn
 in a restart pause dispatches after restart, not during the drain. A run parked
 on a provider-held call stays parked. Sessionless model calls continue to be
 served and broca waits for those in flight.
@@ -91,9 +92,10 @@ path. A daemon shutdown can also take over an accepting drain this way.
    Yieldable tool calls are asked immediately to hand back through `tool.yield` on their
    own routes. A held final frame parks its run `tool_held`; shutdown leaves that obligation
    open for the late result after restart, rather than writing an Interrupted terminal.
-2. At the next clean step-entry boundary, `on_restart: "resume"` runs durably
-   write a `Pause{reason: restart}` record; other runs end `interrupted`. No
-   cancellation or final seal is triggered by the drain notice. The wall-clock
+2. At the next clean step-entry boundary, and between a model answer and its tool
+   batch, runs durably write a `Pause{reason: restart}` record, whatever their
+   send's `on_restart` says. No cancellation or final seal is triggered by the
+   drain notice. The wall-clock
    `deadline_ms` is logged, not used to start a timer: it is the daemon's drain
    ceiling, not broca's post-GOODBYE budget.
 3. The daemon probes `health.check`. Broca's manifest `self_signals` entry named
@@ -109,8 +111,18 @@ path. A daemon shutdown can also take over an accepting drain this way.
 4. Once forwarded requests and all declared gauges are zero, or the drain ceiling
    expires, the daemon sends channel-0 GOODBYE. The serve loop returns and
    `stop_and_seal` starts its unchanged **10 s grace / 20 s total** budget. Actors
-   still driving work after grace are sealed concurrently; unresolved tool calls
-   record `outcome_unknown` and `Interrupted`, never a resumable restart pause.
+   still driving work after grace are sealed concurrently. A run cut mid model
+   step (its request awaiting a response, or its reply streaming text or tool-call
+   arguments) with no `ToolIntent` in that step is paused `Pause{reason: restart}`:
+   the replacement sends that step again from its start, with the cut attempt's
+   request bytes, and drops the half-written reply, which was never stored. The
+   cut attempt writes no attempt record of its own; the step's `StepStart` without
+   a `StepEnd`, followed by the pause, is its trace, and usage the provider never
+   reported stays absent. A step is sent again after at most two consecutive
+   cuts; the third ends the run `interrupted` with reason `restart_loop`. A run
+   with an open tool batch is sealed as before: unresolved tool calls record
+   `outcome_unknown` and `Interrupted`, never a resumable restart pause. Crash
+   recovery at the next start applies the same rule to a run a crash left running.
 5. A replacement resumes durable restart pauses through ordinary admission checks
    with the same run/send IDs and reconstructed provider request bytes. Queued
    work is recovered after the unfinished episode. See

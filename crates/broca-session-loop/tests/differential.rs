@@ -3903,7 +3903,9 @@ tokio::task_local! {
 }
 
 /// At every cut of the new loop's log of `scenario` where the run was still running (no pause,
-/// no end), pins the records the loop's crash-orphan seal writes. Asserts some cut seals.
+/// no end), pins the records the loop's crash-orphan seal writes. Asserts some cut seals. A run
+/// the seal paused for the restart must then continue as the uninterrupted run did
+/// ([`seal_continues`]).
 async fn compare_seal_every_cut(scenario: Scenario) {
     for layout in LAYOUTS {
         LAYOUT
@@ -3947,12 +3949,13 @@ async fn compare_seal_every_cut_in(scenario: Scenario) {
             continue;
         }
         sealed += 1;
-        let new = SEALING
+        let sealed_source = SEALING
             .scope(
                 SealCause::CrashOrphan,
-                new_from(&scenario, Some(start), Vec::new()),
+                new_source(&scenario, Some(start), Vec::new()),
             )
             .await;
+        let new = &sealed_source.outcome;
         let context = format!("seal after record {cut} of {records}");
         if std::env::var_os("DIFFERENTIAL_DUMP").is_some() {
             for (index, record) in new.records.iter().enumerate() {
@@ -3966,8 +3969,58 @@ async fn compare_seal_every_cut_in(scenario: Scenario) {
             "{context}: a seal dispatches nothing: {:?}",
             new.calls
         );
+        let paused = sealed_source.records.last().is_some_and(
+            |record| matches!(record, Record::Pause(pause) if pause.reason == PauseReason::Restart),
+        );
+        if paused {
+            seal_continues(&scenario, &source, cut, &sealed_source, &context).await;
+        }
     }
     assert!(sealed > 0, "some cut leaves a running run to seal");
+}
+
+/// A crash orphan the seal paused for the restart (`sealed`, cut after `cut` records of the
+/// uninterrupted `source`) continues as the uninterrupted run did: every request it sends is the
+/// one that run sent for that step, no call that may have run is dispatched again, and each call
+/// it does dispatch goes through the tool plane as that run's did, gated and approved alike.
+async fn seal_continues(
+    scenario: &Scenario,
+    source: &Source,
+    cut: usize,
+    sealed: &Source,
+    context: &str,
+) {
+    let start = sealed.cut(sealed.records.len());
+    let steps = scenario.steps[source.answered(cut)..].to_vec();
+    let resumed = Box::pin(new_source(scenario, Some(start), steps)).await;
+    let context = format!("{context}, continued after the restart");
+    resume_invariants(&context, source, cut, &resumed, Requests::Same);
+    // The tool plane numbers the keys it is given per process, so a restarted one counts anew.
+    fn keyless(call: &str) -> String {
+        let mut out = String::new();
+        let mut rest = call;
+        while let Some(at) = rest.find("key#") {
+            out.push_str(&rest[..at + 4]);
+            rest = rest[at + 4..].trim_start_matches(|c: char| c.is_ascii_digit());
+        }
+        out.push_str(rest);
+        out
+    }
+    let uninterrupted: Vec<String> = source.outcome.calls.iter().map(|c| keyless(c)).collect();
+    for call in &resumed.outcome.calls {
+        assert!(
+            uninterrupted.contains(&keyless(call)),
+            "{context}: {call} is not what the uninterrupted run asked of its tool plane: {:?}",
+            source.outcome.calls
+        );
+    }
+    assert!(
+        resumed
+            .records
+            .iter()
+            .any(|record| matches!(record, Record::RunEnd(_))),
+        "{context}: the continued run ends"
+    );
 }
 
 #[tokio::test]
@@ -5530,13 +5583,42 @@ async fn a_cancel_while_a_call_runs_ends_the_run_cancelled() {
     );
 }
 
-/// The runner's stop while a call runs ends the run interrupted by the shutdown, as a stop at a
-/// step boundary does.
+/// The runner's stop while a call runs: the call's unknown outcome is recorded live, as the
+/// model then sees it, so the run pauses for the restart at its next step boundary and continues
+/// after it. The call is never sent again.
 #[tokio::test]
-async fn a_stop_while_a_call_runs_ends_the_run_interrupted_by_the_shutdown() {
+async fn a_stop_while_a_call_runs_pauses_and_continues_without_sending_the_call_again() {
     assert_eq!(
         end_after_a_call_in_doubt("stall_stop").await,
-        (RunFinishReason::Interrupted, Some("runner_shutdown".into()))
+        (RunFinishReason::Completed, None)
+    );
+    let scenario = Scenario {
+        input: vec![user("run it")],
+        tools: vec![tool("stall_stop", ExecutionMode::Parallel)],
+        manifest: None,
+        stop_when: Vec::new(),
+        steps: vec![
+            answer(
+                "a1",
+                vec![call("c1", "stall_stop", json!({"x": 1}))],
+                FinishReason::ToolCalls,
+            ),
+            text_step("a2", "after the restart"),
+        ],
+    };
+    let actions = Box::pin(new_with_actions(&scenario, Vec::new(), None, false)).await;
+    let records = &actions.source.records;
+    let intents = records
+        .iter()
+        .filter(|record| matches!(record, Record::ToolIntent(_)))
+        .count();
+    assert_eq!(intents, 1, "the call is sent once");
+    assert!(
+        records.iter().any(|record| matches!(
+            record,
+            Record::Pause(pause) if pause.reason == PauseReason::Restart
+        )),
+        "the run paused for the restart"
     );
 }
 
@@ -5804,8 +5886,10 @@ async fn a_failed_sign_in_after_a_tool_step_resumes_with_its_results() {
     .await;
 }
 
+/// A stop between the model's answer and its batch pauses the run for the restart, which sends
+/// the calls then: none was sent before the stop.
 #[tokio::test]
-async fn a_stop_before_a_batch_refuses_it_and_ends_the_run() {
+async fn a_stop_before_a_batch_pauses_and_the_resume_sends_its_calls() {
     compare_actions(
         Scenario {
             input: vec![user("read a")],
@@ -5846,8 +5930,10 @@ async fn a_stop_at_a_boundary_pauses_and_the_resume_places_the_steer() {
     .await;
 }
 
+/// A run whose send named no restart policy pauses at a stop and resumes after the restart as
+/// one naming `resume` does: every run continues after a restart.
 #[tokio::test]
-async fn a_stop_at_a_boundary_without_a_resume_policy_ends_the_run() {
+async fn a_stop_at_a_boundary_without_a_resume_policy_pauses_and_resumes_too() {
     compare_actions(
         Scenario {
             input: vec![user("hello")],

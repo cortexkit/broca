@@ -93,9 +93,11 @@ mod resolved;
 use resolved::{resolve, Resolved};
 mod stops;
 use stops::{
-    accepting_before_batch, append_end, finish, finish_idle, hard_stop, stop_before_batch,
+    append_end, finish, finish_idle, hard_stop, pause_before_batch, stop_before_batch,
     stopped_batch, stopped_batch_in,
 };
+mod sealing;
+pub use sealing::{continues_after_cut, seal, RESTART_RESENDS};
 mod send_facts;
 pub use send_facts::SendFacts;
 mod setup;
@@ -135,8 +137,9 @@ pub struct Admission {
     /// Termination predicates, OR'd. Empty means no limit: the run goes on until the model
     /// stops, and broca never caps a run's steps on its own.
     pub stop_when: Vec<StopCondition>,
-    /// What the run does when the runner stops while it runs: end interrupted (the default),
-    /// or pause and continue as the same run after the runner starts again.
+    /// The restart policy the run's send named, frozen on its start and kept in the send's
+    /// identity. Nothing reads it to decide: every run a restart stops or cuts continues after
+    /// the restart (see [`seal`]).
     pub on_restart: Option<OnRestart>,
     /// When the run was admitted and when its input was written.
     pub ts_ms: Option<u64>,
@@ -242,7 +245,7 @@ pub struct Seams<'a, P, T> {
     pub cancel: CancellationToken,
     /// Asks the run to stop starting work because the runner is shutting down. Unlike
     /// `cancel`, it cuts nothing in flight: the run stops at its next step boundary, where it
-    /// pauses or ends interrupted as its restart policy says.
+    /// pauses for the restart whatever restart policy its send named.
     pub stop: CancellationToken,
     /// Stops new steps and batches and asks dispatched yield-capable calls to hand back.
     pub accepting_drain: Option<CancellationToken>,
@@ -1216,104 +1219,6 @@ fn held_batch_ctx<W: Writer, P, T>(
     })
 }
 
-/// Ends the session's unfinished latest run `Interrupted`, sending nothing, with the records
-/// produced by `broca_core::resume::interrupted_seal` for the same run: on a graceful stop
-/// (`SealCause::Shutdown`), or when a session opens on a run a crashed process left running
-/// (`SealCause::CrashOrphan`), which first records the resume and names the crash on the run's
-/// end.
-///
-/// An open batch closes as a crash resume closes it ([`open_batch_close_out`]), whatever its
-/// calls' state. With no open batch, a tool turn whose calls were never dispatched is kept, each
-/// call answered as never run, so nothing already written is dropped. Then the run ends, all in
-/// one batch.
-///
-/// Only a run that was running is sealed here: a paused run waits for its own resume, and a run
-/// whose last step already ended is finished by [`resume`].
-pub async fn seal<W, P, T>(
-    writer: &mut W,
-    parts: &dyn Parts,
-    seams: &Seams<'_, P, T>,
-    cause: broca_core::seal::SealCause,
-) -> Result<Finished, LoopError>
-where
-    W: Writer,
-    P: Provider,
-    T: ToolPlane,
-{
-    use broca_core::seal::SealCause;
-    let run = writer
-        .operations()
-        .run
-        .as_ref()
-        .ok_or(LoopError::Unsupported("a session with no run to seal"))?;
-    if let Some(reason) = run.finished {
-        return Ok(finished(writer, reason));
-    }
-    let run_id = run.run_id.clone();
-    let resolution = run.resolution();
-    if !matches!(resolution, Resolution::Resume | Resolution::Interrupted(_)) {
-        return Err(LoopError::Unsupported("sealing a run that wasn't running"));
-    }
-    let admission = frozen_admission(run, parts)?;
-    let runner = runner_of_start(writer, parts, &run_id).await?;
-    // The closing results message is placed with the facts its run's frozen rules give it, as a
-    // resume places it.
-    let mut placed = Placed {
-        calls: Default::default(),
-        floor_mid: Default::default(),
-        runner,
-        rich_ui: admission
-            .manifest
-            .as_ref()
-            .and_then(|manifest| manifest.rich_ui.as_ref())
-            .and_then(crate::entries::rich_ui),
-        facts: Tags::for_session(
-            admission.compaction_plan_version.is_some(),
-            admission.manifest.as_deref(),
-            &admission.render_config,
-        ),
-        inner: writer,
-    };
-    let writer = &mut placed;
-    let now = (seams.now_ms)();
-    let mut records = Vec::new();
-    if cause == SealCause::CrashOrphan {
-        let mut resumed = resumed_record(writer, &resolution);
-        resumed.redone.clear();
-        records.push(Record::Resumed(resumed));
-    }
-    // An open batch closes regardless of its calls' state; only when there is no open batch is
-    // a never-dispatched tool turn kept.
-    let (close_out, withdrawn) =
-        open_batch_close_out(writer, &run_id, now, RunFinishReason::Interrupted);
-    if close_out.is_empty() {
-        records.extend(never_dispatched_close_out(writer, &run_id, now));
-    } else {
-        records.extend(close_out);
-    }
-    let mut end = run_end(writer, &run_id, RunFinishReason::Interrupted, now);
-    if let Record::RunEnd(end) = &mut end {
-        end.interrupt_reason = Some(
-            match cause {
-                SealCause::CrashOrphan => "runner_crash",
-                SealCause::Shutdown => "runner_shutdown",
-            }
-            .into(),
-        );
-        if cause == SealCause::CrashOrphan {
-            end.error = Some(
-                serde_json::to_value(broca_core::seal::crash_orphan_error())
-                    .map_err(|e| LoopError::Parts(e.to_string()))?
-                    .into(),
-            );
-        }
-    }
-    records.push(end);
-    append_end(writer, &run_id, records).await?;
-    withdraw(seams, &withdrawn).await;
-    Ok(finished(writer, RunFinishReason::Interrupted))
-}
-
 /// An error result for call `id` saying `message`.
 fn error_result(id: &ToolCallId, message: &str) -> ToolResult {
     ToolResult {
@@ -2243,21 +2148,24 @@ where
                 )
                 .await;
             }
-            let calls = if started { &unsent } else { &planned };
-            return stopped_batch_in(
-                writer,
-                seams,
-                &admission.run_id,
-                step_id,
-                calls,
-                cancelled_now,
-                !started,
-            )
-            .await;
+            // A stop with none of the calls sent pauses for the restart below, which sends them
+            // then.
+            if cancelled_now || !known.is_empty() {
+                let calls = if started { &unsent } else { &planned };
+                return stopped_batch_in(
+                    writer,
+                    seams,
+                    &admission.run_id,
+                    step_id,
+                    calls,
+                    cancelled_now,
+                    !started,
+                )
+                .await;
+            }
         }
-        if seams.is_accepting_drain() && known.is_empty() {
-            let calls = if started { &unsent } else { &planned };
-            return accepting_before_batch(writer, seams, admission, step_id, calls, started).await;
+        if (seams.stop.is_cancelled() || seams.is_accepting_drain()) && known.is_empty() {
+            return pause_before_batch(writer, seams, admission).await;
         }
         match batch(
             writer,
@@ -2321,17 +2229,13 @@ where
         // so a cancel recorded while the last step ran ends the run here.
         //
         // A stop request (the runner is shutting down) is checked after the cancel: the run
-        // pauses here if its restart policy says to resume, with the steered messages left for
-        // the resume; otherwise it ends interrupted.
+        // pauses here for the restart, whatever restart policy its send named, with the steered
+        // messages left for the resume.
         let run_id = admission.run_id.clone();
         let cancelled_now = seams.cancel.is_cancelled();
         let stopping = seams.stop.is_cancelled();
         let now = (seams.now_ms)();
         let mut cancelled_end = Some(run_end(writer, &run_id, RunFinishReason::Cancelled, now));
-        let mut stopped_end = Some(run_end(writer, &run_id, RunFinishReason::Interrupted, now));
-        if let Some(Record::RunEnd(end)) = stopped_end.as_mut() {
-            end.interrupt_reason = Some("runner_shutdown".into());
-        }
         let mut restart_pause = Some(Record::Pause(Pause {
             run_id: run_id.clone(),
             reason: PauseReason::Restart,
@@ -2339,7 +2243,6 @@ where
             error: None,
             account_limit: None,
         }));
-        let resumes = admission.on_restart == Some(OnRestart::Resume);
         // A view the compaction provider handed over applies here, before the step starts; a
         // boundary that ends the run applies none.
         let ending = cancelled_now
@@ -2381,17 +2284,12 @@ where
                     &mut |conversation, operations, first_seq| {
                         let run = operations.run.as_ref().expect("a run is active");
                         let stopping = stopping || seams.is_accepting_drain();
-                        if !(cancelled_now || run.cancel.is_some()) && stopping && resumes {
+                        if !(cancelled_now || run.cancel.is_some()) && stopping {
                             return restart_pause.take().into_iter().collect();
                         }
                         if cancelled_now || run.cancel.is_some() {
                             let mut batch = placed_copies(operations, &run_id);
                             batch.extend(cancelled_end.take());
-                            return batch;
-                        }
-                        if stopping {
-                            let mut batch = placed_copies(operations, &run_id);
-                            batch.extend(stopped_end.take());
                             return batch;
                         }
                         // A step starts: ordered sends whose first possible mode here is `steer` or
@@ -3154,10 +3052,9 @@ where
                                 }
                             }
                         }
-                        // A cancel ends the run as cancelled. A stop pauses it for the restart when
-                        // its policy is to resume, and the resume asks for this step again; without
-                        // that policy the run ends with the provider's error, as it would have had
-                        // routing not been asked.
+                        // A cancel ends the run as cancelled. A stop pauses it for the restart,
+                        // whatever restart policy its send named, and the resume asks for this step
+                        // again.
                         Some(crate::account_move::AtWall::Stopped) => {
                             if seams.cancel.is_cancelled() {
                                 return finish(
@@ -3168,18 +3065,16 @@ where
                                 )
                                 .await;
                             }
-                            if admission.on_restart == Some(OnRestart::Resume) {
-                                return pause(
-                                    writer,
-                                    seams,
-                                    &admission.run_id,
-                                    PauseReason::Restart,
-                                    None,
-                                    None,
-                                    None,
-                                )
-                                .await;
-                            }
+                            return pause(
+                                writer,
+                                seams,
+                                &admission.run_id,
+                                PauseReason::Restart,
+                                None,
+                                None,
+                                None,
+                            )
+                            .await;
                         }
                         Some(
                             crate::account_move::AtWall::Stayed(None)
@@ -3418,24 +3313,23 @@ where
             )
             .await;
         }
-        // A stop, or a caller's cancel that arrived after the model's answer, refuses the batch
-        // before any call is gated, so no pre-tool hook runs and the plane is never told.
-        if seams.stop.is_cancelled() || seams.cancel.is_cancelled() {
-            let cancelled = seams.cancel.is_cancelled();
+        // A caller's cancel that arrived after the model's answer refuses the batch before any
+        // call is gated, so no pre-tool hook runs and the plane is never told. A stop, or an
+        // accepting drain, pauses the run there for the restart, which sends the calls then.
+        if seams.cancel.is_cancelled() {
             return stopped_batch_in(
                 writer,
                 seams,
                 &admission.run_id,
                 step_id,
                 &uncut,
-                cancelled,
+                true,
                 !started,
             )
             .await;
         }
-        if seams.is_accepting_drain() {
-            return accepting_before_batch(writer, seams, admission, step_id, &uncut, started)
-                .await;
+        if seams.stop.is_cancelled() || seams.is_accepting_drain() {
+            return pause_before_batch(writer, seams, admission).await;
         }
         match batch(
             writer,
@@ -4604,7 +4498,7 @@ where
         .await?;
     if deferred {
         let _ = seams.tools.batch_finished(&ctx).await;
-        return accepting_before_batch(writer, seams, admission, step_id, calls, started)
+        return pause_before_batch(writer, seams, admission)
             .await
             .map(BatchOutcome::Stopped);
     }

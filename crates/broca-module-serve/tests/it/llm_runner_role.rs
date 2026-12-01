@@ -296,12 +296,17 @@ async fn message_senders_cover_named_start_join_interrupt_template_and_queue_res
         }),
     )
     .await;
+    // The stop paused the run before it sent its first step; the boot sweep continues it once
+    // dependency routes are back, and the queued send and the wake run after it.
+    rig.registry().enable_restart_resumes();
+    let sweep = rig.registry().recover_store_crash_orphans().await.unwrap();
+    assert_eq!((sweep.recovered, sweep.failed.len()), (1, 0), "{sweep:?}");
     let wake = call(&mut rig, "session.send", serde_json::json!({"send_id":"reopen","prompt":"reopen","model":{"provider":"fake","model":"fake"}})).await;
     assert!(matches!(
         result(&wake)["state"].as_str(),
         Some("pending" | "active")
     ));
-    rig.wait_for_finished(10).await;
+    rig.wait_for_finished(11).await;
     rig.wait_idle().await;
     let page = sender_history(&mut rig).await;
     for text in [

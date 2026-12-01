@@ -231,11 +231,11 @@ impl RunExecutor for MovingExecutor {
 }
 
 /// A crash after the move's records are durable and before the request on B: the session's
-/// next open seals the run as a crash's orphan, through the actor's own recovery decision. The
-/// run ends `Interrupted` naming the crash, its records name B as the account it moved to, and
-/// no attempt on B exists.
+/// next open seals the run as a crash's orphan, through the actor's own recovery decision. No
+/// call of its step was dispatched, so the seal pauses it for the restart, whose resume sends
+/// the step on B, the account its records name. Until then nothing is sent on B.
 #[tokio::test]
-async fn a_run_cut_off_after_its_move_is_sealed_on_open_and_never_sent_to_the_new_account() {
+async fn a_run_cut_off_after_its_move_pauses_on_open_and_sends_nothing_to_the_new_account() {
     let parts = SharedParts::new(Box::new(MemoryParts::default()));
     let reached_b = Arc::new(Notify::new());
     let executor = Arc::new(MovingExecutor {
@@ -309,9 +309,11 @@ async fn a_run_cut_off_after_its_move_is_sealed_on_open_and_never_sent_to_the_ne
             _ => None,
         })
         .collect();
-    assert_eq!(ends.len(), 1, "{ends:?}");
-    assert_eq!(ends[0].reason, broca_protocol::RunFinishReason::Interrupted);
-    assert_eq!(ends[0].interrupt_reason.as_deref(), Some("runner_crash"));
+    assert!(ends.is_empty(), "{ends:?}");
+    assert_eq!(
+        session.operations.run.as_ref().unwrap().paused,
+        Some(broca_protocol::PauseReason::Restart)
+    );
     let served_by: Vec<_> = records
         .iter()
         .filter_map(|(_, record)| match record {

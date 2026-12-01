@@ -3,39 +3,26 @@
 
 use super::*;
 
-/// Keep the unanswered tool turn intact for a restart resume. A non-resumable run still
-/// closes its unsent calls as interrupted, just as it would on an ordinary stop.
-pub(super) async fn accepting_before_batch<W: Writer, P, T>(
+/// Keep the unanswered tool turn intact for the restart, which sends its calls: a stop or an
+/// accepting drain that comes between the model's answer and the batch pauses the run
+/// (`Pause{restart}`), whatever restart policy its send named. None of the calls was sent, so
+/// sending them after the restart sends each at most once. A caller's cancel that wins the race
+/// with the pause ends the run instead (see [`pause`]).
+pub(super) async fn pause_before_batch<W: Writer, P, T>(
     writer: &mut W,
     seams: &Seams<'_, P, T>,
     admission: &Admission,
-    step_id: u64,
-    calls: &[ToolCall],
-    started: bool,
 ) -> Result<Finished, LoopError> {
-    if admission.on_restart == Some(OnRestart::Resume) && !seams.stop.is_cancelled() {
-        pause(
-            writer,
-            seams,
-            &admission.run_id,
-            PauseReason::Restart,
-            None,
-            None,
-            None,
-        )
-        .await
-    } else {
-        stopped_batch_in(
-            writer,
-            seams,
-            &admission.run_id,
-            step_id,
-            calls,
-            seams.cancel.is_cancelled(),
-            !started,
-        )
-        .await
-    }
+    pause(
+        writer,
+        seams,
+        &admission.run_id,
+        PauseReason::Restart,
+        None,
+        None,
+        None,
+    )
+    .await
 }
 
 /// Every call the open tool turn's assistant message asked for.

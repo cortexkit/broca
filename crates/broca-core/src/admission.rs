@@ -685,6 +685,43 @@ mod tests {
         }
     }
 
+    /// The send's restart policy no longer changes what a run does at a restart, but it stays
+    /// in the send's identity exactly as before, so a retry of a send recorded under either
+    /// spelling still matches its run: no policy and `interrupt` digest alike, and `resume`
+    /// carries its own member.
+    #[test]
+    fn on_restart_keeps_its_place_in_send_identity() {
+        use broca_protocol::request::OnRestart;
+        let digest = |on_restart| {
+            let mut request = request("hello");
+            request.on_restart = on_restart;
+            send_identity_digest(&request, Delivery::Queue)
+        };
+        let omitted = digest(None);
+        assert_eq!(digest(Some(OnRestart::Interrupt)), omitted);
+        let resume = digest(Some(OnRestart::Resume));
+        assert_ne!(resume, omitted);
+        let member = |digest: &str| {
+            serde_json::from_str::<serde_json::Value>(digest).unwrap()["on_restart"].clone()
+        };
+        assert_eq!(member(&omitted), serde_json::Value::Null);
+        assert_eq!(
+            member(&resume),
+            serde_json::to_value(digest_json(serde_json::json!("resume"))).unwrap()
+        );
+        let mut resumed = request("hello");
+        resumed.on_restart = Some(OnRestart::Resume);
+        assert_eq!(
+            send_identity_difference_with_conversation_key(
+                &resume,
+                &resumed,
+                Delivery::Queue,
+                None
+            ),
+            None
+        );
+    }
+
     #[test]
     fn conversation_key_participates_in_send_identity() {
         let request = request("hello");

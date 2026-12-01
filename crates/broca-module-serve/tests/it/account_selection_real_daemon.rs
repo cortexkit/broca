@@ -2898,10 +2898,11 @@ async fn routing_decides_reports_and_never_blocks_admission_through_the_real_dae
         "a resume never asks routing again"
     );
 
-    // 6. A crash mid-run: the restarted module seals the run Interrupted and reports that end,
-    // without asking routing again. Unix only: the crash is a SIGKILL of the daemon's broca
-    // child found with `pgrep -P`, and on Windows the daemon runs modules in a job object that
-    // has no such child to signal.
+    // 6. A crash mid-run, while the model call is in flight: the restarted module pauses the
+    // run for the restart, sends again the model step the crash cut off, and reports the run's end once it
+    // completes, without asking routing again. Unix only: the crash is a SIGKILL of the
+    // daemon's broca child found with `pgrep -P`, and on Windows the daemon runs modules in a
+    // job object that has no such child to signal.
     #[cfg(unix)]
     {
         rig.routing.set(RoutingMode::Choose {
@@ -2924,8 +2925,8 @@ async fn routing_decides_reports_and_never_blocks_admission_through_the_real_dae
         rig.upstream
             .hold
             .store(false, std::sync::atomic::Ordering::SeqCst);
-        // Reopening the session makes the restarted module end the run the crash left unfinished,
-        // with an Interrupted terminal.
+        // Reopening the session makes the restarted module pause the run the crash left in its
+        // model step and continue it to its end.
         let reopened = rig.client("crash").await;
         let deadline = Instant::now() + Duration::from_secs(30);
         let frames = loop {
@@ -2939,7 +2940,7 @@ async fn routing_decides_reports_and_never_blocks_admission_through_the_real_dae
             }
             assert!(
                 Instant::now() < deadline,
-                "the crashed run was never sealed: {frames:#?}"
+                "the crashed run never ended: {frames:#?}"
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
         };
@@ -2951,7 +2952,14 @@ async fn routing_decides_reports_and_never_blocks_admission_through_the_real_dae
             .filter(|(_, kind, _)| kind == "run_finished")
             .collect();
         assert_eq!(finished.len(), 1, "one report per terminal");
-        assert_eq!(finished[0].2["terminal_reason"], "interrupted");
+        assert_eq!(finished[0].2["terminal_reason"], "completed");
+        assert!(
+            frames.iter().any(|frame| matches!(
+                &frame.record,
+                Record::Pause(pause) if pause.reason == broca_protocol::PauseReason::Restart
+            )),
+            "the crash recovery pauses the run for the restart before continuing it: {frames:#?}"
+        );
         assert_eq!(
             vec![event(&finished[0].2).1],
             seq_of(&frames, |r| matches!(r, Record::RunEnd(_)))

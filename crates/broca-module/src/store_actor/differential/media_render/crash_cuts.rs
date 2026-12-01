@@ -13,8 +13,10 @@
 //!
 //! What each cut must do, compared as the bytes the provider was asked to send:
 //! - A run paused for a restart resumes its next step, which renders the request the original
-//!   sent for that step. A queued send starts its run with the request the original sent.
-//!   Recovery sends nothing else: a run cut mid-step is sealed as a crash's orphan.
+//!   sent for that step. A run cut before any call of its step was dispatched, mid model step
+//!   included, is paused by its crash seal and continues the same way. A queued send starts its
+//!   run with the request the original sent. Recovery sends nothing else: a run cut with a call
+//!   dispatched is sealed as a crash's orphan.
 //! - The next run's first request carries every image the session holds.
 //! - Where the cut log's checkpoint names a saved index, the same cut opened again without that
 //!   index (so the open builds it from the records) sends the same bytes; where the run built the
@@ -486,7 +488,8 @@ struct Expected {
 
 /// What recovery does with the cut session lying in `dir`: the decision the store actor makes
 /// for its unfinished run (`store_actor::recovery_mode`), and the step it sends first: a run
-/// paused for a restart resumes its next step, and a send still queued starts its run.
+/// paused for a restart, or cut with no call of its step dispatched, resumes its next step, and
+/// a send still queued starts its run.
 async fn expected(dir: &Path, key: &BindIdentity, cipher: Cipher) -> Expected {
     use broca_session_store::fold::operations::Resolution;
     let view = view(dir, key, cipher).await;
@@ -509,6 +512,11 @@ async fn expected(dir: &Path, key: &BindIdentity, cipher: Cipher) -> Expected {
             );
             let step = match resolution {
                 Resolution::Paused(PauseReason::Restart) => {
+                    Some((run.run_id.clone(), run.completed_steps + 1))
+                }
+                // A run the crash cut before any call of its step was dispatched is paused by its
+                // seal and continues: the restart sends its step again.
+                _ if broca_session_loop::run::continues_after_cut(run) => {
                     Some((run.run_id.clone(), run.completed_steps + 1))
                 }
                 _ if queued => next_run(),

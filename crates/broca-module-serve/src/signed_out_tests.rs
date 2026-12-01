@@ -897,6 +897,8 @@ async fn signed_out_actor_open_survives_every_store_write_cut() {
         drop(commands);
         let recovered = task.await.unwrap();
         let run = recovered.operations().run.as_ref().unwrap();
+        // A run the cut left in its model step, with no call dispatched, waits paused for the
+        // restart: an actor with no registry never counts restart resumes as ready.
         assert!(
             matches!(
                 run.finished,
@@ -904,7 +906,13 @@ async fn signed_out_actor_open_survives_every_store_write_cut() {
                     broca_protocol::RunFinishReason::Completed
                         | broca_protocol::RunFinishReason::Interrupted
                 )
-            ) || run.paused == Some(broca_protocol::PauseReason::AuthRequired),
+            ) || matches!(
+                run.paused,
+                Some(
+                    broca_protocol::PauseReason::AuthRequired
+                        | broca_protocol::PauseReason::Restart
+                )
+            ),
             "cut {writes}: {run:?}"
         );
         let sent = rig.sent.lock().unwrap().clone();

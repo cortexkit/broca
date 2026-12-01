@@ -1198,7 +1198,8 @@ pub async fn run_facts<B: SessionBackend>(
 /// it: the same decision the open makes (`store_actor::recovery_mode`), and the records the run
 /// loop then writes (`broca_session_loop::run::seal` and `resume`), folded into `walk`. `None`
 /// when the open leaves the run as it is. An end that depends on anything else (a resume that
-/// would call the provider or dispatch a call first) is refused `run_end_unrecorded`.
+/// would call the provider or dispatch a call first, or a crash orphan that the open pauses for
+/// the restart and continues) is refused `run_end_unrecorded`.
 fn predicted_end<B: SessionBackend>(
     session: &Session<B>,
     run: &Run,
@@ -1218,6 +1219,13 @@ fn predicted_end<B: SessionBackend>(
     };
     match crate::store_actor::recovery_mode(run) {
         None => Ok(None),
+        // The open pauses it and sends its cut step again, or ends it at the restart cut bound,
+        // which only the log says.
+        Some(StoreRunMode::Seal(SealCause::CrashOrphan))
+            if broca_session_loop::run::continues_after_cut(run) =>
+        {
+            Err(unrecorded())
+        }
         Some(StoreRunMode::Seal(SealCause::CrashOrphan)) => {
             if !close_open_batch(session, run, walk) {
                 // With no open batch, a tool turn whose calls were never dispatched closes in a

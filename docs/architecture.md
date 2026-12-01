@@ -27,7 +27,19 @@ admission writes nothing.
 **Run loop** (`broca-session-loop`). Each model step renders canonical request
 bytes from the frozen configuration, streams the response and records `StepEnd`.
 A `ToolIntent` is synced before tool dispatch and a `ToolOutcome` is written
-afterward. Runs end with a durable `RunEnd`, or stop at a `Pause`.
+afterward. Runs end with a durable `RunEnd`, or stop at a `Pause`. A run that a
+restart stops or cuts continues after it, whatever its send's `on_restart` says:
+between steps it pauses `Pause{restart}` at the boundary, and mid model step
+(awaiting the response, or streaming text or tool-call arguments) the shutdown
+seal, or crash recovery at the next start, pauses it the same way, as long as no
+call of that step has a `ToolIntent`. The resume sends the cut step again from its
+start, rendered from the records, so its request bytes are the cut attempt's; the
+half-written reply was never stored. A model request has no side effect, so
+re-sending it is safe; tool calls keep their at-most-once rules. A step is sent
+again after at most two cuts in a row; the third cut of the same step ends the run
+`interrupted` with reason `restart_loop`. A run a person stopped or cancelled, one
+with a dispatched call whose result is unknown, and a restart pause older than its
+continuation window still end `interrupted`.
 
 **Session store** (`broca-session-store`). Each session has a head (its current
 version), append-only logs and immutable parts, under a folder named by an address
@@ -104,8 +116,10 @@ durably queues new sends without starting their runs. It finishes in-flight mode
 steps, tool batches and sessionless calls before signaling readiness, up to the
 daemon's deadline. Drains that close admission immediately, an unannounced
 daemon disconnect, a terminal refusal to resume and SIGTERM stop admission. broca
-then gives in-flight work a short grace and seals what is still running `Interrupted`,
-not `Cancelled`. After SIGTERM, broca re-raises the signal so the supervisor can
+then gives in-flight work a short grace and seals what is still running, never
+`Cancelled`: a run cut mid model step with no tool call dispatched pauses for the
+restart and sends that step again afterwards, and one with a dispatched call still
+in flight ends `Interrupted`. After SIGTERM, broca re-raises the signal so the supervisor can
 respawn it. If broca misses the upgrade's reconnect deadline, the daemon kills
 it and the replacement recovers from its records as after any crash. See
 [module lifecycle](module-lifecycle.md).

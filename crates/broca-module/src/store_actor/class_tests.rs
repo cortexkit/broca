@@ -373,6 +373,17 @@ async fn class_adoption_queued_send_is_kept_until_its_run_starts_after_reload() 
             ),
             backend,
         );
+        // The crash cut `first` mid model step, so the reload paused it for the restart, which
+        // an actor with no registry never resumes. A stop ends it, and the queue drains.
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        commands
+            .send(LineageCmd::Cancel {
+                run_id: broca_protocol::RunId("first".into()),
+                at: broca_records::record::RunCancelAt::Now,
+                reply,
+            })
+            .unwrap();
+        answer.await.unwrap();
         idle(&commands).await;
         drop(commands);
         let session = served.await.unwrap();

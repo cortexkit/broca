@@ -1,196 +1,592 @@
-== cut after record 4 of 15: request count
+== cut after record 4 of 22: request count
 2
-== cut after record 4 of 15: request 0
+== cut after record 4 of 22: request 0
 sha256:b752c8465479e645a0d81fe0c139d84afd867c7b77ba6f0ae201fd1eb0afe260 (2541 bytes)
-== cut after record 4 of 15: request 1
+== cut after record 4 of 22: request 1
 sha256:39d9c1e7da626623fba87165baeb05d27491f905383f2ffaf6913c9a95b52879 (5221 bytes)
-== cut after record 4 of 15: record count
+== cut after record 4 of 22: record count
 17
-== cut after record 4 of 15: records
+== cut after record 4 of 22: records
 sha256:a517b912d2cfa8b168b823b17b5d1dafc4d9a8ccf3c55d0a8cf29c909cd0fa7c (5037 bytes)
-== cut after record 4 of 15: tool calls
+== cut after record 4 of 22: tool calls
 [
     "\"batch_started_guarded [\\\"c1\\\"]\"",
     "\"register [\\\"c1 key#1 approved=false\\\"]\"",
     "\"dispatch_guarded c1 {\\\"path\\\":\\\"a\\\"} key#1 recorder=true\"",
     "\"batch_finished\"",
 ]
-== cut after record 5 of 15: request count
+== cut after record 5 of 22: request count
 2
-== cut after record 5 of 15: request 0
+== cut after record 5 of 22: request 0
 sha256:b752c8465479e645a0d81fe0c139d84afd867c7b77ba6f0ae201fd1eb0afe260 (2541 bytes)
-== cut after record 5 of 15: request 1
+== cut after record 5 of 22: request 1
 sha256:39d9c1e7da626623fba87165baeb05d27491f905383f2ffaf6913c9a95b52879 (5221 bytes)
-== cut after record 5 of 15: record count
+== cut after record 5 of 22: record count
 17
-== cut after record 5 of 15: records
+== cut after record 5 of 22: records
 sha256:a517b912d2cfa8b168b823b17b5d1dafc4d9a8ccf3c55d0a8cf29c909cd0fa7c (5037 bytes)
-== cut after record 5 of 15: tool calls
+== cut after record 5 of 22: tool calls
 [
     "\"batch_started_guarded [\\\"c1\\\"]\"",
     "\"register [\\\"c1 key#1 approved=false\\\"]\"",
     "\"dispatch_guarded c1 {\\\"path\\\":\\\"a\\\"} key#1 recorder=true\"",
     "\"batch_finished\"",
 ]
-== cut after record 8 of 15: request count
+== cut after record 8 of 22: request count
 1
-== cut after record 8 of 15: request 0
+== cut after record 8 of 22: request 0
 sha256:39d9c1e7da626623fba87165baeb05d27491f905383f2ffaf6913c9a95b52879 (5221 bytes)
-== cut after record 8 of 15: record count
+== cut after record 8 of 22: record count
 13
-== cut after record 8 of 15: records
+== cut after record 8 of 22: records
 sha256:887bcf1984542dd3e8f1da59f58f63c783ee2ede8651c56dfe4b60eee998ccfa (3592 bytes)
-== cut after record 8 of 15: tool calls
+== cut after record 8 of 22: tool calls
 [
     "\"batch_started_guarded [\\\"c1\\\"]\"",
     "\"register [\\\"c1 key#1 approved=false\\\"]\"",
     "\"dispatch_guarded c1 {\\\"path\\\":\\\"a\\\"} key#1 recorder=true\"",
     "\"batch_finished\"",
 ]
-== cut after record 4 of 15: request count
-2
-== cut after record 4 of 15: request 0
-sha256:b752c8465479e645a0d81fe0c139d84afd867c7b77ba6f0ae201fd1eb0afe260 (2541 bytes)
-== cut after record 4 of 15: request 1
-sha256:39d9c1e7da626623fba87165baeb05d27491f905383f2ffaf6913c9a95b52879 (5221 bytes)
-== cut after record 4 of 15: record count
-17
-== cut after record 4 of 15: records
-sha256:a517b912d2cfa8b168b823b17b5d1dafc4d9a8ccf3c55d0a8cf29c909cd0fa7c (5037 bytes)
-== cut after record 4 of 15: tool calls
-[
-    "\"batch_started_guarded [\\\"c1\\\"]\"",
-    "\"register [\\\"c1 key#1 approved=false\\\"]\"",
-    "\"dispatch_guarded c1 {\\\"path\\\":\\\"a\\\"} key#1 recorder=true\"",
-    "\"batch_finished\"",
-]
-== cut after record 5 of 15: request count
-2
-== cut after record 5 of 15: request 0
-sha256:b752c8465479e645a0d81fe0c139d84afd867c7b77ba6f0ae201fd1eb0afe260 (2541 bytes)
-== cut after record 5 of 15: request 1
-sha256:39d9c1e7da626623fba87165baeb05d27491f905383f2ffaf6913c9a95b52879 (5221 bytes)
-== cut after record 5 of 15: record count
-17
-== cut after record 5 of 15: records
-sha256:a517b912d2cfa8b168b823b17b5d1dafc4d9a8ccf3c55d0a8cf29c909cd0fa7c (5037 bytes)
-== cut after record 5 of 15: tool calls
-[
-    "\"batch_started_guarded [\\\"c1\\\"]\"",
-    "\"register [\\\"c1 key#1 approved=false\\\"]\"",
-    "\"dispatch_guarded c1 {\\\"path\\\":\\\"a\\\"} key#1 recorder=true\"",
-    "\"batch_finished\"",
-]
-== cut after record 8 of 15: request count
+== cut after record 9 of 22: request count
 1
-== cut after record 8 of 15: request 0
+== cut after record 9 of 22: request 0
 sha256:39d9c1e7da626623fba87165baeb05d27491f905383f2ffaf6913c9a95b52879 (5221 bytes)
-== cut after record 8 of 15: record count
+== cut after record 9 of 22: record count
 13
-== cut after record 8 of 15: records
+== cut after record 9 of 22: records
+sha256:dd341daf87a23dbaca060c223295bb988444cc604db66cca968627e135923462 (3556 bytes)
+== cut after record 9 of 22: tool calls
+[
+    "\"batch_started_guarded [\\\"c1\\\"]\"",
+    "\"register [\\\"c1 key#1 approved=false\\\"]\"",
+    "\"dispatch_guarded c1 {\\\"path\\\":\\\"a\\\"} key#1 recorder=true\"",
+    "\"batch_finished\"",
+]
+== cut after record 10 of 22: request count
+1
+== cut after record 10 of 22: request 0
+sha256:39d9c1e7da626623fba87165baeb05d27491f905383f2ffaf6913c9a95b52879 (5221 bytes)
+== cut after record 10 of 22: record count
+13
+== cut after record 10 of 22: records
+sha256:dd341daf87a23dbaca060c223295bb988444cc604db66cca968627e135923462 (3556 bytes)
+== cut after record 10 of 22: tool calls
+[
+    "\"batch_started_guarded [\\\"c1\\\"]\"",
+    "\"register [\\\"c1 key#1 approved=false\\\"]\"",
+    "\"dispatch_guarded c1 {\\\"path\\\":\\\"a\\\"} key#1 recorder=true\"",
+    "\"batch_finished\"",
+]
+== cut after record 12 of 22: request count
+0
+== cut after record 12 of 22: record count
+7
+== cut after record 12 of 22: records
+{"Resumed":{"indeterminate":["c1"],"kind":"Resumed","messages":1,"model_steps":1,"redone":[],"resumed_from_seq":"<normalized>","run_id":"r1","tool_results":0}}
+{"ToolReply":{"batch_id":"r1-b1","finished_at_ms":"<normalized>","kind":"ToolReply","media":[],"result":{"is_error":true,"output":{"kind":"error","message":"outcome_unknown: this tool call was sent, but no result was recorded before the run stopped, so it may or may not have run. It will not be sent again."},"tool_call_id":"c1"},"run_id":"r1","tags_v1":null}}
+{"ToolOutcome":{"batch_id":"r1-b1","call_key":null,"detail":null,"finished_at_ms":"<normalized>","hooks":null,"is_error":true,"kind":"ToolOutcome","outcome":"Unknown","reason":null,"result_digest":"3dfd7e0edbfcccf736df0c43c29d279f0acd0d65c25ff37d96e8425ebea0d0bd","run_id":"r1","tool_call_id":"c1","yielded_by":null}}
+{"EntryFacts":{"clean_reply":false,"client_message_id":null,"created_at_ms":null,"delivery_mode":null,"delivery_tool_call_id":null,"generated_under":null,"kept_notice":null,"kind":"EntryFacts","legacy_view_seq":null,"marks":null,"mid":"mid#2","named_speaker":null,"native":true,"no_display_facts":null,"notice":null,"notices":[],"ordinal":3,"reasoning_summaries":[],"render_tags":false,"rich_ui":null,"run_id":"r1","runner_tag_base":0,"send_id":null,"sender":null,"tag_base":0,"usage":null,"written_at_ms":"<normalized>"}}
+{"TurnFacts":{"calls":[{"call_key":"<normalized>","carrier":null,"dispatched_at_ms":"<normalized>","dispatched_to":null,"finished_at_ms":null,"schema_pin":null,"tool_call_id":"c1","unanswered":"Interrupted"}],"kind":"TurnFacts","ordinal":2}}
+{"BatchEnd":{"batch_id":"r1-b1","kind":"BatchEnd","run_id":"r1"}}
+{"RunEnd":{"error":null,"interrupt_reason":null,"kind":"RunEnd","reason":"interrupted","retries_used":0,"run_id":"r1","ts_ms":"<normalized>","usage":{"input_tokens":100,"output_tokens":20}}}
+== cut after record 12 of 22: tool calls
+[]
+== cut after record 16 of 22: request count
+1
+== cut after record 16 of 22: request 0
+sha256:39d9c1e7da626623fba87165baeb05d27491f905383f2ffaf6913c9a95b52879 (5221 bytes)
+== cut after record 16 of 22: record count
+7
+== cut after record 16 of 22: records
+{"Resumed":{"indeterminate":[],"kind":"Resumed","messages":1,"model_steps":1,"redone":[],"resumed_from_seq":"<normalized>","run_id":"r1","tool_results":1}}
+{"BatchEnd":{"batch_id":"r1-b1","kind":"BatchEnd","run_id":"r1"}}
+{"StepStart":{"kind":"StepStart","mid":"mid#3","run_id":"r1","step_id":2}}
+{"Assistant":{"budget_finalize":null,"kind":"Assistant","last_content_at_ms":null,"message":{"content":[{"text":"done","type":"text"}],"origin":{"model_id":"m","provider_module_id":"stub"},"role":"assistant"},"provider_message_id":"a2","pruned":[],"run_id":"r1","step_id":2,"tags_v1":null,"usage":{"input_tokens":100,"output_tokens":20},"written_at_ms":"<normalized>"}}
+{"StepEnd":{"budget_finalize":null,"by_model":[{"model":"m","provider":"stub","usage":{"input_tokens":100,"output_tokens":20},"variant":null}],"call_count":0,"fallback":null,"finish_reason":"stop","hooks":null,"kind":"StepEnd","limiting_stop_met":null,"retries_used":0,"run_id":"r1","service_tier_used":null,"speed_used":null,"step_id":2,"stop_met":null,"total_usage":null,"usage":{"input_tokens":100,"output_tokens":20}}}
+{"EntryFacts":{"clean_reply":false,"client_message_id":null,"created_at_ms":null,"delivery_mode":null,"delivery_tool_call_id":null,"generated_under":null,"kept_notice":null,"kind":"EntryFacts","legacy_view_seq":null,"marks":null,"mid":"mid#3","named_speaker":null,"native":true,"no_display_facts":null,"notice":null,"notices":[],"ordinal":4,"reasoning_summaries":[],"render_tags":false,"rich_ui":null,"run_id":"r1","runner_tag_base":0,"send_id":null,"sender":null,"tag_base":0,"usage":null,"written_at_ms":"<normalized>"}}
+{"RunEnd":{"error":null,"interrupt_reason":null,"kind":"RunEnd","reason":"completed","retries_used":0,"run_id":"r1","ts_ms":"<normalized>","usage":{"input_tokens":200,"output_tokens":40}}}
+== cut after record 16 of 22: tool calls
+[]
+== cut after record 17 of 22: request count
+1
+== cut after record 17 of 22: request 0
+sha256:39d9c1e7da626623fba87165baeb05d27491f905383f2ffaf6913c9a95b52879 (5221 bytes)
+== cut after record 17 of 22: record count
+6
+== cut after record 17 of 22: records
+{"Resumed":{"indeterminate":[],"kind":"Resumed","messages":3,"model_steps":1,"redone":[],"resumed_from_seq":"<normalized>","run_id":"r1","tool_results":0}}
+{"StepStart":{"kind":"StepStart","mid":"mid#3","run_id":"r1","step_id":2}}
+{"Assistant":{"budget_finalize":null,"kind":"Assistant","last_content_at_ms":null,"message":{"content":[{"text":"done","type":"text"}],"origin":{"model_id":"m","provider_module_id":"stub"},"role":"assistant"},"provider_message_id":"a2","pruned":[],"run_id":"r1","step_id":2,"tags_v1":null,"usage":{"input_tokens":100,"output_tokens":20},"written_at_ms":"<normalized>"}}
+{"StepEnd":{"budget_finalize":null,"by_model":[{"model":"m","provider":"stub","usage":{"input_tokens":100,"output_tokens":20},"variant":null}],"call_count":0,"fallback":null,"finish_reason":"stop","hooks":null,"kind":"StepEnd","limiting_stop_met":null,"retries_used":0,"run_id":"r1","service_tier_used":null,"speed_used":null,"step_id":2,"stop_met":null,"total_usage":null,"usage":{"input_tokens":100,"output_tokens":20}}}
+{"EntryFacts":{"clean_reply":false,"client_message_id":null,"created_at_ms":null,"delivery_mode":null,"delivery_tool_call_id":null,"generated_under":null,"kept_notice":null,"kind":"EntryFacts","legacy_view_seq":null,"marks":null,"mid":"mid#3","named_speaker":null,"native":true,"no_display_facts":null,"notice":null,"notices":[],"ordinal":4,"reasoning_summaries":[],"render_tags":false,"rich_ui":null,"run_id":"r1","runner_tag_base":0,"send_id":null,"sender":null,"tag_base":0,"usage":null,"written_at_ms":"<normalized>"}}
+{"RunEnd":{"error":null,"interrupt_reason":null,"kind":"RunEnd","reason":"completed","retries_used":0,"run_id":"r1","ts_ms":"<normalized>","usage":{"input_tokens":200,"output_tokens":40}}}
+== cut after record 17 of 22: tool calls
+[]
+== cut after record 18 of 22: request count
+1
+== cut after record 18 of 22: request 0
+sha256:39d9c1e7da626623fba87165baeb05d27491f905383f2ffaf6913c9a95b52879 (5221 bytes)
+== cut after record 18 of 22: record count
+6
+== cut after record 18 of 22: records
+{"Resumed":{"indeterminate":[],"kind":"Resumed","messages":3,"model_steps":1,"redone":[{"step_id":2,"tool_call_id":null}],"resumed_from_seq":"<normalized>","run_id":"r1","tool_results":0}}
+{"StepStart":{"kind":"StepStart","mid":"mid#3","run_id":"r1","step_id":2}}
+{"Assistant":{"budget_finalize":null,"kind":"Assistant","last_content_at_ms":null,"message":{"content":[{"text":"done","type":"text"}],"origin":{"model_id":"m","provider_module_id":"stub"},"role":"assistant"},"provider_message_id":"a2","pruned":[],"run_id":"r1","step_id":2,"tags_v1":null,"usage":{"input_tokens":100,"output_tokens":20},"written_at_ms":"<normalized>"}}
+{"StepEnd":{"budget_finalize":null,"by_model":[{"model":"m","provider":"stub","usage":{"input_tokens":100,"output_tokens":20},"variant":null}],"call_count":0,"fallback":null,"finish_reason":"stop","hooks":null,"kind":"StepEnd","limiting_stop_met":null,"retries_used":0,"run_id":"r1","service_tier_used":null,"speed_used":null,"step_id":2,"stop_met":null,"total_usage":null,"usage":{"input_tokens":100,"output_tokens":20}}}
+{"EntryFacts":{"clean_reply":false,"client_message_id":null,"created_at_ms":null,"delivery_mode":null,"delivery_tool_call_id":null,"generated_under":null,"kept_notice":null,"kind":"EntryFacts","legacy_view_seq":null,"marks":null,"mid":"mid#3","named_speaker":null,"native":true,"no_display_facts":null,"notice":null,"notices":[],"ordinal":4,"reasoning_summaries":[],"render_tags":false,"rich_ui":null,"run_id":"r1","runner_tag_base":0,"send_id":null,"sender":null,"tag_base":0,"usage":null,"written_at_ms":"<normalized>"}}
+{"RunEnd":{"error":null,"interrupt_reason":null,"kind":"RunEnd","reason":"completed","retries_used":0,"run_id":"r1","ts_ms":"<normalized>","usage":{"input_tokens":200,"output_tokens":40}}}
+== cut after record 18 of 22: tool calls
+[]
+== cut after record 21 of 22: request count
+0
+== cut after record 21 of 22: record count
+2
+== cut after record 21 of 22: records
+{"Resumed":{"indeterminate":[],"kind":"Resumed","messages":4,"model_steps":2,"redone":[],"resumed_from_seq":"<normalized>","run_id":"r1","tool_results":0}}
+{"RunEnd":{"error":null,"interrupt_reason":null,"kind":"RunEnd","reason":"completed","retries_used":0,"run_id":"r1","ts_ms":"<normalized>","usage":{"input_tokens":200,"output_tokens":40}}}
+== cut after record 21 of 22: tool calls
+[]
+== cut after record 4 of 22: request count
+2
+== cut after record 4 of 22: request 0
+sha256:b752c8465479e645a0d81fe0c139d84afd867c7b77ba6f0ae201fd1eb0afe260 (2541 bytes)
+== cut after record 4 of 22: request 1
+sha256:39d9c1e7da626623fba87165baeb05d27491f905383f2ffaf6913c9a95b52879 (5221 bytes)
+== cut after record 4 of 22: record count
+17
+== cut after record 4 of 22: records
+sha256:a517b912d2cfa8b168b823b17b5d1dafc4d9a8ccf3c55d0a8cf29c909cd0fa7c (5037 bytes)
+== cut after record 4 of 22: tool calls
+[
+    "\"batch_started_guarded [\\\"c1\\\"]\"",
+    "\"register [\\\"c1 key#1 approved=false\\\"]\"",
+    "\"dispatch_guarded c1 {\\\"path\\\":\\\"a\\\"} key#1 recorder=true\"",
+    "\"batch_finished\"",
+]
+== cut after record 5 of 22: request count
+2
+== cut after record 5 of 22: request 0
+sha256:b752c8465479e645a0d81fe0c139d84afd867c7b77ba6f0ae201fd1eb0afe260 (2541 bytes)
+== cut after record 5 of 22: request 1
+sha256:39d9c1e7da626623fba87165baeb05d27491f905383f2ffaf6913c9a95b52879 (5221 bytes)
+== cut after record 5 of 22: record count
+17
+== cut after record 5 of 22: records
+sha256:a517b912d2cfa8b168b823b17b5d1dafc4d9a8ccf3c55d0a8cf29c909cd0fa7c (5037 bytes)
+== cut after record 5 of 22: tool calls
+[
+    "\"batch_started_guarded [\\\"c1\\\"]\"",
+    "\"register [\\\"c1 key#1 approved=false\\\"]\"",
+    "\"dispatch_guarded c1 {\\\"path\\\":\\\"a\\\"} key#1 recorder=true\"",
+    "\"batch_finished\"",
+]
+== cut after record 8 of 22: request count
+1
+== cut after record 8 of 22: request 0
+sha256:39d9c1e7da626623fba87165baeb05d27491f905383f2ffaf6913c9a95b52879 (5221 bytes)
+== cut after record 8 of 22: record count
+13
+== cut after record 8 of 22: records
 sha256:887bcf1984542dd3e8f1da59f58f63c783ee2ede8651c56dfe4b60eee998ccfa (3592 bytes)
-== cut after record 8 of 15: tool calls
+== cut after record 8 of 22: tool calls
 [
     "\"batch_started_guarded [\\\"c1\\\"]\"",
     "\"register [\\\"c1 key#1 approved=false\\\"]\"",
     "\"dispatch_guarded c1 {\\\"path\\\":\\\"a\\\"} key#1 recorder=true\"",
     "\"batch_finished\"",
 ]
-== cut after record 4 of 15: request count
-2
-== cut after record 4 of 15: request 0
-sha256:f93af7c3c25b1eb17886a25760a246de9525d9a6bdf7d2973b754955153e90d6 (2541 bytes)
-== cut after record 4 of 15: request 1
-sha256:cf9b4ddb00a9ea04a3c12e057263d166e0e29d81901d2e387227e891a2777684 (5223 bytes)
-== cut after record 4 of 15: record count
-17
-== cut after record 4 of 15: records
-sha256:e3bfaedd8068ce02cfe184c09a8bb3d00621b66f063584f536e27820bb99d16d (5259 bytes)
-== cut after record 4 of 15: tool calls
-[
-    "\"batch_started_guarded [\\\"c1\\\"]\"",
-    "\"register [\\\"c1 key#1 approved=false\\\"]\"",
-    "\"dispatch_guarded c1 {\\\"path\\\":\\\"a\\\"} key#1 recorder=true\"",
-    "\"batch_finished\"",
-]
-== cut after record 5 of 15: request count
-2
-== cut after record 5 of 15: request 0
-sha256:f93af7c3c25b1eb17886a25760a246de9525d9a6bdf7d2973b754955153e90d6 (2541 bytes)
-== cut after record 5 of 15: request 1
-sha256:cf9b4ddb00a9ea04a3c12e057263d166e0e29d81901d2e387227e891a2777684 (5223 bytes)
-== cut after record 5 of 15: record count
-17
-== cut after record 5 of 15: records
-sha256:e3bfaedd8068ce02cfe184c09a8bb3d00621b66f063584f536e27820bb99d16d (5259 bytes)
-== cut after record 5 of 15: tool calls
-[
-    "\"batch_started_guarded [\\\"c1\\\"]\"",
-    "\"register [\\\"c1 key#1 approved=false\\\"]\"",
-    "\"dispatch_guarded c1 {\\\"path\\\":\\\"a\\\"} key#1 recorder=true\"",
-    "\"batch_finished\"",
-]
-== cut after record 8 of 15: request count
+== cut after record 9 of 22: request count
 1
-== cut after record 8 of 15: request 0
-sha256:cf9b4ddb00a9ea04a3c12e057263d166e0e29d81901d2e387227e891a2777684 (5223 bytes)
-== cut after record 8 of 15: record count
+== cut after record 9 of 22: request 0
+sha256:39d9c1e7da626623fba87165baeb05d27491f905383f2ffaf6913c9a95b52879 (5221 bytes)
+== cut after record 9 of 22: record count
 13
-== cut after record 8 of 15: records
-sha256:6f3e63f8bb0abf8b4cf8389b525e94d6f9485a34bdcf9fd42b0fb1edbd3863f0 (3703 bytes)
-== cut after record 8 of 15: tool calls
+== cut after record 9 of 22: records
+sha256:dd341daf87a23dbaca060c223295bb988444cc604db66cca968627e135923462 (3556 bytes)
+== cut after record 9 of 22: tool calls
 [
     "\"batch_started_guarded [\\\"c1\\\"]\"",
     "\"register [\\\"c1 key#1 approved=false\\\"]\"",
     "\"dispatch_guarded c1 {\\\"path\\\":\\\"a\\\"} key#1 recorder=true\"",
     "\"batch_finished\"",
 ]
-== cut after record 4 of 15: request count
-2
-== cut after record 4 of 15: request 0
-sha256:f93af7c3c25b1eb17886a25760a246de9525d9a6bdf7d2973b754955153e90d6 (2541 bytes)
-== cut after record 4 of 15: request 1
-sha256:cf9b4ddb00a9ea04a3c12e057263d166e0e29d81901d2e387227e891a2777684 (5223 bytes)
-== cut after record 4 of 15: record count
-17
-== cut after record 4 of 15: records
-sha256:e3bfaedd8068ce02cfe184c09a8bb3d00621b66f063584f536e27820bb99d16d (5259 bytes)
-== cut after record 4 of 15: tool calls
-[
-    "\"batch_started_guarded [\\\"c1\\\"]\"",
-    "\"register [\\\"c1 key#1 approved=false\\\"]\"",
-    "\"dispatch_guarded c1 {\\\"path\\\":\\\"a\\\"} key#1 recorder=true\"",
-    "\"batch_finished\"",
-]
-== cut after record 5 of 15: request count
-2
-== cut after record 5 of 15: request 0
-sha256:f93af7c3c25b1eb17886a25760a246de9525d9a6bdf7d2973b754955153e90d6 (2541 bytes)
-== cut after record 5 of 15: request 1
-sha256:cf9b4ddb00a9ea04a3c12e057263d166e0e29d81901d2e387227e891a2777684 (5223 bytes)
-== cut after record 5 of 15: record count
-17
-== cut after record 5 of 15: records
-sha256:e3bfaedd8068ce02cfe184c09a8bb3d00621b66f063584f536e27820bb99d16d (5259 bytes)
-== cut after record 5 of 15: tool calls
-[
-    "\"batch_started_guarded [\\\"c1\\\"]\"",
-    "\"register [\\\"c1 key#1 approved=false\\\"]\"",
-    "\"dispatch_guarded c1 {\\\"path\\\":\\\"a\\\"} key#1 recorder=true\"",
-    "\"batch_finished\"",
-]
-== cut after record 8 of 15: request count
+== cut after record 10 of 22: request count
 1
-== cut after record 8 of 15: request 0
-sha256:cf9b4ddb00a9ea04a3c12e057263d166e0e29d81901d2e387227e891a2777684 (5223 bytes)
-== cut after record 8 of 15: record count
+== cut after record 10 of 22: request 0
+sha256:39d9c1e7da626623fba87165baeb05d27491f905383f2ffaf6913c9a95b52879 (5221 bytes)
+== cut after record 10 of 22: record count
 13
-== cut after record 8 of 15: records
-sha256:6f3e63f8bb0abf8b4cf8389b525e94d6f9485a34bdcf9fd42b0fb1edbd3863f0 (3703 bytes)
-== cut after record 8 of 15: tool calls
+== cut after record 10 of 22: records
+sha256:dd341daf87a23dbaca060c223295bb988444cc604db66cca968627e135923462 (3556 bytes)
+== cut after record 10 of 22: tool calls
 [
     "\"batch_started_guarded [\\\"c1\\\"]\"",
     "\"register [\\\"c1 key#1 approved=false\\\"]\"",
     "\"dispatch_guarded c1 {\\\"path\\\":\\\"a\\\"} key#1 recorder=true\"",
     "\"batch_finished\"",
 ]
+== cut after record 12 of 22: request count
+0
+== cut after record 12 of 22: record count
+7
+== cut after record 12 of 22: records
+{"Resumed":{"indeterminate":["c1"],"kind":"Resumed","messages":1,"model_steps":1,"redone":[],"resumed_from_seq":"<normalized>","run_id":"r1","tool_results":0}}
+{"ToolReply":{"batch_id":"r1-b1","finished_at_ms":"<normalized>","kind":"ToolReply","media":[],"result":{"is_error":true,"output":{"kind":"error","message":"outcome_unknown: this tool call was sent, but no result was recorded before the run stopped, so it may or may not have run. It will not be sent again."},"tool_call_id":"c1"},"run_id":"r1","tags_v1":null}}
+{"ToolOutcome":{"batch_id":"r1-b1","call_key":null,"detail":null,"finished_at_ms":"<normalized>","hooks":null,"is_error":true,"kind":"ToolOutcome","outcome":"Unknown","reason":null,"result_digest":"3dfd7e0edbfcccf736df0c43c29d279f0acd0d65c25ff37d96e8425ebea0d0bd","run_id":"r1","tool_call_id":"c1","yielded_by":null}}
+{"EntryFacts":{"clean_reply":false,"client_message_id":null,"created_at_ms":null,"delivery_mode":null,"delivery_tool_call_id":null,"generated_under":null,"kept_notice":null,"kind":"EntryFacts","legacy_view_seq":null,"marks":null,"mid":"mid#2","named_speaker":null,"native":true,"no_display_facts":null,"notice":null,"notices":[],"ordinal":3,"reasoning_summaries":[],"render_tags":false,"rich_ui":null,"run_id":"r1","runner_tag_base":0,"send_id":null,"sender":null,"tag_base":0,"usage":null,"written_at_ms":"<normalized>"}}
+{"TurnFacts":{"calls":[{"call_key":"<normalized>","carrier":null,"dispatched_at_ms":"<normalized>","dispatched_to":null,"finished_at_ms":null,"schema_pin":null,"tool_call_id":"c1","unanswered":"Interrupted"}],"kind":"TurnFacts","ordinal":2}}
+{"BatchEnd":{"batch_id":"r1-b1","kind":"BatchEnd","run_id":"r1"}}
+{"RunEnd":{"error":null,"interrupt_reason":null,"kind":"RunEnd","reason":"interrupted","retries_used":0,"run_id":"r1","ts_ms":"<normalized>","usage":{"input_tokens":100,"output_tokens":20}}}
+== cut after record 12 of 22: tool calls
+[]
+== cut after record 16 of 22: request count
+1
+== cut after record 16 of 22: request 0
+sha256:39d9c1e7da626623fba87165baeb05d27491f905383f2ffaf6913c9a95b52879 (5221 bytes)
+== cut after record 16 of 22: record count
+7
+== cut after record 16 of 22: records
+{"Resumed":{"indeterminate":[],"kind":"Resumed","messages":1,"model_steps":1,"redone":[],"resumed_from_seq":"<normalized>","run_id":"r1","tool_results":1}}
+{"BatchEnd":{"batch_id":"r1-b1","kind":"BatchEnd","run_id":"r1"}}
+{"StepStart":{"kind":"StepStart","mid":"mid#3","run_id":"r1","step_id":2}}
+{"Assistant":{"budget_finalize":null,"kind":"Assistant","last_content_at_ms":null,"message":{"content":[{"text":"done","type":"text"}],"origin":{"model_id":"m","provider_module_id":"stub"},"role":"assistant"},"provider_message_id":"a2","pruned":[],"run_id":"r1","step_id":2,"tags_v1":null,"usage":{"input_tokens":100,"output_tokens":20},"written_at_ms":"<normalized>"}}
+{"StepEnd":{"budget_finalize":null,"by_model":[{"model":"m","provider":"stub","usage":{"input_tokens":100,"output_tokens":20},"variant":null}],"call_count":0,"fallback":null,"finish_reason":"stop","hooks":null,"kind":"StepEnd","limiting_stop_met":null,"retries_used":0,"run_id":"r1","service_tier_used":null,"speed_used":null,"step_id":2,"stop_met":null,"total_usage":null,"usage":{"input_tokens":100,"output_tokens":20}}}
+{"EntryFacts":{"clean_reply":false,"client_message_id":null,"created_at_ms":null,"delivery_mode":null,"delivery_tool_call_id":null,"generated_under":null,"kept_notice":null,"kind":"EntryFacts","legacy_view_seq":null,"marks":null,"mid":"mid#3","named_speaker":null,"native":true,"no_display_facts":null,"notice":null,"notices":[],"ordinal":4,"reasoning_summaries":[],"render_tags":false,"rich_ui":null,"run_id":"r1","runner_tag_base":0,"send_id":null,"sender":null,"tag_base":0,"usage":null,"written_at_ms":"<normalized>"}}
+{"RunEnd":{"error":null,"interrupt_reason":null,"kind":"RunEnd","reason":"completed","retries_used":0,"run_id":"r1","ts_ms":"<normalized>","usage":{"input_tokens":200,"output_tokens":40}}}
+== cut after record 16 of 22: tool calls
+[]
+== cut after record 17 of 22: request count
+1
+== cut after record 17 of 22: request 0
+sha256:39d9c1e7da626623fba87165baeb05d27491f905383f2ffaf6913c9a95b52879 (5221 bytes)
+== cut after record 17 of 22: record count
+6
+== cut after record 17 of 22: records
+{"Resumed":{"indeterminate":[],"kind":"Resumed","messages":3,"model_steps":1,"redone":[],"resumed_from_seq":"<normalized>","run_id":"r1","tool_results":0}}
+{"StepStart":{"kind":"StepStart","mid":"mid#3","run_id":"r1","step_id":2}}
+{"Assistant":{"budget_finalize":null,"kind":"Assistant","last_content_at_ms":null,"message":{"content":[{"text":"done","type":"text"}],"origin":{"model_id":"m","provider_module_id":"stub"},"role":"assistant"},"provider_message_id":"a2","pruned":[],"run_id":"r1","step_id":2,"tags_v1":null,"usage":{"input_tokens":100,"output_tokens":20},"written_at_ms":"<normalized>"}}
+{"StepEnd":{"budget_finalize":null,"by_model":[{"model":"m","provider":"stub","usage":{"input_tokens":100,"output_tokens":20},"variant":null}],"call_count":0,"fallback":null,"finish_reason":"stop","hooks":null,"kind":"StepEnd","limiting_stop_met":null,"retries_used":0,"run_id":"r1","service_tier_used":null,"speed_used":null,"step_id":2,"stop_met":null,"total_usage":null,"usage":{"input_tokens":100,"output_tokens":20}}}
+{"EntryFacts":{"clean_reply":false,"client_message_id":null,"created_at_ms":null,"delivery_mode":null,"delivery_tool_call_id":null,"generated_under":null,"kept_notice":null,"kind":"EntryFacts","legacy_view_seq":null,"marks":null,"mid":"mid#3","named_speaker":null,"native":true,"no_display_facts":null,"notice":null,"notices":[],"ordinal":4,"reasoning_summaries":[],"render_tags":false,"rich_ui":null,"run_id":"r1","runner_tag_base":0,"send_id":null,"sender":null,"tag_base":0,"usage":null,"written_at_ms":"<normalized>"}}
+{"RunEnd":{"error":null,"interrupt_reason":null,"kind":"RunEnd","reason":"completed","retries_used":0,"run_id":"r1","ts_ms":"<normalized>","usage":{"input_tokens":200,"output_tokens":40}}}
+== cut after record 17 of 22: tool calls
+[]
+== cut after record 18 of 22: request count
+1
+== cut after record 18 of 22: request 0
+sha256:39d9c1e7da626623fba87165baeb05d27491f905383f2ffaf6913c9a95b52879 (5221 bytes)
+== cut after record 18 of 22: record count
+6
+== cut after record 18 of 22: records
+{"Resumed":{"indeterminate":[],"kind":"Resumed","messages":3,"model_steps":1,"redone":[{"step_id":2,"tool_call_id":null}],"resumed_from_seq":"<normalized>","run_id":"r1","tool_results":0}}
+{"StepStart":{"kind":"StepStart","mid":"mid#3","run_id":"r1","step_id":2}}
+{"Assistant":{"budget_finalize":null,"kind":"Assistant","last_content_at_ms":null,"message":{"content":[{"text":"done","type":"text"}],"origin":{"model_id":"m","provider_module_id":"stub"},"role":"assistant"},"provider_message_id":"a2","pruned":[],"run_id":"r1","step_id":2,"tags_v1":null,"usage":{"input_tokens":100,"output_tokens":20},"written_at_ms":"<normalized>"}}
+{"StepEnd":{"budget_finalize":null,"by_model":[{"model":"m","provider":"stub","usage":{"input_tokens":100,"output_tokens":20},"variant":null}],"call_count":0,"fallback":null,"finish_reason":"stop","hooks":null,"kind":"StepEnd","limiting_stop_met":null,"retries_used":0,"run_id":"r1","service_tier_used":null,"speed_used":null,"step_id":2,"stop_met":null,"total_usage":null,"usage":{"input_tokens":100,"output_tokens":20}}}
+{"EntryFacts":{"clean_reply":false,"client_message_id":null,"created_at_ms":null,"delivery_mode":null,"delivery_tool_call_id":null,"generated_under":null,"kept_notice":null,"kind":"EntryFacts","legacy_view_seq":null,"marks":null,"mid":"mid#3","named_speaker":null,"native":true,"no_display_facts":null,"notice":null,"notices":[],"ordinal":4,"reasoning_summaries":[],"render_tags":false,"rich_ui":null,"run_id":"r1","runner_tag_base":0,"send_id":null,"sender":null,"tag_base":0,"usage":null,"written_at_ms":"<normalized>"}}
+{"RunEnd":{"error":null,"interrupt_reason":null,"kind":"RunEnd","reason":"completed","retries_used":0,"run_id":"r1","ts_ms":"<normalized>","usage":{"input_tokens":200,"output_tokens":40}}}
+== cut after record 18 of 22: tool calls
+[]
+== cut after record 21 of 22: request count
+0
+== cut after record 21 of 22: record count
+2
+== cut after record 21 of 22: records
+{"Resumed":{"indeterminate":[],"kind":"Resumed","messages":4,"model_steps":2,"redone":[],"resumed_from_seq":"<normalized>","run_id":"r1","tool_results":0}}
+{"RunEnd":{"error":null,"interrupt_reason":null,"kind":"RunEnd","reason":"completed","retries_used":0,"run_id":"r1","ts_ms":"<normalized>","usage":{"input_tokens":200,"output_tokens":40}}}
+== cut after record 21 of 22: tool calls
+[]
+== cut after record 4 of 22: request count
+2
+== cut after record 4 of 22: request 0
+sha256:f93af7c3c25b1eb17886a25760a246de9525d9a6bdf7d2973b754955153e90d6 (2541 bytes)
+== cut after record 4 of 22: request 1
+sha256:cf9b4ddb00a9ea04a3c12e057263d166e0e29d81901d2e387227e891a2777684 (5223 bytes)
+== cut after record 4 of 22: record count
+17
+== cut after record 4 of 22: records
+sha256:e3bfaedd8068ce02cfe184c09a8bb3d00621b66f063584f536e27820bb99d16d (5259 bytes)
+== cut after record 4 of 22: tool calls
+[
+    "\"batch_started_guarded [\\\"c1\\\"]\"",
+    "\"register [\\\"c1 key#1 approved=false\\\"]\"",
+    "\"dispatch_guarded c1 {\\\"path\\\":\\\"a\\\"} key#1 recorder=true\"",
+    "\"batch_finished\"",
+]
+== cut after record 5 of 22: request count
+2
+== cut after record 5 of 22: request 0
+sha256:f93af7c3c25b1eb17886a25760a246de9525d9a6bdf7d2973b754955153e90d6 (2541 bytes)
+== cut after record 5 of 22: request 1
+sha256:cf9b4ddb00a9ea04a3c12e057263d166e0e29d81901d2e387227e891a2777684 (5223 bytes)
+== cut after record 5 of 22: record count
+17
+== cut after record 5 of 22: records
+sha256:e3bfaedd8068ce02cfe184c09a8bb3d00621b66f063584f536e27820bb99d16d (5259 bytes)
+== cut after record 5 of 22: tool calls
+[
+    "\"batch_started_guarded [\\\"c1\\\"]\"",
+    "\"register [\\\"c1 key#1 approved=false\\\"]\"",
+    "\"dispatch_guarded c1 {\\\"path\\\":\\\"a\\\"} key#1 recorder=true\"",
+    "\"batch_finished\"",
+]
+== cut after record 8 of 22: request count
+1
+== cut after record 8 of 22: request 0
+sha256:cf9b4ddb00a9ea04a3c12e057263d166e0e29d81901d2e387227e891a2777684 (5223 bytes)
+== cut after record 8 of 22: record count
+13
+== cut after record 8 of 22: records
+sha256:6f3e63f8bb0abf8b4cf8389b525e94d6f9485a34bdcf9fd42b0fb1edbd3863f0 (3703 bytes)
+== cut after record 8 of 22: tool calls
+[
+    "\"batch_started_guarded [\\\"c1\\\"]\"",
+    "\"register [\\\"c1 key#1 approved=false\\\"]\"",
+    "\"dispatch_guarded c1 {\\\"path\\\":\\\"a\\\"} key#1 recorder=true\"",
+    "\"batch_finished\"",
+]
+== cut after record 9 of 22: request count
+1
+== cut after record 9 of 22: request 0
+sha256:cf9b4ddb00a9ea04a3c12e057263d166e0e29d81901d2e387227e891a2777684 (5223 bytes)
+== cut after record 9 of 22: record count
+13
+== cut after record 9 of 22: records
+sha256:bd76d4d8fa215be5ceb916c8a856186ef0ec3db3e2b2bfc9f41841c3f929bbc5 (3667 bytes)
+== cut after record 9 of 22: tool calls
+[
+    "\"batch_started_guarded [\\\"c1\\\"]\"",
+    "\"register [\\\"c1 key#1 approved=false\\\"]\"",
+    "\"dispatch_guarded c1 {\\\"path\\\":\\\"a\\\"} key#1 recorder=true\"",
+    "\"batch_finished\"",
+]
+== cut after record 10 of 22: request count
+1
+== cut after record 10 of 22: request 0
+sha256:cf9b4ddb00a9ea04a3c12e057263d166e0e29d81901d2e387227e891a2777684 (5223 bytes)
+== cut after record 10 of 22: record count
+13
+== cut after record 10 of 22: records
+sha256:bd76d4d8fa215be5ceb916c8a856186ef0ec3db3e2b2bfc9f41841c3f929bbc5 (3667 bytes)
+== cut after record 10 of 22: tool calls
+[
+    "\"batch_started_guarded [\\\"c1\\\"]\"",
+    "\"register [\\\"c1 key#1 approved=false\\\"]\"",
+    "\"dispatch_guarded c1 {\\\"path\\\":\\\"a\\\"} key#1 recorder=true\"",
+    "\"batch_finished\"",
+]
+== cut after record 12 of 22: request count
+0
+== cut after record 12 of 22: record count
+7
+== cut after record 12 of 22: records
+{"Resumed":{"indeterminate":["c1"],"kind":"Resumed","messages":1,"model_steps":1,"redone":[],"resumed_from_seq":"<normalized>","run_id":"r1","tool_results":0}}
+{"ToolReply":{"batch_id":"r1-b1","finished_at_ms":"<normalized>","kind":"ToolReply","media":[],"result":{"is_error":true,"output":{"kind":"error","message":"outcome_unknown: this tool call was sent, but no result was recorded before the run stopped, so it may or may not have run. It will not be sent again."},"tool_call_id":"c1"},"run_id":"r1","tags_v1":null}}
+{"ToolOutcome":{"batch_id":"r1-b1","call_key":null,"detail":null,"finished_at_ms":"<normalized>","hooks":null,"is_error":true,"kind":"ToolOutcome","outcome":"Unknown","reason":null,"result_digest":"3dfd7e0edbfcccf736df0c43c29d279f0acd0d65c25ff37d96e8425ebea0d0bd","run_id":"r1","tool_call_id":"c1","yielded_by":null}}
+{"EntryFacts":{"clean_reply":false,"client_message_id":null,"created_at_ms":null,"delivery_mode":null,"delivery_tool_call_id":null,"generated_under":null,"kept_notice":null,"kind":"EntryFacts","legacy_view_seq":null,"marks":null,"mid":"mid#2","named_speaker":null,"native":true,"no_display_facts":null,"notice":null,"notices":[],"ordinal":3,"reasoning_summaries":[],"render_tags":false,"rich_ui":null,"run_id":"r1","runner_tag_base":0,"send_id":null,"sender":null,"tag_base":2,"usage":null,"written_at_ms":"<normalized>"}}
+{"TurnFacts":{"calls":[{"call_key":"<normalized>","carrier":null,"dispatched_at_ms":"<normalized>","dispatched_to":null,"finished_at_ms":null,"schema_pin":null,"tool_call_id":"c1","unanswered":"Interrupted"}],"kind":"TurnFacts","ordinal":2}}
+{"BatchEnd":{"batch_id":"r1-b1","kind":"BatchEnd","run_id":"r1"}}
+{"RunEnd":{"error":null,"interrupt_reason":null,"kind":"RunEnd","reason":"interrupted","retries_used":0,"run_id":"r1","ts_ms":"<normalized>","usage":{"input_tokens":100,"output_tokens":20}}}
+== cut after record 12 of 22: tool calls
+[]
+== cut after record 16 of 22: request count
+1
+== cut after record 16 of 22: request 0
+sha256:cf9b4ddb00a9ea04a3c12e057263d166e0e29d81901d2e387227e891a2777684 (5223 bytes)
+== cut after record 16 of 22: record count
+7
+== cut after record 16 of 22: records
+{"Resumed":{"indeterminate":[],"kind":"Resumed","messages":1,"model_steps":1,"redone":[],"resumed_from_seq":"<normalized>","run_id":"r1","tool_results":1}}
+{"BatchEnd":{"batch_id":"r1-b1","kind":"BatchEnd","run_id":"r1"}}
+{"StepStart":{"kind":"StepStart","mid":"mid#3","run_id":"r1","step_id":2}}
+{"Assistant":{"budget_finalize":null,"kind":"Assistant","last_content_at_ms":null,"message":{"content":[{"text":"done","type":"text"}],"origin":{"model_id":"m","provider_module_id":"stub"},"role":"assistant"},"provider_message_id":"a2","pruned":[],"run_id":"r1","step_id":2,"tags_v1":null,"usage":{"input_tokens":100,"output_tokens":20},"written_at_ms":"<normalized>"}}
+{"StepEnd":{"budget_finalize":null,"by_model":[{"model":"m","provider":"stub","usage":{"input_tokens":100,"output_tokens":20},"variant":null}],"call_count":0,"fallback":null,"finish_reason":"stop","hooks":null,"kind":"StepEnd","limiting_stop_met":null,"retries_used":0,"run_id":"r1","service_tier_used":null,"speed_used":null,"step_id":2,"stop_met":null,"total_usage":null,"usage":{"input_tokens":100,"output_tokens":20}}}
+{"EntryFacts":{"clean_reply":false,"client_message_id":null,"created_at_ms":null,"delivery_mode":null,"delivery_tool_call_id":null,"generated_under":null,"kept_notice":null,"kind":"EntryFacts","legacy_view_seq":null,"marks":null,"mid":"mid#3","named_speaker":null,"native":true,"no_display_facts":null,"notice":null,"notices":[],"ordinal":4,"reasoning_summaries":[],"render_tags":false,"rich_ui":null,"run_id":"r1","runner_tag_base":0,"send_id":null,"sender":null,"tag_base":2,"usage":{"cache_read_tokens":null,"cache_write_tokens":null,"output_tokens":20,"prompt_tokens":100,"reasoning_tokens":null},"written_at_ms":"<normalized>"}}
+{"RunEnd":{"error":null,"interrupt_reason":null,"kind":"RunEnd","reason":"completed","retries_used":0,"run_id":"r1","ts_ms":"<normalized>","usage":{"input_tokens":200,"output_tokens":40}}}
+== cut after record 16 of 22: tool calls
+[]
+== cut after record 17 of 22: request count
+1
+== cut after record 17 of 22: request 0
+sha256:cf9b4ddb00a9ea04a3c12e057263d166e0e29d81901d2e387227e891a2777684 (5223 bytes)
+== cut after record 17 of 22: record count
+6
+== cut after record 17 of 22: records
+{"Resumed":{"indeterminate":[],"kind":"Resumed","messages":3,"model_steps":1,"redone":[],"resumed_from_seq":"<normalized>","run_id":"r1","tool_results":0}}
+{"StepStart":{"kind":"StepStart","mid":"mid#3","run_id":"r1","step_id":2}}
+{"Assistant":{"budget_finalize":null,"kind":"Assistant","last_content_at_ms":null,"message":{"content":[{"text":"done","type":"text"}],"origin":{"model_id":"m","provider_module_id":"stub"},"role":"assistant"},"provider_message_id":"a2","pruned":[],"run_id":"r1","step_id":2,"tags_v1":null,"usage":{"input_tokens":100,"output_tokens":20},"written_at_ms":"<normalized>"}}
+{"StepEnd":{"budget_finalize":null,"by_model":[{"model":"m","provider":"stub","usage":{"input_tokens":100,"output_tokens":20},"variant":null}],"call_count":0,"fallback":null,"finish_reason":"stop","hooks":null,"kind":"StepEnd","limiting_stop_met":null,"retries_used":0,"run_id":"r1","service_tier_used":null,"speed_used":null,"step_id":2,"stop_met":null,"total_usage":null,"usage":{"input_tokens":100,"output_tokens":20}}}
+{"EntryFacts":{"clean_reply":false,"client_message_id":null,"created_at_ms":null,"delivery_mode":null,"delivery_tool_call_id":null,"generated_under":null,"kept_notice":null,"kind":"EntryFacts","legacy_view_seq":null,"marks":null,"mid":"mid#3","named_speaker":null,"native":true,"no_display_facts":null,"notice":null,"notices":[],"ordinal":4,"reasoning_summaries":[],"render_tags":false,"rich_ui":null,"run_id":"r1","runner_tag_base":0,"send_id":null,"sender":null,"tag_base":2,"usage":{"cache_read_tokens":null,"cache_write_tokens":null,"output_tokens":20,"prompt_tokens":100,"reasoning_tokens":null},"written_at_ms":"<normalized>"}}
+{"RunEnd":{"error":null,"interrupt_reason":null,"kind":"RunEnd","reason":"completed","retries_used":0,"run_id":"r1","ts_ms":"<normalized>","usage":{"input_tokens":200,"output_tokens":40}}}
+== cut after record 17 of 22: tool calls
+[]
+== cut after record 18 of 22: request count
+1
+== cut after record 18 of 22: request 0
+sha256:cf9b4ddb00a9ea04a3c12e057263d166e0e29d81901d2e387227e891a2777684 (5223 bytes)
+== cut after record 18 of 22: record count
+6
+== cut after record 18 of 22: records
+{"Resumed":{"indeterminate":[],"kind":"Resumed","messages":3,"model_steps":1,"redone":[{"step_id":2,"tool_call_id":null}],"resumed_from_seq":"<normalized>","run_id":"r1","tool_results":0}}
+{"StepStart":{"kind":"StepStart","mid":"mid#3","run_id":"r1","step_id":2}}
+{"Assistant":{"budget_finalize":null,"kind":"Assistant","last_content_at_ms":null,"message":{"content":[{"text":"done","type":"text"}],"origin":{"model_id":"m","provider_module_id":"stub"},"role":"assistant"},"provider_message_id":"a2","pruned":[],"run_id":"r1","step_id":2,"tags_v1":null,"usage":{"input_tokens":100,"output_tokens":20},"written_at_ms":"<normalized>"}}
+{"StepEnd":{"budget_finalize":null,"by_model":[{"model":"m","provider":"stub","usage":{"input_tokens":100,"output_tokens":20},"variant":null}],"call_count":0,"fallback":null,"finish_reason":"stop","hooks":null,"kind":"StepEnd","limiting_stop_met":null,"retries_used":0,"run_id":"r1","service_tier_used":null,"speed_used":null,"step_id":2,"stop_met":null,"total_usage":null,"usage":{"input_tokens":100,"output_tokens":20}}}
+{"EntryFacts":{"clean_reply":false,"client_message_id":null,"created_at_ms":null,"delivery_mode":null,"delivery_tool_call_id":null,"generated_under":null,"kept_notice":null,"kind":"EntryFacts","legacy_view_seq":null,"marks":null,"mid":"mid#3","named_speaker":null,"native":true,"no_display_facts":null,"notice":null,"notices":[],"ordinal":4,"reasoning_summaries":[],"render_tags":false,"rich_ui":null,"run_id":"r1","runner_tag_base":0,"send_id":null,"sender":null,"tag_base":2,"usage":{"cache_read_tokens":null,"cache_write_tokens":null,"output_tokens":20,"prompt_tokens":100,"reasoning_tokens":null},"written_at_ms":"<normalized>"}}
+{"RunEnd":{"error":null,"interrupt_reason":null,"kind":"RunEnd","reason":"completed","retries_used":0,"run_id":"r1","ts_ms":"<normalized>","usage":{"input_tokens":200,"output_tokens":40}}}
+== cut after record 18 of 22: tool calls
+[]
+== cut after record 21 of 22: request count
+0
+== cut after record 21 of 22: record count
+2
+== cut after record 21 of 22: records
+{"Resumed":{"indeterminate":[],"kind":"Resumed","messages":4,"model_steps":2,"redone":[],"resumed_from_seq":"<normalized>","run_id":"r1","tool_results":0}}
+{"RunEnd":{"error":null,"interrupt_reason":null,"kind":"RunEnd","reason":"completed","retries_used":0,"run_id":"r1","ts_ms":"<normalized>","usage":{"input_tokens":200,"output_tokens":40}}}
+== cut after record 21 of 22: tool calls
+[]
+== cut after record 4 of 22: request count
+2
+== cut after record 4 of 22: request 0
+sha256:f93af7c3c25b1eb17886a25760a246de9525d9a6bdf7d2973b754955153e90d6 (2541 bytes)
+== cut after record 4 of 22: request 1
+sha256:cf9b4ddb00a9ea04a3c12e057263d166e0e29d81901d2e387227e891a2777684 (5223 bytes)
+== cut after record 4 of 22: record count
+17
+== cut after record 4 of 22: records
+sha256:e3bfaedd8068ce02cfe184c09a8bb3d00621b66f063584f536e27820bb99d16d (5259 bytes)
+== cut after record 4 of 22: tool calls
+[
+    "\"batch_started_guarded [\\\"c1\\\"]\"",
+    "\"register [\\\"c1 key#1 approved=false\\\"]\"",
+    "\"dispatch_guarded c1 {\\\"path\\\":\\\"a\\\"} key#1 recorder=true\"",
+    "\"batch_finished\"",
+]
+== cut after record 5 of 22: request count
+2
+== cut after record 5 of 22: request 0
+sha256:f93af7c3c25b1eb17886a25760a246de9525d9a6bdf7d2973b754955153e90d6 (2541 bytes)
+== cut after record 5 of 22: request 1
+sha256:cf9b4ddb00a9ea04a3c12e057263d166e0e29d81901d2e387227e891a2777684 (5223 bytes)
+== cut after record 5 of 22: record count
+17
+== cut after record 5 of 22: records
+sha256:e3bfaedd8068ce02cfe184c09a8bb3d00621b66f063584f536e27820bb99d16d (5259 bytes)
+== cut after record 5 of 22: tool calls
+[
+    "\"batch_started_guarded [\\\"c1\\\"]\"",
+    "\"register [\\\"c1 key#1 approved=false\\\"]\"",
+    "\"dispatch_guarded c1 {\\\"path\\\":\\\"a\\\"} key#1 recorder=true\"",
+    "\"batch_finished\"",
+]
+== cut after record 8 of 22: request count
+1
+== cut after record 8 of 22: request 0
+sha256:cf9b4ddb00a9ea04a3c12e057263d166e0e29d81901d2e387227e891a2777684 (5223 bytes)
+== cut after record 8 of 22: record count
+13
+== cut after record 8 of 22: records
+sha256:6f3e63f8bb0abf8b4cf8389b525e94d6f9485a34bdcf9fd42b0fb1edbd3863f0 (3703 bytes)
+== cut after record 8 of 22: tool calls
+[
+    "\"batch_started_guarded [\\\"c1\\\"]\"",
+    "\"register [\\\"c1 key#1 approved=false\\\"]\"",
+    "\"dispatch_guarded c1 {\\\"path\\\":\\\"a\\\"} key#1 recorder=true\"",
+    "\"batch_finished\"",
+]
+== cut after record 9 of 22: request count
+1
+== cut after record 9 of 22: request 0
+sha256:cf9b4ddb00a9ea04a3c12e057263d166e0e29d81901d2e387227e891a2777684 (5223 bytes)
+== cut after record 9 of 22: record count
+13
+== cut after record 9 of 22: records
+sha256:bd76d4d8fa215be5ceb916c8a856186ef0ec3db3e2b2bfc9f41841c3f929bbc5 (3667 bytes)
+== cut after record 9 of 22: tool calls
+[
+    "\"batch_started_guarded [\\\"c1\\\"]\"",
+    "\"register [\\\"c1 key#1 approved=false\\\"]\"",
+    "\"dispatch_guarded c1 {\\\"path\\\":\\\"a\\\"} key#1 recorder=true\"",
+    "\"batch_finished\"",
+]
+== cut after record 10 of 22: request count
+1
+== cut after record 10 of 22: request 0
+sha256:cf9b4ddb00a9ea04a3c12e057263d166e0e29d81901d2e387227e891a2777684 (5223 bytes)
+== cut after record 10 of 22: record count
+13
+== cut after record 10 of 22: records
+sha256:bd76d4d8fa215be5ceb916c8a856186ef0ec3db3e2b2bfc9f41841c3f929bbc5 (3667 bytes)
+== cut after record 10 of 22: tool calls
+[
+    "\"batch_started_guarded [\\\"c1\\\"]\"",
+    "\"register [\\\"c1 key#1 approved=false\\\"]\"",
+    "\"dispatch_guarded c1 {\\\"path\\\":\\\"a\\\"} key#1 recorder=true\"",
+    "\"batch_finished\"",
+]
+== cut after record 12 of 22: request count
+0
+== cut after record 12 of 22: record count
+7
+== cut after record 12 of 22: records
+{"Resumed":{"indeterminate":["c1"],"kind":"Resumed","messages":1,"model_steps":1,"redone":[],"resumed_from_seq":"<normalized>","run_id":"r1","tool_results":0}}
+{"ToolReply":{"batch_id":"r1-b1","finished_at_ms":"<normalized>","kind":"ToolReply","media":[],"result":{"is_error":true,"output":{"kind":"error","message":"outcome_unknown: this tool call was sent, but no result was recorded before the run stopped, so it may or may not have run. It will not be sent again."},"tool_call_id":"c1"},"run_id":"r1","tags_v1":null}}
+{"ToolOutcome":{"batch_id":"r1-b1","call_key":null,"detail":null,"finished_at_ms":"<normalized>","hooks":null,"is_error":true,"kind":"ToolOutcome","outcome":"Unknown","reason":null,"result_digest":"3dfd7e0edbfcccf736df0c43c29d279f0acd0d65c25ff37d96e8425ebea0d0bd","run_id":"r1","tool_call_id":"c1","yielded_by":null}}
+{"EntryFacts":{"clean_reply":false,"client_message_id":null,"created_at_ms":null,"delivery_mode":null,"delivery_tool_call_id":null,"generated_under":null,"kept_notice":null,"kind":"EntryFacts","legacy_view_seq":null,"marks":null,"mid":"mid#2","named_speaker":null,"native":true,"no_display_facts":null,"notice":null,"notices":[],"ordinal":3,"reasoning_summaries":[],"render_tags":false,"rich_ui":null,"run_id":"r1","runner_tag_base":0,"send_id":null,"sender":null,"tag_base":2,"usage":null,"written_at_ms":"<normalized>"}}
+{"TurnFacts":{"calls":[{"call_key":"<normalized>","carrier":null,"dispatched_at_ms":"<normalized>","dispatched_to":null,"finished_at_ms":null,"schema_pin":null,"tool_call_id":"c1","unanswered":"Interrupted"}],"kind":"TurnFacts","ordinal":2}}
+{"BatchEnd":{"batch_id":"r1-b1","kind":"BatchEnd","run_id":"r1"}}
+{"RunEnd":{"error":null,"interrupt_reason":null,"kind":"RunEnd","reason":"interrupted","retries_used":0,"run_id":"r1","ts_ms":"<normalized>","usage":{"input_tokens":100,"output_tokens":20}}}
+== cut after record 12 of 22: tool calls
+[]
+== cut after record 16 of 22: request count
+1
+== cut after record 16 of 22: request 0
+sha256:cf9b4ddb00a9ea04a3c12e057263d166e0e29d81901d2e387227e891a2777684 (5223 bytes)
+== cut after record 16 of 22: record count
+7
+== cut after record 16 of 22: records
+{"Resumed":{"indeterminate":[],"kind":"Resumed","messages":1,"model_steps":1,"redone":[],"resumed_from_seq":"<normalized>","run_id":"r1","tool_results":1}}
+{"BatchEnd":{"batch_id":"r1-b1","kind":"BatchEnd","run_id":"r1"}}
+{"StepStart":{"kind":"StepStart","mid":"mid#3","run_id":"r1","step_id":2}}
+{"Assistant":{"budget_finalize":null,"kind":"Assistant","last_content_at_ms":null,"message":{"content":[{"text":"done","type":"text"}],"origin":{"model_id":"m","provider_module_id":"stub"},"role":"assistant"},"provider_message_id":"a2","pruned":[],"run_id":"r1","step_id":2,"tags_v1":null,"usage":{"input_tokens":100,"output_tokens":20},"written_at_ms":"<normalized>"}}
+{"StepEnd":{"budget_finalize":null,"by_model":[{"model":"m","provider":"stub","usage":{"input_tokens":100,"output_tokens":20},"variant":null}],"call_count":0,"fallback":null,"finish_reason":"stop","hooks":null,"kind":"StepEnd","limiting_stop_met":null,"retries_used":0,"run_id":"r1","service_tier_used":null,"speed_used":null,"step_id":2,"stop_met":null,"total_usage":null,"usage":{"input_tokens":100,"output_tokens":20}}}
+{"EntryFacts":{"clean_reply":false,"client_message_id":null,"created_at_ms":null,"delivery_mode":null,"delivery_tool_call_id":null,"generated_under":null,"kept_notice":null,"kind":"EntryFacts","legacy_view_seq":null,"marks":null,"mid":"mid#3","named_speaker":null,"native":true,"no_display_facts":null,"notice":null,"notices":[],"ordinal":4,"reasoning_summaries":[],"render_tags":false,"rich_ui":null,"run_id":"r1","runner_tag_base":0,"send_id":null,"sender":null,"tag_base":2,"usage":{"cache_read_tokens":null,"cache_write_tokens":null,"output_tokens":20,"prompt_tokens":100,"reasoning_tokens":null},"written_at_ms":"<normalized>"}}
+{"RunEnd":{"error":null,"interrupt_reason":null,"kind":"RunEnd","reason":"completed","retries_used":0,"run_id":"r1","ts_ms":"<normalized>","usage":{"input_tokens":200,"output_tokens":40}}}
+== cut after record 16 of 22: tool calls
+[]
+== cut after record 17 of 22: request count
+1
+== cut after record 17 of 22: request 0
+sha256:cf9b4ddb00a9ea04a3c12e057263d166e0e29d81901d2e387227e891a2777684 (5223 bytes)
+== cut after record 17 of 22: record count
+6
+== cut after record 17 of 22: records
+{"Resumed":{"indeterminate":[],"kind":"Resumed","messages":3,"model_steps":1,"redone":[],"resumed_from_seq":"<normalized>","run_id":"r1","tool_results":0}}
+{"StepStart":{"kind":"StepStart","mid":"mid#3","run_id":"r1","step_id":2}}
+{"Assistant":{"budget_finalize":null,"kind":"Assistant","last_content_at_ms":null,"message":{"content":[{"text":"done","type":"text"}],"origin":{"model_id":"m","provider_module_id":"stub"},"role":"assistant"},"provider_message_id":"a2","pruned":[],"run_id":"r1","step_id":2,"tags_v1":null,"usage":{"input_tokens":100,"output_tokens":20},"written_at_ms":"<normalized>"}}
+{"StepEnd":{"budget_finalize":null,"by_model":[{"model":"m","provider":"stub","usage":{"input_tokens":100,"output_tokens":20},"variant":null}],"call_count":0,"fallback":null,"finish_reason":"stop","hooks":null,"kind":"StepEnd","limiting_stop_met":null,"retries_used":0,"run_id":"r1","service_tier_used":null,"speed_used":null,"step_id":2,"stop_met":null,"total_usage":null,"usage":{"input_tokens":100,"output_tokens":20}}}
+{"EntryFacts":{"clean_reply":false,"client_message_id":null,"created_at_ms":null,"delivery_mode":null,"delivery_tool_call_id":null,"generated_under":null,"kept_notice":null,"kind":"EntryFacts","legacy_view_seq":null,"marks":null,"mid":"mid#3","named_speaker":null,"native":true,"no_display_facts":null,"notice":null,"notices":[],"ordinal":4,"reasoning_summaries":[],"render_tags":false,"rich_ui":null,"run_id":"r1","runner_tag_base":0,"send_id":null,"sender":null,"tag_base":2,"usage":{"cache_read_tokens":null,"cache_write_tokens":null,"output_tokens":20,"prompt_tokens":100,"reasoning_tokens":null},"written_at_ms":"<normalized>"}}
+{"RunEnd":{"error":null,"interrupt_reason":null,"kind":"RunEnd","reason":"completed","retries_used":0,"run_id":"r1","ts_ms":"<normalized>","usage":{"input_tokens":200,"output_tokens":40}}}
+== cut after record 17 of 22: tool calls
+[]
+== cut after record 18 of 22: request count
+1
+== cut after record 18 of 22: request 0
+sha256:cf9b4ddb00a9ea04a3c12e057263d166e0e29d81901d2e387227e891a2777684 (5223 bytes)
+== cut after record 18 of 22: record count
+6
+== cut after record 18 of 22: records
+{"Resumed":{"indeterminate":[],"kind":"Resumed","messages":3,"model_steps":1,"redone":[{"step_id":2,"tool_call_id":null}],"resumed_from_seq":"<normalized>","run_id":"r1","tool_results":0}}
+{"StepStart":{"kind":"StepStart","mid":"mid#3","run_id":"r1","step_id":2}}
+{"Assistant":{"budget_finalize":null,"kind":"Assistant","last_content_at_ms":null,"message":{"content":[{"text":"done","type":"text"}],"origin":{"model_id":"m","provider_module_id":"stub"},"role":"assistant"},"provider_message_id":"a2","pruned":[],"run_id":"r1","step_id":2,"tags_v1":null,"usage":{"input_tokens":100,"output_tokens":20},"written_at_ms":"<normalized>"}}
+{"StepEnd":{"budget_finalize":null,"by_model":[{"model":"m","provider":"stub","usage":{"input_tokens":100,"output_tokens":20},"variant":null}],"call_count":0,"fallback":null,"finish_reason":"stop","hooks":null,"kind":"StepEnd","limiting_stop_met":null,"retries_used":0,"run_id":"r1","service_tier_used":null,"speed_used":null,"step_id":2,"stop_met":null,"total_usage":null,"usage":{"input_tokens":100,"output_tokens":20}}}
+{"EntryFacts":{"clean_reply":false,"client_message_id":null,"created_at_ms":null,"delivery_mode":null,"delivery_tool_call_id":null,"generated_under":null,"kept_notice":null,"kind":"EntryFacts","legacy_view_seq":null,"marks":null,"mid":"mid#3","named_speaker":null,"native":true,"no_display_facts":null,"notice":null,"notices":[],"ordinal":4,"reasoning_summaries":[],"render_tags":false,"rich_ui":null,"run_id":"r1","runner_tag_base":0,"send_id":null,"sender":null,"tag_base":2,"usage":{"cache_read_tokens":null,"cache_write_tokens":null,"output_tokens":20,"prompt_tokens":100,"reasoning_tokens":null},"written_at_ms":"<normalized>"}}
+{"RunEnd":{"error":null,"interrupt_reason":null,"kind":"RunEnd","reason":"completed","retries_used":0,"run_id":"r1","ts_ms":"<normalized>","usage":{"input_tokens":200,"output_tokens":40}}}
+== cut after record 18 of 22: tool calls
+[]
+== cut after record 21 of 22: request count
+0
+== cut after record 21 of 22: record count
+2
+== cut after record 21 of 22: records
+{"Resumed":{"indeterminate":[],"kind":"Resumed","messages":4,"model_steps":2,"redone":[],"resumed_from_seq":"<normalized>","run_id":"r1","tool_results":0}}
+{"RunEnd":{"error":null,"interrupt_reason":null,"kind":"RunEnd","reason":"completed","retries_used":0,"run_id":"r1","ts_ms":"<normalized>","usage":{"input_tokens":200,"output_tokens":40}}}
+== cut after record 21 of 22: tool calls
+[]

@@ -1,0 +1,31 @@
+== run.status of the crashed run
+Object {
+    "pause_reason": String("restart"),
+    "reason": String("restart"),
+    "retries_used": Number(0),
+    "state": String("paused"),
+    "usage": Object {
+        "by_model": Array [],
+        "steps": Number(0),
+        "unreported_steps": Number(0),
+    },
+}
+== run.result of the crashed run
+Object {
+    "reason": String("restart"),
+    "run_id": String("r1"),
+    "state": String("paused"),
+    "usage": Object {
+        "by_model": Array [],
+        "steps": Number(0),
+        "unreported_steps": Number(0),
+    },
+}
+== run.status of the queued run
+Object {
+    "state": String("pending"),
+}
+== the session's status as it recovers
+Object {
+    "state": String("idle"),
+}

@@ -1217,8 +1217,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     }
 
     /// Stops the session for a module stop, or for a close with nobody left to send commands.
-    /// A running run is stopped where it is and its unfinished run ended `Interrupted` with
-    /// the shutdown seal (`broca_core::seal::SealCause::Shutdown`): it is never cancelled,
+    /// A running run is stopped where it is and sealed (`broca_core::seal::SealCause::Shutdown`):
+    /// it pauses for the restart, which sends its cut model step again, or, with a call of its
+    /// step dispatched, ends `Interrupted` (`broca_session_loop::seal`). It is never cancelled,
     /// which would record a caller's decision nobody made. A run paused or held by a provider
     /// is left as it is. Nothing queued starts afterwards.
     async fn stop_for_shutdown(&mut self) {
@@ -1229,6 +1230,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         };
         active.done.abort();
         let _ = active.done.await;
+        // Whatever the stopped step streamed never becomes a message: subscribers drop it.
+        if let Some(fanout) = &self.fanout {
+            let reset = broca_protocol::DisplayEvent::DisplayReset;
+            let _ = fanout.display().0.send(Arc::new(reset));
+        }
         if let Some(reply) = active.admitting {
             let _ = reply.send(SendOutcome::Transient(
                 "the module stopped before the run's start was written".into(),
@@ -2585,10 +2591,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     }
 
     /// Recovers the session's unfinished work on opening it, before any command:
-    /// - A running run is ended `Interrupted` without calling the model, unless it has a cancel
-    ///   pending. The actor owns the session while a run runs, and a graceful stop ends or
-    ///   pauses it, so a running run left on open was left by a process that ended without
-    ///   doing either;
+    /// Recovers the session's unfinished work on opening it, before any command:
+    /// - A running run is sealed without calling the model, unless it has a cancel pending. The
+    ///   actor owns the session while a run runs, and a graceful stop ends or pauses it, so a
+    ///   running run left on open was left by a process that ended without doing either. The
+    ///   seal pauses it for the restart when no call of its step was dispatched, and the restart
+    ///   pause then resumes as below; otherwise it ends `Interrupted`
+    ///   (`broca_session_loop::seal`);
     /// - a running run with a cancel pending resumes so the cancel can end it;
     /// - a run whose last step ended it naturally, with only its end lost, resumes, which writes
     ///   just that end;
@@ -2667,9 +2676,17 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     self.start_run(start, None, None, mode).await;
                 }
                 // A crash orphan is sealed before any command is taken, so no caller sees it as
-                // running; the seal sends nothing, so it ends at once.
+                // running; the seal sends nothing, so it ends at once. One it paused for the
+                // restart continues as any restart pause does.
                 if matches!(mode, StoreRunMode::Seal(_)) {
                     self.run_current_to_end().await;
+                    let paused = self.session.operations().run.as_ref().is_some_and(|run| {
+                        run.finished.is_none()
+                            && run.paused == Some(broca_protocol::PauseReason::Restart)
+                    });
+                    if paused {
+                        return Box::pin(self.recover()).await;
+                    }
                 }
             }
             Err(error) => tracing::error!(
@@ -4563,12 +4580,13 @@ fn retry_of_queued(
 }
 
 /// What opening the session does with its unfinished latest run `run` before it takes any
-/// command: seal it as a crash's orphan, or resume it to its end. `None` leaves it as it is: a
-/// sign-in/account pause, or one waiting on calls a provider holds. A restart pause has a resume
-/// mode whose actor waits for registration readiness. A held batch with every result already
-/// durable resumes to finish its barrier. A read of the session that no actor holds predicts
-/// the run's end from this same decision
-/// (`store_status`), so what it serves is what the next open records.
+/// command: seal it as a crash's orphan, which pauses it for the restart when it continues
+/// after a cut (`broca_session_loop::run::continues_after_cut`), or resume it to its end. `None`
+/// leaves it as it is: a sign-in/account pause, or one waiting on calls a provider holds. A
+/// restart pause has a resume mode whose actor waits for registration readiness. A held batch
+/// with every result already durable resumes to finish its barrier. A read of the session that
+/// no actor holds predicts the run's end from this same decision (`store_status`), so what it
+/// serves is what the next open records.
 pub(crate) fn recovery_mode(
     run: &broca_session_store::fold::operations::Run,
 ) -> Option<StoreRunMode> {

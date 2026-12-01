@@ -2016,36 +2016,44 @@ async fn appended_after_reopen(session: &Session<&'static MemoryBackend>) -> Vec
         .collect()
 }
 
-/// A run a crashed process left running is ended `Interrupted` when the session opens: no model
-/// call is made, and the crash is named on the run's end. The send queued behind it then runs.
+/// A run a crashed process left running mid model step is sealed when the session opens: no
+/// model call is made, and with no call of its step dispatched the seal pauses it for the
+/// restart, as it pauses a run a graceful stop cuts. The send queued behind it waits behind the
+/// pause. An actor with no registry never counts restart resumes as ready, so nothing more
+/// runs here; the restart-cut tests continue such runs through the module's registry.
 #[tokio::test]
-async fn a_crashed_run_ends_interrupted_on_open_and_the_queue_drains() {
+async fn a_crashed_run_pauses_for_the_restart_on_open_and_holds_the_queue() {
     let (backend, parts) = crashed_with_a_queued_send().await;
     let executor = Arc::new(executor(vec![text_step("a2", "again")], None));
     let (commands, served) = reopen(backend, Arc::clone(&executor), &parts).await;
     idle(&commands).await;
     drop(commands);
     let session = served.await.unwrap();
-    let ends: Vec<_> = appended_after_reopen(&session)
+    let appended: Vec<_> = appended_after_reopen(&session)
         .await
         .into_iter()
-        .filter_map(|record| match record {
-            Record::RunEnd(end) => Some(end),
-            _ => None,
+        .filter(|record| {
+            matches!(
+                record,
+                Record::RunEnd(_) | Record::Pause(_) | Record::Resumed(_)
+            )
         })
         .collect();
-    assert_eq!(ends.len(), 2, "{ends:?}");
-    assert_eq!(ends[0].run_id, "r1");
-    assert_eq!(ends[0].reason, broca_protocol::RunFinishReason::Interrupted);
-    assert_eq!(ends[0].interrupt_reason.as_deref(), Some("runner_crash"));
-    assert_eq!(ends[1].run_id, "r2");
-    assert_eq!(ends[1].reason, broca_protocol::RunFinishReason::Completed);
-    assert_eq!(
-        executor.provider.inner.calls().len(),
-        1,
-        "only r2 called the model"
+    assert!(
+        matches!(
+            &appended[..],
+            [Record::Resumed(resumed), Record::Pause(pause)]
+                if resumed.run_id == "r1"
+                    && resumed.redone.is_empty()
+                    && pause.run_id == "r1"
+                    && pause.reason == broca_protocol::PauseReason::Restart
+                    && pause.error.is_none()
+        ),
+        "{appended:?}"
     );
-    assert_eq!(texts(&session).await, ["first", "second", "again"]);
+    assert!(executor.provider.inner.calls().is_empty());
+    assert_eq!(session.operations().queue.len(), 1, "r2 stays queued");
+    assert_eq!(texts(&session).await, ["first"]);
 }
 
 /// A run left running with a boundary cancel pending resumes when the session opens, so the
@@ -2955,11 +2963,12 @@ async fn setup_parts_are_stored_before_the_records_naming_them() {
     assert_eq!(names, ["read", "edit"]);
 }
 
-/// A run still running when the actor stops, as at a module stop, ends `Interrupted`: no further
-/// model call is made, and it is never `Cancelled`, which records a caller's decision nobody
-/// made. Nothing queued starts after it.
+/// A run still running when the actor stops, as at a module stop, is stopped mid model step and
+/// sealed: no call of its step was dispatched, so the seal pauses it for the restart, which
+/// sends the step again. No further model call is made now, it is never `Cancelled`, which
+/// records a caller's decision nobody made, and nothing queued starts after it.
 #[tokio::test]
-async fn a_run_running_at_a_stop_ends_interrupted_by_the_shutdown_seal() {
+async fn a_run_running_at_a_stop_pauses_for_the_restart_by_the_shutdown_seal() {
     let gate = Arc::new(Notify::new());
     let executor = executor(
         vec![
@@ -2986,10 +2995,8 @@ async fn a_run_running_at_a_stop_ends_interrupted_by_the_shutdown_seal() {
         .unwrap();
     let run = session.operations().run.as_ref().unwrap();
     assert_eq!(run.run_id, "r1", "the queued send never started");
-    assert_eq!(
-        run.finished,
-        Some(broca_protocol::RunFinishReason::Interrupted)
-    );
+    assert_eq!(run.finished, None);
+    assert_eq!(run.paused, Some(broca_protocol::PauseReason::Restart));
     let ends: Vec<_> = session
         .open_log_records()
         .await
@@ -3000,8 +3007,7 @@ async fn a_run_running_at_a_stop_ends_interrupted_by_the_shutdown_seal() {
             _ => None,
         })
         .collect();
-    assert_eq!(ends.len(), 1, "{ends:?}");
-    assert_eq!(ends[0].interrupt_reason.as_deref(), Some("runner_shutdown"));
+    assert!(ends.is_empty(), "{ends:?}");
     assert_eq!(session.operations().queue.len(), 1, "r2 stays queued");
 }
 

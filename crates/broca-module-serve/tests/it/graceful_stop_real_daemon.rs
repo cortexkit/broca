@@ -668,17 +668,22 @@ fn client_deadline_diagnostics(rig: &mut Rig, client: &mut Child, session: &str)
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_sigterm_during_a_tool_call_lets_it_finish_and_ends_the_run_interrupted() {
-    stop_during_tool_ends_the_run_interrupted().await;
+async fn a_sigterm_during_a_tool_call_lets_it_finish_and_the_run_continues_after_the_restart() {
+    stop_during_tool_lets_the_call_finish_and_the_run_continue().await;
 }
 
 #[cfg(windows)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_operator_drain_during_a_tool_call_lets_it_finish_and_ends_the_run_interrupted() {
-    stop_during_tool_ends_the_run_interrupted().await;
+async fn an_operator_drain_during_a_tool_call_lets_it_finish_and_the_run_continues_after_the_restart(
+) {
+    stop_during_tool_lets_the_call_finish_and_the_run_continue().await;
 }
 
-async fn stop_during_tool_ends_the_run_interrupted() {
+/// A stop while a tool call runs, on a run whose send named no restart policy: the call
+/// finishes and its result is recorded, the run pauses for the restart at its next boundary
+/// instead of starting a model step, and the replacement continues it to its end. The call is
+/// never sent again, and the run never ends `Interrupted` or `Cancelled`.
+async fn stop_during_tool_lets_the_call_finish_and_the_run_continue() {
     let requests = Arc::new(AtomicUsize::new(0));
     let model_url = serve_model(Arc::clone(&requests)).await;
     let Some(mut rig) = Rig::start(&model_url).await else {
@@ -742,7 +747,7 @@ async fn stop_during_tool_ends_the_run_interrupted() {
     #[cfg(windows)]
     rig.restart().await;
 
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(45);
     let records = loop {
         if let Some(records) = rig.session_records("broca", session).await {
             if records
@@ -754,7 +759,7 @@ async fn stop_during_tool_ends_the_run_interrupted() {
         }
         assert!(
             Instant::now() < deadline,
-            "the stopped run never wrote its terminal: {:?}\n{}",
+            "the stopped run never ended after the restart: {:?}\n{}",
             rig.session_records("broca", session).await,
             client_deadline_diagnostics(&mut rig, &mut client, session)
         );
@@ -771,20 +776,33 @@ async fn stop_during_tool_ends_the_run_interrupted() {
     assert_eq!(
         results,
         vec![(CallOutcome::Completed, false)],
-        "the call in flight finished and its result was recorded; nothing is outcome_unknown"
+        "the call in flight finished once and its result was recorded; nothing is outcome_unknown"
+    );
+    let pause = records
+        .iter()
+        .position(|record| {
+            matches!(record, Record::Pause(pause) if pause.reason == broca_protocol::PauseReason::Restart)
+        })
+        .expect("the stop pauses the run for the restart");
+    assert!(
+        !records[..pause]
+            .iter()
+            .skip_while(|record| !matches!(record, Record::ToolOutcome(_)))
+            .any(|record| matches!(record, Record::StepStart(_))),
+        "no model step starts between the call's result and the pause"
     );
     assert_eq!(
         records
             .iter()
             .filter(|record| matches!(record, Record::StepStart(_)))
             .count(),
-        1,
-        "no model step starts after the stop"
+        2,
+        "the tool step, then the step the replacement sends"
     );
     assert_eq!(
         requests.load(Ordering::SeqCst),
-        1,
-        "no model request is made after the stop"
+        2,
+        "the replacement asks the model once more"
     );
     let terminals: Vec<RunFinishReason> = records
         .iter()
@@ -795,8 +813,8 @@ async fn stop_during_tool_ends_the_run_interrupted() {
         .collect();
     assert_eq!(
         terminals,
-        vec![RunFinishReason::Interrupted],
-        "one Interrupted terminal, never Cancelled"
+        vec![RunFinishReason::Completed],
+        "one Completed terminal, never Interrupted or Cancelled"
     );
 }
 
@@ -1015,8 +1033,11 @@ async fn module_restart_during_long_tool_pauses_with_idle_gauge_before_goodbye()
     assert_eq!(requests.load(Ordering::SeqCst), 2);
 }
 
+/// A module restart while a long tool runs, on a run whose send named no restart policy: the
+/// tool finishes within the drain, the run pauses for the restart at the boundary, and the
+/// replacement continues it to its end, as a run naming `resume` is continued.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn module_restart_interrupt_policy_finishes_long_tool_at_boundary() {
+async fn module_restart_without_a_policy_finishes_long_tool_and_continues_after_the_restart() {
     let requests = Arc::new(AtomicUsize::new(0));
     let url = serve_recording_model(
         requests.clone(),
@@ -1030,20 +1051,41 @@ async fn module_restart_interrupt_policy_finishes_long_tool_at_boundary() {
     start_keyed_run(&rig, None).await;
     rig.wait_for_tool().await;
     rig.restart().await;
-    let records = wait_records(&rig, "interrupted run at tool boundary", |records| {
-        records.iter().any(|r| matches!(r, Record::RunEnd(_)))
+    let records = wait_records(&rig, "restart pause at the tool boundary", |records| {
+        records
+            .iter()
+            .any(|r| matches!(r, Record::Pause(_) | Record::RunEnd(_)))
     })
     .await;
-    assert!(matches!(
-        last_end(&records),
-        Some(end) if end.reason == RunFinishReason::Interrupted && end.error.is_none()
-    ));
-    assert!(records.iter().any(|r| matches!(
+    assert!(
+        records.iter().any(|r| matches!(
+            r,
+            Record::Pause(pause) if pause.reason == broca_protocol::PauseReason::Restart
+        )),
+        "the drain must pause at the boundary, not interrupt: {records:?}"
+    );
+    let records = wait_records(&rig, "continued run completion", |records| {
+        records
+            .iter()
+            .any(|r| matches!(r, Record::RunEnd(end) if end.reason == RunFinishReason::Completed))
+    })
+    .await;
+    assert_eq!(
+        records
+            .iter()
+            .filter(|r| matches!(
+                r,
+                Record::ToolOutcome(outcome) if outcome.outcome == CallOutcome::Completed
+            ))
+            .count(),
+        1,
+        "the tool ran once"
+    );
+    assert!(!records.iter().any(|r| matches!(
         r,
-        Record::ToolOutcome(outcome) if outcome.outcome == CallOutcome::Completed
+        Record::RunEnd(end) if end.reason == RunFinishReason::Interrupted
     )));
-    assert!(!records.iter().any(|r| matches!(r, Record::Pause(_))));
-    assert_eq!(requests.load(Ordering::SeqCst), 1);
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
 }
 
 #[cfg(unix)]
@@ -1152,17 +1194,20 @@ async fn planned_resume_continues_same_episode_and_request_bytes() {
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn explicit_interrupt_preserves_graceful_terminal() {
-    planned_interrupt_preserves_graceful_terminal().await;
+async fn explicit_interrupt_policy_pauses_and_continues_after_the_restart() {
+    planned_explicit_interrupt_pauses_and_continues().await;
 }
 
 #[cfg(windows)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn operator_drain_explicit_interrupt_preserves_graceful_terminal() {
-    planned_interrupt_preserves_graceful_terminal().await;
+async fn operator_drain_explicit_interrupt_policy_pauses_and_continues_after_the_restart() {
+    planned_explicit_interrupt_pauses_and_continues().await;
 }
 
-async fn planned_interrupt_preserves_graceful_terminal() {
+/// A send naming `on_restart: "interrupt"` is still accepted, and its run is frozen with that
+/// policy, but the policy no longer ends it at a restart: the run pauses at the tool boundary
+/// and the replacement continues it to its end.
+async fn planned_explicit_interrupt_pauses_and_continues() {
     let requests = Arc::new(AtomicUsize::new(0));
     let url = serve_model(requests.clone()).await;
     let Some(rig) = Rig::start(&url).await else {
@@ -1176,20 +1221,27 @@ async fn planned_interrupt_preserves_graceful_terminal() {
         rig.wait_for_tool().await;
         rig.restart().await;
     }
-    let records = wait_records(&rig, "explicit-interrupt terminal", |records| {
+    let records = wait_records(&rig, "continued run completion", |records| {
         records
             .iter()
             .any(|record| matches!(record, Record::RunEnd(_)))
     })
     .await;
-    assert!(matches!(
-        last_end(&records),
-        Some(end) if end.reason == RunFinishReason::Interrupted
-    ));
-    assert!(!records
-        .iter()
-        .any(|record| matches!(record, Record::Pause(_))));
-    assert_eq!(requests.load(Ordering::SeqCst), 1);
+    assert!(
+        matches!(last_end(&records), Some(end) if end.reason == RunFinishReason::Completed),
+        "{records:?}"
+    );
+    assert!(records.iter().any(|record| matches!(
+        record,
+        Record::Pause(pause) if pause.reason == broca_protocol::PauseReason::Restart
+    )));
+    assert!(records.iter().any(|record| matches!(
+        record,
+        Record::RunStart(start) if serde_json::from_value::<Option<broca_protocol::request::OnRestart>>(
+            serde_json::to_value(&start.on_restart).unwrap()
+        ).unwrap() == Some(broca_protocol::request::OnRestart::Interrupt)
+    )));
+    assert_eq!(requests.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1379,10 +1431,20 @@ async fn interrupt_reference_reply(rig: &Rig, run_id: &str, method: &str) -> Val
     result
 }
 
+/// A run's interrupt reason survives a later kill, and the serve replies are pinned. A planned
+/// stop gives `runner_shutdown` only to a run whose dispatched call is still running when the
+/// module seals it (here a tool that outlasts a zero-length drain); a run whose call finishes
+/// in time pauses for the restart and continues instead. A kill during the call gives
+/// `runner_crash`. Either way the call's outcome is unknown and named as indeterminate.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn interrupt_reasons_survive_real_kill_cuts_and_pin_serve_replies() {
     for planned in [true, false] {
-        let url = serve_model(Arc::new(AtomicUsize::new(0))).await;
+        let url = serve_recording_model(
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(std::sync::Mutex::new(Vec::new())),
+            if planned { 60000 } else { 3000 },
+        )
+        .await;
         let Some(rig) = Rig::start(&url).await else {
             return;
         };
@@ -1390,7 +1452,10 @@ async fn interrupt_reasons_survive_real_kill_cuts_and_pin_serve_replies() {
         rig.wait_for_tool().await;
         let launch = rig.health().await["launch_id"].clone();
         if planned {
-            rig.restart().await;
+            #[cfg(unix)]
+            signal_during_tool(&rig, "-TERM").await;
+            #[cfg(windows)]
+            rig.restart_with_drain(Duration::ZERO).await;
         } else {
             #[cfg(unix)]
             signal_during_tool(&rig, "-KILL").await;

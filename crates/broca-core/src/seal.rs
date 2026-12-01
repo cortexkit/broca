@@ -8,6 +8,21 @@ pub enum SealCause {
     CrashOrphan,
 }
 
+/// The diagnostic a seal records on the end of a run whose model step `step_id` was cut by a
+/// restart `cuts` times in a row, which broca no longer sends again (interrupt reason
+/// `restart_loop`). Permanent: the same step would meet the same fate.
+pub fn restart_loop_error(step_id: u64, cuts: usize) -> broca_protocol::ProviderError {
+    broca_protocol::ProviderError {
+        class: broca_protocol::ErrorClass::Permanent,
+        message: format!(
+            "restarts cut model step {step_id} of this run {cuts} times in a row; broca sends a \
+             step cut by a restart again at most twice"
+        ),
+        provider_code: Some("restart_loop".into()),
+        ..crash_orphan_error()
+    }
+}
+
 /// The diagnostic a crash-orphan seal records on its `RunFinished`. The run's reason stays
 /// `Interrupted`: recovery knows the old process left the run unsealed, not how it ended.
 pub fn crash_orphan_error() -> broca_protocol::ProviderError {

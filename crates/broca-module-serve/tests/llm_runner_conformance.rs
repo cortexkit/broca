@@ -6886,8 +6886,12 @@ async fn production_executor_installs_hooks_and_describes_ordered_phases() {
     std::fs::remove_dir_all(scratch).unwrap();
 }
 
+/// An orderly stop while a tool call is held: the tool route's drop answers the call live with
+/// `outcome_unknown`, the batch closes with that result, and the run pauses for the restart at
+/// its next boundary. After the restart it continues: the model reads the unknown outcome and
+/// answers, the held call is never sent again, and the run completes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn orderly_handle_drop_seals_a_held_tool_with_shutdown_reason() {
+async fn orderly_handle_drop_pauses_after_a_held_tool_answered_unknown_and_continues() {
     use cortexkit_role_llm_runner_conformance::{ScriptedToolCall, ScriptedTurn};
     for (name, key) in [
         ("ck-subc", "SUBC_CORE_BIN"),
@@ -6920,9 +6924,10 @@ async fn orderly_handle_drop_seals_a_held_tool_with_shutdown_reason() {
         .install_script(
             session,
             Script {
-                turns: vec![ScriptedTurn::new(vec![ScriptedPart::ToolCall(
-                    held.clone(),
-                )])],
+                turns: vec![
+                    ScriptedTurn::new(vec![ScriptedPart::ToolCall(held.clone())]),
+                    ScriptedTurn::new(vec![ScriptedPart::Text("continued".into())]),
+                ],
             },
         )
         .await
@@ -6945,34 +6950,78 @@ async fn orderly_handle_drop_seals_a_held_tool_with_shutdown_reason() {
     };
     subject.await_tool_call(&held.arguments).await.unwrap();
     drop(route);
-    // Dropping Live requests an orderly shutdown; verify its recorded cause before restarting.
+    // Dropping Live requests an orderly shutdown; verify what it recorded before restarting.
     drop(live);
     let records = stored_log::stored_records(&state_root, &subject.bind_identity(session)).await;
-    let terminal = records.iter().rev().find_map(|record| match record {
-        Record::RunEnd(end) => Some(end.interrupt_reason.as_deref()),
-        _ => None,
-    });
-    assert_eq!(
-        terminal.flatten(),
-        Some("runner_shutdown"),
-        "log after orderly stop: {records:?}"
+    assert!(
+        !records
+            .iter()
+            .any(|record| matches!(record, Record::RunEnd(_))),
+        "the orderly stop ends no run: {records:?}"
     );
-    let live = subject.restart(&root).await.unwrap();
+    assert!(
+        matches!(
+            records.last(),
+            Some(Record::Pause(pause)) if pause.reason == broca_protocol::PauseReason::Restart
+        ),
+        "the run pauses for the restart, and nothing is written after the pause: {records:?}"
+    );
+    let outcomes: Vec<_> = records
+        .iter()
+        .filter_map(|record| match record {
+            Record::ToolOutcome(outcome) => Some((outcome.tool_call_id.0.clone(), outcome.outcome)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        outcomes,
+        [(
+            "held".to_owned(),
+            broca_session_store::record::CallOutcome::Unknown
+        )],
+        "the held call's result is recorded once, as unknown: {records:?}"
+    );
+    let mut live = subject.restart(&root).await.unwrap();
     let route = subject
         .session_route(&live, session, &subject.owner_stamp())
         .await
         .unwrap();
-    for method in ["run.status", "run.result"] {
-        let Reply::Response(reply) = route
-            .request(method, json!({"run_id":admitted["run_id"]}))
+    let response = |reply: Reply| match reply {
+        Reply::Response(value) => value,
+        Reply::Error(error) => panic!(
+            "refused {} {}: {:?}",
+            error.code, error.message, error.detail
+        ),
+    };
+    broca_test_support::wait_until("the paused run continues after the restart", || async {
+        let result = response(
+            route
+                .request("run.result", json!({"run_id":admitted["run_id"]}))
+                .await
+                .unwrap(),
+        );
+        if result["state"] == "completed" {
+            Ok(())
+        } else {
+            Err(format!("{result}"))
+        }
+    })
+    .await;
+    let records = stored_log::stored_records(&state_root, &subject.bind_identity(session)).await;
+    let intents = records
+        .iter()
+        .filter(|record| matches!(record, Record::ToolIntent(intent) if intent.tool_call_id.0 == "held"))
+        .count();
+    assert_eq!(intents, 1, "the held call is never sent again: {records:?}");
+    let status = response(
+        route
+            .request("run.status", json!({"run_id":admitted["run_id"]}))
             .await
-            .unwrap()
-        else {
-            panic!("{method} refused");
-        };
-        assert_eq!(reply["state"], "interrupted", "{method}: {reply}");
-        assert_eq!(reply["reason"], "runner_shutdown", "{method}: {reply}");
-    }
+            .unwrap(),
+    );
+    assert_eq!(status["state"], "completed", "{status}");
+    live.kill_all();
+    std::fs::remove_dir_all(scratch).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

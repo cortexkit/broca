@@ -1,0 +1,100 @@
+== request count
+2
+== request 0
+sha256:790b00b50c67da91c7f6e12115af0ce393076d9250e03e91e62b3cd0de0fad03 (2540 bytes)
+== request 1
+sha256:7ad8e91744ac1c96aa20282963381a9157a3269286e9760ddcf58c9f01db67b0 (4584 bytes)
+== record count
+18
+== records
+sha256:3282fb80a0f5f8220daa8dbdbd3d9c01a6c2a622b326d2e7a27c92cc03536643 (6765 bytes)
+== tool calls
+[]
+== how each run reported
+[
+    (
+        Interrupted,
+        Some(
+            Restart,
+        ),
+    ),
+    (
+        Completed,
+        None,
+    ),
+]
+== request count
+2
+== request 0
+sha256:790b00b50c67da91c7f6e12115af0ce393076d9250e03e91e62b3cd0de0fad03 (2540 bytes)
+== request 1
+sha256:7ad8e91744ac1c96aa20282963381a9157a3269286e9760ddcf58c9f01db67b0 (4584 bytes)
+== record count
+18
+== records
+sha256:3282fb80a0f5f8220daa8dbdbd3d9c01a6c2a622b326d2e7a27c92cc03536643 (6765 bytes)
+== tool calls
+[]
+== how each run reported
+[
+    (
+        Interrupted,
+        Some(
+            Restart,
+        ),
+    ),
+    (
+        Completed,
+        None,
+    ),
+]
+== request count
+2
+== request 0
+sha256:6101593afd8f1ae85354a86edf8bf40cdc950c4a9b6254ea46eabdb80689c831 (2540 bytes)
+== request 1
+sha256:782c05dc71b448fade93d6cd96648470007b8d71144b69d141c1d1de6e9e3839 (4586 bytes)
+== record count
+18
+== records
+sha256:730a9354bf3eec0f3cc50785865e60aea3feb931d1e3e872278f8f58609aa5b4 (6984 bytes)
+== tool calls
+[]
+== how each run reported
+[
+    (
+        Interrupted,
+        Some(
+            Restart,
+        ),
+    ),
+    (
+        Completed,
+        None,
+    ),
+]
+== request count
+2
+== request 0
+sha256:6101593afd8f1ae85354a86edf8bf40cdc950c4a9b6254ea46eabdb80689c831 (2540 bytes)
+== request 1
+sha256:782c05dc71b448fade93d6cd96648470007b8d71144b69d141c1d1de6e9e3839 (4586 bytes)
+== record count
+18
+== records
+sha256:730a9354bf3eec0f3cc50785865e60aea3feb931d1e3e872278f8f58609aa5b4 (6984 bytes)
+== tool calls
+[]
+== how each run reported
+[
+    (
+        Interrupted,
+        Some(
+            Restart,
+        ),
+    ),
+    (
+        Completed,
+        None,
+    ),
+]

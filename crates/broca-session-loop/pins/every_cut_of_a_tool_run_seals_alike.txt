@@ -2,16 +2,17 @@
 2
 == seal after record 4 of 34: records
 {"Resumed":{"indeterminate":[],"kind":"Resumed","messages":1,"model_steps":0,"redone":[],"resumed_from_seq":"<normalized>","run_id":"r1","tool_results":0}}
-{"RunEnd":{"error":{"class":"transient","message":"the previous broca process ended without sealing this run: host crash, kill, or power loss","provider_code":"previous_process_ended_unsealed"},"interrupt_reason":"runner_crash","kind":"RunEnd","reason":"interrupted","retries_used":0,"run_id":"r1","ts_ms":"<normalized>","usage":{}}}
+{"Pause":{"account_limit":null,"error":null,"kind":"Pause","reason":"restart","run_id":"r1","ts_ms":"<normalized>"}}
 == seal after record 5 of 34: record count
 2
 == seal after record 5 of 34: records
 {"Resumed":{"indeterminate":[],"kind":"Resumed","messages":1,"model_steps":0,"redone":[],"resumed_from_seq":"<normalized>","run_id":"r1","tool_results":0}}
-{"RunEnd":{"error":{"class":"transient","message":"the previous broca process ended without sealing this run: host crash, kill, or power loss","provider_code":"previous_process_ended_unsealed"},"interrupt_reason":"runner_crash","kind":"RunEnd","reason":"interrupted","retries_used":0,"run_id":"r1","ts_ms":"<normalized>","usage":{}}}
+{"Pause":{"account_limit":null,"error":null,"kind":"Pause","reason":"restart","run_id":"r1","ts_ms":"<normalized>"}}
 == seal after record 8 of 34: record count
-10
+2
 == seal after record 8 of 34: records
-sha256:fcf730099b99de2aa11f09de638bfa8938b5e65ceee48f0849cb123bab55e71b (2866 bytes)
+{"Resumed":{"indeterminate":[],"kind":"Resumed","messages":1,"model_steps":1,"redone":[],"resumed_from_seq":"<normalized>","run_id":"r1","tool_results":0}}
+{"Pause":{"account_limit":null,"error":null,"kind":"Pause","reason":"restart","run_id":"r1","ts_ms":"<normalized>"}}
 == seal after record 11 of 34: record count
 9
 == seal after record 11 of 34: records
@@ -30,16 +31,17 @@ sha256:d225b630759a13eecd959374c2cb7779b7e15dcbe90339a97b7b9f804ee683b6 (2227 by
 2
 == seal after record 18 of 34: records
 {"Resumed":{"indeterminate":[],"kind":"Resumed","messages":3,"model_steps":1,"redone":[],"resumed_from_seq":"<normalized>","run_id":"r1","tool_results":0}}
-{"RunEnd":{"error":{"class":"transient","message":"the previous broca process ended without sealing this run: host crash, kill, or power loss","provider_code":"previous_process_ended_unsealed"},"interrupt_reason":"runner_crash","kind":"RunEnd","reason":"interrupted","retries_used":0,"run_id":"r1","ts_ms":"<normalized>","usage":{"input_tokens":100,"output_tokens":20}}}
+{"Pause":{"account_limit":null,"error":null,"kind":"Pause","reason":"restart","run_id":"r1","ts_ms":"<normalized>"}}
 == seal after record 19 of 34: record count
 2
 == seal after record 19 of 34: records
 {"Resumed":{"indeterminate":[],"kind":"Resumed","messages":3,"model_steps":1,"redone":[],"resumed_from_seq":"<normalized>","run_id":"r1","tool_results":0}}
-{"RunEnd":{"error":{"class":"transient","message":"the previous broca process ended without sealing this run: host crash, kill, or power loss","provider_code":"previous_process_ended_unsealed"},"interrupt_reason":"runner_crash","kind":"RunEnd","reason":"interrupted","retries_used":0,"run_id":"r1","ts_ms":"<normalized>","usage":{"input_tokens":100,"output_tokens":20}}}
+{"Pause":{"account_limit":null,"error":null,"kind":"Pause","reason":"restart","run_id":"r1","ts_ms":"<normalized>"}}
 == seal after record 22 of 34: record count
-8
+2
 == seal after record 22 of 34: records
-sha256:f3ca60909a371edd10c7e34801a929ceb690263d769d43e35624112d5672c9ee (2073 bytes)
+{"Resumed":{"indeterminate":[],"kind":"Resumed","messages":3,"model_steps":2,"redone":[],"resumed_from_seq":"<normalized>","run_id":"r1","tool_results":0}}
+{"Pause":{"account_limit":null,"error":null,"kind":"Pause","reason":"restart","run_id":"r1","ts_ms":"<normalized>"}}
 == seal after record 24 of 34: record count
 7
 == seal after record 24 of 34: records
@@ -60,26 +62,27 @@ sha256:f3ca60909a371edd10c7e34801a929ceb690263d769d43e35624112d5672c9ee (2073 by
 2
 == seal after record 29 of 34: records
 {"Resumed":{"indeterminate":[],"kind":"Resumed","messages":5,"model_steps":2,"redone":[],"resumed_from_seq":"<normalized>","run_id":"r1","tool_results":0}}
-{"RunEnd":{"error":{"class":"transient","message":"the previous broca process ended without sealing this run: host crash, kill, or power loss","provider_code":"previous_process_ended_unsealed"},"interrupt_reason":"runner_crash","kind":"RunEnd","reason":"interrupted","retries_used":0,"run_id":"r1","ts_ms":"<normalized>","usage":{"input_tokens":200,"output_tokens":40}}}
+{"Pause":{"account_limit":null,"error":null,"kind":"Pause","reason":"restart","run_id":"r1","ts_ms":"<normalized>"}}
 == seal after record 30 of 34: record count
 2
 == seal after record 30 of 34: records
 {"Resumed":{"indeterminate":[],"kind":"Resumed","messages":5,"model_steps":2,"redone":[],"resumed_from_seq":"<normalized>","run_id":"r1","tool_results":0}}
-{"RunEnd":{"error":{"class":"transient","message":"the previous broca process ended without sealing this run: host crash, kill, or power loss","provider_code":"previous_process_ended_unsealed"},"interrupt_reason":"runner_crash","kind":"RunEnd","reason":"interrupted","retries_used":0,"run_id":"r1","ts_ms":"<normalized>","usage":{"input_tokens":200,"output_tokens":40}}}
+{"Pause":{"account_limit":null,"error":null,"kind":"Pause","reason":"restart","run_id":"r1","ts_ms":"<normalized>"}}
 == seal after record 4 of 34: record count
 2
 == seal after record 4 of 34: records
 {"Resumed":{"indeterminate":[],"kind":"Resumed","messages":1,"model_steps":0,"redone":[],"resumed_from_seq":"<normalized>","run_id":"r1","tool_results":0}}
-{"RunEnd":{"error":{"class":"transient","message":"the previous broca process ended without sealing this run: host crash, kill, or power loss","provider_code":"previous_process_ended_unsealed"},"interrupt_reason":"runner_crash","kind":"RunEnd","reason":"interrupted","retries_used":0,"run_id":"r1","ts_ms":"<normalized>","usage":{}}}
+{"Pause":{"account_limit":null,"error":null,"kind":"Pause","reason":"restart","run_id":"r1","ts_ms":"<normalized>"}}
 == seal after record 5 of 34: record count
 2
 == seal after record 5 of 34: records
 {"Resumed":{"indeterminate":[],"kind":"Resumed","messages":1,"model_steps":0,"redone":[],"resumed_from_seq":"<normalized>","run_id":"r1","tool_results":0}}
-{"RunEnd":{"error":{"class":"transient","message":"the previous broca process ended without sealing this run: host crash, kill, or power loss","provider_code":"previous_process_ended_unsealed"},"interrupt_reason":"runner_crash","kind":"RunEnd","reason":"interrupted","retries_used":0,"run_id":"r1","ts_ms":"<normalized>","usage":{}}}
+{"Pause":{"account_limit":null,"error":null,"kind":"Pause","reason":"restart","run_id":"r1","ts_ms":"<normalized>"}}
 == seal after record 8 of 34: record count
-10
+2
 == seal after record 8 of 34: records
-sha256:9b853a5b40dc310bcec78a5ad772e041ab7dfdfdbb67dc38c05ac70f4f52d77b (2866 bytes)
+{"Resumed":{"indeterminate":[],"kind":"Resumed","messages":1,"model_steps":1,"redone":[],"resumed_from_seq":"<normalized>","run_id":"r1","tool_results":0}}
+{"Pause":{"account_limit":null,"error":null,"kind":"Pause","reason":"restart","run_id":"r1","ts_ms":"<normalized>"}}
 == seal after record 11 of 34: record count
 9
 == seal after record 11 of 34: records
@@ -98,16 +101,17 @@ sha256:4ac37087f23c407f4d38ff1367767bf9d08c5111ae94a3458aadc77a6f30b0ff (2227 by
 2
 == seal after record 18 of 34: records
 {"Resumed":{"indeterminate":[],"kind":"Resumed","messages":3,"model_steps":1,"redone":[],"resumed_from_seq":"<normalized>","run_id":"r1","tool_results":0}}
-{"RunEnd":{"error":{"class":"transient","message":"the previous broca process ended without sealing this run: host crash, kill, or power loss","provider_code":"previous_process_ended_unsealed"},"interrupt_reason":"runner_crash","kind":"RunEnd","reason":"interrupted","retries_used":0,"run_id":"r1","ts_ms":"<normalized>","usage":{"input_tokens":100,"output_tokens":20}}}
+{"Pause":{"account_limit":null,"error":null,"kind":"Pause","reason":"restart","run_id":"r1","ts_ms":"<normalized>"}}
 == seal after record 19 of 34: record count
 2
 == seal after record 19 of 34: records
 {"Resumed":{"indeterminate":[],"kind":"Resumed","messages":3,"model_steps":1,"redone":[],"resumed_from_seq":"<normalized>","run_id":"r1","tool_results":0}}
-{"RunEnd":{"error":{"class":"transient","message":"the previous broca process ended without sealing this run: host crash, kill, or power loss","provider_code":"previous_process_ended_unsealed"},"interrupt_reason":"runner_crash","kind":"RunEnd","reason":"interrupted","retries_used":0,"run_id":"r1","ts_ms":"<normalized>","usage":{"input_tokens":100,"output_tokens":20}}}
+{"Pause":{"account_limit":null,"error":null,"kind":"Pause","reason":"restart","run_id":"r1","ts_ms":"<normalized>"}}
 == seal after record 22 of 34: record count
-8
+2
 == seal after record 22 of 34: records
-sha256:e0b396fa59a3333680d8e534cad7cf92debce4b8c4c92a8efdcb43d573386551 (2073 bytes)
+{"Resumed":{"indeterminate":[],"kind":"Resumed","messages":3,"model_steps":2,"redone":[],"resumed_from_seq":"<normalized>","run_id":"r1","tool_results":0}}
+{"Pause":{"account_limit":null,"error":null,"kind":"Pause","reason":"restart","run_id":"r1","ts_ms":"<normalized>"}}
 == seal after record 24 of 34: record count
 7
 == seal after record 24 of 34: records
@@ -128,9 +132,9 @@ sha256:e0b396fa59a3333680d8e534cad7cf92debce4b8c4c92a8efdcb43d573386551 (2073 by
 2
 == seal after record 29 of 34: records
 {"Resumed":{"indeterminate":[],"kind":"Resumed","messages":5,"model_steps":2,"redone":[],"resumed_from_seq":"<normalized>","run_id":"r1","tool_results":0}}
-{"RunEnd":{"error":{"class":"transient","message":"the previous broca process ended without sealing this run: host crash, kill, or power loss","provider_code":"previous_process_ended_unsealed"},"interrupt_reason":"runner_crash","kind":"RunEnd","reason":"interrupted","retries_used":0,"run_id":"r1","ts_ms":"<normalized>","usage":{"input_tokens":200,"output_tokens":40}}}
+{"Pause":{"account_limit":null,"error":null,"kind":"Pause","reason":"restart","run_id":"r1","ts_ms":"<normalized>"}}
 == seal after record 30 of 34: record count
 2
 == seal after record 30 of 34: records
 {"Resumed":{"indeterminate":[],"kind":"Resumed","messages":5,"model_steps":2,"redone":[],"resumed_from_seq":"<normalized>","run_id":"r1","tool_results":0}}
-{"RunEnd":{"error":{"class":"transient","message":"the previous broca process ended without sealing this run: host crash, kill, or power loss","provider_code":"previous_process_ended_unsealed"},"interrupt_reason":"runner_crash","kind":"RunEnd","reason":"interrupted","retries_used":0,"run_id":"r1","ts_ms":"<normalized>","usage":{"input_tokens":200,"output_tokens":40}}}
+{"Pause":{"account_limit":null,"error":null,"kind":"Pause","reason":"restart","run_id":"r1","ts_ms":"<normalized>"}}

@@ -281,6 +281,13 @@ fn values(records: &[Record]) -> Vec<Value> {
     }
     out
 }
+/// The last record other than the spend record a run's end or pause is followed by.
+fn last_lifecycle(records: &[Record]) -> Option<&Record> {
+    records
+        .iter()
+        .rev()
+        .find(|record| !matches!(record, Record::Billed(_)))
+}
 fn only<'a>(records: &'a [Value], kind: &str) -> &'a Value {
     let matches: Vec<_> = records.iter().filter(|r| r["type"] == kind).collect();
     assert_eq!(matches.len(), 1, "{kind}: {records:?}");
@@ -1102,12 +1109,28 @@ async fn seal_at_hook(hook: &str, policy: &str, parallel: bool) {
     result(&send(&mut rig, "first", Some(&plan), None).await);
     state.entered.notified().await;
     assert!(rig.registry().stop_and_seal().await);
-    let records = values(&rig.records().await);
-    assert_eq!(
-        records.last().unwrap()["type"],
-        "run_end",
-        "seal never permits writes after the terminal"
-    );
+    let raw = rig.records().await;
+    // A step that answered with text ends its run before the stop is seen; a stop during a
+    // tool's post-tool hook pauses the run for the restart. Nothing but the run's spend record
+    // is written after either.
+    let last = last_lifecycle(&raw);
+    if hook == "post_assistant" {
+        assert!(matches!(last, Some(Record::RunEnd(_))), "{raw:?}");
+    } else {
+        assert!(
+            matches!(
+                last,
+                Some(Record::Pause(pause)) if pause.reason == broca_protocol::PauseReason::Restart
+            ),
+            "the stop pauses the run for the restart, and the seal writes nothing after the \
+             pause: {raw:?}"
+        );
+        assert!(
+            !raw.iter().any(|record| matches!(record, Record::RunEnd(_))),
+            "{raw:?}"
+        );
+    }
+    let records = values(&raw);
     if hook == "post_assistant" {
         let step = only(&records, "step_end");
         assert_eq!(step["assistant_message"]["content"][0]["text"], "billed");
@@ -1191,8 +1214,13 @@ async fn queued_restart_drains_frozen_final_without_declare_or_pre_user() {
     daemon.install(&rig).await;
     state.clear();
     *state.refuse_declare.lock().unwrap() = true;
+    // The stop paused the first run for the restart; the boot sweep continues it once
+    // dependency routes are back, and the queued send drains after it ends.
+    rig.registry().enable_restart_resumes();
+    let sweep = rig.registry().recover_store_crash_orphans().await.unwrap();
+    assert_eq!((sweep.recovered, sweep.failed.len()), (1, 0), "{sweep:?}");
     rig.registry().actor_for(&rig.session).await.unwrap();
-    let records = values(&rig.wait_for_finished(2).await);
+    let records = values(&rig.wait_for_finished(3).await);
     let queued = only(&records, "queued_send");
     let started = records.iter().rfind(|r| r["type"] == "run_start").unwrap();
     assert_eq!(started["input"], queued["hooks"]["final"]);
@@ -1276,7 +1304,8 @@ async fn cancel_pass_then_refuse(seal: bool) {
         rig.cancel(admitted["run_id"].as_str().unwrap()).await;
         rig.wait_for_finished(1).await;
     }
-    let records = values(&rig.records().await);
+    let raw = rig.records().await;
+    let records = values(&raw);
     let result = only(&records, "tool_outcome");
     assert_eq!(result["reason"], "post_tool_unavailable");
     assert!(result.to_string().contains(later));
@@ -1286,7 +1315,22 @@ async fn cancel_pass_then_refuse(seal: bool) {
         second.hooks().is_empty(),
         "cancellation never calls an unanswered later provider"
     );
-    assert_eq!(records.last().unwrap()["type"], "run_end");
+    // A caller's cancel ends the run; a shutdown pauses it for the restart. Either is the last
+    // record: nothing is written after it.
+    if seal {
+        assert!(
+            matches!(
+                last_lifecycle(&raw),
+                Some(Record::Pause(pause)) if pause.reason == broca_protocol::PauseReason::Restart
+            ),
+            "{raw:?}"
+        );
+    } else {
+        assert!(
+            matches!(last_lifecycle(&raw), Some(Record::RunEnd(_))),
+            "{raw:?}"
+        );
+    }
     serving.abort();
     finish(rig, daemon).await;
 }

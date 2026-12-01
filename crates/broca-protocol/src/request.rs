@@ -669,7 +669,10 @@ pub struct SubmissionRequest {
     pub content: Vec<cortexkit_role_llm_runner::attachments::ContentPart>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub directives: Option<Vec<cortexkit_role_llm_runner::directives::DirectiveName>>,
-    /// The restart policy applies only to this send. If omitted, a graceful daemon stop interrupts the run.
+    /// The restart policy the caller named for this send. It no longer changes what a restart
+    /// does: every run a restart stops or cuts pauses and continues afterwards, unless a tool call
+    /// it dispatched has no recorded result. It is still frozen into the run and stays part of the
+    /// send's identity, so a retry of a send keyed with it still matches its run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_restart: Option<OnRestart>,
     /// Bind observation carried through durable queuing to RunStarted. Excluded from
@@ -1174,7 +1177,8 @@ mod budget_compat_tests {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OnRestart {
-    /// Preserve the historical terminal interruption behavior.
+    /// The default when a send names none. Once ended the run at a restart; it now continues
+    /// like `Resume` (see `SubmissionRequest::on_restart`).
     #[default]
     Interrupt,
     /// Pause at a safe boundary and continue the same episode after boot.

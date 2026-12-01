@@ -484,11 +484,12 @@ async fn a_planned_session_heads_alike() {
 }
 
 /// A store session whose latest run is still running with no live actor holding it was left by
-/// a process that stopped without ending the run. The first head read recovers it and names
-/// the crash, where a live actor's run reads active. Reopening and sealing the session keep
-/// the interrupted terminal and its reason unchanged.
+/// a process that stopped without ending the run. The first head read recovers it: no call of the
+/// run's step was dispatched, so its seal pauses it for the restart, where a live actor's run
+/// reads active. Reopening and sealing the session keep that state unchanged while restart
+/// resumes aren't enabled.
 #[tokio::test]
-async fn a_run_no_live_actor_holds_reads_interrupted() {
+async fn a_run_no_live_actor_holds_reads_paused_for_the_restart() {
     let store = gated_module(vec![text_step("a1", "hello")], None).await;
     let sent = send_titled(&store, "r1", request("first"), None, None).await;
     assert!(matches!(sent, SendOutcome::Active { .. }), "{sent:?}");
@@ -518,7 +519,7 @@ async fn a_run_no_live_actor_holds_reads_interrupted() {
     let left = head_json(&store, None).await;
     assert_eq!(
         left["last_run_state"],
-        serde_json::json!({"run_id": "r2", "state": "interrupted", "reason": "runner_crash"})
+        serde_json::json!({"run_id": "r2", "state": "paused", "reason": "restart"})
     );
     drop(
         store
@@ -531,7 +532,7 @@ async fn a_run_no_live_actor_holds_reads_interrupted() {
     let ended = head_json(&store, None).await;
     assert_eq!(
         ended["last_run_state"],
-        serde_json::json!({"run_id": "r2", "state": "interrupted", "reason": "runner_crash"})
+        serde_json::json!({"run_id": "r2", "state": "paused", "reason": "restart"})
     );
     let mut session = store.load().await;
     session.seal(None, 0).await.unwrap();

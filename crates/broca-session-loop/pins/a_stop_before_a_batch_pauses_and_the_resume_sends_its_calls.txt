@@ -1,0 +1,120 @@
+== request count
+2
+== request 0
+sha256:b752c8465479e645a0d81fe0c139d84afd867c7b77ba6f0ae201fd1eb0afe260 (2541 bytes)
+== request 1
+sha256:8c093ff7db91baa8f37a449d03e21aadd3f061d69224427685ace92f58f6fcf4 (6168 bytes)
+== record count
+25
+== records
+sha256:3f85f84f73ee270088c83547893e4eaf3f5ff53e928c88ab639f014896116f7d (8646 bytes)
+== tool calls
+[
+    "\"batch_started_guarded [\\\"c1\\\"]\"",
+    "\"register [\\\"c1 key#1 approved=false\\\"]\"",
+    "\"dispatch_guarded c1 {\\\"path\\\":\\\"a\\\"} key#1 recorder=true\"",
+    "\"batch_finished\"",
+]
+== how each run reported
+[
+    (
+        Interrupted,
+        Some(
+            Restart,
+        ),
+    ),
+    (
+        Completed,
+        None,
+    ),
+]
+== request count
+2
+== request 0
+sha256:b752c8465479e645a0d81fe0c139d84afd867c7b77ba6f0ae201fd1eb0afe260 (2541 bytes)
+== request 1
+sha256:8c093ff7db91baa8f37a449d03e21aadd3f061d69224427685ace92f58f6fcf4 (6168 bytes)
+== record count
+25
+== records
+sha256:3f85f84f73ee270088c83547893e4eaf3f5ff53e928c88ab639f014896116f7d (8646 bytes)
+== tool calls
+[
+    "\"batch_started_guarded [\\\"c1\\\"]\"",
+    "\"register [\\\"c1 key#1 approved=false\\\"]\"",
+    "\"dispatch_guarded c1 {\\\"path\\\":\\\"a\\\"} key#1 recorder=true\"",
+    "\"batch_finished\"",
+]
+== how each run reported
+[
+    (
+        Interrupted,
+        Some(
+            Restart,
+        ),
+    ),
+    (
+        Completed,
+        None,
+    ),
+]
+== request count
+2
+== request 0
+sha256:f93af7c3c25b1eb17886a25760a246de9525d9a6bdf7d2973b754955153e90d6 (2541 bytes)
+== request 1
+sha256:bf889b8bcd9fd142b61637e861e09f4251bf4125f44b73f0c51060b13642e805 (6171 bytes)
+== record count
+25
+== records
+sha256:8f978f3a0b15f5962792eb726c4b0de86c40bd7fb227643f41f87e71440057b8 (8865 bytes)
+== tool calls
+[
+    "\"batch_started_guarded [\\\"c1\\\"]\"",
+    "\"register [\\\"c1 key#1 approved=false\\\"]\"",
+    "\"dispatch_guarded c1 {\\\"path\\\":\\\"a\\\"} key#1 recorder=true\"",
+    "\"batch_finished\"",
+]
+== how each run reported
+[
+    (
+        Interrupted,
+        Some(
+            Restart,
+        ),
+    ),
+    (
+        Completed,
+        None,
+    ),
+]
+== request count
+2
+== request 0
+sha256:f93af7c3c25b1eb17886a25760a246de9525d9a6bdf7d2973b754955153e90d6 (2541 bytes)
+== request 1
+sha256:bf889b8bcd9fd142b61637e861e09f4251bf4125f44b73f0c51060b13642e805 (6171 bytes)
+== record count
+25
+== records
+sha256:8f978f3a0b15f5962792eb726c4b0de86c40bd7fb227643f41f87e71440057b8 (8865 bytes)
+== tool calls
+[
+    "\"batch_started_guarded [\\\"c1\\\"]\"",
+    "\"register [\\\"c1 key#1 approved=false\\\"]\"",
+    "\"dispatch_guarded c1 {\\\"path\\\":\\\"a\\\"} key#1 recorder=true\"",
+    "\"batch_finished\"",
+]
+== how each run reported
+[
+    (
+        Interrupted,
+        Some(
+            Restart,
+        ),
+    ),
+    (
+        Completed,
+        None,
+    ),
+]

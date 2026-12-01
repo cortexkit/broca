@@ -78,7 +78,11 @@ impl Fixture {
         self.actor.finish_run(end).await;
     }
 
-    async fn recover(self, interrupted: bool, queued: &[&str]) {
+    /// Reopens the session as the next process does. A run its task left `cut` mid model step
+    /// is paused for the restart by the crash seal, holding the queue: an actor with no registry
+    /// never counts restart resumes as ready, so nothing more runs. Otherwise the `queued` sends
+    /// run.
+    async fn recover(self, cut: bool, queued: &[&str]) {
         let Self {
             actor,
             backend,
@@ -104,14 +108,18 @@ impl Fixture {
                 _ => None,
             })
             .collect();
+        if cut {
+            assert!(ends.is_empty(), "{ends:?}");
+            let run = session.operations().run.as_ref().unwrap();
+            assert_eq!(run.run_id, "r1");
+            assert_eq!(run.paused, Some(broca_protocol::PauseReason::Restart));
+            assert_eq!(session.operations().queue.len(), queued.len());
+            assert!(executor.provider.inner.calls().is_empty());
+            return;
+        }
         assert_eq!(ends.len(), queued.len() + 1, "{ends:?}");
         assert_eq!(ends[0].run_id, "r1");
-        if interrupted {
-            assert_eq!(ends[0].reason, RunFinishReason::Interrupted);
-            assert_eq!(ends[0].interrupt_reason.as_deref(), Some("runner_crash"));
-        } else {
-            assert_eq!(ends[0].reason, RunFinishReason::Completed);
-        }
+        assert_eq!(ends[0].reason, RunFinishReason::Completed);
         for (end, run_id) in ends[1..].iter().zip(queued) {
             assert_eq!(&end.run_id, run_id);
             assert_eq!(end.reason, RunFinishReason::Completed);

@@ -1195,8 +1195,9 @@ async fn every_read_equals_a_fresh_views_at_every_step() {
     m.compare(&reads(&["r1", "r2", "r3"]), "closed over sealed history")
         .await;
 
-    // A revert to r3's input: r9 takes r3's place, and is left unfinished, as a crash leaves a
-    // run before its end is recorded.
+    // A revert to r3's input: r9 takes r3's place, and is left unfinished with a stop its caller
+    // asked for, as a crash leaves a run before its end is recorded. Without that stop the next
+    // open would continue r9 after the restart rather than end it.
     let mut writer = m.writer().await;
     let (_, target) = entry_of(&writer, "third").await;
     let mut start = writer
@@ -1246,11 +1247,23 @@ async fn every_read_equals_a_fresh_views_at_every_step() {
         )
         .await
         .unwrap();
+    writer
+        .append(
+            &[Record::CancelRequest(
+                broca_session_store::record::CancelRequest {
+                    run_id: "r9".into(),
+                    at: broca_session_store::record::CancelPoint::Now,
+                },
+            )],
+            true,
+        )
+        .await
+        .unwrap();
     writer.close().await.unwrap();
     m.compare(&reads(&["r1", "r2", "r3", "r9"]), "closed, after a revert")
         .await;
 
-    // Run r4 on an actor opened after the revert, which first seals r9 as a crash's orphan.
+    // Run r4 on an actor opened after the revert, which first ends r9 as its caller asked.
     active(m.send("r4", "fourth").await);
     m.in_step("r4", 1).await;
     m.compare(

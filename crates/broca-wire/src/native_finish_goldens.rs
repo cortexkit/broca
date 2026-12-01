@@ -73,12 +73,13 @@ mod native_finish_goldens {
             let old = std::fs::read(&path).unwrap();
             let baseline: serde_json::Value = serde_json::from_slice(&old).unwrap();
             if file.starts_with("run_status.") && !file.contains("grammar_too_large") {
-                let calls = if file.contains("runner_shutdown") {
-                    serde_json::json!([])
-                } else {
-                    serde_json::json!(["call_slow"])
-                };
-                assert_eq!(baseline["indeterminate_tool_calls"], calls, "{file}");
+                // A planned stop interrupts only a run whose dispatched call is still running,
+                // so every captured interrupted status names that call as indeterminate.
+                assert_eq!(
+                    baseline["indeterminate_tool_calls"],
+                    serde_json::json!(["call_slow"]),
+                    "{file}"
+                );
             }
             let finish: cortexkit_role_llm_runner::finish::Finish =
                 serde_json::from_value(serde_json::json!(expected)).unwrap();
