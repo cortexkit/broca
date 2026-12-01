@@ -1806,44 +1806,118 @@ struct RecordedChild {
     start_time: Option<u64>,
 }
 
-#[derive(serde::Deserialize)]
-struct RigRoster {
-    children: Vec<RecordedChild>,
-}
-
-impl Live {
-    /// The rig must prove this is its own live broca before it can report a real process cut.
-    fn cut_broca(&self, daemon_pid: u32) -> Result<bool, HarnessError> {
-        let fail = |what| HarnessError::new(format!("conformance crash cut: {what}"));
-        let bytes = std::fs::read(&self.roster).map_err(|e| fail(e.to_string()))?;
-        let roster: RigRoster = serde_json::from_slice(&bytes).map_err(|e| fail(e.to_string()))?;
-        let child = roster
-            .children
-            .iter()
-            .find(|child| child.module_id == "broca")
-            .ok_or_else(|| fail("no broca in rig's child roster".into()))?;
-        let birth = child
+impl RecordedChild {
+    fn verified_process(&self, daemon_pid: u32) -> Result<(subc_os::Process, u64), HarnessError> {
+        let fail = |what| HarnessError::new(format!("conformance rig child identity: {what}"));
+        let birth = self
             .start_time
             .ok_or_else(|| fail("no process start time for broca".into()))?;
-        let process = subc_os::Process::open(child.pid)
+        let process = subc_os::Process::open(self.pid)
             .map_err(|e| fail(e.to_string()))?
             .ok_or_else(|| fail("recorded broca is no longer live".into()))?;
-        if subc_os::parent_pid(child.pid) != Some(daemon_pid)
+        if subc_os::parent_pid(self.pid) != Some(daemon_pid)
             || process
                 .observe()
                 .is_none_or(|current| current.start_time != birth)
         {
             return Err(fail(format!(
                 "pid {} is not the child recorded by this rig's daemon",
-                child.pid
+                self.pid
             )));
         }
+        Ok((process, birth))
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct RigRoster {
+    children: Vec<RecordedChild>,
+}
+
+impl Live {
+    fn recorded_broca(&self) -> Result<RecordedChild, HarnessError> {
+        let fail = |what| HarnessError::new(format!("conformance rig child roster: {what}"));
+        let bytes = std::fs::read(&self.roster).map_err(|e| fail(e.to_string()))?;
+        let roster: RigRoster = serde_json::from_slice(&bytes).map_err(|e| fail(e.to_string()))?;
+        roster
+            .children
+            .into_iter()
+            .find(|child| child.module_id == "broca")
+            .ok_or_else(|| fail("no broca in rig's child roster".into()))
+    }
+
+    /// Force-kill broca only after verifying that it is this rig's live child.
+    fn cut_broca(&self, daemon_pid: u32) -> Result<bool, HarnessError> {
+        let fail = |what| HarnessError::new(format!("conformance crash cut: {what}"));
+        let (process, _birth) = self.recorded_broca()?.verified_process(daemon_pid)?;
         #[cfg(unix)]
         let killed = process.signal(subc_os::Signal::Kill);
         // TerminateProcess starts termination; force_stop waits on the same handle for exit.
         #[cfg(windows)]
-        let killed = process.force_stop(birth, Duration::from_secs(5));
+        let killed = process.force_stop(_birth, Duration::from_secs(5));
         killed.map_err(|e| fail(e.to_string()))
+    }
+
+    async fn stop_broca_with_zero_drain(&self) -> Result<(), HarnessError> {
+        let old = self.recorded_broca()?;
+        let fail = |what| HarnessError::new(format!("zero-drain conformance stop: {what}"));
+        // Stop only broca, not the daemon or tool provider. The call stays unanswered
+        // while broca writes its shutdown records.
+        #[cfg(unix)]
+        {
+            // SIGTERM goes straight to broca's shutdown handler, with no supervisor drain.
+            let daemon_pid = self
+                .daemon
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|daemon| daemon.id())
+                .ok_or_else(|| fail("rig daemon has exited".into()))?;
+            let (process, _) = old.verified_process(daemon_pid)?;
+            if !process
+                .signal(subc_os::Signal::Terminate)
+                .map_err(|error| fail(error.to_string()))?
+            {
+                return Err(fail("broca exited before SIGTERM was delivered".into()));
+            }
+        }
+        #[cfg(windows)]
+        {
+            let consumer = subc_client_rs::SubcConsumer::connect_local(
+                &self.connection_file,
+                subc_client_rs::ConsumerOptions {
+                    call_timeout: broca_test_support::EVENT_HANG_GUARD,
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|error| fail(error.to_string()))?;
+            let ack = consumer
+                .supervisor_restart("broca", Some(0))
+                .await
+                .map_err(|error| fail(error.to_string()))?;
+            if ack.module_id != "broca" || !ack.applied {
+                return Err(fail(format!("zero-drain restart not applied: {ack:?}")));
+            }
+        }
+        // Wait for the supervisor to replace the old process before rig teardown, so
+        // broca can finish syncing its shutdown records.
+        broca_test_support::event_timeout(
+            "zero-drain conformance module exit",
+            async {
+                loop {
+                    if self.recorded_broca().is_ok_and(|current| {
+                        (current.pid, current.start_time) != (old.pid, old.start_time)
+                    }) {
+                        break;
+                    }
+                    sleep(Duration::from_millis(25)).await;
+                }
+            },
+            || format!("still waiting for broca pid {} to be replaced", old.pid),
+        )
+        .await
+        .map_err(|error| fail(error.to_string()))
     }
 
     /// Force-kill broca before tearing down the daemon and anything it still supervises.
@@ -3213,6 +3287,12 @@ fn place_cache_once(fields: &mut Map<String, Value>, first: bool, planned: bool)
 
 #[async_trait]
 impl LlmRunnerSubject for BrocaSubject {
+    async fn stop_with_zero_drain(&self, handle: Live) -> Result<(), HarnessError> {
+        handle.stop_broca_with_zero_drain().await?;
+        drop(handle);
+        Ok(())
+    }
+
     fn tool_routes_plan_fields(
         &self,
         session: &str,
@@ -3678,6 +3758,7 @@ impl LlmRunnerSubject for BrocaSubject {
             Capability::Queue,
             Capability::Interrupt,
             Capability::InterruptReason,
+            Capability::ZeroDrainStop,
             Capability::TurnDirectives,
             Capability::HoldToolCalls,
             Capability::Plans,
@@ -5121,6 +5202,15 @@ const REQUIRED_INTERRUPT_CANCEL_CASES: &[&str] = &[
     "run_cancel_by_interrupt_other_session_refused",
 ];
 
+const REQUIRED_RESTART_CASES: &[&str] = &[
+    "interrupt_reason_shutdown_durable",
+    "restart_resumes_drained_call",
+    "crash_at_SendRecorded",
+    "crash_at_DispatchIntent",
+    "crash_at_ToolResultRecorded",
+    "run_result_interrupted_not_cancelled",
+];
+
 const REQUIRED_RETRACT_OWN_SEND_CASES: &[&str] = &[
     "retract_own_send_sender_retracted",
     "retract_own_send_other_sender_refused",
@@ -5892,6 +5982,7 @@ fn check_named_contract_cases(
         .iter()
         .chain(REQUIRED_RETRACT_OWN_SEND_CASES)
         .chain(REQUIRED_INTERRUPT_CANCEL_CASES)
+        .chain(REQUIRED_RESTART_CASES)
         .chain(REQUIRED_SCOPE_DISPLAY_MEDIA_CASES)
     {
         let case = cases
@@ -5928,6 +6019,7 @@ mod named_contract_case_tests {
                     || case.name.starts_with("structured_output_")
                     || case.name.starts_with("retract_own_send_")
                     || case.name.starts_with("run_cancel_by_interrupt_")
+                    || REQUIRED_RESTART_CASES.contains(&case.name)
                     || REQUIRED_SCOPE_DISPLAY_MEDIA_CASES.contains(&case.name)
             })
             .map(|case| CaseReport {
@@ -6008,6 +6100,7 @@ mod named_contract_case_tests {
             .iter()
             .chain(REQUIRED_RETRACT_OWN_SEND_CASES)
             .chain(REQUIRED_INTERRUPT_CANCEL_CASES)
+            .chain(REQUIRED_RESTART_CASES)
             .chain(REQUIRED_SCOPE_DISPLAY_MEDIA_CASES)
             .copied()
             .chain(std::iter::once("structured_output_streamed_siblings"))

@@ -167,7 +167,7 @@ where
     if let Record::RunEnd(end) = &mut end {
         end.interrupt_reason = Some(
             match (&resend_limit, cause) {
-                (Some(_), _) => "restart_loop",
+                (Some(_), _) => cortexkit_role_llm_runner::run::interrupt_reasons::RESTART_LOOP,
                 (None, SealCause::CrashOrphan) => "runner_crash",
                 (None, SealCause::Shutdown) => "runner_shutdown",
             }
