@@ -1028,16 +1028,18 @@ else:
         self.assert_refused(result, "feature-floor")
         self.assertIn("'--known-features' exited 1", result.stderr)
 
-    def test_record_field_floor_requires_a_reader_that_knows_it(self) -> None:
+    def test_record_field_floor_refuses_0_4_171_but_accepts_0_4_172(self) -> None:
         self.deploy(signed="adhoc,runtime")
         self.floor.write_text("record-fields/v1\nsession-storage/v1\n")
-        stub_binary(self.staged, features=["session-storage/v1", "tool-routes/v1"])
+        stub_binary(self.staged, version="0.4.171", features=["session-storage/v1", "tool-routes/v1"])
+        stub_client(self.tmp / "broca-session.staged", "broca-session", version="0.4.171")
         refused = self.place()
         self.assert_refused(refused, "feature-floor")
         self.assertIn("does not know: record-fields/v1", refused.stderr)
 
-        stub_binary(self.staged, signed="adhoc,runtime", features=[
+        stub_binary(self.staged, version="0.4.172", signed="adhoc,runtime", features=[
             "record-fields/v1", "session-storage/v1", "tool-routes/v1"])
+        stub_client(self.tmp / "broca-session.staged", "broca-session", version="0.4.172")
         placed = self.place()
         self.assertEqual(placed.returncode, 0, placed.stdout + placed.stderr)
         self.assertIn("floor     record-fields/v1, session-storage/v1 -- covered", placed.stdout)

@@ -335,7 +335,54 @@ fn tool_routes_floor_fences_deduplicated_append_checkpoint_and_move_activation()
                 &destination.0,
             )
             .unwrap();
-        assert_routed_floor(&floor);
+        assert_eq!(
+            std::fs::read_to_string(&floor).unwrap(),
+            "record-fields/v1\ntool-routes/v1\n"
+        );
+        assert!(receiver.read_head(&addr()).await.unwrap().is_some());
+    });
+}
+
+#[test]
+fn record_fields_floor_fences_a_move_without_declared_features() {
+    use broca_records::floor::FEATURE_FLOOR_FILENAME;
+
+    block_on(async {
+        let source = Root::new();
+        let staged = Root::new();
+        let destination = Root::new();
+        let deployment = DeploymentKey::new(7, &[4; 32]).creating(Cipher::None);
+        let store = LocalBackend::new(&source.0);
+        let session = history(&store, &deployment).await;
+        assert!(session.head().features.is_empty());
+        drop(session);
+        let (_, version) = store.read_head(&addr()).await.unwrap().unwrap();
+        let export = Export::pinned(&store, &addr(), version, "durable", &deployment)
+            .await
+            .unwrap();
+        export.stage(&staged.0, &addr(), &deployment).await.unwrap();
+
+        let floor = destination.0.join(FEATURE_FLOOR_FILENAME);
+        let class_root = destination.0.join("session-store-durable");
+        let receiver = LocalBackend::new(&class_root);
+        let activate =
+            || export.activate(&staged.0, &class_root, &addr(), &deployment, &destination.0);
+        std::fs::create_dir_all(&floor).unwrap();
+        assert!(
+            matches!(activate(), Err(Error::Backend(_))),
+            "activation must fail if it cannot raise the receiver's floor"
+        );
+        assert!(
+            !class_root.exists(),
+            "activation published no session files"
+        );
+        std::fs::remove_dir(&floor).unwrap();
+
+        activate().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&floor).unwrap(),
+            "record-fields/v1\n"
+        );
         assert!(receiver.read_head(&addr()).await.unwrap().is_some());
     });
 }

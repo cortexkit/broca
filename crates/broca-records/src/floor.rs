@@ -35,7 +35,8 @@ pub const SESSION_STORAGE_FEATURE: &str = "session-storage/v1";
 pub const TOOL_ROUTES_FEATURE: &str = "tool-routes/v1";
 
 /// State roots that may contain any of the must-understand fields and record kinds covered by
-/// the first session-store codec floor. This reader release knows the name but does not raise it.
+/// the first session-store codec floor. The store raises it before it opens existing sessions,
+/// creates a session, or installs a received session.
 pub const RECORD_FIELDS_FEATURE_V1: &str = "record-fields/v1";
 
 /// Every feature name this build knows, which `ck-broca --known-features` prints for release

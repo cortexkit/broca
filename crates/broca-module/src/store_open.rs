@@ -22,6 +22,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use broca_protocol::BindIdentity;
+use broca_records::floor::{
+    self, FEATURE_FLOOR_FILENAME, RECORD_FIELDS_FEATURE_V1, SESSION_STORAGE_FEATURE,
+};
 use broca_records::session_storage::StorageClass;
 use broca_session_loop::parts::{
     DecodedParts, DeploymentParts, Parts, PartsUsage, SetupSource, SharedParts, StoredParts,
@@ -242,6 +245,16 @@ impl StoreRuntime {
         executor: Arc<dyn RunExecutor>,
         idle_ttl: Duration,
     ) -> Result<Self, String> {
+        // Existing sessions may already contain must-understand records from a writer that did
+        // not raise this name. Fence rollback before opening them, without fencing empty roots.
+        let floor_path = state_root.join(FEATURE_FLOOR_FILENAME);
+        let features = floor::read_floor(&floor_path)
+            .map_err(|error| format!("could not read the session store feature floor: {error}"))?;
+        if features.contains(SESSION_STORAGE_FEATURE) {
+            floor::raise_floor(&floor_path, &[RECORD_FIELDS_FEATURE_V1]).map_err(|error| {
+                format!("could not raise the session store feature floor for {RECORD_FIELDS_FEATURE_V1}: {error}")
+            })?;
+        }
         // What an import crashed while staging is never published; nothing is staging yet.
         crate::store_import_stage::clear_import_staging(state_root).map_err(|error| {
             format!("the new storage's import staging could not be cleared: {error}")
@@ -1369,17 +1382,11 @@ impl StoreRuntime {
         let backend = self.backend(class);
         let floors = self.expiry_markers(key)?;
         let mut session = if create.is_some() {
-            // The feature floor lists what this state root's logs need a build to understand.
-            // Release placement (`scripts/place-release.sh`) refuses to install a build that
-            // doesn't know a listed feature, and builds older than the one that refuses
-            // session-store sessions by name don't know this one. So once a session lives here,
-            // no build that would serve it from a log it doesn't have can be placed. The floor
-            // is raised before the session's head exists.
-            broca_records::floor::raise_floor(
-                &self
-                    .state_root
-                    .join(broca_records::floor::FEATURE_FLOOR_FILENAME),
-                &[broca_records::floor::SESSION_STORAGE_FEATURE],
+            // Before the head exists, fence rollback to builds that cannot read the store
+            // format or its must-understand records.
+            floor::raise_floor(
+                &self.state_root.join(FEATURE_FLOOR_FILENAME),
+                &[SESSION_STORAGE_FEATURE, RECORD_FIELDS_FEATURE_V1],
             )
             .map_err(|error| {
                 tracing::warn!(session = ?key, ?error, "raise the feature floor for new storage");

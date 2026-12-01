@@ -59,6 +59,13 @@ in a reader release at least one release before any build writes the new kind or
 must raise that name in the state root's `feature-floor` before writing, so release placement
 refuses builds that cannot read those records.
 
+When broca starts on a state root whose floor already lists `session-storage/v1`, it durably adds
+`record-fields/v1` before opening sessions. An empty root does not raise either name at startup.
+Creating the first session raises both names before writing it. A received session also raises
+`record-fields/v1` before installation, even if the transfer did not declare it: an older sender
+may already write records covered by that name. If a raise fails, the operation stops rather than
+opening, creating, or installing a session without the required floor.
+
 ## Encryption
 
 A session's cipher mode is chosen when it is created and recorded in its head.

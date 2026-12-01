@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use broca_core::FileLeaseStore;
 use broca_protocol::BindIdentity;
+use broca_records::floor::FEATURE_FLOOR_FILENAME;
 use broca_records::session_storage::StorageClass;
 use broca_session_store::backend::{LocalBackend, SessionAddr};
 use broca_session_store::keys::DeploymentKey;
@@ -1369,6 +1370,103 @@ async fn a_session_in_each_root_reopens_from_its_root() {
         );
     }
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn record_fields_floor_is_raised_on_startup_before_sessions_are_opened() {
+    let root = state_root("old-feature-floor");
+    let existing = key(&root, "already-stored");
+    create_in(&root, StorageClass::Ordinary, &existing).await;
+    let floor = root.join(FEATURE_FLOOR_FILENAME);
+    std::fs::write(&floor, "session-storage/v1\n").unwrap();
+
+    let runtime = runtime(&root).await;
+    assert_eq!(
+        std::fs::read_to_string(&floor).unwrap(),
+        "record-fields/v1\nsession-storage/v1\n",
+        "the floor must be on disk before the restarted store opens or writes a session"
+    );
+    let (opener, registry) = module(&root, runtime.clone());
+    registry.actor_for(&existing).await.unwrap();
+    let new_session = key(&root, "first-after-restart");
+    let handle = registry.handle();
+    handle.mark_store_eligible(&new_session, StoreCreation::Send);
+    opener
+        .open_with_class(&new_session, 1, handle, None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        runtime.class_of(&new_session).unwrap(),
+        Some(StorageClass::Ordinary)
+    );
+    assert!(registry.stop_and_seal().await);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn record_fields_floor_is_raised_by_the_first_session_on_a_new_root() {
+    let root = state_root("new-feature-floor");
+    let floor = root.join(FEATURE_FLOOR_FILENAME);
+    let runtime = runtime(&root).await;
+    assert!(
+        !floor.exists(),
+        "startup alone does not raise an empty floor"
+    );
+
+    let session = key(&root, "first");
+    let (opener, registry) = module(&root, runtime.clone());
+    let handle = registry.handle();
+    handle.mark_store_eligible(&session, StoreCreation::Send);
+    opener
+        .open_with_class(&session, 1, handle, None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        runtime.class_of(&session).unwrap(),
+        Some(StorageClass::Ordinary)
+    );
+    assert_eq!(
+        std::fs::read_to_string(&floor).unwrap(),
+        "record-fields/v1\nsession-storage/v1\n"
+    );
+    assert!(registry.stop_and_seal().await);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn record_fields_floor_raise_failure_keeps_the_store_unavailable() {
+    use broca_records::floor::io_trace::{traced, Io};
+    use broca_session_store::keys::Cipher;
+
+    let root = state_root("failed-feature-floor-raise");
+    let existing = key(&root, "already-stored");
+    create_in(&root, StorageClass::Ordinary, &existing).await;
+    let floor = root.join(FEATURE_FLOOR_FILENAME);
+    std::fs::write(&floor, "session-storage/v1\n").unwrap();
+
+    let slot = StoreSlot::awaiting_key(&root, 1).creating(Cipher::None);
+    let setup = super::StoreRuntimeSetup {
+        state_root: root.clone(),
+        executor: Arc::new(NoRuns),
+        idle_ttl: Duration::from_secs(60),
+        import_roots: None,
+        billing: None,
+        run_events: None,
+        send_states: None,
+    };
+    let (opened, _) = traced(Some(Io::Rename), || {
+        futures::executor::block_on(slot.open_without_key(&setup))
+    });
+    let error = opened.expect_err("a failed floor raise must prevent runtime startup");
+    assert!(error.contains("floor crash cut: Rename"), "{error}");
+    assert!(slot.runtime().is_none());
+    assert!(slot.creating_runtime().is_none());
+    assert!(slot.holding(&existing).is_err());
+    assert_eq!(
+        std::fs::read_to_string(&floor).unwrap(),
+        "session-storage/v1\n"
+    );
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 /// A head in two roots is damage: every way of reaching the session refuses it by name, and

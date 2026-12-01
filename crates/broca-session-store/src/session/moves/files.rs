@@ -1,6 +1,9 @@
 use super::*;
 use crate::backend::MemoryBackend;
 use crate::codec::Id128;
+use broca_records::floor::{
+    self, FEATURE_FLOOR_FILENAME, KNOWN_FEATURES, RECORD_FIELDS_FEATURE_V1,
+};
 use std::io::Write as _;
 
 impl Export {
@@ -95,20 +98,18 @@ impl Export {
         state_root: &Path,
     ) -> Result<(), Error> {
         let (incoming, _) = self.head(addr, deployment)?;
-        let features: Vec<_> = incoming.features.iter().map(String::as_str).collect();
+        let mut features: Vec<_> = incoming.features.iter().map(String::as_str).collect();
         for feature in &features {
-            if !broca_records::floor::KNOWN_FEATURES.contains(feature) {
+            if !KNOWN_FEATURES.contains(feature) {
                 return Err(invalid(format!(
                     "unsupported reader feature in store format: {feature}"
                 )));
             }
         }
-        if !features.is_empty() {
-            broca_records::floor::raise_floor(
-                &state_root.join(broca_records::floor::FEATURE_FLOOR_FILENAME),
-                &features,
-            )?;
-        }
+        // A move can be the receiver's first session, and older senders can write these
+        // records without naming the feature in the head.
+        features.push(RECORD_FIELDS_FEATURE_V1);
+        floor::raise_floor(&state_root.join(FEATURE_FLOOR_FILENAME), &features)?;
         let head = format!("heads/{}/head", addr.0);
         let paths = self
             .files
