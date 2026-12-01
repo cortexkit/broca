@@ -1,4 +1,10 @@
+use std::sync::Arc;
+
 use broca_protocol::{BindIdentity, ControlUnit, RunId};
+use broca_session_store::{
+    backend::{MemoryBackend, SessionAddr},
+    session::Session,
+};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
@@ -7,6 +13,8 @@ use crate::{
     registry::LineageRegistry,
     serve::{ServeHandler, SubscribeFrom},
 };
+
+mod retry_samples;
 
 pub(super) fn sample(name: &str, bytes: &[u8]) {
     if let Some(directory) = std::env::var_os("BROCA_RUN_AWAITS_SAMPLE_DIR") {
@@ -217,23 +225,12 @@ async fn display_status(events: &mut mpsc::Receiver<Delivery>) -> broca_protocol
     .await
 }
 
-#[tokio::test]
-async fn run_awaits_retry_is_actor_owned_and_replayed_to_a_mid_wait_subscriber() {
-    use crate::store_reads::StoreReadRequest;
-    use broca_session_store::{
-        backend::{MemoryBackend, SessionAddr},
-        session::Session,
-    };
-    use cortexkit_role_llm_runner::awaits::{AwaitParty, RunAwaits};
-    use std::sync::Arc;
-    let gate = Arc::new(tokio::sync::Notify::new());
-    let executor = Arc::new(Retrying {
-        inner: super::tests::executor(
-            vec![super::tests::text_step("m1", "done")],
-            Some(gate.clone()),
-        ),
-        live: Default::default(),
-    });
+async fn retry_actor(
+    executor: Arc<dyn crate::executor::RunExecutor>,
+) -> (
+    super::tests::Commands,
+    tokio::task::JoinHandle<Session<&'static MemoryBackend>>,
+) {
     let backend: &'static MemoryBackend = Box::leak(Box::default());
     let session = Session::create(
         backend,
@@ -247,13 +244,46 @@ async fn run_awaits_retry_is_actor_owned_and_replayed_to_a_mid_wait_subscriber()
     let actor = super::StoreActor::new(
         super::tests::bind(),
         session,
-        executor.clone(),
+        executor,
         Box::new(broca_session_loop::parts::MemoryParts::default()),
     )
     .with_readers(Arc::new(move || backend));
     let (commands, receive) = mpsc::unbounded_channel();
     let served = tokio::spawn(actor.serve(receive));
-    let commands = super::tests::Commands::over(commands, backend);
+    (super::tests::Commands::over(commands, backend), served)
+}
+
+fn sample_retry_status(name: &str, status: &Value, head: &Value) {
+    sample(
+        &format!("{name}.run.status.json"),
+        &serde_json::to_vec(status).unwrap(),
+    );
+    sample(
+        &format!("{name}.session.head.json"),
+        &serde_json::to_vec(head).unwrap(),
+    );
+}
+
+fn sample_retry_display(name: &str, event: &broca_protocol::DisplayEvent, seq: u64) {
+    let bytes = broca_wire::encode_live_subscribe_display(event, seq).unwrap();
+    assert!(broca_wire::decode_subscribe_event(&bytes).is_ok());
+    sample(&format!("{name}.json"), &bytes);
+}
+
+#[tokio::test]
+async fn run_awaits_retry_is_actor_owned_and_replayed_to_a_mid_wait_subscriber() {
+    use crate::store_reads::StoreReadRequest;
+    use cortexkit_role_llm_runner::awaits::{AwaitParty, RunAwaits};
+
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let executor = Arc::new(Retrying {
+        inner: super::tests::executor(
+            vec![super::tests::text_step("m1", "done")],
+            Some(gate.clone()),
+        ),
+        live: Default::default(),
+    });
+    let (commands, served) = retry_actor(executor.clone()).await;
     super::tests::send(&commands, "r1", "hello").await;
     let (progress, output) =
         broca_test_support::wait_until("the actor's in-flight provider step", || async {
@@ -325,17 +355,8 @@ async fn run_awaits_retry_is_actor_owned_and_replayed_to_a_mid_wait_subscriber()
     assert_eq!(head["last_run_state"]["reason"], status["reason"]);
     let mut joined = subscribe_actor(&commands).await;
     assert_eq!(display_status(&mut joined).await, event);
-    let bytes = broca_wire::encode_live_subscribe_display(&event, 4).unwrap();
-    assert!(broca_wire::decode_subscribe_event(&bytes).is_ok());
-    sample("retry.after.subscribe.display.run_status.json", &bytes);
-    sample(
-        "retry.after.run.status.json",
-        &serde_json::to_vec(&status).unwrap(),
-    );
-    sample(
-        "retry.after.session.head.json",
-        &serde_json::to_vec(&head).unwrap(),
-    );
+    sample_retry_display("retry.after.subscribe.display.run_status", &event, 4);
+    sample_retry_status("retry.after", &status, &head);
     let result = actor_read(&commands, StoreReadRequest::RunResult(RunId("r1".into()))).await;
     assert!(result.get("awaits").is_none());
     sample(
@@ -367,18 +388,8 @@ async fn run_awaits_retry_is_actor_owned_and_replayed_to_a_mid_wait_subscriber()
     assert_eq!(serde_json::to_value(replayed).unwrap(), current["awaits"]);
     let current_head = actor_read(&commands, StoreReadRequest::Head).await;
     assert_eq!(current_head["last_run_state"]["awaits"], current["awaits"]);
-    sample(
-        "retry.past-floor.run.status.json",
-        &serde_json::to_vec(&current).unwrap(),
-    );
-    sample(
-        "retry.past-floor.session.head.json",
-        &serde_json::to_vec(&current_head).unwrap(),
-    );
-    sample(
-        "retry.past-floor.subscribe.display.run_status.json",
-        &broca_wire::encode_live_subscribe_display(&fresh, 4).unwrap(),
-    );
+    sample_retry_status("retry.past-floor", &current, &current_head);
+    sample_retry_display("retry.past-floor.subscribe.display.run_status", &fresh, 4);
     progress.lock().unwrap().as_mut().unwrap().retry_awaits = None;
     let cleared = broca_protocol::DisplayEvent::RunStatus {
         run_id: RunId("r1".into()),
@@ -392,10 +403,7 @@ async fn run_awaits_retry_is_actor_owned_and_replayed_to_a_mid_wait_subscriber()
         .await
         .unwrap();
     assert_eq!(display_status(&mut original).await, cleared);
-    sample(
-        "retry.after.subscribe.display.cleared.json",
-        &broca_wire::encode_live_subscribe_display(&cleared, 5).unwrap(),
-    );
+    sample_retry_display("retry.after.subscribe.display.cleared", &cleared, 5);
     assert!(
         actor_read(&commands, StoreReadRequest::RunStatus(RunId("r1".into())))
             .await

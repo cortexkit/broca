@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use broca_core::provider::StubProvider;
+use broca_core::provider::{Provider, StubProvider};
 use broca_core::stub_plane::StubToolPlane;
 use broca_core::OutputEvent;
 use broca_protocol::content::{AssistantMessage, ContentBlock, FinishReason};
@@ -562,16 +562,6 @@ impl RunExecutor for LoopExecutor {
         job: StoreRunJob,
         out: mpsc::Sender<OutputEvent>,
     ) -> StoreRunEnd {
-        let StoreRunJob {
-            mut req,
-            mut control,
-            mut writer,
-            mut parts,
-            mode,
-            media,
-            keep_warm,
-            ..
-        } = job;
         let overridden = self
             .next_render_config
             .lock()
@@ -582,6 +572,29 @@ impl RunExecutor for LoopExecutor {
                 ..self.provider.clone()
             });
         let provider = overridden.as_ref().unwrap_or(&self.provider);
+        self.execute_with_provider(job, out, provider, provider.render_config.as_ref())
+            .await
+    }
+}
+
+impl LoopExecutor {
+    pub(super) async fn execute_with_provider<P: Provider>(
+        &self,
+        job: StoreRunJob,
+        out: mpsc::Sender<OutputEvent>,
+        provider: &P,
+        render_config: Option<&serde_json::Value>,
+    ) -> StoreRunEnd {
+        let StoreRunJob {
+            mut req,
+            mut control,
+            mut writer,
+            mut parts,
+            mode,
+            media,
+            keep_warm,
+            ..
+        } = job;
         let media_wait = media.filter(|_| self.waits_for_media).map(|media| {
             Arc::new(MediaWait(tokio::sync::Mutex::new(Some(media))))
                 as Arc<dyn broca_session_loop::run::ModelCallReady>
@@ -604,7 +617,7 @@ impl RunExecutor for LoopExecutor {
                 .unwrap()
                 .push(control.rebuild_point);
             control.auth_selection = self.auth_selection.clone().or(control.auth_selection);
-            if let Some(config) = &provider.render_config {
+            if let Some(config) = render_config {
                 if let Err(error) = crate::reconcile_note_route(
                     &mut control,
                     &mut req,
