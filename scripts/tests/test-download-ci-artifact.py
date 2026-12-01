@@ -40,9 +40,10 @@ class ArtifactDownload(unittest.TestCase):
             'size_in_bytes': len(self.archive),
         }
 
-    def run_download(self, *bodies):
+    def run_download(self, *bodies, rate_limited_lists=0, rate_limit_headers=None):
         downloads = []
         requests = []
+        lists = []
         metadata = json.dumps({'artifacts': [self.metadata]}).encode()
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -57,7 +58,14 @@ class ArtifactDownload(unittest.TestCase):
 
             def do_GET(self):
                 requests.append((self.path, self.headers.get('Authorization')))
-                if self.path == LIST_PATH:
+                if self.path == LIST_PATH and len(lists) < rate_limited_lists:
+                    lists.append(self.path)
+                    self.send_response(403)
+                    for name, value in (rate_limit_headers or {}).items():
+                        self.send_header(name, value)
+                    self.send_header('Content-Length', '0')
+                    self.end_headers()
+                elif self.path == LIST_PATH:
                     self.respond(metadata, len(metadata))
                 elif self.path == DOWNLOAD_PATH:
                     self.send_response(302)
@@ -86,7 +94,7 @@ class ArtifactDownload(unittest.TestCase):
             [sys.executable, '-B', str(SCRIPT), 'fixtures-Linux', str(self.destination)],
             env=env, text=True, capture_output=True, timeout=15,
         )
-        self.assertEqual(requests, [
+        self.assertEqual(requests, [(LIST_PATH, f'Bearer {TOKEN}')] * len(lists) + [
             (LIST_PATH, f'Bearer {TOKEN}'),
             (DOWNLOAD_PATH, f'Bearer {TOKEN}'),
             ('/storage/signed-zip', None),
@@ -125,6 +133,24 @@ class ArtifactDownload(unittest.TestCase):
         self.assertEqual(count, 2)
         self.assertIn('HTTP Error 502', result.stderr)
         self.assertEqual((self.destination / 'fixtures.tar.gz').read_bytes(), CONTENTS)
+
+    def test_a_rate_limited_listing_waits_without_using_up_an_attempt(self):
+        # Three rate-limited answers, then success: with the limit counted as an attempt, the
+        # third answer would end the download.
+        result, count = self.run_download(
+            (self.archive, len(self.archive)), rate_limited_lists=3,
+            rate_limit_headers={'X-RateLimit-Remaining': '0', 'Retry-After': '0'})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(count, 1)
+        self.assertEqual(result.stderr.count('rate limited'), 3, result.stderr)
+        self.assertEqual((self.destination / 'fixtures.tar.gz').read_bytes(), CONTENTS)
+
+    def test_a_plain_forbidden_answer_is_an_ordinary_failed_attempt(self):
+        result, count = self.run_download((self.archive, len(self.archive)), rate_limited_lists=3)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(count, 0)
+        self.assertIn('failed after 3 attempts: HTTP Error 403', result.stderr)
+        self.assertNotIn('rate limited', result.stderr)
 
 
 if __name__ == '__main__':

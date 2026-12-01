@@ -17,13 +17,21 @@ class TransientQueryError(RuntimeError):
 
 
 # gh's messages for GitHub not answering this query: a server error, a reply body cut short ("unexpected end
-# of JSON input"), or a request that never got a response (Go's network errors, such as
+# of JSON input"), a request that never got a response (Go's network errors, such as
 # `dial tcp ...: connectex: A connection attempt failed`, `i/o timeout`, a reset or refused
-# connection, a TLS handshake timeout, or an unresolved host).
+# connection, a TLS handshake timeout, or an unresolved host), or a rate limit (see RATE_LIMITED).
 TRANSIENT = re.compile(
     r"HTTP 5\d\d|unexpected end of JSON input|dial tcp|i/o timeout|connection reset|"
-    r"connection refused|TLS handshake timeout|no such host"
+    r"connection refused|TLS handshake timeout|no such host|rate limit|HTTP 429"
 )
+
+# Every shard of every concurrent run polls with the repository's one Actions token, which
+# allows about 1,000 requests an hour. On 1 Dec 2026 four runs at once used it up and shards
+# failed on "API rate limit exceeded for installation". A rate-limited query says nothing
+# about the artifacts, so it is retried, but only after RATE_LIMIT_BACKOFF_SECONDS, so the
+# waiting shards stop spending the budget they are short of.
+RATE_LIMITED = re.compile(r"rate limit|HTTP 429")
+RATE_LIMIT_BACKOFF_SECONDS = 60
 
 
 def api(path):
@@ -47,7 +55,9 @@ def main():
     # No default: the caller states a budget that covers its producers' own job budgets. A
     # built-in 20 minutes once gave up on producers that CI allowed 45.
     parser.add_argument("--timeout", type=float, required=True)
-    parser.add_argument("--poll-seconds", type=float, default=5)
+    # Each poll costs two or more API requests per waiting shard, and shards wait about 20
+    # minutes, so a 5-second poll alone cost a run thousands of requests; see RATE_LIMITED.
+    parser.add_argument("--poll-seconds", type=float, default=60)
     args = parser.parse_args()
     if args.timeout <= 0 or args.poll_seconds < 0:
         parser.error("timeout must be positive and poll-seconds nonnegative")
@@ -75,7 +85,7 @@ def main():
             if time.monotonic() >= deadline:
                 raise
             print(f"Retrying after: {error}", flush=True)
-            time.sleep(min(max(args.poll_seconds, 1), max(0, deadline - time.monotonic())))
+            time.sleep(min(retry_delay(error, args.poll_seconds), max(0, deadline - time.monotonic())))
             continue
         missing = wanted - available
         if not missing:
@@ -94,6 +104,8 @@ def main():
                 if time.monotonic() >= deadline:
                     raise
                 print(f"Retrying after: {error}", flush=True)
+                if RATE_LIMITED.search(str(error)):
+                    time.sleep(min(RATE_LIMIT_BACKOFF_SECONDS, max(0, deadline - time.monotonic())))
                 active_producers = True
                 break
             for job in jobs:
@@ -120,6 +132,13 @@ def main():
 
 
 FINISHED_POLLS = 3
+
+
+def retry_delay(error, poll_seconds):
+    """How long to wait before querying again after a transient failure."""
+    if RATE_LIMITED.search(str(error)):
+        return max(poll_seconds, RATE_LIMIT_BACKOFF_SECONDS)
+    return max(poll_seconds, 1)
 
 
 def list_artifacts(base):

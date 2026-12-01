@@ -700,7 +700,9 @@ run_linux_preflight
 # has never been exercised is a claim, so once per repository push a throwaway
 # commit to a probe branch and wait for a run to START on it. If the two
 # disagree, it is always the platform that is right.
-probe_marker="$git_dir/train-push-proven"
+# Kept in the repository's common git directory, so a new worktree doesn't probe again: each
+# probe pushes a branch whose CI is a full run.
+probe_marker="$(git rev-parse --path-format=absolute --git-common-dir)/train-push-proven"
 
 run_trigger_probe() {
   local probe_ref="train/trigger-probe"
@@ -741,6 +743,12 @@ run_trigger_probe() {
 
   git push -q "$remote" --delete "$probe_ref" ||
     printf 'train-push: warning — could not delete %s/%s\n' "$remote" "$probe_ref" >&2
+  # The run only had to start. Left running, it is a full CI run on a deleted branch: it spends
+  # the repository's API budget and reports failures nobody needs.
+  if [ -n "$rid" ]; then
+    "$OPERATOR_GH" run cancel "$rid" --repo "$repo_slug" >/dev/null 2>&1 ||
+      printf 'train-push: warning — could not cancel probe run %s\n' "$rid" >&2
+  fi
 
   if [ -z "$rid" ]; then
     refuse "no $tests_workflow_name run started for the probe on $probe_ref — the platform does not run it on train branches, whatever the workflow file says"

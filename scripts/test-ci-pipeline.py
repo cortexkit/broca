@@ -1298,7 +1298,21 @@ class ArtifactWait(unittest.TestCase):
             with patch.object(self.module.subprocess, 'run', return_value=failed(stderr)):
                 with self.assertRaises(self.module.TransientQueryError, msg=stderr):
                     self.module.api('repos/x/actions/runs/1/artifacts')
+        # The repository's Actions token ran out of requests: four runs' shards failed on it on
+        # 1 Dec 2026.
+        for stderr in (
+                'gh: API rate limit exceeded for installation. If you reach out to GitHub Support '
+                'for help, please include the request ID 1C12:349DA0 (HTTP 403)',
+                'gh: You have exceeded a secondary rate limit (HTTP 403)',
+                'gh: Too Many Requests (HTTP 429)'):
+            with patch.object(self.module.subprocess, 'run', return_value=failed(stderr)):
+                with self.assertRaises(self.module.TransientQueryError, msg=stderr):
+                    self.module.api('repos/x/actions/runs/1/artifacts')
         with patch.object(self.module.subprocess, 'run', return_value=failed('gh: Not Found (HTTP 404)')):
+            with self.assertRaises(RuntimeError) as raised:
+                self.module.api('repos/x/actions/runs/1/artifacts')
+            self.assertNotIsInstance(raised.exception, self.module.TransientQueryError)
+        with patch.object(self.module.subprocess, 'run', return_value=failed('gh: Forbidden (HTTP 403)')):
             with self.assertRaises(RuntimeError) as raised:
                 self.module.api('repos/x/actions/runs/1/artifacts')
             self.assertNotIsInstance(raised.exception, self.module.TransientQueryError)
@@ -1306,6 +1320,13 @@ class ArtifactWait(unittest.TestCase):
         with patch.object(self.module.subprocess, 'run', side_effect=timeout):
             with self.assertRaises(self.module.TransientQueryError):
                 self.module.api('repos/x/actions/runs/1/artifacts')
+
+    def test_a_rate_limit_waits_longer_than_a_poll_before_retrying(self):
+        limited = self.module.TransientQueryError('gh: API rate limit exceeded for installation (HTTP 403)')
+        server = self.module.TransientQueryError('gh: Server Error (HTTP 502)')
+        self.assertEqual(self.module.retry_delay(limited, 5), self.module.RATE_LIMIT_BACKOFF_SECONDS)
+        self.assertEqual(self.module.retry_delay(server, 5), 5)
+        self.assertEqual(self.module.retry_delay(server, 0), 1)
 
     def test_a_server_error_past_the_deadline_still_fails(self):
         transient = self.module.TransientQueryError('gh: Server Error (HTTP 502)')

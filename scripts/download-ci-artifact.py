@@ -10,6 +10,7 @@ import re
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 import zipfile
 import zlib
@@ -18,6 +19,13 @@ from lib.ci_artifacts import current_run, live_artifacts
 
 
 ATTEMPTS = 3
+
+# A rate-limited request says nothing about the artifact. Every shard of every concurrent run
+# shares the repository's one Actions token, so a busy hour can use it up: four runs at once did
+# on 1 Dec 2026, and shards failed after three quick retries. Waiting for the limit doesn't use
+# up one of the ATTEMPTS, up to RATE_LIMIT_BUDGET_SECONDS of waiting in all.
+RATE_LIMIT_BUDGET_SECONDS = 1800
+RATE_LIMIT_WAIT_CAP_SECONDS = 300
 
 
 class InvalidArtifact(RuntimeError):
@@ -76,16 +84,44 @@ def download_once(name, destination, token):
             zipped.extractall(destination)
 
 
+def rate_limit_wait(error, now):
+    """Seconds to wait before retrying a rate-limited request, or None when `error` is not one.
+
+    A 403 or 429 counts as rate-limited only when GitHub says so in its headers; a plain 403
+    (a missing permission) stays an ordinary failed attempt."""
+    if not isinstance(error, urllib.error.HTTPError) or error.code not in (403, 429):
+        return None
+    retry_after = error.headers.get("Retry-After", "")
+    reset = error.headers.get("X-RateLimit-Reset", "")
+    if retry_after.isdigit():
+        wait = int(retry_after)
+    elif error.headers.get("X-RateLimit-Remaining") == "0" and reset.isdigit():
+        wait = int(reset) - int(now)
+    else:
+        return None
+    return min(max(wait, 1), RATE_LIMIT_WAIT_CAP_SECONDS)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("name")
     parser.add_argument("destination")
     args = parser.parse_args()
     token = os.environ["GH_TOKEN"]
-    for attempt in range(1, ATTEMPTS + 1):
+    attempt = 0
+    rate_limit_waited = 0
+    while True:
         try:
             download_once(args.name, args.destination, token)
         except (OSError, http.client.HTTPException, ValueError, InvalidArtifact, zipfile.BadZipFile, zlib.error) as error:
+            wait = rate_limit_wait(error, time.time())
+            if wait is not None and rate_limit_waited + wait <= RATE_LIMIT_BUDGET_SECONDS:
+                rate_limit_waited += wait
+                print(f"CI artifact {args.name}: rate limited ({error}); retrying in {wait}s",
+                      file=sys.stderr, flush=True)
+                time.sleep(wait)
+                continue
+            attempt += 1
             if attempt == ATTEMPTS:
                 sys.exit(f"CI artifact {args.name}: failed after {attempt} attempts: {error}")
             delay = 2 ** (attempt - 1)
