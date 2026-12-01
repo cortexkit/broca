@@ -13,7 +13,7 @@
         "full_flush": {
           "type": "boolean",
           "title": "Flush the drive's cache on every sync",
-          "description": "Flush the drive's own cache on every sync (macOS F_FULLFSYNC), for a machine that can lose power. About 4 ms per sync.",
+          "description": "Flush the drive's own cache on every sync, for a machine that can lose power.",
           "default": false,
           "x-ck-apply": "module_restart",
           "x-ck-layers": [
@@ -62,7 +62,7 @@
     "chatgpt_force_https": {
       "type": "boolean",
       "title": "Send ChatGPT requests over HTTPS",
-      "description": "Send ChatGPT requests over HTTPS instead of the WebSocket. Read on every request.",
+      "description": "Send ChatGPT requests over HTTPS instead of the WebSocket.",
       "default": false,
       "x-ck-apply": "live",
       "x-ck-layers": [
@@ -149,7 +149,7 @@
         "deployment_key_id": {
           "type": "integer",
           "title": "Storage key id",
-          "description": "Pin the vault key for new encrypted storage. If omitted, broca follows the lowest readable deployment key in its scoped vault listing.",
+          "description": "Vault key for new encrypted sessions, or the lowest key broca can read when unset.",
           "x-ck-required": false,
           "x-ck-apply": "module_restart",
           "x-ck-layers": [
@@ -187,7 +187,7 @@
         "routing_module": {
           "type": "string",
           "title": "Routing module",
-          "description": "The routing module to ask. Empty finds the one routing provider.",
+          "description": "The routing module to ask, or the only routing module when empty.",
           "default": "",
           "x-ck-apply": "module_restart",
           "x-ck-layers": [
@@ -209,7 +209,7 @@
         "roots": {
           "type": "array",
           "title": "Import folders",
-          "description": "Folders an import may read from. Empty means broca's own import folder.",
+          "description": "Folders an import may read, or broca's own import folder when empty.",
           "default": [],
           "x-ck-apply": "module_restart",
           "x-ck-layers": [
