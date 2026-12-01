@@ -83,6 +83,7 @@ fn get_reply(active: Option<ConfigView>, pending: Option<ConfigView>) -> Value {
 /// is answered. Then broca starts from the pending view, not the active one.
 #[tokio::test]
 async fn broca_answers_while_it_waits_and_starts_from_the_pending_view() {
+    let _policy = crate::transport_config::MANAGED_TEST_LOCK.lock().await;
     let (mut daemon, mut read, mut write) = connected();
     let broca = tokio::spawn(async move {
         wait_for_settings(
@@ -179,6 +180,7 @@ async fn broca_answers_while_it_waits_and_starts_from_the_pending_view() {
 /// says the settings changed.
 #[tokio::test]
 async fn broca_waits_for_approved_settings_and_asks_again_on_a_change() {
+    let _policy = crate::transport_config::MANAGED_TEST_LOCK.lock().await;
     let (mut daemon, mut read, mut write) = connected();
     let broca = tokio::spawn(async move {
         wait_for_settings(
@@ -241,6 +243,7 @@ async fn broca_waits_for_approved_settings_and_asks_again_on_a_change() {
 /// value, and broca keeps waiting for a better one.
 #[tokio::test]
 async fn a_view_broca_cannot_build_from_is_refused_and_broca_keeps_waiting() {
+    let _policy = crate::transport_config::MANAGED_TEST_LOCK.lock().await;
     let (mut daemon, mut read, mut write) = connected();
     let broca = tokio::spawn(async move {
         wait_for_settings(
@@ -295,6 +298,7 @@ async fn a_view_broca_cannot_build_from_is_refused_and_broca_keeps_waiting() {
 /// A drain or GOODBYE before any view ends the wait with nothing built and nothing to stop.
 #[tokio::test]
 async fn a_drain_before_the_settings_arrive_stops_broca() {
+    let _policy = crate::transport_config::MANAGED_TEST_LOCK.lock().await;
     let (mut daemon, mut read, mut write) = connected();
     let broca = tokio::spawn(async move {
         wait_for_settings(
@@ -361,6 +365,7 @@ impl Served {
 
 #[tokio::test(start_paused = true)]
 async fn resume_acknowledges_an_applied_pending_view_after_the_old_ack_was_cut() {
+    let _policy = crate::transport_config::MANAGED_TEST_LOCK.lock().await;
     let effective = json!({"chatgpt_force_https":true});
     let old = std::sync::Arc::new(super::Gate {
         calls: super::Calls::new(subc_protocol::PROTOCOL_VERSION),
@@ -421,6 +426,7 @@ async fn resume_acknowledges_an_applied_pending_view_after_the_old_ack_was_cut()
 
 #[tokio::test(start_paused = true)]
 async fn resume_restarts_if_settings_became_daemon_managed() {
+    let _policy = crate::transport_config::MANAGED_TEST_LOCK.lock().await;
     let gate = super::Gate::ungated(subc_protocol::PROTOCOL_VERSION);
     let (tx, sent) = tokio::sync::mpsc::channel(8);
     let mut daemon = Served {
@@ -441,6 +447,7 @@ async fn resume_restarts_if_settings_became_daemon_managed() {
 /// restart the daemon makes, with nothing sent back.
 #[tokio::test]
 async fn the_gate_makes_broca_ready_then_applies_only_in_place_changes() {
+    let _policy = crate::transport_config::MANAGED_TEST_LOCK.lock().await;
     let (mut daemon, mut read, mut write) = connected();
     let broca = tokio::spawn(async move {
         wait_for_settings(
@@ -537,6 +544,7 @@ async fn the_gate_makes_broca_ready_then_applies_only_in_place_changes() {
 /// kept out and named. Nothing is ever acknowledged.
 #[tokio::test]
 async fn an_unstamped_change_is_compared_by_its_settings_and_never_acknowledged() {
+    let _policy = crate::transport_config::MANAGED_TEST_LOCK.lock().await;
     let (mut daemon, mut read, mut write) = connected();
     let broca = tokio::spawn(async move {
         wait_for_settings(
@@ -549,7 +557,7 @@ async fn an_unstamped_change_is_compared_by_its_settings_and_never_acknowledged(
     });
     let get = daemon.accept_declaration().await;
     // `chatgpt_force_https` stays true throughout: the policy it sets is process-wide, and the
-    // test above asserts it true.
+    // test above asserts it true. `MANAGED_TEST_LOCK` keeps the two from running at once.
     let started = json!({"service_tier": {"enabled": true}, "chatgpt_force_https": true});
     let unstamped = |effective: Value| {
         ConfigView::new(
@@ -638,6 +646,7 @@ async fn an_unstamped_change_is_compared_by_its_settings_and_never_acknowledged(
 /// `BROCA_SETTINGS_SAMPLES_DIR` set, every frame body is written there under its step and op.
 #[tokio::test]
 async fn the_frames_the_gate_exchanges_are_what_readers_were_shown() {
+    let _policy = crate::transport_config::MANAGED_TEST_LOCK.lock().await;
     const USER_FILE: &str = "/home/user/.config/cortexkit/broca.jsonc";
     let out = std::env::var_os("BROCA_SETTINGS_SAMPLES_DIR").map(std::path::PathBuf::from);
     let save = |name: &str, body: &[u8]| {
@@ -828,6 +837,7 @@ pub(super) fn after_freshness_check() {
 /// meanwhile: broca must still end on the newer view, its live value and its generation.
 #[test]
 fn an_older_view_never_overwrites_a_newer_one_taken_after_its_freshness_check() {
+    let _policy = crate::transport_config::MANAGED_TEST_LOCK.blocking_lock();
     let started = json!({"service_tier": {"enabled": true}});
     let gate = std::sync::Arc::new(super::Gate {
         calls: super::Calls::new(subc_protocol::PROTOCOL_VERSION),

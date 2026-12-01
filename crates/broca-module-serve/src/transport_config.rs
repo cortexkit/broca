@@ -42,6 +42,12 @@ pub fn use_file(path: &Path) -> Result<(), String> {
 /// (`settings::gate`). Unset, each attempt reads the file instead.
 static MANAGED: std::sync::OnceLock<std::sync::atomic::AtomicBool> = std::sync::OnceLock::new();
 
+/// Held by every test that drives the settings gate. The gate writes the managed switch above,
+/// which is process-wide, and the tests in one test binary run in parallel: a test that sets it
+/// to `false` could otherwise land between another test's `true` and that test's assertion.
+#[cfg(test)]
+pub(crate) static MANAGED_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Records `force_https` from the daemon's settings, for every attempt from now on.
 pub fn set_managed(force_https: bool) {
     MANAGED
