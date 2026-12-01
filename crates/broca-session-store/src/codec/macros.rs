@@ -10,6 +10,9 @@
 //!
 //! `[must]` sets the must-understand bit (see the `codec` module). Numbers must ascend, which a
 //! compile-time assertion checks. An optional `=> validator` checks the decoded fields together.
+//! Give a new `[must]` field the next `record-fields/vN` in `codec/floor_tests.rs`. Add the name to
+//! `KNOWN_FEATURES` at least one release before any writer uses the field, so rollback can reach
+//! a reader that understands it.
 //!
 //! `oneof!` declares an enum where every variant carries one payload (use `()` for none). It
 //! encodes as a message holding exactly one field, numbered by the variant.
@@ -99,9 +102,29 @@ macro_rules! __codec_finish {
     };
 }
 
+// Test each declaration with a must-understand field, even when the type is new to the table.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __codec_floor_test {
+    ($name:ident, [], [must, $($more:ident,)*]) => {
+        #[cfg(test)]
+        #[test]
+        #[allow(non_snake_case)] // Use the message type's name to identify the failing declaration.
+        fn $name() {
+            $crate::codec::floor_tests::check_message::<$name>();
+        }
+    };
+    ($name:ident, [], []) => {};
+    ($name:ident, [fixture], [$($must:ident,)*]) => {
+        #[cfg(not(test))]
+        compile_error!("only a test fixture may opt out of codec floor coverage");
+    };
+}
+
 #[macro_export]
 macro_rules! message {
     (
+        $(@$fixture:ident)?
         $(#[$attr:meta])*
         $vis:vis struct $name:ident {
             $(
@@ -178,7 +201,14 @@ macro_rules! message {
             }
         }
 
-        impl $crate::codec::Message for $name {}
+        impl $crate::codec::Message for $name {
+            #[cfg(test)]
+            const FIELDS: &'static [$crate::codec::FieldDescriptor] = &[
+                $(($num, stringify!($field), $crate::__codec_must!($($must)?)),)*
+            ];
+        }
+
+        $crate::__codec_floor_test!($name, [$($fixture)?], [$($($must,)?) *]);
 
         impl $crate::held::HeldBytes for $name {
             fn heap_bytes(&self) -> usize {

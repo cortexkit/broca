@@ -28,9 +28,11 @@ fn known_features_prints_the_sorted_table_and_nothing_else() {
     let expected: String = expected.iter().map(|name| format!("{name}\n")).collect();
     assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
     // Also compare with a literal list: deriving both the probe output and the expectation
-    // from `KNOWN_FEATURES` alone would let an unintended table change pass unnoticed. The
-    // session store is the one storage format this build reads.
-    assert_eq!(expected, "session-storage/v1\ntool-routes/v1\n");
+    // from `KNOWN_FEATURES` alone would let an unintended table change pass unnoticed.
+    assert_eq!(
+        expected,
+        "record-fields/v1\nsession-storage/v1\ntool-routes/v1\n"
+    );
     assert!(output.stderr.is_empty(), "{:?}", output.stderr);
     assert!(
         !data_home.exists(),

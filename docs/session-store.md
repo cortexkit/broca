@@ -53,8 +53,11 @@ New kinds and fields follow two rules:
   whose absence would make a reader misread the record carries the must-understand mark, and an
   older reader refuses the record.
 
-Either kind of change ships in a reader release first, and a writer only in a later release, so a
-rollback to the previous release can still read every log.
+A new record kind or must-understand field takes the next `record-fields/vN` floor name. Update
+the session-store codec's coverage table in the same change, and add the name to `KNOWN_FEATURES`
+in a reader release at least one release before any build writes the new kind or field. The writer
+must raise that name in the state root's `feature-floor` before writing, so release placement
+refuses builds that cannot read those records.
 
 ## Encryption
 

@@ -50,6 +50,7 @@ message! {
 
 // `Sample` as a later build might write it: two fields added, one of them must-understand.
 message! {
+    @fixture
     #[derive(Debug, Clone, PartialEq)]
     pub struct SampleNext {
         1 req count: u64,

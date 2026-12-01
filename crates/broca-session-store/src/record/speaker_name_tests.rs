@@ -486,6 +486,7 @@ fn nested_named_speakers_carry_their_own_flag() {
 }
 
 crate::message! {
+    @fixture
     /// `Steer` as builds before speaker names declared it.
     #[derive(Debug, Clone, PartialEq)]
     pub struct SteerBeforeNames {
@@ -616,6 +617,7 @@ fn kept_notices_round_trip_beside_a_must_understand_field() {
 }
 
 crate::message! {
+    @fixture
     /// `Steer` as builds before kept notices declared it.
     #[derive(Debug, Clone, PartialEq)]
     pub struct SteerBeforeKept {

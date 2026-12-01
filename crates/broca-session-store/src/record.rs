@@ -1987,6 +1987,9 @@ macro_rules! variant_type {
 
 /// Declares the record enum, its kind numbers and streams, and dispatch between them, so a
 /// record kind can't exist without a number and a stream.
+/// Give a new kind the next `record-fields/vN` in `codec/floor_tests.rs`. Add the name to
+/// `KNOWN_FEATURES` at least one release before any writer uses the kind, so rollback can reach
+/// a reader that understands it.
 macro_rules! records {
     (
         transcript { $( $tnum:literal $tvar:ident $($tbox:ident)? ),* $(,)? }
@@ -2003,6 +2006,12 @@ macro_rules! records {
         const _: () = assert!(crate::codec::ascending(&[$($tnum,)* $($lnum,)*]));
 
         impl Record {
+            #[cfg(test)]
+            pub(crate) const KINDS: &'static [(u32, &'static str)] = &[
+                $(($tnum, stringify!($tvar)),)*
+                $(($lnum, stringify!($lvar)),)*
+            ];
+
             /// The record's kind number, as stored in its frame header.
             pub fn kind(&self) -> u32 {
                 match self {

@@ -40,6 +40,8 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+#[cfg(test)]
+pub(crate) mod floor_tests;
 mod macros;
 #[cfg(test)]
 mod tests;
@@ -161,8 +163,16 @@ pub trait Value: Sized {
     }
 }
 
+#[cfg(test)]
+#[doc(hidden)]
+pub type FieldDescriptor = (u32, &'static str, bool);
+
 /// A message: the top-level unit a record body or a nested field is made of.
 pub trait Message: Value {
+    #[cfg(test)]
+    #[doc(hidden)]
+    const FIELDS: &'static [FieldDescriptor] = &[];
+
     fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
         self.write(&mut out);

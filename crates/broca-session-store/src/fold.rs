@@ -50,6 +50,7 @@ pub struct FieldSpec {
 /// where the number and cardinality mean what they mean in the codec's `message!`: `req` holds
 /// `Type`, `opt` an `Option<Type>`, `rep` a `Vec<Type>`. As on records, `[must]` makes an older
 /// reader refuse a present field it does not understand instead of dropping it.
+/// A new `[must]` field follows the same feature-floor rule as one in `message!`.
 ///
 /// A `runtime { ... }` block after the struct declares fields the fold keeps only in memory, each
 /// written as `name: Type => { owner, reset, bound },` without a number. A checkpoint never
@@ -150,7 +151,14 @@ macro_rules! state {
             }
         }
 
-        impl $crate::codec::Message for $name {}
+        impl $crate::codec::Message for $name {
+            #[cfg(test)]
+            const FIELDS: &'static [$crate::codec::FieldDescriptor] = &[
+                $(($num, stringify!($field), $crate::__codec_must!($($must)?)),)*
+            ];
+        }
+
+        $crate::__codec_floor_test!($name, [], [$($($must,)?) *]);
 
         impl $crate::held::HeldBytes for $name {
             fn heap_bytes(&self) -> usize {

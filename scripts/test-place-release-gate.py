@@ -1028,6 +1028,20 @@ else:
         self.assert_refused(result, "feature-floor")
         self.assertIn("'--known-features' exited 1", result.stderr)
 
+    def test_record_field_floor_requires_a_reader_that_knows_it(self) -> None:
+        self.deploy(signed="adhoc,runtime")
+        self.floor.write_text("record-fields/v1\nsession-storage/v1\n")
+        stub_binary(self.staged, features=["session-storage/v1", "tool-routes/v1"])
+        refused = self.place()
+        self.assert_refused(refused, "feature-floor")
+        self.assertIn("does not know: record-fields/v1", refused.stderr)
+
+        stub_binary(self.staged, signed="adhoc,runtime", features=[
+            "record-fields/v1", "session-storage/v1", "tool-routes/v1"])
+        placed = self.place()
+        self.assertEqual(placed.returncode, 0, placed.stdout + placed.stderr)
+        self.assertIn("floor     record-fields/v1, session-storage/v1 -- covered", placed.stdout)
+
     def test_an_unreadable_floor_is_not_an_empty_one(self) -> None:
         if os.geteuid() == 0:
             self.skipTest("root reads a mode-000 file")

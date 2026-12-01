@@ -34,9 +34,17 @@ pub const SESSION_STORAGE_FEATURE: &str = "session-storage/v1";
 /// Sessions with a frozen tool-routing plan, whose setup part is must-understand.
 pub const TOOL_ROUTES_FEATURE: &str = "tool-routes/v1";
 
+/// State roots that may contain any of the must-understand fields and record kinds covered by
+/// the first session-store codec floor. This reader release knows the name but does not raise it.
+pub const RECORD_FIELDS_FEATURE_V1: &str = "record-fields/v1";
+
 /// Every feature name this build knows, which `ck-broca --known-features` prints for release
 /// placement to check against the floor.
-pub const KNOWN_FEATURES: &[&str] = &[SESSION_STORAGE_FEATURE, TOOL_ROUTES_FEATURE];
+pub const KNOWN_FEATURES: &[&str] = &[
+    RECORD_FIELDS_FEATURE_V1,
+    SESSION_STORAGE_FEATURE,
+    TOOL_ROUTES_FEATURE,
+];
 
 /// Serializes raises within this process, so two raises at once cannot each read the old floor
 /// and have one rename drop the other's name.

@@ -1,0 +1,214 @@
+//! Floor coverage for session data that an older decoder cannot read. Keep these assignments
+//! separate from the codec declarations so adding a field or kind requires a floor decision.
+
+use super::{FieldDescriptor, Message, Raw, Value};
+use crate::fold::operations::{Operations, Pending, PendingInput, Plan};
+use crate::head::Head;
+use crate::record::{self, PartKind, Record};
+use broca_records::floor::{KNOWN_FEATURES, RECORD_FIELDS_FEATURE_V1 as V1, TOOL_ROUTES_FEATURE};
+use std::any::TypeId;
+use std::collections::BTreeSet;
+
+type FloorRow = (u32, &'static str, &'static str);
+
+struct MessageCoverage {
+    type_id: TypeId,
+    name: &'static str,
+    declared: &'static [FieldDescriptor],
+    fields: &'static [FloorRow],
+}
+
+const fn message<T: Message + 'static>(fields: &'static [FloorRow]) -> MessageCoverage {
+    MessageCoverage {
+        type_id: TypeId::of::<T>(),
+        name: T::NAME,
+        declared: T::FIELDS,
+        fields,
+    }
+}
+
+const MESSAGES: &[MessageCoverage] = &[
+    message::<record::Input>(&[(9, "pruned", V1), (10, "media", V1)]),
+    message::<record::Assistant>(&[(10, "pruned", V1)]),
+    message::<record::ToolReply>(&[(6, "media", V1)]),
+    message::<record::ResultAppend>(&[(6, "send_id", V1), (7, "ride", V1)]),
+    message::<record::RideEnvelope>(&[(5, "speaks_for", V1), (6, "named_speaker", V1)]),
+    message::<record::RideNotice>(&[(6, "speaks_for", V1), (7, "named_speaker", V1)]),
+    message::<record::EntryFacts>(&[(24, "named_speaker", V1), (26, "kept_notice", V1)]),
+    message::<record::RunStart>(&[
+        (28, "imported_ids", V1),
+        (29, "message_marks", V1),
+        (30, "named_speaker", V1),
+        (31, "kept_notice", V1),
+        (32, "render_identity", V1),
+    ]),
+    message::<record::StepEnd>(&[(15, "by_model", V1)]),
+    message::<record::View>(&[
+        (4, "built_through", V1),
+        (5, "new_signed", V1),
+        (6, "applied_by", V1),
+    ]),
+    message::<record::QueuedSend>(&[
+        (10, "media", V1),
+        (11, "message_marks", V1),
+        (12, "named_speaker", V1),
+        (13, "kept_notice", V1),
+    ]),
+    message::<record::SessionRefresh>(&[(9, "system_note", V1)]),
+    message::<record::RefreshApplied>(&[(6, "reason", V1)]),
+    message::<record::PlanNote>(&[(4, "tool", V1), (5, "tool_dispatch", V1)]),
+    message::<record::PlanNotes>(&[(6, "blocks", V1)]),
+    message::<record::Moved>(&[(3, "source_lineage", V1)]),
+    message::<record::Steer>(&[
+        (5, "media", V1),
+        (6, "message_marks", V1),
+        (7, "named_speaker", V1),
+        (8, "kept_notice", V1),
+    ]),
+    message::<record::StepRefused>(&[(9, "by_model", V1)]),
+    message::<record::TranscriptReverted>(&[(6, "tag_high", V1)]),
+    message::<Head>(&[(19, "cipher", V1)]),
+    message::<PendingInput>(&[
+        (9, "media", V1),
+        (10, "message_marks", V1),
+        (11, "named_speaker", V1),
+        (13, "kept_notice", V1),
+    ]),
+    message::<Pending>(&[
+        (6, "message_marks", V1),
+        (7, "named_speaker", V1),
+        (11, "kept_notice", V1),
+    ]),
+    message::<Operations>(&[
+        (27, "source_lineage", V1),
+        (33, "retention_policy", V1),
+        (34, "released_at_ms", V1),
+    ]),
+    message::<Plan>(&[(13, "notes", V1)]),
+];
+
+const KINDS: &[FloorRow] = &[
+    // Transcript
+    (1, "Input", V1),
+    (2, "Assistant", V1),
+    (3, "ToolReply", V1),
+    (4, "ResultAppend", V1),
+    (5, "SetupStub", V1),
+    (6, "Compaction", V1),
+    (7, "Marker", V1),
+    (8, "EntryFacts", V1),
+    (9, "TurnFacts", V1),
+    // Ledger
+    (64, "RunStart", V1),
+    (65, "RunEnd", V1),
+    (66, "StepStart", V1),
+    (67, "StepEnd", V1),
+    (68, "Attempt", V1),
+    (69, "BatchStart", V1),
+    (70, "BatchEnd", V1),
+    (71, "ToolIntent", V1),
+    (72, "ToolOutcome", V1),
+    (73, "QueuedSend", V1),
+    (74, "SessionRefresh", V1),
+    (75, "StructuredResult", V1),
+    (76, "Event", V1),
+    (77, "Pause", V1),
+    (78, "ToolHeld", V1),
+    (79, "BudgetFire", V1),
+    (80, "Steer", V1),
+    (81, "Delivery", V1),
+    (82, "CancelRequest", V1),
+    (83, "Retraction", V1),
+    (84, "SendEnded", V1),
+    (85, "DeliveryOrdered", V1),
+    (86, "View", V1),
+    (87, "ViewApplied", V1),
+    (88, "WriterOpened", V1),
+    (89, "ChangeIntent", V1),
+    (90, "ChangeAborted", V1),
+    (91, "TranscriptReverted", V1),
+    (92, "RecoveryCut", V1),
+    (93, "Resumed", V1),
+    (94, "CeilingDecided", V1),
+    (95, "OutputCapLowered", V1),
+    (96, "StructuredDowngraded", V1),
+    (97, "Warmed", V1),
+    (98, "ConfigRefrozen", V1),
+    (99, "AuthRefrozen", V1),
+    (100, "StepRefused", V1),
+    (101, "Billed", V1),
+    (102, "RefreshPolicy", V1),
+    (103, "PrefixFlush", V1),
+    (104, "RefreshApplied", V1),
+    (105, "CompactionEnrolled", V1),
+    (106, "Moved", V1),
+    (107, "Fork", V1),
+    (108, "Retention", V1),
+    (109, "PlanNotes", V1),
+];
+
+// The existing tool-routes floor covers the routed plan variant, not the record kinds or setup
+// fields that can also carry ordinary plans. Publication checks it in `session/store_features.rs`.
+const ROUTED_SETUP_KIND: (u64, PartKind, &str) = (9, PartKind::RoutedPlan, TOOL_ROUTES_FEATURE);
+
+fn numbered_names(rows: &[FloorRow]) -> impl Iterator<Item = (u32, &'static str)> + '_ {
+    rows.iter().map(|&(number, name, _)| (number, name))
+}
+
+fn must_fields(fields: &[FieldDescriptor]) -> impl Iterator<Item = (u32, &'static str)> + '_ {
+    fields
+        .iter()
+        .filter_map(|&(number, name, must)| must.then_some((number, name)))
+}
+
+pub(crate) fn check_message<T: Message + 'static>() {
+    let rows = MESSAGES
+        .iter()
+        .find(|message| message.type_id == TypeId::of::<T>())
+        .map_or(&[][..], |message| message.fields);
+    assert_eq!(
+        must_fields(T::FIELDS).collect::<Vec<_>>(),
+        numbered_names(rows).collect::<Vec<_>>(),
+        "{}: update the must-understand feature-floor coverage table",
+        T::NAME,
+    );
+}
+
+fn check_floor(floor: &str) {
+    assert!(
+        KNOWN_FEATURES.contains(&floor),
+        "codec coverage names an unknown floor: {floor}",
+    );
+}
+
+#[test]
+fn codec_floor_coverage() {
+    assert_eq!(
+        Record::KINDS,
+        numbered_names(KINDS).collect::<Vec<_>>(),
+        "update the record kind feature-floor coverage table",
+    );
+    for &(_, _, floor) in KINDS {
+        check_floor(floor);
+    }
+
+    // Per-message tests catch missing rows. Check the reverse here as well: removing a
+    // declaration's last [must] field would remove its generated test.
+    let mut types = BTreeSet::new();
+    for message in MESSAGES {
+        assert!(types.insert(message.type_id), "duplicate {}", message.name);
+        let declared = must_fields(message.declared).collect::<Vec<_>>();
+        for &(number, name, floor) in message.fields {
+            assert!(
+                declared.contains(&(number, name)),
+                "{}: stale feature-floor row for {number} {name}",
+                message.name,
+            );
+            check_floor(floor);
+        }
+    }
+
+    let (number, variant, floor) = ROUTED_SETUP_KIND;
+    assert_eq!(PartKind::read(Raw::Varint(number)).unwrap(), variant);
+    check_floor(floor);
+}
