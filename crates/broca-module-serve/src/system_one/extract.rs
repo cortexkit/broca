@@ -310,7 +310,23 @@ impl Extractor {
         tool: Option<&mut ToolCall<'_>>,
     ) -> Result<Box<RawValue>, Refusal> {
         let service = &self.service;
-        let snapshot = self.snapshot(&request.batch_id).await?;
+        let mut snapshot = self.snapshot(&request.batch_id).await?;
+        if snapshot
+            .as_ref()
+            .is_some_and(|stored| stored.running && stored.scope.as_ref() == Some(scope))
+        {
+            // A live hold still refuses before request preparation. If startup left a dead
+            // owner's claim behind, refresh the snapshot so preparation can use its outcomes.
+            let (store, role, id, owner) = (
+                service.store.clone(),
+                service.role.clone(),
+                request.batch_id.clone(),
+                service.owner.clone(),
+            );
+            if blocking(move || store.recover_foreign_claim(&role, &id, &owner)).await? {
+                snapshot = self.snapshot(&request.batch_id).await?;
+            }
+        }
         let row = if let Some(stored) = &snapshot {
             if stored.scope.as_ref() != Some(scope) {
                 return Err(scope_mismatch());

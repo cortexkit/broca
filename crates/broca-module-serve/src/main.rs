@@ -935,7 +935,7 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
         }
         if held > 0 {
             tracing::warn!(target: "system_one", held,
-                "batches stay claimed by an owner that still holds its lock; a re-send of each is refused as in progress until that owner is gone");
+                "batches stay claimed while the previous owner holds its lock; the first re-send of each after that owner exits recovers the batch");
         }
         startup.finished("classifier_batch_recovery");
         service

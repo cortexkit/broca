@@ -263,10 +263,6 @@ fn startup_releases_batches_a_crashed_process_left_running() {
         .unwrap();
     drop(store);
     let store = SystemOneStore::open(&path).unwrap();
-    assert_eq!(
-        store.claim(&claim("b", "d1", None, "p2", 3)).unwrap(),
-        Claimed::InProgress
-    );
     assert_eq!(store.release_abandoned().unwrap(), 1);
     let record = resumed(store.claim(&claim("b", "d1", None, "p2", 4)).unwrap());
     assert_eq!(

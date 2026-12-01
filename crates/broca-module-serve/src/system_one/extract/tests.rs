@@ -49,6 +49,10 @@ struct Rig {
 
 impl Rig {
     async fn new() -> Self {
+        Self::with_store(SystemOneStore::open_in_memory().unwrap()).await
+    }
+
+    async fn with_store(store: SystemOneStore) -> Self {
         let cloudflare = Arc::new(Cloudflare::default());
         let base = workers_ai_tests::start(cloudflare.clone()).await;
         let config = Config::default();
@@ -67,7 +71,7 @@ impl Rig {
         )]))));
         let export = Arc::new(SqliteStore::open_in_memory().unwrap());
         let service = SystemOne::new(
-            Arc::new(SystemOneStore::open_in_memory().unwrap()),
+            Arc::new(store),
             "extractor-test",
             rows.clone(),
             vec![],
@@ -631,6 +635,64 @@ async fn batch_level_refusal_writes_no_batch_and_a_resend_can_be_admitted() {
         json!({})
     );
     assert_eq!(rig.cloudflare.calls(state), 2);
+}
+
+#[tokio::test]
+async fn extract_resend_recovers_a_batch_held_past_startup() {
+    let path = broca_test_support::scratch_root()
+        .join(format!("extract-owner-resend-{}.db", std::process::id()));
+    let previous = SystemOneStore::open(&path).unwrap();
+    let rig = Rig::with_store(SystemOneStore::open(&path).unwrap()).await;
+    let service = &rig.extractor().service;
+    let state = "waiting for the previous owner";
+    let params = json!({
+        "batch_id": "owner-resend", "model": CLAIRIC, "fields": {"total": {"type": "number"}},
+        "items": [{"state": state}]
+    })
+    .to_string();
+    let request = request::parse_request(&params).unwrap();
+    let identity = serde_json::to_string(&BatchIdentity::of(&request).unwrap()).unwrap();
+    assert_eq!(
+        previous
+            .claim(&BatchClaim {
+                role: STORE_ROLE,
+                batch_id: &request.batch_id,
+                model: CLAIRIC,
+                identity: &identity,
+                body_digest: &classify::sha256_hex(&identity),
+                frozen_row: &RATE.to_string(),
+                scope: &rig.scope,
+                ceiling_nanos: None,
+                owner: "previous-extractor",
+                now_ms: (service.clock)(),
+            })
+            .unwrap(),
+        Claimed::Fresh
+    );
+    assert_eq!(
+        service
+            .store
+            .release_abandoned_within(std::time::Duration::ZERO)
+            .unwrap(),
+        (0, 1)
+    );
+    assert_eq!(
+        rig.run(&params).await.unwrap_err().code,
+        errors::BATCH_IN_PROGRESS
+    );
+    assert_eq!(rig.cloudflare.calls(state), 0);
+    drop(previous);
+
+    rig.script_ok(state, r#"{"total":{"type":"number","value":2}}"#, "");
+    let recovered = rig.run(&params).await.expect("recover the unheld batch");
+    let reply: ExtractReply = serde_json::from_str(recovered.get()).unwrap();
+    assert!(reply.items[0].answers.is_some());
+    assert_eq!(rig.run(&params).await.unwrap().get(), recovered.get());
+    assert_eq!(rig.cloudflare.calls(state), 1);
+    assert_eq!(
+        rig.export.read_export_page(None, 100).unwrap().facts.len(),
+        1
+    );
 }
 
 #[tokio::test]

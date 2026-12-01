@@ -136,7 +136,7 @@ pub enum Claimed {
     /// The same body was recorded before: it is now running under this call, and its ceiling
     /// is tightened to this call's when that is lower. Nothing else changed.
     Resumed(BatchRecord),
-    /// Another process holds the batch. Nothing was written.
+    /// The batch is still held; this call did not take it or change its contents.
     InProgress,
     /// The id names a batch with a different body. Nothing was written; the recorded identity
     /// is returned so the caller can name the first field that differs.
@@ -419,7 +419,7 @@ impl SystemOneStore {
     /// so at start every owner still holding its batch-owner lock is a previous process on its
     /// way out. A killed process closes its files one by one and can let go of the state-root
     /// lock before its batch-owner lock: a release run in that gap alone would leave its
-    /// batches claimed until the next start. An owner without a marker
+    /// batches claimed until a later re-send. An owner without a marker
     /// can't be proven dead or alive and isn't waited for. Answers the batches released and
     /// those still claimed by an owner whose lock was held when `wait` ran out.
     pub fn release_abandoned_within(&self, wait: std::time::Duration) -> Result<(usize, usize)> {
@@ -518,9 +518,25 @@ impl SystemOneStore {
         Ok((released, held))
     }
 
-    /// Hold a batch for one call. See [`Claimed`] for the outcomes; only `Fresh` and `Resumed`
-    /// write, and each in one transaction, so the tightened ceiling is durable before the call
-    /// sends anything. A fresh batch's retention runs from the claim's `now_ms`.
+    /// Run one abandoned-owner recovery pass if this batch is still held by another owner.
+    /// Returns whether the pass ran, not whether it released the batch: a held or missing
+    /// marker is not proof of death. Callers must re-read or re-claim the batch to tell.
+    pub fn recover_foreign_claim(&self, role: &str, batch_id: &str, owner: &str) -> Result<bool> {
+        let foreign: bool = self.lock().query_row(
+            "SELECT EXISTS(SELECT 1 FROM batch WHERE role=?1 AND batch_id=?2
+                           AND state='running' AND owner<>?3)",
+            rusqlite::params![role, batch_id, owner],
+            |row| row.get(0),
+        )?;
+        if foreign {
+            self.release_abandoned()?;
+        }
+        Ok(foreign)
+    }
+
+    /// Hold a batch for one call. A claim can recover a batch left running by a dead owner.
+    /// `Fresh` and `Resumed` reserve the batch in one transaction, so the tightened ceiling
+    /// is durable before the call sends anything. A fresh batch's retention runs from `now_ms`.
     pub fn claim(&self, claim: &BatchClaim<'_>) -> Result<Claimed> {
         self.claim_admitted_at(claim, claim.now_ms)
     }
@@ -551,12 +567,30 @@ impl SystemOneStore {
         routed: bool,
     ) -> Result<Claimed> {
         self.hold_owner_lifetime(claim.owner)?;
+        if let Some(claimed) = self.claim_once(claim, admitted_at_ms, routed)? {
+            return Ok(claimed);
+        }
+        // Startup can finish while a previous launch still holds its marker. Try recovery
+        // outside the completed claim transaction, then re-check the batch once.
+        self.recover_foreign_claim(claim.role, claim.batch_id, claim.owner)?;
+        Ok(self
+            .claim_once(claim, admitted_at_ms, routed)?
+            .unwrap_or(Claimed::InProgress))
+    }
+
+    /// A matching batch held by another owner returns `None` so the caller can try recovery.
+    fn claim_once(
+        &self,
+        claim: &BatchClaim<'_>,
+        admitted_at_ms: i64,
+        routed: bool,
+    ) -> Result<Option<Claimed>> {
         let mut conn = self.lock();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let existing = tx
             .query_row(
                 "SELECT model, identity, body_digest, frozen_row, ceiling_nanos, spent_nanos,
-                        state, admitted_at_ms, scope_json, routing_choice IS NOT NULL
+                        state, admitted_at_ms, scope_json, routing_choice IS NOT NULL, owner
                    FROM batch WHERE role = ?1 AND batch_id = ?2",
                 rusqlite::params![claim.role, claim.batch_id],
                 |row| {
@@ -571,6 +605,7 @@ impl SystemOneStore {
                         row.get::<_, i64>(7)?,
                         row.get::<_, Option<String>>(8)?,
                         row.get::<_, bool>(9)?,
+                        row.get::<_, Option<String>>(10)?,
                     ))
                 },
             )
@@ -588,6 +623,7 @@ impl SystemOneStore {
             admitted,
             scope,
             was_routed,
+            owner,
         )) = existing
         else {
             tx.execute(
@@ -613,23 +649,27 @@ impl SystemOneStore {
                 ],
             )?;
             tx.commit()?;
-            return Ok(Claimed::Fresh);
+            return Ok(Some(Claimed::Fresh));
         };
         if was_routed && claim.now_ms.saturating_sub(admitted) >= RETENTION_MS {
-            return Ok(Claimed::Expired);
+            return Ok(Some(Claimed::Expired));
         }
         // Legacy unscoped rows are refused too; adopting them would silently assign old work
         // to a new caller. Retention eventually removes them under the ordinary batch rules.
         if scope.as_deref() != Some(scope_json.as_str()) {
-            return Ok(Claimed::ScopeMismatch);
+            return Ok(Some(Claimed::ScopeMismatch));
         }
         if digest != claim.body_digest {
-            return Ok(Claimed::Reuse {
+            return Ok(Some(Claimed::Reuse {
                 recorded_identity: identity,
-            });
+            }));
         }
         if state == "running" {
-            return Ok(Claimed::InProgress);
+            return if owner.as_deref().is_some_and(|owner| owner != claim.owner) {
+                Ok(None)
+            } else {
+                Ok(Some(Claimed::InProgress))
+            };
         }
         // A caller can tighten the ceiling and never loosen it: the recorded ceiling after
         // this call is the lower of the two.
@@ -652,7 +692,7 @@ impl SystemOneStore {
         )?;
         let outcomes = read_outcomes(&tx, claim.role, claim.batch_id)?;
         tx.commit()?;
-        Ok(Claimed::Resumed(BatchRecord {
+        Ok(Some(Claimed::Resumed(BatchRecord {
             model,
             identity,
             frozen_row,
@@ -660,7 +700,7 @@ impl SystemOneStore {
             spent_nanos: to_u64(Some(spent)).unwrap_or(0),
             admitted_at_ms: admitted,
             outcomes,
-        }))
+        })))
     }
 
     /// Record one item's outcome and add `spend_nanos` to the batch's recorded spend, in one
@@ -1217,6 +1257,134 @@ mod owner_lifetime_tests {
             owner,
             now_ms: 1,
         }
+    }
+
+    fn resend_fixture(name: &str) -> (SystemOneStore, SystemOneStore, BatchScope) {
+        let root = broca_test_support::scratch_root()
+            .join(format!("owner-resend-{name}-{}", std::process::id()));
+        broca_owner_only::create_dir_all(&root).unwrap();
+        let path = root.join("system-one.db");
+        let scope = BatchScope::Run {
+            agent_id: "agent".into(),
+            run_id: "run".into(),
+        };
+        (
+            SystemOneStore::open(&path).unwrap(),
+            SystemOneStore::open(&path).unwrap(),
+            scope,
+        )
+    }
+
+    fn expect_resume(claimed: Claimed) -> BatchRecord {
+        match claimed {
+            Claimed::Resumed(record) => record,
+            other => panic!("expected a resumed batch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resend_recovers_a_batch_held_past_startup() {
+        let (previous, current, scope) = resend_fixture("past-startup");
+        let mut original = claim_for("previous", &scope);
+        original.ceiling_nanos = Some(10);
+        assert_eq!(previous.claim(&original).unwrap(), Claimed::Fresh);
+        let answer = StoredOutcome {
+            index: 0,
+            outcome: Outcome::Answered("{}".into()),
+            input_tokens: Some(7),
+            output_tokens: None,
+        };
+        assert!(previous
+            .record(
+                original.role,
+                original.batch_id,
+                original.owner,
+                &answer,
+                3,
+                2
+            )
+            .unwrap());
+        assert_eq!(
+            current.release_abandoned_within(Duration::ZERO).unwrap(),
+            (0, 1)
+        );
+        drop(previous);
+
+        let mut resend = claim_for("current", &scope);
+        resend.ceiling_nanos = Some(8);
+        resend.now_ms = 3;
+        let record = expect_resume(current.claim(&resend).unwrap());
+        assert_eq!(record.outcomes, vec![answer]);
+        assert_eq!(record.spent_nanos, 3);
+        assert_eq!(record.ceiling_nanos, Some(8));
+        assert_eq!(record.admitted_at_ms, original.now_ms);
+    }
+
+    #[test]
+    fn resend_keeps_a_live_owners_claim_until_its_lock_is_released() {
+        let (previous, current, scope) = resend_fixture("live");
+        let original = claim_for("previous", &scope);
+        assert_eq!(previous.claim(&original).unwrap(), Claimed::Fresh);
+        let before = current.lookup(original.role, original.batch_id).unwrap();
+        let mut resend = claim_for("current", &scope);
+        resend.ceiling_nanos = Some(0);
+        assert_eq!(current.claim(&resend).unwrap(), Claimed::InProgress);
+        assert_eq!(
+            current.lookup(original.role, original.batch_id).unwrap(),
+            before
+        );
+        assert!(previous.owner_path(original.owner).unwrap().exists());
+        drop(previous);
+
+        expect_resume(current.claim(&resend).unwrap());
+    }
+
+    #[test]
+    fn resend_keeps_an_unproven_claim_until_its_marker_is_restored() {
+        let (previous, current, scope) = resend_fixture("missing-marker");
+        let original = claim_for("previous", &scope);
+        assert_eq!(previous.claim(&original).unwrap(), Claimed::Fresh);
+        let marker = previous.owner_path(original.owner).unwrap();
+        let hidden = marker.with_extension("hidden");
+        drop(previous);
+        std::fs::rename(&marker, &hidden).unwrap();
+
+        let before = current.lookup(original.role, original.batch_id).unwrap();
+        let mut resend = claim_for("current", &scope);
+        resend.ceiling_nanos = Some(0);
+        assert_eq!(current.claim(&resend).unwrap(), Claimed::InProgress);
+        assert_eq!(
+            current.lookup(original.role, original.batch_id).unwrap(),
+            before
+        );
+        assert!(!marker.exists());
+        std::fs::rename(hidden, marker).unwrap();
+
+        expect_resume(current.claim(&resend).unwrap());
+    }
+
+    #[test]
+    fn routed_resend_recovers_a_batch_held_past_startup() {
+        let (previous, current, scope) = resend_fixture("routed");
+        let original = claim_for("previous", &scope);
+        assert_eq!(previous.claim_routed(&original, 0).unwrap(), Claimed::Fresh);
+        let routing = previous
+            .routing(original.role, original.batch_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            current.release_abandoned_within(Duration::ZERO).unwrap(),
+            (0, 1)
+        );
+        drop(previous);
+
+        let resend = claim_for("current", &scope);
+        let record = expect_resume(current.claim_routed(&resend, 1).unwrap());
+        assert_eq!(record.admitted_at_ms, 0);
+        assert_eq!(
+            current.routing(original.role, original.batch_id).unwrap(),
+            Some(routing)
+        );
     }
 
     #[test]
