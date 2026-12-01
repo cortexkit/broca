@@ -577,3 +577,9 @@ mod corrections;
 
 #[path = "plan_notes/canonical_floor.rs"]
 mod canonical_floor;
+
+#[path = "plan_notes/preserved_reasoning.rs"]
+mod preserved_reasoning;
+
+#[path = "plan_notes/preserved_reasoning_fact.rs"]
+mod preserved_reasoning_fact;

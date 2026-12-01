@@ -86,16 +86,18 @@ pub const ANTHROPIC_PROVIDER_ID: &str = "anthropic";
 /// compaction rewrites it, or after a later run's tool set differs from the one it was sent
 /// with. Remove those blocks only from outbound request copies, preserving the transcript and
 /// the same boundary on every later render. Both causes drop the same blocks: every signed or
-/// redacted reasoning block of a message before the later of the two boundaries.
-pub(crate) fn compaction_view(
-    family: WireFamilyId,
-    opts: &CallOptions,
-) -> std::borrow::Cow<'_, CallOptions> {
+/// redacted reasoning block of a message before the later of the two boundaries. On the
+/// Responses families those blocks hold the encrypted reasoning items, which are dropped only
+/// for a run that froze `preserved_reasoning: true` ([`reasoning_follows_floor`]).
+pub(crate) fn compaction_view<'a>(
+    frozen: &FrozenRenderConfig,
+    opts: &'a CallOptions,
+) -> std::borrow::Cow<'a, CallOptions> {
     let history = &opts.render_episodes;
     let Some(prefix_len) = history.compaction_prefix_len.max(history.signed_floor) else {
         return std::borrow::Cow::Borrowed(opts);
     };
-    if !family.thinking_is_prefix_bound() {
+    if !reasoning_follows_floor(frozen) {
         return std::borrow::Cow::Borrowed(opts);
     }
     let mut view = opts.clone();
@@ -114,6 +116,28 @@ pub(crate) fn compaction_view(
         });
     }
     std::borrow::Cow::Owned(view)
+}
+
+/// Whether a request under `frozen` leaves out the reasoning its history's floor covers. The
+/// run loop computes the floor; this says whether the renderer honours it:
+/// - a run that froze `preserved_reasoning: false` keeps all of its reasoning;
+/// - a Responses or ChatGPT run that froze `true` leaves out the encrypted reasoning items the
+///   floor covers;
+/// - every other run keeps the family's own rule, under which only Anthropic Messages binds
+///   reasoning to its prefix. So a config without the fact renders exactly as before it.
+pub(crate) fn reasoning_follows_floor(frozen: &FrozenRenderConfig) -> bool {
+    match frozen.preserved_reasoning {
+        Some(false) => false,
+        Some(true)
+            if matches!(
+                frozen.family_id,
+                WireFamilyId::OpenAiResponses | WireFamilyId::OpenAiResponsesChatgpt
+            ) =>
+        {
+            true
+        }
+        _ => frozen.family_id.thinking_is_prefix_bound(),
+    }
 }
 
 /// Whether signed thinking produced by the model `origin` may be echoed to the model `target`
@@ -697,6 +721,8 @@ pub fn resolve_frozen(
         media: None,
         refusal_fallback: None,
         ride_placement: None,
+        // Admission freezes the catalog fact; a catalog-built config states none.
+        preserved_reasoning: None,
     })
 }
 
@@ -798,6 +824,7 @@ fn frozen_from_family_defaults(
         media: None,
         refusal_fallback: None,
         ride_placement: None,
+        preserved_reasoning: None,
     }
 }
 

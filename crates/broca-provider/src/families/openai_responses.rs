@@ -293,7 +293,7 @@ pub(crate) fn with_prepared_request_body<R>(
             Some((anchor, updates)) => (Some(anchor), updates),
             None => (None, Vec::new()),
         };
-    let view = crate::families::compaction_view(frozen.family_id, prepared.as_ref());
+    let view = crate::families::compaction_view(frozen, prepared.as_ref());
     let opts = view.as_ref();
     let owned_name_map;
     let name_map = match shared_name_map {

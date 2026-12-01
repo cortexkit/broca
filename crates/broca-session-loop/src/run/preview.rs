@@ -164,18 +164,23 @@ async fn base_request<W: Writer>(
             .is_some(),
         _ => false,
     };
-    let episodes = if prospective_run.is_some()
-        && admission.render_config["family_id"] == "anthropic_messages"
-    {
+    if prospective_run.is_some() && admission.render_config["family_id"] == "anthropic_messages" {
         let config = Arc::make_mut(&mut admission.render_config);
         config["renderer_version"] = broca_provider::families::ANTHROPIC_RENDERER_VERSION.into();
         if prospective_run == Some(None) && config["reasoning"]["mode"] == "anthropic_interleaved" {
             config["reasoning"]["echo_scope"] =
                 broca_core::provider_errors::ANTHROPIC_ECHO_SCOPE.into();
         }
+    }
+    // A prospective run that will cut reasoning previews its cut; any other request renders
+    // with the history the current run renders with.
+    let episodes = if prospective_run.is_some()
+        && signed_floor::drops_reasoning(&admission.render_config)
+    {
         let mut history = RenderHistory::from(render_episodes(writer, parts)?);
         history.signed_floor =
-            signed_floor::preview_floor(writer, parts, &admission.model, config).await?;
+            signed_floor::preview_floor(writer, parts, &admission.model, &admission.render_config)
+                .await?;
         Arc::new(history)
     } else {
         Arc::new(render_history(writer, parts, &mut ToolSetCache::default()).await?)

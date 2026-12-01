@@ -5,7 +5,10 @@ use super::{FieldDescriptor, Message, Raw, Value};
 use crate::fold::operations::{Operations, Pending, PendingInput, Plan};
 use crate::head::Head;
 use crate::record::{self, PartKind, Record};
-use broca_records::floor::{KNOWN_FEATURES, RECORD_FIELDS_FEATURE_V1 as V1, TOOL_ROUTES_FEATURE};
+use broca_records::floor::{
+    KNOWN_FEATURES, RECORD_FIELDS_FEATURE_V1 as V1, RECORD_FIELDS_FEATURE_V2 as V2,
+    TOOL_ROUTES_FEATURE,
+};
 use std::any::TypeId;
 use std::collections::BTreeSet;
 
@@ -151,6 +154,12 @@ const KINDS: &[FloorRow] = &[
 // fields that can also carry ordinary plans. Publication checks it in `session/store_features.rs`.
 const ROUTED_SETUP_KIND: (u64, PartKind, &str) = (9, PartKind::RoutedPlan, TOOL_ROUTES_FEATURE);
 
+// Members of the frozen render config (a `PartKind::RenderConfig` part, stored as JSON rather
+// than as a codec message) that change the bytes a run renders. A build that doesn't know one
+// would resume such a run differently, so each takes a floor name like a must-understand field.
+// broca-provider checks that each name is a member `FrozenRenderConfig` serializes.
+const RENDER_CONFIG_MEMBERS: &[(&str, &str)] = &[("preserved_reasoning", V2)];
+
 fn numbered_names(rows: &[FloorRow]) -> impl Iterator<Item = (u32, &'static str)> + '_ {
     rows.iter().map(|&(number, name, _)| (number, name))
 }
@@ -211,4 +220,13 @@ fn codec_floor_coverage() {
     let (number, variant, floor) = ROUTED_SETUP_KIND;
     assert_eq!(PartKind::read(Raw::Varint(number)).unwrap(), variant);
     check_floor(floor);
+
+    let mut members = BTreeSet::new();
+    for &(member, floor) in RENDER_CONFIG_MEMBERS {
+        assert!(
+            members.insert(member),
+            "duplicate render config member {member}"
+        );
+        check_floor(floor);
+    }
 }

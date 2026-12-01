@@ -686,7 +686,7 @@ fn with_request_body<R>(
     let opts = turn_system.as_ref();
     let prepared = crate::structured_output::prepare(frozen, opts);
     let opts = prepared.as_ref();
-    let view = crate::families::compaction_view(frozen.family_id, opts);
+    let view = crate::families::compaction_view(frozen, opts);
     // Templates are placed in `render_placed`, against the messages that actually render: a
     // message rendered empty (a reply holding only reasoning that can't be echoed) is left out,
     // so placing against the whole prompt first could turn into a user note a template whose

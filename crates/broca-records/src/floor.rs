@@ -39,10 +39,17 @@ pub const TOOL_ROUTES_FEATURE: &str = "tool-routes/v1";
 /// creates a session, or installs a received session.
 pub const RECORD_FIELDS_FEATURE_V1: &str = "record-fields/v1";
 
+/// State roots that may hold a run whose frozen render config states `preserved_reasoning`.
+/// The member changes the bytes that run renders, so a build that doesn't know it would
+/// resume the run differently. Builds that know this name render by the member; no build
+/// raises the floor with it yet.
+pub const RECORD_FIELDS_FEATURE_V2: &str = "record-fields/v2";
+
 /// Every feature name this build knows, which `ck-broca --known-features` prints for release
 /// placement to check against the floor.
 pub const KNOWN_FEATURES: &[&str] = &[
     RECORD_FIELDS_FEATURE_V1,
+    RECORD_FIELDS_FEATURE_V2,
     SESSION_STORAGE_FEATURE,
     TOOL_ROUTES_FEATURE,
 ];

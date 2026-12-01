@@ -73,6 +73,7 @@ mod openai_responses_chatgpt_render_golden;
 mod openai_responses_e2e;
 mod openai_responses_golden;
 mod ordinal_render_invariant;
+mod preserved_reasoning_render;
 mod provider_call_state;
 mod provider_fallback_render;
 mod provider_state_legacy;

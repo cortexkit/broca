@@ -57,7 +57,10 @@ A new record kind or must-understand field takes the next `record-fields/vN` flo
 the session-store codec's coverage table in the same change, and add the name to `KNOWN_FEATURES`
 in a reader release at least one release before any build writes the new kind or field. The writer
 must raise that name in the state root's `feature-floor` before writing, so release placement
-refuses builds that cannot read those records.
+refuses builds that cannot read those records. A frozen render config member that changes the
+bytes a run renders (such as `preserved_reasoning`) follows the same rule: it takes the next
+`record-fields/vN`, listed in the coverage table's render-config member list, because a build
+that drops the member would resume the run with different requests.
 
 When broca starts on a state root whose floor already lists `session-storage/v1`, it durably adds
 `record-fields/v1` before opening sessions. An empty root does not raise either name at startup.

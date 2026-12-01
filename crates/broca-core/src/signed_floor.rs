@@ -86,6 +86,44 @@ pub fn tool_set_digest(tools: &[Tool], frozen_render_config: &Value) -> String {
     format!("{:x}", sha2::Sha256::digest(bytes))
 }
 
+/// Whether a run under the frozen render config `config` (its JSON form) leaves out the
+/// reasoning made before the latest change to what came before it: a tool set, route, system
+/// text or earlier-message change, a full plan apply that clears delivered plan notes, a
+/// refreeze or a revert. The run loop's own cut and the compaction views' `signed_parts` both
+/// follow it. The member `preserved_reasoning` holds the catalog's fact, frozen at admission:
+/// - `false` never drops, on any family;
+/// - `true` drops on Anthropic Messages with renderer version 4 or later, OpenAI Responses and
+///   ChatGPT Responses, the families broca knows how to drop on safely;
+/// - absent (unknown) drops on Anthropic Messages with renderer version 4 or later only, which
+///   is what every run did before the fact existed.
+///
+/// A member that isn't a boolean counts as absent. The renderers decide the same thing over
+/// the typed config (`FrozenRenderConfig::drops_reasoning_before_change` in broca-provider).
+pub fn drops_reasoning_before_change(config: &Value) -> bool {
+    let family = config["family_id"].as_str();
+    let anthropic_v4 = family == Some("anthropic_messages")
+        && config["renderer_version"]
+            .as_u64()
+            .is_some_and(|version| version >= 4);
+    match config["preserved_reasoning"].as_bool() {
+        Some(false) => false,
+        Some(true) => {
+            anthropic_v4
+                || matches!(
+                    family,
+                    Some("openai_responses" | "openai_responses_chatgpt")
+                )
+        }
+        None => anthropic_v4,
+    }
+}
+
+/// The catalog's preserved-reasoning fact a run froze in `config`, the JSON form of its render
+/// config: `None` when the config states none.
+pub fn preserved_reasoning(config: &Value) -> Option<bool> {
+    config["preserved_reasoning"].as_bool()
+}
+
 /// The floor reached by folding a lineage's run starts in order, from its first run on.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SignedFloor {

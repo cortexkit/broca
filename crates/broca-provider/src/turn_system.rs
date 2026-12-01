@@ -40,7 +40,7 @@ pub fn rendering_anchors(
     opts: &CallOptions,
     end_is_legal: bool,
 ) -> std::collections::BTreeSet<u64> {
-    let view = crate::families::compaction_view(frozen.family_id, opts);
+    let view = crate::families::compaction_view(frozen, opts);
     let visible = crate::families::anthropic_messages::rendered_note_positions(frozen, &view);
     visible
         .iter()

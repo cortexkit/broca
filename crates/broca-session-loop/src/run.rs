@@ -516,13 +516,13 @@ where
     // The run numbers its messages' parts by its own computed rules, after the highest number
     // the session has shown, as its start freezes them. On the compaction contract, requests
     // show the projection's numbers instead, but the run's numbering rules are still recorded.
-    let previous_cut_run = signed_floor::new_abi(&admission.render_config)
+    let previous_cut_run = signed_floor::drops_reasoning(&admission.render_config)
         .then(|| signed_floor::Prior::of(writer))
         .flatten();
     let checkpoint = shown_high(
         writer,
         parts,
-        signed_floor::new_abi(&admission.render_config),
+        signed_floor::drops_reasoning(&admission.render_config),
     )
     .await?;
     // The enrolling run decides what the session serves about the messages placed before it,

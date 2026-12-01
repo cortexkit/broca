@@ -35,7 +35,9 @@ impl Prior {
         match self.refrozen.as_ref() {
             Some(refrozen) => refrozen
                 .get("render_config")
-                .filter(|_| refrozen["renderer_version"].as_u64() == Some(4))
+                .filter(|config| {
+                    refrozen_renderer_matches(refrozen["renderer_version"].as_u64(), config)
+                })
                 .cloned()
                 .ok_or(FloorEvidence::Damage),
             None => config_of_start(parts, &self.start),
@@ -115,13 +117,8 @@ pub(super) async fn render_history<W: Writer>(
     let refrozen = current.and_then(|run| run.refrozen_render.as_ref());
     let mut history = RenderHistory::from(
         if refrozen.map_or_else(
-            || {
-                from.is_some_and(|start| {
-                    start.renderer_version >= 4
-                        && start.model.provider_module_id.starts_with("anthropic")
-                })
-            },
-            |refrozen| new_abi(&refrozen["render_config"]),
+            || from.is_some_and(|start| start_drops_reasoning(parts, start)),
+            |refrozen| drops_reasoning(&refrozen["render_config"]),
         ) {
             render_episodes_checked(writer, parts)?
         } else {
@@ -141,8 +138,15 @@ pub(super) async fn render_history<W: Writer>(
                 .map(|episode| &episode.frozen_config)
         })
         .unwrap_or(&Value::Null);
-    if !new_abi(config) {
-        history.signed_floor = old_tool_floor(writer, parts, floors).await?;
+    if !drops_reasoning(config) {
+        // A run that froze `preserved_reasoning: false` never cuts, so its requests state no
+        // floor. Any other run that doesn't cut keeps the legacy tool-set floor it always had.
+        history.signed_floor =
+            if broca_core::signed_floor::preserved_reasoning(config) == Some(false) {
+                None
+            } else {
+                old_tool_floor(writer, parts, floors).await?
+            };
         return Ok(history);
     }
     if floors.current.is_none() {
@@ -419,7 +423,7 @@ async fn derive<W: Writer>(
     let mut owner = &anchor.start;
     let mut prior_system = system_digest(owner);
     let mut before = anchor.config(parts).map_err(|_| FloorEvidence::Damage)?;
-    if !new_abi(&before) {
+    if !drops_reasoning(&before) {
         return Ok(start);
     }
     let reverted = later
@@ -439,9 +443,9 @@ async fn derive<W: Writer>(
         match record {
             Record::RunStart(next) => {
                 let config = config_of_start(parts, next).map_err(|_| FloorEvidence::Damage)?;
-                if !new_abi(&config)
+                if !drops_reasoning(&config)
                     && !current.is_some_and(|(run, effective)| {
-                        run.run_id == next.run_id && new_abi(effective)
+                        run.run_id == next.run_id && drops_reasoning(effective)
                     })
                 {
                     return Ok(start);
@@ -463,7 +467,10 @@ async fn derive<W: Writer>(
                 digest = next_digest;
             }
             Record::ConfigRefrozen(refrozen) if refrozen.run_id == owner.run_id => {
-                if refrozen.renderer_version != 4 || !new_abi(&refrozen.render_config) {
+                if !refrozen_drops_reasoning(
+                    Some(u64::from(refrozen.renderer_version)),
+                    &refrozen.render_config,
+                ) {
                     return Ok(start);
                 }
                 let next_digest = tools_of_start(parts, owner, &refrozen.render_config)
@@ -546,6 +553,12 @@ fn changes_effort_at(history: &RenderHistory, ordinal: u64) -> bool {
 fn keeps_effort_prefix(old: &Value, config: &Value) -> bool {
     use broca_provider::{effort_change::anthropic_keeps_effort_prefix, wire::FrozenRenderConfig};
     use serde::Deserialize;
+    // Only Anthropic sends its effort in the prefix the reasoning is bound to. On the Responses
+    // families an effort change leaves earlier input alone, so it never moves the cut; a
+    // change of family is a route change instead.
+    if config["family_id"] != "anthropic_messages" {
+        return true;
+    }
     let Ok(before) = FrozenRenderConfig::deserialize(old) else {
         return false;
     };
@@ -588,11 +601,46 @@ fn tools_of_start(
     Ok(broca_core::signed_floor::tool_set_digest(&tools, config))
 }
 
-pub(super) fn new_abi(config: &Value) -> bool {
-    config["family_id"] == "anthropic_messages"
-        && config["renderer_version"]
-            .as_u64()
-            .is_some_and(|version| version >= 4)
+/// Whether a run under `config` cuts the reasoning made before the latest change, so its
+/// requests follow the cut this module computes and its attempts record it. Otherwise the
+/// legacy tool-set floor stands, which only Anthropic Messages renders.
+pub(super) fn drops_reasoning(config: &Value) -> bool {
+    broca_core::signed_floor::drops_reasoning_before_change(config)
+}
+
+/// Whether the refrozen render config `config`, recorded with renderer version `version`,
+/// renders by the renderer the cut was computed for: version 4 on Anthropic Messages, and on
+/// any other family the version the config itself names.
+fn refrozen_renderer_matches(version: Option<u64>, config: &Value) -> bool {
+    if config["family_id"] == "anthropic_messages" {
+        version == Some(4)
+    } else {
+        version.is_some() && version == config["renderer_version"].as_u64()
+    }
+}
+
+fn refrozen_drops_reasoning(version: Option<u64>, config: &Value) -> bool {
+    refrozen_renderer_matches(version, config) && drops_reasoning(config)
+}
+
+/// Whether the run `start` cuts reasoning, read from its own render config. The config is read
+/// through the shared decoded parts, as the episode list reads it, so this decodes nothing the
+/// run doesn't already hold. If it can't be read here, the start's renderer version and
+/// provider decide as they did before the decision existed, and the episode read that follows
+/// reports the failure.
+fn start_drops_reasoning(parts: &dyn Parts, start: &RunStart) -> bool {
+    let config = start
+        .setup
+        .iter()
+        .find(|part| part.kind == PartKind::RenderConfig)
+        .and_then(|part| crate::parts::shared::<Value, _>(parts, part).ok())
+        .and_then(|config| start.render_config(config).ok());
+    match config {
+        Some(config) => drops_reasoning(&config),
+        None => {
+            start.renderer_version >= 4 && start.model.provider_module_id.starts_with("anthropic")
+        }
+    }
 }
 
 pub(super) fn ready(
@@ -671,7 +719,7 @@ pub(super) async fn finish_error<W: Writer, P, T>(
 ) -> Result<Finished, LoopError> {
     let (reason, error) = match error {
         LoopError::Unsupported(UNVERIFIABLE) => (RunFinishReason::Interrupted, unverifiable()),
-        LoopError::Parts(detail) if new_abi(&admission.render_config) => {
+        LoopError::Parts(detail) if drops_reasoning(&admission.render_config) => {
             let mut error = crate::compaction::unavailable_error(&detail);
             error.provider_code = Some("historical_render_config_unavailable".into());
             (RunFinishReason::Error, error)

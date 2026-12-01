@@ -410,6 +410,16 @@ pub struct FrozenRenderConfig {
     /// the other placement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ride_placement: Option<RidePlacement>,
+    /// Whether the model binds its earlier reasoning to everything before it (the catalog's
+    /// `capability.preserved_reasoning`, frozen at admission): `true` when a change to the
+    /// system prompt, tools or an earlier message makes the provider drop or refuse the
+    /// reasoning made before it, `false` when the model keeps it. `None` means unknown and is
+    /// omitted, so every config recorded without it serializes and renders exactly as before.
+    /// It decides whether a run leaves out reasoning from before the latest change (see
+    /// [`FrozenRenderConfig::drops_reasoning_before_change`]). A build that doesn't know the
+    /// member drops it on decode and refuses the resume as `frozen_render_config_drift`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preserved_reasoning: Option<bool>,
 }
 
 /// Where a ride's text goes in a request (see [`FrozenRenderConfig::ride_placement`]). Without
@@ -444,6 +454,34 @@ pub struct RefusalFallbackConfig {
 }
 
 impl FrozenRenderConfig {
+    /// The serialized member that holds [`FrozenRenderConfig::preserved_reasoning`].
+    pub const PRESERVED_REASONING_MEMBER: &'static str = "preserved_reasoning";
+
+    /// Whether a run under this config leaves out the reasoning made before the latest change
+    /// to what came before it (a tool set, route, system text or earlier message change).
+    /// `broca_core::signed_floor::drops_reasoning_before_change` makes the same decision over
+    /// the config's JSON form, which the run loop and compaction views read:
+    /// - `preserved_reasoning: false` never drops, on any family;
+    /// - `true` drops on Anthropic Messages with renderer version 4 or later, OpenAI Responses
+    ///   and ChatGPT Responses, the families broca knows how to drop on safely;
+    /// - unknown drops on Anthropic Messages with renderer version 4 or later only, which is
+    ///   what every run did before the fact existed.
+    pub fn drops_reasoning_before_change(&self) -> bool {
+        let anthropic_v4 =
+            self.family_id == WireFamilyId::AnthropicMessages && self.renderer_version >= 4;
+        match self.preserved_reasoning {
+            Some(false) => false,
+            Some(true) => {
+                anthropic_v4
+                    || matches!(
+                        self.family_id,
+                        WireFamilyId::OpenAiResponses | WireFamilyId::OpenAiResponsesChatgpt
+                    )
+            }
+            None => anthropic_v4,
+        }
+    }
+
     /// The config one step renders with: this config, with `max_output_tokens` lowered to the
     /// step's own cap (`StepContext::max_output_tokens`) when the run loop lowered it to keep the
     /// request inside the context limit. Every renderer reads the cap from the config, so this is

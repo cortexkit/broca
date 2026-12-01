@@ -228,7 +228,7 @@ fn with_request_body<R>(
     let opts = turn_system.as_ref();
     let prepared = crate::structured_output::prepare(frozen, opts);
     let opts = prepared.as_ref();
-    let view = crate::families::compaction_view(frozen.family_id, opts);
+    let view = crate::families::compaction_view(frozen, opts);
     let opts = view.as_ref();
     let marker_policy = bedrock_marker_policy(frozen);
     let mut body = Map::new();

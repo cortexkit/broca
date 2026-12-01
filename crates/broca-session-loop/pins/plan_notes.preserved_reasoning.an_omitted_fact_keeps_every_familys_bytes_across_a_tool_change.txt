@@ -1,0 +1,95 @@
+== anthropic request count
+2
+== anthropic request 0 floor
+Some(
+    3,
+)
+== anthropic request 0 body
+"{\"max_tokens\":2048,\"messages\":[{\"content\":[{\"text\":\"Find a place\",\"type\":\"text\"}],\"role\":\"user\"},{\"content\":[{\"text\":\"one\",\"type\":\"text\"}],\"role\":\"assistant\"},{\"content\":[{\"text\":\"Find a place\",\"type\":\"text\"}],\"role\":\"user\"}],\"model\":\"claude-opus-5-5\",\"stream\":true,\"system\":[{\"text\":\"You are Claude Code, Anthropic's official CLI for Claude.\",\"type\":\"text\"}],\"thinking\":{\"budget_tokens\":1024,\"type\":\"enabled\"},\"tool_choice\":{\"type\":\"auto\"},\"tools\":[{\"description\":\"read something, skipping binary content\",\"input_schema\":{\"type\":\"object\"},\"name\":\"read\"}]}"
+== anthropic request 1 floor
+Some(
+    3,
+)
+== anthropic request 1 body
+"{\"max_tokens\":2048,\"messages\":[{\"content\":[{\"text\":\"Find a place\",\"type\":\"text\"}],\"role\":\"user\"},{\"content\":[{\"text\":\"one\",\"type\":\"text\"}],\"role\":\"assistant\"},{\"content\":[{\"text\":\"Find a place\",\"type\":\"text\"}],\"role\":\"user\"},{\"content\":[{\"signature\":\"signature-two\",\"thinking\":\"private thought\",\"type\":\"thinking\"},{\"id\":\"two\",\"input\":{},\"name\":\"read\",\"type\":\"tool_use\"}],\"role\":\"assistant\"},{\"content\":[{\"content\":\"file contents\",\"is_error\":false,\"tool_use_id\":\"two\",\"type\":\"tool_result\"}],\"role\":\"user\"}],\"model\":\"claude-opus-5-5\",\"stream\":true,\"system\":[{\"text\":\"You are Claude Code, Anthropic's official CLI for Claude.\",\"type\":\"text\"}],\"thinking\":{\"budget_tokens\":1024,\"type\":\"enabled\"},\"tool_choice\":{\"type\":\"auto\"},\"tools\":[{\"description\":\"read something, skipping binary content\",\"input_schema\":{\"type\":\"object\"},\"name\":\"read\"}]}"
+== anthropic recorded cuts
+[
+    true,
+    true,
+]
+== responses request count
+2
+== responses request 0 floor
+Some(
+    2,
+)
+== responses request 0 body
+"{\"input\":[{\"content\":\"Find a place\",\"role\":\"user\",\"type\":\"message\"},{\"content\":null,\"encrypted_content\":\"cipher:one\",\"summary\":[],\"type\":\"reasoning\"},{\"content\":\"one\",\"role\":\"assistant\",\"type\":\"message\"},{\"content\":\"Find a place\",\"role\":\"user\",\"type\":\"message\"}],\"max_output_tokens\":2048,\"model\":\"gpt-6.2\",\"stream\":true,\"tool_choice\":\"auto\",\"tools\":[{\"description\":\"read something, skipping binary content\",\"name\":\"read\",\"parameters\":{\"type\":\"object\"},\"type\":\"function\"}]}"
+== responses request 1 floor
+Some(
+    2,
+)
+== responses request 1 body
+"{\"input\":[{\"content\":\"Find a place\",\"role\":\"user\",\"type\":\"message\"},{\"content\":null,\"encrypted_content\":\"cipher:one\",\"summary\":[],\"type\":\"reasoning\"},{\"content\":\"one\",\"role\":\"assistant\",\"type\":\"message\"},{\"content\":\"Find a place\",\"role\":\"user\",\"type\":\"message\"},{\"content\":null,\"encrypted_content\":\"cipher:two\",\"summary\":[],\"type\":\"reasoning\"},{\"arguments\":\"{}\",\"call_id\":\"two\",\"name\":\"read\",\"type\":\"function_call\"},{\"call_id\":\"two\",\"output\":\"file contents\",\"type\":\"function_call_output\"}],\"max_output_tokens\":2048,\"model\":\"gpt-6.2\",\"stream\":true,\"tool_choice\":\"auto\",\"tools\":[{\"description\":\"read something, skipping binary content\",\"name\":\"read\",\"parameters\":{\"type\":\"object\"},\"type\":\"function\"}]}"
+== responses recorded cuts
+[
+    true,
+    true,
+]
+== chatgpt request count
+2
+== chatgpt request 0 floor
+Some(
+    2,
+)
+== chatgpt request 0 body
+"{\"input\":[{\"content\":\"Find a place\",\"role\":\"user\",\"type\":\"message\"},{\"content\":null,\"encrypted_content\":\"cipher:one\",\"summary\":[],\"type\":\"reasoning\"},{\"content\":\"one\",\"role\":\"assistant\",\"type\":\"message\"},{\"content\":\"Find a place\",\"role\":\"user\",\"type\":\"message\"}],\"max_output_tokens\":32000,\"model\":\"gpt-6.2\",\"store\":false,\"stream\":true,\"tool_choice\":\"auto\",\"tools\":[{\"description\":\"read something, skipping binary content\",\"name\":\"read\",\"parameters\":{\"type\":\"object\"},\"type\":\"function\"}]}"
+== chatgpt request 1 floor
+Some(
+    2,
+)
+== chatgpt request 1 body
+"{\"input\":[{\"content\":\"Find a place\",\"role\":\"user\",\"type\":\"message\"},{\"content\":null,\"encrypted_content\":\"cipher:one\",\"summary\":[],\"type\":\"reasoning\"},{\"content\":\"one\",\"role\":\"assistant\",\"type\":\"message\"},{\"content\":\"Find a place\",\"role\":\"user\",\"type\":\"message\"},{\"content\":null,\"encrypted_content\":\"cipher:two\",\"summary\":[],\"type\":\"reasoning\"},{\"arguments\":\"{}\",\"call_id\":\"two\",\"name\":\"read\",\"type\":\"function_call\"},{\"call_id\":\"two\",\"output\":\"file contents\",\"type\":\"function_call_output\"}],\"max_output_tokens\":32000,\"model\":\"gpt-6.2\",\"store\":false,\"stream\":true,\"tool_choice\":\"auto\",\"tools\":[{\"description\":\"read something, skipping binary content\",\"name\":\"read\",\"parameters\":{\"type\":\"object\"},\"type\":\"function\"}]}"
+== chatgpt recorded cuts
+[
+    true,
+    true,
+]
+== chat request count
+2
+== chat request 0 floor
+Some(
+    2,
+)
+== chat request 0 body
+"{\"max_tokens\":2048,\"messages\":[{\"content\":\"Find a place\",\"role\":\"user\"},{\"content\":\"one\",\"role\":\"assistant\"},{\"content\":\"Find a place\",\"role\":\"user\"}],\"model\":\"k3.1-pro\",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"tool_choice\":\"auto\",\"tools\":[{\"function\":{\"description\":\"read something, skipping binary content\",\"name\":\"read\",\"parameters\":{\"type\":\"object\"}},\"type\":\"function\"}]}"
+== chat request 1 floor
+Some(
+    2,
+)
+== chat request 1 body
+"{\"max_tokens\":2048,\"messages\":[{\"content\":\"Find a place\",\"role\":\"user\"},{\"content\":\"one\",\"role\":\"assistant\"},{\"content\":\"Find a place\",\"role\":\"user\"},{\"content\":null,\"role\":\"assistant\",\"tool_calls\":[{\"function\":{\"arguments\":\"{}\",\"name\":\"read\"},\"id\":\"two\",\"type\":\"function\"}]},{\"content\":\"file contents\",\"role\":\"tool\",\"tool_call_id\":\"two\"}],\"model\":\"k3.1-pro\",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"tool_choice\":\"auto\",\"tools\":[{\"function\":{\"description\":\"read something, skipping binary content\",\"name\":\"read\",\"parameters\":{\"type\":\"object\"}},\"type\":\"function\"}]}"
+== chat recorded cuts
+[
+    true,
+    true,
+]
+== gemini request count
+2
+== gemini request 0 floor
+Some(
+    2,
+)
+== gemini request 0 body
+"{\"contents\":[{\"parts\":[{\"text\":\"Find a place\"}],\"role\":\"user\"},{\"parts\":[{\"text\":\"private thought\",\"thought\":true,\"thoughtSignature\":\"signature-one\"},{\"text\":\"one\"}],\"role\":\"model\"},{\"parts\":[{\"text\":\"Find a place\"}],\"role\":\"user\"}],\"generationConfig\":{\"maxOutputTokens\":2048},\"toolConfig\":{\"functionCallingConfig\":{\"mode\":\"AUTO\"}},\"tools\":[{\"functionDeclarations\":[{\"description\":\"read something, skipping binary content\",\"name\":\"read\",\"parameters\":{\"type\":\"object\"}}]}]}"
+== gemini request 1 floor
+Some(
+    2,
+)
+== gemini request 1 body
+"{\"contents\":[{\"parts\":[{\"text\":\"Find a place\"}],\"role\":\"user\"},{\"parts\":[{\"text\":\"private thought\",\"thought\":true,\"thoughtSignature\":\"signature-one\"},{\"text\":\"one\"}],\"role\":\"model\"},{\"parts\":[{\"text\":\"Find a place\"}],\"role\":\"user\"},{\"parts\":[{\"text\":\"private thought\",\"thought\":true,\"thoughtSignature\":\"signature-two\"},{\"functionCall\":{\"args\":{},\"name\":\"read\"},\"thoughtSignature\":\"skip_thought_signature_validator\"}],\"role\":\"model\"},{\"parts\":[{\"functionResponse\":{\"name\":\"read\",\"response\":{\"result\":\"file contents\"}}}],\"role\":\"user\"}],\"generationConfig\":{\"maxOutputTokens\":2048},\"toolConfig\":{\"functionCallingConfig\":{\"mode\":\"AUTO\"}},\"tools\":[{\"functionDeclarations\":[{\"description\":\"read something, skipping binary content\",\"name\":\"read\",\"parameters\":{\"type\":\"object\"}}]}]}"
+== gemini recorded cuts
+[
+    true,
+    true,
+]

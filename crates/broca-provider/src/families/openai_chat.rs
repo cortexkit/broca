@@ -211,7 +211,7 @@ fn with_request_body<R>(
     let opts = turn_system.as_ref();
     let prepared = crate::structured_output::prepare(frozen, opts);
     let opts = prepared.as_ref();
-    let view = crate::families::compaction_view(frozen.family_id, opts);
+    let view = crate::families::compaction_view(frozen, opts);
     let opts = view.as_ref();
     let owned_name_map;
     let name_map = match shared_name_map {

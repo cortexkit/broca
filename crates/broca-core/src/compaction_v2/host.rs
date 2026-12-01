@@ -169,6 +169,7 @@ pub fn conditions_of(
     }
     let mut conditions =
         conditions::conditions(context_of(config, None).model, window, reserve, chained);
+    conditions::apply_reasoning_decision(&mut conditions.rules, config.frozen_render_config);
     if statement_seq.is_some_and(|seq| seq > 9_007_199_254_740_991) {
         return Err("compaction statement_seq exceeds the protocol integer range".into());
     }

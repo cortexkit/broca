@@ -63,6 +63,7 @@ fn frozen() -> FrozenRenderConfig {
         media: None,
         refusal_fallback: None,
         ride_placement: None,
+        preserved_reasoning: None,
     }
 }
 
