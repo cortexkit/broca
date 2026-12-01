@@ -328,6 +328,16 @@ raise SystemExit(int(os.environ.get("CI_EXIT", "0")))
         self.assertTrue(self.remote("refs/tags/v0.0.2^{}").startswith(self.sha))
         self.assert_checkout_untouched()
 
+    def test_a_sha_already_on_origin_is_watched_without_a_deploy_branch(self):
+        self.git("push", "-q", "origin", f"{self.sha}:refs/heads/train/train-0002")
+        result = self.publish()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.records()[0]["sha"], self.sha)
+        self.assertEqual(self.remote(f"refs/heads/train/deploy-{self.sha}"), "")
+        self.assertTrue(self.remote("refs/heads/master").startswith(self.sha))
+        self.assertTrue(self.remote("refs/tags/v0.0.2^{}").startswith(self.sha))
+        self.assert_checkout_untouched()
+
     def test_non_fast_forward_leaves_master_untouched_and_still_tags(self):
         sibling = self.git("commit-tree", f"{self.sha}^{{tree}}", "-p", self.base, "-m", "another seat")
         self.git("push", "-q", "origin", f"{sibling}:refs/heads/master")

@@ -54,8 +54,16 @@ if git cat-file -e "$private_root^{commit}" 2>/dev/null; then
   fi
 fi
 ref="refs/heads/train/deploy-$sha"
-echo "tag-when-green: pushing $sha to $ref"
-git push origin "$sha:$ref"
+# A branch on origin whose head is already this SHA (the train that landed it, or master) already
+# has a push run for it, and watch-ci finds that run by SHA. A deploy branch as well would run the
+# whole CI again on the same bytes; on 1 Dec 2026 repeat runs like that helped use up the
+# repository's API budget and turned three runs red.
+if git ls-remote --heads origin | awk -v sha="$sha" '$1 == sha { found = 1 } END { exit !found }'; then
+  echo "tag-when-green: $sha is already a branch head on origin; watching its CI run"
+else
+  echo "tag-when-green: pushing $sha to $ref"
+  git push origin "$sha:$ref"
+fi
 # The ref is immutable: an existing CI run for this exact SHA is also valid on retry.
 bash "$ROOT/scripts/watch-ci.sh" "$sha"
 echo "tag-when-green: CI green for $sha; attempting fast-forward of origin/master"
