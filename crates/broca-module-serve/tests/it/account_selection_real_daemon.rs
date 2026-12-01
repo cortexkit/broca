@@ -30,6 +30,8 @@ mod account_continue;
 use account_continue::{Continuations, ContinuePlan};
 #[path = "../common/broca_catalog_readiness.rs"]
 mod broca_catalog_readiness;
+#[path = "account_selection_vault_listing.rs"]
+mod vault_listing;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -357,6 +359,7 @@ impl subc_client_rs::ModuleHandler for RoutingModule {
 struct Vault {
     continuation_accounts: bool,
     requests: Mutex<Vec<(String, Value)>>,
+    held_listing: Option<vault_listing::HeldListing>,
     /// Credential ids whose scoped reads answer `not_found`.
     not_found: Mutex<HashSet<String>>,
     /// Credential ids whose scoped reads answer `needs_reauth`.
@@ -465,6 +468,9 @@ impl subc_client_rs::ModuleHandler for VaultModule {
             .push((method.clone(), params.clone()));
         let result = match method.as_str() {
             "credential.list_scoped" => {
+                if let Some(hold) = &self.held_listing {
+                    hold.hold_reply().await;
+                }
                 let mut rows = vec![
                     listed("oauth:anthropic", "acct-a"),
                     listed("oauth:anthropic:acct-b", "acct-b"),
@@ -1276,6 +1282,7 @@ impl Rig {
         let mut vault = Vault {
             continuation_accounts: Default::default(),
             requests: Mutex::new(Vec::new()),
+            held_listing: None,
             not_found: Mutex::new(HashSet::new()),
             needs_reauth: Mutex::new(HashSet::new()),
             account_ids: Mutex::new(std::collections::HashMap::from([(
@@ -1323,6 +1330,7 @@ impl Rig {
             upstream,
         };
         rig.wait_for_initial_ready().await;
+        rig.wait_for_account_listing().await;
         Some(rig)
     }
 
@@ -4162,65 +4170,7 @@ async fn context_overflow_anthropic_status_matches_golden_through_real_serve() {
 /// Regenerate only from the daemon's real reply with BROCA_UPDATE_GOLDEN=1.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn billing_exhausted_xai_status_matches_golden_through_real_serve() {
-    let rig = Rig::start()
-        .await
-        .expect("the billing-exhausted golden requires the real daemon");
-    rig.upstream
-        .billing_exhausted_xai
-        .store(true, std::sync::atomic::Ordering::SeqCst);
-    rig.vault
-        .account_ids
-        .lock()
-        .unwrap()
-        .insert("apikey:xai".into(), "acct-x".into());
-    let client = rig.client("billing-exhausted-xai").await;
-    let mut xai_spec = spec("send-billing-exhausted-xai", None);
-    xai_spec.provider = "xai";
-    xai_spec.model = "grok-4.7";
-    let run_id = match client.send(xai_spec).await.expect("send") {
-        SendOutcome::Active { run_id } | SendOutcome::Finished { run_id, .. } => run_id,
-        other => panic!("unexpected send outcome {other:?}"),
-    };
-    let frames = rig.finished("billing-exhausted-xai").await;
-    assert_eq!(
-        frames
-            .iter()
-            .filter(|frame| matches!(frame.record, Record::Attempt(_)))
-            .count(),
-        1
-    );
-    let status = broca_test_support::wait_until(
-        "billing_exhausted_xai_status_matches_golden_through_real_serve: run status",
-        || async {
-            let status = client.run_status(&run_id).await.unwrap();
-            if matches!(status, broca_wire::RunStatusResponse::Error { .. }) {
-                Ok(status)
-            } else {
-                Err(format!("{status:?}"))
-            }
-        },
-    )
-    .await;
-    let value = serde_json::to_value(&status).unwrap();
-    assert_eq!(value["state"], "error");
-    assert_eq!(value["error"]["class"], "permanent");
-    assert_eq!(value["error"]["provider_code"], "billing_exhausted");
-    assert_eq!(value["error"]["status"], 403);
-    assert_eq!(value["error"]["account_ref"], "acct-x");
-    assert_eq!(value["error"]["credential_id"], "apikey:xai");
-    assert_eq!(value["retries_used"], 0);
-    let bytes = serde_json::to_vec(&status).unwrap();
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../broca-wire/tests/golden/run_status.billing_exhausted_xai.json");
-    if std::env::var_os("BROCA_UPDATE_GOLDEN").is_some() {
-        std::fs::write(&path, &bytes).unwrap();
-    }
-    let golden = std::fs::read(&path)
-        .expect("generate the billing-exhausted golden through the real serve path");
-    assert_eq!(
-        usage_compat::legacy_bytes(&without_awaits(&bytes, &golden), &golden),
-        golden
-    );
+    vault_listing::billing_exhausted_xai_status().await;
 }
 
 /// The fake OpenAI upstream answers [`OPENAI_INVALID_SCHEMA_BODY`], a RECONSTRUCTED body: the
