@@ -14,7 +14,7 @@ use broca_session_store::backend::MemoryBackend;
 use broca_session_store::session::Session;
 use tokio::sync::{mpsc, Notify};
 
-use super::tests::{auth_failure, executor, request, texts, Gated};
+use super::tests::{auth_failure, executor, request, text_step, texts, Gated};
 use crate::actor::{LineageStatus, SendKey, SendOutcome};
 use crate::executor::{RunExecutor, RunKind};
 use crate::registry::LineageRegistry;
@@ -1076,6 +1076,39 @@ pub(super) const IDLE: Duration = Duration::from_millis(100);
 
 async fn module(steps: Vec<Vec<NormalizedEvent>>) -> Module {
     module_step_events(steps, None, None).await
+}
+
+#[tokio::test]
+async fn cut_inspection_names_the_running_run_not_the_queued_send() {
+    let gate = Arc::new(Notify::new());
+    let store = module_options(
+        vec![
+            text_step("a1", "first answer"),
+            text_step("a2", "second answer"),
+        ],
+        None,
+        None,
+        IDLE,
+        Some(Arc::clone(&gate)),
+    )
+    .await;
+    let sent = store.send("running-run", "first", None).await;
+    assert!(matches!(sent, SendOutcome::Active { .. }), "{sent:?}");
+    let sent = store.send("queued-run", "second", None).await;
+    assert!(matches!(sent, SendOutcome::Pending { .. }), "{sent:?}");
+
+    let lock = store
+        .registry
+        .lock_move_sessions(std::slice::from_ref(&store.key), false)
+        .await
+        .unwrap();
+    assert_eq!(lock.busy[0].1.as_deref(), Some("run_active"));
+    assert_eq!(
+        lock.busy_run_ids.get(&store.key),
+        Some(&RunId("running-run".into()))
+    );
+    drop(lock);
+    head::run_out(&store, &Some(gate)).await;
 }
 
 async fn module_step_events(

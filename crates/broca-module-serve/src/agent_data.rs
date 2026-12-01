@@ -687,7 +687,7 @@ impl MoveDriver for Driver {
             }
             Op::Release => json!({"enforced":true}),
             Op::Activate | Op::Abort => json!({}),
-            Op::Busy => json!({"refs":plans.iter().zip(observations).map(|(plan, observation)| {
+            Op::Busy => json!({"refs":observations.iter().map(|observation| {
                 if let Some(cut) = &observation.moving_cut {
                     return json!({"state":"busy","reason_code":"moving","reason":format!("session is frozen by cut {cut}")});
                 }
@@ -700,9 +700,13 @@ impl MoveDriver for Driver {
                     return json!({"state":"unknown","reason":reason});
                 }
                 if let Some(reason) = &observation.busy_reason {
+                    if reason == contract::busy::reason_codes::RUN_ACTIVE {
+                        if let Some(run_id) = &observation.busy_run_id {
+                            return json!({"state":"busy","reason_code":reason,"reason":format!("session has pending {reason}"),"detail":{"run_id":run_id}});
+                        }
+                    }
                     return json!({"state":"busy","reason_code":reason,"reason":format!("session has pending {reason}")});
                 }
-                let _ = plan;
                 json!({"state":"idle"})
             }).collect::<Vec<_>>()}),
             Op::Diverged => {

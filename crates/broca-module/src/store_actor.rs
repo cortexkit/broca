@@ -876,6 +876,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     let (release, _) = oneshot::channel();
                     let _ = reply.send(crate::actor::CutLockReply {
                         busy: None,
+                        busy_run_id: None,
                         release,
                         retired: Some(crate::actor::RetiredForCut {
                             tenure: Some(crate::actor::CutTenure::store(life.lease)),
@@ -1071,8 +1072,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 Event::Command(Some(command)) => {
                     idle_deadline = idle_after(tokio::time::Instant::now());
                     if let LineageCmd::CutLock { reply, mode } = command {
+                        use broca_wire::agent_data::busy::reason_codes::RUN_ACTIVE;
                         let mut busy = if self.run.is_some() {
-                            Some("run_active")
+                            Some(RUN_ACTIVE)
                         } else if self.warm.is_some() {
                             Some("cache_warm")
                         } else if self.media_build.is_some() || self.media_waiting.is_some() {
@@ -1089,10 +1091,17 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                             }
                             busy = Some("unknown");
                         }
+                        // Planning read the store before taking this lock. The actor can
+                        // have started a different run since that snapshot.
+                        let busy_run_id =
+                            self.run.as_ref().map(|run| run.run_id.clone()).or_else(|| {
+                                crate::move_files::store::store_busy_run_id(&self.session, busy)
+                            });
                         let (release, released) = oneshot::channel();
                         if reply
                             .send(crate::actor::CutLockReply {
                                 busy: busy.map(str::to_owned),
+                                busy_run_id,
                                 release,
                                 retired: None,
                             })
@@ -4773,6 +4782,7 @@ fn refuse(command: LineageCmd) {
             let (release, _) = oneshot::channel();
             let _ = reply.send(crate::actor::CutLockReply {
                 busy: Some(unserved("moving or folding a session")),
+                busy_run_id: None,
                 release,
                 retired: None,
             });

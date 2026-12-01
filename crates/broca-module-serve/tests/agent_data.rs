@@ -670,6 +670,40 @@ async fn busy_without_cut_id_and_unknown_abort_follow_the_contract() {
 }
 
 #[tokio::test]
+async fn busy_names_the_running_run_without_changing_other_replies() {
+    let rig = Rig::new("busy-replies", Arc::new(FakeDoor::default())).await;
+    let queued = rig.session("queued-send");
+    seed_queued_send(&rig, &queued).await;
+    let idle = rig.session("idle-session");
+    rig.seed(&idle, true).await;
+    let running = rig.session("running-turn");
+    rig.seed(&running, false).await;
+
+    let mut wire = Wire::new(&rig, entorhinal(), true).await;
+    for (name, session, expected) in [
+        (
+            "queued",
+            queued,
+            r#"{"result":{"refs":[{"reason":"session has pending send_queued","reason_code":"send_queued","state":"busy"}]}}"#,
+        ),
+        ("idle", idle, r#"{"result":{"refs":[{"state":"idle"}]}}"#),
+        (
+            "running",
+            running,
+            r#"{"result":{"refs":[{"detail":{"run_id":"synthetic-run"},"reason":"session has pending run_active","reason_code":"run_active","state":"busy"}]}}"#,
+        ),
+    ] {
+        let params = rig.params(CUT, &[session]);
+        let request = json!({"refs":params["refs"]});
+        let (frame_type, body) = wire.call_bytes("busy", request).await;
+        assert_eq!(frame_type, FrameType::Response);
+        let reply = std::str::from_utf8(&body).unwrap();
+        println!("{name}.json: {reply}");
+        assert_eq!(reply, expected, "{name} busy reply");
+    }
+}
+
+#[tokio::test]
 async fn retention_marker_never_reaches_the_door() {
     // A session kept with retention lives in the ephemeral class: its content must never reach
     // the door, so a move refuses it before reading or exporting anything.
@@ -1679,13 +1713,8 @@ async fn two_ref_import_replays_and_activation_installs_both_sessions() {
     }
 }
 
-/// A finished session with a send queued for its next run is busy: moving it would leave the
-/// send behind.
-#[tokio::test]
-async fn closed_session_with_a_queued_send_is_busy_before_prepare() {
+async fn seed_queued_send(rig: &Rig, session: &BindIdentity) {
     use broca_session_store::record::{QueuedSend, Record};
-    let rig = Rig::new("queued-send", Arc::new(FakeDoor::default())).await;
-    let session = rig.session("queued");
     let mut seeded = seed_history(true);
     seeded.records.push(Record::QueuedSend(QueuedSend {
         submission_id: "pending".into(),
@@ -1703,18 +1732,27 @@ async fn closed_session_with_a_queued_send_is_busy_before_prepare() {
         kept_notice: None,
     }));
     store_session_with(
-        &rig,
-        &session,
+        rig,
+        session,
         seeded,
         broca_records::session_storage::StorageClass::Durable,
     )
     .await;
     broca_core::SessionRefIndex::record_session(
         rig.index.as_ref(),
-        &broca_core::session_addr(&session),
-        &session,
+        &broca_core::session_addr(session),
+        session,
     )
     .unwrap();
+}
+
+/// A finished session with a send queued for its next run is busy: moving it would leave the
+/// send behind.
+#[tokio::test]
+async fn closed_session_with_a_queued_send_is_busy_before_prepare() {
+    let rig = Rig::new("queued-send", Arc::new(FakeDoor::default())).await;
+    let session = rig.session("queued");
+    seed_queued_send(&rig, &session).await;
     let params = rig.params(CUT, std::slice::from_ref(&session));
     let before = rig.stored(&session);
     let mut wire = Wire::new(&rig, entorhinal(), true).await;

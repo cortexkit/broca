@@ -71,6 +71,8 @@ pub struct SendPlan {
 pub struct CutLockReply {
     /// Why the session cannot move now, or `None` when it is idle.
     pub busy: Option<String>,
+    /// The actor's run id when it reports `run_active`.
+    pub busy_run_id: Option<RunId>,
     /// Dropping or signalling this ends the cut's critical section for the actor.
     pub release: oneshot::Sender<()>,
     /// Set when an idle actor retired for a mutating cut: it closed its writer and will not

@@ -199,7 +199,7 @@ async fn heads(store: &Module, label: &str) -> serde_json::Value {
 /// Lets every model step of `module` through until its runs are over and its actor has closed.
 /// A step waits for one permit of `gate`, which holds at most one, so the permit is offered
 /// again until the session is closed.
-async fn run_out(module: &Module, gate: &Option<Arc<Notify>>) {
+pub(super) async fn run_out(module: &Module, gate: &Option<Arc<Notify>>) {
     broca_test_support::wait_until("the session's actor closes", || async {
         if let Some(gate) = gate {
             gate.notify_one();

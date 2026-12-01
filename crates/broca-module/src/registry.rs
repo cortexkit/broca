@@ -502,6 +502,7 @@ pub struct MoveSessionGuard {
     gates: Vec<tokio::sync::OwnedMutexGuard<()>>,
     actors: Vec<tokio::sync::oneshot::Sender<()>>,
     pub busy: Vec<(LineageKey, Option<String>)>,
+    pub(crate) busy_run_ids: HashMap<LineageKey, RunId>,
 }
 
 /// One actor generation a mutating cut retired; see [`MoveSessionGuard`].
@@ -1152,6 +1153,7 @@ impl LineageRegistry {
             gates: Vec::new(),
             actors: Vec::new(),
             busy: Vec::new(),
+            busy_run_ids: HashMap::new(),
         };
         for key in sorted {
             guard.gates.push(self.cut_gate(&key).lock_owned().await);
@@ -1194,11 +1196,15 @@ impl LineageRegistry {
                     .map_err(|_| OpenError::Open("actor closed during cut lock".into()))?;
                 let crate::actor::CutLockReply {
                     busy,
+                    busy_run_id,
                     release,
                     retired,
                 } = wait
                     .await
                     .map_err(|_| OpenError::Open("actor closed during cut lock".into()))?;
+                if let Some(run_id) = busy_run_id {
+                    guard.busy_run_ids.insert(key.clone(), run_id);
+                }
                 guard.busy.push((key.clone(), busy));
                 guard.actors.push(release);
                 if let Some(crate::actor::RetiredForCut { tenure, close }) = retired {

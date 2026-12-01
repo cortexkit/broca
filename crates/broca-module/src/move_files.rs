@@ -5,7 +5,7 @@ use crate::{
     registry::{LineageRegistry, MoveSessionGuard},
 };
 use broca_core::{LeaseHandle, LeaseStore};
-use broca_protocol::BindIdentity;
+use broca_protocol::{BindIdentity, RunId};
 use broca_records::move_fence::{self, Freeze, Tombstone};
 use broca_wire::agent_data::{errors::ErrorBody, refs::Refs, request::Request, Op};
 use serde_json::Value;
@@ -37,6 +37,8 @@ pub struct PlannedSession {
     pub divergence: Option<LocalDivergence>,
     /// Safe reason a cut could not be verified for an unknown divergence answer.
     pub divergence_reason: Option<String>,
+    /// Run named by a `run_active` reason from the stored session snapshot.
+    pub busy_run_id: Option<RunId>,
 }
 
 #[derive(Clone, Copy)]
@@ -73,6 +75,7 @@ impl From<Vec<PlannedSession>> for MovePlans {
 pub struct MoveObservation {
     pub reference: String,
     pub busy_reason: Option<String>,
+    pub busy_run_id: Option<RunId>,
     pub moving_cut: Option<String>,
     pub tombstone: Option<Tombstone>,
     pub open_actor: bool,
@@ -391,6 +394,7 @@ impl CutArtifacts for FileCutArtifacts {
                     .iter()
                     .find(|(key, _)| key == &plan.session)
                     .and_then(|(_, reason)| reason.clone()),
+                busy_run_id: sessions.busy_run_ids.get(&plan.session).cloned(),
                 moving_cut: move_fence::cut_fence(&self.state_root, &plan.reference)
                     .map_err(unavailable)?
                     .or_else(|| moving.map(|f| f.cut_id)),
@@ -399,6 +403,7 @@ impl CutArtifacts for FileCutArtifacts {
             };
             if observation.busy_reason.is_none() {
                 observation.busy_reason = plan.divergence_reason.clone();
+                observation.busy_run_id = plan.busy_run_id.clone();
                 if busy.is_none() {
                     busy = observation.busy_reason.clone();
                 }
@@ -415,6 +420,7 @@ impl CutArtifacts for FileCutArtifacts {
                     Err(broca_core::LeaseError::Held { .. }) => {
                         busy = Some("lease_held".into());
                         observation.busy_reason = Some("lease_held".into());
+                        observation.busy_run_id = None;
                     }
                     Err(e) => return Err(unavailable(e)),
                 }

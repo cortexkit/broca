@@ -1,6 +1,6 @@
 use super::*;
 use broca_module::move_files::{
-    store::{failure, store_busy},
+    store::{failure, store_busy, store_busy_run_id},
     LocalDivergence,
 };
 use broca_session_store::{
@@ -186,6 +186,7 @@ impl Driver {
             local_archive: None,
             divergence: None,
             divergence_reason: None,
+            busy_run_id: None,
         })
     }
 
@@ -228,6 +229,7 @@ impl Driver {
                 local_archive: None,
                 divergence: None,
                 divergence_reason: None,
+                busy_run_id: None,
             }));
         }
         let Some(class) = held else {
@@ -434,6 +436,11 @@ impl Driver {
             local_archive: None,
             divergence,
             divergence_reason,
+            busy_run_id: if op == Op::Busy {
+                store_busy_run_id(&view, busy)
+            } else {
+                None
+            },
         }))
     }
 
@@ -463,6 +470,7 @@ impl Driver {
             .ok_or_else(|| unavailable("store head missing"))?;
         let (head, _) = broca_session_store::head::open(&stored, deployment)
             .map_err(|e| unavailable(format!("{e:?}")))?;
+        let busy = store_busy(&view);
         Ok(PlannedSession {
             store_prefix: None,
             reference: reference.into(),
@@ -475,7 +483,8 @@ impl Driver {
             lineage_id: broca_session_store::codec::hex(&head.session_id.0),
             local_archive: None,
             divergence: None,
-            divergence_reason: store_busy(&view).map(str::to_owned),
+            divergence_reason: busy.map(str::to_owned),
+            busy_run_id: store_busy_run_id(&view, busy),
         })
     }
 }
@@ -497,6 +506,7 @@ pub(super) fn unreadable_divergence(reference: &str, session: &BindIdentity) -> 
         local_archive: None,
         divergence: Some(LocalDivergence::Unknown),
         divergence_reason: None,
+        busy_run_id: None,
     }
 }
 

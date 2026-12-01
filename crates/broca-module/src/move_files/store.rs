@@ -436,7 +436,22 @@ pub fn store_busy<B: broca_session_store::backend::SessionBackend>(
         .as_ref()
         .is_some_and(|run| run.finished.is_none())
     {
-        Some("run_active")
+        Some(broca_wire::agent_data::busy::reason_codes::RUN_ACTIVE)
+    } else {
+        None
+    }
+}
+
+/// The run id from the session view used to determine the busy reason.
+pub fn store_busy_run_id<B: broca_session_store::backend::SessionBackend>(
+    view: &Session<B>,
+    reason: Option<&str>,
+) -> Option<RunId> {
+    if reason == Some(broca_wire::agent_data::busy::reason_codes::RUN_ACTIVE) {
+        view.operations
+            .run
+            .as_ref()
+            .map(|run| RunId(run.run_id.clone()))
     } else {
         None
     }
