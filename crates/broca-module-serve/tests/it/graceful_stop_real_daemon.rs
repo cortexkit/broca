@@ -1436,9 +1436,20 @@ async fn interrupt_reference_reply(rig: &Rig, run_id: &str, method: &str) -> Val
 /// module seals it (here a tool that outlasts a zero-length drain); a run whose call finishes
 /// in time pauses for the restart and continues instead. A kill during the call gives
 /// `runner_crash`. Either way the call's outcome is unknown and named as indeterminate.
+///
+/// Windows runs only the kill arm. The planned stop that seals `runner_shutdown` is a SIGTERM
+/// to broca, and Windows has none; the daemon's restart is no substitute. With a zero drain
+/// budget the daemon kills broca right after GOODBYE, before it seals, so the run reads
+/// `runner_crash`; any non-zero budget is an accepting drain, where the run pauses for the
+/// restart and continues.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn interrupt_reasons_survive_real_kill_cuts_and_pin_serve_replies() {
-    for planned in [true, false] {
+    let arms: &[bool] = if cfg!(windows) {
+        &[false]
+    } else {
+        &[true, false]
+    };
+    for &planned in arms {
         let url = serve_recording_model(
             Arc::new(AtomicUsize::new(0)),
             Arc::new(std::sync::Mutex::new(Vec::new())),
@@ -1454,8 +1465,6 @@ async fn interrupt_reasons_survive_real_kill_cuts_and_pin_serve_replies() {
         if planned {
             #[cfg(unix)]
             signal_during_tool(&rig, "-TERM").await;
-            #[cfg(windows)]
-            rig.restart_with_drain(Duration::ZERO).await;
         } else {
             #[cfg(unix)]
             signal_during_tool(&rig, "-KILL").await;

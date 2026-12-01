@@ -2914,7 +2914,107 @@ impl RunnerRoute for BrocaRoute {
             rows,
         )))
     }
-    async fn request(&self, method: &str, mut params: Value) -> Result<Reply, RouteFailure> {
+    /// Sends one request, waiting out a restarted broca's `restart_resume_pending` refusal.
+    /// After a start, broca refuses session reads with that transient refusal until it has
+    /// decided which paused runs to continue; a real client retries a transient refusal, so the
+    /// adapter does too, within the shared hang guard. Every other answer, and that refusal once
+    /// the guard has passed, goes to the case unchanged.
+    async fn request(&self, method: &str, params: Value) -> Result<Reply, RouteFailure> {
+        let deadline = Instant::now() + broca_test_support::EVENT_HANG_GUARD;
+        loop {
+            let reply = self.request_once(method, params.clone()).await?;
+            match &reply {
+                Reply::Error(error)
+                    if is_restart_resume_pending(error) && Instant::now() < deadline =>
+                {
+                    sleep(Duration::from_millis(20)).await;
+                }
+                _ => return Ok(reply),
+            }
+        }
+    }
+
+    async fn subscribe(&self, params: Value) -> Result<SubscribeOutcome, RouteFailure> {
+        // A subscription holds its route's channel, so it gets a route of its own.
+        let route = self
+            .connection
+            .route_open_management("broca", &self.session)
+            .await
+            .map_err(|e| RouteFailure::new(e.to_string()))?;
+        let body =
+            serde_json::to_vec(&json!({"method": "session.subscribe", "params": params})).unwrap();
+        let mut stream = self
+            .connection
+            .subscribe(&route, body)
+            .await
+            .map_err(|e| RouteFailure::new(e.to_string()))?;
+        let mut events = Vec::new();
+        let outcome = loop {
+            match tokio::time::timeout(Duration::from_millis(750), stream.next()).await {
+                Err(_) | Ok(Ok(None)) => break SubscribeOutcome::Events(events),
+                Ok(Ok(Some(event))) => events.push(
+                    serde_json::from_slice(&event)
+                        .map_err(|e| RouteFailure::new(format!("an undecodable event: {e}")))?,
+                ),
+                Ok(Err(broca_subc::ConnError::Rejected(rejection))) => {
+                    break SubscribeOutcome::Refused(
+                        serde_json::from_value(json!({"code":rejection.code(),"message":rejection.message(),"detail":rejection.provider_detail()})).map_err(
+                            |error| RouteFailure::new(format!("an undecodable refusal: {error}")),
+                        )?,
+                    );
+                }
+                Ok(Err(error)) => return Err(RouteFailure::new(error.to_string())),
+            }
+        };
+        drop(stream);
+        let _ = self.connection.route_close(&route).await;
+        Ok(outcome)
+    }
+}
+
+/// Whether `error` is the transient refusal a restarted broca gives session reads while its
+/// restart admission is still deciding which paused runs continue.
+fn is_restart_resume_pending(error: &subc_protocol::ErrorBody) -> bool {
+    error.code == "transient"
+        && error
+            .detail
+            .as_ref()
+            .is_some_and(|detail| detail["cause"] == "restart_resume_pending")
+}
+
+#[test]
+fn only_the_restart_admission_refusal_is_waited_out() {
+    let refusal = |wire: Value| -> subc_protocol::ErrorBody {
+        error_body(&serde_json::to_vec(&wire).unwrap())
+    };
+    assert!(is_restart_resume_pending(&refusal(json!({
+        "code": "transient",
+        "message": "open failed: restart_resume_pending: restart admission has not completed",
+        "detail": {"cause": "restart_resume_pending", "class": "transient"},
+    }))));
+    // Other transient refusals (a recovering session, a provider failure) are case evidence.
+    assert!(!is_restart_resume_pending(&refusal(json!({
+        "code": "transient",
+        "message": "reattaching",
+        "detail": {"reason": "recovering"},
+    }))));
+    assert!(!is_restart_resume_pending(&refusal(json!({
+        "code": "transient",
+        "message": "open failed: session_needs_recovery",
+        "detail": {"cause": "session_needs_recovery", "class": "transient"},
+    }))));
+    assert!(!is_restart_resume_pending(&refusal(json!({
+        "code": "invalid_params",
+        "message": "bad selector",
+        "detail": {"cause": "restart_resume_pending"},
+    }))));
+    assert!(!is_restart_resume_pending(&refusal(
+        json!({"code": "transient", "message": "no detail"})
+    )));
+}
+
+impl BrocaRoute {
+    async fn request_once(&self, method: &str, mut params: Value) -> Result<Reply, RouteFailure> {
         if method == "session.send" {
             if let Some(key) = self
                 .subject
@@ -3038,43 +3138,6 @@ impl RunnerRoute for BrocaRoute {
                 Ok(Reply::Error(error))
             }
         }
-    }
-
-    async fn subscribe(&self, params: Value) -> Result<SubscribeOutcome, RouteFailure> {
-        // A subscription holds its route's channel, so it gets a route of its own.
-        let route = self
-            .connection
-            .route_open_management("broca", &self.session)
-            .await
-            .map_err(|e| RouteFailure::new(e.to_string()))?;
-        let body =
-            serde_json::to_vec(&json!({"method": "session.subscribe", "params": params})).unwrap();
-        let mut stream = self
-            .connection
-            .subscribe(&route, body)
-            .await
-            .map_err(|e| RouteFailure::new(e.to_string()))?;
-        let mut events = Vec::new();
-        let outcome = loop {
-            match tokio::time::timeout(Duration::from_millis(750), stream.next()).await {
-                Err(_) | Ok(Ok(None)) => break SubscribeOutcome::Events(events),
-                Ok(Ok(Some(event))) => events.push(
-                    serde_json::from_slice(&event)
-                        .map_err(|e| RouteFailure::new(format!("an undecodable event: {e}")))?,
-                ),
-                Ok(Err(broca_subc::ConnError::Rejected(rejection))) => {
-                    break SubscribeOutcome::Refused(
-                        serde_json::from_value(json!({"code":rejection.code(),"message":rejection.message(),"detail":rejection.provider_detail()})).map_err(
-                            |error| RouteFailure::new(format!("an undecodable refusal: {error}")),
-                        )?,
-                    );
-                }
-                Ok(Err(error)) => return Err(RouteFailure::new(error.to_string())),
-            }
-        };
-        drop(stream);
-        let _ = self.connection.route_close(&route).await;
-        Ok(outcome)
     }
 }
 
@@ -3758,7 +3821,6 @@ impl LlmRunnerSubject for BrocaSubject {
             Capability::Queue,
             Capability::Interrupt,
             Capability::InterruptReason,
-            Capability::ZeroDrainStop,
             Capability::TurnDirectives,
             Capability::HoldToolCalls,
             Capability::Plans,
@@ -3798,6 +3860,9 @@ impl LlmRunnerSubject for BrocaSubject {
         ]
         .into_iter()
         .collect();
+        if ZERO_DRAIN_STOP_DECLARED {
+            capabilities.insert(Capability::ZeroDrainStop);
+        }
         if broca_core::delivery_order::RIDES_V2_WRITER_ENABLED {
             capabilities.insert(Capability::Notices);
         }
@@ -5274,6 +5339,52 @@ fn disabled_kill_case(
         && matches!(&case.outcome, CaseOutcome::Skipped { missing } if missing == &expected)
 }
 
+/// Whether the adapter declares `ZeroDrainStop`. Windows has no SIGTERM, and the daemon's
+/// restart can't stand in for one: with a zero drain budget it kills broca right after GOODBYE,
+/// before broca seals the run, and any non-zero budget is an accepting drain, where the run
+/// pauses for the restart and continues.
+const ZERO_DRAIN_STOP_DECLARED: bool = cfg!(not(windows));
+
+/// A case skipped only because the adapter doesn't declare `ZeroDrainStop` (see
+/// [`ZERO_DRAIN_STOP_DECLARED`]). A case missing anything else is still an unchecked contract.
+fn undeclared_zero_drain_case(
+    case: &cortexkit_role_llm_runner_conformance::CaseReport,
+    undeclared: bool,
+) -> bool {
+    undeclared
+        && case.requires.contains(&Capability::ZeroDrainStop)
+        && matches!(&case.outcome, CaseOutcome::Skipped { missing } if missing == &[Capability::ZeroDrainStop])
+}
+
+#[test]
+fn only_a_missing_zero_drain_stop_excuses_a_skipped_case() {
+    let case = |outcome| cortexkit_role_llm_runner_conformance::CaseReport {
+        case: "interrupt_reason_shutdown_durable",
+        requires: vec![Capability::InterruptReason, Capability::ZeroDrainStop],
+        outcome,
+    };
+    let skipped = |missing| case(CaseOutcome::Skipped { missing });
+    assert!(undeclared_zero_drain_case(
+        &skipped(vec![Capability::ZeroDrainStop]),
+        true
+    ));
+    assert!(!undeclared_zero_drain_case(
+        &skipped(vec![Capability::ZeroDrainStop]),
+        false
+    ));
+    assert!(!undeclared_zero_drain_case(
+        &skipped(vec![Capability::InterruptReason, Capability::ZeroDrainStop]),
+        true
+    ));
+    assert!(!undeclared_zero_drain_case(&skipped(vec![]), true));
+    assert!(!undeclared_zero_drain_case(
+        &case(CaseOutcome::Inapplicable {
+            reason: "not checked".into()
+        }),
+        true
+    ));
+}
+
 fn check_routed_account_cases(
     cases: &[cortexkit_role_llm_runner_conformance::CaseReport],
 ) -> Result<(), String> {
@@ -5990,7 +6101,8 @@ fn check_named_contract_cases(
             .find(|case| case.case == *name)
             .ok_or_else(|| format!("the suite has no case {name}"))?;
         let skipped_kill = disabled_kill_case(case, crash_kills_disabled);
-        if case.outcome != CaseOutcome::Passed && !skipped_kill {
+        let skipped_drain = undeclared_zero_drain_case(case, !ZERO_DRAIN_STOP_DECLARED);
+        if case.outcome != CaseOutcome::Passed && !skipped_kill && !skipped_drain {
             return Err(format!("{name}: {:?}", case.outcome));
         }
     }
