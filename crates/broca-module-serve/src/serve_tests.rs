@@ -161,6 +161,31 @@ fn refused_session_send_logs_identity_code_and_class_without_error_text() {
     assert!(!format!("{:?}", log.fields).contains("private prompt and argument content"));
 }
 
+#[test]
+fn refused_session_send_names_the_refused_field_without_the_message() {
+    use tracing_subscriber::prelude::*;
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::registry()
+        .with(tracing_subscriber::EnvFilter::new("info,session.send=info"))
+        .with(RequestLogCapture(events.clone()));
+    let error = ServeError::InvalidParams {
+        field: "structured_output".into(),
+        message: "private prompt and argument content".into(),
+    };
+
+    tracing::subscriber::with_default(subscriber, || {
+        log_refused_send("session-ref-7", Some("send-9"), "queue", &error);
+    });
+
+    let logs = events.lock().unwrap().clone();
+    assert_eq!(logs.len(), 1, "{logs:?}");
+    let log = &logs[0];
+    assert_eq!(log.fields["refusal_code"], "invalid_params");
+    assert_eq!(log.fields["field"], "structured_output");
+    assert!(!format!("{:?}", log.fields).contains("private prompt and argument content"));
+}
+
 #[tokio::test(start_paused = true)]
 async fn management_request_logs_refusal_code() {
     use tracing::instrument::WithSubscriber;

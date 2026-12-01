@@ -3471,6 +3471,13 @@ fn log_refused_send(
 ) {
     let refusal_code = refused_send_code(error);
     let class = refused_send_class(error);
+    // A refusal of the caller's params is a caller bug, and the caller may not have kept the
+    // reply. Log the name of the refused field so the log alone can tell the caller where to look.
+    // The message itself stays out, as for every refusal: it can quote the send's content.
+    let field = match error {
+        ServeError::InvalidParams { field, .. } => field.as_str(),
+        _ => "",
+    };
     tracing::info!(
         target: "session.send",
         session_ref,
@@ -3478,6 +3485,7 @@ fn log_refused_send(
         delivery_mode,
         refusal_code = %refusal_code,
         class,
+        field,
         "session.send refused"
     );
 }
