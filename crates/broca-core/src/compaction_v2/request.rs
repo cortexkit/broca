@@ -24,6 +24,8 @@ pub struct At<'a> {
     pub rides: &'a super::entries::RideEnvelopes,
     pub stored: &'a [Message],
     pub conditions: &'a Conditions,
+    /// The version the run's views plan at.
+    pub plan_version: conditions::ViewPlanVersion,
     pub previous: Option<&'a SendContext>,
     pub current: &'a SendContext,
     /// The prompt cache has provably expired (see `conditions::cache_proven_expired`).
@@ -123,6 +125,7 @@ async fn render_reading_back(
         view,
         &at.conditions.rules,
         super::host::view_floor(at.conditions),
+        at.plan_version,
     )?;
     let mut stored = std::borrow::Cow::Borrowed(at.stored);
     patch(&mut stored, restored);
@@ -327,6 +330,7 @@ async fn ride(
             received,
             &at.conditions.rules,
             super::host::view_floor(at.conditions),
+            at.plan_version,
         )
         .await
         .inspect_err(|_| journal.view_refused(&publication, "internal_error"))?;
@@ -361,6 +365,7 @@ async fn apply_ride_answer(
         entries: at.entries,
         rules: &at.conditions.rules,
         floor: super::host::view_floor(at.conditions),
+        plan_version: at.plan_version,
         next_mid: at.next_mid,
     };
     for event in state.apply(journal, boundary).await? {

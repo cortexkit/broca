@@ -151,6 +151,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .await
             .map_err(|error| format!("{error:?}"))?;
         let conditions = v2::host::conditions(&config, &entries, false, None, floor.as_deref())?;
+        let plan_version = v2::conditions::ViewPlanVersion::of_run(start.compaction_plan_version);
         #[cfg(test)]
         self.check_alike_against_every_entry(
             &entries,
@@ -158,6 +159,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             received.view(),
             &config,
             floor.as_deref(),
+            plan_version,
         )
         .await?;
         let journal = ActorJournal {
@@ -172,6 +174,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 received,
                 &conditions.rules,
                 v2::host::view_floor(&conditions),
+                plan_version,
             )
             .await?
         {
@@ -271,6 +274,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         view: &ProviderView,
         config: &broca_records::record::RunConfig,
         floor: Option<&str>,
+        plan_version: v2::conditions::ViewPlanVersion,
     ) -> Result<(), String> {
         if crate::store_read::transcript_len(&self.session) > CROSS_CHECK_ENTRIES {
             return Ok(());
@@ -286,6 +290,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     view,
                     &conditions.rules,
                     v2::host::view_floor(&conditions),
+                    plan_version,
                 )
             ))
         };

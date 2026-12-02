@@ -164,7 +164,9 @@ async fn compacted_run(
         cancel: Some(Default::default()),
         manifest: Some(manifest()),
         admitted_context_limit: Some(1_000_000),
-        new_log_compaction_plan_version: Some(broca_core::compaction_v2::PLAN_VERSION),
+        new_log_compaction_plan_version: Some(
+            broca_core::compaction_v2::conditions::RECORDED_PLAN_VERSION,
+        ),
         ..Default::default()
     };
     let now = || 1_000;

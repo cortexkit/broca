@@ -13,6 +13,10 @@ use super::{
     render, runtime, state, views,
 };
 
+/// The version a run broca admits today records, as its views plan at.
+fn recorded() -> session_conditions::ViewPlanVersion {
+    session_conditions::ViewPlanVersion::of_run(Some(session_conditions::RECORDED_PLAN_VERSION))
+}
 fn text(role: Role, text: &str) -> Message {
     Message::new(role, vec![ContentBlock::Text { text: text.into() }])
 }
@@ -311,26 +315,42 @@ fn compaction_v2_view_checks_use_full_original_text_and_deliveries() {
         )
     };
     let rules = rules::defaults("gpt-5");
-    assert!(views::check(&entries, None, &replace("kept §99§"), &rules, Floor::none()).is_ok());
+    assert!(views::check(
+        &entries,
+        None,
+        &replace("kept §99§"),
+        &rules,
+        Floor::none(),
+        recorded()
+    )
+    .is_ok());
     assert!(matches!(
         views::check(
             &entries,
             None,
             &replace("foreign §98§"),
             &rules,
-            Floor::none()
+            Floor::none(),
+            recorded()
         ),
         Err(ViewRefusal::ForeignTag { tag: 98, .. })
     ));
     let view = replace("replacement");
     assert!(matches!(
-        views::check(&entries, Some(&view), &view, &rules, Floor::none()),
+        views::check(
+            &entries,
+            Some(&view),
+            &view,
+            &rules,
+            Floor::none(),
+            recorded()
+        ),
         Err(ViewRefusal::StaleVersion { .. })
     ));
     let mut bad = view;
     bad.checksum = "invalid".into();
     assert!(matches!(
-        views::check(&entries, None, &bad, &rules, Floor::none()),
+        views::check(&entries, None, &bad, &rules, Floor::none(), recorded()),
         Err(ViewRefusal::BadChecksum)
     ));
 }
@@ -415,7 +435,14 @@ fn compaction_v2_view_inserted_images_are_checked_as_png() {
     };
     let png = png.as_str();
     assert_eq!(
-        views::check(&entries, None, &insert(png), &rules, Floor::none()),
+        views::check(
+            &entries,
+            None,
+            &insert(png),
+            &rules,
+            Floor::none(),
+            recorded()
+        ),
         Ok(())
     );
     // Standard padded base64 whose bytes are text, not a PNG.
@@ -425,7 +452,8 @@ fn compaction_v2_view_inserted_images_are_checked_as_png() {
             None,
             &insert("bm90IGEgcG5n"),
             &rules,
-            Floor::none()
+            Floor::none(),
+            recorded()
         ),
         Err(ViewRefusal::UnsupportedEdit { index: 0 })
     );
@@ -845,7 +873,14 @@ async fn compaction_v2_acceptance_is_not_application_and_failed_sync_does_not_ac
         .fail
         .store(true, std::sync::atomic::Ordering::SeqCst);
     assert!(state
-        .accept(&journal, &entries, view.clone(), &rules, Floor::none())
+        .accept(
+            &journal,
+            &entries,
+            view.clone(),
+            &rules,
+            Floor::none(),
+            recorded()
+        )
         .await
         .is_err());
     assert!(state.latest().is_none());
@@ -853,7 +888,14 @@ async fn compaction_v2_acceptance_is_not_application_and_failed_sync_does_not_ac
         .fail
         .store(false, std::sync::atomic::Ordering::SeqCst);
     state
-        .accept(&journal, &entries, view.clone(), &rules, Floor::none())
+        .accept(
+            &journal,
+            &entries,
+            view.clone(),
+            &rules,
+            Floor::none(),
+            recorded(),
+        )
         .await
         .unwrap()
         .unwrap();
@@ -867,6 +909,7 @@ async fn compaction_v2_acceptance_is_not_application_and_failed_sync_does_not_ac
                 entries: &entries,
                 rules: &rules,
                 floor: Floor::none(),
+                plan_version: recorded(),
                 next_mid: "m12345678.2",
             },
         )
@@ -909,6 +952,7 @@ async fn compaction_v2_recovery_finishes_marker_after_applied_barrier() {
                 entries: &entries,
                 rules: &rules,
                 floor: Floor::none(),
+                plan_version: recorded(),
                 next_mid: "m12345678.1",
             },
         )
@@ -924,6 +968,7 @@ async fn compaction_v2_recovery_finishes_marker_after_applied_barrier() {
                 entries: &entries,
                 rules: &rules,
                 floor: Floor::none(),
+                plan_version: recorded(),
                 next_mid: "m12345678.1",
             },
         )
@@ -1069,6 +1114,9 @@ fn compaction_v2_plan_version_mismatch_refuses_by_name() {
         session_conditions::check_plan_version(cortexkit_compaction_view::PLAN_VERSION).is_ok()
     );
     assert!(session_conditions::check_plan_version(3).is_ok());
+    // A run recorded at 4, as broca records every new run, resumes under the library that plans
+    // at 5.
+    assert!(session_conditions::check_plan_version(4).is_ok());
     let error = session_conditions::check_plan_version(1).unwrap_err();
     assert!(error.contains("compaction_plan_version 1"));
     assert!(error.contains("version 2"));
@@ -1603,7 +1651,7 @@ async fn an_applied_view_records_whether_it_kept_the_conversations_head() {
     let mut state = state::State::default();
     for (step, view) in [(1, later), (2, head), (3, after)] {
         state
-            .accept(&journal, &entries, view, &rules, Floor::none())
+            .accept(&journal, &entries, view, &rules, Floor::none(), recorded())
             .await
             .unwrap()
             .unwrap();
@@ -1615,6 +1663,7 @@ async fn an_applied_view_records_whether_it_kept_the_conversations_head() {
                     entries: &entries,
                     rules: &rules,
                     floor: Floor::none(),
+                    plan_version: recorded(),
                     next_mid: "m12345678.5",
                 },
             )

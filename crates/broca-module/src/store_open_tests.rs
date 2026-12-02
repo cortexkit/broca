@@ -130,7 +130,8 @@ async fn the_first_read_repairs_a_closed_sessions_damaged_log() {
         .into_iter()
         .map(|(_, mut record)| {
             if let Record::RunStart(start) = &mut record {
-                start.compaction_plan_version = Some(cortexkit_compaction_view::PLAN_VERSION);
+                start.compaction_plan_version =
+                    Some(broca_core::compaction_v2::conditions::RECORDED_PLAN_VERSION);
             }
             record
         })

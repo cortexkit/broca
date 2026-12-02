@@ -112,7 +112,8 @@ impl<P: broca_core::provider::Provider + 'static> RunExecutor for Loops<P> {
             ..
         } = job;
         if self.compacts(&control) {
-            control.new_log_compaction_plan_version = Some(broca_core::compaction_v2::PLAN_VERSION);
+            control.new_log_compaction_plan_version =
+                Some(broca_core::compaction_v2::conditions::RECORDED_PLAN_VERSION);
             control.admitted_context_limit = Some(200_000);
         }
         let result = async {

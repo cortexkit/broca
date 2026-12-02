@@ -458,8 +458,8 @@ where
     refuse_first_protocol_compaction(writer)?;
     refuse_unbuilt(&admission)?;
     // A session on the current compaction contract stays on it, and a new run on it freezes the
-    // view library's current plan version. A session that ran outside it
-    // moves onto it at the first run whose plan names a compaction provider: that run enrolls
+    // plan version broca records (`conditions::RECORDED_PLAN_VERSION`). A session that ran outside
+    // it moves onto it at the first run whose plan names a compaction provider: that run enrolls
     // it (see `crate::enroll`).
     let mut admission = admission;
     if let Some(manifest) = admission.manifest.clone() {
@@ -491,7 +491,7 @@ where
             crate::enroll::Refusal::WindowNotWhole,
         ));
     }
-    admission.compaction_plan_version = contract.then_some(cortexkit_compaction_view::PLAN_VERSION);
+    admission.compaction_plan_version = crate::compaction::recorded_plan_version(contract);
     let mut input = std::mem::take(&mut admission.input);
     if contract {
         admission.global_system = Arc::new(global_system(writer, parts, &mut input, &admission)?);

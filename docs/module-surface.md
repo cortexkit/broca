@@ -3039,10 +3039,20 @@ session refuses the log on load. Tool-result deliveries are a separate `delivere
 sender and template attributed by submission id; the render plan edits the stored output before
 appending kept deliveries. Every first-sent result kind can carry a queued tool-result send.
 
-Each run freezes the view library's plan version. An unfinished run cannot resume under a
-different version. A new run after completed older-version history freezes the current version
-and renders history under the new plan, with one prompt-cache rewrite rather than a permanent
-session freeze.
+Each run freezes a compaction plan version. New runs record version 4, though the view library
+plans at 5: a build that reads 5 ships one release before broca records 5, so a rollback by one
+release can still resume every run. An unfinished run resumes only under a version broca plans:
+2, 3, 4 or the library's current version. Runs recorded at 2, 3 or 4 check and plan their views
+at 4, where an encrypted reasoning part (OpenAI Responses, ChatGPT) is never bound to the history
+before it, so their requests keep their bytes. A run recorded at 5 plans at 5, where under
+`signed_parts: bound` an encrypted part is bound as signed thinking is. A new run after completed
+older-version history freezes the version broca records and renders history under it, with one
+prompt-cache rewrite rather than a permanent session freeze.
+
+The view rules' `signed_parts` come from the view library's `rules::for_model`. A run that froze
+the catalog's `preserved_reasoning` fact passes broca's own decision whether it drops reasoning
+from before the latest change (bound when it does, none when it doesn't); a run that froze none
+passes no fact and keeps the library's default for its model.
 
 Legacy logs never enroll in v2. They render their last applied v1 view, or raw history if they
 never applied one, and drop an outstanding v1 `view_due`. They make no v1 provider calls or new

@@ -518,7 +518,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .await
             .map_err(|error| format!("{error:?}"))?;
         let conditions = v2::host::conditions(&config, &entries, false, None, floor.as_deref())?;
-        v2::shown::next_request(&state, &entries, &conditions)
+        v2::shown::next_request(
+            &state,
+            &entries,
+            &conditions,
+            v2::conditions::ViewPlanVersion::of_run(start.compaction_plan_version),
+        )
     }
 
     /// The ordered send `submission_id` while it waits in the queue, read from its records.

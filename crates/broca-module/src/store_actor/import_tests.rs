@@ -1516,7 +1516,7 @@ async fn run_once_with_probe<W: Writer>(
         // A new session starts on the current compaction contract; one that has run keeps its own.
         new_log_compaction_plan_version: probe
             .is_none()
-            .then_some(cortexkit_compaction_view::PLAN_VERSION),
+            .then_some(broca_core::compaction_v2::conditions::RECORDED_PLAN_VERSION),
         ..Default::default()
     };
     let admission = broca_session_loop::admit::admission(

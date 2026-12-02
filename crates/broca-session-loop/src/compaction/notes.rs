@@ -86,7 +86,14 @@ async fn estimate<W: Writer>(
         serde_json::from_value((*admission.render_config).clone()).ok();
     let view = {
         let state = ctx.session.state.lock().await;
-        v2::shown::next_request_view(&state, &transcript.entries, conditions, fixed_view).cloned()
+        v2::shown::next_request_view(
+            &state,
+            &transcript.entries,
+            conditions,
+            super::view_plan_version(admission),
+            fixed_view,
+        )
+        .cloned()
     };
     let rides = super::placed_rides(&transcript.rides, admission);
     let prompt = v2::render::prompt_with_rides(
@@ -163,9 +170,8 @@ pub(super) fn check_restore(
     next: &cortexkit_role_compaction::view::View,
     render_route: Option<(&Admission, &CallOptions)>,
 ) -> Result<(), cortexkit_role_compaction::view::ViewRefusal> {
-    use cortexkit_compaction_view::render::{self, PlanItem};
+    use cortexkit_compaction_view::render::PlanItem;
     use cortexkit_role_compaction::{
-        part::Seal,
         rules::{RuleBreak, SignedParts},
         view::ViewRefusal,
     };
@@ -183,7 +189,13 @@ pub(super) fn check_restore(
         return Ok(());
     }
     let build = |view: &cortexkit_role_compaction::view::View| {
-        render::plan_view(boundary.entries, view, boundary.rules, boundary.floor)
+        v2::views::plan_view(
+            boundary.entries,
+            view,
+            boundary.rules,
+            boundary.floor,
+            boundary.plan_version,
+        )
     };
     let current = build(next)?;
     let legal =
@@ -258,7 +270,8 @@ pub(super) fn check_restore(
                 .find(|entry| entry.ordinal == ordinal)
             {
                 if let Some(part) = entry.parts.iter().find(|part| {
-                    part.seal == Seal::Signed && parts.iter().any(|shown| shown.id == part.id)
+                    boundary.plan_version.binds(&part.seal)
+                        && parts.iter().any(|shown| shown.id == part.id)
                 }) {
                     return Err(ViewRefusal::Rule(RuleBreak::SignedPartInvalid {
                         mid,

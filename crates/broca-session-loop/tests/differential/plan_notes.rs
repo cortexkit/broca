@@ -583,3 +583,6 @@ mod preserved_reasoning;
 
 #[path = "plan_notes/preserved_reasoning_fact.rs"]
 mod preserved_reasoning_fact;
+
+#[path = "plan_notes/view_binding.rs"]
+mod view_binding;

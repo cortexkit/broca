@@ -2,7 +2,7 @@
 
 use crate::{ContentBlock, Message, Role as HostRole};
 use cortexkit_role_compaction::{
-    part::{PartBody, ToolPart, ToolStatus},
+    part::{Part, PartBody, ToolPart, ToolStatus},
     read::Role,
 };
 
@@ -56,7 +56,8 @@ pub fn numbered_parts_of(role: HostRole, kinds: impl IntoIterator<Item = Numberi
                 )),
                 NumberingKind::Other => return false,
             };
-            cortexkit_compaction_view::tags::is_numbered(&role, &body)
+            // A host-built part is never one the host omits, so only its role and kind count.
+            cortexkit_compaction_view::tags::is_numbered(&role, &Part::new("", body))
         })
         .count() as u64
 }

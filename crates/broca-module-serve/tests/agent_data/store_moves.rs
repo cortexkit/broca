@@ -804,7 +804,8 @@ async fn store_session_in(
     if contract {
         for record in &mut seeded.records {
             if let broca_session_store::record::Record::RunStart(start) = record {
-                start.compaction_plan_version = Some(broca_core::compaction_v2::PLAN_VERSION);
+                start.compaction_plan_version =
+                    Some(broca_core::compaction_v2::conditions::RECORDED_PLAN_VERSION);
             }
         }
     }

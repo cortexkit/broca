@@ -167,9 +167,15 @@ pub fn conditions_of(
             "compaction context_limit or output reserve exceeds the protocol integer range".into(),
         );
     }
-    let mut conditions =
-        conditions::conditions(context_of(config, None).model, window, reserve, chained);
-    conditions::apply_reasoning_decision(&mut conditions.rules, config.frozen_render_config);
+    let mut conditions = conditions::conditions_with_fact(
+        context_of(config, None).model,
+        window,
+        reserve,
+        chained,
+        // Broca's own reasoning decision when the run froze the catalog's fact, never the raw
+        // catalog value (see `conditions::reasoning_fact`).
+        conditions::reasoning_fact(config.frozen_render_config),
+    );
     if statement_seq.is_some_and(|seq| seq > 9_007_199_254_740_991) {
         return Err("compaction statement_seq exceeds the protocol integer range".into());
     }

@@ -704,7 +704,7 @@ async fn a_plan_naming_a_compaction_provider_starts_on_the_contract_alike() {
     for start in &starts {
         assert_eq!(
             start["compaction_plan_version"],
-            json!(broca_core::compaction_v2::PLAN_VERSION),
+            json!(broca_core::compaction_v2::conditions::RECORDED_PLAN_VERSION),
             "{start}"
         );
     }

@@ -11,7 +11,7 @@ use cortexkit_role_compaction::{
     view::{AppliedView, EditOp, View, ViewRefusal},
 };
 
-use super::{received::ReceivedView, views};
+use super::{conditions::ViewPlanVersion, received::ReceivedView, views};
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct State {
@@ -240,7 +240,8 @@ impl State {
         Ok(())
     }
 
-    /// `floor` is the session's signed floor (`host::view_floor`).
+    /// `floor` is the session's signed floor (`host::view_floor`), and `plan_version` the
+    /// version the run's views plan at.
     pub async fn accept(
         &mut self,
         journal: &impl Journal,
@@ -248,6 +249,7 @@ impl State {
         received: impl Into<ReceivedView>,
         rules: &ProviderRules,
         floor: Floor<'_>,
+        plan_version: ViewPlanVersion,
     ) -> Result<Result<(), ViewRefusal>, String> {
         let received = received.into();
         received.check_size()?;
@@ -255,7 +257,7 @@ impl State {
         if let Err(refusal) = self
             .check_moved(journal, entries, view)
             .await?
-            .and_then(|()| views::check(entries, self.latest(), view, rules, floor))
+            .and_then(|()| views::check(entries, self.latest(), view, rules, floor, plan_version))
         {
             return Ok(Err(refusal));
         }
@@ -287,7 +289,13 @@ impl State {
                 .check_moved(journal, boundary.entries, view)
                 .await?
                 .and_then(|()| {
-                    views::check_boundary(boundary.entries, view, boundary.rules, boundary.floor)
+                    views::check_boundary(
+                        boundary.entries,
+                        view,
+                        boundary.rules,
+                        boundary.floor,
+                        boundary.plan_version,
+                    )
                 });
             let checked = match checked {
                 Ok(()) => {
@@ -385,9 +393,15 @@ impl State {
 /// this was told apart.
 fn head_kept(boundary: &Boundary<'_>, previous: Option<&View>, view: &View) -> bool {
     let first = |view: Option<&View>| {
-        super::render::plan_for_render(boundary.entries, view, boundary.rules, boundary.floor)
-            .ok()
-            .and_then(|(_, plan)| plan.items.into_iter().next())
+        super::render::plan_for_render(
+            boundary.entries,
+            view,
+            boundary.rules,
+            boundary.floor,
+            boundary.plan_version,
+        )
+        .ok()
+        .and_then(|(_, plan)| plan.items.into_iter().next())
     };
     match (first(previous), first(Some(view))) {
         (Some(before), Some(after)) => before == after,
@@ -401,5 +415,7 @@ pub struct Boundary<'a> {
     pub rules: &'a ProviderRules,
     /// The session's signed floor (`host::view_floor`).
     pub floor: Floor<'a>,
+    /// The version the run's views plan at.
+    pub plan_version: ViewPlanVersion,
     pub next_mid: &'a str,
 }

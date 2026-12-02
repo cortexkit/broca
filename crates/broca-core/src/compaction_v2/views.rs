@@ -7,15 +7,32 @@ use cortexkit_role_compaction::{
     view::{EditOp, View, ViewRefusal},
 };
 
+use super::conditions::ViewPlanVersion;
+
+/// [`render::plan_view`] at `plan_version`, the version the run's views plan at: a run recorded
+/// before plan version 5 keeps the binding rules it was planned under, so its requests keep
+/// their bytes.
+pub fn plan_view(
+    entries: &[Entry],
+    view: &View,
+    provider_rules: &ProviderRules,
+    floor: Floor<'_>,
+    plan_version: ViewPlanVersion,
+) -> Result<render::RenderPlan, ViewRefusal> {
+    render::plan_view_at(plan_version.get(), entries, view, provider_rules, floor)
+        .expect("a ViewPlanVersion names a plan version the view library plans")
+}
+
 /// Check a whole incoming view before any durable write or acknowledgement. `floor` is the
 /// session's signed floor (`host::view_floor`): a view keeping a signed part it covers is never
-/// refused for that part.
+/// refused for that part. `plan_version` is the version the run's views plan at.
 pub fn check(
     entries: &[Entry],
     previous: Option<&View>,
     next: &View,
     provider_rules: &ProviderRules,
     floor: Floor<'_>,
+    plan_version: ViewPlanVersion,
 ) -> Result<(), ViewRefusal> {
     if !next.verify() {
         return Err(ViewRefusal::BadChecksum);
@@ -28,7 +45,7 @@ pub fn check(
         });
     }
     render::check_carried(previous, next)?;
-    check_boundary(entries, next, provider_rules, floor)
+    check_boundary(entries, next, provider_rules, floor, plan_version)
 }
 
 /// The entry a moved-in session's move cut through: the one its compaction provider's first view
@@ -77,12 +94,14 @@ pub fn check_moved(
 /// A view's inserted image is accepted whatever the session stated it takes: a provider repeats
 /// an insert it made before (Magic Context repeats its image of the session's memories until its
 /// next fold), so refusing it would hold the session on an older view. A model that reads no
-/// images is shown the image's marker in its place (`host::inserted_media`).
+/// images is shown the image's marker in its place (`host::inserted_media`). `plan_version` is
+/// the version the run's views plan at.
 pub fn check_boundary(
     entries: &[Entry],
     view: &View,
     provider_rules: &ProviderRules,
     floor: Floor<'_>,
+    plan_version: ViewPlanVersion,
 ) -> Result<(), ViewRefusal> {
     for (index, edit) in view.edits.iter().enumerate() {
         let EditOp::Insert { message, .. } = &edit.op else {
@@ -101,7 +120,7 @@ pub fn check_boundary(
             });
         }
     }
-    render::plan_view(entries, view, provider_rules, floor).map(|_| ())
+    plan_view(entries, view, provider_rules, floor, plan_version).map(|_| ())
 }
 
 pub fn newest(entries: &[Entry]) -> Option<Cursor> {

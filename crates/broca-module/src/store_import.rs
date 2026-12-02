@@ -936,7 +936,7 @@ fn seed_start(
         context_limit: None,
         service_tier: None,
         route_decision_id: None,
-        compaction_plan_version: Some(broca_core::compaction_v2::PLAN_VERSION),
+        compaction_plan_version: Some(broca_core::compaction_v2::conditions::RECORDED_PLAN_VERSION),
         auth_selection: None,
         run_choices: Some(serde_json::json!({ "config": config })),
         origin: Some(origin),

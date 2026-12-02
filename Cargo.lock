@@ -1100,9 +1100,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-compaction-view"
-version = "0.5.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0cdbe95ef2bc7c408a32ab55fe18e016a1955757a5af31588d9135bfd18cb8fc"
+checksum = "9399a44d57dd9d77a26bd2808327b1ed2e4b8c994c3aca559510af9b6837055a"
 dependencies = [
  "cortexkit-role-compaction",
  "serde",
@@ -1210,9 +1210,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-role-compaction"
-version = "0.5.0"
+version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "836c21c94646b91ebadab583b56f1debda7ff38e14d16eab384c5a5c4d05133d"
+checksum = "2908f0ce52902b3c4c88729ee9061410b19f6a8fca006b88e4060d7e27589583"
 dependencies = [
  "cortexkit-role-llm-runner 0.10.8",
  "serde",

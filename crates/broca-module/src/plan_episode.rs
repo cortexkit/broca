@@ -101,17 +101,17 @@ pub(crate) fn freeze_manifest(
     Ok(())
 }
 
-/// The compaction plan version a run admitted under `manifest` asks for: the current one
-/// (`compaction_v2::PLAN_VERSION`) when the plan names a compaction provider, so the run records
-/// and renders under the current compaction contract, and `None` otherwise. The run loop
-/// decides from it using the session's own mode:
+/// The compaction plan version a run admitted under `manifest` asks for: the one broca records
+/// today (`compaction_v2::conditions::RECORDED_PLAN_VERSION`) when the plan names a compaction
+/// provider, so the run records and renders under the compaction contract, and `None` otherwise.
+/// The run loop decides from it using the session's own mode:
 /// - The run loop reads it for every run (`broca_session_loop::admit::session_contract`). A
 ///   session already on the contract stays on it. A session that ran outside it moves onto it
 ///   at the first run whose plan names a compaction provider.
 pub(crate) fn plan_compaction_version(manifest: Option<&PlanManifest>) -> Option<u32> {
     manifest
         .is_some_and(|manifest| matches!(broca_core::compaction::item(manifest), Ok(Some(_))))
-        .then_some(broca_core::compaction_v2::PLAN_VERSION)
+        .then_some(broca_core::compaction_v2::conditions::RECORDED_PLAN_VERSION)
 }
 
 #[cfg(test)]
@@ -255,7 +255,7 @@ mod tests {
         );
         assert_eq!(
             plan_compaction_version(Some(&compacted)),
-            Some(broca_core::compaction_v2::PLAN_VERSION)
+            Some(broca_core::compaction_v2::conditions::RECORDED_PLAN_VERSION)
         );
         let uncompacted = manifest(json!({"compaction_item": null}), "");
         assert_eq!(plan_compaction_version(Some(&uncompacted)), None);

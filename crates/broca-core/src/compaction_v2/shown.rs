@@ -11,14 +11,15 @@ use super::protocol::{notice::Conditions, read::Entry};
 /// The numbers the session's next request shows, keyed by `(mid, part id)`. That request
 /// renders the newest accepted view when it still passes the boundary check, else the applied
 /// view: the same choice `State::apply` makes at the next step boundary. A part the view drops,
-/// or one that shows no number, is absent.
+/// or one that shows no number, is absent. `plan_version` is the version the run's views plan at.
 pub fn next_request(
     state: &super::state::State,
     entries: &[Entry],
     conditions: &Conditions,
+    plan_version: super::conditions::ViewPlanVersion,
 ) -> Result<HashMap<(String, String), u64>, String> {
     let mut numbers = HashMap::new();
-    for item in next_render_plan(state, entries, conditions, None)?.items {
+    for item in next_render_plan(state, entries, conditions, plan_version, None)?.items {
         let PlanItem::Entry { mid, parts, .. } = item else {
             continue;
         };
@@ -32,10 +33,12 @@ pub fn next_request(
 }
 
 /// The view the next request would use with the transcript and conditions currently held.
+/// `plan_version` is the version the run's views plan at.
 pub fn next_request_view<'a>(
     state: &'a super::state::State,
     entries: &[Entry],
     conditions: &Conditions,
+    plan_version: super::conditions::ViewPlanVersion,
     step: Option<u64>,
 ) -> Option<&'a super::protocol::view::View> {
     let next_boundary = || {
@@ -47,6 +50,7 @@ pub fn next_request_view<'a>(
                     view,
                     &conditions.rules,
                     super::host::view_floor(conditions),
+                    plan_version,
                 )
                 .is_ok()
             })
@@ -62,9 +66,10 @@ fn next_render_plan(
     state: &super::state::State,
     entries: &[Entry],
     conditions: &Conditions,
+    plan_version: super::conditions::ViewPlanVersion,
     step: Option<u64>,
 ) -> Result<RenderPlan, String> {
-    let view = next_request_view(state, entries, conditions, step);
+    let view = next_request_view(state, entries, conditions, plan_version, step);
     let edits = view.map_or(&[][..], |view| view.edits.as_slice());
     let edits = render::edits_for_transcript(entries, edits);
     render::plan(entries, &edits)

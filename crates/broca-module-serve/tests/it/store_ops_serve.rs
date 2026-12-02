@@ -161,7 +161,8 @@ impl RunExecutor for StoreLoop {
             ..
         } = job;
         if Self::compacts(&control) {
-            control.new_log_compaction_plan_version = Some(broca_core::compaction_v2::PLAN_VERSION);
+            control.new_log_compaction_plan_version =
+                Some(broca_core::compaction_v2::conditions::RECORDED_PLAN_VERSION);
             control.admitted_context_limit = Some(200_000);
         }
         if self.marks.is_some() {

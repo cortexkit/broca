@@ -58,12 +58,14 @@ pub fn prompt_planned(
 /// What rendering `view` over `entries` keeps of them, before any message is rendered: the
 /// view's edits whose targets the transcript still holds, and the plan the shared view crate
 /// makes from them (no view keeps every entry whole). It checks the view's checksum first.
-/// `floor` is the session's signed floor (`host::view_floor`).
+/// `floor` is the session's signed floor (`host::view_floor`), and `plan_version` the version
+/// the run's views plan at.
 pub fn plan_for_render(
     entries: &[Entry],
     view: Option<&View>,
     rules: &ProviderRules,
     floor: cortexkit_compaction_view::rules::Floor<'_>,
+    plan_version: super::conditions::ViewPlanVersion,
 ) -> Result<(Vec<Edit>, render::RenderPlan), String> {
     let Some(view) = view else {
         let edits = render::edits_for_transcript(entries, &[]);
@@ -80,7 +82,7 @@ pub fn plan_for_render(
         view.built_through.clone(),
         view.new_signed.clone(),
     );
-    let plan = render::plan_view(entries, &filtered, rules, floor)
+    let plan = super::views::plan_view(entries, &filtered, rules, floor, plan_version)
         .map_err(|error| format!("compaction render plan refused: {error:?}"))?;
     Ok((filtered.edits, plan))
 }

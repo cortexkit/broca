@@ -835,12 +835,20 @@ pub(crate) async fn offline_prompt_with_view<W: Writer>(
             floor.as_deref(),
         ) {
             let state = ctx.session.state.lock().await;
-            let next = v2::shown::next_request_view(&state, &transcript.entries, &conditions, None);
+            let plan_version = view_plan_version(admission);
+            let next = v2::shown::next_request_view(
+                &state,
+                &transcript.entries,
+                &conditions,
+                plan_version,
+                None,
+            );
             let boundary = v2::state::Boundary {
                 step,
                 entries: &transcript.entries,
                 rules: &conditions.rules,
                 floor: v2::host::view_floor(&conditions),
+                plan_version,
                 next_mid: "",
             };
             view = next
@@ -1256,6 +1264,18 @@ fn finish(
     Ok(opts)
 }
 
+/// The version the run's views are checked and planned at, from the plan version its admission
+/// recorded (`v2::conditions::ViewPlanVersion`).
+pub fn view_plan_version(admission: &Admission) -> v2::conditions::ViewPlanVersion {
+    v2::conditions::ViewPlanVersion::of_run(admission.compaction_plan_version)
+}
+
+/// The plan version a new run records: broca's recorded version on the compaction contract
+/// (`v2::conditions::RECORDED_PLAN_VERSION`), none off it.
+pub(crate) fn recorded_plan_version(contract: bool) -> Option<u32> {
+    contract.then_some(v2::conditions::RECORDED_PLAN_VERSION)
+}
+
 /// Applies at step `step`'s boundary the view the provider handed over, if it still fits the
 /// transcript, and finishes a marker a crash left owed before the step starts. `Err` from the
 /// inner result means the run must end `compaction_unavailable`.
@@ -1285,6 +1305,7 @@ pub async fn apply_boundary<W: Writer, P, T>(
             entries: &entries,
             rules: &conditions.rules,
             floor: v2::host::view_floor(&conditions),
+            plan_version: view_plan_version(admission),
             next_mid: NEXT_MID,
         },
     )
@@ -1381,6 +1402,7 @@ pub async fn prepare<W: Writer, P: broca_core::provider::Provider, T>(
             rides: &rides,
             stored,
             conditions: &conditions,
+            plan_version: view_plan_version(admission),
             previous: previous.as_ref(),
             current: &current,
             // Expiry counts from the last request that reached the cache, by the lifetime that

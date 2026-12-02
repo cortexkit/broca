@@ -134,54 +134,103 @@ pub fn setup_request(
     setup
 }
 
-/// The library, rather than host-local tables, owns the rule defaults.
+/// The rules for a run that froze no preserved-reasoning fact: the view library's defaults for
+/// the model, which broca doesn't override.
 pub fn conditions(
     model: ModelRef,
     context_window: u64,
     output_reserve: u64,
     chained: bool,
 ) -> Conditions {
-    let mut rules = cortexkit_compaction_view::rules::defaults(&model.model);
+    conditions_with_fact(model, context_window, output_reserve, chained, None)
+}
+
+/// [`conditions`] from the view library's `rules::for_model`. `preserved_reasoning` is what
+/// [`reasoning_fact`] returns for the run: `None` keeps the library's default for the model.
+pub fn conditions_with_fact(
+    model: ModelRef,
+    context_window: u64,
+    output_reserve: u64,
+    chained: bool,
+    preserved_reasoning: Option<bool>,
+) -> Conditions {
+    let mut rules = cortexkit_compaction_view::rules::for_model(&model.model, preserved_reasoning);
     if chained {
         rules.history_edit_cost = cortexkit_role_compaction::rules::EditCost::FullResend;
     }
     Conditions::new(model, context_window, output_reserve, rules)
 }
 
-/// Sets `rules.signed_parts` from the reasoning decision of a run that froze
-/// `frozen_render_config`: bound when broca leaves out reasoning from before the latest change,
-/// none when it doesn't (`crate::signed_floor::drops_reasoning_before_change`). A view the
-/// provider plans then drops the same reasoning broca's own cut does. A config that states no
-/// `preserved_reasoning` keeps the library's default for the model, so every run admitted
-/// without the fact keeps the rules it had before.
-pub fn apply_reasoning_decision(
-    rules: &mut cortexkit_role_compaction::rules::ProviderRules,
-    frozen_render_config: &serde_json::Value,
-) {
-    use cortexkit_role_compaction::rules::SignedParts;
-    if crate::signed_floor::preserved_reasoning(frozen_render_config).is_none() {
-        return;
+/// The preserved-reasoning fact to hand the view library's `rules::for_model` for a run that
+/// froze `frozen_render_config`. When the run froze the catalog's fact, this is broca's own
+/// decision (`crate::signed_floor::drops_reasoning_before_change`), not the catalog value: the
+/// library binds every family on `true`, but broca drops reasoning only on the families it knows
+/// how to drop on, and a view must declare exactly what broca's renderer does on the route. So
+/// a view the provider plans drops the same reasoning broca's own cut does. A config that states
+/// no `preserved_reasoning` gives `None`, the library's default for the model, so every run
+/// admitted without the fact keeps the rules it had before.
+pub fn reasoning_fact(frozen_render_config: &serde_json::Value) -> Option<bool> {
+    crate::signed_floor::preserved_reasoning(frozen_render_config)
+        .map(|_| crate::signed_floor::drops_reasoning_before_change(frozen_render_config))
+}
+
+/// The plan version broca records on each new contract run. It stays 4 while the view library's
+/// `PLAN_VERSION` is 5, because a build from before this library version refuses to resume a run
+/// recorded at 5 ([`check_plan_version`]). It moves to the library's `PLAN_VERSION` one release
+/// after a build that reads 5 is live, so a rollback by one release keeps working.
+pub const RECORDED_PLAN_VERSION: u32 = 4;
+
+/// The plan version a run's views are checked and planned at, from the version the run
+/// recorded. Runs recorded at 2, 3 or 4 all plan at 4, as broca planned them before plan
+/// version 5 existed: at 4 an encrypted reasoning part (OpenAI Responses or ChatGPT) is never
+/// bound to the history before it. A run recorded at 5 plans at 5, where under `bound` rules it
+/// is. Build it only from a version [`check_plan_version`] accepted, or from none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ViewPlanVersion(u32);
+
+impl ViewPlanVersion {
+    /// For a run that recorded `recorded`. A run that recorded none has no views, and plans its
+    /// empty view as runs before plan version 5 did. A version newer than this build's is
+    /// refused on resume ([`check_plan_version`]); anything else that checks a view for such a
+    /// run checks it at the newest version this build plans.
+    pub fn of_run(recorded: Option<u32>) -> Self {
+        match recorded {
+            Some(version) if version > 4 => {
+                Self(version.min(cortexkit_compaction_view::PLAN_VERSION))
+            }
+            _ => Self(4),
+        }
     }
-    rules.signed_parts = if crate::signed_floor::drops_reasoning_before_change(frozen_render_config)
-    {
-        SignedParts::Bound
-    } else {
-        SignedParts::None
-    };
+
+    pub fn get(self) -> u32 {
+        self.0
+    }
+
+    /// Whether a part with `seal` is bound to the history before it under `bound` rules at this
+    /// version: a signed part always, an encrypted one from plan version 5 on.
+    pub fn binds(self, seal: &cortexkit_role_compaction::part::Seal) -> bool {
+        use cortexkit_role_compaction::part::Seal;
+        match seal {
+            Seal::Signed => true,
+            Seal::Encrypted => self.0 >= 5,
+            _ => false,
+        }
+    }
 }
 
 /// A version change could change provider bytes on resume, even when the view
 /// records themselves still decode. Refuse by the field's name before rendering.
 ///
-/// Version 3 resumes under 4 unchanged: the two differ only in reply cleaning, and broca
-/// cleans every reply as version 3 did until it freezes the cleaning per run.
+/// Versions 3 and 4 resume as broca rendered them before: 3 and 4 differ only in reply
+/// cleaning, and broca cleans every reply as version 3 did until it freezes the cleaning per
+/// run. A run recorded at 2, 3 or 4 checks and plans its views at 4 ([`ViewPlanVersion`]).
 pub fn check_plan_version(recorded: u32) -> Result<(), String> {
     let supported = cortexkit_compaction_view::PLAN_VERSION;
-    if recorded == 2 || recorded == 3 || recorded == supported {
+    if (2..=4).contains(&recorded) || recorded == supported {
         return Ok(());
     }
     Err(format!(
-        "compaction_plan_version {recorded} cannot resume; supported compaction plan version 2, 3 or version {supported}"
+        "compaction_plan_version {recorded} cannot resume; supported compaction plan version 2, 3, 4 or version {supported}"
     ))
 }
 
@@ -354,5 +403,34 @@ mod reasoning_decision_tests {
             assert_eq!(conditions.rules.signed_parts, SignedParts::None, "{family}");
             assert!(conditions.signed_floor.is_none());
         }
+    }
+}
+
+/// Broca records plan version 4 on new runs while the view library plans at 5, and each run's
+/// views plan at the version its record allows: 4 for every run recorded before 5, where an
+/// encrypted part never binds, and 5 for a run recorded at 5, where it does.
+#[cfg(test)]
+mod plan_version_tests {
+    use super::{check_plan_version, ViewPlanVersion, RECORDED_PLAN_VERSION};
+    use cortexkit_role_compaction::part::Seal;
+
+    #[test]
+    fn new_runs_record_4_and_every_recorded_version_plans_at_its_binding() {
+        assert_eq!(RECORDED_PLAN_VERSION, 4);
+        assert_eq!(cortexkit_compaction_view::PLAN_VERSION, 5);
+        for recorded in [2, 3, 4, 5] {
+            assert!(check_plan_version(recorded).is_ok(), "{recorded}");
+        }
+        for recorded in [None, Some(2), Some(3), Some(4)] {
+            let version = ViewPlanVersion::of_run(recorded);
+            assert_eq!(version.get(), 4, "{recorded:?}");
+            assert!(version.binds(&Seal::Signed));
+            assert!(!version.binds(&Seal::Encrypted));
+        }
+        let five = ViewPlanVersion::of_run(Some(5));
+        assert_eq!(five.get(), 5);
+        assert!(five.binds(&Seal::Signed));
+        assert!(five.binds(&Seal::Encrypted));
+        assert!(!five.binds(&Seal::None));
     }
 }
