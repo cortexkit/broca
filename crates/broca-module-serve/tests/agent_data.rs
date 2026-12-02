@@ -604,9 +604,19 @@ fn assert_code(result: Result<Value, Value>, code: &str) -> Value {
 async fn describe_is_internal_and_declares_the_agent_owned_store() {
     let rig = Rig::new("describe", Arc::new(FakeDoor::default())).await;
     let mut internal = Wire::new(&rig, entorhinal(), true).await;
+    let describe = internal.call("describe", json!({})).await.unwrap();
+    let mut bytes = serde_json::to_vec_pretty(&describe).unwrap();
+    bytes.push(b'\n');
+    let golden =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/golden/agent_data.describe.json");
+    if std::env::var_os("BROCA_UPDATE_GOLDEN").is_some() {
+        std::fs::write(&golden, &bytes).unwrap();
+    }
     assert_eq!(
-        internal.call("describe", json!({})).await.unwrap(),
-        serde_json::from_str::<Value>(include_str!("golden/agent_data.describe.json")).unwrap()
+        String::from_utf8(bytes).unwrap(),
+        std::fs::read_to_string(&golden).unwrap(),
+        "refresh {} with BROCA_UPDATE_GOLDEN=1",
+        golden.display()
     );
     let manifest = internal.manifest.clone();
     assert!(manifest["capabilities"]["provides"]
@@ -947,6 +957,7 @@ async fn contract_request_vectors_pass_through_internal_serve() {
             "release with uppercase archive id"
             | "release with short archive id"
             | "release with non-hex archive id" => &["archive"],
+            "uppercase sourceCutId" | "sourceCutId on export" => &["sourceCutId"],
             _ => &[],
         };
         for member in members {

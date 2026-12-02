@@ -49,10 +49,21 @@ The archive form of `agent_data.release` names an archive id instead of another 
 An archive tombstone hides the retained copy and refuses both reads and writes with
 `session_held_elsewhere`. The message says that the agent is archived, and `detail.archive`
 names the archive id. A restore uses a new cut id for `diverged`, `import`, and `activate`,
-even on the original Mac.
+even on the original Mac. A restore from an archive file also names the archive's cut as
+`sourceCutId` on `import`, `activate` and `abort` (agent-data 0.4.2). broca accepts it and
+needs nothing from it: it finds the session by its ref, checks the bytes against the digest
+the door serves with them, and keys the steps by the restore's own cut id. On the Mac that
+wrote the archive, `activate` removes the archive tombstone and the session takes reads and
+sends again; an `abort` drops only that restore's staging and leaves the archived copy and
+its tombstone as the release left them. `sourceCutId` is part of the request a repeat is
+compared with, so adding or dropping it on a repeat is refused `id_reused`.
 
 `agent_data.describe` advertises archive support with `archive: true`, and
 `agent_data.release` accepts releases to an archive. Releases to another Mac are unchanged.
+`describe` also declares `formats`: for each ref kind it holds, `writes` names the newest
+record-fields floor this build writes (`broca/record-fields-v2`), and `reads` lists every
+record-fields floor it knows (`broca/record-fields-v1`, `broca/record-fields-v2`). The strings
+are the floor names of `broca_records::floor::KNOWN_FEATURES` with `/` replaced by `-`.
 
 Before a session's first record is written, its writer records the session's row. If the
 index can't take it, the writer creates and syncs the owner-only, content-free

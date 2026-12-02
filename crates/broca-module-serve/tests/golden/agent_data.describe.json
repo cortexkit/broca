@@ -1,6 +1,22 @@
 {
   "archive": true,
   "external": false,
-  "ref_kinds": ["broca-session"],
-  "stores": [{"name": "broca/session-wals", "sync_class": "agent"}]
+  "formats": {
+    "reads": [
+      "broca/record-fields-v1",
+      "broca/record-fields-v2"
+    ],
+    "writes": {
+      "broca-session": "broca/record-fields-v2"
+    }
+  },
+  "ref_kinds": [
+    "broca-session"
+  ],
+  "stores": [
+    {
+      "name": "broca/session-wals",
+      "sync_class": "agent"
+    }
+  ]
 }

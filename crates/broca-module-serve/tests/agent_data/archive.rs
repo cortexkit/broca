@@ -193,3 +193,156 @@ async fn archive_restores_its_transcript_to_the_same_store_under_a_new_cut() {
     let after = reader.management("session.read", json!({})).await.unwrap();
     assert_eq!(after["messages"], before["messages"]);
 }
+
+/// The cut a restore from an archive file names as `sourceCutId`: the one the archive's release
+/// above was sealed under.
+const SOURCE_CUT: &str = CUT;
+/// A restore the driver aborts after its import, before activation.
+const ABORTED_RESTORE: &str = "abababababababababababababababab";
+
+/// `params` as a restore from an archive file sends them to `import`, `activate` and `abort`.
+fn naming_source_cut(mut params: Value, source_cut: bool) -> Value {
+    if source_cut {
+        params["sourceCutId"] = json!(SOURCE_CUT);
+    }
+    params
+}
+
+/// Archive a session, then restore it on the same computer: first a restore the driver aborts
+/// after its import, then one it completes, each under its own cut id. With `source_cut`, the
+/// restore names the archive's cut as `sourceCutId` on `import`, `activate` and `abort`, as a
+/// restore from an archive file does; without it, as a driver older than that member does. broca
+/// finds the session by its ref and checks the bytes against the door's sealed digest, so both
+/// must behave the same.
+async fn restore_on_the_archiving_computer(source_cut: bool) {
+    let rig = Rig::new("archive-source-cut", Arc::new(FakeDoor::default())).await;
+    // A send checks that the session's project folder exists, so the session lives in one.
+    let session = BindIdentity::new(rig.root.clone(), "broca", "archivable");
+    rig.seed(&session, true).await;
+    let mut reader = Wire::new(&rig, Value::Null, false).await;
+    reader.bind_session(&session).await;
+    let before = reader.management("session.read", json!({})).await.unwrap();
+    assert!(!before["messages"].as_array().unwrap().is_empty());
+    // What a send answers on a session that never moved, on this rig.
+    let control = BindIdentity::new(rig.root.clone(), "broca", "never-moved");
+    rig.seed(&control, true).await;
+    let mut control_reader = Wire::new(&rig, Value::Null, false).await;
+    control_reader.bind_session(&control).await;
+    let control_send = control_reader.management("session.send", send()).await;
+    if let Err(error) = &control_send {
+        assert_ne!(error["code"], "session_held_elsewhere", "{error}");
+        assert_ne!(error["code"], "session_moving", "{error}");
+    }
+
+    let mut mover = Wire::new(&rig, entorhinal(), true).await;
+    let archived_cut = exported(&rig, &mut mover, &session).await;
+    let release_request = release(&archived_cut);
+    let released = mover
+        .call("release", release_request.clone())
+        .await
+        .unwrap();
+    assert_eq!(released, json!({"enforced":true}));
+    record_sample("release-archive-request.json", &release_request, source_cut);
+    record_sample("release-archive-reply.json", &released, source_cut);
+    let tombstone = rig.fence(&session).with_extension("moved");
+    assert!(tombstone.exists());
+    // The copy the archive's release keeps here, hidden behind its tombstone.
+    let archived = rig.stored(&session);
+    assert!(!archived.is_empty());
+
+    // An abort during a restore drops only that restore's staging: the archived copy and its
+    // tombstone stay exactly as the release left them, so a later restore still finds them.
+    rig.door.seal(ABORTED_RESTORE);
+    let aborted = rig.params(ABORTED_RESTORE, std::slice::from_ref(&session));
+    assert_eq!(
+        mover.call("diverged", aborted.clone()).await.unwrap()["refs"][0]["state"],
+        "at_cut"
+    );
+    let aborted = naming_source_cut(aborted, source_cut);
+    mover.call("import", aborted.clone()).await.unwrap();
+    assert!(rig.staged(ABORTED_RESTORE, &session).exists());
+    let abort_reply = mover.call("abort", aborted.clone()).await.unwrap();
+    assert_eq!(abort_reply, json!({}));
+    assert!(!rig.staged(ABORTED_RESTORE, &session).exists());
+    assert_eq!(rig.stored(&session), archived);
+    assert!(tombstone.exists());
+    assert_code(
+        reader.management("session.read", json!({})).await,
+        "session_held_elsewhere",
+    );
+    assert_code(
+        reader.management("session.send", send()).await,
+        "session_held_elsewhere",
+    );
+    if source_cut {
+        // `sourceCutId` is part of the request a repeat is compared with.
+        let mut without = aborted.clone();
+        without.as_object_mut().unwrap().remove("sourceCutId");
+        assert_code(mover.call("abort", without).await, "id_reused");
+    }
+    record_sample("abort-request.json", &aborted, source_cut);
+    record_sample("abort-reply.json", &abort_reply, source_cut);
+
+    // The restore that completes, under a fresh cut id of its own.
+    rig.door.seal(BACK);
+    let restore = rig.params(BACK, std::slice::from_ref(&session));
+    // A restore's `diverged` carries no `sourceCutId`. The driver aborts the restore unless
+    // every ref answers `at_cut`.
+    let diverged = mover.call("diverged", restore.clone()).await.unwrap();
+    let states = diverged["refs"].as_array().unwrap();
+    assert_eq!(states.len(), 1, "{diverged}");
+    assert_eq!(states[0]["state"], "at_cut", "{diverged}");
+    record_sample("diverged-request.json", &restore, source_cut);
+    record_sample("diverged-reply.json", &diverged, source_cut);
+    let restore = naming_source_cut(restore, source_cut);
+    let imported = mover.call("import", restore.clone()).await.unwrap();
+    assert_eq!(imported["items"].as_array().unwrap().len(), 1, "{imported}");
+    let activated = mover.call("activate", restore.clone()).await.unwrap();
+    assert_eq!(activated, json!({}));
+    assert!(!tombstone.exists());
+    let after = reader.management("session.read", json!({})).await.unwrap();
+    assert_eq!(after["messages"], before["messages"]);
+    rig.registry.check_move(&session, true).unwrap();
+    // This rig's executor runs no session, so a send that passes every move fence ends at the
+    // executor. The restored session's send must end exactly where a send on a session that
+    // never moved does.
+    let sent = reader.management("session.send", send()).await;
+    assert_eq!(sent, control_send, "send after restore");
+
+    let describe = mover.call("describe", json!({})).await.unwrap();
+    record_sample("describe-reply.json", &describe, source_cut);
+    record_sample("import-request.json", &restore, source_cut);
+    record_sample("import-reply.json", &imported, source_cut);
+    record_sample("activate-request.json", &restore, source_cut);
+    record_sample("activate-reply.json", &activated, source_cut);
+}
+
+fn send() -> Value {
+    json!({"prompt":"hi", "model":{"provider":"stub","model":"m"}})
+}
+
+/// Writes `body` as a reader sample under `BROCA_AGENT_DATA_SAMPLES`, from the restore that names
+/// its source cut only.
+fn record_sample(name: &str, body: &Value, source_cut: bool) {
+    let Some(dir) = std::env::var_os("BROCA_AGENT_DATA_SAMPLES") else {
+        return;
+    };
+    if !source_cut {
+        return;
+    }
+    let dir = PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut bytes = serde_json::to_vec_pretty(body).unwrap();
+    bytes.push(b'\n');
+    std::fs::write(dir.join(name), bytes).unwrap();
+}
+
+#[tokio::test]
+async fn restore_naming_the_archives_cut_reopens_the_session_and_abort_keeps_the_archived_copy() {
+    restore_on_the_archiving_computer(true).await;
+}
+
+#[tokio::test]
+async fn restore_without_a_source_cut_reopens_the_session_and_abort_keeps_the_archived_copy() {
+    restore_on_the_archiving_computer(false).await;
+}

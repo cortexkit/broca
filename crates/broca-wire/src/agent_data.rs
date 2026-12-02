@@ -45,7 +45,7 @@ pub fn session_reference(harness: &str, project_root: &str, session: &str) -> re
 /// these bytes through the session door, rather than asking the operator to copy
 /// files owned by a different program, so `external` is false.
 pub fn describe_reply() -> describe::DescribeReply {
-    describe::DescribeReply::new(
+    let reply = describe::DescribeReply::new(
         vec![BROCA_SESSION_REF_KIND.to_owned()],
         vec![describe::Store::new(
             "broca/session-wals",
@@ -53,5 +53,26 @@ pub fn describe_reply() -> describe::DescribeReply {
         )],
         false,
     )
-    .with_archive(true)
+    .with_archive(true);
+    let formats = formats(&reply.ref_kinds);
+    reply.with_formats(formats)
+}
+
+/// The format strings `describe` declares, named after the session store's record-fields floor
+/// names (`broca_records::floor`). Each of `ref_kinds` is written in the newest floor this build
+/// writes, and every record-fields floor this build knows is listed as readable. A floor name's
+/// `/` becomes `-`, so `record-fields/v2` is declared as `broca/record-fields-v2`.
+fn formats(ref_kinds: &[String]) -> describe::Formats {
+    let format = |floor: &str| format!("broca/{}", floor.replace('/', "-"));
+    let writes = format(broca_records::floor::newest_record_fields_feature());
+    describe::Formats::new(
+        ref_kinds
+            .iter()
+            .map(|kind| (kind.clone(), writes.clone()))
+            .collect(),
+        broca_records::floor::record_fields_features()
+            .into_iter()
+            .map(format)
+            .collect(),
+    )
 }

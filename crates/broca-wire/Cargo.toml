@@ -10,6 +10,9 @@ description = "Client-facing wire contracts for the broca session management sur
 [dependencies]
 broca-core = { path = "../broca-core" }
 broca-protocol = { path = "../broca-protocol" }
+# The agent-data `describe` reply derives its declared formats from the record-fields floor
+# names this build knows.
+broca-records = { path = "../broca-records" }
 serde.workspace = true
 serde_json.workspace = true
 # The role crate provides the types for role.describe answers and steer delivery receipts in

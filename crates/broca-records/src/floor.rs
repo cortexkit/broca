@@ -54,6 +54,31 @@ pub const KNOWN_FEATURES: &[&str] = &[
     TOOL_ROUTES_FEATURE,
 ];
 
+/// The prefix every record-fields floor name starts with, followed by `v` and its number.
+const RECORD_FIELDS_PREFIX: &str = "record-fields/v";
+
+/// Every record-fields floor name in [`KNOWN_FEATURES`], oldest first. This build reads sessions
+/// written under each of them.
+pub fn record_fields_features() -> Vec<&'static str> {
+    let mut names: Vec<(u32, &'static str)> = KNOWN_FEATURES
+        .iter()
+        .filter_map(|name| {
+            let number = name.strip_prefix(RECORD_FIELDS_PREFIX)?.parse().ok()?;
+            Some((number, *name))
+        })
+        .collect();
+    names.sort_unstable();
+    names.into_iter().map(|(_, name)| name).collect()
+}
+
+/// The newest record-fields floor name in [`KNOWN_FEATURES`]: the one this build raises the
+/// floor to before it writes a session, so the format its new sessions are in.
+pub fn newest_record_fields_feature() -> &'static str {
+    record_fields_features()
+        .pop()
+        .expect("KNOWN_FEATURES names a record-fields floor")
+}
+
 /// Serializes raises within this process, so two raises at once cannot each read the old floor
 /// and have one rename drop the other's name.
 static RAISE_LOCK: Mutex<()> = Mutex::new(());

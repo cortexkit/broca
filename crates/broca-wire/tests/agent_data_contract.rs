@@ -72,15 +72,45 @@ fn session_reference_v2_uses_bare_runner_and_ignores_folder() {
 
 #[test]
 fn broca_describe_names_its_agent_owned_wal_store() {
+    // The exact bytes entorhinal receives. A record-fields floor name added to
+    // `KNOWN_FEATURES` changes the declared formats, and so these bytes.
     assert_eq!(
-        serde_json::to_value(agent_data::describe_reply()).unwrap(),
-        json!({
-            "archive": true,
-            "ref_kinds": ["broca-session"],
-            "stores": [{"name": "broca/session-wals", "sync_class": "agent"}],
-            "external": false
-        })
+        serde_json::to_string(&agent_data::describe_reply()).unwrap(),
+        concat!(
+            r#"{"ref_kinds":["broca-session"],"#,
+            r#""stores":[{"name":"broca/session-wals","sync_class":"agent"}],"#,
+            r#""external":false,"archive":true,"#,
+            r#""formats":{"writes":{"broca-session":"broca/record-fields-v2"},"#,
+            r#""reads":["broca/record-fields-v1","broca/record-fields-v2"]}}"#
+        )
     );
+}
+
+#[test]
+fn describe_formats_follow_every_record_fields_floor_this_build_knows() {
+    let reply = agent_data::describe_reply();
+    let formats = reply.formats.as_ref().expect("describe declares formats");
+    let known: Vec<(u32, String)> = broca_records::floor::KNOWN_FEATURES
+        .iter()
+        .filter_map(|name| {
+            let number = name.strip_prefix("record-fields/v")?.parse().ok()?;
+            Some((number, format!("broca/{}", name.replace('/', "-"))))
+        })
+        .collect();
+    let mut reads = formats.reads.clone();
+    reads.sort();
+    let mut expected: Vec<String> = known.iter().map(|(_, format)| format.clone()).collect();
+    expected.sort();
+    assert_eq!(reads, expected);
+    let newest = &known.iter().max().expect("a record-fields floor").1;
+    assert_eq!(
+        formats.writes.keys().collect::<Vec<_>>(),
+        reply.ref_kinds.iter().collect::<Vec<_>>()
+    );
+    for (kind, written) in &formats.writes {
+        assert_eq!(written, newest, "{kind}");
+        assert!(formats.reads.contains(written), "{kind}");
+    }
 }
 
 #[test]
