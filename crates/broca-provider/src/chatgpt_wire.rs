@@ -8,7 +8,9 @@ use uuid::Uuid;
 pub(crate) const ROUTING_HINT_HEADER: &str = "x-codex-routing-hint";
 
 pub(crate) fn routing_hint(model: &str, service_tier: Option<&str>) -> Option<String> {
-    // Codex omits the explicit default tier; broca still preserves it in legacy bodies.
+    // Codex omits the explicit default tier. broca's older service-tier spellings put
+    // `service_tier: "default"` in the request body, and that body stays as it is; only
+    // the hint leaves the tier out.
     // Codex omits the hint on tool-approval review requests, which broca does not send.
     let value = match service_tier.filter(|tier| *tier != "default") {
         Some(tier) => format!("model={model};tier={tier}"),

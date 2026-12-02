@@ -11,6 +11,11 @@ description = "broca provider module: owns one provider's SSE transport + auth, 
 name = "media-live-check"
 required-features = ["live"]
 
+[[example]]
+name = "media-limit-refusal-probe"
+required-features = ["live"]
+test = true
+
 [features]
 test-attachments = ["broca-core/test-attachments"]
 # E2E-only virtual retry waits; keeps transport retry decisions real without waiting out backoff.

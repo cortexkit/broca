@@ -1,6 +1,8 @@
 //! Credential-safe media carrier probe. No flags (or `--dry-run`) renders but sends nothing.
 //! Live use is reserved for the Mac operator: see `docs/media-families.md`.
 
+#[path = "media-live/connection.rs"]
+mod connection;
 #[path = "media-live/error_detail.rs"]
 mod error_detail;
 #[path = "media-live/plan.rs"]
@@ -267,11 +269,7 @@ fn render(
 }
 
 fn probe_identity() -> Result<BindIdentity, &'static str> {
-    Ok(BindIdentity::new(
-        std::env::current_dir().map_err(|_| "working_directory_unavailable")?,
-        "media-live-check",
-        "media-live-check",
-    ))
+    connection::identity("media-live-check")
 }
 
 fn oauth_config(
@@ -281,22 +279,16 @@ fn oauth_config(
     install_id: &str,
     account_id: Option<&str>,
 ) -> Result<FrozenRenderConfig, &'static str> {
-    let mut resolved = frozen.clone();
-    resolved.claude_code_persona = Some(
-        claude_code_identity::fresh_persona(
-            install_id,
-            account_id,
-            route
-                .credential
-                .as_deref()
-                .ok_or("named_credential_required")?,
-            identity,
-            None,
-            1,
-        )
-        .map_err(|_| "oauth_persona_unavailable")?,
-    );
-    Ok(resolved)
+    connection::oauth_config(
+        route
+            .credential
+            .as_deref()
+            .ok_or("named_credential_required")?,
+        frozen,
+        identity,
+        install_id,
+        account_id,
+    )
 }
 
 fn preview_config(
@@ -361,19 +353,8 @@ async fn send_once(
     redactions: &[&str],
 ) -> Result<Observation, &'static str> {
     budget.take()?;
-    let url = reqwest::Url::parse(&request.url).map_err(|_| "invalid_request_url")?;
-    let mut builder = client
-        .for_host(url.host_str() == Some("api.anthropic.com"))
-        .post(url);
-    for (name, value) in &request.headers {
-        builder = builder.header(name, value);
-    }
     // Neither HTTP failures nor truncated streams are retried. Even a timeout spends its slot.
-    let mut response = builder
-        .body(request.body)
-        .send()
-        .await
-        .map_err(|_| "transport_failed")?;
+    let mut response = connection::post(client, request).await?;
     let status = response.status().as_u16();
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(|_| "response_read_failed")? {
@@ -589,44 +570,12 @@ fn prefix_stable(previous: &[u8], next: &[u8], family: WireFamilyId) -> bool {
 }
 
 fn auth(route: &Route, token: String) -> Result<AuthHandle, &'static str> {
-    if route.family == WireFamilyId::OpenAiResponsesChatgpt {
-        let claims = token
-            .split('.')
-            .nth(1)
-            .ok_or("invalid_chatgpt_credential")?;
-        let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .decode(claims)
-            .map_err(|_| "invalid_chatgpt_credential")?;
-        let claims: Value =
-            serde_json::from_slice(&bytes).map_err(|_| "invalid_chatgpt_credential")?;
-        let account = claims
-            .pointer("/https:~1~1api.openai.com~1auth/chatgpt_account_id")
-            .and_then(Value::as_str)
-            .ok_or("chatgpt_account_missing")?;
-        return Ok(AuthHandle::Headers(vec![
-            ("authorization".into(), format!("Bearer {token}")),
-            ("ChatGPT-Account-Id".into(), account.into()),
-            ("session-id".into(), "media-live-check".into()),
-        ]));
-    }
-    if route
-        .credential
-        .as_deref()
-        .is_some_and(|name| name.starts_with("apikey:"))
-    {
-        let header = match route.family {
-            WireFamilyId::AnthropicMessages => Some("x-api-key"),
-            WireFamilyId::Gemini => Some("x-goog-api-key"),
-            _ => None,
-        };
-        if let Some(header) = header {
-            return Ok(AuthHandle::ApiKeyHeader {
-                header: header.into(),
-                value: token,
-            });
-        }
-    }
-    Ok(AuthHandle::Bearer(token))
+    connection::auth(
+        route.family,
+        route.credential.as_deref(),
+        token,
+        "media-live-check",
+    )
 }
 
 fn preview(
@@ -1015,6 +964,7 @@ mod tests {
                 &preview_config(&route, &frozen).unwrap(),
                 &history,
                 &fixtures(),
+                &route.tool_choice(),
             )
             .unwrap(),
         )
@@ -1142,8 +1092,10 @@ mod tests {
             let mut history = initial_history();
             for stage in 0..2 {
                 add_exchange(&mut history, &frozen, &fixtures, stage);
-                let body =
-                    String::from_utf8(render(&preview, &history, &fixtures).unwrap()).unwrap();
+                let body = String::from_utf8(
+                    render(&preview, &history, &fixtures, &route.tool_choice()).unwrap(),
+                )
+                .unwrap();
                 assert!(
                     body.contains(&fixtures[0].base64),
                     "{:?} image",
