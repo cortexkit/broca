@@ -145,13 +145,23 @@ async fn held_release_requires_a_carrier_and_the_providers_opt_in() {
     assert_eq!(ask(&conn, &call).await, HeldReleaseDelivery::Undelivered);
     assert!(daemon.take_written_for_test().is_empty());
     let (conn, mut daemon) = rig(true);
-    let (result, ()) = tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, async {
-        tokio::join!(ask(&conn, &call), catalog(&mut daemon, "tools", false))
-    })
-    .await
-    .unwrap();
-    assert_eq!(result, HeldReleaseDelivery::Undelivered);
+    let (result, events) = broca_test_support::capture_logs(tokio::time::timeout(
+        broca_test_support::EVENT_HANG_GUARD,
+        async { tokio::join!(ask(&conn, &call), catalog(&mut daemon, "tools", false)) },
+    ))
+    .await;
+    assert_eq!(result.unwrap().0, HeldReleaseDelivery::Undelivered);
     assert!(daemon.take_written_for_test().is_empty());
+    let events = events
+        .iter()
+        .filter(|event| event.target == "tool_yield")
+        .collect::<Vec<_>>();
+    let [event] = events.as_slice() else {
+        panic!("expected one skipped release, got {events:?}");
+    };
+    assert_eq!(event.level, tracing::Level::INFO);
+    assert_eq!(event.message(), "tool yield skipped");
+    assert_eq!(event.fields["cause"], "provider_lacks_held_release");
 }
 
 #[tokio::test(start_paused = true)]
@@ -159,28 +169,50 @@ async fn held_release_provider_refusals_and_silence_are_not_retried() {
     for answer in [Some("not_yieldable"), Some("unknown_call"), None] {
         let (conn, mut daemon) = rig(true);
         let call = release("aft", false, false);
-        let (result, ()) = tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, async {
-            tokio::join!(ask(&conn, &call), async {
-                catalog(&mut daemon, "aft", true).await;
-                let route = daemon.next_request().await;
-                assert_eq!(
-                    parsed(&route)["identity"]["harness"],
-                    "broca",
-                    "AFT keeps the original harness"
-                );
-                open(&conn, &daemon, &route, 7);
-                let request = daemon.next_request().await;
-                assert_eq!(parsed(&request)["name"], "tool.yield");
-                if let Some(answer) = answer {
-                    assert!(
-                        daemon.reply(&request, json!({"answer":answer}).to_string().into_bytes())
+        let (result, events) = broca_test_support::capture_logs(tokio::time::timeout(
+            broca_test_support::EVENT_HANG_GUARD,
+            async {
+                tokio::join!(ask(&conn, &call), async {
+                    catalog(&mut daemon, "aft", true).await;
+                    let route = daemon.next_request().await;
+                    assert_eq!(
+                        parsed(&route)["identity"]["harness"],
+                        "broca",
+                        "AFT keeps the original harness"
                     );
-                }
-            })
-        })
-        .await
-        .unwrap();
+                    open(&conn, &daemon, &route, 7);
+                    let request = daemon.next_request().await;
+                    assert_eq!(parsed(&request)["name"], "tool.yield");
+                    if let Some(answer) = answer {
+                        assert!(daemon
+                            .reply(&request, json!({"answer":answer}).to_string().into_bytes()));
+                    }
+                })
+            },
+        ))
+        .await;
+        let (result, ()) = result.unwrap();
         assert_eq!(result, HeldReleaseDelivery::Sent);
+        let events = events
+            .iter()
+            .filter(|event| event.target == "tool_yield")
+            .collect::<Vec<_>>();
+        let [event] = events.as_slice() else {
+            panic!("expected one release answer, got {events:?}");
+        };
+        assert_eq!(event.level, tracing::Level::INFO);
+        assert_eq!(event.message(), "tool yield answered");
+        assert_eq!(
+            event.fields["session_address"],
+            broca_core::session_addr(&call.call.bind)
+        );
+        assert_eq!(event.fields["run_id"], "run");
+        assert_eq!(event.fields["call_id"], "count");
+        assert_eq!(event.fields["provider"], "aft");
+        assert_eq!(event.fields["mechanism"], "held_release");
+        assert_eq!(event.fields["reason"], "urgent_notice");
+        assert_eq!(event.fields["answer"], answer.unwrap_or("timeout"));
+        assert!(event.fields["elapsed_ms"].parse::<u64>().is_ok());
         assert!(daemon
             .take_written_for_test()
             .iter()

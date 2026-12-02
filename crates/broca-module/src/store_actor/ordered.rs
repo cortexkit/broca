@@ -905,13 +905,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 SendOutcome::Error(SAVE_SEND_FAILED.into())
             })?;
         if !expired && order.modes.first() == Some(&DeliveryMode::Steer) {
-            if let Some(reason) = self.steer_yield(
+            let reason = self.steer_yield(
                 request.urgent_yield,
                 sender.as_ref(),
                 message_marks.as_ref(),
-            ) {
-                self.request_call_yield(reason);
-            }
+            );
+            self.admitted_steer_for_yield(reason);
         }
         if expired {
             return Err(SendOutcome::SendEnded {

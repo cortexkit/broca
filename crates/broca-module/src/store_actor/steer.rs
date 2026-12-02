@@ -198,9 +198,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             warn_refusal(&self.key, Some(&active.0), "write the steer record", error);
             return SendOutcome::Error(SAVE_SEND_FAILED.into());
         }
-        if let Some(reason) = hand_back {
-            self.request_call_yield(reason);
-        }
+        self.admitted_steer_for_yield(hand_back);
         SendOutcome::Active {
             run_id: active,
             delivered: None,

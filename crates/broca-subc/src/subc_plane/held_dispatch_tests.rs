@@ -901,6 +901,7 @@ async fn staged_plain_key_reaches_the_real_guarded_wire_envelope() {
             duration: Duration::from_secs(2),
             declared: false,
             yield_provider: None,
+            yield_log: None,
         },
         Some("preset"),
         Some("lineage:1"),

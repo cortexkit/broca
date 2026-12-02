@@ -5,6 +5,45 @@ use broca_core::tool_plane::{
 };
 use subc_protocol::FrameType;
 
+fn assert_yield_log(
+    capture: &broca_test_support::LogCapture,
+    ctx: &BatchCtx,
+    wire_reason: &str,
+    outcome: (&str, &str),
+) {
+    let message = if outcome.0 == "answer" {
+        "tool yield answered"
+    } else {
+        "tool yield skipped"
+    };
+    let events = capture.events();
+    let events = events
+        .iter()
+        .filter(|event| event.target == "tool_yield" && event.message() == message)
+        .collect::<Vec<_>>();
+    let [event] = events.as_slice() else {
+        panic!("expected one {message} event, got {events:?}");
+    };
+    assert_eq!(event.level, tracing::Level::INFO);
+    assert_eq!(
+        event.fields["session_address"],
+        broca_core::session_addr(&ctx.bind)
+    );
+    assert_eq!(event.fields["run_id"], ctx.run_id.0);
+    assert_eq!(event.fields["call_id"], "call");
+    assert_eq!(event.fields["provider"], "provider");
+    assert_eq!(event.fields["mechanism"], "live_yield");
+    assert_eq!(event.fields["reason"], wire_reason);
+    assert_eq!(event.fields[outcome.0], outcome.1);
+    if outcome.0 == "answer" {
+        assert!(event.fields["elapsed_ms"].parse::<u64>().is_ok());
+    }
+    assert!(!event
+        .fields
+        .values()
+        .any(|value| value.contains(&ctx.bind.project_root.to_string_lossy()[..])));
+}
+
 /// Keep the real request, reply, and abandonment machinery; only route discovery is local.
 struct Wire {
     conn: SubcConnection,
@@ -103,6 +142,7 @@ impl ToolPlaneConnection for Wire {
                 pin,
                 signals,
                 deadline.yield_provider.as_deref(),
+                deadline.yield_log,
             )
             .await
     }
@@ -283,7 +323,13 @@ async fn refused_or_silent_yield_keeps_abort_and_cancel() {
                 &yielding,
                 serde_json::to_vec(&json!({"answer":answer})).unwrap()
             ));
-            assert!(futures::poll!(&mut dispatch).is_pending());
+            let capture = broca_test_support::LogCapture::new();
+            capture
+                .scope_future(async {
+                    assert!(futures::poll!(&mut dispatch).is_pending());
+                })
+                .await;
+            assert_yield_log(&capture, &ctx, "runner_restart", ("answer", answer));
             drop(dispatch);
             let cancel = provider
                 .try_frame()
@@ -301,10 +347,15 @@ async fn refused_or_silent_yield_keeps_abort_and_cancel() {
 #[tokio::test]
 async fn missing_frozen_yield_facts_never_send_yield() {
     tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, async {
-        for (format, late, tagged) in [
-            (Some("tool-result/v1"), true, false),
-            (Some("tool-result/v1"), false, true),
-            (Some("content/v1"), true, true),
+        for (format, late, tagged, cause) in [
+            (Some("tool-result/v1"), true, false, "tool_not_yieldable"),
+            (
+                Some("tool-result/v1"),
+                false,
+                true,
+                "provider_lacks_late_results",
+            ),
+            (Some("content/v1"), true, true, "tool_lacks_result_v1"),
         ] {
             let (wire, mut provider) = wire();
             let rig = Rig::new(true, true, true, late);
@@ -325,7 +376,9 @@ async fn missing_frozen_yield_facts_never_send_yield() {
                 .await
                 .unwrap();
             let stop = CancellationToken::new();
-            let guard = ToolOpenGuard::new(None, Some(&stop));
+            let (steers, seen) = tokio::sync::watch::channel(SteerYieldState::default());
+            let guard =
+                ToolOpenGuard::new(None, Some(&stop)).with_steer_yields(Some(SteerYields(seen)));
             let mut dispatch = Box::pin(plane.dispatch_guarded(
                 &ctx,
                 &call,
@@ -337,6 +390,10 @@ async fn missing_frozen_yield_facts_never_send_yield() {
             ));
             assert!(futures::poll!(&mut dispatch).is_pending());
             let original = provider.next_request().await;
+            let capture = broca_test_support::LogCapture::new();
+            capture
+                .in_scope(|| steers.send_modify(|state| state.record(SteerYield::PersonMessage)));
+            assert_yield_log(&capture, &ctx, "person_message", ("cause", cause));
             stop.cancel();
             assert!(futures::poll!(&mut dispatch).is_pending());
             assert!(provider.try_frame().is_none());
@@ -396,6 +453,7 @@ async fn assert_steer_hands_back_once(reason: SteerYield, wire_reason: &str) {
             }),
             &guard,
         ));
+        let capture = broca_test_support::LogCapture::new();
         assert!(futures::poll!(&mut dispatch).is_pending());
         let original = provider.next_request().await;
         assert!(futures::poll!(&mut dispatch).is_pending());
@@ -417,12 +475,23 @@ async fn assert_steer_hands_back_once(reason: SteerYield, wire_reason: &str) {
             json!({"call_key":"lineage:1","reason":wire_reason})
         );
         assert!(provider.reply(&yielding, br#"{"answer":"accepted"}"#.to_vec()));
-        assert!(futures::poll!(&mut dispatch).is_pending());
+        capture
+            .scope_future(async {
+                assert!(futures::poll!(&mut dispatch).is_pending());
+            })
+            .await;
+        assert_yield_log(&capture, &ctx, wire_reason, ("answer", "accepted"));
         let other = match reason {
             SteerYield::PersonMessage => SteerYield::UrgentNotice,
             SteerYield::UrgentNotice => SteerYield::PersonMessage,
         };
-        steers.send_modify(|state| state.record(other));
+        capture.in_scope(|| steers.send_modify(|state| state.record(other)));
+        assert_yield_log(
+            &capture,
+            &ctx,
+            other.as_str(),
+            ("cause", "yield_already_requested"),
+        );
         assert!(futures::poll!(&mut dispatch).is_pending());
         assert!(provider.try_frame().is_none(), "a call is handed back once");
         let interim = json!({"content":[{"type":"text","text":"still building"}],
@@ -587,7 +656,17 @@ async fn a_handed_back_call_closes_even_when_its_final_frame_beats_the_yield_ans
         let interim = json!({"content":[{"type":"text","text":"still building"}],
             "held":{"reason":"running","yielded":true}});
         assert!(provider.reply(&original, serde_json::to_vec(&interim).unwrap()));
-        match dispatch.await {
+        let (result, capture) = {
+            let capture = broca_test_support::LogCapture::new();
+            (capture.scope_future(dispatch).await, capture)
+        };
+        assert_yield_log(
+            &capture,
+            &ctx,
+            "person_message",
+            ("answer", "answer_unobserved"),
+        );
+        match result {
             DispatchResult::Yielded { result, carrier } => {
                 assert_eq!(carrier, "provider");
                 assert_eq!(

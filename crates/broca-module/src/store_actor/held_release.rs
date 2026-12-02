@@ -1,9 +1,10 @@
 //! Find holds in the actor's durable run, even before late-results recovery has registered them.
 
 use super::*;
-use broca_core::tool_plane::{HeldRelease, LateResultRegistration, SteerYield};
+use broca_core::tool_plane::{CallYieldLog, HeldRelease, LateResultRegistration, SteerYield};
 use broca_protocol::{BindPrincipal, DeliveryMode, MessageMarks, PauseReason};
 use broca_session_store::fold::operations::{CallState, Run};
+use broca_session_store::record::ToolHeld;
 
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// Whether `run` is ending: its end is written, a cancel is recorded, or its live task was
@@ -46,7 +47,18 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
 
     /// Call only after the send is durable. Wake the live waiter now; look up the
     /// held calls after replying to the sender so a ledger read cannot delay admission.
-    pub(super) fn request_call_yield(&mut self, reason: SteerYield) {
+    pub(super) fn admitted_steer_for_yield(&mut self, reason: Option<SteerYield>) {
+        let Some(reason) = reason else {
+            if let Some(active) = &self.run {
+                active.steer_yields.borrow().log_non_person_steer();
+            }
+            if let Some(run) = self.unfinished_run() {
+                for held in open_holds(run) {
+                    self.log_held_skip(run, held, "steer", "not_person_steer");
+                }
+            }
+            return;
+        };
         if let Some(active) = &self.run {
             active
                 .steer_yields
@@ -152,62 +164,94 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     }
 
     async fn release_open_holds(&self, reason: SteerYield) -> Result<(), String> {
-        let Some(lifecycle) = self.executor.provider_held_lifecycle() else {
-            return Ok(());
-        };
-        let Some(run) = self.unfinished_run().filter(|run| !self.run_closing(run)) else {
+        let Some(run) = self.unfinished_run() else {
             return Ok(());
         };
         let Some(batch) = run.open_batch.as_ref() else {
             return Ok(());
         };
-        // A live hand-back answers the call instead of recording a hold. Its later entry is
-        // handled as a notice, so it is absent from these open holds.
-        let holds = (0..batch.calls.len())
-            .filter(|&position| batch.state(position) == CallState::ProviderHeld)
-            .filter_map(|position| batch.held_reply(position));
-        let mut holds = holds.peekable();
-        let Some(start) = run.start.as_ref().filter(|_| holds.peek().is_some()) else {
+        let mut holds = open_holds(run).peekable();
+        if holds.peek().is_none() {
+            return Ok(());
+        }
+        let log_skip = |held, cause| self.log_held_skip(run, held, reason.as_str(), cause);
+        let Some(lifecycle) = self.executor.provider_held_lifecycle() else {
+            holds.for_each(|held| log_skip(held, "held_lifecycle_unavailable"));
             return Ok(());
         };
-        let admission = broca_session_loop::run::admission_of_start(start, &self.parts)
-            .map_err(|error| format!("{error:?}"))?;
+        if self.run_closing(run) {
+            holds.for_each(|held| log_skip(held, "run_closing"));
+            return Ok(());
+        }
+        let Some(start) = run.start.as_ref() else {
+            holds.for_each(|held| log_skip(held, "missing_run_start"));
+            return Ok(());
+        };
+        let log_hold_scan_error = |cause| {
+            for held in open_holds(run) {
+                log_skip(held, cause);
+            }
+        };
+        let admission =
+            broca_session_loop::run::admission_of_start(start, &self.parts).map_err(|error| {
+                log_hold_scan_error("invalid_run_admission");
+                format!("{error:?}")
+            })?;
         let manifest =
             broca_session_loop::run::plan_notes::dispatch_manifest(&self.session, &admission)
-                .map_err(|error| format!("{error:?}"))?;
+                .map_err(|error| {
+                    log_hold_scan_error("frozen_manifest_unreadable");
+                    format!("{error:?}")
+                })?;
         let scope = start
             .scope
             .clone()
             .map(serde_json::from_value)
             .transpose()
-            .map_err(|error| format!("invalid frozen run scope: {error}"))?;
-        for held in holds {
+            .map_err(|error| {
+                log_hold_scan_error("invalid_frozen_scope");
+                format!("invalid frozen run scope: {error}")
+            })?;
+        while let Some(held) = holds.next() {
             let Some(intent) = self
                 .session
                 .tool_intent(&held.call_key)
                 .await
-                .map_err(|error| format!("{error:?}"))?
+                .map_err(|error| {
+                    log_skip(held, "tool_intent_unreadable");
+                    holds
+                        .by_ref()
+                        .for_each(|held| log_skip(held, "tool_intent_scan_failed"));
+                    format!("{error:?}")
+                })?
             else {
+                log_skip(held, "missing_tool_intent");
                 continue;
             };
             if intent.run_id != run.run_id
                 || intent.batch_id != batch.batch_id
                 || intent.tool_call_id != held.tool_call_id
             {
+                log_skip(held, "mismatched_tool_intent");
                 continue;
             }
             let Some(tool) = intent.tool_name.as_deref() else {
+                log_skip(held, "missing_intent_tool");
                 continue;
             };
             let module = intent.module_id.as_deref().unwrap_or(&held.module);
             if !broca_protocol::same_module(module, &held.module) {
+                log_skip(held, "mismatched_provider");
                 continue;
             }
             let default = manifest.get(tool).and_then(|tool| tool.module.as_deref());
-            if !manifest.tool_releases_hold(default.unwrap_or(module), tool) {
+            if let Some(cause) = manifest.tool_hold_release_blocked(default.unwrap_or(module), tool)
+            {
+                log_skip(held, cause);
                 continue;
             }
             let Some((lineage, _)) = held.call_key.rsplit_once(':') else {
+                log_skip(held, "invalid_call_key");
                 continue;
             };
             lifecycle.release_held(HeldRelease {
@@ -227,4 +271,22 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
         Ok(())
     }
+
+    fn log_held_skip(&self, run: &Run, held: &ToolHeld, reason: &str, cause: &str) {
+        CallYieldLog::new(&self.key, &run.run_id, &held.tool_call_id.0, &held.module).skipped(
+            "held_release",
+            reason,
+            cause,
+        );
+    }
+}
+
+fn open_holds(run: &Run) -> impl Iterator<Item = &ToolHeld> {
+    // A live hand-back answers the call instead of recording a hold. Its eventual late result
+    // becomes a notice instead of resuming a held run.
+    run.open_batch.iter().flat_map(|batch| {
+        (0..batch.calls.len())
+            .filter(move |&position| batch.state(position) == CallState::ProviderHeld)
+            .filter_map(move |position| batch.held_reply(position))
+    })
 }

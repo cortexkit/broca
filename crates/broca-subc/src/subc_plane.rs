@@ -652,6 +652,7 @@ impl ToolPlaneConnection for SubcConnection {
             schema_pin,
             signals,
             deadline.yield_provider.as_deref(),
+            deadline.yield_log,
         )
         .await
     }
@@ -696,6 +697,7 @@ impl ToolPlaneConnection for SubcConnection {
             schema_pin,
             &args.signals,
             deadline.yield_provider.as_deref(),
+            deadline.yield_log,
         )
         .await
     }
@@ -1347,19 +1349,35 @@ impl SubcToolPlane {
             .as_ref()
             .map(|args| args.key.as_str())
             .or(plain_key.map(|key| key.call_key));
-        let yieldable = sent_key.is_some()
-            && late_results
-            && self.held_reply_declared()
-            && self
-                .batch_manifests
+        let yield_blocked = if !late_results {
+            Some("provider_lacks_late_results")
+        } else if !self.held_reply_declared() {
+            Some("held_reply_unavailable")
+        } else if sent_key.is_none() {
+            Some("missing_call_key")
+        } else {
+            self.batch_manifests
                 .lock()
                 .unwrap()
                 .get(&Self::batch_route_key(ctx))
-                .is_some_and(|manifest| manifest.tool_releases_hold(&default, &call.tool_name));
+                .map_or(Some("missing_frozen_manifest"), |manifest| {
+                    manifest.tool_hold_release_blocked(&default, &call.tool_name)
+                })
+        };
+        let yieldable = yield_blocked.is_none();
         let deadline = crate::connection::ToolReplyDeadline {
             duration: deadline,
             declared: self.declared_reply(ctx, &default, call).is_some(),
             yield_provider: yieldable.then(|| module.to_owned()),
+            yield_log: Some(broca_core::tool_plane::LiveYieldLog {
+                call: broca_core::tool_plane::CallYieldLog::new(
+                    &ctx.bind,
+                    &ctx.run_id.0,
+                    &call.tool_call_id.0,
+                    module,
+                ),
+                blocked: yield_blocked,
+            }),
         };
         if self.held_reply_declared()
             && late_results

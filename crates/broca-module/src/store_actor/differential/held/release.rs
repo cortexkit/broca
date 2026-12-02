@@ -16,6 +16,10 @@ fn person(text: &str) -> SubmissionRequest {
 }
 
 fn plan() -> SendPlan {
+    plan_with_yield(true)
+}
+
+fn plan_with_yield(yieldable: bool) -> SendPlan {
     let mut plan = super::super::refresh::plan("do work", &["read"], None, None);
     plan["senders"] = json!([{"module":"gateway", "person":true, "idle_start":true}]);
     plan["tool_items"][0]["provider"] = json!("tools");
@@ -38,7 +42,7 @@ fn plan() -> SendPlan {
                     )]
                     .into(),
                 ),
-                yield_tools: Some(["read".into()].into()),
+                yield_tools: yieldable.then(|| ["read".into()].into()),
                 ..Default::default()
             })),
             reference_slots: None,
@@ -213,6 +217,65 @@ async fn ordered_steer_releases_a_held_call_only_after_the_send_is_durable() {
 #[tokio::test]
 async fn legacy_owner_steer_joins_a_held_run_and_releases_only_after_the_steer_is_durable() {
     a_held_release_follows_its_durable_steer(false).await;
+}
+
+#[tokio::test]
+async fn steer_to_a_run_waiting_on_an_untagged_held_call_logs_why_it_was_not_released() {
+    let side = Side::new(
+        true,
+        Cipher::None,
+        vec![super::super::super::tests::read_step("m1")],
+    )
+    .await;
+    let run_id = "untagged-held-run";
+    let started = send(
+        &side,
+        run_id,
+        person("start"),
+        Some(plan_with_yield(false)),
+        false,
+    )
+    .await;
+    assert!(matches!(started, SendOutcome::Active { .. }), "{started:?}");
+    side.idle().await;
+    let status = side
+        .registry
+        .run_status(&side.key, RunId(run_id.into()))
+        .await
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(status).unwrap()["held_calls"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let capture = broca_test_support::LogCapture::observe(move |event| {
+        event.target == "tool_yield" && event.fields.get("run_id").is_some_and(|id| id == run_id)
+    });
+    let outcome = send(&side, "steer", person("private steer text"), None, false).await;
+    assert!(matches!(outcome, SendOutcome::Active { run_id: id, .. } if id.0 == run_id));
+    side.idle().await;
+    let events = capture.events();
+    let [event] = events.as_slice() else {
+        panic!("expected one skipped release, got {events:?}");
+    };
+    assert_eq!(event.level, tracing::Level::INFO);
+    assert_eq!(event.message(), "tool yield skipped");
+    assert_eq!(
+        event.fields["session_address"],
+        broca_core::session_addr(&side.key)
+    );
+    assert_eq!(event.fields["call_id"], "c1");
+    assert_eq!(event.fields["provider"], "tools");
+    assert_eq!(event.fields["mechanism"], "held_release");
+    assert_eq!(event.fields["reason"], "person_message");
+    assert_eq!(event.fields["cause"], "tool_not_yieldable");
+    assert!(!event
+        .fields
+        .values()
+        .any(|value| value.contains("private steer text")));
 }
 
 /// A steer from the person that leaves its model to the session, as an owner's client sends it.

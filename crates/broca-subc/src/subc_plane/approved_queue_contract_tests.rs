@@ -95,6 +95,7 @@ async fn approved_setup_failures_are_not_sent() {
                 None,
                 &Default::default(),
                 None,
+                None,
             )
             .await;
         assert!(

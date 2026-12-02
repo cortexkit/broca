@@ -24,6 +24,7 @@ mod call_keepalive {
                 None,
                 &signals,
                 None,
+                None,
             );
             tokio::pin!(call);
             assert!(futures::poll!(&mut call).is_pending());
@@ -104,6 +105,7 @@ mod call_keepalive {
             None,
             None,
             &signals,
+            None,
             None,
         ));
         assert!(std::future::Future::poll(call.as_mut(), &mut context).is_pending());
@@ -209,6 +211,7 @@ mod call_keepalive {
                 None,
                 None,
                 &signals,
+                None,
                 None,
             );
             tokio::pin!(call);
@@ -317,6 +320,7 @@ mod call_keepalive {
                 None,
                 None,
                 &signals,
+                None,
                 None,
             );
             let response = async {

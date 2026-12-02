@@ -14,7 +14,7 @@ async fn approved_push_rechecks_cancel_and_stop_after_capacity_is_reserved() {
         let frame =
             Frame::build(FrameType::Request, data_flags(), 5, 3, 1, br#"{}"#.to_vec()).unwrap();
         assert!(matches!(
-            SubcConnection::push_approved(permit, frame, &signals),
+            SubcConnection::push_approved(permit, frame, &signals, None),
             Err(ApprovedSetupError::Interrupted)
         ));
         assert!(rx.try_recv().is_err());

@@ -78,10 +78,14 @@ impl HeldReleases {
             let mut claims = self.claims.lock().unwrap();
             // Checked under the claims lock, which `stop` settles under, so no claim outlives it.
             if self.stopped.load(Ordering::SeqCst) {
+                release.log_skipped("held_release_stopped");
                 return;
             }
             let std::collections::hash_map::Entry::Vacant(slot) = claims.entry(claim.clone())
             else {
+                release
+                    .yield_log()
+                    .already_requested("held_release", release.reason.as_str());
                 return;
             };
             let (module, key) = (release.call.module.clone(), release.call.call_key.clone());
@@ -101,16 +105,24 @@ impl HeldReleases {
     async fn drive(&self, claim: Claim, held: Arc<Claimed>) {
         let give_up = tokio::time::Instant::now() + RETRY_BUDGET;
         let mut backoff = Duration::from_millis(100);
-        while held.guard.is_open() {
+        loop {
+            if !held.guard.is_open() {
+                held.release.log_skipped("release_claim_closed");
+                break;
+            }
             match self.transport.release(&held.release, &held.guard).await {
                 HeldReleaseDelivery::Retryable => {
                     let now = tokio::time::Instant::now();
                     if now >= give_up {
+                        held.release.log_skipped("release_retry_budget_exhausted");
                         break;
                     }
                     tokio::select! {
                         biased;
-                        _ = held.guard.cancel.cancelled() => break,
+                        _ = held.guard.cancel.cancelled() => {
+                            held.release.log_skipped("release_claim_closed");
+                            break;
+                        }
                         _ = tokio::time::sleep(backoff.min(give_up - now)) => {}
                     }
                     backoff = (2 * backoff).min(RETRY_CAP);
@@ -192,6 +204,61 @@ mod tests {
             session_identity: false,
             reason,
         }
+    }
+
+    #[tokio::test]
+    async fn duplicate_held_release_while_the_winner_is_in_flight_is_not_logged_as_skipped() {
+        let (asked, mut requests) = mpsc::unbounded_channel();
+        let (woke, mut wakes) = mpsc::unbounded_channel();
+        let releases =
+            HeldReleases::new("broca".into(), Arc::new(Transport(asked)), move |module| {
+                woke.send(module.to_owned()).unwrap();
+            });
+        let ask = || releases.request(call("l:1", SteerYield::PersonMessage), None);
+
+        // A steer can trigger both the actor's scan and the callback that runs after recording
+        // the hold. Let the first request reach the transport, but keep its answer pending.
+        ask();
+        let (key, answer) =
+            broca_test_support::wait_for("first held release in flight", requests.recv(), || {
+                "the transport did not receive the first release".into()
+            })
+            .await
+            .unwrap();
+        assert_eq!(key, "l:1");
+        let capture = broca_test_support::LogCapture::new();
+        capture.in_scope(ask);
+
+        let events = capture.events();
+        let events = events
+            .iter()
+            .filter(|event| event.target == "tool_yield")
+            .collect::<Vec<_>>();
+        let [event] = events.as_slice() else {
+            panic!("expected one duplicate event, got {events:?}");
+        };
+        assert_eq!(event.level, tracing::Level::INFO);
+        assert_eq!(event.message(), "tool yield already requested");
+        assert_eq!(event.fields["cause"], "already_asked_for_this_call");
+        assert_eq!(event.fields["run_id"], "run");
+        assert_eq!(event.fields["call_id"], "l:1");
+        assert_eq!(event.fields["mechanism"], "held_release");
+        assert_eq!(event.fields["reason"], "person_message");
+
+        answer.send(HeldReleaseDelivery::Accepted).unwrap();
+        assert_eq!(
+            broca_test_support::wait_for("winning release accepted", wakes.recv(), || {
+                "the accepted release did not wake the feed".into()
+            })
+            .await
+            .as_deref(),
+            Some("tools")
+        );
+        assert!(
+            requests.try_recv().is_err(),
+            "duplicate reached the transport"
+        );
+        releases.stop();
     }
 
     #[tokio::test(start_paused = true)]

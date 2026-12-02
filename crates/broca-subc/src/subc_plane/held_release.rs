@@ -1,12 +1,13 @@
 //! Release a held call on a fresh route; never resend an unanswered release.
 
 use super::*;
+use crate::connection::{decode_error_body, yield_log::YieldReplyLog, RejectedMessage};
 use broca_core::tool_plane::{
-    DispatchSignals, HeldRelease, HeldReleaseDelivery, HeldReleaseGuard, LateResultRegistration,
-    ProviderHeldReply, SteerYield,
+    CallYieldLog, DispatchSignals, HeldRelease, HeldReleaseDelivery, HeldReleaseGuard,
+    LateResultRegistration, ProviderHeldReply,
 };
 use cortexkit_role_tool_provider::{
-    call_yield::{YieldAnswer, YieldArguments, PERSON_MESSAGE},
+    call_yield::{YieldAnswer, YieldArguments},
     CALL_YIELD_DEADLINE_MS, CALL_YIELD_V1, HELD_RELEASE_V1, HELD_REPLY_V1,
     TOOL_RESULT_V1_CAPABILITY,
 };
@@ -20,13 +21,24 @@ impl SubcToolPlane {
         signals: &DispatchSignals,
         lifecycle: &dyn broca_core::tool_plane::ProviderHeldLifecycle,
     ) {
-        let Some(reason) = signals
-            .steer_since_dispatch()
-            .filter(|_| !signals.interrupted())
-        else {
+        let Some(reason) = signals.steer_since_dispatch() else {
             return;
         };
+        let log_skip = |cause| {
+            CallYieldLog::new(
+                &ctx.bind,
+                &ctx.run_id.0,
+                &reply.tool_call_id.0,
+                &reply.module,
+            )
+            .skipped("held_release", reason.as_str(), cause)
+        };
+        if signals.interrupted() {
+            log_skip("run_interrupted");
+            return;
+        }
         let Some((lineage, _)) = reply.call_key.rsplit_once(':') else {
+            log_skip("invalid_call_key");
             return;
         };
         // Only a call that was yieldable at dispatch carries an enqueue observation. A live
@@ -53,13 +65,21 @@ pub async fn release_held_call(
     release: &HeldRelease,
     guard: &HeldReleaseGuard,
 ) -> HeldReleaseDelivery {
-    if conn.consumer_module_id().is_none() || !guard.is_open() {
+    if conn.consumer_module_id().is_none() {
+        release.log_skipped("missing_release_carrier");
+        return HeldReleaseDelivery::Undelivered;
+    }
+    if !guard.is_open() {
+        release.log_skipped("release_claim_closed");
         return HeldReleaseDelivery::Undelivered;
     }
     let call = &release.call;
     let catalog = tokio::select! {
         biased;
-        _ = guard.cancel.cancelled() => return HeldReleaseDelivery::Undelivered,
+        _ = guard.cancel.cancelled() => {
+            release.log_skipped("release_claim_closed");
+            return HeldReleaseDelivery::Undelivered;
+        }
         catalog = conn.catalog_list() => catalog,
     };
     let Ok(catalog) = catalog else {
@@ -69,9 +89,12 @@ pub async fn release_held_call(
     let Some(entry) = crate::provider_catalog::find_module(&catalog, &call.module) else {
         return before_delivery(guard);
     };
-    if !crate::catalog_entry_provides(entry, HELD_RELEASE_V1)
-        || !crate::catalog_entry_provides(entry, CALL_YIELD_V1)
-    {
+    if !crate::catalog_entry_provides(entry, HELD_RELEASE_V1) {
+        release.log_skipped("provider_lacks_held_release");
+        return HeldReleaseDelivery::Undelivered;
+    }
+    if !crate::catalog_entry_provides(entry, CALL_YIELD_V1) {
+        release.log_skipped("provider_lacks_call_yield");
         return HeldReleaseDelivery::Undelivered;
     }
     let module = &entry.module_id;
@@ -81,7 +104,10 @@ pub async fn release_held_call(
             // call on an unscoped route.
             let caps = tokio::select! {
                 biased;
-                _ = guard.cancel.cancelled() => return HeldReleaseDelivery::Undelivered,
+                _ = guard.cancel.cancelled() => {
+                    release.log_skipped("release_claim_closed");
+                    return HeldReleaseDelivery::Undelivered;
+                }
                 caps = conn.server_capabilities() => caps,
             };
             // Only a failed read may succeed later. A daemon that answers without scoped routes
@@ -89,11 +115,13 @@ pub async fn release_held_call(
             match caps {
                 Err(_) => return before_delivery(guard),
                 Ok(caps) if !caps.iter().any(|cap| cap == CAP_SCOPES_V1) => {
-                    return HeldReleaseDelivery::Undelivered
+                    release.log_skipped("scoped_release_route_unavailable");
+                    return HeldReleaseDelivery::Undelivered;
                 }
                 Ok(_) => {}
             }
             let Ok(selector) = frozen_scope_selector(scope) else {
+                release.log_skipped("invalid_frozen_scope");
                 return HeldReleaseDelivery::Undelivered;
             };
             Some(selector)
@@ -136,10 +164,13 @@ pub async fn release_held_call(
             },
         )
     };
-    let reason = match release.reason {
-        SteerYield::PersonMessage => PERSON_MESSAGE,
-        SteerYield::UrgentNotice => "urgent_notice",
-    };
+    let reason = release.reason.as_str();
+    let log_call = CallYieldLog::new(
+        &call.bind,
+        &release.run_id.0,
+        &release.tool_call_id.0,
+        module,
+    );
     let body = serde_json::to_vec(&YieldArguments::new(&call.call_key, reason).into_request())
         .expect("tool.yield request serializes");
     // As with dispatch, a route can lose its bind between open and send. Reopen once if
@@ -147,16 +178,22 @@ pub async fn release_held_call(
     for _ in 0..2 {
         let route = match open().await {
             Ok(route) => route,
-            Err(error) => return open_failed(guard, error),
+            Err(error) => {
+                let delivery = open_failed(guard, error);
+                if delivery == HeldReleaseDelivery::Undelivered {
+                    release.log_skipped("release_route_unavailable");
+                }
+                return delivery;
+            }
         };
-        let mut enqueued = false;
+        let mut log = YieldReplyLog::new(Some(&log_call), "held_release", reason);
         let answer = conn
             .route_request_terminal_noted(
                 &route,
                 body.clone(),
                 Duration::from_millis(CALL_YIELD_DEADLINE_MS),
                 Some(guard),
-                || enqueued = true,
+                || log.enqueued(),
             )
             .await;
         let closer = conn.route_closer();
@@ -164,19 +201,22 @@ pub async fn release_held_call(
         if matches!(answer, Err(ConnError::StaleRouteHandle(_))) {
             continue;
         }
-        if !enqueued {
-            return before_delivery(guard);
-        }
-        match answer {
-            Ok(Ok(bytes))
-                if matches!(
-                    serde_json::from_slice::<YieldAnswer>(&bytes),
-                    Ok(YieldAnswer::Accepted)
-                ) =>
-            {
-                return HeldReleaseDelivery::Accepted;
+        if !log.was_enqueued() {
+            let delivery = before_delivery(guard);
+            if delivery == HeldReleaseDelivery::Undelivered {
+                release.log_skipped("release_claim_closed");
             }
-            Ok(Err(bytes)) if pre_delivery_route_refusal(&bytes) => continue,
+            return delivery;
+        }
+        let answer = answer.and_then(|terminal| match terminal {
+            Ok(bytes) => serde_json::from_slice::<YieldAnswer>(&bytes)
+                .map_err(|error| ConnError::Protocol(error.to_string())),
+            Err(bytes) => Err(ConnError::Rejected(decode_error_body(&bytes))),
+        });
+        log.finish(&answer);
+        match answer {
+            Ok(YieldAnswer::Accepted) => return HeldReleaseDelivery::Accepted,
+            Err(ConnError::Rejected(error)) if pre_delivery_route_refusal(&error) => continue,
             // Refusal by the provider, silence, or transport loss after enqueue spends the claim.
             _ => return HeldReleaseDelivery::Sent,
         }
@@ -211,10 +251,9 @@ fn before_delivery(guard: &HeldReleaseGuard) -> HeldReleaseDelivery {
     }
 }
 
-fn pre_delivery_route_refusal(bytes: &[u8]) -> bool {
-    use crate::connection::{classify_tool_route_code, decode_error_body, ToolRouteRefusal};
-    let error = decode_error_body(bytes);
-    crate::daemon_upgrade::is_switch_refusal(&error)
+fn pre_delivery_route_refusal(error: &RejectedMessage) -> bool {
+    use crate::connection::{classify_tool_route_code, ToolRouteRefusal};
+    crate::daemon_upgrade::is_switch_refusal(error)
         || classify_tool_route_code(error.code()) == ToolRouteRefusal::Reopen
         || error.code() == subc_protocol::error_codes::MODULE_RELOADING
 }

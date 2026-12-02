@@ -204,7 +204,11 @@ impl ProviderHeldLifecycle for HeldSlots {
                 slot.call_key.as_deref() == Some(&release.call.call_key) && slot.result.is_some()
             }) {
                 releases.request(release, self.withdrawals.get().cloned());
+            } else {
+                release.log_skipped("held_result_already_deposited");
             }
+        } else {
+            release.log_skipped("held_release_transport_unavailable");
         }
     }
 

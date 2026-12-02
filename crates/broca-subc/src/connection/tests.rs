@@ -26,6 +26,7 @@ async fn a_registered_call_waiting_for_egress_cannot_use_a_closing_route() {
                             None,
                             &broca_core::tool_plane::DispatchSignals::default(),
                             None,
+                            None,
                         )
                         .await,
                         Err(ApprovedCallError::BeforePush(
@@ -491,6 +492,7 @@ async fn pinned_guarded_dispatch_preserves_pin_and_exact_argument_bytes() {
         Some("lineage:7"),
         Some(&pin),
         &signals,
+        None,
         None,
     );
     let receive = async {
@@ -1749,6 +1751,7 @@ async fn tool_dispatch_log_identifies_route_request_and_operation_without_argume
         None,
         None,
         &signals,
+        None,
         None,
     ));
     let receive = async {

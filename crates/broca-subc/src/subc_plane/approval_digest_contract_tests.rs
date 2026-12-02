@@ -25,6 +25,7 @@ async fn approved_connection_omits_approval_digest_and_preserves_saved_bytes() {
                 duration: Duration::from_secs(1),
                 declared: false,
                 yield_provider: None,
+                yield_log: None,
             },
             Some("head"),
             &args,

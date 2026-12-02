@@ -207,19 +207,32 @@ impl ToolManifest {
     /// The plan item's frozen catalog lets this tool be yielded: it declares late results,
     /// lists the tool in `yield_tools`, and gives it the `tool-result/v1` result format.
     pub fn tool_releases_hold(&self, provider: &str, tool: &str) -> bool {
-        self.provider_declarations(provider)
-            .is_some_and(|declarations| {
-                declarations.late_results == Some(true)
-                    && declarations
-                        .yield_tools
-                        .as_ref()
-                        .is_some_and(|tools| tools.contains(tool))
-                    && declarations
-                        .result_formats
-                        .as_ref()
-                        .and_then(|formats| formats.get(tool))
-                        .is_some_and(|format| format.0 == "tool-result/v1")
-            })
+        self.tool_hold_release_blocked(provider, tool).is_none()
+    }
+
+    pub fn tool_hold_release_blocked(&self, provider: &str, tool: &str) -> Option<&'static str> {
+        let Some(declarations) = self.provider_declarations(provider) else {
+            return Some("missing_provider_declarations");
+        };
+        if declarations.late_results != Some(true) {
+            return Some("provider_lacks_late_results");
+        }
+        if declarations
+            .yield_tools
+            .as_ref()
+            .is_none_or(|tools| !tools.contains(tool))
+        {
+            return Some("tool_not_yieldable");
+        }
+        if declarations
+            .result_formats
+            .as_ref()
+            .and_then(|formats| formats.get(tool))
+            .is_none_or(|format| format.0 != "tool-result/v1")
+        {
+            return Some("tool_lacks_result_v1");
+        }
+        None
     }
 
     /// Whether `provider` is the session's compaction provider, named by the plan's compaction

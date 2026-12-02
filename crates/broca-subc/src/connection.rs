@@ -18,6 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use broca_core::tool_plane::{LiveYieldLog, LiveYieldWait};
 use broca_protocol::BindIdentity;
 use subc_control::{ClientControlRequest, ClientControlResponse};
 use subc_protocol::{
@@ -407,6 +408,12 @@ pub(crate) struct ToolReplyDeadline {
     pub declared: bool,
     /// A frozen yieldable provider, used only after the original request has been enqueued.
     pub yield_provider: Option<String>,
+    pub yield_log: Option<LiveYieldLog>,
+}
+
+struct ApprovedEnqueue {
+    steers_seen: Option<u64>,
+    yield_waiter: Option<LiveYieldWait>,
 }
 
 struct ToolReplyWait {
@@ -1556,7 +1563,8 @@ impl SubcConnection {
         runtime: &ConnectionRuntime,
         frame: Frame,
         signals: &broca_core::tool_plane::DispatchSignals,
-    ) -> Result<Option<u64>, ApprovedSetupError> {
+        log: Option<LiveYieldLog>,
+    ) -> Result<ApprovedEnqueue, ApprovedSetupError> {
         let permit = tokio::select! {
             biased;
             _ = signals.cancelled() => return Err(ApprovedSetupError::Interrupted),
@@ -1571,14 +1579,15 @@ impl SubcConnection {
             ))
             .into());
         }
-        Self::push_approved(permit, frame, signals)
+        Self::push_approved(permit, frame, signals, log)
     }
 
     fn push_approved(
         permit: mpsc::Permit<'_, Frame>,
         frame: Frame,
         signals: &broca_core::tool_plane::DispatchSignals,
-    ) -> Result<Option<u64>, ApprovedSetupError> {
+        log: Option<LiveYieldLog>,
+    ) -> Result<ApprovedEnqueue, ApprovedSetupError> {
         // A clear final signal observation below is the linearization point: the
         // call is committed to send. Cancellation after that observation, even
         // from another thread before permit.send executes, is treated as after
@@ -1587,9 +1596,12 @@ impl SubcConnection {
             return Err(ApprovedSetupError::Interrupted);
         }
         // A steer that sees the call already sent must not be mistaken for a pre-dispatch steer.
-        let steers_seen = signals.observe_dispatch();
+        let (steers_seen, yield_waiter) = signals.observe_dispatch_with(log);
         permit.send(frame);
-        Ok(steers_seen)
+        Ok(ApprovedEnqueue {
+            steers_seen,
+            yield_waiter,
+        })
     }
 
     fn spawn_liveness_probe(&self, runtime: &Arc<ConnectionRuntime>) {
@@ -2501,7 +2513,13 @@ impl SubcConnection {
         schema_pin: Option<&str>,
         signals: &broca_core::tool_plane::DispatchSignals,
         yield_provider: Option<&str>,
+        mut yield_log: Option<LiveYieldLog>,
     ) -> Result<serde_json::Value, ApprovedCallError> {
+        if let Some(log) = &mut yield_log {
+            if !route.declares_call_yield && log.blocked.is_none() {
+                log.blocked = Some("route_lacks_call_yield");
+            }
+        }
         // All fallible setup belongs to one pre-push stage. There is no fallible
         // work after enqueue inside this block, so its errors can never mean sent.
         let before_push = async {
@@ -2525,13 +2543,15 @@ impl SubcConnection {
                 body,
             )
             .map_err(|error| ConnError::Transport(error.to_string()))?;
-            let steers_seen = self.enqueue_approved(&runtime, frame, signals).await?;
+            let observation = self
+                .enqueue_approved(&runtime, frame, signals, yield_log.clone())
+                .await?;
             // Route-open, bind and writer-capacity waits consume no provider reply budget.
             let wait = ToolReplyWait::enqueued(deadline, declared_reply, route.call_keepalive);
             log_tool_dispatch(route.channel, corr, name);
-            Ok::<_, ApprovedSetupError>((runtime, registration, rx, corr, wait, steers_seen))
+            Ok::<_, ApprovedSetupError>((runtime, registration, rx, corr, wait, observation))
         };
-        let (runtime, _registration, mut rx, corr, wait, steers_seen) =
+        let (runtime, _registration, mut rx, corr, wait, observation) =
             before_push.await.map_err(ApprovedCallError::BeforePush)?;
         let yielding = yield_provider
             .zip(call_key)
@@ -2540,7 +2560,9 @@ impl SubcConnection {
                 provider,
                 tool: name,
                 call_key,
-                steers_seen,
+                steers_seen: observation.steers_seen,
+                log: yield_log.as_ref().map(|log| &log.call),
+                waiter: observation.yield_waiter.as_ref(),
                 accepted: false,
                 settled: false,
             });
@@ -2555,30 +2577,6 @@ impl SubcConnection {
         )
         .await
         .map_err(ApprovedCallError::AfterPush)
-    }
-
-    /// Ask on the call's own route, with the same runner identity and scope. Acknowledgement never
-    /// replaces the original call's terminal frame; its waiter remains the only result path.
-    pub async fn yield_call(
-        &self,
-        route: &RouteHandle,
-        call_key: &str,
-        reason: &str,
-    ) -> ConnResult<cortexkit_role_tool_provider::call_yield::YieldAnswer> {
-        let request =
-            cortexkit_role_tool_provider::call_yield::YieldArguments::new(call_key, reason)
-                .into_request();
-        let body =
-            serde_json::to_vec(&request).map_err(|error| ConnError::Protocol(error.to_string()))?;
-        let response = self
-            .route_request_raw_with_deadline(
-                route,
-                body,
-                Duration::from_millis(cortexkit_role_tool_provider::CALL_YIELD_DEADLINE_MS),
-            )
-            .await?;
-        serde_json::from_slice(&response)
-            .map_err(|error| ConnError::Protocol(format!("decode tool.yield answer: {error}")))
     }
 
     fn raw_tool_call_body(
@@ -2690,11 +2688,7 @@ impl SubcConnection {
                     let reason = match yielding.steers_seen {
                         Some(seen) => tokio::select! {
                             _ = signals.restart_yield_requested() => "runner_restart",
-                             cause = signals.steer_yield_after(seen) => match cause {
-                                 broca_core::tool_plane::SteerYield::PersonMessage =>
-                                     cortexkit_role_tool_provider::call_yield::PERSON_MESSAGE,
-                                 broca_core::tool_plane::SteerYield::UrgentNotice => "urgent_notice",
-                             },
+                             cause = signals.live_steer_yield_after(seen, yielding.waiter) => cause.as_str(),
                         },
                         None => {
                             signals.restart_yield_requested().await;
@@ -2706,14 +2700,20 @@ impl SubcConnection {
                     // may arrive first, which ends this wait before the answer is read. A held
                     // reply saying `yielded` is the provider's own word that it honoured the
                     // request, so the note only has to say which reason it was asked for.
-                    if reason != "runner_restart" {
+                     if reason == "runner_restart" {
+                         if let Some(waiter) = yielding.waiter {
+                             waiter.requested(None);
+                         }
+                     } else {
                         self.shared
                             .steer_yields
                             .lock()
                             .expect("person yields")
                             .insert(yielding.call_key.to_owned());
                     }
-                    let answer = self.yield_call(route, yielding.call_key, reason).await;
+                     let mut log = yield_log::YieldReplyLog::new(yielding.log, "live_yield", reason);
+                     let answer = self.yield_call_noted(route, yielding.call_key, reason, || log.enqueued()).await;
+                     log.finish(&answer);
                     yielding.accepted = matches!(answer, Ok(cortexkit_role_tool_provider::call_yield::YieldAnswer::Accepted));
                     tracing::debug!(provider = yielding.provider, tool = yielding.tool,
                         call_key = yielding.call_key, reason, ?answer, "tool yield requested");
@@ -2969,6 +2969,8 @@ struct YieldWatch<'a> {
     tool: &'a str,
     call_key: &'a str,
     steers_seen: Option<u64>,
+    log: Option<&'a broca_core::tool_plane::CallYieldLog>,
+    waiter: Option<&'a LiveYieldWait>,
     accepted: bool,
     settled: bool,
 }
@@ -4926,6 +4928,7 @@ mod daemon_upgrade;
 mod late_open;
 mod probe;
 mod renamed;
+pub(crate) mod yield_log;
 pub(crate) use catalog_watch::CatalogGeneration;
 use late_open::{retry_late_goodbye, OpenReply};
 use probe::{channel_zero_probe_blocker, request_liveness_probe};

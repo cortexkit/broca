@@ -25,6 +25,9 @@ use crate::capability::ToolManifest;
 
 use broca_protocol::BatchId;
 
+mod yield_log;
+pub use yield_log::{CallYieldLog, LiveYieldLog, LiveYieldWait};
+
 /// Per-batch dispatch context. `bind` scopes routes/capabilities to the session.
 #[derive(Debug, Clone)]
 pub struct BatchCtx {
@@ -375,11 +378,23 @@ impl DispatchSignals {
 
     /// Capture the count at the transport's enqueue boundary, also for the live yield watch.
     pub fn observe_dispatch(&self) -> Option<u64> {
-        let seen = self.steer_yields_seen()?;
+        self.observe_dispatch_with(None).0
+    }
+
+    /// Register the diagnostic waiter at the same boundary as the live steer count.
+    pub fn observe_dispatch_with(
+        &self,
+        log: Option<LiveYieldLog>,
+    ) -> (Option<u64>, Option<LiveYieldWait>) {
+        let Some(steers) = &self.steer_yields else {
+            return (None, None);
+        };
+        let state = steers.0.borrow();
+        let seen = state.count();
         if let Some(at) = &self.dispatched_at {
             let _ = at.set(seen);
         }
-        Some(seen)
+        (Some(seen), log.map(|log| state.live_waiters.register(log)))
     }
 
     /// Recheck after the hold is durable, including steers during preparation and route open.
@@ -392,11 +407,22 @@ impl DispatchSignals {
     /// Resolves with the reason for a hand-back request after the `seen`-th, or
     /// waits indefinitely if there can be no further requests.
     pub async fn steer_yield_after(&self, seen: u64) -> SteerYield {
+        self.live_steer_yield_after(seen, None).await
+    }
+
+    pub async fn live_steer_yield_after(
+        &self,
+        seen: u64,
+        waiter: Option<&LiveYieldWait>,
+    ) -> SteerYield {
         let Some(SteerYields(steers)) = &self.steer_yields else {
             return std::future::pending().await;
         };
         let mut steers = steers.clone();
         if let Ok(state) = steers.wait_for(|state| state.count() > seen).await {
+            if let Some(waiter) = waiter {
+                waiter.requested(Some(state.count()));
+            }
             return state.reason;
         }
         std::future::pending().await
@@ -477,17 +503,32 @@ pub enum SteerYield {
     UrgentNotice,
 }
 
+impl SteerYield {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PersonMessage => "person_message",
+            Self::UrgentNotice => "urgent_notice",
+        }
+    }
+}
+
 /// Per-run hand-back signal, advanced only after the triggering steer is durable.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct SteerYieldState {
     count: u64,
     reason: SteerYield,
+    live_waiters: yield_log::LiveYieldWaiters,
 }
 
 impl SteerYieldState {
     pub fn record(&mut self, reason: SteerYield) {
         self.count += 1;
         self.reason = reason;
+        self.live_waiters.admitted(Some((self.count, reason)));
+    }
+
+    pub fn log_non_person_steer(&self) {
+        self.live_waiters.admitted(None);
     }
 
     pub fn count(&self) -> u64 {
@@ -502,6 +543,22 @@ pub struct HeldRelease {
     pub run_id: RunId,
     pub session_identity: bool,
     pub reason: SteerYield,
+}
+
+impl HeldRelease {
+    pub fn yield_log(&self) -> CallYieldLog {
+        CallYieldLog::new(
+            &self.call.bind,
+            &self.run_id.0,
+            &self.tool_call_id.0,
+            &self.call.module,
+        )
+    }
+
+    pub fn log_skipped(&self, cause: &'static str) {
+        self.yield_log()
+            .skipped("held_release", self.reason.as_str(), cause);
+    }
 }
 
 /// A claim can be cancelled by the run, or blocked by a withdrawal that already owns the call.
