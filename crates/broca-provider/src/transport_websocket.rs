@@ -706,19 +706,28 @@ fn connection_identity_matches(socket: &Socket, request: &PreparedHttpRequest) -
     {
         return false;
     }
-    // Turn id/time also travel in every response.create. Stable identity inside the
-    // metadata header, and every other header, still fence the authenticated connection.
-    socket.headers.len() == request.headers.len()
-        && socket.headers.iter().zip(&request.headers).all(
-            |((saved_name, saved), (name, current))| {
-                saved_name == name
-                    && if request.codex_wire && name.eq_ignore_ascii_case("x-codex-turn-metadata") {
-                        stable_turn_metadata_matches(saved, current)
-                    } else {
-                        saved == current
-                    }
-            },
-        )
+    // The ChatGPT handshake hint is advisory; each response.create supplies its own model
+    // and tier. Turn id/time also travel per frame, but stable metadata still fences reuse.
+    let connection_scoped = |(name, _): &&(String, String)| {
+        request.family != Some(crate::spec::WireFamilyId::OpenAiResponsesChatgpt)
+            || !name.eq_ignore_ascii_case(crate::chatgpt_wire::ROUTING_HINT_HEADER)
+    };
+    let mut current_headers = request.headers.iter().filter(connection_scoped);
+    for (saved_name, saved) in socket.headers.iter().filter(connection_scoped) {
+        let Some((name, current)) = current_headers.next() else {
+            return false;
+        };
+        let value_matches =
+            if request.codex_wire && name.eq_ignore_ascii_case("x-codex-turn-metadata") {
+                stable_turn_metadata_matches(saved, current)
+            } else {
+                saved == current
+            };
+        if saved_name != name || !value_matches {
+            return false;
+        }
+    }
+    current_headers.next().is_none()
 }
 
 fn credential_identity_changed(socket: &Socket, request: &PreparedHttpRequest) -> bool {

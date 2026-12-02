@@ -23,6 +23,11 @@ already exhausted its socket-failure budget.
 
 ## Wire and lifetime
 
+ChatGPT Responses sends `x-codex-routing-hint: model=<wire model>` on HTTPS requests and
+WebSocket upgrades. If a non-default tier is sent, the hint appends `;tier=<wire tier>`
+(for example, `priority` for fast or `ultrafast` for ultrafast). The hint is advisory and
+does not change the rendered body or its digest. Other wire families do not add it.
+
 A socket is opened lazily for the first eligible attempt and reused across steps and
 retries. For the Codex profile, healthy completed runs and runs paused only for a
 provider-held tool return it to an in-memory owner keyed by the full session bind
@@ -31,7 +36,9 @@ Each run borrows exclusively; other sessions cannot borrow its socket. Failure, 
 authentication, `auth_required`/`account_limit`/`restart` pauses, cancellation, graceful
 stop and task abort retire it. Before reuse, all connection-scoped headers are compared
 exactly with the authenticated headers;
-only turn id and start time inside `x-codex-turn-metadata` may vary. Its stable
+the advisory routing hint is not part of that comparison. A reused socket keeps its original
+handshake hint, while each `response.create` carries the current model and tier. Turn id and
+start time inside `x-codex-turn-metadata` may also vary. Its stable
 installation/session/thread/window fields still fence the connection; current turn
 metadata is also sent in each request. A refreshed token requires a fresh
 handshake and discards old routing state. Run shutdown interrupts both reads and blocked

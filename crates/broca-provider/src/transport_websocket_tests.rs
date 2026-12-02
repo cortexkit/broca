@@ -390,6 +390,7 @@ async fn codex_profile_headers_are_observed_from_real_upgrade() {
             "session-id",
             "thread-id",
             "x-codex-window-id",
+            "x-codex-routing-hint",
             "sec-websocket-extensions"
         ]
     );
@@ -421,6 +422,134 @@ async fn codex_profile_https_orders_wire_without_changing_canonical_digest() {
     assert_eq!(
         attempts(&events)[0].request_body_sha256,
         RequestDigest::of(&canonical).sha256
+    );
+}
+
+#[tokio::test]
+async fn codex_https_routing_hint_without_a_tier() {
+    assert_eq!(https_routing_hints(None).await, ["model=m"]);
+}
+
+#[tokio::test]
+async fn codex_https_routing_hint_with_a_tier() {
+    let mut actual = Vec::new();
+    let mut expected = Vec::new();
+    for (tier, hint) in [
+        ("ultrafast", "model=m;tier=ultrafast"),
+        ("priority", "model=m;tier=priority"),
+        ("flex", "model=m;tier=flex"),
+        ("default", "model=m"),
+    ] {
+        actual.push(https_routing_hints(Some(tier)).await);
+        expected.push(vec![hint]);
+    }
+    assert_eq!(actual, expected);
+}
+
+async fn https_routing_hints(tier: Option<&str>) -> Vec<String> {
+    let mock = Mock::start(vec![text_events()], false, true).await;
+    let mut provider = codex_provider(&mock);
+    Arc::make_mut(&mut provider.frozen).service_tier = tier.map(str::to_owned);
+    let canonical = provider.render_request(&opts());
+    let events = step(&provider, 1, &opts()).await;
+    assert_eq!(attempts(&events)[0].outcome, AttemptOutcome::Complete);
+    assert_eq!(
+        attempts(&events)[0].request_body_sha256,
+        RequestDigest::of(&canonical).sha256
+    );
+
+    let seen = mock.observed.lock().unwrap();
+    let [body] = seen.http_bodies.as_slice() else {
+        panic!("expected one HTTPS request");
+    };
+    assert_eq!(body, &crate::chatgpt_wire::request_bytes(&canonical).unwrap());
+    let parsed: Value = serde_json::from_slice(body).unwrap();
+    assert_eq!(parsed["model"], "m");
+    assert_eq!(parsed["service_tier"].as_str(), tier);
+    seen.http_headers[0]
+        .lines()
+        .filter_map(|line| {
+            let (name, value) = line.split_once(": ")?;
+            name.eq_ignore_ascii_case("x-codex-routing-hint")
+                .then(|| value.to_owned())
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn codex_websocket_reuses_socket_with_matching_routing_hint() {
+    check_websocket_routing_hint(
+        Some("ultrafast"),
+        "m",
+        Some("ultrafast"),
+        "model=m;tier=ultrafast",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn codex_websocket_reuses_socket_when_tier_is_selected_after_handshake() {
+    check_websocket_routing_hint(None, "m", Some("ultrafast"), "model=m").await;
+}
+
+#[tokio::test]
+async fn codex_websocket_reuses_socket_when_model_and_tier_change_after_handshake() {
+    check_websocket_routing_hint(
+        Some("ultrafast"),
+        "another-model",
+        None,
+        "model=m;tier=ultrafast",
+    )
+    .await;
+}
+
+async fn check_websocket_routing_hint(
+    initial_tier: Option<&str>,
+    next_model: &str,
+    next_tier: Option<&str>,
+    initial_hint: &str,
+) {
+    // Codex treats the hint as advisory: its prewarm test changes the frame's model and tier
+    // while expecting one handshake (codex-rs/core/tests/suite/client_websockets.rs:1339–1412,
+    // commit 01192c6e19).
+    let mock = Mock::start(vec![text_events(), text_events()], false, false).await;
+    let bind = BindIdentity::new("/project", "harness", "routing-hint");
+    let mut first = codex_provider(&mock);
+    Arc::make_mut(&mut first.frozen).service_tier = initial_tier.map(str::to_owned);
+    first.bind_run_transport(&bind);
+    let first_events = step(&first, 1, &opts()).await;
+    assert_eq!(attempts(&first_events)[0].outcome, AttemptOutcome::Complete);
+    first.complete_run_transport();
+
+    let mut second = codex_provider(&mock);
+    second.client = first.client.clone();
+    let frozen = Arc::make_mut(&mut second.frozen);
+    frozen.wire_model_id = next_model.to_owned();
+    frozen.service_tier = next_tier.map(str::to_owned);
+    second.bind_run_transport(&bind);
+    let next = follow_up(opts(), &first_events, "Next");
+    let second_events = step(&second, 1, &next).await;
+    assert_eq!(attempts(&second_events)[0].outcome, AttemptOutcome::Complete);
+    second.complete_run_transport();
+
+    let seen = mock.observed.lock().unwrap();
+    assert_eq!(seen.handshakes, 1);
+    let [first_body, second_body] = seen.requests.as_slice() else {
+        panic!("expected two WebSocket frames");
+    };
+    let first_frame: Value = serde_json::from_slice(first_body).unwrap();
+    let second_frame: Value = serde_json::from_slice(second_body).unwrap();
+    assert_eq!(first_frame["type"], "response.create");
+    assert_eq!(first_frame["model"], "m");
+    assert_eq!(first_frame["service_tier"].as_str(), initial_tier);
+    assert_eq!(second_frame["type"], "response.create");
+    assert_eq!(second_frame["model"], next_model);
+    assert_eq!(second_frame["service_tier"].as_str(), next_tier);
+    assert_eq!(
+        seen.headers[0]
+            .get("x-codex-routing-hint")
+            .map(String::as_str),
+        Some(initial_hint)
     );
 }
 
@@ -1810,6 +1939,7 @@ async fn websocket_upgrade_headers_match_codex_and_existing_https_headers_exactl
         ("user-agent", "codex_cli_rs/0.144.0"),
         ("thread-id", "session"),
         ("x-client-request-id", "session"),
+        ("x-codex-routing-hint", "model=m"),
         ("openai-beta", "responses_websockets=2026-02-06"),
         ("connection", "Upgrade"),
         ("upgrade", "websocket"),

@@ -5,6 +5,22 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
+pub(crate) const ROUTING_HINT_HEADER: &str = "x-codex-routing-hint";
+
+pub(crate) fn routing_hint(model: &str, service_tier: Option<&str>) -> Option<String> {
+    // Codex omits the explicit default tier; broca still preserves it in legacy bodies.
+    // Codex omits the hint on tool-approval review requests, which broca does not send.
+    let value = match service_tier.filter(|tier| *tier != "default") {
+        Some(tier) => format!("model={model};tier={tier}"),
+        None => format!("model={model}"),
+    };
+    // Match HTTP field-value validation without requiring the live transport.
+    value
+        .bytes()
+        .all(|byte| (byte >= b' ' && byte != 0x7f) || byte == b'\t')
+        .then_some(value)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ChatgptWireProfile {
     #[serde(rename = "codex-0.163.0")]
@@ -273,6 +289,7 @@ pub(crate) fn websocket_headers(headers: &[(String, String)]) -> Vec<(String, St
         "session-id",
         "thread-id",
         "x-codex-window-id",
+        ROUTING_HINT_HEADER,
         "x-codex-turn-metadata",
         "openai-beta",
         "user-agent",

@@ -23,6 +23,7 @@ use broca_protocol::{
     provider::NormalizedEvent, request::CallOptions, EncryptedReasoningFormat, StepId,
 };
 
+use crate::chatgpt_wire::{routing_hint, ROUTING_HINT_HEADER};
 use crate::families::openai_responses::{OpenAiResponsesNormalizer, PreparedRequestBody};
 use crate::wire::{
     AuthHandle, FrozenRenderConfig, HttpMethod, HttpRequest, NormalizeError, StreamNormalizer,
@@ -421,6 +422,10 @@ impl WireFamily for OpenAiResponsesChatgpt {
                     .any(|(key, _)| name.eq_ignore_ascii_case(key))
             });
             headers.splice(0..0, identity);
+        }
+        headers.retain(|(name, _)| !name.eq_ignore_ascii_case(ROUTING_HINT_HEADER));
+        if let Some(hint) = routing_hint(&frozen.wire_model_id, frozen.service_tier.as_deref()) {
+            headers.push((ROUTING_HINT_HEADER.into(), hint));
         }
         HttpRequest {
             method: HttpMethod::Post,
