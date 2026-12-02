@@ -92,6 +92,34 @@ class DependencyGraphProof(unittest.TestCase):
                 self.assertFalse(dev_tokio[0]["optional"])
         print("dependency feature check: {} workspace members checked".format(len(packages)))
 
+    def test_tokio_free_members_normal_graphs_exclude_tokio(self):
+        # Declaring no Tokio is not enough: a dependency can pull it in. subc-os does when its
+        # `tokio` feature is on, which the workspace's declaration of subc-os turns on.
+        for package in sorted(TOKIO_FREE_MEMBERS):
+            with self.subTest(package=package):
+                output = tree("-p", package, "-e", "normal", "--target", "all")
+                self.assertRegex(output, r"\A" + re.escape(package) + r" v\d")
+                self.assertIsNone(re.search(r"\btokio v", output))
+
+    def test_owner_only_subc_os_matches_the_workspace_pin(self):
+        # broca-owner-only declares subc-os itself, without the workspace's `tokio` feature,
+        # so its version must be kept equal to the workspace's by hand.
+        metadata = json.loads(cargo_output(
+            "metadata", "--locked", "--no-deps", "--format-version", "1",
+        ))
+
+        def subc_os_requirement(member):
+            package = next(p for p in metadata["packages"] if p["name"] == member)
+            declared = [d for d in package["dependencies"] if d["name"] == "subc-os"]
+            self.assertEqual(len(declared), 1, member + " must declare subc-os once")
+            return declared[0]["req"]
+
+        # broca-module-serve inherits the workspace's declaration.
+        self.assertEqual(
+            subc_os_requirement("broca-owner-only"),
+            subc_os_requirement("broca-module-serve"),
+        )
+
     def test_non_live_normal_graphs_exclude_live_transport(self):
         # These packages must not acquire the provider's optional networking stack
         # through feature unification or a workspace-hack dependency. broca-catalog is not

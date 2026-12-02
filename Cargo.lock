@@ -511,7 +511,6 @@ name = "broca-owner-only"
 version = "0.4.175"
 dependencies = [
  "subc-os",
- "tokio",
  "windows-sys 0.61.2",
 ]
 

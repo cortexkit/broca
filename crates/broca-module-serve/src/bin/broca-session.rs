@@ -602,7 +602,8 @@ fn content_import_id(messages: &[broca_protocol::Message]) -> Result<String, Str
 fn main() {
     // What `#[tokio::main(flavor = "multi_thread", worker_threads = 2)]` builds, with each runtime
     // thread protected from other programs on Windows.
-    broca_owner_only::thread::multi_thread_runtime()
+    tokio::runtime::Builder::new_multi_thread()
+        .on_thread_start(broca_owner_only::thread::protect_current_thread_or_exit)
         .worker_threads(2)
         .enable_all()
         .build()

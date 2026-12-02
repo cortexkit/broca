@@ -10,7 +10,8 @@
 fn main() {
     // What `#[tokio::main]` builds, with each runtime thread protected from other programs on
     // Windows.
-    broca_owner_only::thread::multi_thread_runtime()
+    tokio::runtime::Builder::new_multi_thread()
+        .on_thread_start(broca_owner_only::thread::protect_current_thread_or_exit)
         .enable_all()
         .build()
         .expect("Failed building the Runtime")

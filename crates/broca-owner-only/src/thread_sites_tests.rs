@@ -1,9 +1,10 @@
-//! Every thread and Tokio runtime that broca's production code starts must go through
-//! `crate::thread`, which protects the thread from other programs on Windows. The protection
-//! does nothing on macOS and Linux, so no behavioural test can catch a thread that skips it;
-//! this test reads the source instead. It walks the module tree of every workspace crate the
-//! shipping binaries link, skips code compiled only for tests, and fails on any direct thread
-//! spawn or runtime builder outside `crate::thread`.
+//! Every thread and Tokio runtime thread that broca's production code starts must be protected
+//! from other programs on Windows by `crate::thread`. The protection does nothing on macOS and
+//! Linux, so no behavioural test can catch a thread that skips it; this test reads the source
+//! instead. It walks the module tree of every workspace crate the shipping binaries link, skips
+//! code compiled only for tests, and fails on any direct thread spawn outside `crate::thread`
+//! and on any Tokio runtime builder whose method chain does not register
+//! `crate::thread::protect_current_thread_or_exit` as its `on_thread_start` hook.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -12,14 +13,15 @@ use std::path::{Path, PathBuf};
 /// is this crate plus every workspace crate it links.
 const SHIPPING_CRATE: &str = "crates/broca-module-serve";
 
-/// The one file allowed to start threads and build runtimes directly.
+/// The one file allowed to start threads directly.
 const HELPER: &str = "crates/broca-owner-only/src/thread.rs";
 
 /// How production code names the helper's crate in a call.
 const HELPER_PATH: &str = "broca_owner_only::";
 
 /// Code that starts a thread or builds a Tokio runtime without going through the helper, or
-/// that replaces the helper's thread-start hook.
+/// that sets a runtime's thread-start hook. A builder from `RUNTIME_BUILDERS` and a
+/// `PROTECTING_HOOK` registration are allowed when they protect the runtime's threads.
 const DIRECT_SITES: &[&str] = &[
     "thread::spawn",
     "thread::Builder",
@@ -30,6 +32,23 @@ const DIRECT_SITES: &[&str] = &[
     "on_thread_start",
     "tokio::main",
     "Runtime::new",
+];
+
+/// The Tokio runtime builder constructors, which pass only when their method chain registers
+/// `PROTECTING_HOOK`.
+const RUNTIME_BUILDERS: &[&str] = &["new_multi_thread", "new_current_thread"];
+
+/// The one thread-start hook a runtime builder may register, written out with whitespace
+/// removed. Tokio keeps only the last hook registered, so any other `on_thread_start` would
+/// replace the protection.
+const PROTECTING_HOOK: &str =
+    "on_thread_start(broca_owner_only::thread::protect_current_thread_or_exit)";
+
+/// Production files whose runtime builders the scan must find, and accept as protected.
+const PROTECTED_BUILDERS: &[&str] = &[
+    "crates/broca-module-serve/src/main.rs",
+    "crates/broca-module-serve/src/bin/broca-session.rs",
+    "crates/broca-provider/src/main.rs",
 ];
 
 #[test]
@@ -63,9 +82,9 @@ fn production_threads_and_runtimes_start_through_the_protecting_helper() {
     }
     let (in_helper, outside): (Vec<_>, Vec<_>) =
         scan.sites.iter().partition(|site| site.file == helper);
-    // The helper's own spawns and builders prove the scan recognises the patterns it checks.
+    // The helper's own spawns prove the scan recognises the thread patterns it checks.
     assert!(
-        in_helper.len() >= 4,
+        in_helper.len() >= 2,
         "the scan found only {in_helper:?} in {HELPER}"
     );
     let listed: Vec<String> = outside
@@ -84,10 +103,88 @@ fn production_threads_and_runtimes_start_through_the_protecting_helper() {
         .collect();
     assert!(
         listed.is_empty(),
-        "these production sites start a thread or build a runtime without \
-         broca_owner_only::thread, so the thread runs unprotected on Windows:\n{}",
+        "these production sites start a thread without broca_owner_only::thread, or build a \
+         runtime without registering `.{PROTECTING_HOOK}`, so the thread runs unprotected on \
+         Windows:\n{}",
         listed.join("\n")
     );
+    // The shipping runtimes prove the scan reaches the builders it accepts.
+    for builder in PROTECTED_BUILDERS {
+        assert!(
+            scan.protected_builders
+                .iter()
+                .any(|site| site.file == root.join(builder)),
+            "the scan found no protected runtime builder in {builder}; found {:?}",
+            scan.protected_builders
+        );
+    }
+}
+
+/// Runtime builders shaped like the ones the shipping binaries used before they protected their
+/// threads, and like the ones they use now.
+#[test]
+fn runtime_builders_pass_only_when_their_chain_registers_the_protection() {
+    let unprotected = [
+        // `#[tokio::main]` builds a runtime with no hook.
+        "#[tokio::main]\nasync fn main() {}\n",
+        "#[tokio::main(flavor = \"multi_thread\", worker_threads = 2)]\nasync fn main() {}\n",
+        // A builder bound to a name and configured without the hook.
+        "fn run() {\n    let mut builder = tokio::runtime::Builder::new_multi_thread();\n    \
+         builder.enable_all();\n}\n",
+        // A chained builder without the hook.
+        "fn main() {\n    tokio::runtime::Builder::new_current_thread()\n        .enable_all()\n        \
+         .build()\n        .unwrap()\n        .block_on(work())\n}\n",
+        // The protection registered in a later statement than the one after the binding.
+        "fn run() {\n    let mut builder = tokio::runtime::Builder::new_multi_thread();\n    \
+         builder.enable_all();\n    builder.on_thread_start(\
+         broca_owner_only::thread::protect_current_thread_or_exit);\n}\n",
+        // A hook that is not the helper's protection.
+        "fn main() {\n    tokio::runtime::Builder::new_multi_thread()\n        \
+         .on_thread_start(protect_current_thread_or_exit)\n        .build();\n}\n",
+        // The protection replaced by a later hook.
+        "fn main() {\n    tokio::runtime::Builder::new_multi_thread()\n        \
+         .on_thread_start(broca_owner_only::thread::protect_current_thread_or_exit)\n        \
+         .on_thread_start(other_hook)\n        .build();\n}\n",
+        // The protection only inside an argument, not on the builder's own chain.
+        "fn main() {\n    tokio::runtime::Builder::new_multi_thread()\n        \
+         .build_with(other.on_thread_start(\
+         broca_owner_only::thread::protect_current_thread_or_exit));\n}\n",
+        "fn main() {\n    tokio::runtime::Runtime::new().unwrap();\n}\n",
+    ];
+    for source in unprotected {
+        let found = classify_source(source);
+        assert!(
+            !found.direct.is_empty(),
+            "accepted an unprotected runtime:\n{source}"
+        );
+    }
+    let protected = [
+        // A chained builder, as the `broca-session` and `broca-provider` binaries build theirs.
+        "fn main() {\n    tokio::runtime::Builder::new_multi_thread()\n        \
+         .on_thread_start(broca_owner_only::thread::protect_current_thread_or_exit)\n        \
+         .worker_threads(2)\n        .enable_all()\n        .build()\n        .unwrap()\n        \
+         .block_on(work())\n}\n",
+        // A builder bound to a name, as `ck-broca` builds its runtime.
+        "fn run() {\n    let mut builder = tokio::runtime::Builder::new_multi_thread();\n    \
+         builder\n        .on_thread_start(broca_owner_only::thread::protect_current_thread_or_exit)\n        \
+         .enable_all();\n    builder.build();\n}\n",
+    ];
+    for source in protected {
+        let found = classify_source(source);
+        assert!(
+            found.direct.is_empty(),
+            "rejected a protected runtime at lines {:?}:\n{source}",
+            found.direct
+        );
+        assert_eq!(found.protected_builders, [1], "{source}");
+    }
+}
+
+/// `classify` over `source` prepared as the scan prepares a file.
+fn classify_source(source: &str) -> Classified {
+    let chars: Vec<char> = source.chars().collect();
+    let code: String = without_test_items(&code_only(&chars)).iter().collect();
+    classify(&code)
 }
 
 /// The crate directories under `crates/` that the shipping crate links, itself included,
@@ -171,7 +268,10 @@ struct Site {
 #[derive(Default)]
 struct Scan {
     files: BTreeSet<PathBuf>,
+    /// Sites that start a thread or a runtime thread without the protection.
     sites: Vec<Site>,
+    /// Runtime builders accepted because their chain registers `PROTECTING_HOOK`.
+    protected_builders: Vec<Site>,
 }
 
 impl Scan {
@@ -214,21 +314,15 @@ impl Scan {
         let original: Vec<char> = read(&path).chars().collect();
         let code = without_test_items(&code_only(&original));
         let text: String = code.iter().collect();
-        for (index, line) in text.lines().enumerate() {
-            let direct = DIRECT_SITES.iter().any(|pattern| direct_use(line, pattern));
-            // `use std::thread::{Builder, spawn}` would hide the call behind a bare name.
-            let grouped_import = line.contains("std::thread::{")
-                && ["spawn", "Builder", "scope"]
-                    .iter()
-                    .any(|name| line.contains(name));
-            if direct || grouped_import {
-                self.sites.push(Site {
-                    file: path.clone(),
-                    line: index + 1,
-                    text: original_line(&original, index),
-                });
-            }
-        }
+        let found = classify(&text);
+        let site = |index: usize| Site {
+            file: path.clone(),
+            line: index + 1,
+            text: original_line(&original, index),
+        };
+        self.sites.extend(found.direct.into_iter().map(site));
+        self.protected_builders
+            .extend(found.protected_builders.into_iter().map(site));
         let file_dir = path.parent().expect("source directory").to_path_buf();
         for module in modules(&code, &original) {
             let mut dir = child_dir.to_path_buf();
@@ -263,13 +357,123 @@ impl Scan {
     }
 }
 
-/// Whether `line` uses `pattern` other than as a fully qualified call into the helper, such as
-/// `broca_owner_only::thread::spawn`. A helper call through a shorter path, like
-/// `thread::spawn` after `use broca_owner_only::thread`, is indistinguishable from the standard
-/// library's and counts as direct.
-fn direct_use(line: &str, pattern: &str) -> bool {
-    line.match_indices(pattern)
-        .any(|(at, _)| !line[..at].ends_with(HELPER_PATH))
+/// The 0-based lines of one file's code that start a thread or runtime thread unprotected, and
+/// those holding a runtime builder accepted as protected.
+#[derive(Debug, Default)]
+struct Classified {
+    direct: Vec<usize>,
+    protected_builders: Vec<usize>,
+}
+
+/// Classifies the sites in `text`, a file's code with comments, literals and test-only items
+/// blanked.
+fn classify(text: &str) -> Classified {
+    let mut found = Classified::default();
+    let mut line_start = 0;
+    for (index, raw) in text.split_inclusive('\n').enumerate() {
+        let line = raw.trim_end_matches(['\n', '\r']);
+        let mut direct = false;
+        for pattern in DIRECT_SITES {
+            for (at, _) in line.match_indices(pattern) {
+                // A fully qualified call into the helper, such as
+                // `broca_owner_only::thread::spawn`, is protected. A helper call through a
+                // shorter path, like `thread::spawn` after `use broca_owner_only::thread`, reads
+                // the same as the standard library's and counts as direct.
+                if line[..at].ends_with(HELPER_PATH) {
+                    continue;
+                }
+                let offset = line_start + at;
+                if RUNTIME_BUILDERS.contains(pattern) && builder_registers_protection(text, offset)
+                {
+                    found.protected_builders.push(index);
+                } else if *pattern != "on_thread_start" || !is_protecting_hook(&text[offset..]) {
+                    direct = true;
+                }
+            }
+        }
+        // `use std::thread::{Builder, spawn}` would hide the call behind a bare name.
+        let grouped_import = line.contains("std::thread::{")
+            && ["spawn", "Builder", "scope"]
+                .iter()
+                .any(|name| line.contains(name));
+        if direct || grouped_import {
+            found.direct.push(index);
+        }
+        line_start += raw.len();
+    }
+    found
+}
+
+/// Whether the runtime builder constructed at `at` registers `PROTECTING_HOOK` as one of the
+/// calls chained onto it in the same statement, or, when that statement binds the builder with
+/// `let mut name = ...;`, in a chain on `name` in the statement right after it.
+fn builder_registers_protection(text: &str, at: usize) -> bool {
+    let end = statement_end(text, at);
+    if chain_registers_protection(&squeezed(&text[at..end])) {
+        return true;
+    }
+    let head_start = text[..at].rfind([';', '{', '}']).map_or(0, |i| i + 1);
+    let Some(name) = bound_name(&text[head_start..at]) else {
+        return false;
+    };
+    let next = squeezed(&text[end..statement_end(text, end)]);
+    next.strip_prefix(name)
+        .is_some_and(|chain| chain.starts_with('.') && chain_registers_protection(chain))
+}
+
+/// Whether `chain`, with whitespace removed, calls `.{PROTECTING_HOOK}` on its own receiver
+/// rather than inside an argument.
+fn chain_registers_protection(chain: &str) -> bool {
+    let hook = format!(".{PROTECTING_HOOK}");
+    let mut depth = 0i32;
+    for (i, c) in chain.char_indices() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            '.' if depth == 0 && chain[i..].starts_with(&hook) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether the `on_thread_start` call at the start of `rest` registers exactly the protection.
+fn is_protecting_hook(rest: &str) -> bool {
+    let call_end = rest.find(')').map_or(rest.len(), |end| end + 1);
+    squeezed(&rest[..call_end]) == PROTECTING_HOOK
+}
+
+/// The index just past the statement or tail expression that contains `from`: past its `;`, or
+/// at the bracket that closes the block or call around it.
+fn statement_end(text: &str, from: usize) -> usize {
+    let mut depth = 0i32;
+    for (i, c) in text[from..].char_indices() {
+        match c {
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' if depth == 0 => return from + i,
+            ')' | ']' | '}' => depth -= 1,
+            ';' if depth == 0 => return from + i + 1,
+            _ => {}
+        }
+    }
+    text.len()
+}
+
+/// `name` when `head`, the start of a statement, reads `let mut name =`.
+fn bound_name(head: &str) -> Option<&str> {
+    let rest = head.trim_start().strip_prefix("let")?.trim_start();
+    let rest = rest.strip_prefix("mut")?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let rest = rest.trim_start();
+    let end = rest.find(|c: char| !is_ident(c)).unwrap_or(rest.len());
+    let (name, after) = rest.split_at(end);
+    (!name.is_empty() && after.trim_start().starts_with('=')).then_some(name)
+}
+
+fn squeezed(text: &str) -> String {
+    text.chars().filter(|c| !c.is_whitespace()).collect()
 }
 
 fn original_line(original: &[char], index: usize) -> String {

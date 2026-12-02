@@ -142,7 +142,7 @@ it and the replacement recovers from its records as after any crash. See
 | `broca-catalog` | Model/provider resolution and catalog cache. |
 | `broca-ck` | CK-Message wire types shared by the Anthropic and Responses codecs. |
 | `broca-store` | The SQLite stores. |
-| `broca-owner-only` | Owner-only private-state creation and validation, and the thread and Tokio runtime starts that protect every thread broca starts from other programs on Windows. |
+| `broca-owner-only` | Owner-only private-state creation and validation, and the thread starts and Tokio thread-start hook that protect every thread broca starts from other programs on Windows. Stays free of Tokio. |
 | `broca-diagnostics`, `broca-memory-relief`, `broca-heap-profile` | Blocking-job and egress instrumentation, returning freed heap pages after a peak, opt-in allocation profiling. |
 | `ck-session-import`, `ck-import` | Readers for other harnesses' logs and the import CLI. |
 | `broca-bench`, `broca-replay`, `broca-store-contention-tests`, `broca-test-support` | Benchmarks, replay fixtures, SQLite lock-contention harness and test support. |
