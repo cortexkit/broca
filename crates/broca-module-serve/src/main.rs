@@ -413,10 +413,11 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
             .map(str::to_owned)
             .unwrap_or_default(),
         held_routes.clone(),
-        held_routes,
+        held_routes.clone(),
         held_resumer.clone(),
     )
     .map_err(|e| ServeIoError(format!("open late-results store: {e}")))?;
+    held_runtime.install_held_release(held_routes);
     startup.finished("late_results_store_open");
     held_runtime.publish_for_health();
     let plane =

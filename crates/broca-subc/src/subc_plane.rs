@@ -59,6 +59,8 @@ use crate::tool_deadline::tool_reply_deadline;
 use crate::route_close::{CloseTarget, RouteCloser};
 
 mod daemon_upgrade;
+mod held_release;
+pub use held_release::release_held_call;
 mod run_transport;
 mod tool_routes;
 
@@ -749,15 +751,30 @@ struct ApprovedArgs {
 
 enum SendAttempt {
     NotSent { reason: String },
-    Reply(Result<serde_json::Value, ConnError>),
+    Reply(DispatchedReply),
 }
+
+struct DispatchedReply {
+    result: Result<serde_json::Value, ConnError>,
+    signals: broca_core::tool_plane::DispatchSignals,
+}
+
 impl SendAttempt {
     fn approved_reply(
         reply: Result<serde_json::Value, crate::connection::ApprovedCallError>,
+        signals: broca_core::tool_plane::DispatchSignals,
     ) -> Self {
         match reply {
-            Ok(reply) => Self::Reply(Ok(reply)),
-            Err(crate::connection::ApprovedCallError::AfterPush(error)) => Self::Reply(Err(error)),
+            Ok(reply) => Self::Reply(DispatchedReply {
+                result: Ok(reply),
+                signals,
+            }),
+            Err(crate::connection::ApprovedCallError::AfterPush(error)) => {
+                Self::Reply(DispatchedReply {
+                    result: Err(error),
+                    signals,
+                })
+            }
             // Closed or replaced route handles keep the reopen-and-retry path:
             // their request never entered a queue. Every other BeforePush error
             // is not-sent by construction, regardless of its cause.
@@ -765,7 +782,10 @@ impl SendAttempt {
                 crate::connection::ApprovedSetupError::Connection(
                     error @ ConnError::StaleRouteHandle(_),
                 ),
-            )) => Self::Reply(Err(error)),
+            )) => Self::Reply(DispatchedReply {
+                result: Err(error),
+                signals,
+            }),
             Err(crate::connection::ApprovedCallError::BeforePush(error)) => Self::NotSent {
                 reason: error.to_string(),
             },
@@ -1335,18 +1355,7 @@ impl SubcToolPlane {
                 .lock()
                 .unwrap()
                 .get(&Self::batch_route_key(ctx))
-                .and_then(|manifest| manifest.provider_declarations(&default))
-                .is_some_and(|declarations| {
-                    declarations
-                        .yield_tools
-                        .as_ref()
-                        .is_some_and(|tools| tools.contains(&call.tool_name))
-                        && declarations
-                            .result_formats
-                            .as_ref()
-                            .and_then(|formats| formats.get(&call.tool_name))
-                            .is_some_and(|format| format.0 == "tool-result/v1")
-                });
+                .is_some_and(|manifest| manifest.tool_releases_hold(&default, &call.tool_name));
         let deadline = crate::connection::ToolReplyDeadline {
             duration: deadline,
             declared: self.declared_reply(ctx, &default, call).is_some(),
@@ -1384,6 +1393,9 @@ impl SubcToolPlane {
                     reason: "approved_dispatch_stopped_before_send".into(),
                 };
             }
+            if yieldable {
+                args.signals = args.signals.observing_dispatch();
+            }
             SendAttempt::approved_reply(
                 self.conn
                     .tool_call_approved(
@@ -1395,6 +1407,7 @@ impl SubcToolPlane {
                         schema_pin.as_deref(),
                     )
                     .await,
+                args.signals,
             )
         } else {
             // After every route-open, permit and stale-route wait: a run cancelled or stopped
@@ -1405,6 +1418,11 @@ impl SubcToolPlane {
                     reason: "dispatch_stopped_before_send".into(),
                 };
             }
+            let signals = if yieldable {
+                signals.clone().observing_dispatch()
+            } else {
+                signals.clone()
+            };
             let reply = self
                 .conn
                 .tool_call_staged(
@@ -1414,7 +1432,7 @@ impl SubcToolPlane {
                     preset.as_deref(),
                     plain_key.map(|key| key.call_key),
                     schema_pin.as_deref(),
-                    signals,
+                    &signals,
                 )
                 .await;
             if matches!(
@@ -1427,7 +1445,7 @@ impl SubcToolPlane {
                     reason: "dispatch_stopped_before_send".into(),
                 };
             }
-            SendAttempt::approved_reply(reply)
+            SendAttempt::approved_reply(reply, signals)
         }
     }
 
@@ -2076,7 +2094,7 @@ impl SubcToolPlane {
         fence_key: FenceKey,
         sent_on: RouteHandle,
         composed_under: Option<ScopeStamp>,
-        outcome: Result<serde_json::Value, ConnError>,
+        outcome: DispatchedReply,
         key: Option<broca_core::tool_plane::DispatchKey<'_>>,
         permit: tokio::sync::OwnedSemaphorePermit,
     ) -> DispatchResult {
@@ -2085,7 +2103,7 @@ impl SubcToolPlane {
         let person_yield = key.is_some_and(|key| self.conn.took_steer_yield(key.call_key));
         let routed_default = self.routed_default(ctx, &call.tool_call_id);
         let default = routed_default.as_deref().unwrap_or(module_id);
-        match outcome {
+        match outcome.result {
             Ok(raw) => {
                 let content_v1 = self.frozen_tool_is_content_v1(ctx, default, &call.tool_name);
                 let late_results = self.frozen_contract(ctx, default).late_results;
@@ -2196,6 +2214,13 @@ impl SubcToolPlane {
                                     reason: format!("provider-held record not durable: {error}"),
                                 };
                             }
+                            self.release_hold_after_sync(
+                                ctx,
+                                &reply,
+                                routed_default.is_some(),
+                                &outcome.signals,
+                                support.lifecycle.as_ref(),
+                            );
                             drop(permit);
                             let terminal = support.lifecycle.wait(ctx, call, &reply).await;
                             if let DispatchResult::Completed(result) = &terminal {
@@ -3771,11 +3796,13 @@ impl SubcToolPlane {
             SendAttempt::NotSent { reason } => return DispatchResult::NotSent { reason },
             SendAttempt::Reply(reply) => reply,
         };
-        let route_is_known_stale = matches!(&first, Err(ConnError::StaleRouteHandle(_)))
-            || matches!(&first, Err(ConnError::Rejected(msg)) if crate::connection::classify_tool_route_refusal(msg) == crate::connection::ToolRouteRefusal::Reopen);
-        let endpoint_is_reloading = first.as_ref().err().and_then(ConnError::code)
+        let route_is_known_stale = matches!(&first.result, Err(ConnError::StaleRouteHandle(_)))
+            || matches!(&first.result, Err(ConnError::Rejected(msg)) if crate::connection::classify_tool_route_refusal(msg) == crate::connection::ToolRouteRefusal::Reopen);
+        let endpoint_is_reloading = first.result.as_ref().err().and_then(ConnError::code)
             == Some(subc_protocol::error_codes::MODULE_RELOADING);
-        if !(route_is_known_stale || endpoint_is_reloading) || daemon_upgrade::refused(&first) {
+        if !(route_is_known_stale || endpoint_is_reloading)
+            || daemon_upgrade::refused(&first.result)
+        {
             return self
                 .finish_or_retry_upgrade(
                     ctx,

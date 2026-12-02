@@ -23,8 +23,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             });
             if let Err(error) = self.append_own(record).await {
                 tracing::error!(target: "broca.store_actor", %error, "could not park a provider-held run on recovery");
+                return true;
             }
         }
+        self.rearm_held_release().await;
         true
     }
 

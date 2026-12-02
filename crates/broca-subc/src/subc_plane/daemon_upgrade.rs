@@ -73,7 +73,7 @@ impl SubcToolPlane {
         fence_key: FenceKey,
         mut route: RouteHandle,
         composed_under: Option<ScopeStamp>,
-        mut outcome: Result<serde_json::Value, ConnError>,
+        mut outcome: DispatchedReply,
         key: Option<broca_core::tool_plane::DispatchKey<'_>>,
         mut permit: tokio::sync::OwnedSemaphorePermit,
         guard: &ToolOpenGuard,
@@ -81,7 +81,7 @@ impl SubcToolPlane {
         let mut upgrade = Retry::default();
         let scope = ctx.scope.as_ref();
         let mut resend_turn = None;
-        while refused(&outcome) {
+        while refused(&outcome.result) {
             let route_key = Self::route_key(&ctx.bind, scope, module);
             resend_turn.get_or_insert_with(|| self.begin_resend_turn(&route_key));
             drop(permit);

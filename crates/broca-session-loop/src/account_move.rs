@@ -188,6 +188,9 @@ pub(crate) struct Reentry {
     /// again after an `over_limit` ride, and a second such refusal ends the run at the context
     /// ceiling.
     pub overflow: Option<broca_core::compaction_v2::request::Overflow>,
+    /// The held-release steer baseline the step's start took, which the step keeps when it is
+    /// entered again: a steer meanwhile still waits for the next boundary.
+    pub release_baseline: Option<u64>,
 }
 
 /// A move the loop made, for the driver to continue on.

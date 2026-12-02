@@ -136,6 +136,7 @@ impl<B: SessionBackend> PartStore for ActorSetupStore<B> {
 
 /// A session actor over the session store.
 pub struct StoreActor<B: SessionBackend> {
+    held_release_pending: Option<broca_core::tool_plane::SteerYield>,
     key: BindIdentity,
     session: Session<B>,
     executor: Arc<dyn RunExecutor>,
@@ -568,6 +569,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             unbillable: Default::default(),
             compaction_session: Arc::default(),
             pending_views: Vec::new(),
+            held_release_pending: None,
             seal: CancellationToken::new(),
             fanout: None,
             settled: None,
@@ -799,6 +801,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         };
         if let Some(reason) = stop_reason {
             life.registry.stop_idle_warm(&self.key, reason);
+            self.close_session_releases();
         }
         let close = match &exit {
             Exit::Idle | Exit::Parked(_) | Exit::Expired(_) | Exit::Cut(_) => {
@@ -1131,6 +1134,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     }
                 }
             }
+            self.release_held_after_steer().await;
             self.retry_views().await;
             if worked {
                 idle_since = tokio::time::Instant::now();
@@ -1180,6 +1184,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             media: Some(&mut self.held),
         };
         active.link.serve(&mut writer, request).await;
+        self.close_releases_of_closing_run();
         self.answer_admission();
         self.refresh_warm_config();
         if seals {
@@ -1358,9 +1363,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         return false;
                     }
                 };
+                let joins_run = self.joining_run_id().is_some();
                 if let Some(structured_output) = &request.structured_output {
-                    let joins_active_run =
-                        delivery == broca_protocol::Delivery::Steer && self.run.is_some();
+                    let joins_active_run = delivery == broca_protocol::Delivery::Steer && joins_run;
                     let latest = match self.latest_admission() {
                         Ok(latest) => latest,
                         Err(error) => {
@@ -1748,15 +1753,14 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         }
                     }
                 }
-                // The model a send leaves to the session, when the send can start a run: the
-                // plan's selection of the session's next-run model (`plan.model`, the latest
-                // refresh's choice, else the first run's plan's) when there is one, else the
-                // latest run's. A plain send must have a selection; a steer, an interrupt or a
-                // joining delivery list falls back to the latest run. A steer into a running run
-                // keeps that run's model, which is already frozen, and so does an ordered send
-                // delivered into a running run.
+                // The model a send leaves to the session: the plan's next-run selection
+                // (`plan.model`, the latest refresh's, else the first run plan's), else the latest
+                // run's. A plain send needs a selection; a steer, an interrupt or a joining list
+                // falls back to the latest run. A steer into an unfinished run keeps its frozen
+                // model, as does an ordered send joining one paused here; every ordered send while
+                // a run is running keeps that run's model.
                 let joins = order.as_ref().is_some_and(ordered::joins_a_run);
-                if !(steering && self.run.is_some())
+                if !(steering && joins_run)
                     && request
                         .inherit_frozen
                         .contains(&broca_protocol::request::InheritedParam::Model)
@@ -1787,7 +1791,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         });
                         return false;
                     }
-                    match selection.filter(|_| order.is_none() || self.run.is_none()) {
+                    match selection.filter(|_| {
+                        order.is_none() || (self.run.is_none() && !(joins && joins_run))
+                    }) {
                         Some(selection) => {
                             request
                                 .inherit_frozen
@@ -1859,9 +1865,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     }
                 }
                 // A run paused for sign-in or an account limit still owns the session: another
-                // send is neither queued behind it nor driven against it. A steer cannot join
-                // a paused run except one paused for a restart; that run keeps the steer for its
-                // resume (`steer_restart_paused`). An ordered send waits behind any paused run,
+                // send is neither queued behind it nor driven against it. A steer can join a run
+                // paused for restart or waiting on a provider hold. An ordered send waits behind a pause,
                 // unless its list could start one. An interrupt can't end a run waiting on calls
                 // a provider holds; it ends any other paused run (`interrupt_paused`). A run
                 // whose sign-in probe is still deciding is paused all the same.
@@ -1878,7 +1883,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                                 })
                             }
                             _ if interrupting => None,
-                            broca_protocol::PauseReason::Restart if steering => None,
+                            broca_protocol::PauseReason::Restart
+                            | broca_protocol::PauseReason::ToolHeld
+                                if steering =>
+                            {
+                                None
+                            }
                             broca_protocol::PauseReason::AuthRequired
                             | broca_protocol::PauseReason::AccountLimit
                                 if starts_runs =>
@@ -1923,7 +1933,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 };
                 if let Some(order) = order {
                     self.queue_ordered(start, order, ordered_by, reply).await;
-                } else if steering && self.run.is_some() {
+                } else if steering && (self.run.is_some() || self.waiting_on_hold()) {
                     let outcome = self.steer(start, stop_sequences_named, &mut reply).await;
                     let _ = reply.send(outcome);
                 } else if interrupting && self.run.is_some() {
@@ -3220,7 +3230,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             hooks: None,
             refused: None,
         };
-        let run_id = self.run.as_ref().map(|active| active.run_id.clone());
+        let run_id = self.joining_run_id().map(|run_id| RunId(run_id.to_owned()));
         let Some((plan, plane)) = pre_user::input_transforms(manifest, self.executor.hook_plane())
             .map_err(|outcome| {
                 warn_refusal(&self.key, run_id.as_ref().map(|run| run.0.as_str()), "load input transforms", outcome);
@@ -3776,6 +3786,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         // to; closing now deletes it, so the address reads as having no session at once, not
         // after the idle timeout.
         self.close_when_idle = one_shot_ended || self.created_and_untouched();
+        self.rearm_after_park().await;
         if std::mem::take(&mut self.held_resume_owed) {
             if let Err(error) = self.resume_held().await {
                 tracing::error!(target: "broca.store_actor", %error, "could not resume a held run after its task parked");
@@ -4406,6 +4417,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             // A parked run has no task to cancel. Resume with cancellation already requested:
             // ordinary pauses end immediately, and a held batch closes its calls and withdraws
             // them after its Cancelled end is durable. Neither cancel point waits for a result.
+            self.close_releases_of_closing_run();
             let cancel = CancellationToken::new();
             cancel.cancel();
             self.account_limit_timer = None;
@@ -4452,6 +4464,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         if point == CancelPoint::Now {
             active.cancel.cancel();
         }
+        self.close_releases_of_closing_run();
         CancelOutcome::Ack
     }
 }
@@ -4810,6 +4823,7 @@ mod cache_policy;
 mod collect;
 mod expiry;
 mod held;
+mod held_release;
 mod idle_warm;
 mod import;
 mod inline_import;

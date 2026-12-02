@@ -84,10 +84,10 @@ mod dispatch_records;
 use dispatch_records::{terminal, terminal_with_reason};
 mod live_step;
 pub(crate) use dispatch::Known;
-use dispatch::{dispatch_all, known_calls, tool_open_guard, DispatchPlan, Dispatched};
+use dispatch::{dispatch_all, entry_guard, known_calls, tool_open_guard, DispatchPlan, Dispatched};
 mod pause;
 use pause::{pause, sign_in_at_start, sign_in_refused, take_deposited};
-pub(crate) mod plan_notes;
+pub mod plan_notes;
 use plan_notes::{removed_tools, with_plan_system};
 mod resolved;
 use resolved::{resolve, Resolved};
@@ -105,6 +105,7 @@ use setup::{store_setup, Setup};
 mod ordered_sends;
 mod start_config;
 use ordered_sends::{ordered_sends, OrderedSend, OrderedSendsRead};
+use start_config::differs_only_in_persona;
 mod tag_numbering;
 pub use start_config::{
     frozen_marker_order, run_config_members, run_config_of_run, run_config_of_start,
@@ -1818,43 +1819,6 @@ mod preview;
 use preview::offline_request_for;
 pub use preview::{next_note_anchors, next_note_anchors_for, offline_next_media_request};
 
-/// Whether two render configs differ, and only in the Claude Code persona they freeze.
-fn differs_only_in_persona(current: &Value, frozen: &Value) -> bool {
-    const PERSONA: &str = "claude_code_persona";
-    let (Some(current), Some(frozen)) = (current.as_object(), frozen.as_object()) else {
-        return false;
-    };
-    if current.get(PERSONA) == frozen.get(PERSONA) {
-        return false;
-    }
-    // The refusal-fallback model's config carries the same persona as the source, and is
-    // refrozen with it: a fallback still naming another persona than its source differs.
-    let fallback_persona = |config: &serde_json::Map<String, Value>| {
-        config
-            .get("refusal_fallback")
-            .and_then(|fallback| fallback.get("frozen"))
-            .and_then(|fallback| fallback.get(PERSONA))
-            .filter(|persona| !persona.is_null())
-            .cloned()
-    };
-    if fallback_persona(current).is_some_and(|persona| Some(&persona) != current.get(PERSONA)) {
-        return false;
-    }
-    let without = |config: &serde_json::Map<String, Value>| {
-        let mut config = config.clone();
-        config.remove(PERSONA);
-        if let Some(fallback) = config
-            .get_mut("refusal_fallback")
-            .and_then(|fallback| fallback.get_mut("frozen"))
-            .and_then(Value::as_object_mut)
-        {
-            fallback.remove(PERSONA);
-        }
-        config
-    };
-    without(current) == without(frozen)
-}
-
 /// Model steps and tool batches from the run's current state until a decision ends the run.
 ///
 /// A step whose account spent its usage window may move the run to another account (see
@@ -2109,6 +2073,7 @@ where
     }
     // A crash after a step asked for tools and before every call was sent: the calls with no
     // durable intent never left, so they are dispatched now, in the step's batch.
+    let mut step_guard = entry_guard(seams, reentry.as_ref());
     if let Some(unsent) = unsent_calls(writer).filter(|unsent| !unsent.is_empty()) {
         let step_id = run_state(writer).completed_steps;
         let started = run_state(writer).open_batch.is_some();
@@ -2176,6 +2141,7 @@ where
             seams,
             admission,
             step_id,
+            &step_guard,
             // The step's request isn't rendered again, so its calls cite no number.
             &[],
             &planned,
@@ -2313,7 +2279,7 @@ where
                         // `turn_system` are delivered, and expired ones end, in queue order,
                         // according to `broca_core::delivery_order`. Their records come first, then
                         // every waiting message's copy (steers before deliveries), then the step's
-                        // start.
+                        // start, which also takes the step's held-release steer baseline.
                         let mut batch = Vec::new();
                         let mut delivered = Vec::new();
                         let queued: Vec<_> = operations
@@ -2404,6 +2370,7 @@ where
                         }
                         batch.extend(placed_copies(operations, &run_id));
                         batch.extend(delivered);
+                        step_guard = tool_open_guard(seams).at_step_start();
                         batch.push(Record::StepStart(StepStart {
                             run_id: run_id.clone(),
                             step_id,
@@ -2818,6 +2785,7 @@ where
                             overflow: Some(broca_core::compaction_v2::request::Overflow {
                                 request_tokens,
                             }),
+                            release_baseline: step_guard.release_baseline(),
                         });
                         continue;
                     }
@@ -2903,6 +2871,7 @@ where
                                         .map(|entry| entry.accepted_under)
                                         .unwrap_or_else(|| Box::new(admission.clone())),
                                     overflow: None,
+                                    release_baseline: step_guard.release_baseline(),
                                 },
                             });
                             return Ok(finished(writer, RunFinishReason::Interrupted));
@@ -3020,6 +2989,7 @@ where
                                     first_attempt: limited.attempt.attempt.saturating_add(1),
                                     accepted_under,
                                     overflow: None,
+                                    release_baseline: step_guard.release_baseline(),
                                 },
                             });
                             return Ok(finished(writer, RunFinishReason::Interrupted));
@@ -3336,6 +3306,7 @@ where
             seams,
             admission,
             step_id,
+            &step_guard,
             &shown_tags,
             &calls,
             &uncut,
@@ -4201,6 +4172,7 @@ async fn batch<W, P, T>(
     seams: &Seams<'_, P, T>,
     admission: &Admission,
     step_id: u64,
+    guard: &broca_core::tool_plane::ToolOpenGuard,
     // The part numbers the step's request showed, which the batch's start records.
     shown_tags: &[broca_session_store::record::TagRange],
     planned: &[ToolCall],
@@ -4235,10 +4207,9 @@ where
     // The plane learns of the batch first, so it can say where each call goes; the intents then
     // record that, with each call's key, before anything is sent. A plane that refuses the batch
     // leaves every call unsent, with a terminal saying why.
-    let guard = tool_open_guard(seams);
     let refusal = seams
         .tools
-        .batch_started_guarded(&ctx, planned, manifest, &guard)
+        .batch_started_guarded(&ctx, planned, manifest, guard)
         .await
         .err();
     use broca_core::tool_plane::ToolPlaneError;
@@ -4572,7 +4543,7 @@ where
         held: &held,
         registration_error: registration_error.as_deref(),
         scope_end,
-        guard: &guard,
+        guard,
         batch_id: &batch_id,
         run_id,
         sequential,

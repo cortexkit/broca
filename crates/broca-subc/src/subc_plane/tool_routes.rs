@@ -705,7 +705,7 @@ mod tests {
             call.tool_call_id.clone(),
         );
         let reply = plane.finish_dispatch(&ctx, &call, TARGET, key, route, None,
-            Ok(json!({"content":[{"type":"text","text":"interim, not a result"}],"held":{"reason":"running"}})), None, permit).await;
+            DispatchedReply { result: Ok(json!({"content":[{"type":"text","text":"interim, not a result"}],"held":{"reason":"running"}})), signals: Default::default() }, None, permit).await;
         assert!(
             matches!(reply, DispatchResult::SentButOutcomeUnknown { reason } if reason == "the routed call returned an unusable held reply")
         );

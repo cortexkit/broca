@@ -2409,6 +2409,17 @@ every remaining call is held the run pauses `tool_held` (an internal `Pause` rec
 nothing to the model. This provider-owned wait remains `active` on `run.status`; it does not
 emit `run_paused` on `session.subscribe`.
 
+With `held_release`, a person's steer or an admitted urgent steer still joins the active run
+while it waits on a provider hold. After storing the message, broca asks each eligible held
+call's provider to release it. It delivers at most one release request per call per broca
+start. The tool must have the frozen `call.yield/v1` tag and the provider must declare
+`held-release/v1`.
+Broca sends `tool.yield` on a fresh route under the call's original carrier and scope. On
+`accepted`, broca prompts the provider's late-results reader to pull immediately. The release
+arrives as the call's ordinary result, not a late-result notice. The steer joins at the first
+eligible step boundary after the run continues. A refusal or no answer leaves the hold and
+the queued message unchanged.
+
 Each change to the ordered `held_calls` list emits a durable subscribe control frame from
 the existing held/terminal records. The frame has `unit: {type: "status", run_id}`, top-level
 `state`, a durable `cursor`, and the stream's next `seq`; it includes top-level `held_calls`

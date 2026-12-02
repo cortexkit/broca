@@ -814,6 +814,32 @@ impl LateResultsStore {
         Ok(())
     }
 
+    /// Whether a withdrawal owns the call `call_key` at `module`: its row is in any state but
+    /// `watching`. A store that never registered a call has no withdrawal table yet, and so no
+    /// withdrawal owns anything in it.
+    pub fn withdrawal_owns(&self, module: &str, call_key: &str) -> Result<bool, String> {
+        let connection = self.lock()?;
+        let exists: bool = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='held_withdrawals')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| error.to_string())?;
+        if !exists {
+            return Ok(false);
+        }
+        connection
+            .query_row(
+                "SELECT state FROM held_withdrawals WHERE module=?1 AND call_key=?2",
+                params![canonical_module(module), call_key],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map(|state| state.is_some_and(|state| state != "watching"))
+            .map_err(|error| error.to_string())
+    }
+
     /// Read one outbox key, including done rows, while a per-call active guard is held.
     pub fn withdrawal_state(
         &self,

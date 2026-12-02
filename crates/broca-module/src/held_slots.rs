@@ -28,13 +28,17 @@ use std::{
 
 use async_trait::async_trait;
 use broca_core::tool_plane::{
-    BatchCtx, DispatchResult, LateResultRegistration, ProviderHeldLifecycle, ProviderHeldReply,
+    BatchCtx, DispatchResult, HeldRelease, LateResultRegistration, ProviderHeldLifecycle,
+    ProviderHeldReply,
 };
 use broca_protocol::{BindIdentity, ToolCall, ToolCallId, ToolResult};
 use cortexkit_role_tool_provider::late_results::LateEntry;
 use tokio::sync::{oneshot, Notify};
 
 use crate::late_results_puller::{HeldDelivery, NoticeOutcome, YieldedCall};
+
+mod release;
+pub use release::{HeldReleaseTransport, HeldReleases};
 
 /// One held call's waiting slot.
 #[derive(Default)]
@@ -62,16 +66,25 @@ pub struct HeldSlots {
     /// own terminal is owed.
     on_hold: std::sync::OnceLock<OnHold>,
     withdrawals: std::sync::OnceLock<Arc<dyn HeldWithdrawal>>,
+    releases: std::sync::OnceLock<Arc<HeldReleases>>,
 }
 
 #[async_trait]
 pub trait HeldWithdrawal: Send + Sync {
     async fn withdraw(&self, call: &ProviderHeldReply) -> Result<(), String>;
+
+    fn release_allowed(&self, _module: &str, _call_key: &str) -> bool {
+        true
+    }
 }
 
 type OnHold = Box<dyn Fn(&str) + Send + Sync>;
 
 impl HeldSlots {
+    pub fn with_releases(&self, releases: Arc<HeldReleases>) {
+        let _ = self.releases.set(releases);
+    }
+
     pub fn with_withdrawals(&self, withdrawals: Arc<dyn HeldWithdrawal>) {
         let _ = self.withdrawals.set(withdrawals);
     }
@@ -107,6 +120,9 @@ impl HeldSlots {
         // per pull for as long as the run can't take it.
         slot.delivered.retain(|waiter| !waiter.is_closed());
         slot.delivered.push(tx);
+        if let Some(releases) = self.releases.get() {
+            releases.settle(|call| call.call.bind == *session && call.call.call_key == call_key);
+        }
         slot.arrived.notify_waiters();
         rx
     }
@@ -118,6 +134,24 @@ impl HeldSlots {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Close every release for the rest of this process, which is shutting down.
+    pub fn stop_releases(&self) {
+        if let Some(releases) = self.releases.get() {
+            releases.stop();
+        }
+    }
+
+    /// Close the release of the held call `call_key` at `module`, whose session is being
+    /// deleted.
+    pub fn close_call_release(&self, module: &str, call_key: &str) {
+        if let Some(releases) = self.releases.get() {
+            releases.settle(|release| {
+                release.call.call_key == call_key
+                    && broca_protocol::same_module(&release.call.module, module)
+            });
+        }
     }
 
     /// The deposited result for this call, if it answers the key the held record names.
@@ -162,6 +196,30 @@ impl Drop for WaitGuard<'_> {
 
 #[async_trait]
 impl ProviderHeldLifecycle for HeldSlots {
+    fn release_held(&self, release: HeldRelease) {
+        if let Some(releases) = self.releases.get() {
+            let slot_key = (release.call.bind.clone(), release.tool_call_id.clone());
+            let slots = self.slots.lock().expect("held slots");
+            if !slots.get(&slot_key).is_some_and(|slot| {
+                slot.call_key.as_deref() == Some(&release.call.call_key) && slot.result.is_some()
+            }) {
+                releases.request(release, self.withdrawals.get().cloned());
+            }
+        }
+    }
+
+    fn close_held_releases(&self, bind: &BindIdentity, run_id: &str) {
+        if let Some(releases) = self.releases.get() {
+            releases.settle(|call| call.call.bind == *bind && call.run_id.0 == run_id);
+        }
+    }
+
+    fn close_session_releases(&self, bind: &BindIdentity) {
+        if let Some(releases) = self.releases.get() {
+            releases.settle(|call| call.call.bind == *bind);
+        }
+    }
+
     fn deposited_result(&self, ctx: &BatchCtx, reply: &ProviderHeldReply) -> Option<ToolResult> {
         self.take_ready(
             &(ctx.bind.clone(), reply.tool_call_id.clone()),
@@ -170,6 +228,12 @@ impl ProviderHeldLifecycle for HeldSlots {
     }
 
     async fn withdraw_held(&self, call: &ProviderHeldReply) -> Result<(), String> {
+        if let Some(releases) = self.releases.get() {
+            releases.settle(|release| {
+                release.call.call_key == call.call_key
+                    && broca_protocol::same_module(&release.call.module, &call.module)
+            });
+        }
         match self.withdrawals.get() {
             Some(withdrawals) => withdrawals.withdraw(call).await,
             None => Err("provider-held withdrawal transport is not installed".into()),
@@ -210,6 +274,13 @@ impl ProviderHeldLifecycle for HeldSlots {
     }
 
     async fn terminal_synced(&self, ctx: &BatchCtx, tool_call_id: &ToolCallId) {
+        if let Some(releases) = self.releases.get() {
+            releases.settle(|call| {
+                call.call.bind == ctx.bind
+                    && call.run_id == ctx.run_id
+                    && call.tool_call_id == *tool_call_id
+            });
+        }
         let slot = self
             .slots
             .lock()

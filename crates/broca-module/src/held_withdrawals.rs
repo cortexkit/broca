@@ -55,6 +55,9 @@ pub struct HeldWithdrawals {
     /// Where a sweep waits between its two reads of a session, for tests that land a write there.
     #[cfg(test)]
     between_reads: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
+    /// Held calls of sessions deleted in this process, by canonical module and call key. A
+    /// deleted session's watch row can be gone, so the row alone can't refuse their release.
+    deleted: Mutex<HashSet<(String, String)>>,
 }
 
 /// What one recovery sweep did, for its closing log line, and the last failure it met.
@@ -87,7 +90,15 @@ impl HeldWithdrawals {
             cancellation_memo: store::CancellationMemo::default(),
             #[cfg(test)]
             between_reads: Mutex::default(),
+            deleted: Mutex::default(),
         })
+    }
+
+    fn note_deleted(&self, module: &str, call_key: &str) {
+        self.deleted.lock().expect("deleted held calls").insert((
+            broca_protocol::canonical_module(module).to_owned(),
+            call_key.to_owned(),
+        ));
     }
 
     /// Makes each later sweep stop between its two reads of a session: it notifies the first
@@ -392,6 +403,9 @@ impl HeldWithdrawals {
     ) {
         self.cancellation_memo
             .forget_calls(bind, rows.iter().map(|(call, _, _)| call.call_key.as_str()));
+        for (call, _, _) in rows {
+            self.note_deleted(&call.module, &call.call_key);
+        }
         let calls: Vec<_> = rows
             .iter()
             .map(|(call, _, _)| (call.module.clone(), call.call_key.clone()))
@@ -673,6 +687,9 @@ impl crate::retention::WithdrawBeforeDelete for HeldWithdrawals {
     /// withdrawn, or never registered here, is skipped. One the provider asks to ask again is
     /// retried later with that same identity, since the session can't be read any more.
     async fn withdraw_before_delete(&self, calls: Vec<crate::retention::HeldAtDeletion>) {
+        for held in &calls {
+            self.note_deleted(&held.module, &held.call_key);
+        }
         let attempts = calls.into_iter().map(|held| async move {
             let call = match self.store.withdrawal_call(&held.module, &held.call_key) {
                 Ok(Some(call)) => call,
@@ -693,6 +710,22 @@ impl crate::retention::WithdrawBeforeDelete for HeldWithdrawals {
 
 #[async_trait]
 impl HeldWithdrawal for HeldWithdrawals {
+    fn release_allowed(&self, module: &str, call_key: &str) -> bool {
+        let key = (
+            broca_protocol::canonical_module(module).to_owned(),
+            call_key.to_owned(),
+        );
+        !self
+            .deleted
+            .lock()
+            .expect("deleted held calls")
+            .contains(&key)
+            && self
+                .store
+                .withdrawal_owns(module, call_key)
+                .is_ok_and(|owns| !owns)
+    }
+
     async fn withdraw(&self, reply: &ProviderHeldReply) -> Result<(), String> {
         if let Some(call) = self.store.withdrawal_call(&reply.module, &reply.call_key)? {
             let result = self.drive(call, Some(0)).await.map(|_| ());
@@ -702,5 +735,41 @@ impl HeldWithdrawal for HeldWithdrawals {
             return result;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod release_tests {
+    use super::*;
+    use crate::retention::{HeldAtDeletion, WithdrawBeforeDelete};
+
+    struct NoWithdrawal;
+
+    #[async_trait]
+    impl WithdrawTransport for NoWithdrawal {
+        async fn withdraw(&self, _: &LateResultRegistration, _: bool) -> (WithdrawVerdict, Value) {
+            panic!("an unregistered call has no withdrawal to send")
+        }
+    }
+
+    /// A deleted session's call may have no watch row left to refuse its release, so the
+    /// deletion itself must.
+    #[tokio::test]
+    async fn a_deleted_sessions_held_call_is_never_released() {
+        let root = broca_test_support::scratch_root().join("held-release-after-delete");
+        broca_owner_only::create_dir_all(&root).unwrap();
+        let store = Arc::new(LateResultsStore::open(&root.join("late-results.db")).unwrap());
+        let withdrawals = HeldWithdrawals::new(store, Arc::new(NoWithdrawal));
+        // A fresh store, as after its database was lost, has no withdrawal table yet.
+        assert!(withdrawals.release_allowed("tools", "lineage:1"));
+        withdrawals
+            .withdraw_before_delete(vec![HeldAtDeletion {
+                module: "tools".into(),
+                call_key: "lineage:1".into(),
+                session_identity: false,
+            }])
+            .await;
+        assert!(!withdrawals.release_allowed("tools", "lineage:1"));
+        assert!(withdrawals.release_allowed("tools", "lineage:2"));
     }
 }

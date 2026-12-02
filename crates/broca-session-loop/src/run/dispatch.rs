@@ -167,6 +167,19 @@ pub(super) fn tool_open_guard<P, T>(seams: &Seams<'_, P, T>) -> ToolOpenGuard {
         .with_steer_yields(seams.steer_yields.clone())
 }
 
+/// The guard a run task enters an already-started step with. A step entered again after an
+/// account move keeps the baseline its start took. A step this task resumes took its pending
+/// steers in an earlier task, so every steer this task counts is undelivered.
+pub(super) fn entry_guard<P, T>(
+    seams: &Seams<'_, P, T>,
+    reentry: Option<&crate::account_move::Reentry>,
+) -> ToolOpenGuard {
+    match reentry {
+        Some(entering) => tool_open_guard(seams).with_release_baseline(entering.release_baseline),
+        None => tool_open_guard(seams).at_resumed_step(),
+    }
+}
+
 /// A held reply on its way to the batch's writer, with where to say it's durable.
 type HeldRequest = (ProviderHeldReply, oneshot::Sender<Result<(), String>>);
 

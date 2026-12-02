@@ -1506,11 +1506,29 @@ impl SubcConnection {
     }
 
     async fn send(&self, runtime: &ConnectionRuntime, frame: Frame) -> ConnResult<()> {
-        let permit = runtime
-            .write_tx
-            .reserve()
-            .await
-            .map_err(|_| ConnError::Transport("writer task closed".into()))?;
+        self.send_if_held(runtime, frame, None).await
+    }
+
+    async fn send_if_held(
+        &self,
+        runtime: &ConnectionRuntime,
+        frame: Frame,
+        hold: Option<&broca_core::tool_plane::HeldReleaseGuard>,
+    ) -> ConnResult<()> {
+        let closed = || ConnError::Protocol("held release stopped before enqueue".into());
+        let permit = if let Some(hold) = hold {
+            tokio::select! {
+                biased;
+                _ = hold.cancel.cancelled() => return Err(closed()),
+                permit = runtime.write_tx.reserve() => permit,
+            }
+        } else {
+            runtime.write_tx.reserve().await
+        }
+        .map_err(|_| ConnError::Transport("writer task closed".into()))?;
+        if hold.is_some_and(|hold| !hold.is_open()) {
+            return Err(closed());
+        }
         let routes = runtime.route_epochs.lock().unwrap();
         if frame.header.ty == FrameType::Request
             && frame.header.channel != 0
@@ -1524,6 +1542,10 @@ impl SubcConnection {
         }
         // No await separates validation from enqueue: close cannot invalidate this epoch
         // while a request waits for egress and then let that request use the closing route.
+        // The hold is checked whole once more here, a withdrawal included, right before enqueue.
+        if hold.is_some_and(|hold| !hold.is_open()) {
+            return Err(closed());
+        }
         permit.send(frame);
         Ok(())
     }
@@ -1564,7 +1586,7 @@ impl SubcConnection {
             return Err(ApprovedSetupError::Interrupted);
         }
         // A steer that sees the call already sent must not be mistaken for a pre-dispatch steer.
-        let steers_seen = signals.steer_yields_seen();
+        let steers_seen = signals.observe_dispatch();
         permit.send(frame);
         Ok(steers_seen)
     }
@@ -2042,7 +2064,7 @@ impl SubcConnection {
         .await
     }
 
-    async fn route_open_tool_with_fallback(
+    pub(crate) async fn route_open_tool_with_fallback(
         &self,
         module_id: &str,
         identity: &BindIdentity,
@@ -2226,7 +2248,7 @@ impl SubcConnection {
         body: Vec<u8>,
         deadline: Duration,
     ) -> ConnResult<Result<Vec<u8>, Vec<u8>>> {
-        self.route_request_terminal_noted(route, body, deadline, || {})
+        self.route_request_terminal_noted(route, body, deadline, None, || {})
             .await
     }
 
@@ -2239,15 +2261,16 @@ impl SubcConnection {
         body: Vec<u8>,
         dispatched: F,
     ) -> ConnResult<Result<Vec<u8>, Vec<u8>>> {
-        self.route_request_terminal_noted(route, body, RESPONSE_TIMEOUT, dispatched)
+        self.route_request_terminal_noted(route, body, RESPONSE_TIMEOUT, None, dispatched)
             .await
     }
 
-    async fn route_request_terminal_noted<F: FnOnce() + Send>(
+    pub(crate) async fn route_request_terminal_noted<F: FnOnce() + Send>(
         &self,
         route: &RouteHandle,
         body: Vec<u8>,
         deadline: Duration,
+        hold: Option<&broca_core::tool_plane::HeldReleaseGuard>,
         dispatched: F,
     ) -> ConnResult<Result<Vec<u8>, Vec<u8>>> {
         let corr = self.next_corr();
@@ -2270,7 +2293,7 @@ impl SubcConnection {
         )
         .map_err(|e| ConnError::Transport(e.to_string()))?;
         async {
-            self.send(&runtime, frame).await?;
+            self.send_if_held(&runtime, frame, hold).await?;
             dispatched();
             tracing::debug!(
                 target: "subc.wire",
@@ -4927,6 +4950,9 @@ mod approved_enqueue_tests;
 
 #[cfg(test)]
 mod renamed_tests;
+
+#[cfg(test)]
+mod held_release_tests;
 
 /// Route opens to a module that is down: how one open's attempts are spaced, and how the
 /// module's availability gate paces the opens of every route to it. Paused clock throughout,

@@ -204,6 +204,24 @@ impl ToolManifest {
         by_module(&self.provider_declarations, provider)
     }
 
+    /// The plan item's frozen catalog lets this tool be yielded: it declares late results,
+    /// lists the tool in `yield_tools`, and gives it the `tool-result/v1` result format.
+    pub fn tool_releases_hold(&self, provider: &str, tool: &str) -> bool {
+        self.provider_declarations(provider)
+            .is_some_and(|declarations| {
+                declarations.late_results == Some(true)
+                    && declarations
+                        .yield_tools
+                        .as_ref()
+                        .is_some_and(|tools| tools.contains(tool))
+                    && declarations
+                        .result_formats
+                        .as_ref()
+                        .and_then(|formats| formats.get(tool))
+                        .is_some_and(|format| format.0 == "tool-result/v1")
+            })
+    }
+
     /// Whether `provider` is the session's compaction provider, named by the plan's compaction
     /// item.
     pub fn is_compaction_provider(&self, provider: &str) -> bool {

@@ -3010,7 +3010,7 @@ async fn a_puller_round_reads_closed_sessions_once_without_loading_views() {
     let before = loads();
     let probes = runtime.class_probes.load(Ordering::Relaxed);
     assert!(
-        intake.round("tools", &Puller::new()).await,
+        intake.round("tools", &Puller::new(), false).await,
         "the held call needs the feed"
     );
     assert_eq!(

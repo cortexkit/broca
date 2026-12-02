@@ -17,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 struct Feed {
     entries: Mutex<Vec<LateEntry>>,
     acks: Mutex<Vec<Cursor>>,
+    pulled: Notify,
 }
 
 #[async_trait]
@@ -27,8 +28,10 @@ impl LateResultsFeed for Feed {
         _: Option<&Cursor>,
         _: Option<u32>,
     ) -> Result<FeedReply, FeedError> {
+        let entries = self.entries.lock().unwrap().clone();
+        self.pulled.notify_one();
         Ok(FeedReply {
-            entries: self.entries.lock().unwrap().clone(),
+            entries,
             cursor: Cursor {
                 provider_incarnation: "provider".into(),
                 seq: 1,
@@ -120,6 +123,7 @@ impl Intake {
                 ),
             ]),
             acks: Mutex::new(Vec::new()),
+            pulled: Notify::new(),
         });
         let delivery = Arc::new(Delivery {
             inner: SlotDelivery::new(
@@ -530,6 +534,104 @@ async fn resumes(store: bool, cipher: Cipher) {
 
 async fn new_storage_feed_resumes_held_run_and_duplicate_is_noop(cipher: Cipher) {
     resumes(true, cipher).await;
+}
+
+#[tokio::test]
+async fn accepted_held_release_wakes_the_feed_before_its_next_poll() {
+    use crate::held_slots::{HeldReleaseTransport, HeldReleases};
+    use broca_core::tool_plane::{HeldRelease, HeldReleaseDelivery, ProviderHeldLifecycle};
+
+    struct Provider(Arc<Feed>, Vec<LateEntry>);
+
+    #[async_trait]
+    impl HeldReleaseTransport for Provider {
+        async fn release(
+            &self,
+            _: &HeldRelease,
+            _: &broca_core::tool_plane::HeldReleaseGuard,
+        ) -> HeldReleaseDelivery {
+            self.0.entries.lock().unwrap().clone_from(&self.1);
+            HeldReleaseDelivery::Accepted
+        }
+    }
+
+    let initial = Side::new(
+        true,
+        Cipher::None,
+        vec![super::super::super::tests::read_step("m1")],
+    )
+    .await;
+    initial.send().await;
+    initial.idle().await;
+    let side = initial.restarted().await;
+    side.registry.route_status(&side.key).await.unwrap();
+    side.idle().await;
+    let rig = Intake::new(&side).await;
+    let entries = std::mem::take(&mut *rig.feed.entries.lock().unwrap());
+    let weak = Arc::downgrade(&rig.intake);
+    side.executor.slots.with_releases(HeldReleases::new(
+        "broca".into(),
+        Arc::new(Provider(rig.feed.clone(), entries)),
+        move |module| {
+            weak.upgrade().unwrap().wake_puller(module);
+        },
+    ));
+    rig.intake.ensure_puller("tools").await.unwrap();
+    broca_test_support::wait_for(
+        "initial empty feed poll",
+        rig.feed.pulled.notified(),
+        || "no poll".into(),
+    )
+    .await;
+    side.executor.slots.release_held(HeldRelease {
+        run_id: RunId("r1".into()),
+        call: rig.store.registrations().unwrap().pop().unwrap(),
+        tool_call_id: ToolCallId("c1".into()),
+        session_identity: false,
+        reason: Default::default(),
+    });
+    // The usual poll is three seconds after the empty round. Only the acceptance wake reads
+    // the queued release entries in this window.
+    tokio::time::timeout(
+        crate::late_results_puller::PULL_INTERVAL / 2,
+        rig.feed.pulled.notified(),
+    )
+    .await
+    .expect("accepted release did not wake the feed before its next scheduled read");
+    broca_test_support::wait_until("release result continues run", || async {
+        let result = side.result().await;
+        if result["state"] == "completed" {
+            Ok(())
+        } else {
+            Err(result.to_string())
+        }
+    })
+    .await;
+    assert_eq!(
+        rig.delivery.calls.load(Ordering::SeqCst),
+        1,
+        "a duplicate terminal is a no-op"
+    );
+}
+
+/// After `accepted` the feed is read even when recovery has not registered the call yet, so the
+/// provider's release entry is not left for the next scheduled poll.
+#[tokio::test]
+async fn an_acceptance_wake_reads_the_feed_before_registrations_are_rebuilt() {
+    let side = Side::new(
+        true,
+        Cipher::None,
+        vec![super::super::super::tests::read_step("m1")],
+    )
+    .await;
+    let store = Arc::new(LateResultsStore::open(&side.dir.join("late-results.db")).unwrap());
+    let rig = Intake::with_store(&side, "lineage:1".into(), store);
+    assert!(!rig.intake.module_needs_feed("tools").await.unwrap());
+    rig.intake.wake_puller("tools");
+    broca_test_support::wait_for("woken feed read", rig.feed.pulled.notified(), || {
+        "the wake ended without reading the feed".into()
+    })
+    .await;
 }
 
 /// While a session's actor is open, the intake reads its held calls from the actor's memory and

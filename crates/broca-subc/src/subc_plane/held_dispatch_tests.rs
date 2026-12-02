@@ -1,6 +1,6 @@
 use super::*;
 use broca_core::tool_plane::{
-    DispatchKey, DispatchRegistration, LateResultRegistration, LateResultsIntake,
+    DispatchKey, DispatchRegistration, HeldRelease, LateResultRegistration, LateResultsIntake,
     ProviderHeldLifecycle, ProviderHeldRecorder, ProviderHeldReply,
 };
 use broca_records::{
@@ -29,6 +29,7 @@ struct Rig {
     groups: Mutex<Vec<Vec<LateResultRegistration>>>,
     pruned: Mutex<Vec<(String, String)>>,
     held_synced: AtomicBool,
+    releases: Mutex<Vec<HeldRelease>>,
     waits: AtomicUsize,
     fail_sync: AtomicBool,
     block_registration: AtomicBool,
@@ -58,6 +59,7 @@ impl Rig {
             groups: Mutex::new(Vec::new()),
             pruned: Mutex::new(Vec::new()),
             held_synced: AtomicBool::new(false),
+            releases: Mutex::default(),
             waits: AtomicUsize::new(0),
             fail_sync: AtomicBool::new(false),
             block_registration: AtomicBool::new(false),
@@ -233,6 +235,14 @@ impl ProviderHeldRecorder for Rig {
 }
 #[async_trait]
 impl ProviderHeldLifecycle for Rig {
+    fn release_held(&self, release: HeldRelease) {
+        assert!(
+            self.held_synced.load(Ordering::SeqCst),
+            "release preceded the held sync"
+        );
+        self.releases.lock().unwrap().push(release);
+    }
+
     async fn wait(&self, _: &BatchCtx, call: &ToolCall, _: &ProviderHeldReply) -> DispatchResult {
         assert!(
             self.held_synced.load(Ordering::SeqCst),

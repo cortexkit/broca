@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 #[path = "held/intake.rs"]
 mod intake;
 mod provider_code;
+mod release;
 mod sign_in;
 
 #[tokio::test]
@@ -111,8 +112,16 @@ async fn run_awaits_unknown_error_code_keeps_every_surface_readable() {
     }
 }
 
+/// Holds every call it dispatches. `.1` holds a call only once the runner stops; `.2` answers
+/// the call `c2` with an unknown outcome instead, as a sibling that timed out does; `.3` lists
+/// each held call's id and key.
 #[derive(Default)]
-struct HoldingTools(AtomicUsize, std::sync::atomic::AtomicBool);
+struct HoldingTools(
+    AtomicUsize,
+    std::sync::atomic::AtomicBool,
+    std::sync::atomic::AtomicBool,
+    std::sync::Mutex<Vec<(ToolCallId, String)>>,
+);
 
 #[async_trait]
 impl ToolPlane for HoldingTools {
@@ -139,7 +148,16 @@ impl ToolPlane for HoldingTools {
         call: &broca_protocol::ToolCall,
         key: DispatchKey<'_>,
     ) -> DispatchResult {
+        if self.2.load(Ordering::SeqCst) && call.tool_call_id.0 == "c2" {
+            return DispatchResult::SentButOutcomeUnknown {
+                reason: "no reply before the call's deadline".into(),
+            };
+        }
         self.0.fetch_add(1, Ordering::SeqCst);
+        self.3
+            .lock()
+            .unwrap()
+            .push((call.tool_call_id.clone(), key.call_key.to_owned()));
         key.held_recorder
             .unwrap()
             .sync_held(&ProviderHeldReply {

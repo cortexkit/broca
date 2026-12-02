@@ -189,6 +189,7 @@ pub struct Puller {
     state: Mutex<PullerState>,
     interval: Mutex<Duration>,
     stopped: Mutex<bool>,
+    wake: tokio::sync::Notify,
 }
 
 impl Puller {
@@ -205,6 +206,7 @@ impl Puller {
             }),
             interval: Mutex::new(PULL_INTERVAL),
             stopped: Mutex::new(false),
+            wake: tokio::sync::Notify::new(),
         }
     }
 
@@ -524,18 +526,34 @@ impl LateResultsIntake {
         if !self.module_needs_feed(module).await? {
             return Ok(StartOutcome::Idle);
         }
+        Ok(self.start_puller(module, false))
+    }
+
+    /// Ask the feed's single puller to read now, even if recovery has not rebuilt the call's
+    /// registration yet. Intake still decides when the entry can be delivered and acked.
+    pub fn wake_puller(self: &Arc<Self>, module: &str) {
+        self.start_puller(broca_protocol::canonical_module(module), true);
+    }
+
+    fn start_puller(self: &Arc<Self>, module: &str, wake: bool) -> StartOutcome {
         let puller = Arc::new(Puller::new());
         {
             // The claim is the insert itself, under the lock: two starts racing for one module
             // cannot both win.
             let mut pullers = self.pullers.lock().expect("pullers");
-            if pullers.contains_key(module) {
-                return Ok(StartOutcome::Held);
+            if let Some(running) = pullers.get(module) {
+                if wake {
+                    running.wake.notify_one();
+                }
+                return StartOutcome::Held;
             }
             pullers.insert(module.to_owned(), Arc::clone(&puller));
         }
+        if wake {
+            puller.wake.notify_one();
+        }
         self.spawn(module.to_owned(), puller);
-        Ok(StartOutcome::Started)
+        StartOutcome::Started
     }
 
     /// Run the module's puller until nothing keeps it, then do one last pull and ack, release the
@@ -549,21 +567,39 @@ impl LateResultsIntake {
     fn spawn(self: &Arc<Self>, module: String, puller: Arc<Puller>) {
         let intake = Arc::clone(self);
         tokio::spawn(async move {
+            use futures::FutureExt;
+            let mut forced = false;
             loop {
                 loop {
                     if puller.is_stopped() {
                         break;
                     }
-                    if !intake.round(&module, &puller).await {
+                    forced |= puller.wake.notified().now_or_never().is_some();
+                    if !intake
+                        .round(&module, &puller, std::mem::take(&mut forced))
+                        .await
+                    {
                         break;
                     }
                     if puller.is_stopped() {
                         break;
                     }
-                    tokio::time::sleep(puller.interval()).await;
+                    forced = tokio::select! {
+                        _ = tokio::time::sleep(puller.interval()) => false,
+                        _ = puller.wake.notified() => true,
+                    };
                 }
                 let _ = intake.final_pull(&module).await;
-                intake.pullers.lock().expect("pullers").remove(&module);
+                {
+                    let mut pullers = intake.pullers.lock().expect("pullers");
+                    // A wake can race the last read on a puller about to stop. Either it
+                    // wakes this owner for another read, or it sees no owner and starts one.
+                    if !puller.is_stopped() && puller.wake.notified().now_or_never().is_some() {
+                        forced = true;
+                        continue;
+                    }
+                    pullers.remove(&module);
+                }
                 if puller.is_stopped() || !intake.module_needs_feed(&module).await.unwrap_or(true) {
                     break;
                 }
@@ -580,13 +616,13 @@ impl LateResultsIntake {
     /// is still needed, and say whether it was. Each registered session is read once for both:
     /// a closed session is read as stored, and one too large to keep cached would otherwise load
     /// whole twice every round.
-    async fn round(&self, module: &str, puller: &Puller) -> bool {
+    async fn round(&self, module: &str, puller: &Puller, forced: bool) -> bool {
         let mut views = HashMap::new();
-        if !self.needs_feed_in(module, &mut views).await.unwrap_or(true) {
-            return false;
+        let needed = self.needs_feed_in(module, &mut views).await.unwrap_or(true);
+        if needed || forced {
+            self.tick_in(module, puller, &mut views).await;
         }
-        self.tick_in(module, puller, &mut views).await;
-        true
+        needed
     }
 
     /// One pull cycle for a module whose puller runs.

@@ -43,6 +43,9 @@ pub(super) struct FeedState {
     /// Whether each yieldable call (keyed by its minted arguments) withholds its answer.
     yield_arguments: HashMap<String, bool>,
     yield_routes: BTreeSet<(u16, u32)>,
+    release_routes: BTreeSet<(u16, u32)>,
+    /// Armed release results by the original tool arguments; consumed at settlement.
+    release_arguments: HashMap<String, Value>,
     waiting_yields: HashMap<String, WaitingYield>,
     yield_requests: Vec<Value>,
     /// One observation order for store reads and provider answers, not the store's log order.
@@ -154,19 +157,19 @@ pub(super) fn yields_session(shared: &Shared, session: &str) -> bool {
 /// Remember whether a route's bind declared both held-reply capabilities: the provider holds a
 /// call only on such a route (contract §4.1).
 pub(super) fn note_bind(shared: &Shared, route: (u16, u32), capabilities: Option<&[String]>) {
+    let mut feed = shared.held_feed.lock().unwrap();
+    feed.release_routes.remove(&route);
+    if cortexkit_role_tool_provider::consumer_reads_held_release_v1(capabilities) {
+        feed.release_routes.insert(route);
+    }
     if capabilities.is_some_and(|caps| caps.iter().any(|cap| cap == "call-yield/v1")) {
-        shared.held_feed.lock().unwrap().yield_routes.insert(route);
+        feed.yield_routes.insert(route);
     }
     let declared = capabilities.is_some_and(|capabilities| {
         cortexkit_role_tool_provider::consumer_reads_held_reply_v1(Some(capabilities))
     });
     if declared {
-        shared
-            .held_feed
-            .lock()
-            .unwrap()
-            .declared_routes
-            .insert(route);
+        feed.declared_routes.insert(route);
     }
 }
 
@@ -191,6 +194,11 @@ pub(super) async fn answer_yield(
     let accepted = {
         let mut feed = shared.held_feed.lock().unwrap();
         feed.yield_requests.push(request.clone());
+        if feed.try_release(route, key, request["arguments"]["reason"].as_str().unwrap()) {
+            return Some(subc_client_rs::HandlerOutcome::Response(
+                br#"{"answer":"accepted"}"#.to_vec(),
+            ));
+        }
         if feed
             .waiting_yields
             .get(key)
@@ -298,6 +306,61 @@ pub(super) fn install_held_reply(shared: &Shared, session: &str, arguments: &Val
     feed.sessions.insert(session.into());
     feed.hold.insert(arguments.to_string());
     feed.reasons.insert(arguments.to_string(), reason.into());
+}
+
+pub(super) fn install_held_release(
+    shared: &Shared,
+    session: &str,
+    arguments: &Value,
+    result: Value,
+) {
+    install_held_reply(shared, session, arguments, "running");
+    mark_call_yield_session(shared, session);
+    shared
+        .held_feed
+        .lock()
+        .unwrap()
+        .release_arguments
+        .insert(arguments.to_string(), result);
+}
+
+impl FeedState {
+    fn try_release(&mut self, route: (u16, u32), key: &str, reason: &str) -> bool {
+        if !matches!(reason, "person_message" | "urgent_notice")
+            || !self.release_routes.contains(&route)
+            || self.entries.iter().any(|entry| entry.call_key == key)
+        {
+            return false;
+        }
+        let Some(arguments) = self
+            .held_keys
+            .iter()
+            .find_map(|(arguments, held)| (held == key).then_some(arguments))
+        else {
+            return false;
+        };
+        let Some(result) = self.release_arguments.remove(arguments) else {
+            return false;
+        };
+        let text = result
+            .as_str()
+            .map_or_else(|| result.to_string(), str::to_owned);
+        let number = self.entries.len() + 1;
+        self.publish(
+            LateEntry::new(
+                kinds::RESULT,
+                "reserved:broca",
+                "none",
+                0,
+                "reserved:broca",
+                key,
+                format!("event-{number}"),
+                1_761_220_000_000,
+            )
+            .with_result(json!({"content":[{"type":"text","text":text}]})),
+        );
+        true
+    }
 }
 
 pub(super) fn needs_plan(shared: &Shared, session: &str) -> bool {
@@ -1386,6 +1449,90 @@ async fn held_shutdown_and_restart_send_no_real_withdraw() {
         .unwrap()
         .withdrawals
         .is_empty());
+    drop(live);
+    case.finish();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_persons_steer_releases_a_held_call_after_broca_restarts() {
+    if !rig_ready() {
+        return;
+    }
+    let case = HeldCase::new("held-person-release-after-restart").await;
+    install_held_release(
+        &case.subject.shared,
+        case.session,
+        &case.call.arguments,
+        json!(case.late_text()),
+    );
+    let live = case.subject.spawn(&case.root).await.unwrap();
+    let owner = case
+        .subject
+        .session_route(&live, case.session, &case.subject.owner_stamp())
+        .await
+        .unwrap();
+    let mut fields = case
+        .subject
+        .send_fields_with_plan(case.session, true, &Map::new())
+        .unwrap();
+    fields["plan"]["senders"] = json!([{"module":SENDER_MODULE, "idle_start":true, "person":true}]);
+    fields.insert("prompt".into(), json!("hold a call"));
+    fields.insert("send_id".into(), json!("hold-first"));
+    assert!(matches!(
+        owner
+            .request("session.send", Value::Object(fields))
+            .await
+            .unwrap(),
+        Reply::Response(_)
+    ));
+    let key = case.await_pause(&live).await;
+    drop(owner);
+    drop(live);
+
+    let live = case.subject.restart(&case.root).await.unwrap();
+    let sender = case.subject.plan_sender().unwrap();
+    let route = case
+        .subject
+        .session_route(&live, case.session, &sender.stamp)
+        .await
+        .unwrap();
+    let steer = "person's steer while waiting";
+    let mut fields = case.subject.fixture_send_fields(case.session, false);
+    fields.remove("tools");
+    fields.insert("prompt".into(), json!(steer));
+    fields.insert("send_id".into(), json!("release-steer"));
+    fields.insert("delivery".into(), json!(["steer", "idle_start"]));
+    let reply = route
+        .request("session.send", Value::Object(fields))
+        .await
+        .unwrap();
+    assert!(matches!(reply, Reply::Response(_)), "{reply:?}");
+    case.assert_delivered_once(&live, true).await;
+    let observed = case
+        .subject
+        .observe_held_release(case.session, &case.call.arguments)
+        .await
+        .unwrap();
+    assert_eq!(observed.call_key, key);
+    assert_eq!(
+        observed.yield_requests,
+        [json!({"name":"tool.yield", "arguments":{"call_key":key,"reason":"person_message"}})]
+    );
+    assert!(observed.notices.is_empty());
+    let requests = case.subject.model_requests(case.session).await.unwrap();
+    assert!(requests[1].rendered.join("\n").contains(steer));
+    let records = case.subject.records(&live, case.session).await;
+    assert_eq!(
+        records
+            .iter()
+            .filter(|record| matches!(record, Record::RunStart(_)))
+            .count(),
+        1
+    );
+    assert!(!records.iter().any(
+        |record| matches!(record, Record::ToolOutcome(outcome) if outcome.yielded_by.is_some())
+    ));
+    drop(route);
     drop(live);
     case.finish();
 }

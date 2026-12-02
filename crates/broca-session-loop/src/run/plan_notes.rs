@@ -289,7 +289,7 @@ fn definition(note: &PlanNote) -> Result<ToolDefinition, LoopError> {
 /// The run's batch begins with its own applied manifest, then admits the inline declarations
 /// delivered through this start. A resume reads their routes from the original PlanNotes records,
 /// so a later refresh cannot change the provider or preset for an admitted call.
-pub(super) fn dispatch_manifest<W: Writer>(
+pub fn dispatch_manifest<W: Writer>(
     writer: &W,
     admission: &Admission,
 ) -> Result<ToolManifest, LoopError> {

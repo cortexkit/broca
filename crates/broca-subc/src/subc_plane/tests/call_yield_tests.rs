@@ -124,6 +124,81 @@ fn wire() -> (Arc<Wire>, InProcessModuleEnd) {
 mod run_transport_store;
 
 #[tokio::test]
+async fn held_release_catches_a_steer_that_the_held_frame_beat() {
+    tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, async {
+        for reason in [
+            None,
+            Some(SteerYield::UrgentNotice),
+            Some(SteerYield::PersonMessage),
+        ] {
+            let (wire, mut provider) = wire();
+            let rig = Rig::new(true, true, true, true);
+            let plane = SubcToolPlane::with_connection(wire, "provider")
+                .with_provider_held_support(rig.clone(), rig.clone());
+            let ctx = ctx();
+            let call = call("call");
+            plane
+                .batch_started(
+                    &ctx,
+                    std::slice::from_ref(&call),
+                    &manifest_with_yield(Some("tool-result/v1"), true, true),
+                )
+                .await
+                .unwrap();
+            plane
+                .register_dispatch_group(&ctx, &[registration(&call, "lineage:1", false)])
+                .await
+                .unwrap();
+            let (steers, seen) = tokio::sync::watch::channel(SteerYieldState::default());
+            steers.send_modify(|state| state.record(SteerYield::PersonMessage));
+            let guard = ToolOpenGuard::default().with_steer_yields(Some(SteerYields(seen)));
+            let mut dispatch = Box::pin(plane.dispatch_guarded(
+                &ctx,
+                &call,
+                Some(DispatchKey {
+                    call_key: "lineage:1",
+                    held_recorder: Some(rig.as_ref()),
+                }),
+                &guard,
+            ));
+            assert!(futures::poll!(&mut dispatch).is_pending());
+            let original = provider.next_request().await;
+            assert!(provider.reply(
+                &original,
+                serde_json::to_vec(&json!({
+                    "content":[{"type":"text","text":"not terminal"}],
+                    "held":{"reason":"running","detail":{"ticket":1}},
+                }))
+                .unwrap()
+            ));
+            if let Some(reason) = reason {
+                steers.send_modify(|state| state.record(reason));
+            }
+            assert!(rig.releases.lock().unwrap().is_empty());
+            completed(dispatch.await);
+            let releases = rig.releases.lock().unwrap();
+            assert_eq!(
+                releases
+                    .iter()
+                    .map(|release| release.reason)
+                    .collect::<Vec<_>>(),
+                reason.into_iter().collect::<Vec<_>>()
+            );
+            if let Some(release) = releases.first() {
+                assert_eq!(release.call.call_key, "lineage:1");
+                assert_eq!(release.call.bind, ctx.bind);
+            }
+            assert!(
+                provider.try_frame().is_none(),
+                "the final frame won the live yield race"
+            );
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn stop_yields_once_on_the_original_route_and_held_final_never_cancels() {
     tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, async {
     for final_held in [false, true] {

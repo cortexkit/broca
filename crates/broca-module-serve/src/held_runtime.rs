@@ -154,6 +154,17 @@ impl WithdrawTransport for FeedRoutes {
     }
 }
 
+#[async_trait::async_trait]
+impl broca_module::held_slots::HeldReleaseTransport for FeedRoutes {
+    async fn release(
+        &self,
+        release: &broca_core::tool_plane::HeldRelease,
+        guard: &broca_core::tool_plane::HeldReleaseGuard,
+    ) -> broca_core::tool_plane::HeldReleaseDelivery {
+        broca_subc::subc_plane::release_held_call(&self.conn, release, guard).await
+    }
+}
+
 /// Each session the registrations name, once, in the order they first name it. A session with
 /// many registered calls appears once per call, so the dedup is a set lookup per call.
 fn distinct_sessions(binds: impl IntoIterator<Item = BindIdentity>) -> Vec<BindIdentity> {
@@ -247,7 +258,43 @@ fn health_snapshot(
     })
 }
 
+/// Deletion's withdrawal step, which first closes the releases of the calls being withdrawn.
+struct ReleasesThenWithdrawals {
+    slots: Arc<HeldSlots>,
+    withdrawals: Arc<HeldWithdrawals>,
+}
+
+#[async_trait::async_trait]
+impl broca_module::retention::WithdrawBeforeDelete for ReleasesThenWithdrawals {
+    async fn withdraw_before_delete(&self, calls: Vec<broca_module::retention::HeldAtDeletion>) {
+        for call in &calls {
+            self.slots.close_call_release(&call.module, &call.call_key);
+        }
+        broca_module::retention::WithdrawBeforeDelete::withdraw_before_delete(
+            &*self.withdrawals,
+            calls,
+        )
+        .await;
+    }
+}
+
 impl HeldRuntime {
+    pub fn install_held_release(&self, routes: Arc<FeedRoutes>) {
+        use broca_module::held_slots::HeldReleases;
+
+        let Some(carrier) = routes.conn.consumer_module_id().map(str::to_owned) else {
+            tracing::warn!(target: "late_results", "held releases require a consumer identity; no release service was installed");
+            return;
+        };
+        let weak = Arc::downgrade(&self.intake);
+        self.slots
+            .with_releases(HeldReleases::new(carrier, routes, move |module| {
+                if let Some(intake) = weak.upgrade() {
+                    intake.wake_puller(module);
+                }
+            }));
+    }
+
     /// Open (or recreate) the store under `state_root` and wire the intake to the provider
     /// feeds on `conn`, delivering through `resumer`.
     pub fn build(
@@ -300,13 +347,24 @@ impl HeldRuntime {
             .expect("held runtime health") = Arc::downgrade(self);
     }
 
-    /// What withdraws a session's held calls before retention or an operator deletes it.
+    /// What withdraws a session's held calls before retention or an operator deletes it. It
+    /// first closes any release of those calls, so none can detach a call of a deleted session.
     pub fn withdraw_before_delete(&self) -> Arc<dyn broca_module::retention::WithdrawBeforeDelete> {
-        self.withdrawals.clone()
+        Arc::new(ReleasesThenWithdrawals {
+            slots: Arc::clone(&self.slots),
+            withdrawals: self.withdrawals.clone(),
+        })
     }
 
     pub fn bind_stopping_signal(&self, stopping: tokio_util::sync::CancellationToken) {
-        self.withdrawals.bind_stopping_signal(stopping);
+        self.withdrawals.bind_stopping_signal(stopping.clone());
+        // Nothing may detach a held call while broca shuts down: the call stays held for the
+        // next process, which may ask once more.
+        let slots = Arc::clone(&self.slots);
+        tokio::spawn(async move {
+            stopping.cancelled().await;
+            slots.stop_releases();
+        });
     }
 
     /// Boot recovery, run off the startup path: rebuild a lost intake from both session storages, open

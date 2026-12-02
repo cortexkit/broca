@@ -1597,7 +1597,7 @@ fn tool_manifest_for(module_id: &str) -> subc_protocol::manifest::ModuleManifest
     use subc_protocol::manifest::{Concurrency, ExecutionMode, IdentityScope, ProviderRole, Tool};
     subc_protocol::manifest::ModuleManifest::builder(module_id, env!("CARGO_PKG_VERSION"))
         .capabilities(Some(subc_protocol::manifest::CapabilityDeclarations {
-            provides: vec!["call-yield/v1".into()],
+            provides: vec!["call-yield/v1".into(), "held-release/v1".into()],
             requires: vec![],
             must_never_reach: vec![],
         }))
@@ -4096,7 +4096,7 @@ impl LlmRunnerSubject for BrocaSubject {
             // broca keeps a provider's declarations for a minute by provider and preset, and
             // the preset is fixed by this plan. The case's sender may be unmarked, so the
             // session's name is the one signal every case carries.
-            if session.contains("call_yield_") {
+            if session.contains("call_yield_") || session.contains("held_release_") {
                 held_late_results::mark_call_yield_session(&self.shared, session);
             }
             for sender in senders {
@@ -4536,6 +4536,36 @@ impl LlmRunnerSubject for BrocaSubject {
 
     async fn await_held_reply(&self, arguments: &Value) -> Result<String, HarnessError> {
         held_late_results::await_held_reply(&self.shared, arguments).await
+    }
+
+    async fn install_held_release(
+        &self,
+        session: &str,
+        arguments: &Value,
+    ) -> Result<bool, HarnessError> {
+        let result = self
+            .shared
+            .results
+            .lock()
+            .unwrap()
+            .get(&arguments.to_string())
+            .cloned()
+            .ok_or_else(|| HarnessError::new("no scripted result for the held release"))?;
+        held_late_results::install_held_release(&self.shared, session, arguments, result);
+        Ok(true)
+    }
+
+    async fn observe_held_release(
+        &self,
+        session: &str,
+        arguments: &Value,
+    ) -> Result<cortexkit_role_llm_runner_conformance::HeldReleaseObservation, HarnessError> {
+        let observed = self.observe_call_yield(session, arguments, "").await?;
+        let mut release = cortexkit_role_llm_runner_conformance::HeldReleaseObservation::default();
+        release.call_key = observed.call_key;
+        release.yield_requests = observed.yield_requests;
+        release.notices = observed.notices;
+        Ok(release)
     }
 
     async fn install_call_yield(
@@ -5650,6 +5680,7 @@ fn expected_native_case_pins() -> Vec<(&'static str, CaseOutcome)> {
         .chain(include_str!("golden/llm_runner_0828.applicability.txt").lines())
         .chain(include_str!("golden/llm_runner_0101.applicability.txt").lines())
         .chain(include_str!("golden/llm_runner_0102.applicability.txt").lines())
+        .chain(include_str!("golden/llm_runner_0109.applicability.txt").lines())
         .map(|line| {
             let (status, row) = line.split_once(' ').unwrap();
             let (name, reason) = row.split_once(": ").unwrap_or((row, ""));
@@ -5801,7 +5832,7 @@ fn runner_contract_cases_pin_exact_native_outcomes() {
             }
         })
         .collect();
-    assert_eq!(cases.len(), 122);
+    assert_eq!(cases.len(), 124);
     check_native_case_pins(&cases).unwrap();
     for index in 0..cases.len() {
         for outcome in [

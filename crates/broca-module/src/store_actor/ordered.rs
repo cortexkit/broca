@@ -39,6 +39,7 @@ pub(super) struct QueuedOrder {
     /// Whose dedupe key it carries: the plan-named sender its order names, else the principal
     /// it was queued under.
     pub principal: Option<BindPrincipal>,
+    pub message_marks: Option<serde_json::Value>,
 }
 
 /// The wall clock an ordered send's expiry is compared against.
@@ -167,15 +168,6 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         } else {
             self.is_person_steer(sender, marks)
                 .then_some(SteerYield::PersonMessage)
-        }
-    }
-
-    /// Tell the active run that a steer is durable without waiting for any tool response.
-    pub(super) fn request_call_yield(&self, reason: SteerYield) {
-        if let Some(active) = &self.run {
-            active
-                .steer_yields
-                .send_modify(|state| state.record(reason));
         }
     }
 
@@ -550,10 +542,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             serde_json::from_value::<BindPrincipal>(value.clone())
                 .map_err(|error| format!("the queued send {submission_id}'s sender: {error}"))
         };
-        let queued_as = records.iter().find_map(|(_, record)| match record {
-            Record::QueuedSend(send) => queue::receipt_field(send, "principal"),
+        let queued = records.iter().find_map(|(_, record)| match record {
+            Record::QueuedSend(send) => Some(send),
             _ => None,
         });
+        let queued_as = queued.and_then(|send| queue::receipt_field(send, "principal"));
         let principal = match (&ordered.sent_by, queued_as) {
             (Some(sender), _) => Some(principal(sender)?),
             (None, Some(queued_as)) => Some(principal(&queued_as)?),
@@ -563,6 +556,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             submission_id: submission_id.to_owned(),
             order,
             principal,
+            message_marks: queued.and_then(|send| send.message_marks.clone()),
         }))
     }
 
@@ -749,7 +743,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         // it fails, as a plain send that starts a run does (`Self::freeze_plan`): a pending
         // refresh that applies at the run must accept the model the send runs on.
         if order.starts_runs()
-            && self.run.is_none()
+            && self.unfinished_run().is_none()
             && !self.session.operations().owner.needs_admission()
         {
             self.run_plan(&request.model, request.variant.as_deref(), scope.is_some())
@@ -949,13 +943,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         request: &mut SubmissionRequest,
         order: &DeliveryOrder,
     ) -> Result<Vec<crate::person_media::StagedMedia>, SendOutcome> {
-        let running = match self.run.is_some() && order.modes.contains(&DeliveryMode::Steer) {
-            true => self
-                .session
-                .operations
-                .run
-                .as_ref()
-                .and_then(|run| run.start.as_ref()),
+        let running = match order.modes.contains(&DeliveryMode::Steer) {
+            true => self.unfinished_run().and_then(|run| run.start.as_ref()),
             false => None,
         };
         let frozen = running

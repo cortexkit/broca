@@ -132,6 +132,16 @@ pub trait ProviderHeldLifecycle: Send + Sync {
     /// be read even though no batch waits on the call.
     async fn yielded_synced(&self, _ctx: &BatchCtx, _carrier: &str) {}
 
+    /// Ask for a provider-held call to be released, without waiting for its reply.
+    fn release_held(&self, _release: HeldRelease) {}
+
+    /// Stop outstanding releases when the actor observes the run closing.
+    fn close_held_releases(&self, _bind: &BindIdentity, _run_id: &str) {}
+
+    /// Stop every release of the session `bind`, which is leaving this process: shut down,
+    /// expired, released or moved.
+    fn close_session_releases(&self, _bind: &BindIdentity) {}
+
     /// Best-effort provider withdrawal after the run's seal is durable. A transport failure
     /// cannot reopen the call; late entries for it are already no-ops.
     async fn withdraw_held(&self, _call: &ProviderHeldReply) -> Result<(), String> {
@@ -330,6 +340,8 @@ pub struct DispatchSignals {
     /// ends with it (see [`ToolOpenGuard`]). It never makes an enqueued call count as unsent.
     deadline: Option<tokio::time::Instant>,
     steer_yields: Option<SteerYields>,
+    dispatched_at: Option<std::sync::Arc<std::sync::OnceLock<u64>>>,
+    release_baseline: Option<u64>,
 }
 impl DispatchSignals {
     pub fn new(
@@ -342,6 +354,8 @@ impl DispatchSignals {
             accepting_drain: None,
             deadline: None,
             steer_yields: None,
+            dispatched_at: None,
+            release_baseline: None,
         }
     }
 
@@ -351,6 +365,28 @@ impl DispatchSignals {
         self.steer_yields
             .as_ref()
             .map(|steers| steers.0.borrow().count())
+    }
+
+    /// A fresh observation for one attempt, rather than one shared by a batch's calls.
+    pub fn observing_dispatch(mut self) -> Self {
+        self.dispatched_at = self.steer_yields.as_ref().map(|_| Default::default());
+        self
+    }
+
+    /// Capture the count at the transport's enqueue boundary, also for the live yield watch.
+    pub fn observe_dispatch(&self) -> Option<u64> {
+        let seen = self.steer_yields_seen()?;
+        if let Some(at) = &self.dispatched_at {
+            let _ = at.set(seen);
+        }
+        Some(seen)
+    }
+
+    /// Recheck after the hold is durable, including steers during preparation and route open.
+    pub fn steer_since_dispatch(&self) -> Option<SteerYield> {
+        let seen = self.dispatched_at.as_ref()?.get()?;
+        let state = self.steer_yields.as_ref()?.0.borrow();
+        (state.count() > self.release_baseline.unwrap_or(*seen)).then_some(state.reason)
     }
 
     /// Resolves with the reason for a hand-back request after the `seen`-th, or
@@ -428,6 +464,7 @@ impl From<&DispatchSignals> for ToolOpenGuard {
             accepting_drain: signals.accepting_drain.clone(),
             steer_yields: signals.steer_yields.clone(),
             deadline: signals.deadline,
+            release_baseline: signals.release_baseline,
         }
     }
 }
@@ -458,6 +495,45 @@ impl SteerYieldState {
     }
 }
 
+/// A durable hold that a steer may release under the call's original bind.
+pub struct HeldRelease {
+    pub call: LateResultRegistration,
+    pub tool_call_id: ToolCallId,
+    pub run_id: RunId,
+    pub session_identity: bool,
+    pub reason: SteerYield,
+}
+
+/// A claim can be cancelled by the run, or blocked by a withdrawal that already owns the call.
+#[derive(Default)]
+pub struct HeldReleaseGuard {
+    pub cancel: tokio_util::sync::CancellationToken,
+    withdrawal_clear: Option<Box<dyn Fn() -> bool + Send + Sync>>,
+}
+
+impl HeldReleaseGuard {
+    pub fn new(withdrawal_clear: impl Fn() -> bool + Send + Sync + 'static) -> Self {
+        Self {
+            cancel: Default::default(),
+            withdrawal_clear: Some(Box::new(withdrawal_clear)),
+        }
+    }
+
+    pub fn is_open(&self) -> bool {
+        !self.cancel.is_cancelled() && self.withdrawal_clear.as_ref().is_none_or(|check| check())
+    }
+}
+
+/// Delivery evidence, not a tool result. After enqueue, silence does not prove non-delivery.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HeldReleaseDelivery {
+    /// No request reached the provider and the hold may still be released.
+    Retryable,
+    Undelivered,
+    Sent,
+    Accepted,
+}
+
 /// Each call waits for a later request than the ones seen at dispatch.
 #[derive(Clone, Debug)]
 pub struct SteerYields(pub tokio::sync::watch::Receiver<SteerYieldState>);
@@ -475,6 +551,7 @@ pub struct ToolOpenGuard {
     stop: Option<tokio_util::sync::CancellationToken>,
     accepting_drain: Option<tokio_util::sync::CancellationToken>,
     steer_yields: Option<SteerYields>,
+    release_baseline: Option<u64>,
     /// The run's step deadline, as an absolute instant: no route-open wait of the batch, and
     /// no open attempt in flight, outlasts it. `None` when the run has none, which leaves the
     /// plane's own patience as the only bound.
@@ -496,12 +573,42 @@ impl ToolOpenGuard {
             stop: stop.cloned(),
             accepting_drain: None,
             steer_yields: None,
+            release_baseline: None,
             deadline: None,
         }
     }
     /// The same guard, observing steers its calls hand back on.
     pub fn with_steer_yields(mut self, steer_yields: Option<SteerYields>) -> Self {
         self.steer_yields = steer_yields;
+        self
+    }
+
+    /// Freeze the held-release baseline when the step takes its pending steers. Unlike the
+    /// live yield watch, this includes steers before dispatch even if the route must reopen.
+    pub fn at_step_start(mut self) -> Self {
+        self.release_baseline = self
+            .steer_yields
+            .as_ref()
+            .map(|steers| steers.0.borrow().count());
+        self
+    }
+
+    /// The baseline for a step this run task resumes without writing its start: the step took
+    /// its pending steers in an earlier task, and every steer this task's fresh counter holds
+    /// arrived after that, undelivered.
+    pub fn at_resumed_step(mut self) -> Self {
+        self.release_baseline = self.steer_yields.as_ref().map(|_| 0);
+        self
+    }
+
+    /// The baseline the step's start took, for a step entered again after an account move.
+    pub fn release_baseline(&self) -> Option<u64> {
+        self.release_baseline
+    }
+
+    /// The same guard with the baseline `release_baseline` an earlier entry of its step took.
+    pub fn with_release_baseline(mut self, release_baseline: Option<u64>) -> Self {
+        self.release_baseline = release_baseline.filter(|_| self.steer_yields.is_some());
         self
     }
 
@@ -523,6 +630,8 @@ impl ToolOpenGuard {
             accepting_drain: self.accepting_drain.clone(),
             deadline: self.deadline,
             steer_yields: self.steer_yields.clone(),
+            dispatched_at: None,
+            release_baseline: self.release_baseline,
         }
     }
     pub fn cancel_token(&self) -> Option<tokio_util::sync::CancellationToken> {
@@ -750,4 +859,70 @@ pub enum ApprovalExecution {
     Executed,
     ApprovedNotExecuted,
     OutcomeUnknown,
+}
+
+#[cfg(test)]
+mod release_baseline_tests {
+    use super::*;
+
+    /// A steer admitted after the step started, while the call was still being prepared or its
+    /// route reopened, was not delivered at that step. The hold that call later becomes must
+    /// still be released for it, although the send's own count already includes it.
+    #[test]
+    fn a_steer_between_step_start_and_send_still_releases_the_hold() {
+        let (steers, watched) = tokio::sync::watch::channel(SteerYieldState::default());
+        let guard = ToolOpenGuard::new(None, None)
+            .with_steer_yields(Some(SteerYields(watched)))
+            .at_step_start();
+        steers.send_modify(|state| state.record(SteerYield::UrgentNotice));
+        // Each attempt, the first open and any reopen, observes its own enqueue.
+        for _ in 0..2 {
+            let signals = guard.signals().observing_dispatch();
+            assert_eq!(signals.observe_dispatch(), Some(1));
+            assert_eq!(
+                signals.steer_since_dispatch(),
+                Some(SteerYield::UrgentNotice)
+            );
+        }
+        let unsteered = ToolOpenGuard::new(None, None)
+            .with_steer_yields(guard.steer_yields.clone())
+            .at_step_start()
+            .signals()
+            .observing_dispatch();
+        unsteered.observe_dispatch();
+        assert_eq!(
+            unsteered.steer_since_dispatch(),
+            None,
+            "a steer the step took asks nothing"
+        );
+    }
+
+    /// A resumed step's start was written by an earlier run task, whose steers it took. This
+    /// task's counter starts at zero, so a steer it counted before the resumed call was sent
+    /// was never delivered, and a step entered again after an account move keeps the baseline
+    /// its own start took.
+    #[test]
+    fn a_resumed_or_reentered_step_keeps_steers_its_start_did_not_take() {
+        let (steers, watched) = tokio::sync::watch::channel(SteerYieldState::default());
+        let fresh =
+            || ToolOpenGuard::new(None, None).with_steer_yields(Some(SteerYields(watched.clone())));
+        steers.send_modify(|state| state.record(SteerYield::PersonMessage));
+        let resumed = fresh().at_resumed_step().signals().observing_dispatch();
+        resumed.observe_dispatch();
+        assert_eq!(
+            resumed.steer_since_dispatch(),
+            Some(SteerYield::PersonMessage)
+        );
+        let started = fresh().at_step_start();
+        steers.send_modify(|state| state.record(SteerYield::PersonMessage));
+        let reentered = fresh()
+            .with_release_baseline(started.release_baseline())
+            .signals()
+            .observing_dispatch();
+        reentered.observe_dispatch();
+        assert_eq!(
+            reentered.steer_since_dispatch(),
+            Some(SteerYield::PersonMessage)
+        );
+    }
 }

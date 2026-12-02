@@ -16,10 +16,18 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         stop_sequences_named: bool,
         reply: &mut oneshot::Sender<SendOutcome>,
     ) -> SendOutcome {
-        let Some(active) = self.run.as_ref().map(|active| active.run_id.clone()) else {
+        let run = self.session.operations().run.as_ref();
+        let Some(active) = self
+            .run
+            .as_ref()
+            .map(|active| active.run_id.clone())
+            .or_else(|| {
+                run.filter(|_| self.waiting_on_hold())
+                    .map(|run| RunId(run.run_id.clone()))
+            })
+        else {
             return SendOutcome::Error("a steer needs a running run".into());
         };
-        let run = self.session.operations().run.as_ref();
         if run.is_some_and(|run| run.finished.is_some()) {
             return self
                 .queue(start, broca_protocol::Delivery::Steer, reply)
