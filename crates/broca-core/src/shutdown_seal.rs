@@ -1,19 +1,28 @@
-//! The stop signal the module's shutdown seal gives a run's provider transport.
+//! The stop signal a session's actor gives each of its run's model steps, and the record of the
+//! attempt it stops.
 //!
 //! A caller's cancel travels on the run's cancel token, and the run loop answers it by writing
-//! a `Cancelled` terminal. The shutdown seal must never produce that terminal: `Cancelled` means
-//! a caller decided, and once written it cannot be told apart from one. So the seal does not
-//! touch the cancel token at all. It trips THIS signal instead, which only the transport
-//! observes. The transport stops the attempt it has in flight, hands that attempt's record back
-//! here (outcome `sealed_in_flight`), and then goes quiet without ending its stream, so the run
-//! loop sees nothing and decides nothing. The seal then aborts the run task and itself appends
-//! the handed-over record followed by the run's `Interrupted` terminal.
+//! a `Cancelled` terminal. A graceful stop must never produce that terminal: `Cancelled` means
+//! a caller decided, and once written it cannot be told apart from one. So the actor does not
+//! touch the cancel token at all. It trips THIS signal instead ([`ShutdownSeal::seal_and_wait`]),
+//! which only the provider transport observes. The transport stops the attempt it has in
+//! flight, hands that attempt's record back here (outcome `sealed_in_flight`), and then goes
+//! quiet without ending its stream, so the run loop sees nothing and decides nothing. The actor
+//! then aborts the run task, and the run that seals the stopped run
+//! (`broca_session_loop::seal`) takes the handed-over record ([`ShutdownSeal::take_handed_over`])
+//! and appends it ahead of the run's restart pause or `Interrupted` close-out.
 //!
-//! Every method is cheap and synchronous except [`ShutdownSeal::seal_and_collect`], whose wait
-//! is bounded by its caller. A provider that never uses this signal (every in-process provider)
-//! never reports an attempt in flight, so sealing it costs nothing.
+//! Only a graceful stop records the cut attempt this way. A crash leaves no record of it:
+//! covering a crash would need a durable write before every send.
+//!
+//! The same seal also carries each send of the run for cache warms (`note_sent`, `note_usage`,
+//! `last_sent` and the session's cache clock). Every method is cheap and synchronous except
+//! [`ShutdownSeal::seal_and_wait`], whose wait is bounded by its caller. A provider that never
+//! uses this signal (every in-process provider) never reports an attempt in flight, so sealing
+//! it costs nothing.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use broca_protocol::{ModelAttempt, StepId};
 
@@ -22,7 +31,8 @@ use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 /// One run's shutdown stop signal. Clones share state: the actor keeps one, and the run's
-/// provider transport gets another through [`crate::RunControl::shutdown_seal`].
+/// provider transport gets another through [`crate::RunControl::shutdown_seal`] with each model
+/// step.
 #[derive(Clone, Default)]
 pub struct ShutdownSeal {
     inner: Arc<Inner>,
@@ -30,11 +40,12 @@ pub struct ShutdownSeal {
 
 #[derive(Default)]
 struct Inner {
-    /// Tripped once by the seal. Separate from the state below only so the transport can
+    /// Tripped once by the actor. Separate from the state below only so the transport can
     /// `select!` on it.
     tripped: CancellationToken,
     state: Mutex<State>,
-    /// Woken whenever the in-flight attempt ends or its record is handed over.
+    /// Woken whenever the in-flight attempt ends or its record is handed over, which the
+    /// actor's bounded wait in [`ShutdownSeal::seal_and_wait`] listens for.
     changed: Notify,
     /// The most recent request this run's transport started sending, kept so a cache warm
     /// during the run re-sends exactly those bytes. Separate from `state` so reading it never
@@ -48,6 +59,9 @@ struct Inner {
 struct State {
     sealed: bool,
     in_flight: bool,
+    /// Set when the actor's wait ran out: a record handed over afterwards is dropped, so the
+    /// stopped run's seal writes nothing for an attempt the actor stopped waiting for.
+    gave_up: bool,
     handed_over: Option<SealedAttempt>,
 }
 
@@ -128,18 +142,132 @@ impl ShutdownSeal {
         self.inner.tripped.cancelled().await
     }
 
-    /// Whether the seal has tripped.
-    pub fn is_tripped(&self) -> bool {
-        self.inner.tripped.is_cancelled()
-    }
-
     /// Transport side: the seal stopped the in-flight attempt; hand over its record. The
-    /// attempt is no longer in flight afterwards.
+    /// attempt is no longer in flight afterwards. A record handed over after the actor stopped
+    /// waiting is dropped: the stopped run is already being sealed without it.
     pub fn hand_over(&self, step_id: StepId, attempt: ModelAttempt) {
         let mut state = self.inner.state.lock().unwrap();
         state.in_flight = false;
-        state.handed_over = Some(SealedAttempt { step_id, attempt });
+        if !state.gave_up {
+            state.handed_over = Some(SealedAttempt { step_id, attempt });
+        }
         drop(state);
         self.inner.changed.notify_waiters();
+    }
+
+    /// Actor side: trip the signal, then wait at most `bound` for the in-flight attempt's
+    /// record. Returns false at once when no attempt was in flight, and false after `bound` when
+    /// the transport never handed one over; a record it hands over later is dropped. Returns
+    /// true when a record was handed over, which [`Self::take_handed_over`] then gives out.
+    ///
+    /// THE CALLER MUST THEN ABORT THE RUN TASK. Once tripped, the transport keeps its stream
+    /// open and silent on purpose, so the run loop can't pick a terminal of its own; nothing
+    /// else ever wakes it. Tripping this without aborting the run leaves that run parked
+    /// forever.
+    pub async fn seal_and_wait(&self, bound: Duration) -> bool {
+        self.inner.state.lock().unwrap().sealed = true;
+        self.inner.tripped.cancel();
+        let deadline = tokio::time::Instant::now() + bound;
+        loop {
+            // Register for the wakeup BEFORE reading the state, so a hand-over that lands
+            // between the read and the wait is not missed.
+            let changed = self.inner.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            {
+                let mut state = self.inner.state.lock().unwrap();
+                if state.handed_over.is_some() {
+                    return true;
+                }
+                if !state.in_flight {
+                    return false;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    state.gave_up = true;
+                    return false;
+                }
+            }
+            // The deadline is checked under the lock above, so a hand-over racing the timeout
+            // either lands before it is checked and counts, or after `gave_up` and is dropped.
+            let _ = tokio::time::timeout_at(deadline, changed).await;
+        }
+    }
+
+    /// Seal side: the record the transport handed over within the actor's wait, taken once.
+    pub fn take_handed_over(&self) -> Option<SealedAttempt> {
+        self.inner.state.lock().unwrap().handed_over.take()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use broca_protocol::AttemptOutcome;
+
+    fn attempt() -> ModelAttempt {
+        ModelAttempt {
+            content_progress: Default::default(),
+            attempt: 0,
+            request_body_len: 1,
+            request_body_sha256: "aa".into(),
+            http_status: Some(200),
+            content_type: None,
+            response_body_len: 0,
+            response_body_sha256: "bb".into(),
+            response_body_cap: None,
+            outcome: AttemptOutcome::SealedInFlight,
+            ts_ms: 0,
+            sent_at_ms: None,
+            transport: None,
+            websocket_request: None,
+            cache_evidence: None,
+            websocket_close_code: None,
+            input_transformations: None,
+            input_transformations_unmeasured: false,
+            credential_refresh: None,
+            served_account_ref: None,
+            account_observation: Default::default(),
+        }
+    }
+
+    /// With nothing in flight the wait returns at once, and no attempt starts afterwards.
+    #[tokio::test]
+    async fn nothing_in_flight_returns_at_once_and_blocks_later_attempts() {
+        let seal = ShutdownSeal::default();
+        assert_eq!(
+            futures::poll!(Box::pin(seal.seal_and_wait(Duration::from_secs(5)))),
+            std::task::Poll::Ready(false)
+        );
+        assert!(!seal.begin_attempt(), "no attempt may start after the seal");
+        assert_eq!(seal.take_handed_over(), None);
+    }
+
+    /// The attempt in flight when the seal trips hands its record over, and the wait returns
+    /// with it; it is taken once.
+    #[tokio::test]
+    async fn the_attempt_in_flight_hands_its_record_over() {
+        let seal = ShutdownSeal::default();
+        assert!(seal.begin_attempt());
+        let transport = seal.clone();
+        tokio::spawn(async move {
+            transport.tripped().await;
+            transport.hand_over(StepId(3), attempt());
+        });
+        assert!(seal.seal_and_wait(Duration::from_secs(10)).await);
+        let sealed = seal.take_handed_over().expect("the record was handed over");
+        assert_eq!(sealed.step_id, StepId(3));
+        assert_eq!(sealed.attempt, attempt());
+        assert_eq!(seal.take_handed_over(), None);
+    }
+
+    /// A transport that doesn't hand over within the bound leaves nothing, even when its
+    /// record arrives afterwards.
+    #[tokio::test(start_paused = true)]
+    async fn a_record_handed_over_after_the_bound_is_dropped() {
+        let seal = ShutdownSeal::default();
+        assert!(seal.begin_attempt());
+        assert!(!seal.seal_and_wait(Duration::from_millis(300)).await);
+        seal.hand_over(StepId(1), attempt());
+        assert_eq!(seal.take_handed_over(), None);
     }
 }

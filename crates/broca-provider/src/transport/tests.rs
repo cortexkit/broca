@@ -5419,6 +5419,67 @@ async fn a_connect_failure_does_not_restart_the_seal_cache_clock() {
     );
 }
 
+/// A graceful stop trips the seal while an attempt's response streams in: the transport hands
+/// that attempt's record to the seal (outcome `sealed_in_flight`, the digest of the bytes it
+/// sent), not to the stream, and keeps the stream open and silent so the run loop decides
+/// nothing.
+#[tokio::test]
+async fn a_tripped_seal_takes_the_record_of_the_attempt_streaming() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (sent_tx, sent_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let (_, body) = read_http_request(&mut socket).await;
+        socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                  Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n",
+            )
+            .await
+            .unwrap();
+        socket.flush().await.unwrap();
+        let _ = sent_tx.send(body);
+        // The response stays open, as a model still generating keeps it.
+        std::future::pending::<()>().await;
+    });
+    let provider = retry_test_provider_at(format!("http://{address}"));
+    let seal = broca_core::ShutdownSeal::default();
+    let mut rx = broca_core::Provider::step_with_shutdown_seal(
+        &provider,
+        StepId(4),
+        Arc::new(CallOptions::new(Vec::new())),
+        CancellationToken::new(),
+        None,
+        seal.clone(),
+    )
+    .await;
+    let body = sent_rx.await.unwrap();
+    assert!(
+        seal.seal_and_wait(Duration::from_secs(10)).await,
+        "the transport hands its attempt over"
+    );
+    let sealed = seal.take_handed_over().unwrap();
+    assert_eq!(sealed.step_id, StepId(4));
+    assert_eq!(sealed.attempt.outcome, AttemptOutcome::SealedInFlight);
+    assert_eq!(sealed.attempt.attempt, 0);
+    assert_eq!(
+        sealed.attempt.request_body_sha256,
+        broca_core::render::request_digest_hex(&body)
+    );
+    let mut events = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        events.push(event);
+    }
+    assert!(attempt_records(&events).is_empty(), "{events:?}");
+    assert!(
+        matches!(rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+        "the stream stays open"
+    );
+    drop(rx);
+    server.abort();
+}
+
 /// Every attempt of a step sends the same body, so the body's cache-evidence fingerprint is
 /// computed once for the step, not once per attempt.
 #[tokio::test]

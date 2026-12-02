@@ -3309,9 +3309,9 @@ where
         // Every attempt that starts ends in exactly one attempt record, sent before anything
         // else about the step (the next attempt, the terminal completion, or the error).
         //
-        // Once the shutdown seal has tripped no new attempt starts. The seal is aborting the
-        // run task, so go quiet: ending the stream here would make the run loop read a failed
-        // step and decide the run's terminal itself, and that terminal belongs to the seal.
+        // Once the shutdown seal has tripped no new attempt starts. The actor is about to abort
+        // the run task, so go quiet: ending the stream here would make the run loop read a
+        // failed step and decide the run's terminal itself, and that terminal is the seal's.
         if let Some(error) = network.take_expired(retry_clock, &request) {
             return Err((error, attempts.retries_used().saturating_sub(1)));
         }
@@ -3387,8 +3387,8 @@ where
             },
             _ => None,
         };
-        // A caller's cancel must not wait for request hashing or a store load.
-        trace.cache_evidence = if matches!(stop, AttemptStop::Cancelled) {
+        // Neither a caller's cancel nor the seal may wait for request hashing or a store load.
+        trace.cache_evidence = if matches!(stop, AttemptStop::Cancelled | AttemptStop::Sealed) {
             trace.cache_work.finish_without_waiting(
                 &request,
                 trace.sent_at_ms,
@@ -3433,17 +3433,17 @@ where
                 if let Some(websocket) = websocket {
                     websocket.close();
                 }
-                // The seal keeps a fallback if its bound expires before the journal replies.
-                // Otherwise the billing outcome is queued before the seal takes the terminal.
+                // Only with an attempt hook, which no production step has: its billing outcome
+                // is queued before the record is handed over.
                 if trace.attempt_hook.is_some() {
                     let _ = trace
                         .settle_send(request_digest, AttemptOutcome::SealedInFlight, None)
                         .await;
                 }
-                // The seal, not the run loop, writes this record and then the run's
-                // Interrupted terminal. Nothing is sent on the stream, and the stream stays
-                // open until the aborted run task drops its receiver, so the run loop never
-                // observes the stop.
+                // The actor collects this record from the seal, and the run sealing the stopped
+                // run writes it ahead of the pause or the Interrupted close-out. Nothing is sent
+                // on the stream, and the stream stays open until the aborted run task drops its
+                // receiver, so the run loop never observes the stop.
                 if trace.attempt_hook.is_some() {
                     step_seal.end_attempt();
                 } else {
@@ -3492,8 +3492,8 @@ where
             ),
         )
         .await;
-        // Only after the record is queued to the run loop: a seal waiting on this attempt
-        // then proceeds knowing the record took the ordinary path and is not its to write.
+        // Only after the record is queued to the run loop: an actor waiting on the seal then
+        // proceeds knowing the record took the ordinary path and is not the seal's to write.
         step_seal.end_attempt();
         match result {
             Ok(completion) => return Ok((completion, attempts.retries_used())),

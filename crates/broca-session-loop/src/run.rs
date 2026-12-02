@@ -93,8 +93,8 @@ mod resolved;
 use resolved::{resolve, Resolved};
 mod stops;
 use stops::{
-    append_end, finish, finish_idle, hard_stop, pause_before_batch, stop_before_batch,
-    stopped_batch, stopped_batch_in,
+    append_end, finish, finish_idle, hard_stop, name_resumed_from, pause_before_batch,
+    stop_before_batch, stopped_batch, stopped_batch_in,
 };
 mod sealing;
 pub use sealing::{continues_after_cut, seal, RESTART_RESENDS};
@@ -275,6 +275,10 @@ pub struct Seams<'a, P, T> {
     /// Sends the warms that keep the prompt cache alive while a run whose keep-warm is `auto`
     /// waits on tool calls. Without it no run warms.
     pub keep_warm: Option<Arc<dyn broca_core::keep_warm_wait::KeepWarmDriver<Admission>>>,
+    /// The run's shutdown stop signal (`RunControl::shutdown_seal`), given to each model step so
+    /// a graceful stop collects the attempt in flight; in a run sealing a stopped run, it holds
+    /// that attempt's record for [`crate::seal`]. Without it a step gets keep-warm's seal, if any.
+    pub shutdown_seal: Option<broca_core::ShutdownSeal>,
     /// Receives what the run saw about its provider account, for account routing: the run's
     /// start once it is durable, and each provider attempt as its record is appended.
     pub account_reports: Option<Arc<dyn AccountReports>>,
@@ -337,6 +341,7 @@ impl<'a, P, T> Seams<'a, P, T> {
             compaction_session: self.compaction_session.clone(),
             compaction_changes: self.compaction_changes,
             keep_warm: self.keep_warm.clone(),
+            shutdown_seal: self.shutdown_seal.clone(),
             account_reports: self.account_reports.clone(),
             max_same_account_wait: self.max_same_account_wait,
             auth_selection: Some(auth_selection),
@@ -2067,7 +2072,6 @@ where
             scope: admission.send.scope.as_ref(),
             cancel: Some(&seams.cancel),
             stop: Some(&seams.stop),
-            seal: None,
         });
     let stop_when = admission.stop_when.clone();
     // A crash after every call of a batch had its result but before the batch closed: it
@@ -2200,6 +2204,19 @@ where
             }
         }
     }
+    // A resumed run that enters a step a restart cut numbers the step's tries after those its
+    // records hold, the cut try among them, as a step entered again after a move does.
+    let mut resumed_tries = match &reentry {
+        None if run_state(writer).provider_call_started => {
+            let step_id = run_state(writer).completed_steps + 1;
+            let records = writer.open_log_records().await?;
+            Some((
+                step_id,
+                attempt::next_attempt(&records, &admission.run_id, step_id),
+            ))
+        }
+        _ => None,
+    };
     loop {
         // A step entered again after a move at a wall started already: it writes no boundary,
         // and what is steered or delivered meanwhile waits for the next one.
@@ -2621,9 +2638,13 @@ where
         // A step entered again after a move counts the retries its refused attempts used, and
         // records its attempts after theirs.
         let entered_retries = entering.as_ref().map_or(0, |entering| entering.retries);
-        let first_attempt = entering
-            .as_ref()
-            .map_or(0, |entering| entering.first_attempt);
+        let first_attempt = match &entering {
+            Some(entering) => entering.first_attempt,
+            None => resumed_tries
+                .take()
+                .filter(|(resumed, _)| *resumed == step_id)
+                .map_or(0, |(_, next)| next),
+        };
         let mut prior_retries = entered_retries;
         // The retries of an attempt the run's own model refused, which the re-sent step's count.
         let mut refusal_retries = 0u32;
@@ -2779,21 +2800,11 @@ where
                         .as_ref()
                         .is_none_or(|entering| entering.overflow.is_none())
                     {
-                        let first_attempt = writer
-                            .open_log_records()
-                            .await?
-                            .iter()
-                            .rev()
-                            .find_map(|(_, record)| match record {
-                                Record::Attempt(attempt)
-                                    if attempt.run_id == admission.run_id
-                                        && attempt.step_id == step_id =>
-                                {
-                                    Some(attempt.attempt.saturating_add(1))
-                                }
-                                _ => None,
-                            })
-                            .unwrap_or(0);
+                        let first_attempt = attempt::next_attempt(
+                            &writer.open_log_records().await?,
+                            &admission.run_id,
+                            step_id,
+                        );
                         let (refused, accepted_under) = match entering {
                             Some(entering) => (entering.refused, entering.accepted_under),
                             None => (Vec::new(), Box::new(admission.clone())),
@@ -2879,19 +2890,8 @@ where
                         Some(crate::account_move::AtWall::Moved(moved)) => {
                             crate::account_move::record_move(writer, seams, admission, &moved)
                                 .await?;
-                            let first_attempt = records
-                                .iter()
-                                .rev()
-                                .find_map(|(_, record)| match record {
-                                    Record::Attempt(attempt)
-                                        if attempt.run_id == admission.run_id
-                                            && attempt.step_id == step_id =>
-                                    {
-                                        Some(attempt.attempt.saturating_add(1))
-                                    }
-                                    _ => None,
-                                })
-                                .unwrap_or(0);
+                            let first_attempt =
+                                attempt::next_attempt(&records, &admission.run_id, step_id);
                             *moving = Some(crate::account_move::Moving {
                                 moved,
                                 reentry: crate::account_move::Reentry {
@@ -3968,12 +3968,14 @@ async fn model_step<W: Writer, P: Provider, T>(
         account_limit_pause,
         request,
     };
-    // A run's keep-warm may ask its calls to note each request their transport sends on its
-    // seal, so a warm re-sends those bytes.
-    let send_seal = seams
-        .keep_warm
-        .as_ref()
-        .and_then(|driver| driver.step_seal());
+    // The run's shutdown seal lets a graceful stop collect the attempt in flight; the actor
+    // gives a run that keeps its cache warm keep-warm's seal, on which each send is noted.
+    let send_seal = seams.shutdown_seal.clone().or_else(|| {
+        seams
+            .keep_warm
+            .as_ref()
+            .and_then(|driver| driver.step_seal())
+    });
     // The call's options are shared with the provider. The published progress names them
     // weakly, so the session's owner can size the request in flight without keeping it.
     in_flight.start(StepId(step_id), (seams.now_ms)(), &opts);
@@ -5339,17 +5341,6 @@ pub(crate) fn run_state<W: Writer>(writer: &W) -> &broca_session_store::fold::op
         .run
         .as_ref()
         .expect("the run's start is appended before any step")
-}
-
-/// Names, in each `Resumed` record of a batch, the record just before the batch: the seq before
-/// the batch's first. Only the append knows that seq, since a writer the session actor shares
-/// (`ActorWriter`) can lag the records the actor appended since the run last saw the folds.
-fn name_resumed_from(batch: &mut [Record], first_seq: u64) {
-    for record in batch {
-        if let Record::Resumed(resumed) = record {
-            resumed.resumed_from_seq = first_seq.saturating_sub(1);
-        }
-    }
 }
 
 /// Copies of the messages steered or delivered since the last boundary, as transcript

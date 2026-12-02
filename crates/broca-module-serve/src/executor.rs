@@ -1082,6 +1082,9 @@ fn store_seams<'a, P: broca_core::provider::Provider>(
         step_progress: control.step_progress.clone(),
         accepting_drain: control.accepting_drain.clone(),
         model_call_ready: None,
+        // The run's shutdown seal, which the session's actor trips at a graceful stop to collect
+        // the attempt in flight, and which a seal of the stopped run reads that attempt from.
+        shutdown_seal: control.shutdown_seal.clone(),
         pause_for_auth_at_start: control.pause_for_auth_at_start.clone(),
         account_continue: None,
     }

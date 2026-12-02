@@ -27,7 +27,7 @@ impl Backoff<'_> {
             _ = self.cancel.cancelled() => return None,
             _ = self.tx.closed() => return None,
             _ = self.seal.tripped() => {
-                // No attempt is in flight; the seal owns the terminal record.
+                // No attempt is in flight, so none is handed over; the actor aborts the run.
                 self.tx.closed().await;
                 return None;
             }

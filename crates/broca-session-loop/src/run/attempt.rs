@@ -159,6 +159,41 @@ pub(super) fn attempt_record(
     }))
 }
 
+/// The record of the attempt a graceful stop cut, from the record its transport handed over
+/// (outcome `sealed_in_flight`). The transport knows the request it sent and how far the
+/// response got, not the step's tool or system digests or its signed floor, so those stay
+/// absent rather than made up. No usage is recorded: a provider reports usage only at the end
+/// of a stream, and billing reads the attempt's usage as unknown, never zero.
+pub(super) fn cut_attempt_record(
+    run_id: &str,
+    step_id: u64,
+    attempt: ModelAttempt,
+) -> Result<Record, LoopError> {
+    let mut record = attempt_record(run_id, step_id, attempt, &AttemptContext::default())?;
+    if let Record::Attempt(cut) = &mut record {
+        cut.tools_digest = None;
+        cut.system_digest = None;
+        cut.signed_floor = None;
+    }
+    Ok(record)
+}
+
+/// The ordinal the next try of the run's step `step_id` takes: one past the latest try its
+/// records hold, so a step sent again (after a move, a context overflow or a restart cut) never
+/// repeats an ordinal.
+pub(super) fn next_attempt(records: &[(u64, Record)], run_id: &str, step_id: u64) -> u32 {
+    records
+        .iter()
+        .rev()
+        .find_map(|(_, record)| match record {
+            Record::Attempt(attempt) if attempt.run_id == run_id && attempt.step_id == step_id => {
+                Some(attempt.attempt.saturating_add(1))
+            }
+            _ => None,
+        })
+        .unwrap_or(0)
+}
+
 /// What every attempt of one step records alike.
 #[derive(Debug, Clone, Default)]
 pub(super) struct AttemptContext {

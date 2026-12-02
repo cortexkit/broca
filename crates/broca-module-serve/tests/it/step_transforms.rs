@@ -117,7 +117,6 @@ async fn controlled_hook_deadlines() {
             bind: &bind,
             cancel: None,
             stop: None,
-            seal: None,
         };
         let started = tokio::time::Instant::now();
         let mut chain = Box::pin(runtime.chain(

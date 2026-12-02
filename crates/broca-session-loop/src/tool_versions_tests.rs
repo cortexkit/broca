@@ -275,6 +275,7 @@ async fn run(rebuild_point: bool, refuse: bool) -> (Vec<String>, Vec<Record>) {
         step_progress: None,
         accepting_drain: None,
         model_call_ready: None,
+        shutdown_seal: None,
         pause_for_auth_at_start: None,
         account_continue: None,
     };

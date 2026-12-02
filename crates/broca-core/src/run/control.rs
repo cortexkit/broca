@@ -104,9 +104,11 @@ pub struct RunControl {
     /// never supplied to a provider renderer.
     pub tools_were_omitted: bool,
     /// The module's shutdown stop signal for this run, handed to the provider transport with
-    /// each step. Deliberately separate from `cancel`: tripping it never makes the loop write
-    /// `Cancelled` (see [`crate::ShutdownSeal`]). `None` means nothing will ever seal this run
-    /// from outside, and steps are driven exactly as without it.
+    /// each model step, so a graceful stop can collect the attempt in flight (see
+    /// [`crate::ShutdownSeal`]). Deliberately separate from `cancel`: tripping it never makes
+    /// the loop write `Cancelled`. For a run that seals a stopped run, it is the stopped run's
+    /// seal, holding the attempt its transport handed over. `None` means nothing will ever seal
+    /// this run from outside, and steps are driven exactly as without it.
     pub shutdown_seal: Option<crate::ShutdownSeal>,
     /// The module's request to stop, tripped when the process begins to shut down. From then on
     /// the run starts no new work: no next model step, and no tool call that has not been sent.
@@ -114,9 +116,9 @@ pub struct RunControl {
     /// end and a tool call already sent runs to its result. The run then ends `Interrupted` at
     /// the next point where it would have started something, never `Cancelled`, which means a
     /// caller asked; a run whose step in flight turns out to be its last ends as it would have
-    /// without the request. Deliberately separate from `cancel` and from `shutdown_seal`: the seal cuts
-    /// work in flight, this only refuses to start more. `None` means nothing asks this run to
-    /// stop.
+    /// without the request. Deliberately separate from `cancel` and from `shutdown_seal`: a
+    /// graceful stop cuts work in flight by tripping the seal and aborting the run task, this
+    /// only refuses to start more. `None` means nothing asks this run to stop.
     pub stop_requested: Option<CancellationToken>,
     /// Stops starting model steps and tool batches and asks dispatched yield-capable tools
     /// to hand back without stopping admission or cutting short other calls.

@@ -16,7 +16,8 @@ use std::sync::atomic::Ordering;
 
 /// A scripted provider whose first `cuts` calls stream `partial` and then never finish, as a
 /// reply does when broca stops while it streams. Every call keeps the digest of the request bytes
-/// it renders, as a transport records the body it sends.
+/// it renders, as a transport records the body it sends. What a cut call does when its step's
+/// shutdown seal trips is [`OnSeal`].
 #[derive(Clone)]
 struct Cutting {
     inner: broca_core::provider::StubProvider,
@@ -25,6 +26,23 @@ struct Cutting {
     sent: Arc<std::sync::Mutex<Vec<String>>>,
     /// Notified once a cut call has streamed its `partial` and hangs.
     hung: Arc<Notify>,
+    on_seal: OnSeal,
+    /// The ordinal each call's first attempt is recorded with (`StepRuntime::first_attempt`).
+    first_attempts: Arc<std::sync::Mutex<Vec<u32>>>,
+}
+
+/// What a cut call does with its step's shutdown seal.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OnSeal {
+    /// Nothing: the call never registers its attempt, as an in-process provider.
+    Ignores,
+    /// As the provider transport does: the call registers its attempt with the seal, and when
+    /// the seal trips it hands over the attempt's record (outcome `sealed_in_flight`) and goes
+    /// quiet. A caller's cancel instead ends the attempt `cancelled` on the stream.
+    HandsOver,
+    /// The call registers its attempt and then never answers the seal, as a transport stuck
+    /// past the actor's wait.
+    NeverHandsOver,
 }
 
 impl Cutting {
@@ -35,7 +53,14 @@ impl Cutting {
             partial,
             sent: Arc::default(),
             hung: Arc::default(),
+            on_seal: OnSeal::Ignores,
+            first_attempts: Arc::default(),
         }
+    }
+
+    fn on_seal(mut self, on_seal: OnSeal) -> Self {
+        self.on_seal = on_seal;
+        self
     }
 
     fn sent(&self) -> Vec<String> {
@@ -48,20 +73,17 @@ impl Cutting {
             .await
             .expect("a model call is sent and cut off mid-way");
     }
-}
-
-#[async_trait]
-impl broca_core::provider::Provider for Cutting {
-    async fn step(
+    /// One call: a cut call streams `partial` and hangs, any other answers from the script.
+    fn call(
         &self,
         step_id: broca_protocol::StepId,
         opts: &broca_protocol::request::CallOptions,
-    ) -> mpsc::Receiver<NormalizedEvent> {
+        seal: Option<broca_core::ShutdownSeal>,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Option<mpsc::Receiver<NormalizedEvent>> {
         let body = broca_core::provider::Provider::render_request(self, opts);
-        self.sent
-            .lock()
-            .unwrap()
-            .push(broca_core::render::request_digest_hex(&body));
+        let digest = broca_core::render::request_digest_hex(&body);
+        self.sent.lock().unwrap().push(digest.clone());
         let cut = {
             let mut cuts = self.cuts.lock().unwrap();
             let cut = *cuts > 0;
@@ -69,22 +91,108 @@ impl broca_core::provider::Provider for Cutting {
             cut
         };
         if !cut {
-            return self.inner.step(step_id, opts).await;
+            return None;
         }
         let (tx, rx) = mpsc::channel(64);
         let partial = self.partial.clone();
         let hung = Arc::clone(&self.hung);
+        let seal = seal.filter(|_| self.on_seal != OnSeal::Ignores);
+        let hands_over = self.on_seal == OnSeal::HandsOver;
         tokio::spawn(async move {
+            if seal.as_ref().is_some_and(|seal| !seal.begin_attempt()) {
+                tx.closed().await;
+                return;
+            }
             for event in partial {
                 if tx.send(event).await.is_err() {
                     return;
                 }
             }
             hung.notify_one();
+            if let Some(seal) = seal.filter(|_| hands_over) {
+                tokio::select! {
+                    () = seal.tripped() => {
+                        seal.hand_over(step_id, cut_attempt(&digest, "sealed_in_flight"));
+                    }
+                    () = cancel.cancelled() => {
+                        let attempt = cut_attempt(&digest, "cancelled");
+                        let finished = broca_protocol::ProviderControl::AttemptFinished { attempt };
+                        let _ = tx.send(NormalizedEvent::Control(finished)).await;
+                        seal.end_attempt();
+                        return;
+                    }
+                }
+            }
             // The reply never finishes: broca stops first.
             tx.closed().await;
         });
-        rx
+        Some(rx)
+    }
+}
+
+/// The record a cut call's attempt leaves, ending `outcome`: it sent the request whose digest is
+/// `request_sha256` and received part of a response, and no usage.
+fn cut_attempt(request_sha256: &str, outcome: &str) -> broca_protocol::ModelAttempt {
+    serde_json::from_value(serde_json::json!({
+        "attempt": 0, "request_body_len": 512, "request_body_sha256": request_sha256,
+        "http_status": 200, "response_body_len": 48,
+        "response_body_sha256": broca_core::render::request_digest_hex(b"half of an ans"),
+        "outcome": outcome, "ts_ms": 1_100, "sent_at_ms": 1_000,
+        "first_content_at_ms": 1_050, "last_content_at_ms": 1_060,
+    }))
+    .unwrap()
+}
+
+#[async_trait]
+impl broca_core::provider::Provider for Cutting {
+    fn reports_attempt_evidence(&self) -> bool {
+        self.on_seal != OnSeal::Ignores
+    }
+
+    async fn step_with_runtime(
+        &self,
+        step_id: broca_protocol::StepId,
+        opts: Arc<broca_protocol::request::CallOptions>,
+        runtime: broca_core::provider::StepRuntime,
+    ) -> mpsc::Receiver<NormalizedEvent> {
+        self.first_attempts
+            .lock()
+            .unwrap()
+            .push(runtime.first_attempt);
+        match self.call(step_id, &opts, runtime.seal, runtime.cancel) {
+            Some(cut) => cut,
+            None => {
+                // A transport numbers each try from the call's first ordinal.
+                let mut events = self.inner.step(step_id, &opts).await;
+                let first = runtime.first_attempt;
+                let (tx, rx) = mpsc::channel(64);
+                tokio::spawn(async move {
+                    while let Some(mut event) = events.recv().await {
+                        if let NormalizedEvent::Control(
+                            broca_protocol::ProviderControl::AttemptFinished { attempt },
+                        ) = &mut event
+                        {
+                            attempt.attempt += first;
+                        }
+                        if tx.send(event).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+                rx
+            }
+        }
+    }
+
+    async fn step(
+        &self,
+        step_id: broca_protocol::StepId,
+        opts: &broca_protocol::request::CallOptions,
+    ) -> mpsc::Receiver<NormalizedEvent> {
+        match self.call(step_id, opts, None, Default::default()) {
+            Some(cut) => cut,
+            None => self.inner.step(step_id, opts).await,
+        }
     }
 }
 
@@ -113,6 +221,11 @@ struct Rig {
     key: BindIdentity,
     registry: LineageRegistry,
     provider: Cutting,
+    /// The usage export the module's runtime bills its runs into.
+    export: Arc<broca_store::SqliteStore>,
+    /// The credential selection each fresh run freezes, as account routing freezes one in
+    /// production; `None` freezes none.
+    auth_selection: Option<broca_records::record::AuthSelection>,
 }
 
 impl Drop for Rig {
@@ -122,11 +235,20 @@ impl Drop for Rig {
 }
 
 impl Rig {
-    async fn at(dir: std::path::PathBuf, key: BindIdentity, provider: Cutting) -> Self {
+    async fn at(
+        dir: std::path::PathBuf,
+        key: BindIdentity,
+        provider: Cutting,
+        auth_selection: Option<broca_records::record::AuthSelection>,
+    ) -> Self {
+        let mut base = executor(Vec::new(), None);
+        base.auth_selection.clone_from(&auth_selection);
         let executor = Arc::new(CutExecutor {
             provider: provider.clone(),
-            base: executor(Vec::new(), None),
+            base,
         });
+        std::fs::create_dir_all(&dir).unwrap();
+        let export = Arc::new(broca_store::SqliteStore::open(dir.join("run-index.db")).unwrap());
         let runtime = crate::store_open::StoreRuntime::open(
             &dir,
             DeploymentKey::new(1, &[7; 32]).creating(Cipher::None),
@@ -134,7 +256,15 @@ impl Rig {
             IDLE,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .with_billing(crate::store_billing::StoreBilling {
+            index: Arc::clone(&export) as Arc<dyn broca_core::ExportIndex>,
+            // A subscription credential's spend is included in it; any other is metered.
+            resolver: Arc::new(|_: &str, method: &str| match method {
+                "oauth" => (broca_core::ChargeBasis::SubscriptionIncluded, 4),
+                _ => (broca_core::ChargeBasis::MeteredApi, 4),
+            }),
+        });
         let opener = crate::opener::DefaultOpener::new(
             Arc::new(FileLeaseStore::new(dir.join("leases"))),
             executor,
@@ -146,13 +276,23 @@ impl Rig {
             key,
             registry: LineageRegistry::new(Arc::new(opener)),
             provider,
+            export,
+            auth_selection,
         }
     }
 
     async fn new(provider: Cutting) -> Self {
+        Self::with_selection(provider, None).await
+    }
+
+    /// [`Self::new`], whose fresh runs freeze `auth_selection`.
+    async fn with_selection(
+        provider: Cutting,
+        auth_selection: Option<broca_records::record::AuthSelection>,
+    ) -> Self {
         let dir = scratch_dir();
         let key = BindIdentity::new(dir.join("project"), "restart-cut", "s1");
-        Self::at(dir, key, provider).await
+        Self::at(dir, key, provider, auth_selection).await
     }
 
     /// Sends `request` as `r1`, keyed by the send id `k1`, as a caller does.
@@ -232,7 +372,7 @@ impl Rig {
         for folder in [broca_records::SESSION_STORAGE_DIR, "setup"] {
             copy(&self.dir.join(folder), &dir.join(folder));
         }
-        Self::at(dir, self.key.clone(), provider).await
+        Self::at(dir, self.key.clone(), provider, self.auth_selection.clone()).await
     }
 
     async fn view(
@@ -537,4 +677,5 @@ async fn a_cut_step_does_not_count_against_the_step_limit() {
     restarted.stop().await;
 }
 
+mod cut_attempt;
 mod samples;

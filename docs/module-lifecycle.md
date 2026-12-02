@@ -115,11 +115,15 @@ path. A daemon shutdown can also take over an accepting drain this way.
    step (its request awaiting a response, or its reply streaming text or tool-call
    arguments) with no `ToolIntent` in that step is paused `Pause{reason: restart}`:
    the replacement sends that step again from its start, with the cut attempt's
-   request bytes, and drops the half-written reply, which was never stored. The
-   cut attempt writes no attempt record of its own; the step's `StepStart` without
-   a `StepEnd`, followed by the pause, is its trace, and usage the provider never
-   reported stays absent. A step is sent again after at most two consecutive
-   cuts; the third ends the run `interrupted` with reason `restart_loop`. A run
+   request bytes, and drops the half-written reply, which was never stored. Before the
+   run task is stopped, the session's actor trips the run's shutdown seal and waits up
+   to 300 ms for the transport to hand over the attempt in flight; that attempt is
+   recorded as an `Attempt` with outcome `sealed_in_flight` just ahead of the pause,
+   with usage absent (unknown, never zero, in the usage export), and the step sent
+   again numbers its tries after it. A transport that does not hand it over in time,
+   and a crash, leave no attempt record: the step's `StepStart` without a `StepEnd`,
+   followed by the pause, is then its only trace. A step is sent again after at most
+   two consecutive cuts; the third ends the run `interrupted` with reason `restart_loop`. A run
    with an open tool batch is sealed as before: unresolved tool calls record
    `outcome_unknown` and `Interrupted`, never a resumable restart pause. Crash
    recovery at the next start applies the same rule to a run a crash left running.

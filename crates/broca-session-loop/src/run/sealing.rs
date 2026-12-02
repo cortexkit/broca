@@ -52,12 +52,14 @@ async fn restart_cuts<W: Writer>(writer: &W, run_id: &str) -> Result<usize, Loop
 ///
 /// A run that [`continues_after_cut`] pauses for the restart (`Pause{restart}`), as a run stopped
 /// at a step boundary does, and the restart resume sends its current step again from its start,
-/// rendered from the records as the cut attempt was. No record is written for the cut attempt
-/// itself: the step's `StepStart` without a `StepEnd`, followed by the pause, is its durable
-/// trace. The run's task is aborted with the attempt in flight, and nothing collects the record
-/// of it that the transport can hand over when stopped through `broca_core::ShutdownSeal`, so an
-/// attempt record written here would carry made-up digests; a crash can't write one at all.
-/// Usage the provider never reported stays absent. A cut past [`RESTART_RESENDS`] of the same
+/// rendered from the records as the cut attempt was. On a graceful stop, the actor trips the
+/// run's shutdown seal and waits a short bound for the transport to hand over the attempt it
+/// had in flight (`broca_core::ShutdownSeal`); that record, outcome `sealed_in_flight`, is
+/// appended first in this batch, ahead of the pause or the close-out below. It carries no usage,
+/// which the provider reports only at a stream's end, so billing reads its usage as unknown.
+/// A transport that doesn't hand one over in time, and a crash, leave no record of the cut
+/// attempt: the step's `StepStart` without a `StepEnd`, followed by the pause, is then its only
+/// durable trace, and what it spent is not recorded. A cut past [`RESTART_RESENDS`] of the same
 /// step ends the run as below, naming `restart_loop`.
 ///
 /// Any other run ends `Interrupted`. An open batch closes as a crash resume closes it
@@ -120,6 +122,17 @@ where
         let mut resumed = resumed_record(writer, &resolution);
         resumed.redone.clear();
         records.push(Record::Resumed(resumed));
+    }
+    // The attempt the graceful stop cut, when its transport handed it over in time. Only the
+    // run's current step can have one in flight.
+    let step_id = run_state(writer).completed_steps + 1;
+    if let Some(cut) = seams
+        .shutdown_seal
+        .as_ref()
+        .and_then(broca_core::ShutdownSeal::take_handed_over)
+        .filter(|cut| cut.step_id.0 == step_id)
+    {
+        records.push(attempt::cut_attempt_record(&run_id, step_id, cut.attempt)?);
     }
     let resend_limit = if continues {
         let cuts = restart_cuts(writer, &run_id).await?;

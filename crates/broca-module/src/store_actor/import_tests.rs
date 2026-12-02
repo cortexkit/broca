@@ -710,6 +710,7 @@ async fn a_later_run_renders_the_imported_history_without_reasoning_payloads() {
         step_progress: None,
         accepting_drain: None,
         model_call_ready: None,
+        shutdown_seal: None,
         pause_for_auth_at_start: None,
         account_continue: None,
     };
@@ -1552,6 +1553,7 @@ async fn run_once_with_probe<W: Writer>(
         step_progress: None,
         accepting_drain: None,
         model_call_ready: None,
+        shutdown_seal: None,
         pause_for_auth_at_start: None,
         account_continue: None,
     };

@@ -284,3 +284,14 @@ pub(super) async fn append_end<W: Writer>(
         .await?;
     Ok(())
 }
+
+/// Names, in each `Resumed` record of a batch, the record just before the batch: the seq before
+/// the batch's first. Only the append knows that seq, since a writer the session actor shares
+/// (`ActorWriter`) can lag the records the actor appended since the run last saw the folds.
+pub(super) fn name_resumed_from(batch: &mut [Record], first_seq: u64) {
+    for record in batch {
+        if let Record::Resumed(resumed) = record {
+            resumed.resumed_from_seq = first_seq.saturating_sub(1);
+        }
+    }
+}

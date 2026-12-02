@@ -167,7 +167,6 @@ pub(super) async fn take_deposited<W: Writer, P, T>(
             scope: admission.send.scope.as_ref(),
             cancel: Some(&seams.cancel),
             stop: Some(&seams.stop),
-            seal: None,
         });
     let planned = planned_calls(writer);
     let routed_plan = admission

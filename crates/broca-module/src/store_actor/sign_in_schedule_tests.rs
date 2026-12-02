@@ -165,6 +165,7 @@ impl RunExecutor for ScriptedExecutor {
                 compaction_session:None, compaction_changes:false, keep_warm:None, account_reports:None, max_same_account_wait:Default::default(),
                 accepting_drain: None,
                 auth_selection:None, step_progress:None, model_call_ready:None,
+                shutdown_seal: None,
                 pause_for_auth_at_start:first_run.then(sign_in_error), account_continue:first_run.then_some(&continuation),
             };
             if let Some(admission) = admission {

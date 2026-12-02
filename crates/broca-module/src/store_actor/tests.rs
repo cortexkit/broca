@@ -698,6 +698,7 @@ impl LoopExecutor {
                 step_progress: control.step_progress.clone(),
                 accepting_drain: control.accepting_drain.clone(),
                 model_call_ready: readiness,
+                shutdown_seal: control.shutdown_seal.clone(),
                 pause_for_auth_at_start: None,
                 account_continue: None,
             };

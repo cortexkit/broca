@@ -76,8 +76,8 @@ pub struct StepRuntime {
     /// ordinary step; a live or resumed resend within the same step id starts after the
     /// largest durable attempt ordinal, so ordinals stay unique within the episode's step.
     pub first_attempt: u32,
-    /// This hook is absent on legacy roots. When present, it gates a physical send on
-    /// the reservation's durable receipt.
+    /// No production caller sets this hook today, so every model step runs without it. When
+    /// present, it gates a physical send on the reservation's durable receipt.
     pub attempt_hook: Option<Arc<dyn crate::run::AttemptHook>>,
 }
 

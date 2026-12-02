@@ -333,6 +333,7 @@ impl RunExecutor for Executor {
                 step_progress: control.step_progress,
                 accepting_drain: control.accepting_drain.clone(),
                 model_call_ready: None,
+                shutdown_seal: None,
                 pause_for_auth_at_start: self.sign_in_error(),
                 account_continue: routing_enabled.then_some(self as &dyn AccountContinue<Limited>),
             };

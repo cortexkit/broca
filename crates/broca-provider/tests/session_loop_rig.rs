@@ -121,6 +121,7 @@ impl RigSession {
             step_progress: None,
             accepting_drain: None,
             model_call_ready: None,
+            shutdown_seal: None,
             pause_for_auth_at_start: self.pause_for_auth_at_start.take(),
             account_continue: None,
         };

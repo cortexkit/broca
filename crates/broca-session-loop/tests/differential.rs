@@ -3036,6 +3036,7 @@ async fn new_source(
         step_progress: None,
         accepting_drain: None,
         model_call_ready: provider.model_call_ready(),
+        shutdown_seal: None,
         pause_for_auth_at_start: None,
         account_continue: None,
     };
@@ -4469,6 +4470,7 @@ async fn drive_runs(
         step_progress: None,
         accepting_drain: None,
         model_call_ready: None,
+        shutdown_seal: None,
         pause_for_auth_at_start: None,
         account_continue: None,
     };
@@ -5178,6 +5180,7 @@ async fn new_with_actions(
         step_progress: None,
         accepting_drain: None,
         model_call_ready: None,
+        shutdown_seal: None,
         pause_for_auth_at_start: None,
         account_continue: None,
     };
@@ -5222,6 +5225,7 @@ async fn new_with_actions(
         let restarted = Seams {
             steer_yields: None,
             stop,
+            shutdown_seal: None,
             pause_for_auth_at_start: SIGNED_OUT_ON_RESUME
                 .try_with(|()| {
                     serde_json::from_value(json!({
@@ -5797,6 +5801,7 @@ async fn compare_auth_pause_in_once(
         step_progress: None,
         accepting_drain: None,
         model_call_ready: provider.model_call_ready(),
+        shutdown_seal: None,
         pause_for_auth_at_start: None,
         account_continue: None,
     };
@@ -5816,6 +5821,7 @@ async fn compare_auth_pause_in_once(
         auth_selection: resume_account.or(seams.auth_selection.clone()),
         // A resume waits for its requests as a new run does.
         model_call_ready: provider.model_call_ready(),
+        shutdown_seal: None,
         pause_for_auth_at_start: None,
         ..seams
     };
@@ -10753,6 +10759,7 @@ async fn enroll_run_with(
         step_progress: None,
         accepting_drain: None,
         model_call_ready: provider.model_call_ready(),
+        shutdown_seal: None,
         pause_for_auth_at_start: None,
         account_continue: None,
     };
@@ -10816,6 +10823,7 @@ async fn enroll_resume_with(
         step_progress: None,
         accepting_drain: None,
         model_call_ready: provider.model_call_ready(),
+        shutdown_seal: None,
         pause_for_auth_at_start: None,
         account_continue: None,
     };

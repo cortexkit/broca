@@ -39,6 +39,9 @@ struct Loops {
     /// The bytes of each warm sent.
     sent: Arc<Mutex<Vec<Vec<u8>>>>,
     quote_after_send: Arc<Notify>,
+    /// Whether every warm, once its bytes are noted in `sent`, hangs as a request still in
+    /// flight.
+    hangs: bool,
 }
 
 #[async_trait]
@@ -79,7 +82,7 @@ impl RunExecutor for Loops {
             warms.push(sent.bytes().to_vec());
             warms.len() == 1
         };
-        if !first {
+        if !first || self.hangs {
             std::future::pending::<()>().await;
         }
         let id = if let Some(hook) = &job.attempt_hook {
@@ -168,6 +171,15 @@ async fn side(cipher: Cipher) -> Side {
 }
 
 async fn side_events(cipher: Cipher, events: Option<Arc<crate::step_events::StepEvents>>) -> Side {
+    side_with(cipher, events, false).await
+}
+
+/// [`side_events`], whose warms hang in flight when `hangs`.
+async fn side_with(
+    cipher: Cipher,
+    events: Option<Arc<crate::step_events::StepEvents>>,
+    hangs: bool,
+) -> Side {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
     let dir = broca_test_support::scratch_root().join(format!(
@@ -198,6 +210,7 @@ async fn side_events(cipher: Cipher, events: Option<Arc<crate::step_events::Step
         store: store_loop,
         sent: Arc::clone(&sent),
         quote_after_send: Arc::clone(&quote_after_send),
+        hangs,
     });
     let runtime = Arc::new(
         crate::store_open::StoreRuntime::open(
@@ -249,9 +262,9 @@ fn hex(digest: &broca_session_store::codec::Digest) -> String {
 }
 
 impl Side {
-    /// Holds the tool until the first warm is durable and the next warm is due, then releases
-    /// the tool and waits for the session to be idle.
-    async fn keep_warm_once(&self) {
+    /// Sends `r1`, whose keep-warm is `auto`, and waits until its tool call is dispatched and
+    /// held.
+    async fn send_auto(&self) {
         let mut first = request("hello");
         first.model = broca_protocol::ModelHandle::new("anthropic", "claude-opus-4-8");
         first.cache =
@@ -278,6 +291,12 @@ impl Side {
             .unwrap();
         assert!(matches!(outcome, SendOutcome::Active { .. }), "{outcome:?}");
         self.tool.0.notified().await;
+    }
+
+    /// Holds the tool until the first warm is durable and the next warm is due, then releases
+    /// the tool and waits for the session to be idle.
+    async fn keep_warm_once(&self) {
+        self.send_auto().await;
         broca_test_support::wait_until("the run warmed while its tool call ran", || async {
             match self.warms().await.len() {
                 0 => Err("no durable warm yet".to_owned()),
@@ -445,4 +464,44 @@ async fn keep_warm_step_events_match(cipher: Cipher) {
         bodies.push(body);
     }
     broca_test_support::pin!("alike", normalized(&bodies[0]));
+}
+
+/// A graceful stop while a keep-warm request is in flight during the run's tool wait records no
+/// model attempt for the run: the warm goes through the warm path, which never takes the step's
+/// shutdown seal, so nothing is in flight on the seal and nothing is handed over, though the
+/// step's seal is keep-warm's (the warm re-sends the bytes the step noted on it). The warm cut in
+/// flight leaves no record and so is not billed.
+#[tokio::test]
+async fn a_graceful_stop_during_a_warm_records_no_attempt_for_the_step() {
+    let side = side_with(Cipher::None, None, true).await;
+    side.send_auto().await;
+    broca_test_support::wait_until("a warm is in flight while the tool call runs", || async {
+        match side.sent.lock().unwrap().len() {
+            0 => Err("no warm sent yet".to_owned()),
+            _ => Ok(()),
+        }
+    })
+    .await;
+    assert!(
+        side.registry
+            .stop_and_seal_with_budget(
+                std::time::Duration::ZERO,
+                std::time::Duration::from_secs(20)
+            )
+            .await
+    );
+    let view = side.runtime.current_view(&side.key).await.unwrap().unwrap();
+    let records = view.open_log_records().await.unwrap();
+    let attempts: Vec<_> = records
+        .iter()
+        .filter(|(_, record)| matches!(record, Record::Attempt(_)))
+        .collect();
+    assert!(attempts.is_empty(), "{attempts:?}");
+    assert!(side.warms().await.is_empty(), "the warm cut in flight");
+    let run = view.operations.run.as_ref().unwrap();
+    assert_eq!(
+        run.finished,
+        Some(broca_protocol::RunFinishReason::Interrupted),
+        "the open tool batch closes as before"
+    );
 }

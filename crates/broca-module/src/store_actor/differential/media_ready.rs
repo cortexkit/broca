@@ -257,6 +257,7 @@ impl RunExecutor for ReadyExecutor {
                 step_progress: control.step_progress.clone(),
                 accepting_drain: None,
                 model_call_ready: Some(ready),
+                shutdown_seal: None,
                 pause_for_auth_at_start: None,
                 account_continue: None,
             };

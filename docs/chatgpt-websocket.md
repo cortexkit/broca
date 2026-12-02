@@ -176,7 +176,8 @@ does not stop an active step on its own.
   count of 5 retries. A step already on HTTPS is not switched again, so the next exhausted
   count ends the step. Two mid-response cuts in a row do not switch transport.
 - **Durability.** Every retry sends the same rendered bytes. A wait observes cancel (the run
-  ends Cancelled), a closed receiver, and the shutdown seal (the run ends Interrupted), and it
+  ends Cancelled), a closed receiver, and the shutdown seal (a graceful stop: no attempt is in
+  flight, so none is recorded, and the run pauses for the restart as at any cut), and it
   holds no lock or attempt slot. A restart during a wait resumes the step the same way a restart between attempts does, with a fresh count.
 
 A close/error before completion is `chunk_error`. Code 1012 means server restart.

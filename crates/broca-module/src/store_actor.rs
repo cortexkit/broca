@@ -176,6 +176,8 @@ pub struct StoreActor<B: SessionBackend> {
     sign_in_open_deadline: Option<tokio::time::Instant>,
     /// Set once the module stops the session: no queued send starts after it.
     stopping: bool,
+    /// The seal of the run a graceful stop just stopped, for the run that seals it.
+    stopped_seal: Option<broca_core::ShutdownSeal>,
     /// Where the session's spend facts are written. Without it, a run that ends stays owed
     /// until an actor that has it opens the session.
     billing: Option<crate::store_billing::StoreBilling>,
@@ -367,6 +369,8 @@ struct ActiveRun {
     /// Counts the person's steers this run took (llm-runner `call_yield`): each one asks the
     /// run's waiting calls whose provider can hand them back to do so.
     steer_yields: tokio::sync::watch::Sender<broca_core::tool_plane::SteerYieldState>,
+    /// The run's shutdown seal, which a graceful stop trips (`stop_for_shutdown`).
+    seal: broca_core::ShutdownSeal,
 }
 
 /// A run to start: the send's request and what the run's start records about the send.
@@ -559,6 +563,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             sign_in_open_owed: false,
             sign_in_open_deadline: None,
             stopping: false,
+            stopped_seal: None,
             billing: None,
             unbillable: Default::default(),
             compaction_session: Arc::default(),
@@ -1222,72 +1227,6 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     unreachable!("no command is read here, and no idle deadline is waited on")
                 }
             }
-        }
-    }
-
-    /// Stops the session for a module stop, or for a close with nobody left to send commands.
-    /// A running run is stopped where it is and sealed (`broca_core::seal::SealCause::Shutdown`):
-    /// it pauses for the restart, which sends its cut model step again, or, with a call of its
-    /// step dispatched, ends `Interrupted` (`broca_session_loop::seal`). It is never cancelled,
-    /// which would record a caller's decision nobody made. A run paused or held by a provider
-    /// is left as it is. Nothing queued starts afterwards.
-    async fn stop_for_shutdown(&mut self) {
-        use broca_session_store::fold::operations::Resolution;
-        self.stopping = true;
-        let Some(active) = self.run.take() else {
-            return;
-        };
-        active.done.abort();
-        let _ = active.done.await;
-        // Whatever the stopped step streamed never becomes a message: subscribers drop it.
-        if let Some(fanout) = &self.fanout {
-            let reset = broca_protocol::DisplayEvent::DisplayReset;
-            let _ = fanout.display().0.send(Arc::new(reset));
-        }
-        if let Some(reply) = active.admitting {
-            let _ = reply.send(SendOutcome::Transient(
-                "the module stopped before the run's start was written".into(),
-            ));
-        }
-        let operations = self.session.operations();
-        let Some(run) = operations.run.as_ref().filter(|run| run.finished.is_none()) else {
-            return;
-        };
-        if matches!(
-            run.resolution(),
-            Resolution::Paused(_) | Resolution::ProviderHeld(_)
-        ) {
-            return;
-        }
-        let start = match self.recovery_start(run) {
-            Ok(start) => start,
-            Err(error) => {
-                tracing::error!(
-                    target: "broca.store_actor",
-                    session = %self.key.session,
-                    error = %error,
-                    "the stopped run's start could not be read back to seal it; the next open seals it",
-                );
-                return;
-            }
-        };
-        self.start_run(
-            start,
-            None,
-            None,
-            StoreRunMode::Seal(broca_core::seal::SealCause::Shutdown),
-        )
-        .await;
-        if tokio::time::timeout(crate::actor::SHUTDOWN_SEAL_BOUND, self.run_to_end())
-            .await
-            .is_err()
-        {
-            // Left unfinished, the run is sealed as a crash orphan when the session next opens.
-            tracing::warn!(
-                target: "broca.store_actor",
-                session = %self.key.session,
-                "the shutdown seal did not finish in time; the next open seals the run",
-            );
         }
     }
 
@@ -2278,7 +2217,19 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let fresh_warming = run_cache
             .as_ref()
             .and_then(|run_cache| run_cache.keep_warm.as_ref());
-        let (keep_warm, warming) = match self.keep_warm_for(fresh_warming, mode, &mut media).await {
+        let keep_warm = self.keep_warm_for(fresh_warming, mode, &mut media).await;
+        // Every run's model steps carry a seal a graceful stop trips (`stop_for_shutdown`):
+        // keep-warm's, on which each send is noted, or a plain one. A run sealing a stopped run
+        // gets that run's seal, which holds the attempt the stop cut.
+        let seal = match (&keep_warm, mode) {
+            (_, StoreRunMode::Seal(_)) => self.stopped_seal.take(),
+            (Some((driver, _)), _) => {
+                broca_core::keep_warm_wait::KeepWarmDriver::step_seal(&**driver)
+            }
+            (None, _) => None,
+        }
+        .unwrap_or_default();
+        let (keep_warm, warming) = match keep_warm {
             Some((driver, warming)) => (
                 Some(driver as Arc<dyn broca_core::keep_warm_wait::KeepWarmDriver<_>>),
                 Some(warming),
@@ -2371,6 +2322,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             plan_notes: prepared.plan_notes,
             note_route,
             rebuild_point: prepared.rebuild_point,
+            shutdown_seal: Some(seal.clone()),
             ..Default::default()
         };
         let tool_media = Arc::new(broca_session_loop::PendingMedia::default());
@@ -2451,6 +2403,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             warming,
             window,
             steer_yields,
+            seal,
         });
     }
 
@@ -3313,7 +3266,6 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     // A stop or interrupt aimed at the active run cannot cancel a different send.
                     cancel: None,
                     stop: None,
-                    seal: None,
                 },
                 run_id.as_ref(),
                 delivery,
@@ -4874,6 +4826,7 @@ mod retention;
 mod retries;
 mod scopes;
 mod service_tier;
+mod shutdown;
 mod steer;
 mod warm;
 pub(crate) use warm::run_config as warm_run_config;

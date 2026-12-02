@@ -801,6 +801,7 @@ impl RunExecutor for CoreExec {
                 step_progress: control.step_progress.clone(),
                 accepting_drain: control.accepting_drain.clone(),
                 model_call_ready,
+                shutdown_seal: control.shutdown_seal.clone(),
                 pause_for_auth_at_start: control.pause_for_auth_at_start.clone(),
                 account_continue: None,
             };

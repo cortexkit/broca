@@ -245,7 +245,6 @@ impl Trace {
 pub enum HookCancellation {
     CallerCancel,
     StopRequested,
-    ShutdownSeal,
 }
 
 enum HookCompletion {
@@ -283,7 +282,6 @@ pub struct HookRuntime<'a> {
     pub scope: Option<&'a broca_protocol::SessionScope>,
     pub cancel: Option<&'a CancellationToken>,
     pub stop: Option<&'a CancellationToken>,
-    pub seal: Option<&'a crate::ShutdownSeal>,
 }
 async fn cancelled(token: Option<&CancellationToken>) {
     match token {
@@ -320,20 +318,12 @@ impl HookRuntime<'_> {
                 biased;
                 _ = cancelled(self.cancel) => HookCompletion::Cancelled(HookCancellation::CallerCancel),
                 _ = cancelled(self.stop) => HookCompletion::Cancelled(HookCancellation::StopRequested),
-                _ = async { match self.seal { Some(seal) => seal.tripped().await, None => std::future::pending().await } } => HookCompletion::Cancelled(HookCancellation::ShutdownSeal),
                 answer = tokio::time::timeout(std::time::Duration::from_millis(sub.budget_ms.min(STEP_TRANSFORM_HOOK_CAP)),
                     self.plane.hook(&item.provider, self.bind, self.scope, call)) => HookCompletion::Answer(answer.ok().and_then(Result::ok)),
             };
             let answer = match answer {
                 HookCompletion::Answer(answer) => answer,
                 HookCompletion::Cancelled(cause) => {
-                    // The actor owns all writes after sealing. Even pre-tool, which has no
-                    // slot, must not race its close-out with stopped terminals from the loop.
-                    if self.seal.is_some_and(crate::ShutdownSeal::is_tripped)
-                        && output.subject.hook() != Hook::PreUser
-                    {
-                        std::future::pending::<()>().await;
-                    }
                     output.cancellation = Some(cause);
                     // Input-hook cancellation is not unavailability. Send handlers discard the
                     // pre-user output; the gate loop stops the entire pre-tool batch.
