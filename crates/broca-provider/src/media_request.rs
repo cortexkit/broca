@@ -17,6 +17,7 @@ use broca_protocol::{
 };
 
 use crate::media_profile::{MediaCarrier, MediaProfile};
+use crate::spec::WireFamilyId;
 
 mod index;
 pub use index::{media_profile, render_without_index, MediaIndex};
@@ -631,20 +632,77 @@ pub fn aging_inputs(profile: &MediaProfile, bindings: &[MediaBinding]) -> Vec<Ag
         .collect()
 }
 
+/// Which send-time limit a request broke first. The fit loop checks the byte cap before the
+/// count and pixel-side rules, and the count rules before the pixel-side one, so the first
+/// stored rule is the one the request broke before anything was marked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FitRule {
+    Bytes,
+    Count,
+    PixelSide,
+}
+
+impl FitRule {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Bytes => "bytes",
+            Self::Count => "count",
+            Self::PixelSide => "pixel_side",
+        }
+    }
+}
+
+/// What one fit that marked at least one item reports: the rule broken first with the
+/// count-side number behind it, how many items were marked, and the media and byte counts
+/// around the fit. The byte counts reuse the loop's own measurements, so logging adds no
+/// extra render.
+struct FitReport {
+    rule: FitRule,
+    count_limit: Option<u32>,
+    marked: u32,
+    media_before: u64,
+    media_after: u64,
+    bytes_before: u64,
+    bytes_after: u64,
+}
+
 /// Re-render after each removal: marker and envelope overhead is not a constant, and limits
 /// may stop applying as soon as the image count crosses a dimension threshold. A renderer's
 /// closure must return the actual serialized byte count, not a raw-byte or token estimate.
+///
+/// Emits one INFO line when the fit marks at least one item (see [`emit_fit_log`]). The
+/// marked bytes are identical with or without the line.
 pub fn fit_request(
     profile: &MediaProfile,
     bundle: &mut PreparedBundle,
     encoded_request_bytes: impl Fn(&PreparedBundle) -> u64,
 ) -> Result<(), PrepareError> {
+    fit_request_with_context(profile, bundle, encoded_request_bytes, None)
+}
+
+/// [`fit_request`] with the wire family the request renders for, when the caller knows it.
+/// The line names the family; the marked bytes are identical with or without it.
+pub(crate) fn fit_request_with_context(
+    profile: &MediaProfile,
+    bundle: &mut PreparedBundle,
+    encoded_request_bytes: impl Fn(&PreparedBundle) -> u64,
+    family: Option<WireFamilyId>,
+) -> Result<(), PrepareError> {
+    let media_before = bundle.media.len() as u64;
+    let mut bytes = encoded_request_bytes(bundle);
+    let bytes_before = bytes;
+    let mut first: Option<(FitRule, Option<u32>)> = None;
+    let mut marked = 0u32;
     loop {
-        if encoded_request_bytes(bundle) <= profile.request_cap_bytes
-            && !breaks_counts(profile, bundle)
-        {
-            return Ok(());
-        }
+        let broken = if bytes > profile.request_cap_bytes {
+            Some((FitRule::Bytes, profile.image.max_count))
+        } else {
+            broken_count_rule(profile, bundle)
+        };
+        let Some((rule, count_limit)) = broken else {
+            break;
+        };
+        first.get_or_insert((rule, count_limit));
         let oldest = bundle
             .media
             .iter()
@@ -653,9 +711,114 @@ pub fn fit_request(
             .min_by_key(|(_, media)| (!media.tool, media.id))
             .map(|(index, _)| index);
         let Some(index) = oldest else {
+            if marked > 0 {
+                let (rule, count_limit) =
+                    first.expect("a fit that marked items broke a rule first");
+                emit_fit_log(
+                    profile,
+                    family,
+                    FitReport {
+                        rule,
+                        count_limit,
+                        marked,
+                        media_before,
+                        media_after: bundle.media.len() as u64,
+                        bytes_before,
+                        bytes_after: bytes,
+                    },
+                );
+            }
             return Err(PrepareError::RequestTooLarge);
         };
         bundle.mark(index, MediaMarkerReason::RequestCap);
+        marked += 1;
+        bytes = encoded_request_bytes(bundle);
+    }
+    if marked > 0 {
+        let (rule, count_limit) = first.expect("a fit that marked items broke a rule first");
+        emit_fit_log(
+            profile,
+            family,
+            FitReport {
+                rule,
+                count_limit,
+                marked,
+                media_before,
+                media_after: bundle.media.len() as u64,
+                bytes_before,
+                bytes_after: bytes,
+            },
+        );
+    }
+    Ok(())
+}
+
+/// One INFO line for a fit that marked at least one item: which rule the request broke
+/// first, how many items the fit marked, the media and encoded-byte counts around the fit,
+/// the request cap, the count-side limit behind the broken rule, and the wire family when
+/// the caller knew it. Never logs content, digests of content, file names or session text:
+/// only counts, byte sizes and the limits that bound them.
+fn emit_fit_log(profile: &MediaProfile, family: Option<WireFamilyId>, report: FitReport) {
+    let FitReport {
+        rule,
+        count_limit,
+        marked,
+        media_before,
+        media_after,
+        bytes_before,
+        bytes_after,
+    } = report;
+    let rule = rule.name();
+    let cap = profile.request_cap_bytes;
+    match (count_limit, family) {
+        (Some(count_limit), Some(family)) => tracing::info!(
+            target: "provider.media.fit",
+            rule,
+            marked,
+            media_before,
+            media_after,
+            bytes_before,
+            bytes_after,
+            cap,
+            count_limit,
+            family = family.wire_name(),
+            "send-time media fit marked request media over its limits",
+        ),
+        (Some(count_limit), None) => tracing::info!(
+            target: "provider.media.fit",
+            rule,
+            marked,
+            media_before,
+            media_after,
+            bytes_before,
+            bytes_after,
+            cap,
+            count_limit,
+            "send-time media fit marked request media over its limits",
+        ),
+        (None, Some(family)) => tracing::info!(
+            target: "provider.media.fit",
+            rule,
+            marked,
+            media_before,
+            media_after,
+            bytes_before,
+            bytes_after,
+            cap,
+            family = family.wire_name(),
+            "send-time media fit marked request media over its limits",
+        ),
+        (None, None) => tracing::info!(
+            target: "provider.media.fit",
+            rule,
+            marked,
+            media_before,
+            media_after,
+            bytes_before,
+            bytes_after,
+            cap,
+            "send-time media fit marked request media over its limits",
+        ),
     }
 }
 
@@ -703,9 +866,12 @@ pub fn render_prepared_with_provenance(
             family.render_with_media_and_provenance(frozen, &options, &payloads, provenance)
         };
     if let Some(profile) = &frozen.media {
-        fit_request(profile, bundle, |candidate| {
-            render(candidate, None).len() as u64
-        })?;
+        fit_request_with_context(
+            profile,
+            bundle,
+            |candidate| render(candidate, None).len() as u64,
+            Some(frozen.family_id),
+        )?;
     }
     Ok(render(bundle, provenance))
 }
@@ -799,7 +965,13 @@ fn restore_reference(prompt: &mut [Message], location: MediaLocation, reference:
     }
 }
 
-fn breaks_counts(profile: &MediaProfile, bundle: &PreparedBundle) -> bool {
+/// The first count-side rule the bundle breaks: a per-kind count, then the pixel-side limit.
+/// Returns the rule with the count-side number behind it: the exceeded maximum count, or the
+/// dimension limit's item threshold. `None` when the bundle breaks neither.
+fn broken_count_rule(
+    profile: &MediaProfile,
+    bundle: &PreparedBundle,
+) -> Option<(FitRule, Option<u32>)> {
     let mut counts = [0u32; 4];
     for media in &bundle.media {
         let index = match media.reference.kind {
@@ -809,23 +981,34 @@ fn breaks_counts(profile: &MediaProfile, bundle: &PreparedBundle) -> bool {
             MediaKind::Video => 3,
         };
         counts[index] += 1;
-        if profile
-            .kind(media.reference.kind)
-            .max_count
-            .is_some_and(|max| counts[index] > max)
-        {
-            return true;
+        if let Some(max) = profile.kind(media.reference.kind).max_count {
+            if counts[index] > max {
+                return Some((FitRule::Count, Some(max)));
+            }
         }
     }
-    profile
-        .max_image_side(counts[0], counts[1])
-        .is_some_and(|max| {
-            bundle.media.iter().any(|media| {
-                media.reference.kind == MediaKind::Image
-                    && (media.reference.width.unwrap_or(0) > max
-                        || media.reference.height.unwrap_or(0) > max)
-            })
+    let binding = profile
+        .dimension_limits
+        .iter()
+        .filter(|limit| {
+            let counted = if limit.counts_documents {
+                counts[0].saturating_add(counts[1])
+            } else {
+                counts[0]
+            };
+            counted > limit.above_count
         })
+        .min_by_key(|limit| limit.max_side_px);
+    let limit = binding?;
+    bundle
+        .media
+        .iter()
+        .any(|media| {
+            media.reference.kind == MediaKind::Image
+                && (media.reference.width.unwrap_or(0) > limit.max_side_px
+                    || media.reference.height.unwrap_or(0) > limit.max_side_px)
+        })
+        .then_some((FitRule::PixelSide, Some(limit.above_count)))
 }
 
 fn references(prompt: &[Message]) -> Vec<(MediaLocation, &MediaRef, bool)> {

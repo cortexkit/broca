@@ -957,3 +957,240 @@ fn request_fitting_drops_a_view_image_beside_a_protected_capture() {
         "the view's image is marked"
     );
 }
+
+/// The send-time fit logs one INFO line when it marks items, and stays silent when the
+/// request fits. Field values below are the exact log contract: only counts, byte sizes and
+/// the limits that bound them, never content or session text.
+#[test]
+fn send_time_fit_logs_one_line_on_removal_and_none_when_fitting() {
+    use broca_test_support::LogCapture;
+
+    let fixture = Fixture::new();
+    let session = fixture.session(
+        History::default()
+            .start(&[fixture.person()])
+            .step(1)
+            .step(2),
+    );
+    let mut prompt = vec![fixture.person()];
+    broca_protocol::content::stamp_ordinals(&mut prompt);
+    let profile = profile();
+    let mut aging = MediaAging::default();
+    let (bundle, _) = planned(&session, &profile, &prompt, &mut aging);
+    assert_eq!(bundle.media.len(), 1);
+    let fitting = bytes(&bundle).len() as u64;
+
+    // A fitting request logs nothing.
+    let capture = LogCapture::new();
+    capture.in_scope(|| {
+        let mut fitting_bundle = bundle.clone();
+        fit_request(&profile, &mut fitting_bundle, |bundle| {
+            bytes(bundle).len() as u64
+        })
+        .unwrap();
+    });
+    assert!(
+        capture
+            .events()
+            .iter()
+            .all(|event| event.target != "provider.media.fit"),
+        "a fitting request stays silent"
+    );
+
+    // Dropping the only image over a tight cap logs one INFO line with the byte rule first.
+    let mut limited = profile.clone();
+    limited.request_cap_bytes = fitting - 1;
+    let count_limit = profile
+        .image
+        .max_count
+        .expect("the test profile caps the image count");
+    let capture = LogCapture::new();
+    let mut marked = bundle.clone();
+    capture.in_scope(|| {
+        fit_request(&limited, &mut marked, |bundle| bytes(bundle).len() as u64).unwrap();
+    });
+    assert_eq!(marked.media.len(), 0);
+    let events: Vec<_> = capture
+        .events()
+        .into_iter()
+        .filter(|event| event.target == "provider.media.fit")
+        .collect();
+    assert_eq!(events.len(), 1, "one line per fit that marks items");
+    let event = &events[0];
+    assert_eq!(event.level, tracing::Level::INFO);
+    assert_eq!(
+        event.message(),
+        "send-time media fit marked request media over its limits"
+    );
+    let fields = &event.fields;
+    assert_eq!(fields.get("rule").map(String::as_str), Some("bytes"));
+    assert_eq!(fields.get("marked").map(String::as_str), Some("1"));
+    assert_eq!(fields.get("media_before").map(String::as_str), Some("1"));
+    assert_eq!(fields.get("media_after").map(String::as_str), Some("0"));
+    assert_eq!(
+        fields.get("bytes_before").map(String::as_str),
+        Some(fitting.to_string()).as_deref()
+    );
+    assert!(
+        fields
+            .get("bytes_after")
+            .is_some_and(|after| after.parse::<u64>().unwrap() < fitting),
+        "the fit shrinks the request: {fields:?}"
+    );
+    assert_eq!(
+        fields.get("cap").map(String::as_str),
+        Some((fitting - 1).to_string()).as_deref()
+    );
+    assert_eq!(
+        fields.get("count_limit").map(String::as_str),
+        Some(count_limit.to_string()).as_deref()
+    );
+    assert!(
+        !fields.contains_key("family"),
+        "a direct fit names no wire family: {fields:?}"
+    );
+}
+
+/// A fit broken first by a per-kind count names the count rule and the exceeded maximum.
+#[test]
+fn send_time_fit_names_the_first_broken_count_rule_and_its_limit() {
+    use broca_test_support::LogCapture;
+
+    let fixture = Fixture::new();
+    let input = vec![fixture.person(), fixture.person()];
+    let session = fixture.session(History::default().start(&input).step(1).step(2));
+    let mut prompt = input;
+    broca_protocol::content::stamp_ordinals(&mut prompt);
+    let profile = profile();
+    let mut aging = MediaAging::default();
+    let (bundle, _) = planned(&session, &profile, &prompt, &mut aging);
+    assert_eq!(bundle.media.len(), 2);
+    let mut limited = profile.clone();
+    limited.image.max_count = Some(1);
+    let capture = LogCapture::new();
+    let mut marked = bundle.clone();
+    capture.in_scope(|| {
+        fit_request(&limited, &mut marked, |_| 0).unwrap();
+    });
+    assert_eq!(marked.media.len(), 1);
+    let events: Vec<_> = capture
+        .events()
+        .into_iter()
+        .filter(|event| event.target == "provider.media.fit")
+        .collect();
+    assert_eq!(events.len(), 1);
+    let fields = &events[0].fields;
+    assert_eq!(fields.get("rule").map(String::as_str), Some("count"));
+    assert_eq!(fields.get("marked").map(String::as_str), Some("1"));
+    assert_eq!(fields.get("media_before").map(String::as_str), Some("2"));
+    assert_eq!(fields.get("media_after").map(String::as_str), Some("1"));
+    assert_eq!(
+        fields.get("count_limit").map(String::as_str),
+        Some("1"),
+        "the exceeded image maximum: {fields:?}"
+    );
+}
+
+/// A fit broken first by an image side limit names the pixel-side rule and the dimension
+/// limit's item threshold. The prepare path knows no wire family, so the line omits it.
+#[test]
+fn send_time_fit_names_the_broken_pixel_side_rule_and_its_threshold() {
+    use broca_test_support::LogCapture;
+
+    let fixture = Fixture::new();
+    let tools: Vec<_> = (0..2)
+        .map(|n| fixture.tool(&format!("screen{n}")))
+        .collect();
+    let mut history = History::default();
+    history.start(&[]).step(1);
+    for tool in &tools {
+        history.tool(tool);
+    }
+    let session = fixture.session(&mut history);
+    let mut profile = profile();
+    profile.dimension_limits = vec![DimensionLimit {
+        above_count: 0,
+        max_side_px: 0,
+        counts_documents: false,
+    }];
+    let encoded = STANDARD.encode(&fixture.bytes).len() as u64;
+    let capture = LogCapture::new();
+    let (bundle, _) =
+        capture.in_scope(|| planned(&session, &profile, &tools, &mut MediaAging::default()));
+    assert!(bundle.media.is_empty());
+    let events: Vec<_> = capture
+        .events()
+        .into_iter()
+        .filter(|event| event.target == "provider.media.fit")
+        .collect();
+    assert_eq!(events.len(), 1);
+    let fields = &events[0].fields;
+    assert_eq!(fields.get("rule").map(String::as_str), Some("pixel_side"));
+    assert_eq!(fields.get("marked").map(String::as_str), Some("2"));
+    assert_eq!(fields.get("media_before").map(String::as_str), Some("2"));
+    assert_eq!(fields.get("media_after").map(String::as_str), Some("0"));
+    assert_eq!(
+        fields.get("bytes_before").map(String::as_str),
+        Some((encoded * 2).to_string()).as_deref()
+    );
+    assert_eq!(fields.get("bytes_after").map(String::as_str), Some("0"));
+    assert_eq!(
+        fields.get("count_limit").map(String::as_str),
+        Some("0"),
+        "the binding dimension limit's item threshold: {fields:?}"
+    );
+    assert!(
+        !fields.contains_key("family"),
+        "the prepare path names no wire family: {fields:?}"
+    );
+}
+
+/// The render path knows the wire family, so its fit line names it.
+#[test]
+fn send_time_fit_names_the_wire_family_on_the_render_path() {
+    use broca_test_support::LogCapture;
+
+    use crate::families::{frozen_config_for_family, AnthropicMessages};
+
+    let fixture = Fixture::new();
+    let session = fixture.session(
+        History::default()
+            .start(&[fixture.person()])
+            .step(1)
+            .step(2),
+    );
+    let mut prompt = vec![fixture.person()];
+    broca_protocol::content::stamp_ordinals(&mut prompt);
+    let profile = profile();
+    let (mut bundle, _) = planned(&session, &profile, &prompt, &mut MediaAging::default());
+    assert_eq!(bundle.media.len(), 1);
+    let mut limited = profile;
+    limited.image.max_count = Some(0);
+    let mut frozen = frozen_config_for_family(WireFamilyId::AnthropicMessages, "model");
+    frozen.media = Some(limited);
+    let opts = broca_protocol::CallOptions::new(prompt.clone());
+    let capture = LogCapture::new();
+    capture.in_scope(|| {
+        render_prepared(
+            &AnthropicMessages,
+            &frozen,
+            &opts,
+            Some(&mut bundle),
+            &|prompt| prompt.to_vec(),
+        )
+        .unwrap();
+    });
+    assert!(bundle.media.is_empty());
+    let events: Vec<_> = capture
+        .events()
+        .into_iter()
+        .filter(|event| event.target == "provider.media.fit")
+        .collect();
+    assert_eq!(events.len(), 1);
+    let fields = &events[0].fields;
+    assert_eq!(fields.get("rule").map(String::as_str), Some("count"));
+    assert_eq!(
+        fields.get("family").map(String::as_str),
+        Some("anthropic_messages")
+    );
+}
