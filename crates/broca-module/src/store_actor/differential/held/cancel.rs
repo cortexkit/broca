@@ -16,6 +16,7 @@ cipher_tests!(
     a_parked_held_run_cancels_alike,
     other_parked_pauses_cancel_alike,
     a_parked_cancel_request_survives_restart,
+    a_cancel_sealed_between_the_withdrawal_sweeps_reads_is_still_withdrawn,
     a_boundary_cancel_before_a_held_call_closes_it_and_leaves_the_session_usable,
     withdrawal_recovery_reads_an_encrypted_session_once_the_key_loads
 );
@@ -387,6 +388,128 @@ async fn a_parked_cancel_request_survives_restart(cipher: Cipher) {
         assert!(source.registry.stop_and_seal().await);
         assert!(recovered.registry.stop_and_seal().await);
     }
+}
+
+/// The seal's own withdrawal, held back until the test lets it go, to model it being scheduled
+/// after a recovery sweep that reads the same session.
+struct LateLiveWithdrawal {
+    inner: Arc<HeldWithdrawals>,
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+#[async_trait]
+impl crate::held_slots::HeldWithdrawal for LateLiveWithdrawal {
+    async fn withdraw(
+        &self,
+        reply: &broca_core::tool_plane::ProviderHeldReply,
+    ) -> Result<(), String> {
+        self.entered.notify_one();
+        self.release.notified().await;
+        crate::held_slots::HeldWithdrawal::withdraw(self.inner.as_ref(), reply).await
+    }
+}
+
+/// A kill after a cancel request is durable but before its seal leaves the seal to the next
+/// start, where the resumed run writes it while the boot withdrawal sweep may be reading the same
+/// session. A seal that lands between the sweep's two reads of the session (whether each call
+/// was cancelled, and which watches are settled) must still be withdrawn: the sweep may not
+/// retire the watch of a call it read as not cancelled while a later read shows its run ended.
+async fn a_cancel_sealed_between_the_withdrawal_sweeps_reads_is_still_withdrawn(cipher: Cipher) {
+    use broca_session_store::backend::{LocalBackend, SessionAddr};
+    use broca_session_store::record::{CancelPoint, CancelRequest};
+
+    let source = Side::new(
+        true,
+        cipher,
+        vec![super::super::super::tests::read_step("m1")],
+    )
+    .await;
+    source.send().await;
+    source.idle().await;
+    let key = source.status().await["held_calls"][0]["call_key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // The process that took the cancel request died before sealing: the next start finds the
+    // request durable and the run still parked on its held call.
+    let recovered = source.restarted().await;
+    let runtime = recovered.registry.store_runtime().unwrap();
+    let class = runtime.class_of(&recovered.key).unwrap().unwrap();
+    let mut session = Session::load(
+        LocalBackend::new(class.store_root(&recovered.dir)),
+        SessionAddr(broca_core::session_addr(&recovered.key)),
+        &crate::store_open::triple(&recovered.key),
+        runtime.deployment(),
+    )
+    .await
+    .unwrap();
+    Writer::append(
+        &mut session,
+        &[Record::CancelRequest(CancelRequest {
+            run_id: "r1".into(),
+            at: CancelPoint::Now,
+        })],
+        true,
+    )
+    .await
+    .unwrap();
+    drop(session);
+    let db = Arc::new(LateResultsStore::open(&recovered.dir.join("late-results.db")).unwrap());
+    db.register_calls(&[LateResultRegistration {
+        lineage: key.rsplit_once(':').unwrap().0.into(),
+        call_key: key.clone(),
+        module: "tools".into(),
+        bind: recovered.key.clone(),
+        scope: None,
+        routed: false,
+    }])
+    .unwrap();
+    let transport = Arc::new(Withdrawals::default());
+    let withdrawals = HeldWithdrawals::new(db.clone(), transport.clone());
+    withdrawals.bind_stopping_signal(CancellationToken::new());
+    withdrawals.with_store_runtime(runtime.clone());
+    let live = Arc::new(LateLiveWithdrawal {
+        inner: withdrawals.clone(),
+        entered: Arc::default(),
+        release: Arc::default(),
+    });
+    recovered.executor.slots.with_withdrawals(live.clone());
+    let (reached, resume) = withdrawals.pause_sweep_between_reads();
+    let sweep = tokio::spawn({
+        let withdrawals = withdrawals.clone();
+        async move { withdrawals.recover().await }
+    });
+    // The sweep has read the session once, before anything opened it, so the run isn't sealed.
+    reached.notified().await;
+    // Opening the session resumes the run to its cancel; its live withdrawal waits behind the
+    // seal, which is durable once the withdrawal is asked for.
+    recovered
+        .registry
+        .route_status(&recovered.key)
+        .await
+        .unwrap();
+    live.entered.notified().await;
+    resume.notify_one();
+    sweep.await.unwrap().unwrap();
+    live.release.notify_one();
+    cancelled(&recovered).await;
+    assert_eq!(
+        terminal(&recovered).await.1,
+        [json!({"outcome": "interrupted", "reason": "provider_held_cancelled"})]
+    );
+    assert_eq!(
+        transport.0.lock().unwrap().as_slice(),
+        [(key.clone(), false)],
+        "{}",
+        withdrawals.health()
+    );
+    assert_eq!(
+        db.withdrawal_state("tools", &key).unwrap(),
+        Some(("done".into(), 1))
+    );
+    assert!(source.registry.stop_and_seal().await);
+    assert!(recovered.registry.stop_and_seal().await);
 }
 
 /// A caller's step-boundary cancel that lands while the model step is in flight, whose answer

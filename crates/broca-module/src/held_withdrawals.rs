@@ -52,6 +52,9 @@ pub struct HeldWithdrawals {
     sweep: Mutex<SweepProgress>,
     store_runtime: std::sync::OnceLock<std::sync::Weak<crate::store_open::StoreRuntime>>,
     cancellation_memo: store::CancellationMemo,
+    /// Where a sweep waits between its two reads of a session, for tests that land a write there.
+    #[cfg(test)]
+    between_reads: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
 }
 
 /// What one recovery sweep did, for its closing log line, and the last failure it met.
@@ -82,7 +85,29 @@ impl HeldWithdrawals {
             sweep: Mutex::default(),
             store_runtime: std::sync::OnceLock::new(),
             cancellation_memo: store::CancellationMemo::default(),
+            #[cfg(test)]
+            between_reads: Mutex::default(),
         })
+    }
+
+    /// Makes each later sweep stop between its two reads of a session: it notifies the first
+    /// returned `Notify` there, and goes on once the second is notified.
+    #[cfg(test)]
+    pub(crate) fn pause_sweep_between_reads(
+        &self,
+    ) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let pause = (Arc::default(), Arc::default());
+        *self.between_reads.lock().expect("sweep pause") = Some(pause.clone());
+        pause
+    }
+
+    #[cfg(test)]
+    async fn between_reads(&self) {
+        let pause = self.between_reads.lock().expect("sweep pause").clone();
+        if let Some((reached, resume)) = pause {
+            reached.notify_one();
+            resume.notified().await;
+        }
     }
 
     /// Read cancellation evidence from the session's own storage before withdrawing its call.
@@ -249,6 +274,21 @@ impl HeldWithdrawals {
             self.settle_deleted(&bind, &rows, tally);
         } else if let (Some(true), Some(runtime)) = (held, runtime) {
             tally.sessions_read += 1;
+            let keys: Vec<String> = rows
+                .iter()
+                .map(|(call, _, _)| call.call_key.clone())
+                .collect();
+            // Every registered call gets a watch, and a call answered without a hold, or whose
+            // run ended, never needs one; retiring those keeps the outbox from growing with every
+            // call. Which watches are settled is read before whether each call was cancelled, so
+            // the second read sees at least what the first saw. A run's end is its last record,
+            // written with or after its held calls' terminals, so a call the first read finds
+            // settled by its run's end is read with its final cancellation below. Read the other
+            // way round, a cancel sealed between the two reads looked not cancelled and then
+            // settled, and its watch was retired with no withdrawal ever sent.
+            let settled = crate::late_results_puller::settled_watches(&runtime, &bind, &keys).await;
+            #[cfg(test)]
+            self.between_reads().await;
             // Whether each call was cancelled while held, from one read of the session's ledger
             // back to the oldest of their intents, rather than one read per call.
             let calls: Vec<_> = rows.iter().map(|(call, _, _)| call.clone()).collect();
@@ -262,6 +302,14 @@ impl HeldWithdrawals {
                         None
                     }
                 };
+            // A call whose withdrawal is owed keeps its watch, whatever the drive below managed:
+            // a drive already under way for it elsewhere records its attempt on that watch.
+            let owed: HashSet<String> = identities
+                .iter()
+                .flatten()
+                .filter(|(_, identity)| matches!(identity, Ok(Some(_))))
+                .map(|(key, _)| key.clone())
+                .collect();
             for (call, state, attempts) in &rows {
                 let attempts = if state == "failed" {
                     None
@@ -285,25 +333,19 @@ impl HeldWithdrawals {
                     }
                 }
             }
-            // Every registered call gets a watch, and a call answered without a hold, or whose
-            // run ended, never needs one. Retiring those here keeps the outbox from growing with
-            // every call. A watch a withdrawal above already attempted stays. A call answered
-            // inline gives up its registration too; a held one keeps it for intake, since its
-            // provider may still send the result.
-            let keys: Vec<String> = rows
-                .iter()
-                .map(|(call, _, _)| call.call_key.clone())
-                .collect();
-            if let Some(settled) =
-                crate::late_results_puller::settled_watches(&runtime, &bind, &keys).await
-            {
+            // A watch a withdrawal above already attempted stays. A call answered inline gives up
+            // its registration too; a held one keeps it for intake, since its provider may still
+            // send the result.
+            if let Some(settled) = settled {
                 let module = |key: &str| {
                     rows.iter()
                         .find(|(call, _, _)| call.call_key == key)
                         .map(|(call, _, _)| (call.module.clone(), key.to_owned()))
                 };
-                let (inline, held): (Vec<_>, Vec<_>) =
-                    settled.into_iter().partition(|watch| watch.inline);
+                let (inline, held): (Vec<_>, Vec<_>) = settled
+                    .into_iter()
+                    .filter(|watch| !owed.contains(&watch.call_key))
+                    .partition(|watch| watch.inline);
                 let inline: Vec<_> = inline.iter().filter_map(|w| module(&w.call_key)).collect();
                 let held: Vec<_> = held.iter().filter_map(|w| module(&w.call_key)).collect();
                 match self
@@ -412,6 +454,14 @@ impl HeldWithdrawals {
             .ok_or("held withdrawal stop signal is not installed")?;
         if stopping.is_cancelled() {
             return Ok(0);
+        }
+        // A given answer that sends nothing settles here, before the call is claimed. A sweep
+        // may have read the call before its cancel was sealed; holding the claim on that answer
+        // would turn away the seal's own withdrawal, which finds the call claimed and leaves it.
+        match &known {
+            Some(Ok(None)) => return Ok(0),
+            Some(Err(error)) => return Err(error.clone()),
+            Some(Ok(Some(_))) | None => {}
         }
         let key = (call.module.clone(), call.call_key.clone());
         if self
