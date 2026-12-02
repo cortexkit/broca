@@ -550,6 +550,10 @@ pub fn manifest_configured(module_id: &str, consumer_routes: &ConsumerRoutes) ->
         module_id.to_string(),
         env!("CARGO_PKG_VERSION").to_string(),
     )
+    // The fleet (ck setup, ck doctor, ck health, desktop and phone) lists this module
+    // under its declared display name; the approved name is "Model Runner".
+    .display_name(Some("Model Runner".into()))
+    .expect("broca's display name is trimmed plain text within bounds")
     .trust_tier(Some(TrustTier::FirstParty))
     .bindings(Some(Bindings {
         // broca owns the per-session log + materialized store (its own schema).
@@ -893,6 +897,7 @@ mod provenance_tests {
                 "bindings",
                 "capabilities",
                 "consumes",
+                "display_name",
                 "events",
                 "flow_operations",
                 "module_id",
@@ -926,6 +931,7 @@ mod provenance_tests {
         // the same release, and a field silently dropped in that edit would have been
         // indistinguishable from one nobody considered. That is the whole reason it exists.
         assert_eq!(obj["module_id"], "broca");
+        assert_eq!(obj["display_name"], "Model Runner");
         assert_eq!(obj["trust_tier"], "first_party");
         assert_eq!(
             obj["consumes"],
@@ -935,6 +941,20 @@ mod provenance_tests {
             ]),
             "the default configuration consumes the default tool module, the catalog and the vault"
         );
+    }
+
+    /// The fleet lists this module under its declared display name, falling back to
+    /// the module id only when the name is absent. The approved name is fixed text,
+    /// so the manifest states it literally rather than deriving it from the id.
+    #[test]
+    fn the_manifest_declares_model_runner_as_its_display_name() {
+        let declared = manifest("broca").display_name;
+        assert_eq!(declared.as_deref(), Some("Model Runner"));
+        let encoded = serde_json::to_value(manifest("broca")).expect("manifest serialises");
+        assert_eq!(encoded["display_name"], "Model Runner");
+        let hello = serde_json::json!({ "manifest": encoded });
+        subc_protocol::manifest::validate_hello_display_name(&hello)
+            .expect("the daemon accepts the declared display name");
     }
 
     /// broca publishes its run events and its compaction advance notices
