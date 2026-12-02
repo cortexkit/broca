@@ -59,6 +59,7 @@ pub const FUSIFORM_FACT_PREFIXES: &[&str] = &[
     "existence",
     "model.kind",
     "model.name",
+    MODEL_CANONICAL_ID_FACT,
     "provider.",
     "limit.context",
     "limit.output",
@@ -70,6 +71,7 @@ pub const FUSIFORM_FACT_PREFIXES: &[&str] = &[
     "capability.input_modalities",
     "capability.mid_conversation_system",
     "capability.effort_change_cache",
+    PRESERVED_REASONING_FACT,
     "capability.reasoning",
     "capability.reasoning_options",
     "capability.server_side_fallback",
@@ -104,6 +106,8 @@ pub(crate) const MID_CONVERSATION_SYSTEM_FACT: &str = "capability.mid_conversati
 /// The catalog fact saying a change of the model's reasoning effort between requests keeps the
 /// provider's cached prefix, when sent in the provider's cache-keeping form (llm-runner §9.3.6).
 pub(crate) const EFFORT_CHANGE_CACHE_FACT: &str = "capability.effort_change_cache";
+const PRESERVED_REASONING_FACT: &str = "capability.preserved_reasoning";
+const MODEL_CANONICAL_ID_FACT: &str = "model.canonical_id";
 
 /// The successful `catalog.get` response persisted as the last-known-good document.
 ///
@@ -239,6 +243,9 @@ struct ServingModel {
     /// `capability.effort_change_cache`: whether an effort change keeps the cached prefix. Absent,
     /// null or not a boolean reads as `None`, which the run counts as `false` (it rides).
     effort_change_cache: Option<bool>,
+    /// An absent or unreadable vendor fact is unknown, not false.
+    preserved_reasoning: Option<bool>,
+    canonical_id: Option<String>,
     /// Upstream mode names (`fast`, `priority`, ...) for which fusiform serves BOTH a priced
     /// input and a priced output rate, sorted. A mode missing either side is unpriced and is
     /// not listed; see `priced_modes_fact`.
@@ -275,6 +282,8 @@ impl Default for ServingModel {
             server_side_fallback: None,
             mid_conversation_system: None,
             effort_change_cache: None,
+            preserved_reasoning: None,
+            canonical_id: None,
             priced_modes: Vec::new(),
             mode_wire_ids: BTreeMap::new(),
             wire_family: None,
@@ -318,6 +327,8 @@ impl ServingModel {
             server_side_fallback: model.server_side_fallback,
             mid_conversation_system: model.mid_conversation_system,
             effort_change_cache: model.effort_change_cache,
+            preserved_reasoning: None,
+            canonical_id: None,
             // The legacy snapshot path carries no fusiform mode rates, so it offers no tier
             // that needs one.
             priced_modes: Vec::new(),
@@ -741,6 +752,35 @@ impl CatalogSnapshot {
             .catalog
             .provider_and_model(provider_id, model_id)
             .is_some_and(|(_, model)| model.effort_change_cache == Some(true))
+    }
+
+    /// The catalog's `capability.preserved_reasoning` for this route: the served model's own
+    /// value, or else the value of the model its `canonical_id` names, but only when the route
+    /// renders that model's vendor's own wire family (Anthropic Messages for an `anthropic/`
+    /// model, OpenAI Responses or ChatGPT Responses for an `openai/` one). A reseller that
+    /// renders another family may treat earlier reasoning differently, so it stays unknown.
+    pub(crate) fn preserved_reasoning(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+        family: WireFamilyId,
+    ) -> Option<bool> {
+        let (_, model) = self.0.catalog.provider_and_model(provider_id, model_id)?;
+        model.preserved_reasoning.or_else(|| {
+            let (vendor, canonical_model) = model.canonical_id.as_deref()?.split_once('/')?;
+            match (vendor, family) {
+                ("anthropic", WireFamilyId::AnthropicMessages)
+                | (
+                    "openai",
+                    WireFamilyId::OpenAiResponses | WireFamilyId::OpenAiResponsesChatgpt,
+                ) => {
+                    let (_, canonical) =
+                        self.0.catalog.provider_and_model(vendor, canonical_model)?;
+                    canonical.preserved_reasoning
+                }
+                _ => None,
+            }
+        })
     }
 
     /// Whether this model's route takes a system-role turn in the middle of the conversation,
@@ -1576,6 +1616,11 @@ fn serving_model_from_facts(
             .get(MID_CONVERSATION_SYSTEM_FACT)
             .and_then(Value::as_bool),
         effort_change_cache: facts.get(EFFORT_CHANGE_CACHE_FACT).and_then(Value::as_bool),
+        preserved_reasoning: facts.get(PRESERVED_REASONING_FACT).and_then(Value::as_bool),
+        canonical_id: facts
+            .get(MODEL_CANONICAL_ID_FACT)
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         priced_modes: priced_modes_fact(identity, facts)?,
         mode_wire_ids: mode_wire_ids_fact(identity, facts),
         wire_family: None,

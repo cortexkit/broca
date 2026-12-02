@@ -1,6 +1,25 @@
 use super::*;
 use std::fs;
 
+#[test]
+fn preserved_reasoning_decodes_the_served_vendor_facts() {
+    let fixture: Value =
+        serde_json::from_str(include_str!("../../tests/fixtures/served-payloads.json")).unwrap();
+    for (spelling, identity, expected) in [
+        ("true", "anthropic/claude-opus-5-5", Some(true)),
+        ("false", "anthropic/claude-opus-5", Some(false)),
+        ("absent", "google/gemini-4-carbon", None),
+    ] {
+        let case = format!("catalog.get — preserved reasoning {spelling} {identity}");
+        let facts = serde_json::from_value(fixture[&case]["response"]["models"][identity].clone())
+            .unwrap_or_else(|error| panic!("{case}: {error}"));
+        let model = serving_model_from_facts(identity, &facts).unwrap();
+        assert_eq!(model.preserved_reasoning, expected, "{identity}");
+    }
+    assert!(FUSIFORM_FACT_PREFIXES.contains(&"capability.preserved_reasoning"));
+    assert!(FUSIFORM_FACT_PREFIXES.contains(&"model.canonical_id"));
+}
+
 thread_local! {
     pub(super) static AFTER_REFRESH_SNAPSHOT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };

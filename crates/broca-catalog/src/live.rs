@@ -1196,14 +1196,9 @@ fn resolve_provider_inner(
     let catalog_model_id = canonical_model.as_deref().unwrap_or(model_id);
     refuse_non_chat_model(&catalog, provider_id, catalog_model_id)?;
 
-    // Mode 2b: an AUTH METHOD selected a wire family that OVERRIDES the catalog provider's
-    // (Google Antigravity → google-codeassist, OpenAI ChatGPT → openai-responses-chatgpt).
-    // The override family brings its OWN endpoint, auth kind, and quirks — the catalog's
-    // family/base_url/auth for this provider don't apply — so build from the override
-    // family's defaults, keeping only the wire model id. `family_for_method` (in the
-    // executor) is the single authority that produces `family_override`; this just renders
-    // the family it names, so a mismatched (family, credential) pair is impossible by
-    // construction (the run-start consistency guard remains as defense-in-depth).
+    // An auth method can select a different wire family, such as ChatGPT Responses or Google
+    // Code Assist. The override takes its endpoint, auth kind and quirks from that family, not
+    // from the catalog provider.
     if let Some(family) = opts.family_override {
         // Code Assist tier aliases are not backend model ids. Resolve them only at this
         // boundary: run metadata keeps the canonical id, while the frozen render config carries
@@ -1234,6 +1229,8 @@ fn resolve_provider_inner(
             .into());
         }
         let mut frozen = frozen_config_for_family(family, &wire_model_id);
+        frozen.preserved_reasoning =
+            catalog.preserved_reasoning(provider_id, catalog_model_id, family);
         frozen.repetition_after_input = true;
         // Except on ChatGPT, use the catalog limit even with an endpoint override. An unlisted
         // tier alias gets the fallback rather than a guess about its base model's capacity.
@@ -1456,6 +1453,7 @@ fn resolve_provider_inner(
         renderer_version_for(family),
     )
     .map_err(|error| error.to_string())?;
+    frozen.preserved_reasoning = catalog.preserved_reasoning(provider_id, model_id, family);
     if let Some(base_url) = catalog_base_url {
         frozen.base_url = Some(catalog_override_base_url(base_url, family));
     }
@@ -1844,6 +1842,7 @@ fn freeze_refusal_fallback(
         source.renderer_version,
     )
     .map_err(|error| error.to_string())?;
+    fallback.preserved_reasoning = catalog.preserved_reasoning(provider_id, fallback_model, family);
     apply_auth_method_quirks(provider_id, auth_method, &mut fallback);
     if fallback.system_prompt != source.system_prompt {
         return Err("the fallback model's system-prompt policy differs from the episode's".into());
@@ -2591,6 +2590,10 @@ fn chatgpt_account_id(token: &str) -> Option<String> {
 #[cfg(test)]
 #[path = "live_gateway_tests.rs"]
 mod gateway_tests;
+
+#[cfg(test)]
+#[path = "preserved_reasoning_tests.rs"]
+mod preserved_reasoning_tests;
 
 #[cfg(test)]
 mod tests {

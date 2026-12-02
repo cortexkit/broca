@@ -3,11 +3,11 @@
 These are offline catalog test inputs, not credentials or captured user traffic.
 `served-payloads.json` is Fusiform's synthetic served-response golden, copied
 byte-for-byte from `cortexkit/fusiform` at commit
-`119258da721c5fac0e197d38f318e62100f8598e` (protocol 0.49.0), path
+`851e5a93b30230c7836df2eb91fe4b988a29e142`, path
 `crates/fusiform-module/fixtures/served-payloads.json`.
 
 Its SHA-256 is
-`ff2adc9493b0a390875b002197bec14218aa7c00789a0505e866940d61562ac2`.
+`845d8d3119301ddfa6fac28a680ddc8443bb1a0d9daf8c851016ae5d74126153`.
 The fixture was checked for credentials, private keys, bearer tokens and private
 filesystem paths before vendoring; it contains only synthetic catalog examples
 and public provider/source metadata.
@@ -15,17 +15,18 @@ and public provider/source metadata.
 To refresh just the exact served golden from a local Fusiform checkout:
 
 ```sh
-git -C "$FUSIFORM_CHECKOUT" show 119258da721c5fac0e197d38f318e62100f8598e:crates/fusiform-module/fixtures/served-payloads.json > crates/broca-catalog/tests/fixtures/served-payloads.json
+git -C "$FUSIFORM_CHECKOUT" show 851e5a93b30230c7836df2eb91fe4b988a29e142:crates/fusiform-module/fixtures/served-payloads.json > crates/broca-catalog/tests/fixtures/served-payloads.json
 ```
 
 ## Bulk rule coverage
 
-The served golden has only 70 model-row occurrences, of which 27 publish a
+The served golden has 142 model-row occurrences, of which 50 publish a
 family. It cannot provide broad package-table coverage. `wire-family-rows.jsonl`
 is a compact projection of the **public models.dev seed**, not a live store or
 private traffic. It contains 8,936 seed rows plus 64 distinct auth-plane/alias
-routes from the same pinned Fusiform commit. The script preserves model ids,
-provider ids, package and shape, and joins them against Fusiform's own curated
+routes from Fusiform commit `119258da721c5fac0e197d38f318e62100f8598e`
+(protocol 0.49.0). The script preserves model ids, provider ids, package and
+shape, and joins them against Fusiform's own curated
 `data/wire-families.json`; it never consults Broca's table to produce expectations.
 Model-level npm overrides provider npm; shape has no provider fallback.
 
@@ -43,8 +44,9 @@ Producer implementation references, all at the pinned commit:
 - `crates/fusiform-module/src/route.rs:1791-1793,2392-2401,5737-5739`: auth-plane,
   plain-row and alias family facts respectively.
 
-`wire-family-rows.meta.json` records every source path and SHA-256, the pinned
-commit, row/token counts and both output hashes. The bulk extract SHA-256 is
+`wire-family-rows.meta.json` records every source path and SHA-256, the separate
+bulk and served commit pins, row/token counts and both output hashes. The bulk
+extract SHA-256 is
 `7350e9ab518d73dd94d2942679258cbdbd83026bb3deb7ddebd91a2f9f0e6506`.
 To regenerate **both** fixtures and their provenance, from the Broca root:
 
@@ -54,7 +56,7 @@ python3 crates/broca-catalog/tests/fixtures/refresh-wire-families.py "$FUSIFORM_
 
 Add `--check` to compare the committed bytes against a fresh projection of the
 pinned Git objects without writing anything. The script reads only the named
-commit, regardless of the sibling checkout's current branch or working tree.
+commits, regardless of the sibling checkout's current branch or working tree.
 
 ## Comparison and interpretation
 
@@ -86,20 +88,9 @@ completions 6,717, ChatGPT responses 52, generate content 56, Code Assist 5,
 Bedrock Converse 186. Its remaining 1,353 rows have no family on either side;
 it has no one-sided rows.
 
-The served fixture compares 24 rows: messages 6, responses 4, chat completions
-10 and ChatGPT responses 4. Its three family-bearing alias occurrences have no
-selected auth plane and no npm, so they are reported as Fusiform-only:
-`google/antigravity-claude-sonnet-5-5` once and
-`google/antigravity-gemini-3.8-flash` twice. Bulk coverage selects the Antigravity
-plane explicitly and compares all five published aliases. The served fixture
-also reports 11 Broca-only occurrences (unverified on Fusiform's side):
-
-- `anthropic/claude-sonnet-4-5`: the historical corrected-interval example.
-- `openai/gpt-5.6-luna`: six prefix-filtered ChatGPT examples (bulk and named,
-  each with cache-write, capabilities or rates only).
-- `openai/gpt-image-1`: three prefix-filtered ChatGPT bulk examples (cache-write,
-  capabilities and rates).
-- `opencode-go/deepseek-v4-flash`: the withheld-endpoint bulk quota example.
+The served fixture also contains the vendor's explicit `true` and `false`
+preserved-reasoning facts and a Google row where the fact is absent. The
+catalog reader tests the three cases separately from wire-family agreement.
 
 The fixtures contain no credentials, private keys, bearer tokens or private
 filesystem paths. The extract intentionally drops upstream environment-variable

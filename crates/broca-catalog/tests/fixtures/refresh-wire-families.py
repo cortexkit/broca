@@ -10,6 +10,7 @@ import subprocess
 
 
 COMMIT = "119258da721c5fac0e197d38f318e62100f8598e"
+SERVED_COMMIT = "851e5a93b30230c7836df2eb91fe4b988a29e142"
 MODULE = "crates/fusiform-module/"
 HERE = Path(__file__).resolve().parent
 
@@ -21,9 +22,9 @@ def main():
     args = parser.parse_args()
     sources = {}
 
-    def source(path):
+    def source(path, commit=COMMIT):
         content = subprocess.check_output(
-            ["git", "-C", str(args.fusiform_checkout), "show", f"{COMMIT}:{path}"]
+            ["git", "-C", str(args.fusiform_checkout), "show", f"{commit}:{path}"]
         )
         sources[path] = sha256(content).hexdigest()
         return content
@@ -36,7 +37,7 @@ def main():
     planes = document("billing-planes")["planes"]
     curated = document("curated-models")["models"]
     aliases = document("model-aliases")["aliases"]
-    served = source(MODULE + "fixtures/served-payloads.json")
+    served = source(MODULE + "fixtures/served-payloads.json", SERVED_COMMIT)
     # Record the implementations whose data projection is reproduced below. No Broca
     # source or family mapping participates in generating the expected protocol facts.
     for path in [MODULE + "src/wire_families.rs", MODULE + "src/route.rs",
@@ -96,6 +97,7 @@ def main():
     extract = "".join(json.dumps(r, separators=(",", ":")) + "\n" for r in rows).encode()
     outputs = {"served-payloads.json": served, "wire-family-rows.jsonl": extract}
     metadata = {"repository": "https://github.com/cortexkit/fusiform", "commit": COMMIT,
+                "served_commit": SERVED_COMMIT,
                 "source_sha256": sources, "row_count": len(rows),
                 "family_counts": dict(sorted(Counter(r["wire.family"] or "absent" for r in rows).items())),
                 "output_sha256": {name: sha256(data).hexdigest() for name, data in outputs.items()}}

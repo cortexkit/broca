@@ -62,12 +62,14 @@ bytes a run renders (such as `preserved_reasoning`) follows the same rule: it ta
 `record-fields/vN`, listed in the coverage table's render-config member list, because a build
 that drops the member would resume the run with different requests.
 
-When broca starts on a state root whose floor already lists `session-storage/v1`, it durably adds
-`record-fields/v1` before opening sessions. An empty root does not raise either name at startup.
-Creating the first session raises both names before writing it. A received session also raises
-`record-fields/v1` before installation, even if the transfer did not declare it: an older sender
-may already write records covered by that name. If a raise fails, the operation stops rather than
-opening, creating, or installing a session without the required floor.
+When broca starts on a state root whose floor already lists `session-storage/v1` or
+`record-fields/v1` (a root whose sessions arrived by move), it durably adds `record-fields/v1`
+and `record-fields/v2` before opening sessions. An empty root does not raise these names at
+startup. Creating the first session raises all three names before writing it.
+Installing a received session also raises both record-fields names, even if the transfer did not
+declare them: the sender may have recorded the requirement in its state root's floor instead of
+the session head. If a raise fails, the operation stops rather than opening, creating, or
+installing a session without the required floor.
 
 ## Encryption
 

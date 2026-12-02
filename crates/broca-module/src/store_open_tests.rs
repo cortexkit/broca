@@ -1383,7 +1383,7 @@ async fn record_fields_floor_is_raised_on_startup_before_sessions_are_opened() {
     let runtime = runtime(&root).await;
     assert_eq!(
         std::fs::read_to_string(&floor).unwrap(),
-        "record-fields/v1\nsession-storage/v1\n",
+        "record-fields/v1\nrecord-fields/v2\nsession-storage/v1\n",
         "the floor must be on disk before the restarted store opens or writes a session"
     );
     let (opener, registry) = module(&root, runtime.clone());
@@ -1400,6 +1400,21 @@ async fn record_fields_floor_is_raised_on_startup_before_sessions_are_opened() {
         Some(StorageClass::Ordinary)
     );
     assert!(registry.stop_and_seal().await);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn record_fields_floor_is_raised_on_startup_of_a_move_only_root() {
+    let root = state_root("move-only-feature-floor");
+    create_in(&root, StorageClass::Ordinary, &key(&root, "already-moved")).await;
+    let floor = root.join(FEATURE_FLOOR_FILENAME);
+    std::fs::write(&floor, "record-fields/v1\n").unwrap();
+
+    let _runtime = runtime(&root).await;
+    assert_eq!(
+        std::fs::read_to_string(&floor).unwrap(),
+        "record-fields/v1\nrecord-fields/v2\n"
+    );
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -1427,7 +1442,7 @@ async fn record_fields_floor_is_raised_by_the_first_session_on_a_new_root() {
     );
     assert_eq!(
         std::fs::read_to_string(&floor).unwrap(),
-        "record-fields/v1\nsession-storage/v1\n"
+        "record-fields/v1\nrecord-fields/v2\nsession-storage/v1\n"
     );
     assert!(registry.stop_and_seal().await);
     std::fs::remove_dir_all(root).unwrap();
@@ -1442,7 +1457,8 @@ async fn record_fields_floor_raise_failure_keeps_the_store_unavailable() {
     let existing = key(&root, "already-stored");
     create_in(&root, StorageClass::Ordinary, &existing).await;
     let floor = root.join(FEATURE_FLOOR_FILENAME);
-    std::fs::write(&floor, "session-storage/v1\n").unwrap();
+    let prior = "record-fields/v1\nsession-storage/v1\n";
+    std::fs::write(&floor, prior).unwrap();
 
     let slot = StoreSlot::awaiting_key(&root, 1).creating(Cipher::None);
     let setup = super::StoreRuntimeSetup {
@@ -1462,10 +1478,7 @@ async fn record_fields_floor_raise_failure_keeps_the_store_unavailable() {
     assert!(slot.runtime().is_none());
     assert!(slot.creating_runtime().is_none());
     assert!(slot.holding(&existing).is_err());
-    assert_eq!(
-        std::fs::read_to_string(&floor).unwrap(),
-        "session-storage/v1\n"
-    );
+    assert_eq!(std::fs::read_to_string(&floor).unwrap(), prior);
     std::fs::remove_dir_all(root).unwrap();
 }
 

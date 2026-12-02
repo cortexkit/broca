@@ -23,7 +23,8 @@ use std::time::Duration;
 
 use broca_protocol::BindIdentity;
 use broca_records::floor::{
-    self, FEATURE_FLOOR_FILENAME, RECORD_FIELDS_FEATURE_V1, SESSION_STORAGE_FEATURE,
+    self, FEATURE_FLOOR_FILENAME, RECORD_FIELDS_FEATURE_V1, RECORD_FIELDS_FEATURE_V2,
+    SESSION_STORAGE_FEATURE,
 };
 use broca_records::session_storage::StorageClass;
 use broca_session_loop::parts::{
@@ -245,14 +246,19 @@ impl StoreRuntime {
         executor: Arc<dyn RunExecutor>,
         idle_ttl: Duration,
     ) -> Result<Self, String> {
-        // Existing sessions may already contain must-understand records from a writer that did
-        // not raise this name. Fence rollback before opening them, without fencing empty roots.
+        // Fence rollback before opening existing sessions, without fencing empty roots. A root
+        // whose sessions all arrived by move may have only the record-fields floor.
         let floor_path = state_root.join(FEATURE_FLOOR_FILENAME);
         let features = floor::read_floor(&floor_path)
             .map_err(|error| format!("could not read the session store feature floor: {error}"))?;
-        if features.contains(SESSION_STORAGE_FEATURE) {
-            floor::raise_floor(&floor_path, &[RECORD_FIELDS_FEATURE_V1]).map_err(|error| {
-                format!("could not raise the session store feature floor for {RECORD_FIELDS_FEATURE_V1}: {error}")
+        if features.contains(SESSION_STORAGE_FEATURE) || features.contains(RECORD_FIELDS_FEATURE_V1)
+        {
+            floor::raise_floor(
+                &floor_path,
+                &[RECORD_FIELDS_FEATURE_V1, RECORD_FIELDS_FEATURE_V2],
+            )
+            .map_err(|error| {
+                format!("could not raise the session store record fields feature floor: {error}")
             })?;
         }
         // What an import crashed while staging is never published; nothing is staging yet.
@@ -1386,7 +1392,11 @@ impl StoreRuntime {
             // format or its must-understand records.
             floor::raise_floor(
                 &self.state_root.join(FEATURE_FLOOR_FILENAME),
-                &[SESSION_STORAGE_FEATURE, RECORD_FIELDS_FEATURE_V1],
+                &[
+                    SESSION_STORAGE_FEATURE,
+                    RECORD_FIELDS_FEATURE_V1,
+                    RECORD_FIELDS_FEATURE_V2,
+                ],
             )
             .map_err(|error| {
                 tracing::warn!(session = ?key, ?error, "raise the feature floor for new storage");
