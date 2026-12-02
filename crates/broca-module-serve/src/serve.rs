@@ -3477,6 +3477,7 @@ fn log_refused_send(
     // The message itself stays out, as for every refusal: it can quote the send's content.
     let field = match error {
         ServeError::InvalidParams { field, .. } => field.as_str(),
+        ServeError::ServiceTierInvalid { .. } => "service_tier",
         _ => "",
     };
     tracing::info!(

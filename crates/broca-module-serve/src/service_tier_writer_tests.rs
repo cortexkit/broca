@@ -1016,6 +1016,97 @@ async fn service_tier_writer_admits_maps_refuses_and_describes_through_serve() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[tokio::test]
+async fn chatgpt_service_tier_admission_does_not_require_api_prices() {
+    if !run_catalog_drift_child("chatgpt_service_tier_admission_does_not_require_api_prices") {
+        return;
+    }
+    use broca_session_store::record::Record;
+    use serde_json::json;
+
+    broca_protocol::configure_service_tier(true).unwrap();
+    let _catalog = install_queued_ultrafast_catalog();
+    let root = fresh_vault_root("chatgpt-service-tier");
+    let vault = CapturingVaultDaemon::start_scripted(
+        &root,
+        RouteOpenScript::Accept,
+        false,
+        ReportScript::NotApplied,
+        ExpiryScript {
+            chatgpt_jwt: true,
+            account_id: Some("acct-chatgpt"),
+            ..Default::default()
+        },
+    )
+    .await;
+    let http = resume_http_fixture_with_body(Some(concat!(
+        "event: response.completed\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_test\",",
+        "\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\n",
+    )))
+    .await;
+    let executor = executor_with_capturing_vault(&root, &vault)
+        .await
+        .with_provider_overrides(
+            broca_module_serve::provider_overrides::ProviderOverrides::parse(
+                &json!({"providers": {"openai": {"base_url": http.url}}}).to_string(),
+            )
+            .unwrap(),
+        );
+    let mut rig = TierServeRig::start_with_executor(&root, executor).await;
+
+    let refusal = rig
+        .call("session.send", json!({
+            "prompt":"hello", "send_id":"apikey-ultrafast",
+            "model":{"provider":"openai","model":"test-fast-only"},
+            "auth":{"method":"apikey"}, "service_tier":"ultrafast",
+        }))
+        .await;
+    assert_eq!(refusal.header.ty, subc_protocol::FrameType::Error);
+    let refusal = tier_reply(&refusal);
+    assert_eq!(refusal["code"], "invalid_params");
+    assert_eq!(
+        refusal["detail"],
+        json!({"field":"service_tier","reason":"unsupported_tier"})
+    );
+    assert!(!rig
+        .records()
+        .await
+        .iter()
+        .any(|record| matches!(record, Record::RunStart(_))));
+    assert!(http.requests.lock().unwrap().is_empty());
+
+    for (index, (model, tier, wire)) in [
+        ("test-fast-only", "ultrafast", "ultrafast"),
+        ("test-fast-only", "fast", "priority"),
+        ("test-standard-only", "fast", "priority"),
+    ].into_iter().enumerate() {
+        let sent = rig
+            .call("session.send", json!({
+                "prompt":"hello", "send_id":format!("{model}-{tier}"),
+                "model":{"provider":"openai","model":model},
+                "auth":{"method":"chatgpt"}, "service_tier":tier,
+            }))
+            .await;
+        let run = tier_run(&sent);
+        let (_, result) = rig.ended(&run).await;
+        let result = tier_reply(&result);
+        assert_eq!(result["result"]["state"], "completed", "{result}");
+        // The applied tier is read from the run's frozen render configuration.
+        assert_eq!(result["result"]["usage"]["service_tier_applied"], tier);
+        let requests = http.requests.lock().unwrap();
+        assert_eq!(requests.len(), index + 1);
+        let request = &requests[index];
+        assert!(chatgpt_header_is(&request.headers, "chatgpt-account-id", "acct-chatgpt"));
+        let body = std::str::from_utf8(&request.body).unwrap();
+        assert!(body.contains(&format!(r#""service_tier":"{wire}""#)), "{body}");
+    }
+    rig.close().await;
+    vault.assert_healthy();
+    drop(vault);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// What a rig's session made of three service tier sends: a creating send whose plan's model
 /// selection names `fast`, a later send naming `fast` itself, and a later send naming `fast` for
 /// a model with no price at that tier. For each send, its answer, its run's end, and the model

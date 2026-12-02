@@ -38,6 +38,11 @@ async fn resume_http_fixture_with_body(script: Option<&'static str>) -> ResumeHt
                 if let Some(split) = bytes.windows(4).position(|w| w == b"\r\n\r\n") { break split + 4; }
             };
             let headers = String::from_utf8(bytes[..split].to_vec()).unwrap();
+            // Refuse the ChatGPT WebSocket upgrade so only rendered HTTP requests are captured.
+            if headers.starts_with("GET ") {
+                stream.write_all(b"HTTP/1.1 426 Upgrade Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                continue;
+            }
             let length: usize = headers.lines().find_map(|line| {
                 let (name, value) = line.split_once(':')?;
                 name.eq_ignore_ascii_case("content-length").then(|| value.trim().parse().unwrap())

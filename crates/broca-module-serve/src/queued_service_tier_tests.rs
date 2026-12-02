@@ -23,6 +23,9 @@ fn install_queued_ultrafast_catalog() -> TestCatalog {
     let mut standard = value["models"]["openai/test-ultrafast"].clone();
     standard.as_object_mut().unwrap().retain(|key, _| !key.contains(".mode."));
     value["models"]["openai/test-standard-only"] = standard;
+    let mut fast_only = value["models"]["openai/test-ultrafast"].clone();
+    fast_only.as_object_mut().unwrap().retain(|key, _| !key.ends_with(".mode.ultrafast"));
+    value["models"]["openai/test-fast-only"] = fast_only;
     value["models"]["openai/test-other-fast"] = value["models"]["openai/test-ultrafast"].clone();
     let response = serde_json::from_value(value).unwrap();
     let cache = Arc::new(broca_catalog::CatalogCache::empty());

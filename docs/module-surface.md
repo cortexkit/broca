@@ -903,11 +903,14 @@ takes the latest recorded plan default, or standard when none was selected; a se
 unfinished run inherits its fixed tier when absent.
 Explicitly changing that tier, including explicitly asking for standard, refuses
 `invalid_params` with detail `{field: "service_tier", reason: "run_tier_fixed"}`.
-Unknown levels and unsupported routes refuse before a model call with reason
-`unsupported_tier`, naming the level and, for route refusals, the model. Fast renders
-OpenAI `priority`; ultrafast is available only on an OpenAI wire whose model row has priced
-input and output ultrafast modes. Non-standard modes are never priced from base rates.
-Discovery lists family support, not a promise that every model on that family prices a mode.
+Unknown levels and unsupported routes refuse before a model call with detail
+`{field: "service_tier", reason: "unsupported_tier"}`. An unsupported route names the
+level and model. Fast renders OpenAI `priority`; ultrafast renders `ultrafast`.
+ChatGPT sign-in routes (`openai_responses_chatgpt`) accept both levels without a priced mode:
+account routing applies the plan's eligibility rules, and the provider confirms what it serves.
+Other routes still require a priced mode for a non-standard tier, including priced input and
+output ultrafast modes on an OpenAI API route. Non-standard modes are never priced from base
+rates. Discovery lists family support, not model pricing or account eligibility.
 
 Tier-bearing queued sends retain the open `service_tier_level` string and require a reader
 supporting `service-tier-queue/v1`, available since broca 0.3.298. Admitted runs render their recorded configuration on resume,
