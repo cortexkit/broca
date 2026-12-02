@@ -18,19 +18,37 @@ impl StoreRuntime {
     /// the session it names, so also check that no root has a live head. An inconclusive check
     /// does not prove deletion.
     pub(crate) fn policy_deleted_without_head(&self, key: &BindIdentity) -> bool {
-        self.expiry_markers(key).is_ok_and(|markers| {
-            markers
-                .iter()
-                .max_by_key(|marker| marker.seq)
-                .is_some_and(|marker| marker.policy_deleted == Some(true))
-        }) && matches!(
-            broca_records::session_storage::session_storage_class_by(
-                &self.state_root,
-                &broca_core::session_addr(key),
-                head_present_after_delete,
-            ),
-            Ok(None)
-        )
+        self.expiry_markers(key)
+            .is_ok_and(|markers| policy_deletion(&markers).is_some())
+            && matches!(
+                broca_records::session_storage::session_storage_class_by(
+                    &self.state_root,
+                    &broca_core::session_addr(key),
+                    head_present_after_delete,
+                ),
+                Ok(None)
+            )
+    }
+
+    /// Gets the identity needed to lease a possibly deleted session at boot. The caller must
+    /// recheck the deletion and the absence of heads under that lease before retiring a marker.
+    pub(crate) fn policy_deleted_key_at(
+        &self,
+        addr: &SessionAddr,
+    ) -> Result<Option<BindIdentity>, expired::Error> {
+        let markers = expired::read_at_address(
+            &StorageClass::Ephemeral.store_root(&self.state_root),
+            addr,
+            self.deployment(),
+        )?;
+        Ok(policy_deletion(&markers).and_then(|marker| {
+            let key = BindIdentity::new(
+                PathBuf::from(&marker.triple.project_root),
+                &marker.triple.harness,
+                &marker.triple.session,
+            );
+            (broca_core::session_addr(&key) == addr.0).then_some(key)
+        }))
     }
 
     pub(crate) fn expiry_markers(&self, key: &BindIdentity) -> Result<Vec<Marker>, OpenError> {
@@ -259,6 +277,13 @@ impl StoreRuntime {
         }
         Ok(deadline)
     }
+}
+
+fn policy_deletion(markers: &[Marker]) -> Option<&Marker> {
+    markers
+        .iter()
+        .max_by_key(|marker| marker.seq)
+        .filter(|marker| marker.policy_deleted == Some(true))
 }
 
 fn head_present_after_delete(head: &Path) -> io::Result<bool> {

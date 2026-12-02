@@ -89,12 +89,31 @@ pub fn read(
     triple: &SessionTriple,
     deployment: &DeploymentKey,
 ) -> Result<Vec<Marker>, Error> {
+    read_markers(root, addr, Some(triple), deployment)
+}
+
+/// Reads completed markers at an address whose head no longer supplies an identity. All
+/// markers must agree on the identity; the caller must check that it maps to `addr`.
+pub fn read_at_address(
+    root: &Path,
+    addr: &SessionAddr,
+    deployment: &DeploymentKey,
+) -> Result<Vec<Marker>, Error> {
+    read_markers(root, addr, None, deployment)
+}
+
+fn read_markers(
+    root: &Path,
+    addr: &SessionAddr,
+    triple: Option<&SessionTriple>,
+    deployment: &DeploymentKey,
+) -> Result<Vec<Marker>, Error> {
     let entries = match std::fs::read_dir(folder(root, addr)?) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error.into()),
     };
-    let mut markers = Vec::new();
+    let mut markers = Vec::<Marker>::new();
     for entry in entries {
         let entry = entry?;
         let name = entry.file_name();
@@ -140,7 +159,8 @@ pub fn read(
             }
         }
         let marker = Marker::decode(&body).map_err(|error| Error::Damaged(format!("{error:?}")))?;
-        if marker.format != FORMAT || &marker.triple != triple {
+        let expected = triple.or_else(|| markers.first().map(|first| &first.triple));
+        if marker.format != FORMAT || expected.is_some_and(|expected| &marker.triple != expected) {
             return Err(Error::Damaged("expiry version or session identity".into()));
         }
         if marker.runs.len() > MAX_RUNS {

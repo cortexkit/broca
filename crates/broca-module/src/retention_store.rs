@@ -957,6 +957,11 @@ impl RetentionService {
             .filter_map(|notice| notice.seq?.checked_add(1))
             .max()
             .unwrap_or(1);
+        // A session whose starter sent a retention policy, or released it, reads as never
+        // there once deleted, not as expired: the runner contract's per-session retention
+        // promises the starter that its data is gone.
+        let policy_deleted =
+            view.operations.retention_policy.is_some() || view.operations.released_at_ms.is_some();
         broca_session_store::expired::write(
             &StorageClass::Ephemeral.store_root(state_root),
             addr,
@@ -976,11 +981,7 @@ impl RetentionService {
                     })
                     .collect(),
                 history_version: Some(view.head().history_version),
-                // A session kept by a starter's policy, or released, reads as never there once
-                // deleted (llm-runner `session_retention`), not as expired.
-                policy_deleted: (view.operations.retention_policy.is_some()
-                    || view.operations.released_at_ms.is_some())
-                .then_some(true),
+                policy_deleted: policy_deleted.then_some(true),
             },
             view.head().cipher(),
             deployment,
@@ -1002,6 +1003,16 @@ impl RetentionService {
         Session::delete(backend, addr, version)
             .await
             .map_err(described)?;
+        // Retire the candidate while the lease still excludes a new writer. A failed unlink
+        // does not undo the deletion; startup can retry it from the durable expiry marker.
+        if policy_deleted && runtime.policy_deleted_without_head(key) {
+            if let Err(error) =
+                crate::store_open::recovery_index::remove(&class.store_root(state_root), addr)
+            {
+                tracing::warn!(target: "lifecycle", %error, session = %addr.0,
+                    "could not retire deleted session recovery candidate");
+            }
+        }
         if let Some(root) = &marked {
             marks::remove(root, addr).map_err(|error| error.to_string())?;
         }

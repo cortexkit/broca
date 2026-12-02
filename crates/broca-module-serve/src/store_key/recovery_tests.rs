@@ -167,6 +167,13 @@ impl Rig {
         }
     }
 
+    fn enable_retention(&self) {
+        let leases = Arc::new(broca_core::FileLeaseStore::new(self.root.join("leases")));
+        self.registry.set_retention_service(Arc::new(
+            broca_module::retention::RetentionService::new(&self.root, leases).unwrap(),
+        ));
+    }
+
     async fn paused(&self, name: &str, cipher: Cipher) -> BindIdentity {
         self.paused_for(name, cipher, 0, false).await
     }
@@ -414,6 +421,172 @@ async fn plain_restart_candidates_continue_without_a_key_source() {
     assert!(!rig.slot.key_loaded());
     assert_eq!(rig.executor.0.load(Ordering::SeqCst), 1);
     rig.assert_continued_once(&key).await;
+    assert!(rig.registry.stop_and_seal().await);
+}
+
+// Seed a released session with no work left, so the retention pass deletes it immediately.
+async fn released_recovery_candidate(rig: &Rig) -> (SessionAddr, std::path::PathBuf) {
+    rig.enable_retention();
+    // Finish the initial inventory so the next boot reads the registrations, not just heads.
+    rig.registry.recover_store_crash_orphans().await.unwrap();
+    let key = BindIdentity::new(rig.root.join("project"), "recovery", "released");
+    let addr = SessionAddr(broca_core::session_addr(&key));
+    let root = StorageClass::Ephemeral.store_root(&rig.root);
+    let mut session = Session::create(
+        LocalBackend::new(&root),
+        addr.clone(),
+        SessionTriple {
+            project_root: key.project_root.display().to_string(),
+            harness: key.harness,
+            session: key.session,
+        },
+        &DeploymentKey::new(1, &[7; 32]).creating(Cipher::None),
+        false,
+    )
+    .await
+    .unwrap();
+    session
+        .append(
+            &[Record::Retention(broca_session_store::record::Retention {
+                event: broca_session_store::record::RetentionEvent::Released,
+                at_ms: 1,
+                policy: None,
+            })],
+            true,
+        )
+        .await
+        .unwrap();
+    session.close().await.unwrap();
+    broca_module::store_open::recovery::register_candidate(&root, &addr).unwrap();
+    (addr, root)
+}
+
+#[tokio::test]
+async fn retention_unlinks_a_deleted_sessions_recovery_candidate() {
+    let rig = Rig::new("retention-unlinks").await;
+    let (addr, root) = released_recovery_candidate(&rig).await;
+    let candidate = root.join("recovery-candidates").join(&addr.0);
+    assert!(candidate.is_file());
+    assert_eq!(rig.registry.sweep_once(2).await.unwrap(), 1);
+    assert!(!candidate.exists(), "retention left the recovery marker");
+}
+
+#[tokio::test]
+async fn startup_retires_a_deleted_candidate_and_recovers_a_live_one() {
+    let rig = Rig::new("startup-unlinks").await;
+    let (addr, root) = released_recovery_candidate(&rig).await;
+    assert_eq!(rig.registry.sweep_once(2).await.unwrap(), 1);
+    // Reproduce a deletion left by an older process, or a crash before the marker's unlink.
+    broca_module::store_open::recovery::register_candidate(&root, &addr).unwrap();
+    let candidate = root.join("recovery-candidates").join(&addr.0);
+    let live = rig.paused("live", Cipher::None).await;
+    let logs = broca_test_support::LogCapture::new();
+    assert!(matches!(
+        logs.scope_future(recover_sessions(&rig.registry, None))
+            .await,
+        Left::Nothing
+    ));
+    assert!(!candidate.exists(), "the sweep left the recovery marker");
+    assert!(root.join("expired").join(&addr.0).is_dir());
+    assert!(matches!(
+        logs.scope_future(recover_sessions(&rig.registry, None))
+            .await,
+        Left::Nothing
+    ));
+    assert!(!logs.events().iter().any(|event| {
+        event.target == "lifecycle" && event.message() == "could not recover a store session"
+    }));
+    assert!(rig.registry.stop_and_seal().await);
+    rig.assert_continued_once(&live).await;
+    assert_eq!(rig.executor.0.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn startup_keeps_candidates_without_proof_of_deletion() {
+    let rig = Rig::new("startup-unproven").await;
+    let (addr, root) = released_recovery_candidate(&rig).await;
+    assert_eq!(rig.registry.sweep_once(2).await.unwrap(), 1);
+    let live = rig.paused("released", Cipher::None).await;
+    assert_eq!(broca_core::session_addr(&live), addr.0);
+    let no_expiry = SessionAddr("0102030405060708".into());
+    for candidate in [&addr, &no_expiry] {
+        broca_module::store_open::recovery::register_candidate(&root, candidate).unwrap();
+    }
+
+    let sweep = rig.registry.recover_store_crash_orphans().await.unwrap();
+    for candidate in [&addr, &no_expiry] {
+        assert!(root
+            .join("recovery-candidates")
+            .join(&candidate.0)
+            .is_file());
+        assert!(sweep
+            .failed
+            .contains(&format!("{}: head disappeared", candidate.0)));
+    }
+    assert_eq!(
+        sweep.recovered, 1,
+        "the other root still has a live session"
+    );
+    assert!(rig.registry.stop_and_seal().await);
+}
+
+#[tokio::test]
+async fn startup_rechecks_an_encrypted_deletion_after_the_key_loads() {
+    use broca_session_store::codec::Id128;
+    use broca_session_store::expired::{self, Marker};
+
+    let rig = Rig::new("startup-encrypted-deletion").await;
+    rig.enable_retention();
+    rig.registry.recover_store_crash_orphans().await.unwrap();
+    let key = BindIdentity::new(rig.root.join("project"), "recovery", "encrypted-deletion");
+    let addr = SessionAddr(broca_core::session_addr(&key));
+    let class = StorageClass::Ephemeral;
+    let root = class.store_root(&rig.root);
+    let deployment = DeploymentKey::new(1, &[7; 32]);
+    expired::write(
+        &root,
+        &addr,
+        &Id128([7; 16]),
+        Marker {
+            format: 1,
+            triple: SessionTriple {
+                project_root: key.project_root.display().to_string(),
+                harness: key.harness,
+                session: key.session,
+            },
+            expired_at_ms: 1,
+            seq: 0,
+            next_tag: 1,
+            next_notice_seq: 1,
+            runs: Vec::new(),
+            history_version: None,
+            policy_deleted: Some(true),
+        },
+        Cipher::XChaCha20Poly1305,
+        &deployment,
+    )
+    .unwrap();
+    broca_module::store_open::recovery::register_candidate(&root, &addr).unwrap();
+    let candidate = root.join("recovery-candidates").join(&addr.0);
+
+    let first = rig.registry.recover_store_crash_orphans().await.unwrap();
+    assert_eq!(first.failed, [format!("{}: head disappeared", addr.0)]);
+    assert_eq!(first.deferred, 1);
+    assert_eq!(first.unfinished, [(class, addr)]);
+    assert!(candidate.is_file());
+
+    rig.slot
+        .load(&rig.loader(None).setup, deployment)
+        .await
+        .unwrap();
+    let second = rig
+        .registry
+        .recover_store_sessions_left(&first.unfinished)
+        .await
+        .unwrap();
+    assert!(second.failed.is_empty(), "{second:?}");
+    assert_eq!(second.retired, 1);
+    assert!(!candidate.exists());
     assert!(rig.registry.stop_and_seal().await);
 }
 

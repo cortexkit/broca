@@ -151,9 +151,11 @@ from its input.
   It is never dispatched again: the batch is closed with an `outcome_unknown` result for it (a
   call that was planned but never sent gets a not-run result instead), and the run ends
   Interrupted, naming the call in `indeterminate_tool_calls`.
-- `recovery-candidates/` lists the sessions that may need this at start. A session is added
-  before a run can write its start, and removed only after its terminal and its billing are
-  durable, so a missing entry never hides a session that needs recovery.
+- `recovery-candidates/` lists the sessions that may need work at start. A session is added
+  before a run can write its start and stays registered while startup has work to do, such as
+  continuing a run, exporting billing or restoring a cache warming timer. Retention and startup
+  can also retire a registration when an expiry marker proves deletion by a storage policy or
+  release and no storage root has a live head for the session.
 
 ## Tests that hold these rules
 

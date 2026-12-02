@@ -208,7 +208,8 @@ pub(crate) fn candidate_addresses(
 pub struct StoreRecoverySweep {
     pub inspected: usize,
     pub recovered: usize,
-    /// Registered sessions found owing nothing, whose registration was retired without opening.
+    /// Registrations retired without opening: a session that owes no recovery work, or one
+    /// proven deleted.
     pub retired: usize,
     pub lease_held: usize,
     pub deferred: usize,
@@ -341,10 +342,37 @@ impl crate::registry::LineageRegistry {
                 }
                 tokio::task::yield_now().await;
                 let result = async {
-                    let (head, _) = backend
+                    let Some((head, _)) = backend
                         .read_stored_head(&addr)
                         .map_err(|error| format!("read head: {error:?}"))?
-                        .ok_or_else(|| "head disappeared".to_owned())?;
+                    else {
+                        if registered.contains(&addr.0) {
+                            match runtime.policy_deleted_key_at(&addr) {
+                                Ok(Some(key)) => {
+                                    // An installer can register before it publishes a head.
+                                    // Recheck under its lease so we cannot unlink its marker.
+                                    let lease = self
+                                        .handle()
+                                        .retention_service()
+                                        .and_then(|retention| retention.lease(&key).ok());
+                                    if lease.is_some() && runtime.policy_deleted_without_head(&key)
+                                    {
+                                        super::recovery_index::remove(&root, &addr)
+                                            .map_err(|error| format!("retire recovery: {error}"))?;
+                                        sweep.retired += 1;
+                                        return Ok(());
+                                    }
+                                }
+                                Err(broca_session_store::expired::Error::KeyUnavailable) => {
+                                    // Keep the missing-head warning, but check again once the key
+                                    // can prove whether retention deleted this session.
+                                    sweep.deferred += 1;
+                                }
+                                _ => {}
+                            }
+                        }
+                        return Err("head disappeared".into());
+                    };
                     let cipher = broca_session_store::head::stored_cipher(&head)
                         .map_err(|error| format!("decode head mode: {error:?}"))?;
                     sweep.inspected += 1;
