@@ -5836,7 +5836,7 @@ fn runner_contract_cases_pin_exact_native_outcomes() {
             }
         })
         .collect();
-    assert_eq!(cases.len(), 124);
+    assert_eq!(cases.len(), 125);
     check_native_case_pins(&cases).unwrap();
     for index in 0..cases.len() {
         for outcome in [
