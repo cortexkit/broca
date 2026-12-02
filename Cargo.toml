@@ -72,26 +72,26 @@ sha2 = "0.10"
 tungstenite = { git = "https://github.com/openai-oss-forks/tungstenite-rs", rev = "4fffad30fe373adbdcffab9545e9e9bf4f2fc19f", default-features = false, features = ["deflate"] }
 tokio-tungstenite = { git = "https://github.com/openai-oss-forks/tokio-tungstenite", rev = "0e5b2d73aa18dd9f0a50ee9ff199d5aef7594186", default-features = false, features = ["handshake", "connect", "rustls-tls-webpki-roots"] }
 # Exact released versions keep the benchmark and production on the same envelope.
-subc-protocol = "=0.37.11"
-subc-transport = "=0.18.0"
-subc-control = "=0.43.0"
-subc-config = "=0.1.11"
+subc-protocol = "=0.39.0"
+subc-transport = "=0.18.6"
+subc-control = "=0.47.0"
+subc-config = "=0.1.13"
 subc-jsonc = "=0.1.3"
-subc-client-rs = "=0.42.1"
+subc-client-rs = "=0.46.0"
 subc-os = { version = "=0.1.61", features = ["tokio"] }
 cortexkit-lease = "=0.1.9"
 cortexkit-log = "=0.3.7"
 cortexkit-role-harness = "=0.1.0"
-cortexkit-role-tool-provider = "=0.15.24"
+cortexkit-role-tool-provider = "=0.15.25"
 cortexkit-llm-tools = "=0.4.0"
-cortexkit-role-tool-provider-conformance = "=0.15.27"
+cortexkit-role-tool-provider-conformance = "=0.15.29"
 cortexkit-role-llm-runner = "=0.10.9"
 # Recorded v1 requests must keep the exact tag-rendering bytes of their original contract.
 cortexkit-role-llm-runner-v1 = { package = "cortexkit-role-llm-runner", version = "=0.7.48" }
-cortexkit-bus-naming = "=0.5.5"
+cortexkit-bus-naming = "=0.5.12"
 cortexkit-bus-trait = "=0.3.1"
-cortexkit-bus-nats = "=0.5.9"
-cortexkit-role-llm-runner-conformance = "=0.19.1"
+cortexkit-bus-nats = "=0.5.10"
+cortexkit-role-llm-runner-conformance = "=0.19.4"
 # Draft 2020-12 validation of structured-output values. Default features are off so the
 # validator has no HTTP or file retriever: a schema can never make broca fetch anything.
 jsonschema = { version = "=0.58.6", default-features = false }
@@ -105,11 +105,11 @@ cortexkit-role-compaction = "=0.5.2"
 cortexkit-tokens = "0.2.0"
 cortexkit-compaction-view = "=0.7.0"
 # System One: the one-pass decision-model role and the batch rules it shares with extraction.
-cortexkit-role-classifier = "=0.6.6"
-cortexkit-role-classifier-conformance = "=0.8.6"
-cortexkit-role-extractor = "=0.3.0"
-cortexkit-role-extractor-conformance = "=0.5.0"
-cortexkit-role-routing = "=0.8.0"
+cortexkit-role-classifier = "=0.6.7"
+cortexkit-role-classifier-conformance = "=0.8.7"
+cortexkit-role-extractor = "=0.3.1"
+cortexkit-role-extractor-conformance = "=0.5.1"
+cortexkit-role-routing = "=0.8.1"
 cortexkit-model-batch = "=0.3.4"
 
 # The logging facade every crate here emits through. The records are formatted and

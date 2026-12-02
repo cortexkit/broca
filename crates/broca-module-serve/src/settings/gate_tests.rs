@@ -107,6 +107,7 @@ async fn broca_answers_while_it_waits_and_starts_from_the_pending_view() {
     let probe: Value = serde_json::from_slice(&probe.body).unwrap();
     assert_eq!(probe["status"], "degraded", "{probe}");
     assert_eq!(probe["detail"], "waiting for the daemon's settings");
+    assert!(probe.get("summary").is_none());
 
     daemon
         .send(

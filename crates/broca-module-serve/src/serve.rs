@@ -2032,6 +2032,7 @@ async fn handle_control_request(
                 status,
                 detail,
                 metrics: Some(metrics),
+                summary: None,
             })
             .map_err(|e| ServeIoError(e.to_string()))?;
             let response = Frame::build_with_version(

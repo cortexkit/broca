@@ -102,6 +102,7 @@ async fn held_release_declares_dispatch_capabilities_on_the_recorded_route_and_w
                 protocol_ver: 1, subc_ops: vec![], capabilities: vec!["scopes/v1".into()],
                 connected_clients: 1, counters: None, build_git_sha: None, build_lock_digest: None,
                 capability_requirements: vec![], machine_id: None, config_path: None,
+                pid: None, uptime_ms: None, disk: None,
             }).unwrap()));
             let first = daemon.next_request().await;
             let body = parsed(&first);
@@ -351,6 +352,9 @@ async fn held_release_on_a_daemon_without_scoped_routes_is_not_retried() {
                     capability_requirements: vec![],
                     machine_id: None,
                     config_path: None,
+                    pid: None,
+                    uptime_ms: None,
+                    disk: None,
                 })
                 .unwrap()
             ));

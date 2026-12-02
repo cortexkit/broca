@@ -300,9 +300,9 @@ dependencies = [
 
 [[package]]
 name = "subc-config"
-version = "0.1.11"
+version = "0.1.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f4c87870f3a113971cda47705aa82eb65a5f5db06e3ea0dc79f74e1cb658caa8"
+checksum = "87215e5544e4639f97a546640f5b7a556764c6b6daf34c5daf6bb09c293b05a1"
 dependencies = [
  "regex",
  "ryu",
@@ -313,9 +313,9 @@ dependencies = [
 
 [[package]]
 name = "subc-os"
-version = "0.1.54"
+version = "0.1.61"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "256bf8fb8c9b14c2eba092a53cd8b6dc0ae7b771802113c2fd731590c6fc4f14"
+checksum = "1b136c45b369f97747d3d87e82c7bb428310227c641f50aa11306a5946d5c042"
 dependencies = [
  "libc",
  "rustix",
@@ -326,9 +326,9 @@ dependencies = [
 
 [[package]]
 name = "subc-protocol"
-version = "0.37.11"
+version = "0.39.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5c96714021b69db8397317ce3413702b0dad75128d6e5a264ba2411d5a9522a4"
+checksum = "1ce960ab859945f1a90bd43067638f3545e92c6bada07d62128496846187500a"
 dependencies = [
  "base64",
  "serde",
@@ -338,9 +338,9 @@ dependencies = [
 
 [[package]]
 name = "subc-transport"
-version = "0.18.0"
+version = "0.18.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cb73c4a8aebcba6e7dd4f6fa889fc02479b7510eaafb889199c33d9ecbe2351f"
+checksum = "673ee3218a34ba162494042d81ccc007eb235ed14719b845d4557013489333fd"
 dependencies = [
  "getrandom",
  "hmac",

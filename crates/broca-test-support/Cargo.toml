@@ -16,7 +16,7 @@ subc-os.workspace = true
 broca-core = { path = "../broca-core", optional = true }
 broca-protocol = { path = "../broca-protocol", optional = true }
 broca-store = { path = "../broca-store", optional = true }
-cortexkit-test-support = "=0.1.14"
+cortexkit-test-support = "=0.1.16"
 sha2.workspace = true
 tokio.workspace = true
 tracing.workspace = true

@@ -453,6 +453,7 @@ async fn read_capabilities_concurrently(
                         connected_clients: 1, counters: None,
                         build_git_sha: None, build_lock_digest: None,
                         capability_requirements: vec![], machine_id: None, config_path: None,
+                        pid: None, uptime_ms: None, disk: None,
                     };
                     assert!(module.reply(&request, serde_json::to_vec(&reply).unwrap()));
                 }

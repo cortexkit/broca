@@ -425,6 +425,7 @@ where
                                     status: HealthStatus::Degraded,
                                     detail: Some(waiting.detail()),
                                     metrics: None,
+                                    summary: None,
                                 },
                             )?
                         }

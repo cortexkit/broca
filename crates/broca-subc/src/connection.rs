@@ -1141,6 +1141,7 @@ impl SubcConnection {
                 status,
                 detail,
                 metrics,
+                ..
             }) => Ok(ModuleHealthSnapshot {
                 module_id,
                 status,

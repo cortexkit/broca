@@ -507,6 +507,9 @@ mod tests {
                     capability_requirements: vec![],
                     machine_id: None,
                     config_path: None,
+                    pid: None,
+                    uptime_ms: None,
+                    disk: None,
                 };
                 assert!(daemon.reply(&request, serde_json::to_vec(&reply).unwrap()));
             });

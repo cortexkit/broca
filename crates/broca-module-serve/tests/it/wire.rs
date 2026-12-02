@@ -1845,11 +1845,14 @@ async fn health_check_reports_slot_counts_and_stale_lkg_without_degrading() {
     .await;
     let resp = read_one(&mut creader).await;
     assert_eq!(resp.header.ty, FrameType::Response);
+    let health_wire: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+    assert!(health_wire.get("summary").is_none());
     let health: ModuleControlResponse = serde_json::from_slice(&resp.body).unwrap();
     let ModuleControlResponse::HealthCheck {
         status,
         detail,
         metrics,
+        ..
     } = health
     else {
         panic!("expected a health.check response");
@@ -2490,6 +2493,7 @@ async fn health_check_vault_gauge_flips_on_stamped_outcomes() {
         status,
         detail,
         metrics,
+        ..
     } = serde_json::from_slice(&resp.body).unwrap()
     else {
         panic!("expected a health.check response");
@@ -2513,6 +2517,7 @@ async fn health_check_vault_gauge_flips_on_stamped_outcomes() {
         status,
         detail,
         metrics,
+        ..
     } = serde_json::from_slice(&resp.body).unwrap()
     else {
         panic!("expected a health.check response");
@@ -2536,6 +2541,7 @@ async fn health_check_vault_gauge_flips_on_stamped_outcomes() {
         status,
         detail,
         metrics,
+        ..
     } = serde_json::from_slice(&resp.body).unwrap()
     else {
         panic!("expected a health.check response");
@@ -2556,6 +2562,7 @@ async fn health_check_vault_gauge_flips_on_stamped_outcomes() {
         status,
         detail,
         metrics,
+        ..
     } = serde_json::from_slice(&resp.body).unwrap()
     else {
         panic!("expected a health.check response");

@@ -625,6 +625,9 @@ mod carrier_catalog_tests {
             capability_requirements: vec![],
             machine_id: None,
             config_path: None,
+            pid: None,
+            uptime_ms: None,
+            disk: None,
         })
         .unwrap()
     }
@@ -823,6 +826,9 @@ mod preset_tests {
                 capability_requirements: vec![],
                 machine_id: None,
                 config_path: None,
+                pid: None,
+                uptime_ms: None,
+                disk: None,
             };
             assert!(module.reply(&request, serde_json::to_vec(&reply).unwrap()));
         });

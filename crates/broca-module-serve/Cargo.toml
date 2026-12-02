@@ -94,7 +94,7 @@ clap = { version = "4", features = ["derive"] }
 subc-config = { workspace = true }
 # The settings schema's pattern properties, matched as subc-config matches them.
 regex = "1"
-cortexkit-store-types = "=0.2.2"
+cortexkit-store-types = "=0.2.3"
 subc-jsonc = { workspace = true }
 
 # Re-raising SIGTERM after the seal needs the default disposition restored first, which is an
@@ -109,7 +109,7 @@ broca-store = { path = "../broca-store" }
 broca-subc = { path = "../broca-subc", features = ["test-clock", "test-refusals"] }
 cortexkit-llm-tools = { workspace = true, features = ["test-vectors"] }
 broca-catalog = { path = "../broca-catalog", features = ["test-support"] }
-cortexkit-bus-testkit = "=0.9.4"
+cortexkit-bus-testkit = "=0.10.0"
 nkeys = "0.4.5"
 cortexkit-role-agent-data = { workspace = true, features = ["test-vectors"] }
 broca-owner-only = { workspace = true, features = ["test-support"] }
