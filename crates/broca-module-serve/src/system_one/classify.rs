@@ -222,6 +222,13 @@ impl Drop for Hold<'_> {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .take();
+            #[cfg(test)]
+            let after_release = self
+                .service
+                .after_fallback_release
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .take();
             let release = move || {
                 #[cfg(test)]
                 if let Some(gate) = gate {
@@ -229,6 +236,10 @@ impl Drop for Hold<'_> {
                     let _ = gate.recv();
                 }
                 release_stored(&store, &role, &batch_id, &owner);
+                #[cfg(test)]
+                if let Some(after_release) = after_release {
+                    after_release(store);
+                }
             };
             match tokio::runtime::Handle::try_current() {
                 Ok(runtime) => drop(runtime.spawn_blocking(release)),

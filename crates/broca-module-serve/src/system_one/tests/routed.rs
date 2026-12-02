@@ -1026,32 +1026,53 @@ async fn audit_admission_grant_crash_replays_intent_and_releases_before_next_run
         Arc::new(SystemOneStore::open(&path).unwrap()),
         Router::new(true, true),
     );
+    let (row_released, idle) = tokio::sync::oneshot::channel();
+    let (allow_teardown, gate) = std::sync::mpsc::channel::<()>();
+    let (store_closed, closed) = tokio::sync::oneshot::channel();
+    *rig.service.after_fallback_release.lock().unwrap() = Some(Box::new(move |store| {
+        let _ = row_released.send(());
+        let _ = gate.recv();
+        let store = Arc::try_unwrap(store)
+            .unwrap_or_else(|_| panic!("the fallback must own the last old store reference"));
+        drop(store);
+        let _ = store_closed.send(());
+    }));
     rig.router.panic_on_admission.store(true, Ordering::SeqCst);
     let router = rig.router.clone();
-    assert!(call(&rig, &routed_request(&["x"])).await.is_err());
+    let error = call(&rig, &routed_request(&["x"])).await.unwrap_err();
+    assert_eq!(error["code"], "internal_error");
     assert_eq!(rig.provider.calls("x"), 0);
     assert!(router.pin_held.load(Ordering::SeqCst));
     let original = router.bodies("route.account_for")[0].clone();
-    broca_test_support::wait_until("panicked admission call releases its durable hold", || {
-        std::future::ready(
-            if rig
-                .store
-                .routing_batch_running(STORE_ROLE, "routed")
-                .unwrap()
-            {
-                Err("the fallback store release is still running".into())
-            } else {
-                Ok(())
-            },
-        )
+    broca_test_support::wait_for("fallback release of the batch row", idle, || {
+        "the old store has not reached the teardown gate".into()
     })
-    .await;
+    .await
+    .unwrap();
+    // The idle row is ready for admission replay, but fallback cleanup still owns the
+    // old store. Restarting now would reuse an owner name whose lock is still held.
+    assert_eq!(
+        rig.store
+            .routing_recovery_batches(STORE_ROLE, router.now() as i64)
+            .unwrap(),
+        ["routed"]
+    );
     drop(rig);
+    drop(allow_teardown);
+    broca_test_support::wait_for("fallback closes the old store", closed, || {
+        "the fallback has not returned the old store's owner lock".into()
+    })
+    .await
+    .unwrap();
     let store = Arc::new(SystemOneStore::open(&path).unwrap());
     store.release_abandoned().unwrap();
     let resumed = routed_rig_with_store(store, router.clone());
     resumed.service.recover_routing().await.unwrap();
-    assert_eq!(router.bodies("route.account_for")[1], original);
+    assert_eq!(
+        router.bodies("route.account_for"),
+        [original.clone(), original],
+        "recovery must replay the exact saved admission"
+    );
     assert!(!router.pin_held.load(Ordering::SeqCst));
     resumed
         .provider

@@ -54,6 +54,9 @@ use cortexkit_role_classifier::{
 use serde_json::value::RawValue;
 use tokio::sync::Semaphore;
 
+#[cfg(test)]
+type AfterFallbackRelease = Box<dyn FnOnce(Arc<SystemOneStore>) + Send>;
+
 /// The store's role key for `classifier/v1` batches, and the role a [`SystemOne`] serves
 /// under unless [`SystemOne::with_store_role`] names another.
 pub(crate) const STORE_ROLE: &str = "classifier";
@@ -376,6 +379,9 @@ pub struct SystemOne {
     /// fallback, since a release still pending after the reply refuses an immediate re-send.
     #[cfg(test)]
     fallback_release_gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    /// Runs after the fallback releases the row but still owns the store's owner lock.
+    #[cfg(test)]
+    after_fallback_release: Mutex<Option<AfterFallbackRelease>>,
     /// Tests hold publication after the outcome/outbox commit to expose premature replay.
     #[cfg(test)]
     pub(crate) fact_publish_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
@@ -473,6 +479,8 @@ impl SystemOne {
             charge_basis: Arc::new(crate::billing_routing::ChargeBasisTable::shipped_defaults()),
             #[cfg(test)]
             fallback_release_gate: Mutex::new(None),
+            #[cfg(test)]
+            after_fallback_release: Mutex::new(None),
             #[cfg(test)]
             fact_publish_hook: Mutex::new(None),
             #[cfg(test)]
