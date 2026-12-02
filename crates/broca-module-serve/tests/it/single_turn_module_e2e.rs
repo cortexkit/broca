@@ -2631,13 +2631,89 @@ async fn a_lone_dead_api_key_is_refused_before_any_run() {
         "no run starts or waits for a sign-in: {:?}",
         run.lines
     );
-    let records = stored_session(&daemon, "dead-cred").await;
+    let records = records_after_actor_close(
+        &daemon.broca_state_root(),
+        &client_identity("dead-cred"),
+        || async {
+            let connection = SubcConnection::connect(&daemon.connection_file)
+                .await
+                .map_err(|error| format!("connect for health probe: {error}"))?;
+            connection
+                .supervisor_health_probe("broca")
+                .await
+                .map_err(|error| format!("health probe: {error}"))?
+                .metrics
+                .ok_or_else(|| "health probe omitted metrics".to_owned())
+        },
+    )
+    .await;
     assert!(
         !records
             .iter()
             .any(|record| matches!(record, Record::RunStart(_))),
         "a refused send writes no run: {records:?}"
     );
+}
+
+/// In an otherwise idle rig, wait for the actor to finish closing before reading its files.
+/// A creating send can be refused before the actor removes the provisional session. During
+/// removal, a head lookup can fail on Windows even though the session is about to be absent.
+async fn records_after_actor_close<F>(
+    state_root: &Path,
+    identity: &BindIdentity,
+    mut health: impl FnMut() -> F,
+) -> Vec<Record>
+where
+    F: std::future::Future<Output = Result<serde_json::Value, String>>,
+{
+    broca_test_support::wait_until("broca to finish closing the refused send's session", || {
+        let probe = health();
+        async {
+            let metrics = probe.await?;
+            // The actor stays in the registry until the discard and lease release finish.
+            ["active_sessions", "opening", "closing"]
+                .iter()
+                .all(|key| metrics[*key].as_u64() == Some(0))
+                .then_some(())
+                .ok_or_else(|| metrics.to_string())
+        }
+    })
+    .await;
+    super::stored_log::stored_records(state_root, identity).await
+}
+
+#[tokio::test]
+async fn refused_send_records_wait_for_actor_cleanup() {
+    use broca_records::session_storage::{session_storage_head, StorageClass};
+
+    let state_root = broca_test_support::scratch_root()
+        .join(format!("refused-send-cleanup-{}", std::process::id()));
+    let identity = client_identity("dead-cred");
+    let head = session_storage_head(
+        &state_root,
+        StorageClass::Ordinary,
+        &broca_core::session_addr(&identity),
+    );
+    // Keep an unreadable head until the closing observation has been returned. A directory
+    // at the head path forces the disk read to fail on every platform, without racing a delete.
+    std::fs::create_dir_all(&head).unwrap();
+    let mut probes = 0;
+    let records = records_after_actor_close(&state_root, &identity, || {
+        probes += 1;
+        let metrics = match probes {
+            1 => json!({"active_sessions": 1, "opening": 0, "closing": 0}),
+            2 => json!({"active_sessions": 0, "opening": 0, "closing": 1}),
+            3 => {
+                std::fs::remove_dir(&head).unwrap();
+                json!({"active_sessions": 0, "opening": 0, "closing": 0})
+            }
+            _ => panic!("the closed actor must let the read proceed"),
+        };
+        std::future::ready(Ok(metrics))
+    })
+    .await;
+    assert!(records.is_empty(), "the refused session was removed");
+    broca_test_support::remove_rig_dir(&state_root);
 }
 
 /// The loopback address the shipped catalog overlay gives the `atomic-chat` provider.
