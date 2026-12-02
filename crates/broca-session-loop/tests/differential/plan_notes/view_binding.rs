@@ -208,16 +208,16 @@ async fn an_unknown_fact_sessions_views_keep_todays_bytes() {
     }
 }
 
-/// A GPT-6.2 run that froze `true` and recorded a plan version before 5 (as broca records
-/// today) applies a view that changes the history before its encrypted reasoning, sends the
-/// bytes the build before the binding library sent, and its recorded request replays to the same
-/// bytes: version 2, 3 and 4 all plan as that build did.
+/// A GPT-6.2 run that froze `true` and recorded a plan version before 5 applies a view that
+/// changes the history before its encrypted reasoning, sends the bytes the build before the
+/// binding library sent, and its recorded request replays to the same bytes: version 2, 3
+/// and 4 all plan as that build did.
 #[tokio::test]
 async fn a_run_recorded_before_plan_version_5_replays_its_views_bytes() {
     for (model, mut config, family, format) in responses_routes() {
         config.preserved_reasoning = Some(true);
         let mut bodies = Vec::new();
-        for recorded in [None, Some(2), Some(3), Some(4)] {
+        for recorded in [Some(2), Some(3), Some(4)] {
             let (sent, replay) = compacted((model.clone(), config.clone()), async {
                 let resumed = resume(paused(Some(format), recorded).await).await;
                 assert!(applied(&resumed), "{:?} {recorded:?}", config.family_id);
@@ -238,16 +238,16 @@ async fn a_run_recorded_before_plan_version_5_replays_its_views_bytes() {
     }
 }
 
-/// A GPT-6.2 run that froze `true` and recorded plan version 5 binds its encrypted reasoning:
-/// the view that changes the history before it is refused, and the request keeps the run's input
-/// and the reasoning. The run's recorded request replays to the same bytes. Once broca records
-/// plan version 5 on new runs, this is what every new GPT-6.2 session with the fact does.
+/// A new GPT-6.2 run that froze `true` binds its encrypted reasoning: the view that changes
+/// the history before it is refused, and the request keeps the run's input and the reasoning.
+/// The run's recorded request replays to the same bytes. A new run records plan version 5,
+/// so this is what every new GPT-6.2 session with the fact does.
 #[tokio::test]
 async fn a_bound_gpt_run_recorded_at_plan_version_5_binds_its_encrypted_reasoning() {
     for (model, mut config, family, format) in responses_routes() {
         config.preserved_reasoning = Some(true);
         compacted((model, config.clone()), async {
-            let resumed = resume(paused(Some(format), Some(5)).await).await;
+            let resumed = resume(paused(Some(format), None).await).await;
             assert!(!applied(&resumed), "{:?}", config.family_id);
             let requests = &resumed.outcome.requests;
             assert_eq!(requests.len(), 1);

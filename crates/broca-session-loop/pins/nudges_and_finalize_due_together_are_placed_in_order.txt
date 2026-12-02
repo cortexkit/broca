@@ -55,7 +55,7 @@ sha256:34c72a2e5f1fd93949765b6398ac4c63fa26c564a28d5de3baca2905ba0fa76f (10797 b
 == record count
 40
 == records
-sha256:e8b81badfda7c652501be54b3f2a4411662035f5f94a2bbc7ab900587841cd48 (14036 bytes)
+sha256:37e9a715e10539700b37158080f7a16c9a48dc961a548a17dc34d77d54e8e6a4 (14036 bytes)
 == tool calls
 [
     "\"batch_started_guarded [\\\"c0\\\"]\"",
@@ -78,7 +78,7 @@ sha256:34c72a2e5f1fd93949765b6398ac4c63fa26c564a28d5de3baca2905ba0fa76f (10797 b
 == record count
 40
 == records
-sha256:e8b81badfda7c652501be54b3f2a4411662035f5f94a2bbc7ab900587841cd48 (14036 bytes)
+sha256:37e9a715e10539700b37158080f7a16c9a48dc961a548a17dc34d77d54e8e6a4 (14036 bytes)
 == tool calls
 [
     "\"batch_started_guarded [\\\"c0\\\"]\"",

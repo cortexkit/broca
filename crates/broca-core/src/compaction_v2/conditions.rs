@@ -174,11 +174,13 @@ pub fn reasoning_fact(frozen_render_config: &serde_json::Value) -> Option<bool> 
         .map(|_| crate::signed_floor::drops_reasoning_before_change(frozen_render_config))
 }
 
-/// The plan version broca records on each new contract run. It stays 4 while the view library's
-/// `PLAN_VERSION` is 5, because a build from before this library version refuses to resume a run
-/// recorded at 5 ([`check_plan_version`]). It moves to the library's `PLAN_VERSION` one release
-/// after a build that reads 5 is live, so a rollback by one release keeps working.
-pub const RECORDED_PLAN_VERSION: u32 = 4;
+/// The plan version broca records on each new contract run: the view library's `PLAN_VERSION`.
+/// Runs recorded at 2, 3 or 4 keep checking and planning their views at 4, through the view
+/// library's `_at(4, ...)` forms (see [`ViewPlanVersion`]), so their requests keep their bytes.
+/// The release before broca started recording 5 already reads it, so a rollback by one release
+/// keeps working. A library that moves its `PLAN_VERSION` again fails the test that pins this
+/// constant, so the new version ships to readers first.
+pub const RECORDED_PLAN_VERSION: u32 = cortexkit_compaction_view::PLAN_VERSION;
 
 /// The plan version a run's views are checked and planned at, from the version the run
 /// recorded. Runs recorded at 2, 3 or 4 all plan at 4, as broca planned them before plan
@@ -406,17 +408,17 @@ mod reasoning_decision_tests {
     }
 }
 
-/// Broca records plan version 4 on new runs while the view library plans at 5, and each run's
-/// views plan at the version its record allows: 4 for every run recorded before 5, where an
-/// encrypted part never binds, and 5 for a run recorded at 5, where it does.
+/// Broca records the view library's plan version on new runs, and each run's views plan at
+/// the version its record allows: 4 for every run recorded at 2 to 4, where an encrypted
+/// part never binds, and 5 for a run recorded at 5, where it does.
 #[cfg(test)]
 mod plan_version_tests {
     use super::{check_plan_version, ViewPlanVersion, RECORDED_PLAN_VERSION};
     use cortexkit_role_compaction::part::Seal;
 
     #[test]
-    fn new_runs_record_4_and_every_recorded_version_plans_at_its_binding() {
-        assert_eq!(RECORDED_PLAN_VERSION, 4);
+    fn new_runs_record_5_and_every_recorded_version_plans_at_its_binding() {
+        assert_eq!(RECORDED_PLAN_VERSION, 5);
         assert_eq!(cortexkit_compaction_view::PLAN_VERSION, 5);
         for recorded in [2, 3, 4, 5] {
             assert!(check_plan_version(recorded).is_ok(), "{recorded}");

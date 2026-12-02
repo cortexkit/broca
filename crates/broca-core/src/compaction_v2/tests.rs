@@ -1114,8 +1114,8 @@ fn compaction_v2_plan_version_mismatch_refuses_by_name() {
         session_conditions::check_plan_version(cortexkit_compaction_view::PLAN_VERSION).is_ok()
     );
     assert!(session_conditions::check_plan_version(3).is_ok());
-    // A run recorded at 4, as broca records every new run, resumes under the library that plans
-    // at 5.
+    // A run recorded at 4, as broca recorded every new run before plan version 5, resumes
+    // under the library that plans at 5.
     assert!(session_conditions::check_plan_version(4).is_ok());
     let error = session_conditions::check_plan_version(1).unwrap_err();
     assert!(error.contains("compaction_plan_version 1"));

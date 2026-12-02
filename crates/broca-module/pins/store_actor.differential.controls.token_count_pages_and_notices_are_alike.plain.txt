@@ -19,7 +19,7 @@ sha256:b4f2c7592b29c354e19c33035552e5987907151b25ca2e79f4fcfa9f51bdc162 (6858 by
 == the runs' starts
 [
     Object {
-        "compaction_plan_version": Number(4),
+        "compaction_plan_version": Number(5),
         "context_limit": Number(200000),
         "hooks": Null,
         "run_id": String("r1"),

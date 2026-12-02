@@ -3039,8 +3039,8 @@ session refuses the log on load. Tool-result deliveries are a separate `delivere
 sender and template attributed by submission id; the render plan edits the stored output before
 appending kept deliveries. Every first-sent result kind can carry a queued tool-result send.
 
-Each run freezes a compaction plan version. New runs record version 4, though the view library
-plans at 5: a build that reads 5 ships one release before broca records 5, so a rollback by one
+Each run freezes a compaction plan version. New runs record the view library's version (5).
+The release before the one that started recording 5 already read it, so a rollback by one
 release can still resume every run. An unfinished run resumes only under a version broca plans:
 2, 3, 4 or the library's current version. Runs recorded at 2, 3 or 4 check and plan their views
 at 4, where an encrypted reasoning part (OpenAI Responses, ChatGPT) is never bound to the history
