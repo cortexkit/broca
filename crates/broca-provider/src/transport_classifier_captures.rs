@@ -38,14 +38,15 @@ fn kimi_body(family: WireFamilyId, message: &str) -> Value {
     json!({"error":{"type":kind,"message":message}})
 }
 
-fn assert_kimi_capture(family: WireFamilyId, message: &str) {
-    let error = classify(family, 403, &kimi_body(family, message));
+fn assert_kimi_wall(family: WireFamilyId, status: u16, message: &str) {
+    let error = classify(family, status, &kimi_body(family, message));
     assert_eq!(error.class, ErrorClass::Transient);
     assert_eq!(
         error.provider_code.as_deref(),
-        Some(ACCOUNT_LIMIT_EXHAUSTED)
+        Some(ACCOUNT_LIMIT_EXHAUSTED),
+        "{family:?} {status}: {message}"
     );
-    assert_eq!(error.status, Some(403));
+    assert_eq!(error.status, Some(status));
     assert_eq!(error.resets_at_ms, None);
     assert_eq!(error.resets_at_source, None);
     assert_eq!(error.limit_window, None);
@@ -102,24 +103,49 @@ fn anthropic_credit_message_requires_its_captured_status_type_and_no_code() {
 
 #[test]
 fn captured_kimi_weekly_membership_message_is_an_account_wall() {
-    assert_kimi_capture(WireFamilyId::OpenAiChat, KIMI_WEEKLY);
+    assert_kimi_wall(WireFamilyId::OpenAiChat, 403, KIMI_WEEKLY);
 }
 
 #[test]
 fn captured_kimi_five_hour_message_is_an_account_wall_on_both_captured_families() {
     for family in [WireFamilyId::OpenAiChat, WireFamilyId::AnthropicMessages] {
-        assert_kimi_capture(family, KIMI_FIVE_HOUR);
+        assert_kimi_wall(family, 403, KIMI_FIVE_HOUR);
     }
 }
 
 #[test]
 fn captured_kimi_billing_pricing_message_is_an_account_wall() {
-    assert_kimi_capture(WireFamilyId::AnthropicMessages, KIMI_BILLING_PRICING);
+    assert_kimi_wall(WireFamilyId::AnthropicMessages, 403, KIMI_BILLING_PRICING);
 }
 
 #[test]
 fn captured_kimi_billing_membership_message_is_an_account_wall() {
-    assert_kimi_capture(WireFamilyId::AnthropicMessages, KIMI_BILLING_MEMBERSHIP);
+    assert_kimi_wall(
+        WireFamilyId::AnthropicMessages,
+        403,
+        KIMI_BILLING_MEMBERSHIP,
+    );
+}
+
+#[test]
+fn kimi_usage_walls_match_on_both_routes_and_statuses() {
+    for family in [WireFamilyId::OpenAiChat, WireFamilyId::AnthropicMessages] {
+        for status in [403, 429] {
+            for message in [KIMI_WEEKLY, KIMI_FIVE_HOUR, KIMI_BILLING_MEMBERSHIP] {
+                assert_kimi_wall(family, status, message);
+            }
+        }
+    }
+}
+
+#[test]
+fn ordinary_kimi_throttle_stays_rate_limited() {
+    let body = json!({"error":{"type":"rate_limit_error","message":"Rate limit reached"}});
+    for family in [WireFamilyId::OpenAiChat, WireFamilyId::AnthropicMessages] {
+        let error = classify(family, 429, &body);
+        assert!(error.is_rate_limited(), "{family:?}: {error:?}");
+        assert_eq!(error.resets_at_ms, None);
+    }
 }
 
 #[test]
@@ -129,45 +155,41 @@ fn kimi_same_type_and_status_with_other_prose_is_not_an_account_wall() {
             "usage limit".into(),
             "The supplied usage limit option is invalid".into(),
             format!("quoted: {KIMI_FIVE_HOUR}"),
-            format!("{KIMI_FIVE_HOUR} extra advice"),
+            KIMI_FIVE_HOUR.replace("when the current 5-hour window ends", "soon"),
             KIMI_FIVE_HOUR.to_uppercase(),
         ] {
-            let error = classify(family, 403, &kimi_body(family, &message));
-            assert!(!error.is_account_limit_exhausted(), "{family:?}: {message}");
-            assert!(!error.is_billing_exhausted());
-            assert_eq!(error.resets_at_ms, None);
+            for status in [403, 429] {
+                let error = classify(family, status, &kimi_body(family, &message));
+                assert!(
+                    !error.is_account_limit_exhausted(),
+                    "{family:?} {status}: {message}"
+                );
+                assert!(!error.is_billing_exhausted());
+                assert_eq!(error.resets_at_ms, None);
+            }
         }
     }
 }
 
 #[test]
-fn kimi_messages_require_their_captured_family_status_type_pairs() {
+fn kimi_messages_require_an_allowed_family_and_status() {
     for family in [WireFamilyId::OpenAiChat, WireFamilyId::AnthropicMessages] {
         let body = kimi_body(family, KIMI_FIVE_HOUR);
-        for status in [400, 401, 429, 500] {
+        for status in [400, 401, 500] {
             assert!(!classify(family, status, &body).is_account_limit_exhausted());
         }
-        let mut other = body.clone();
-        other["error"]["type"] = json!("other_type");
-        assert!(!classify(family, 403, &other).is_account_limit_exhausted());
-        let mut other = body;
-        other["error"]["code"] = json!("different_code");
-        assert!(!classify(family, 403, &other).is_account_limit_exhausted());
+        for status in [403, 429] {
+            let wrong_family = classify(WireFamilyId::OpenAiResponses, status, &body);
+            assert!(!wrong_family.is_account_limit_exhausted());
+        }
     }
-    for message in [KIMI_BILLING_PRICING, KIMI_BILLING_MEMBERSHIP] {
-        assert!(!classify(
-            WireFamilyId::OpenAiChat,
-            403,
-            &kimi_body(WireFamilyId::OpenAiChat, message)
-        )
-        .is_account_limit_exhausted());
-    }
-    assert!(!classify(
-        WireFamilyId::AnthropicMessages,
-        403,
-        &kimi_body(WireFamilyId::AnthropicMessages, KIMI_WEEKLY)
-    )
-    .is_account_limit_exhausted());
+}
+
+#[test]
+fn kimi_usage_wall_without_an_error_type_is_an_account_wall() {
+    let body = json!({"error":{"message":KIMI_WEEKLY}});
+    let error = classify(WireFamilyId::OpenAiChat, 429, &body);
+    assert!(error.is_account_limit_exhausted());
 }
 
 fn meta_body(stamp: &str, seconds: u64) -> Value {

@@ -3779,26 +3779,41 @@ fn the_shared_chatgpt_policy_agrees_with_the_transport_on_every_status() {
 }
 
 #[tokio::test]
-async fn a_kimi_weekly_usage_limit_ends_the_run_after_one_attempt() {
+async fn kimi_chat_weekly_429_with_rate_limit_type_is_not_retried() {
+    let body = br#"{"error":{"message":"You've reached your weekly (7-day) usage limit. Your quota will reset when the current 7-day window ends. To continue now, purchase extra usage or upgrade your plan: https://www.kimi.com/settings/subscription?tab=quota","type":"rate_limit_error"}}"#;
+    assert_kimi_weekly_usage_limit_429(WireFamilyId::OpenAiChat, body).await;
+}
+
+#[tokio::test]
+async fn kimi_anthropic_weekly_429_with_error_code_is_not_retried() {
+    let body = br#"{"type":"error","error":{"message":"You've reached your weekly (7-day) usage limit. Your quota will reset when the current 7-day window ends. To continue now, purchase extra usage or upgrade your plan: https://www.kimi.com/settings/subscription?tab=quota","type":"permission_error","code":"rate_limit_exceeded"}}"#;
+    assert_kimi_weekly_usage_limit_429(WireFamilyId::AnthropicMessages, body).await;
+}
+
+async fn assert_kimi_weekly_usage_limit_429(family: WireFamilyId, body: &'static [u8]) {
     let server = ScriptedServer::start(vec![ScriptResponse::Http {
-        status: 403,
-        headers: Vec::new(),
-        body: KIMI_WEEKLY_USAGE_LIMIT_BODY.as_bytes(),
+        status: 429,
+        headers: vec![("Retry-After", "30")],
+        body,
     }])
     .await;
     let mut provider = retry_test_provider(&server, 0);
     let mut frozen = (*provider.frozen).clone();
-    frozen.family_id = WireFamilyId::OpenAiChat;
+    frozen.family_id = family;
     provider.frozen = Arc::new(frozen);
     let waits = use_virtual_retry_waits(&mut provider);
     let events = collect_step_events(&provider, CancellationToken::new(), None).await;
     let error = terminal_error(&events);
-    assert!(error.is_account_limit_exhausted());
     assert_eq!(
         error.provider_code.as_deref(),
-        Some(ACCOUNT_LIMIT_EXHAUSTED)
+        Some(ACCOUNT_LIMIT_EXHAUSTED),
+        "{error:?}"
     );
+    assert_eq!(error.class, ErrorClass::Transient);
+    assert_eq!(error.status, Some(429));
+    assert_eq!(error.retry_after_secs, None);
     assert_eq!(error.resets_at_ms, None);
+    assert_eq!(error.resets_at_source, None);
     assert_eq!(server.request_bodies().len(), 1);
     assert!(waits.lock().unwrap().is_empty());
 }

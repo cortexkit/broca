@@ -5298,6 +5298,23 @@ fn classify_account_limit_exhausted_with_auth(
     error: ProviderError,
 ) -> ProviderError {
     let family = context.family;
+    if kimi_usage_limit_reached(family, status, body) {
+        return ProviderError {
+            refusal: None,
+            class: ErrorClass::Transient,
+            provider_code: Some(ACCOUNT_LIMIT_EXHAUSTED.to_owned()),
+            // A short Retry-After on a Kimi usage-limit response does not give the quota reset.
+            retry_after_secs: None,
+            resets_at_ms: None,
+            resets_at_source: None,
+            limit_window: None,
+            account_ref: None,
+            credential_id: None,
+            affordable_max_tokens: None,
+            account_continue: None,
+            ..error
+        };
+    }
     if status == 402 {
         if let Some(unaffordable) = openrouter_credit_insufficient(body, &error) {
             return unaffordable;
@@ -5326,15 +5343,6 @@ fn classify_account_limit_exhausted_with_auth(
             }
             return exhausted;
         }
-    }
-    if status == 403
-        && error.provider_code.as_deref() != Some(OAUTH_NOT_ALLOWED_FOR_ORGANIZATION)
-        && matches!(
-            family,
-            crate::spec::WireFamilyId::OpenAiChat | crate::spec::WireFamilyId::AnthropicMessages
-        )
-    {
-        return kimi_usage_limit_reached(family, body, error);
     }
     if status != 429 {
         return error;
@@ -5887,58 +5895,44 @@ fn inception_payment_required(
     }
 }
 
-/// Captured Kimi usage walls have no absolute reset. Match only their complete messages under
-/// the observed wire discriminator; a window name does not supply a reset timestamp.
-fn kimi_usage_limit_reached(
-    family: crate::spec::WireFamilyId,
-    body: &str,
-    error: ProviderError,
-) -> ProviderError {
-    let Some(detail) = serde_json::from_str::<Value>(body)
-        .ok()
-        .and_then(|body| body.get("error").cloned())
-    else {
-        return error;
-    };
-    if detail.get("code").is_some() {
-        return error;
-    }
-    let matches = matches!(
-        (
+/// Kimi's quota sentences identify the limit without a particular error type, code, or link.
+/// A window name does not supply a reset timestamp.
+fn kimi_usage_limit_reached(family: crate::spec::WireFamilyId, status: u16, body: &str) -> bool {
+    if !matches!(status, 403 | 429)
+        || !matches!(
             family,
-            detail.get("type").and_then(Value::as_str),
-            detail.get("message").and_then(Value::as_str),
-        ),
-        (
-            crate::spec::WireFamilyId::OpenAiChat,
-            Some("access_terminated_error"),
-            Some(KIMI_WEEKLY_MESSAGE | KIMI_FIVE_HOUR_MESSAGE),
-        ) | (
-            crate::spec::WireFamilyId::AnthropicMessages,
-            Some("permission_error"),
-            Some(
-                KIMI_FIVE_HOUR_MESSAGE
-                    | KIMI_BILLING_PRICING_MESSAGE
-                    | KIMI_BILLING_MEMBERSHIP_MESSAGE
-            ),
+            crate::spec::WireFamilyId::OpenAiChat | crate::spec::WireFamilyId::AnthropicMessages
         )
-    );
-    if !matches {
-        return error;
+    {
+        return false;
     }
-    ProviderError {
-        refusal: None,
-        class: ErrorClass::Transient,
-        provider_code: Some(ACCOUNT_LIMIT_EXHAUSTED.to_owned()),
-        resets_at_ms: None,
-        resets_at_source: None,
-        limit_window: None,
-        account_ref: None,
-        credential_id: None,
-        affordable_max_tokens: None,
-        account_continue: None,
-        ..error
+    let Ok(body) = serde_json::from_str::<Value>(body) else {
+        return false;
+    };
+    let Some(detail) = body.get("error") else {
+        return false;
+    };
+    let matched = detail
+        .get("message")
+        .and_then(Value::as_str)
+        .is_some_and(|message| {
+            KIMI_USAGE_WALL_PREFIXES
+                .into_iter()
+                .any(|prefix| message.starts_with(prefix))
+        });
+    if matched {
+        let error_type = detail
+            .get("type")
+            .and_then(Value::as_str)
+            .filter(|value| crate::safe_provider_subcode(value));
+        tracing::info!(
+            target: "provider",
+            status,
+            error_type = ?error_type,
+            "Kimi usage limit matched"
+        );
     }
+    matched
 }
 
 /// Google's account quota wall: a 429 whose body's `error.details[]` holds a
@@ -6215,10 +6209,11 @@ use cortexkit_anthropic_policy::{
     UNIFIED_RESET as ANTHROPIC_UNIFIED_RESET, UNIFIED_STATUS as ANTHROPIC_UNIFIED_STATUS,
 };
 
-const KIMI_WEEKLY_MESSAGE: &str = "You've reached your weekly (7-day) usage limit. Your quota will reset when the current 7-day window ends. To continue now, purchase extra usage or upgrade your plan: https://www.kimi.com/membership/subscription?tab=quota";
-const KIMI_FIVE_HOUR_MESSAGE: &str = "You've reached your 5-hour usage limit. Your quota will reset when the current 5-hour window ends. To continue now, purchase extra usage or upgrade your plan: https://www.kimi.com/membership/subscription?tab=quota";
-const KIMI_BILLING_PRICING_MESSAGE: &str = "You've reached your usage limit for this billing cycle. Your quota will be refreshed in the next cycle. To continue now, purchase extra usage or upgrade your plan: https://www.kimi.com/code/#pricing";
-const KIMI_BILLING_MEMBERSHIP_MESSAGE: &str = "You've reached your usage limit for this billing cycle. Your quota will be refreshed in the next cycle. To continue now, purchase extra usage or upgrade your plan: https://www.kimi.com/membership/subscription?tab=quota";
+const KIMI_USAGE_WALL_PREFIXES: [&str; 3] = [
+    "You've reached your weekly (7-day) usage limit. Your quota will reset when the current 7-day window ends.",
+    "You've reached your 5-hour usage limit. Your quota will reset when the current 5-hour window ends.",
+    "You've reached your usage limit for this billing cycle. Your quota will be refreshed in the next cycle.",
+];
 
 /// The provider code for [`classify_chatgpt_upstream_key_rejection`].
 pub const CHATGPT_UPSTREAM_KEY_REJECTED: &str = "chatgpt_upstream_key_rejected";
