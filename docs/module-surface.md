@@ -907,7 +907,8 @@ Unknown levels and unsupported routes refuse before a model call with detail
 `{field: "service_tier", reason: "unsupported_tier"}`. An unsupported route names the
 level and model. Fast renders OpenAI `priority`; ultrafast renders `ultrafast`.
 ChatGPT sign-in routes (`openai_responses_chatgpt`) accept both levels without a priced mode:
-account routing applies the plan's eligibility rules, and the provider confirms what it serves.
+account routing applies the plan's eligibility rules, but the reply does not reliably report
+which tier was served.
 Other routes still require a priced mode for a non-standard tier, including priced input and
 output ultrafast modes on an OpenAI API route. Non-standard modes are never priced from base
 rates. Discovery lists family support, not model pricing or account eligibility.
@@ -921,7 +922,10 @@ With the switch on, `run.status` and `run.result` add optional
 `usage.service_tier_applied` (non-standard only) and `usage.service_tier_served`. Served comes
 only from provider statements, including an explicitly reported standard. Missing reports do
 not vote; conflicting reports leave served absent, including after restart. Unmapped served
-strings remain verbatim. The existing durable run/step records rebuild this projection;
+strings remain verbatim. For new ChatGPT sign-in attempts, the reply's `service_tier` echo
+is not a report. It contributes no served tier to run usage, including `usage.generation`,
+or to export facts; it does not change the applied tier or token counts.
+The existing durable run/step records rebuild this projection;
 there is no new durable usage accumulator. A mode-3 compaction session sends `compaction.ride` with
 cause `tier_change` before the first changed-tier request,
 including a return to standard, and its next notice

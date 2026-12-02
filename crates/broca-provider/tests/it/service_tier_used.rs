@@ -1,9 +1,8 @@
 //! The service tier a provider REPORTS having served a step at, per wire family.
 //!
-//! Every family records the tier exactly as the provider spelled it, from wherever that
-//! family reports it, and records nothing when the response reports nothing. It is never
-//! taken from the request: providers downgrade a requested tier (OpenAI priority to default
-//! on traffic ramp-up, Gemini priority to standard on congestion) and bill the tier they used.
+//! Families that report a tier record it as the provider spelled it, never from the
+//! request: providers can downgrade the requested tier and bill for the one they used.
+//! A missing or uninformative report is not evidence of any served tier.
 //!
 //! Synthetic fixtures preserve the provider field placement and terminal tier transitions
 //! in tests/live/captures and tests/fixtures without retaining real response content.
@@ -226,10 +225,10 @@ fn responses_records_the_terminal_tier_not_the_created_echo() {
 }
 
 #[test]
-fn chatgpt_codex_records_the_terminal_tier_from_a_recorded_stream() {
-    // A synthetic ChatGPT codex backend turn: created/in_progress echo "auto", completed reports
-    // "default".
+fn chatgpt_codex_ignores_the_terminal_tier_echo_from_a_recorded_stream() {
+    // ChatGPT echoes "default" even for requests that run faster than standard.
     let body = fixture("codex_reasoning_turn_response.sse");
+    assert!(body.contains(r#""service_tier":"default""#));
     assert_eq!(
         served(
             &OpenAiResponsesChatgpt,
@@ -237,7 +236,7 @@ fn chatgpt_codex_records_the_terminal_tier_from_a_recorded_stream() {
             &[],
             body.as_bytes()
         ),
-        tier("default")
+        nothing()
     );
 }
 

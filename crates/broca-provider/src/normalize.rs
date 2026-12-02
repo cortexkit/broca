@@ -59,6 +59,14 @@ impl ResponseEvidence {
     }
 
     pub(crate) fn observe_response(&mut self, response: &Value) {
+        self.observe_response_with_tier_reporting(response, true);
+    }
+
+    pub(crate) fn observe_response_with_tier_reporting(
+        &mut self,
+        response: &Value,
+        reports_service_tier: bool,
+    ) {
         if let Some(model) = response
             .get("model")
             .or_else(|| response.get("modelVersion"))
@@ -66,7 +74,11 @@ impl ResponseEvidence {
         {
             self.model_used = Some(model.to_owned());
         }
-        if let Some(tier) = response.get("service_tier").and_then(Value::as_str) {
+        if let Some(tier) = response
+            .get("service_tier")
+            .and_then(Value::as_str)
+            .filter(|_| reports_service_tier)
+        {
             self.service_tier_used = Some(tier.to_owned());
         }
         if let Some(speed) = response.get("speed").and_then(Value::as_str) {

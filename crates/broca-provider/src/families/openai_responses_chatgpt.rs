@@ -440,20 +440,20 @@ impl WireFamily for OpenAiResponsesChatgpt {
         frozen: &FrozenRenderConfig,
         step_id: StepId,
     ) -> Box<dyn StreamNormalizer> {
-        // The codex backend streams the same Responses SSE event union → reuse the proven
-        // OpenAI-Responses normalizer unchanged.
+        // The ChatGPT backend streams the Responses events but echoes `default` even
+        // when it serves a faster tier. The echo is not served-tier evidence.
         Box::new(ChatgptNormalizer {
             inner: OpenAiResponsesNormalizer::new_for_format(
                 step_id,
                 EncryptedReasoningFormat::OpenAiResponsesChatgpt,
             )
+            .without_service_tier_reporting()
             .with_text_state(frozen.provider_text_state),
         })
     }
 }
 
-/// Delegates to the OpenAI-Responses normalizer unchanged (the codex backend streams the
-/// same Responses SSE events). A thin wrapper so the family owns its own normalizer type.
+/// A thin wrapper over the shared Responses normalizer, configured for the ChatGPT wire.
 struct ChatgptNormalizer {
     inner: OpenAiResponsesNormalizer,
 }

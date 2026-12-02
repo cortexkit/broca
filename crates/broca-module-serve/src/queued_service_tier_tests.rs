@@ -25,6 +25,9 @@ fn install_queued_ultrafast_catalog() -> TestCatalog {
     value["models"]["openai/test-standard-only"] = standard;
     let mut fast_only = value["models"]["openai/test-ultrafast"].clone();
     fast_only.as_object_mut().unwrap().retain(|key, _| !key.ends_with(".mode.ultrafast"));
+    let mut responses = fast_only.clone();
+    responses["wire.npm"] = serde_json::json!({"value":"@ai-sdk/openai","from":"provider"});
+    value["models"]["openai/test-fast-responses"] = responses;
     value["models"]["openai/test-fast-only"] = fast_only;
     value["models"]["openai/test-other-fast"] = value["models"]["openai/test-ultrafast"].clone();
     let response = serde_json::from_value(value).unwrap();

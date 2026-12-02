@@ -1181,10 +1181,9 @@ pub struct OpenAiResponsesNormalizer {
     max_output_tokens: Option<u32>,
     started: bool,
     completed: bool,
-    /// `response.service_tier` from the TERMINAL response (completed or incomplete), verbatim.
-    /// Only the terminal one is read: `response.created` and `response.in_progress` echo the
-    /// requested value (`auto` in recorded codex streams) before the tier is decided, while
-    /// the terminal response reports the tier that served and billed the request.
+    reports_service_tier: bool,
+    /// On the API wire, the terminal (completed or incomplete) response states the
+    /// served tier. `response.created` and `response.in_progress` only echo the request.
     service_tier_used: Option<String>,
     /// The terminal response's `input_transformations`, verbatim: the reasoning items sent back
     /// in `input` that the API removed before the model ran, and why (`prefix_mismatch` when
@@ -1231,8 +1230,23 @@ impl OpenAiResponsesNormalizer {
             max_output_tokens: None,
             started: false,
             completed: false,
+            reports_service_tier: true,
             service_tier_used: None,
             input_transformations: None,
+        }
+    }
+
+    pub(crate) fn without_service_tier_reporting(mut self) -> Self {
+        self.reports_service_tier = false;
+        self
+    }
+
+    fn observe_response_evidence(&self, response: &Value) {
+        if let Some(evidence) = &self.response_evidence {
+            evidence
+                .lock()
+                .unwrap()
+                .observe_response_with_tier_reporting(response, self.reports_service_tier);
         }
     }
 
@@ -1337,8 +1351,8 @@ impl OpenAiResponsesNormalizer {
         let v = event.value()?;
         let event_type = v.get("type").and_then(Value::as_str).unwrap_or_default();
         if event_type == "response.created" {
-            if let (Some(evidence), Some(response)) = (&self.response_evidence, v.get("response")) {
-                evidence.lock().unwrap().observe_response(response);
+            if let Some(response) = v.get("response") {
+                self.observe_response_evidence(response);
             }
         }
         if event_type == "response.failed" {
@@ -1352,12 +1366,7 @@ impl OpenAiResponsesNormalizer {
                 if let Some(usage) = response.get("usage") {
                     self.merge_usage(usage);
                 }
-                self.response_evidence
-                    .as_ref()
-                    .unwrap()
-                    .lock()
-                    .unwrap()
-                    .observe_response(response);
+                self.observe_response_evidence(response);
             }
         }
 
@@ -1621,9 +1630,7 @@ impl OpenAiResponsesNormalizer {
             // still retain the previous permissive Value-based behavior.
             "response.completed" | "response.incomplete" => {
                 if let Some(resp) = v.get("response") {
-                    if let Some(evidence) = &self.response_evidence {
-                        evidence.lock().unwrap().observe_response(resp);
-                    }
+                    self.observe_response_evidence(resp);
                     if let Some(id) = resp.get("id").and_then(Value::as_str) {
                         self.response_id = Some(MessageId(id.to_owned()));
                     }
@@ -1643,7 +1650,11 @@ impl OpenAiResponsesNormalizer {
                         );
                         self.finish_reason = map_response_status(status);
                     }
-                    if let Some(tier) = resp.get("service_tier").and_then(Value::as_str) {
+                    if let Some(tier) = resp
+                        .get("service_tier")
+                        .and_then(Value::as_str)
+                        .filter(|_| self.reports_service_tier)
+                    {
                         self.service_tier_used = Some(tier.to_owned());
                     }
                     self.observe_input_transformations(resp.get("input_transformations"));
@@ -1906,7 +1917,7 @@ impl OpenAiResponsesNormalizer {
                 },
             );
         }
-        if let Some(tier) = response.service_tier {
+        if let Some(tier) = response.service_tier.filter(|_| self.reports_service_tier) {
             self.service_tier_used = Some(tier);
         }
         self.observe_input_transformations(response.input_transformations.as_ref());
@@ -2127,9 +2138,7 @@ impl StreamNormalizer for OpenAiResponsesNormalizer {
         if let Some(usage) = response.get("usage") {
             self.merge_usage(usage);
         }
-        if let Some(evidence) = &self.response_evidence {
-            evidence.lock().unwrap().observe_response(response);
-        }
+        self.observe_response_evidence(response);
     }
     fn set_response_evidence(&mut self, evidence: crate::normalize::SharedResponseEvidence) {
         self.response_evidence = Some(evidence);

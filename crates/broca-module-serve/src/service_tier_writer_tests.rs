@@ -15,12 +15,12 @@ struct TierServeRig {
 impl TierServeRig {
     async fn start(root: &std::path::Path, url: &str) -> Self {
         let (live, subc) = stand_in_executor(root).await;
-        Self::start_in(root, Some(url), live, Some(subc)).await
+        Self::start_in(root, Some(url), live, Some(subc), None).await
     }
 
     /// A rig whose runs `live` executes, as it is configured.
     async fn start_with_executor(root: &std::path::Path, live: LiveLoopExecutor) -> Self {
-        Self::start_in(root, None, live, None).await
+        Self::start_in(root, None, live, None, None).await
     }
 
     async fn start_in(
@@ -28,6 +28,7 @@ impl TierServeRig {
         url: Option<&str>,
         mut live: LiveLoopExecutor,
         subc: Option<tokio::task::JoinHandle<()>>,
+        billing: Option<broca_module::store_billing::StoreBilling>,
     ) -> Self {
         use broca_module::{DefaultOpener, LineageRegistry};
         use subc_protocol::{
@@ -41,16 +42,18 @@ impl TierServeRig {
         )
         .unwrap();
         let executor: Arc<dyn RunExecutor> = Arc::new(live);
-        let runtime = Arc::new(
-            broca_module::store_open::StoreRuntime::open(
-                root,
-                broca_session_store::keys::DeploymentKey::new(1, &[7; 32]),
-                Arc::clone(&executor),
-                std::time::Duration::from_millis(100),
-            )
-            .await
-            .unwrap(),
-        );
+        let mut runtime = broca_module::store_open::StoreRuntime::open(
+            root,
+            broca_session_store::keys::DeploymentKey::new(1, &[7; 32]),
+            Arc::clone(&executor),
+            std::time::Duration::from_millis(100),
+        )
+        .await
+        .unwrap();
+        if let Some(billing) = billing {
+            runtime = runtime.with_billing(billing);
+        }
+        let runtime = Arc::new(runtime);
         let opener = DefaultOpener::new(
             Arc::new(broca_core::FileLeaseStore::new(root.join("leases"))),
             executor,
@@ -1040,9 +1043,12 @@ async fn chatgpt_service_tier_admission_does_not_require_api_prices() {
     )
     .await;
     let http = resume_http_fixture_with_body(Some(concat!(
+        "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,",
+        "\"content_index\":0,\"delta\":\"done\"}\n\n",
         "event: response.completed\n",
         "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_test\",",
-        "\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\n",
+        "\"status\":\"completed\",\"service_tier\":\"default\",",
+        "\"usage\":{\"input_tokens\":2,\"output_tokens\":1}}}\n\n",
     )))
     .await;
     let executor = executor_with_capturing_vault(&root, &vault)
@@ -1053,7 +1059,12 @@ async fn chatgpt_service_tier_admission_does_not_require_api_prices() {
             )
             .unwrap(),
         );
-    let mut rig = TierServeRig::start_with_executor(&root, executor).await;
+    let export = Arc::new(broca_store::SqliteStore::open(root.join("run-index.db")).unwrap());
+    let billing = broca_module::store_billing::StoreBilling {
+        index: export.clone(),
+        resolver: Arc::new(broca_module_serve::ChargeBasisTable::shipped_defaults()),
+    };
+    let mut rig = TierServeRig::start_in(&root, None, executor, None, Some(billing)).await;
 
     let refusal = rig
         .call("session.send", json!({
@@ -1076,28 +1087,68 @@ async fn chatgpt_service_tier_admission_does_not_require_api_prices() {
         .any(|record| matches!(record, Record::RunStart(_))));
     assert!(http.requests.lock().unwrap().is_empty());
 
-    for (index, (model, tier, wire)) in [
-        ("test-fast-only", "ultrafast", "ultrafast"),
-        ("test-fast-only", "fast", "priority"),
-        ("test-standard-only", "fast", "priority"),
+    for (index, (auth, model, tier, wire)) in [
+        ("chatgpt", "test-fast-only", "ultrafast", "ultrafast"),
+        ("chatgpt", "test-fast-only", "fast", "priority"),
+        ("chatgpt", "test-standard-only", "fast", "priority"),
+        ("apikey", "test-fast-responses", "fast", "priority"),
     ].into_iter().enumerate() {
         let sent = rig
             .call("session.send", json!({
                 "prompt":"hello", "send_id":format!("{model}-{tier}"),
                 "model":{"provider":"openai","model":model},
-                "auth":{"method":"chatgpt"}, "service_tier":tier,
+                "auth":{"method":auth}, "service_tier":tier,
             }))
             .await;
         let run = tier_run(&sent);
-        let (_, result) = rig.ended(&run).await;
-        let result = tier_reply(&result);
-        assert_eq!(result["result"]["state"], "completed", "{result}");
-        // The applied tier is read from the run's frozen render configuration.
-        assert_eq!(result["result"]["usage"]["service_tier_applied"], tier);
+        let (status, result) = rig.ended(&run).await;
+        let (segment, attempt) = exported_tier_usage(&export, &run).await;
+        if index == 0 {
+            tier_sample("run.status.json", &status.body);
+            tier_sample("export-segment.json", &segment);
+            tier_sample("export-attempt.json", &attempt);
+        }
+        let api = auth == "apikey";
+        let abstract_tier = api.then(|| json!("standard"));
+        let raw_tier = api.then(|| json!("default"));
+        for frame in [&status, &result] {
+            let reply = tier_reply(frame);
+            assert_eq!(reply["result"]["state"], "completed", "{reply}");
+            let usage = &reply["result"]["usage"];
+            assert_eq!(usage["service_tier_applied"], tier);
+            assert_eq!(usage.get("service_tier_served"), abstract_tier.as_ref(), "{usage}");
+            let generation = usage["generation"].as_array().unwrap();
+            let [generation] = generation.as_slice() else {
+                panic!("expected one generation: {usage}");
+            };
+            assert_eq!(generation["output_tokens"], 1);
+            assert_eq!(generation.get("service_tier"), raw_tier.as_ref(), "{generation}");
+        }
+        let segment: serde_json::Value = serde_json::from_slice(&segment).unwrap();
+        assert_eq!(segment["usage"]["output_tokens"], 1);
+        if api {
+            assert_eq!(segment["usage_by_service_tier"]["default"], segment["usage"]);
+        } else {
+            assert!(segment.get("usage_by_service_tier").is_none(), "{segment}");
+        }
+        let attempt: serde_json::Value = serde_json::from_slice(&attempt).unwrap();
+        assert_eq!(attempt["requested_service_tier"], tier);
+        let rows = attempt["usage_by_model"].as_array().unwrap();
+        let [row] = rows.as_slice() else {
+            panic!("expected one usage share: {attempt}");
+        };
+        assert_eq!(row["usage"]["output_tokens"], 1);
+        assert_eq!(row.get("served_service_tier"), raw_tier.as_ref(), "{attempt}");
         let requests = http.requests.lock().unwrap();
         assert_eq!(requests.len(), index + 1);
         let request = &requests[index];
-        assert!(chatgpt_header_is(&request.headers, "chatgpt-account-id", "acct-chatgpt"));
+        assert_eq!(
+            chatgpt_header_is(&request.headers, "chatgpt-account-id", "acct-chatgpt"),
+            !api,
+        );
+        if api {
+            assert!(request.headers.starts_with("POST /v1/responses "), "{}", request.headers);
+        }
         let body = std::str::from_utf8(&request.body).unwrap();
         assert!(body.contains(&format!(r#""service_tier":"{wire}""#)), "{body}");
     }
@@ -1105,6 +1156,32 @@ async fn chatgpt_service_tier_admission_does_not_require_api_prices() {
     vault.assert_healthy();
     drop(vault);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Read committed facts, then encode their typed contents with the export serializer.
+async fn exported_tier_usage(export: &broca_store::SqliteStore, run: &str) -> (Vec<u8>, Vec<u8>) {
+    use broca_core::system_one_fact::UsageExportSegment;
+
+    broca_test_support::wait_until("tier run's segment and attempt facts", || async move {
+        let page = export.read_export_page(None, 100).unwrap();
+        let mut segment = None;
+        let mut attempt = None;
+        for fact in page.facts {
+            match fact.segment {
+                UsageExportSegment::Session(fact) if fact.run_id.0 == run => {
+                    assert!(segment.replace(serde_json::to_vec(&fact).unwrap()).is_none());
+                }
+                UsageExportSegment::Attempt(fact)
+                    if fact.run_id.0 == run && fact.usage_by_model.is_some() =>
+                {
+                    assert!(attempt.replace(serde_json::to_vec(&fact).unwrap()).is_none());
+                }
+                _ => {}
+            }
+        }
+        segment.zip(attempt).ok_or_else(|| "the run's spend is not yet visible".to_owned())
+    })
+    .await
 }
 
 /// What a rig's session made of three service tier sends: a creating send whose plan's model

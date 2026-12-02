@@ -108,7 +108,7 @@ fn response_evidence_regression_partly_tagged_iterations_keep_known_facts_withou
     );
 }
 
-async fn regression_created_then_disconnect(name: &str) {
+async fn regression_created_then_disconnect(name: &str, expected_tier: Option<&str>) {
     let (id, family) = evidence_family(name);
     let normalizer = family.normalizer(
         &families::frozen_config_for_family(id, "requested"),
@@ -130,19 +130,19 @@ async fn regression_created_then_disconnect(name: &str) {
     );
     let envelope = take_evidence_envelope(&mut trace);
     assert_eq!(envelope.model_used.as_deref(), Some("reported"));
-    assert_eq!(envelope.service_tier_used.as_deref(), Some("reported-tier"));
+    assert_eq!(envelope.service_tier_used.as_deref(), expected_tier);
     assert_eq!(envelope.usage, None);
     assert_eq!(envelope.finish_reason, None);
 }
 
 #[tokio::test]
 async fn response_evidence_regression_responses_created_metadata_survives_disconnect() {
-    regression_created_then_disconnect("openai_responses").await;
+    regression_created_then_disconnect("openai_responses", Some("reported-tier")).await;
 }
 
 #[tokio::test]
-async fn response_evidence_regression_chatgpt_created_metadata_survives_disconnect() {
-    regression_created_then_disconnect("chatgpt_codex").await;
+async fn response_evidence_regression_chatgpt_created_keeps_model_but_not_tier_on_disconnect() {
+    regression_created_then_disconnect("chatgpt_codex", None).await;
 }
 
 #[tokio::test]

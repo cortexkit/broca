@@ -130,7 +130,7 @@ async fn synthetic_response_evidence_family_usage_goldens_preserve_legacy_events
         );
         assert_eq!(envelope.usage_raw.as_ref(), Some(&raw), "{name}");
         let tier = match name {
-            "anthropic_messages" | "gemini" | "code_assist" => None,
+            "anthropic_messages" | "gemini" | "code_assist" | "chatgpt_codex" => None,
             _ => Some("provider-tier"),
         };
         assert_eq!(envelope.service_tier_used.as_deref(), tier, "{name}");
