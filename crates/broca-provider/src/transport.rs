@@ -2714,7 +2714,7 @@ fn maybe_dump_rendered_request(body: &Bytes, opts: &CallOptions, step_id: StepId
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         std::mem::drop(spawn_blocking_on(&handle, JobKind::Dump, write_dump));
     } else {
-        std::mem::drop(std::thread::spawn(write_dump));
+        std::mem::drop(broca_owner_only::thread::spawn(write_dump));
     }
 }
 
@@ -2774,7 +2774,7 @@ fn maybe_schedule_dump_retention_sweep(dir: &Path) {
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         std::mem::drop(spawn_blocking_on(&handle, JobKind::Retention, sweep));
     } else {
-        std::mem::drop(std::thread::spawn(sweep));
+        std::mem::drop(broca_owner_only::thread::spawn(sweep));
     }
 }
 

@@ -383,6 +383,7 @@ dependencies = [
 name = "broca-heap-profile"
 version = "0.4.174"
 dependencies = [
+ "broca-owner-only",
  "serde",
  "serde_json",
 ]
@@ -509,6 +510,8 @@ dependencies = [
 name = "broca-owner-only"
 version = "0.4.174"
 dependencies = [
+ "subc-os",
+ "tokio",
  "windows-sys 0.61.2",
 ]
 
@@ -3781,9 +3784,9 @@ dependencies = [
 
 [[package]]
 name = "subc-os"
-version = "0.1.54"
+version = "0.1.60"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "256bf8fb8c9b14c2eba092a53cd8b6dc0ae7b771802113c2fd731590c6fc4f14"
+checksum = "3e75591d0d83686a1bb9a17ba0eb3c5043f73df527c01b4b253dfcb7d6f8b9b1"
 dependencies = [
  "libc",
  "rustix",

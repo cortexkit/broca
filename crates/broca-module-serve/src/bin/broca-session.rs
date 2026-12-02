@@ -599,8 +599,18 @@ fn content_import_id(messages: &[broca_protocol::Message]) -> Result<String, Str
     ))
 }
 
-#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
-async fn main() {
+fn main() {
+    // What `#[tokio::main(flavor = "multi_thread", worker_threads = 2)]` builds, with each runtime
+    // thread protected from other programs on Windows.
+    broca_owner_only::thread::multi_thread_runtime()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("Failed building the Runtime")
+        .block_on(async_main())
+}
+
+async fn async_main() {
     let args = Args::parse();
     let json = args.json_events;
     std::process::exit(match run(args).await {

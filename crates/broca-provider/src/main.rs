@@ -7,8 +7,17 @@
 //! talking over the wire.
 #![forbid(unsafe_code)]
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    // What `#[tokio::main]` builds, with each runtime thread protected from other programs on
+    // Windows.
+    broca_owner_only::thread::multi_thread_runtime()
+        .enable_all()
+        .build()
+        .expect("Failed building the Runtime")
+        .block_on(async_main())
+}
+
+async fn async_main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         #[cfg(feature = "bench")]

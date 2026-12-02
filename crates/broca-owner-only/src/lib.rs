@@ -10,6 +10,11 @@ mod windows;
 #[cfg(all(windows, any(test, feature = "test-support")))]
 pub mod test_support;
 
+pub mod thread;
+
+#[cfg(test)]
+mod thread_sites_tests;
+
 /// The subset of file-open options used by private state writers.
 #[derive(Default)]
 pub struct OpenOptions {

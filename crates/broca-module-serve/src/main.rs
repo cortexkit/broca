@@ -58,7 +58,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 fn run_runtime<F: std::future::Future>(work: F) -> std::io::Result<F::Output> {
-    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    let mut builder = broca_owner_only::thread::multi_thread_runtime();
     builder.enable_all();
     // The heap profiler walks the stack inside the allocator, on top of whatever a worker was
     // doing, and a debug build's workers overflowed their 2 MiB under it; give them room.

@@ -8,5 +8,7 @@ repository.workspace = true
 description = "Opt-in sampling heap profiler for finding what a running broca holds"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+# Starts the profiler's thread protected, as every broca thread is; see its `thread` module.
+broca-owner-only.workspace = true
 serde.workspace = true
 serde_json.workspace = true

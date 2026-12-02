@@ -368,16 +368,14 @@ fn launch(
         stalled: false,
     };
     let thread_state = state.clone();
-    let thread = std::thread::Builder::new()
-        .name("broca-stall-watchdog".into())
-        .spawn(move || {
-            while !thread_state.stop.load(Ordering::Relaxed) {
-                std::thread::park_timeout(poll);
-                if !thread_state.stop.load(Ordering::Relaxed) {
-                    observer.tick(&thread_state);
-                }
+    let thread = broca_owner_only::thread::spawn_named("broca-stall-watchdog", move || {
+        while !thread_state.stop.load(Ordering::Relaxed) {
+            std::thread::park_timeout(poll);
+            if !thread_state.stop.load(Ordering::Relaxed) {
+                observer.tick(&thread_state);
             }
-        })?;
+        }
+    })?;
     let heartbeat = handle.spawn(heartbeat(state.clone(), beat));
     Ok(Watchdog {
         state,

@@ -342,30 +342,28 @@ pub(crate) fn start(dir: std::path::PathBuf) {
         eprintln!("heap-profile: cannot create {}: {error}", dir.display());
         return;
     }
-    let spawned = std::thread::Builder::new()
-        .name("heap-profile".into())
-        .spawn(move || {
-            // This thread only answers requests; none of its allocations are sampled.
-            let _guard = Guard::enter();
-            loop {
-                for path in std::fs::read_dir(&dir)
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .map(|entry| entry.path())
-                    .filter(|path| path.extension().is_some_and(|ext| ext == "request"))
-                {
-                    let pending = path.with_extension("pending");
-                    let written = std::fs::write(&pending, snapshot())
-                        .and_then(|()| std::fs::rename(&pending, path.with_extension("json")))
-                        .and_then(|()| std::fs::remove_file(&path));
-                    if let Err(error) = written {
-                        eprintln!("heap-profile: {}: {error}", path.display());
-                    }
+    let spawned = broca_owner_only::thread::spawn_named("heap-profile", move || {
+        // This thread only answers requests; none of its allocations are sampled.
+        let _guard = Guard::enter();
+        loop {
+            for path in std::fs::read_dir(&dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "request"))
+            {
+                let pending = path.with_extension("pending");
+                let written = std::fs::write(&pending, snapshot())
+                    .and_then(|()| std::fs::rename(&pending, path.with_extension("json")))
+                    .and_then(|()| std::fs::remove_file(&path));
+                if let Err(error) = written {
+                    eprintln!("heap-profile: {}: {error}", path.display());
                 }
-                std::thread::sleep(std::time::Duration::from_millis(200));
             }
-        });
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    });
     if let Err(error) = spawned {
         eprintln!("heap-profile: cannot start its thread: {error}");
     }
