@@ -188,6 +188,11 @@ pub trait Writer {
         call_key: &str,
     ) -> Result<Option<broca_session_store::record::ToolIntent>, SessionError>;
 
+    /// Whether a terminal of the open batch records structured proof that no request was sent.
+    fn tool_proved_unsent(&self, _batch: &str, _id: &broca_protocol::ToolCallId) -> bool {
+        false
+    }
+
     /// What the session's enrollment in the current compaction contract decided about the
     /// messages placed before it, or `None` for a session that never enrolled (see
     /// `Session::enrollment`). Damage when the session names decisions it can't read.

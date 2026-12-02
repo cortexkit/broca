@@ -477,8 +477,43 @@ async fn read_capabilities_concurrently(
 
 #[tokio::test]
 async fn pinned_guarded_dispatch_preserves_pin_and_exact_argument_bytes() {
-    let (conn, route, mut provider) = SubcConnection::in_process_for_test(5, 3);
-    let signals = broca_core::tool_plane::DispatchSignals::default();
+    check_pinned_guarded_dispatch(None).await;
+}
+
+#[tokio::test]
+async fn pinned_guarded_dispatch_writes_step_from_the_enqueue_boundary() {
+    check_pinned_guarded_dispatch(Some(cortexkit_role_tool_provider::call::CallStep::new(
+        "durable-message.42",
+        2,
+        vec![0],
+        vec![0],
+    )))
+    .await;
+}
+
+async fn check_pinned_guarded_dispatch(step: Option<cortexkit_role_tool_provider::call::CallStep>) {
+    let (conn, route, mut provider) = if step.is_some() {
+        SubcConnection::in_process_full_writer_for_test(5, 3)
+    } else {
+        SubcConnection::in_process_for_test(5, 3)
+    };
+    let guard = broca_core::tool_plane::ToolOpenGuard::default();
+    let synced = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let signals = if let Some(mut position) = step.clone() {
+        let synced = synced.clone();
+        let done = std::mem::take(&mut position.done);
+        guard
+            .with_call_step(move || {
+                let mut latest = position.clone();
+                if synced.load(Ordering::Relaxed) {
+                    latest.done.clone_from(&done);
+                }
+                latest
+            })
+            .signals()
+    } else {
+        guard.signals()
+    };
     let pin = format!("tp1:work:{}:7", "0".repeat(64));
     let arguments = r#"{ "value" : 1 }"#;
     let dispatch = conn.tool_call_raw_yieldable_guarded(
@@ -495,11 +530,25 @@ async fn pinned_guarded_dispatch_preserves_pin_and_exact_argument_bytes() {
         None,
         None,
     );
+    let mut dispatch = std::pin::pin!(dispatch);
+    if step.is_some() {
+        assert!(futures::poll!(&mut dispatch).is_pending());
+        assert_eq!(provider.pending_count_for_test(), 1);
+        synced.store(true, Ordering::Relaxed);
+        assert!(!provider.take_written_for_test().is_empty());
+    }
     let receive = async {
         let request = provider.next_request().await;
         let value: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
         assert_eq!(value["schema_pin"], pin);
         assert_eq!(value["call_key"], "lineage:7");
+        assert_eq!(
+            cortexkit_role_tool_provider::call::step(&value).unwrap(),
+            step
+        );
+        if step.is_none() {
+            assert!(value.get("step").is_none());
+        }
         assert!(
             String::from_utf8_lossy(&request.body).contains(&format!("\"arguments\":{arguments}"))
         );

@@ -345,7 +345,12 @@ pub struct DispatchSignals {
     steer_yields: Option<SteerYields>,
     dispatched_at: Option<std::sync::Arc<std::sync::OnceLock<u64>>>,
     release_baseline: Option<u64>,
+    call_step: Option<CallStepSource>,
 }
+
+type CallStepSource =
+    std::sync::Arc<dyn Fn() -> cortexkit_role_tool_provider::call::CallStep + Send + Sync>;
+
 impl DispatchSignals {
     pub fn new(
         cancel: Option<&tokio_util::sync::CancellationToken>,
@@ -359,7 +364,13 @@ impl DispatchSignals {
             steer_yields: None,
             dispatched_at: None,
             release_baseline: None,
+            call_step: None,
         }
+    }
+
+    /// Read the model position and its latest durable sibling results at enqueue.
+    pub fn call_step(&self) -> Option<cortexkit_role_tool_provider::call::CallStep> {
+        self.call_step.as_ref().map(|read| read())
     }
 
     /// The hand-back requests the run has taken so far, or `None` when it takes none.
@@ -491,6 +502,7 @@ impl From<&DispatchSignals> for ToolOpenGuard {
             steer_yields: signals.steer_yields.clone(),
             deadline: signals.deadline,
             release_baseline: signals.release_baseline,
+            call_step: signals.call_step.clone(),
         }
     }
 }
@@ -609,6 +621,7 @@ pub struct ToolOpenGuard {
     accepting_drain: Option<tokio_util::sync::CancellationToken>,
     steer_yields: Option<SteerYields>,
     release_baseline: Option<u64>,
+    call_step: Option<CallStepSource>,
     /// The run's step deadline, as an absolute instant: no route-open wait of the batch, and
     /// no open attempt in flight, outlasts it. `None` when the run has none, which leaves the
     /// plane's own patience as the only bound.
@@ -631,6 +644,7 @@ impl ToolOpenGuard {
             accepting_drain: None,
             steer_yields: None,
             release_baseline: None,
+            call_step: None,
             deadline: None,
         }
     }
@@ -678,6 +692,15 @@ impl ToolOpenGuard {
         self
     }
 
+    /// Attach one model call's position reader, not a snapshot taken before route or queue waits.
+    pub fn with_call_step(
+        mut self,
+        read: impl Fn() -> cortexkit_role_tool_provider::call::CallStep + Send + Sync + 'static,
+    ) -> Self {
+        self.call_step = Some(std::sync::Arc::new(read));
+        self
+    }
+
     /// The send-boundary signals matching this guard: the same tokens and deadline, for
     /// the physical enqueue that follows the open.
     pub fn signals(&self) -> DispatchSignals {
@@ -689,6 +712,7 @@ impl ToolOpenGuard {
             steer_yields: self.steer_yields.clone(),
             dispatched_at: None,
             release_baseline: self.release_baseline,
+            call_step: self.call_step.clone(),
         }
     }
     pub fn cancel_token(&self) -> Option<tokio_util::sync::CancellationToken> {

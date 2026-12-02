@@ -82,16 +82,16 @@ subc-os = { version = "=0.1.61", features = ["tokio"] }
 cortexkit-lease = "=0.1.9"
 cortexkit-log = "=0.3.7"
 cortexkit-role-harness = "=0.1.0"
-cortexkit-role-tool-provider = "=0.15.25"
+cortexkit-role-tool-provider = "=0.15.26"
 cortexkit-llm-tools = "=0.4.0"
-cortexkit-role-tool-provider-conformance = "=0.15.29"
-cortexkit-role-llm-runner = "=0.10.9"
+cortexkit-role-tool-provider-conformance = "=0.15.30"
+cortexkit-role-llm-runner = "=0.10.10"
 # Recorded v1 requests must keep the exact tag-rendering bytes of their original contract.
 cortexkit-role-llm-runner-v1 = { package = "cortexkit-role-llm-runner", version = "=0.7.48" }
 cortexkit-bus-naming = "=0.5.12"
 cortexkit-bus-trait = "=0.3.1"
 cortexkit-bus-nats = "=0.5.10"
-cortexkit-role-llm-runner-conformance = "=0.19.4"
+cortexkit-role-llm-runner-conformance = "=0.19.5"
 # Draft 2020-12 validation of structured-output values. Default features are off so the
 # validator has no HTTP or file retriever: a schema can never make broca fetch anything.
 jsonschema = { version = "=0.58.6", default-features = false }

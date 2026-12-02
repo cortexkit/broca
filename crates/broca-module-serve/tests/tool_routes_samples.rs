@@ -88,6 +88,7 @@ impl Fetcher for Catalog {
 struct FedFixture {
     targets: Mutex<HashMap<ToolCallId, String>>,
     dispatched: Mutex<Vec<(String, String, Value)>>,
+    steps: Mutex<HashMap<ToolCallId, cortexkit_role_tool_provider::call::CallStep>>,
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
     reject_registration: bool,
@@ -194,8 +195,14 @@ impl ToolPlane for FedFixture {
         ctx: &BatchCtx,
         call: &ToolCall,
         key: Option<DispatchKey<'_>>,
-        _: &ToolOpenGuard,
+        guard: &ToolOpenGuard,
     ) -> DispatchResult {
+        if let Some(step) = guard.signals().call_step() {
+            self.steps
+                .lock()
+                .unwrap()
+                .insert(call.tool_call_id.clone(), step);
+        }
         if call.tool_call_id.0 != "held-for-sample" {
             return self.dispatch(ctx, call).await;
         }
@@ -286,6 +293,70 @@ async fn tool_routes_legacy_render_keeps_exact_tool_bytes() {
         serde_json::to_string(&body["tools"]).unwrap(),
         r#"[{"function":{"description":"","name":"inspect","parameters":{"properties":{"machine":{"type":"string"}},"type":"object"}},"type":"function"},{"function":{"description":"","name":"read","parameters":{"properties":{"path":{"type":"string"}},"required":["path"],"type":"object"}},"type":"function"}]"#
     );
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn tool_routes_call_step_keeps_model_order_and_groups_by_the_routed_provider() {
+    broca_protocol::serve_tool_routes_for_test();
+    let mut rig = Rig::start("routes-call-step").await;
+    let transport = Arc::new(FedFixture::default());
+    *rig.script.tool_plane.lock().unwrap() = Some(transport.clone());
+    let v = vectors();
+    rig.script.push(&[
+        Step::Stream(vec![
+            call(
+                "first",
+                "read",
+                v["default_dispatch"]["model_arguments"].clone(),
+            ),
+            call("routed", "read", v["model_arguments"].clone()),
+            call(
+                "last",
+                "read",
+                v["default_dispatch"]["model_arguments"].clone(),
+            ),
+        ]),
+        Step::Text("done"),
+    ]);
+    send_with_catalog(&mut rig, plan(true), false, Catalog { sequential: true }).await;
+    rig.wait_for_finished(1).await;
+    let records = rig.records().await;
+    let message_id = records
+        .iter()
+        .find_map(|record| match record {
+            Record::StepStart(start) => start.mid.as_deref(),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        transport
+            .dispatched
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, module, _)| (id.as_str(), module.as_str()))
+            .collect::<Vec<_>>(),
+        [("first", "aft"), ("routed", REMOTE), ("last", "aft")],
+    );
+    {
+        let steps = transport.steps.lock().unwrap();
+        assert_eq!(steps.len(), 3);
+        for (index, id, earlier) in [
+            (0, "first", &[][..]),
+            (1, "routed", &[][..]),
+            (2, "last", &[0][..]),
+        ] {
+            let step = &steps[&ToolCallId(id.into())];
+            assert_eq!(step.message_id, message_id);
+            assert_eq!(step.index, index);
+            assert_eq!(step.earlier, earlier);
+            assert_eq!(
+                step.done, earlier,
+                "sequential dispatch waits for the durable result"
+            );
+        }
+    }
     rig.finish().await;
 }
 

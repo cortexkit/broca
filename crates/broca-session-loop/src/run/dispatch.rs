@@ -8,6 +8,8 @@ use cortexkit_role_llm_runner::tool_routes::{ToolRoute, ToolRoutes};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod step;
+
 pub(super) fn route_facts(
     manifest: &ToolManifest,
     calls: &[ToolCall],
@@ -261,6 +263,8 @@ pub(super) async fn dispatch_all<W: Writer, P, T: ToolPlane>(
     plan: &DispatchPlan<'_>,
 ) -> Result<Dispatched, LoopError> {
     use futures::stream::FuturesUnordered;
+    let positions = step::Positions::read(writer, plan.recorded_targets).await?;
+    let positions = positions.as_ref();
     let calls = plan.calls;
     let (requests, mut held_requests) = futures::channel::mpsc::unbounded::<HeldRequest>();
     let recorder = HeldChannel { requests };
@@ -337,6 +341,9 @@ pub(super) async fn dispatch_all<W: Writer, P, T: ToolPlane>(
                     Some((seams.now_ms)()),
                 );
                 writer.append(&records, true).await?;
+                if let Some(positions) = positions {
+                    positions.terminal(writer, plan.batch_id, &id, outcome);
+                }
                 if let Some(lifecycle) = seams.held {
                     lifecycle.terminal_synced(plan.ctx, &id).await;
                 }
@@ -389,7 +396,16 @@ pub(super) async fn dispatch_all<W: Writer, P, T: ToolPlane>(
                     )
                     .await
                 } else {
-                    dispatch_one(seams.tools, plan, call, key, recorder, &returned[index]).await
+                    dispatch_one(
+                        seams.tools,
+                        plan,
+                        call,
+                        key,
+                        recorder,
+                        &returned[index],
+                        positions,
+                    )
+                    .await
                 }
             });
             aborts[index] = Some(abort);
@@ -404,7 +420,16 @@ pub(super) async fn dispatch_all<W: Writer, P, T: ToolPlane>(
                 let Some(answer) = answer else {
                     continue;
                 };
-                let ended = settle(writer, seams, plan, &mut open_held, index, answer).await?;
+                let ended = settle(
+                    writer,
+                    seams,
+                    plan,
+                    &mut open_held,
+                    index,
+                    answer,
+                    positions,
+                )
+                .await?;
                 scope_end = scope_end.or(ended);
                 settled[index] = true;
                 continue;
@@ -445,7 +470,16 @@ pub(super) async fn dispatch_all<W: Writer, P, T: ToolPlane>(
                 let Some(answer) = answer.filter(|_| !settled[index]) else {
                     continue;
                 };
-                let ended = settle(writer, seams, plan, &mut open_held, index, answer).await?;
+                let ended = settle(
+                    writer,
+                    seams,
+                    plan,
+                    &mut open_held,
+                    index,
+                    answer,
+                    positions,
+                )
+                .await?;
                 scope_end = scope_end.or(ended);
                 settled[index] = true;
             }
@@ -489,6 +523,7 @@ async fn settle<W: Writer, P, T: ToolPlane>(
     open_held: &mut Vec<ToolCallId>,
     index: usize,
     resolved: Resolved,
+    positions: Option<&step::Positions>,
 ) -> Result<Option<String>, LoopError> {
     let Resolved {
         result,
@@ -530,6 +565,9 @@ async fn settle<W: Writer, P, T: ToolPlane>(
             record.unsent_intent_key = intent_key;
         }
         writer.append(&records, true).await?;
+        if let Some(positions) = positions {
+            positions.terminal(writer, plan.batch_id, &id, outcome);
+        }
         open_held.retain(|held| *held != id);
         if let Some(changes) = plan.changes {
             changes.tell(writer, seams).await;
@@ -563,6 +601,9 @@ async fn settle<W: Writer, P, T: ToolPlane>(
             record.unsent_intent_key = intent_key;
         }
         writer.append(&records, true).await?;
+        if let Some(positions) = positions {
+            positions.terminal(writer, plan.batch_id, &id, outcome);
+        }
     }
     Ok(scope_end)
 }
@@ -608,15 +649,18 @@ async fn dispatch_one<T: ToolPlane>(
     call_key: &str,
     recorder: &HeldChannel,
     returned: &AtomicBool,
+    positions: Option<&step::Positions>,
 ) -> Resolved {
     let key = DispatchKey {
         call_key,
         held_recorder: Some(recorder),
     };
+    let guard = positions.map(|positions| positions.guard(&call.tool_call_id, plan.guard));
+    let guard = guard.as_ref().unwrap_or(plan.guard);
     let sent = match plan.recorded_targets.get(&call.tool_call_id) {
         Some(Some(target)) => {
             tools
-                .dispatch_to_recorded_target(plan.ctx, call, target, key, plan.guard)
+                .dispatch_to_recorded_target(plan.ctx, call, target, key, guard)
                 .await
         }
         Some(None) => DispatchResult::NotSent {
@@ -624,7 +668,7 @@ async fn dispatch_one<T: ToolPlane>(
         },
         None => {
             tools
-                .dispatch_guarded(plan.ctx, call, Some(key), plan.guard)
+                .dispatch_guarded(plan.ctx, call, Some(key), guard)
                 .await
         }
     };

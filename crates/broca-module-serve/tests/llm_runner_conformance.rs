@@ -3863,6 +3863,9 @@ impl LlmRunnerSubject for BrocaSubject {
         if ZERO_DRAIN_STOP_DECLARED {
             capabilities.insert(Capability::ZeroDrainStop);
         }
+        if self.test_tool_routes {
+            capabilities.insert(Capability::ToolRoutesFixture);
+        }
         if broca_core::delivery_order::RIDES_V2_WRITER_ENABLED {
             capabilities.insert(Capability::Notices);
         }
@@ -5681,6 +5684,7 @@ fn expected_native_case_pins() -> Vec<(&'static str, CaseOutcome)> {
         .chain(include_str!("golden/llm_runner_0101.applicability.txt").lines())
         .chain(include_str!("golden/llm_runner_0102.applicability.txt").lines())
         .chain(include_str!("golden/llm_runner_0109.applicability.txt").lines())
+        .chain(include_str!("golden/llm_runner_01010.applicability.txt").lines())
         .map(|line| {
             let (status, row) = line.split_once(' ').unwrap();
             let (name, reason) = row.split_once(": ").unwrap_or((row, ""));

@@ -3001,6 +3001,19 @@ keys now preserve that recorded preparation key instead of incorrectly naming th
 dispatch intent. `run.tool_calls` already preserved it. Ordinary keys and all `run.status`
 bytes remain unchanged.
 
+Broca sends a top-level `step: {message_id, index, earlier, done}` on a model
+message's `tool.call` requests to providers. `message_id` identifies the recorded
+assistant message. Broca uses a stable digest if the id does not fit the
+`call_key` format (1–256 bytes, each printable ASCII from `0x21` to `0x7E`).
+`index` counts tool calls from zero in model order. `earlier` lists
+lower positions sent or still planned for the same provider module after tool
+routing; it excludes calls known not to have been sent. `done` is the subset
+with a durable result at dispatch. On restart broca uses the recorded message,
+positions and routing facts again, and reads which results are now durable.
+This metadata does not change broca's concurrent or sequential dispatch policy.
+Calls without a known model message position, including programmatic calls,
+omit `step`.
+
 An error `session.head` can carry `last_run_error: {class, retry_after_secs?,
 resets_at_ms?, provider_code?}`. Its values come from the error `run.status` reports
 for the same named run, with the same caller-facing class mapping. Fractional retry

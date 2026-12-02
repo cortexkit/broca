@@ -1028,7 +1028,8 @@ impl SubcConnection {
         preset: Option<&str>,
         call_key: Option<&str>,
     ) -> ConnResult<serde_json::Value> {
-        let body = Self::raw_tool_call_body(name, args_jcs, tool_call_id, preset, call_key, None)?;
+        let body =
+            Self::raw_tool_call_body(name, args_jcs, tool_call_id, preset, call_key, None, None)?;
         self.send_tool_call_body(route, deadline, name, body).await
     }
 
@@ -1561,8 +1562,9 @@ impl SubcConnection {
     async fn enqueue_approved(
         &self,
         runtime: &ConnectionRuntime,
-        frame: Frame,
+        route: &RouteHandle,
         signals: &broca_core::tool_plane::DispatchSignals,
+        frame: impl FnOnce() -> ConnResult<Frame>,
         log: Option<LiveYieldLog>,
     ) -> Result<ApprovedEnqueue, ApprovedSetupError> {
         let permit = tokio::select! {
@@ -1570,11 +1572,12 @@ impl SubcConnection {
             _ = signals.cancelled() => return Err(ApprovedSetupError::Interrupted),
             permit = runtime.write_tx.reserve() => permit.map_err(|_| ConnError::Transport("writer task closed before enqueue".into()))?,
         };
+        let frame = frame()?;
         let routes = runtime.route_epochs.lock().unwrap();
-        if routes.get(&frame.header.channel) != Some(&frame.header.epoch) {
+        if routes.get(&route.channel) != Some(&route.epoch) {
             return Err(ConnError::StaleRouteHandle(RouteHandle::new(
-                frame.header.channel,
-                frame.header.epoch,
+                route.channel,
+                route.epoch,
                 runtime.conn,
             ))
             .into());
@@ -2523,28 +2526,37 @@ impl SubcConnection {
         // All fallible setup belongs to one pre-push stage. There is no fallible
         // work after enqueue inside this block, so its errors can never mean sent.
         let before_push = async {
-            let body = Self::raw_tool_call_body(
-                name,
-                args_jcs,
-                tool_call_id,
-                preset,
-                call_key,
-                schema_pin,
-            )?;
             let corr = self.next_corr();
             let (runtime, registration, rx) =
                 self.register_route(route, (route.channel, route.epoch, corr))?;
-            let frame = Frame::build(
-                FrameType::Request,
-                data_flags(),
-                route.channel,
-                route.epoch,
-                corr,
-                body,
-            )
-            .map_err(|error| ConnError::Transport(error.to_string()))?;
             let observation = self
-                .enqueue_approved(&runtime, frame, signals, yield_log.clone())
+                .enqueue_approved(
+                    &runtime,
+                    route,
+                    signals,
+                    || {
+                        // A route or writer wait can outlast a sibling's durable result.
+                        let body = Self::raw_tool_call_body(
+                            name,
+                            args_jcs,
+                            tool_call_id,
+                            preset,
+                            call_key,
+                            schema_pin,
+                            signals.call_step().as_ref(),
+                        )?;
+                        Frame::build(
+                            FrameType::Request,
+                            data_flags(),
+                            route.channel,
+                            route.epoch,
+                            corr,
+                            body,
+                        )
+                        .map_err(|error| ConnError::Transport(error.to_string()))
+                    },
+                    yield_log.clone(),
+                )
                 .await?;
             // Route-open, bind and writer-capacity waits consume no provider reply budget.
             let wait = ToolReplyWait::enqueued(deadline, declared_reply, route.call_keepalive);
@@ -2586,6 +2598,7 @@ impl SubcConnection {
         preset: Option<&str>,
         call_key: Option<&str>,
         schema_pin: Option<&str>,
+        step: Option<&cortexkit_role_tool_provider::call::CallStep>,
     ) -> ConnResult<Vec<u8>> {
         serde_json::from_str::<&serde_json::value::RawValue>(args_jcs)
             .map_err(|error| ConnError::Protocol(format!("invalid approved arguments: {error}")))?;
@@ -2600,8 +2613,16 @@ impl SubcConnection {
             preset: preset.map(str::to_owned),
             output_refs: None,
         };
-        let body = serde_json::to_string(&envelope)
-            .map_err(|error| ConnError::Protocol(error.to_string()))?;
+        let json_error = |error: serde_json::Error| ConnError::Protocol(error.to_string());
+        let body = if let Some(step) = step {
+            let body = serde_json::to_value(&envelope).map_err(json_error)?;
+            let body = cortexkit_role_tool_provider::call::step_body(body, step)
+                .map_err(|error| ConnError::Protocol(error.message))?;
+            serde_json::to_string(&body)
+        } else {
+            serde_json::to_string(&envelope)
+        }
+        .map_err(json_error)?;
         let body = body.replacen(
             "\"arguments\":null",
             &format!("\"arguments\":{args_jcs}"),

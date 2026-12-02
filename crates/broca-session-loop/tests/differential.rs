@@ -489,6 +489,12 @@ struct Spy {
     /// The caller's cancel, which the `hold_cancel` tool's call triggers once its provider holds
     /// it: a caller who gives up on a run waiting on a held call.
     cancel_on_hold: Mutex<Option<CancellationToken>>,
+    step_calls: Option<StepCalls>,
+}
+
+#[derive(Default)]
+struct StepCalls {
+    seen: Mutex<Vec<(ToolCallId, cortexkit_role_tool_provider::call::CallStep)>>,
 }
 
 /// A provider that holds calls: the `hold` tool's provider answers with a held marker and
@@ -597,6 +603,7 @@ impl Spy {
             manifest: Mutex::new(None),
             keys: Mutex::new(Vec::new()),
             cancel_on_hold: Mutex::new(None),
+            step_calls: None,
         }
     }
 
@@ -773,6 +780,14 @@ impl ToolPlane for Spy {
         key: Option<DispatchKey<'_>>,
         guard: &ToolOpenGuard,
     ) -> DispatchResult {
+        if let Some(step_calls) = &self.step_calls {
+            let step = guard.signals().call_step().expect("model call has a step");
+            step_calls
+                .seen
+                .lock()
+                .unwrap()
+                .push((call.tool_call_id.clone(), step));
+        }
         self.note_route(call);
         let keyed = key.map(|key| {
             format!(
@@ -787,6 +802,21 @@ impl ToolPlane for Spy {
             call.input,
             keyed.as_deref().unwrap_or("unkeyed")
         ));
+        match call.tool_name.as_str() {
+            "unsent_without_proof" => {
+                return DispatchResult::NotSent {
+                    reason: "route unavailable".into(),
+                };
+            }
+            "unsent_with_proof" => {
+                return DispatchResult::Completed(ToolResult {
+                    tool_call_id: call.tool_call_id.clone(),
+                    output: ToolOutput::module_unavailable("aft", "module_warming", "test refusal"),
+                    is_error: true,
+                });
+            }
+            _ => {}
+        }
         if let (
             "hold" | "hold_brief" | "hold_cancel" | "hold_slow",
             Some(DispatchKey {
@@ -893,6 +923,9 @@ impl ToolPlane for Spy {
     }
 
     fn dispatch_target(&self, ctx: &BatchCtx, id: &ToolCallId) -> Option<String> {
+        if self.step_calls.is_some() {
+            return Some("aft".into());
+        }
         self.inner.dispatch_target(ctx, id)
     }
 
@@ -2895,8 +2928,23 @@ async fn new_from(
 /// [`new_from`], keeping the session's records and setup parts as a [`Source`].
 async fn new_source(
     scenario: &Scenario,
+    start: Option<Start>,
+    steps: Vec<Vec<NormalizedEvent>>,
+) -> Source {
+    Box::pin(new_source_with_plane(
+        scenario,
+        start,
+        steps,
+        &scenario.plane(),
+    ))
+    .await
+}
+
+async fn new_source_with_plane(
+    scenario: &Scenario,
     mut start: Option<Start>,
     steps: Vec<Vec<NormalizedEvent>>,
+    plane: &Spy,
 ) -> Source {
     let bind = bind();
     let snapshot = start.as_mut().and_then(|start| start.snapshot.take());
@@ -2992,7 +3040,6 @@ async fn new_source(
     if !held.is_empty() {
         provider.resuming();
     }
-    let plane = scenario.plane();
     let lifecycle = plane.lifecycle();
     let mut writer = Recording {
         session: &mut session,
@@ -3010,7 +3057,7 @@ async fn new_source(
     let seams = Seams {
         steer_yields: None,
         provider: &provider,
-        tools: &plane,
+        tools: plane,
         bind: bind.clone(),
         out: display_out.as_ref(),
         cancel: cancel.clone(),
@@ -3125,7 +3172,7 @@ async fn new_source(
         }
         RELEASED.with(|seen| *seen.borrow_mut() = whole);
     }
-    keys_match(writer.session, &plane).await;
+    keys_match(writer.session, plane).await;
     ids_resolve(writer.session).await;
     turns_have_facts(writer.session).await;
     outcome_keys_name_their_place(&writer);
@@ -6500,6 +6547,135 @@ async fn a_sequential_held_call_keeps_its_successor_unsent_until_resume() {
         Vec::new(),
     )
     .await;
+}
+
+fn first_step_mid(source: &Source) -> &str {
+    source
+        .records
+        .iter()
+        .find_map(|record| match record {
+            Record::StepStart(start) => start.mid.as_deref(),
+            _ => None,
+        })
+        .unwrap()
+}
+
+fn tool_steps(
+    plane: &Spy,
+) -> std::collections::BTreeMap<String, cortexkit_role_tool_provider::call::CallStep> {
+    plane
+        .step_calls
+        .as_ref()
+        .unwrap()
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(id, step)| (id.0.clone(), step.clone()))
+        .collect()
+}
+
+#[tokio::test]
+async fn tool_step_resumes_held_batch_with_same_message_and_new_durable_results() {
+    let tools = vec![
+        tool("read", ExecutionMode::Sequential),
+        tool("vetoed", ExecutionMode::Sequential),
+        tool("unsent_without_proof", ExecutionMode::Sequential),
+        tool("unsent_with_proof", ExecutionMode::Sequential),
+        tool("hold", ExecutionMode::Sequential),
+    ];
+    let scenario = Scenario {
+        input: vec![user("run in order")],
+        manifest: Some(hooked_manifest_with(&tools, &[])),
+        tools,
+        stop_when: Vec::new(),
+        steps: vec![
+            answer(
+                "model-id",
+                vec![
+                    call("first", "read", json!({"path":"a"})),
+                    call("denied", "vetoed", json!({})),
+                    call("ambiguous", "unsent_without_proof", json!({})),
+                    call("unsent", "unsent_with_proof", json!({})),
+                    call("held", "hold", json!({"job":1})),
+                    call("last", "read", json!({"path":"b"})),
+                ],
+                FinishReason::ToolCalls,
+            ),
+            text_step("answer", "done"),
+        ],
+    };
+    let mut plane = scenario.plane();
+    plane.step_calls = Some(StepCalls::default());
+    let source = Box::pin(new_source_with_plane(
+        &scenario,
+        None,
+        scenario.steps.clone(),
+        &plane,
+    ))
+    .await;
+    let observed = tool_steps(&plane);
+    let mid = first_step_mid(&source);
+    assert!(!observed.contains_key("denied"));
+    assert!(!observed.contains_key("last"));
+    assert_eq!(observed["held"].message_id, mid);
+    assert_eq!(observed["held"].index, 4);
+    // The local refusal has a Completed outcome with no structured proof it never left.
+    assert_eq!(observed["held"].earlier, [0, 2]);
+    assert_eq!(observed["held"].done, [0, 2]);
+    assert!(matches!(source.records.last(), Some(Record::Pause(_))));
+    let original_key = source
+        .records
+        .iter()
+        .find_map(|record| match record {
+            Record::ToolIntent(intent) if intent.tool_call_id.0 == "last" => {
+                intent.call_key.as_ref()
+            }
+            _ => None,
+        })
+        .unwrap();
+
+    let cut = source.cut(source.records.len());
+    assert!(
+        cut.snapshot.is_some(),
+        "resume must reopen the saved session"
+    );
+    let mut resumed_plane = scenario.plane();
+    resumed_plane.step_calls = Some(StepCalls::default());
+    resumed_plane.held.deposit(&ToolCallId("held".into()));
+    let resumed = Box::pin(new_source_with_plane(
+        &scenario,
+        Some(cut),
+        scenario.steps[1..].to_vec(),
+        &resumed_plane,
+    ))
+    .await;
+    assert_eq!(
+        end_reason(&resumed.records),
+        Some(RunFinishReason::Completed)
+    );
+    assert_eq!(
+        resumed_plane.keys().last(),
+        Some(&(ToolCallId("last".into()), original_key.clone()))
+    );
+    assert_eq!(
+        resumed
+            .records
+            .iter()
+            .filter(|record| matches!(record,
+                Record::ToolIntent(intent) if intent.tool_call_id.0 == "last"
+            ))
+            .count(),
+        1,
+        "resume must use the original intent"
+    );
+    let observed = tool_steps(&resumed_plane);
+    assert_eq!(observed.len(), 1, "only the held call's successor is sent");
+    let step = &observed["last"];
+    assert_eq!(step.message_id, mid);
+    assert_eq!(step.index, 5);
+    assert_eq!(step.earlier, [0, 2, 4]);
+    assert_eq!(step.done, [0, 2, 4]);
 }
 
 #[tokio::test]

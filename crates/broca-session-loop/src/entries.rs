@@ -110,6 +110,7 @@ pub struct Terminal {
     /// (`ToolOutcome::call_key`).
     call_key: Option<String>,
     unsent_intent_key: Option<String>,
+    nothing_sent: bool,
 }
 
 impl Terminal {
@@ -153,6 +154,13 @@ impl Terminal {
             seq,
             call_key: outcome.call_key.clone(),
             unsent_intent_key: outcome.unsent_intent_key.clone(),
+            nothing_sent: matches!(
+                reply.result.output,
+                ToolOutput::Error {
+                    nothing_sent: Some(true),
+                    ..
+                }
+            ),
         }
     }
 }
@@ -476,7 +484,18 @@ impl<W: Writer> Writer for Placed<'_, W> {
     }
 
     async fn tool_intent(&self, call_key: &str) -> Result<Option<ToolIntent>, SessionError> {
+        if let Some((intent, _)) = self.calls.intents.get(call_key) {
+            return Ok(Some(intent.clone()));
+        }
         self.inner.tool_intent(call_key).await
+    }
+
+    fn tool_proved_unsent(&self, batch: &str, id: &ToolCallId) -> bool {
+        self.calls
+            .terminals_of(batch)
+            .iter()
+            .find(|terminal| &terminal.tool_call_id == id)
+            .is_some_and(|terminal| terminal.nothing_sent || terminal.unsent_intent_key.is_some())
     }
 
     async fn seal_at_entry(
