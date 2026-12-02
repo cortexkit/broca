@@ -3784,9 +3784,9 @@ dependencies = [
 
 [[package]]
 name = "subc-os"
-version = "0.1.60"
+version = "0.1.61"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e75591d0d83686a1bb9a17ba0eb3c5043f73df527c01b4b253dfcb7d6f8b9b1"
+checksum = "1b136c45b369f97747d3d87e82c7bb428310227c641f50aa11306a5946d5c042"
 dependencies = [
  "libc",
  "rustix",

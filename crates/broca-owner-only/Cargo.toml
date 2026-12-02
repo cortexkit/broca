@@ -14,9 +14,7 @@ test-support = []
 # rather than inherited from the workspace, whose declaration turns on subc-os's `tokio` feature:
 # this crate and the heap profiler that depends on it must not pull Tokio in. Keep the version
 # equal to the workspace's; scripts/test-dependency-features.py checks it.
-subc-os = "=0.1.60"
+subc-os = "=0.1.61"
 
 [target.'cfg(windows)'.dependencies]
-# `Wdk_Foundation` is for subc-os, whose own manifest leaves it out though its Windows code needs
-# it; with subc-os's `tokio` feature off nothing else in this crate's graph turns it on.
-windows-sys = { version = "0.61", features = ["Wdk_Foundation", "Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_Memory", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_Memory", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects"] }
