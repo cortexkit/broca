@@ -284,6 +284,7 @@ fn tool_results(content: &[ContentBlock]) -> Message {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    broca_provider::tls::install_crypto_provider();
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let dry_run = args.first().is_some_and(|arg| arg == "--dry-run");
     if dry_run {

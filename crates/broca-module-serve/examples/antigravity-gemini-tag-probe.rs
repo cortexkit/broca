@@ -853,6 +853,7 @@ const USAGE: &str = "antigravity-gemini-tag-probe [--dry-run|--live] [--model go
 
 #[tokio::main]
 async fn main() {
+    broca_provider::tls::install_crypto_provider();
     let mut model = DEFAULT_MODEL.to_owned();
     let mut mode = None;
     let mut gap = 3;

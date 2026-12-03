@@ -60,6 +60,8 @@ pub mod factory;
 #[cfg(feature = "live")]
 pub mod live;
 #[cfg(feature = "live")]
+pub mod tls;
+#[cfg(feature = "live")]
 pub mod transport;
 
 #[cfg(feature = "live")]

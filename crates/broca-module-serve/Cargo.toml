@@ -44,10 +44,11 @@ cortexkit-role-routing = { workspace = true }
 cortexkit-model-batch = { workspace = true }
 cortexkit-llm-tools = { workspace = true }
 serde_jcs.workspace = true
-# System One's provider calls. The same release and TLS backend broca-provider builds, so the
-# lockfile gains no crate.
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
-broca-provider = { path = "../broca-provider" }
+# The decision models' direct provider calls (`src/system_one/`) use the same TLS provider and
+# roots as broca-provider.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots-no-provider"] }
+rustls.workspace = true
+broca-provider = { path = "../broca-provider", features = ["live"] }
 # Random bytes for the Claude Code persona's install id and per-episode prompt id. Already in
 # the lockfile.
 getrandom = "0.3"

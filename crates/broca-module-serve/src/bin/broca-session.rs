@@ -600,6 +600,7 @@ fn content_import_id(messages: &[broca_protocol::Message]) -> Result<String, Str
 }
 
 fn main() {
+    broca_provider::tls::install_crypto_provider();
     // What `#[tokio::main(flavor = "multi_thread", worker_threads = 2)]` builds, with each runtime
     // thread protected from other programs on Windows.
     tokio::runtime::Builder::new_multi_thread()

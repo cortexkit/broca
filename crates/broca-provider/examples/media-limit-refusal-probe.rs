@@ -225,6 +225,7 @@ fn run() -> Result<(), &'static str> {
 }
 
 fn main() {
+    broca_provider::tls::install_crypto_provider();
     if let Err(error) = run() {
         eprintln!("{NAME}: {error}");
         std::process::exit(1);

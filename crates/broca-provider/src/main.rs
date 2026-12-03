@@ -8,6 +8,8 @@
 #![forbid(unsafe_code)]
 
 fn main() {
+    #[cfg(feature = "live")]
+    broca_provider::tls::install_crypto_provider();
     // What `#[tokio::main]` builds, with each runtime thread protected from other programs on
     // Windows.
     tokio::runtime::Builder::new_multi_thread()

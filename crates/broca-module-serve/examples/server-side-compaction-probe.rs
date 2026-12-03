@@ -710,6 +710,7 @@ fn skip_step(live: bool, openai_ready: bool, credential: Credential) -> bool {
 
 #[tokio::main]
 async fn main() -> Result<(), &'static str> {
+    broca_provider::tls::install_crypto_provider();
     let args = Args::parse();
     if args.openai_model == args.replay_model
         && matches!(args.only, Case::All | Case::Openai | Case::CrossModel)

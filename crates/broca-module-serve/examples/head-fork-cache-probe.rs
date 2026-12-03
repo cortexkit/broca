@@ -996,6 +996,7 @@ async fn run(args: Args) -> Result<()> {
 
 #[tokio::main]
 async fn main() {
+    broca_provider::tls::install_crypto_provider();
     if let Err(error) = run(Args::parse()).await {
         eprintln!("head-fork-cache-probe: {error}");
         std::process::exit(1);

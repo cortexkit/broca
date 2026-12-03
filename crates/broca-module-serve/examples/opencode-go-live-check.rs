@@ -1116,6 +1116,7 @@ async fn run(args: Args) -> Result<(), String> {
 
 #[tokio::main]
 async fn main() {
+    broca_provider::tls::install_crypto_provider();
     let args = Args::parse();
     if let Err(error) = run(args).await {
         eprintln!("opencode-go-live-check: {error}");

@@ -711,6 +711,7 @@ mod tests {
             ..Default::default()
         });
         let url = start_stand_in(provider.clone()).await;
+        broca_provider::tls::install_crypto_provider();
         let client = reqwest::Client::new();
         for _ in 0..2 {
             let reply = client

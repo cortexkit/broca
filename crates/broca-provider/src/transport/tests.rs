@@ -5972,6 +5972,7 @@ async fn response_header_stall_uses_stream_timeout_classification() {
     };
     let (tx, _rx) = tokio::sync::mpsc::channel(1);
     let task = tokio::spawn(async move {
+        crate::tls::install_crypto_provider();
         drive_stream_with_header_timeout(
             &reqwest::Client::new().into(),
             &PreparedHttpRequest::from(request),
@@ -6015,6 +6016,7 @@ async fn local_first_byte_wait_uses_the_content_deadline() {
         body: Vec::new(),
     });
     let task = tokio::spawn(async move {
+        crate::tls::install_crypto_provider();
         drive_stream(
             &reqwest::Client::new().into(),
             &request,
@@ -6090,6 +6092,7 @@ async fn non_2xx_error_body_stall_times_out_and_classifies_by_status() {
     };
     let (tx, _rx) = tokio::sync::mpsc::channel(1);
     let task = tokio::spawn(async move {
+        crate::tls::install_crypto_provider();
         drive_stream(
             &reqwest::Client::new().into(),
             &PreparedHttpRequest::from(request),
@@ -6385,6 +6388,7 @@ async fn oversized_http_error_body_is_rejected_by_the_live_read_path() {
         body: Vec::new(),
     };
     let (tx, _rx) = tokio::sync::mpsc::channel(1);
+    crate::tls::install_crypto_provider();
     let error = drive_stream(
         &reqwest::Client::builder().build().unwrap().into(),
         &PreparedHttpRequest::from(request),

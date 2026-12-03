@@ -923,6 +923,7 @@ async fn run() -> Result<String, Box<dyn std::error::Error>> {
 
 #[tokio::main]
 async fn main() {
+    broca_provider::tls::install_crypto_provider();
     match run().await {
         Ok(verdict) => {
             println!("VERDICT: {verdict}");

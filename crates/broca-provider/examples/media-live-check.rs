@@ -785,6 +785,7 @@ fn plan_summary(routes: &[Route], live: bool, stages: usize) -> Result<Value, &'
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
+    broca_provider::tls::install_crypto_provider();
     if let Err(code) = run().await {
         eprintln!("media-live-check: {code}; no credential or response details are logged");
         std::process::exit(1);

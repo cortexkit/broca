@@ -846,6 +846,7 @@ async fn connect(
     use tracing::instrument::WithSubscriber;
     // Dependency trace logs may dump frame or handshake contents. Keep library IO silent;
     // the transport emits only its own payload-free diagnostics outside this scope.
+    crate::tls::install_crypto_provider();
     let connected = connect_async_with_config(upgrade, Some(config), false)
         .with_subscriber(tracing::subscriber::NoSubscriber::default())
         .await;
@@ -2272,6 +2273,7 @@ mod pump_tests {
             body: br#"{"model":"m","input":[]}"#.to_vec(),
         }
         .into();
+        crate::tls::install_crypto_provider();
         let client: ProviderHttpClient = reqwest::Client::new().into();
         let clock = Clock::default();
         let (tx, _rx) = mpsc::channel(256);

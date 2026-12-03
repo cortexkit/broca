@@ -1213,6 +1213,7 @@ async fn run_after_tool_result(
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    broca_provider::tls::install_crypto_provider();
     let args = Args::parse(std::env::args().skip(1))?;
     let mut frozen = if args.placement == Placement::AfterToolResult {
         anthropic::after_tool_result_frozen(&args.model, None)

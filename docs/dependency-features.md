@@ -5,9 +5,11 @@ selections. A workspace build can therefore enable more features on shared crate
 than a later `-p` build, producing different fingerprints and recompilation.
 
 The workspace manifests share the normal feature sets for Tokio, serde_json,
-tokio-util, futures, async-trait, sha2 and the pinned tungstenite clients. Members
+tokio-util, futures, async-trait, sha2, rustls and the pinned tungstenite clients. Members
 inherit those definitions rather than adding their own features. Optional provider
 dependencies remain optional, behind `live`; inheritance does not enable them.
+Provider HTTPS and WebSocket connections use rustls with AWS-LC and WebPKI roots,
+preferring hybrid X25519MLKEM768 while still offering X25519.
 
 Tokio's `test-util` is **dev-only**, declared identically in every member. It must
 not enter the production graph: its paused-clock support adds synchronization to
@@ -30,8 +32,8 @@ cargo tree --locked -p broca-module-serve -e features,no-dev -i tokio --target a
 
 `broca-module-serve` owns the `ck-broca` binary. This tree must contain no
 `tokio feature "test-util"`; a tree including dev-dependencies should contain it.
-Similarly, `cargo tree --locked -p broca-provider -e normal,build` without `live`
-must remain free of reqwest, rustls, ring, hyper and tungstenite.
+Similarly, the default `cargo tree --locked -p broca-provider -e normal,build`
+must remain free of reqwest, rustls, ring, AWS-LC, hyper and tungstenite.
 
 `python3 scripts/test-dependency-features.py` checks these graphs, their non-empty
 roots, and consistent dev Tokio declarations across workspace members. CI runs it

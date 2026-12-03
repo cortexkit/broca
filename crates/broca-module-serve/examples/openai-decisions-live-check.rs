@@ -218,6 +218,7 @@ fn show(count: Option<u64>) -> String {
 
 #[tokio::main]
 async fn main() -> Result<(), String> {
+    broca_provider::tls::install_crypto_provider();
     // The client's cached-token warning goes to stderr, so a cache hit on the repeated pair shows.
     tracing_subscriber::registry().with(ClientWarnings).init();
     let args = Args::parse();

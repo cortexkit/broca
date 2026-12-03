@@ -210,6 +210,7 @@ impl std::fmt::Debug for JournaledHttpClients {
 }
 
 fn build_http_pool(builder: reqwest::ClientBuilder, decode: bool) -> reqwest::Client {
+    crate::tls::install_crypto_provider();
     builder
         .gzip(decode)
         .deflate(decode)
@@ -823,9 +824,8 @@ pub fn build_single_attempt_http_client() -> ProviderHttpClient {
 
 /// The connection settings both of a provider client's reqwest clients share.
 ///
-/// No provider connection follows a redirect. A request carries its credential in a header,
-/// and reqwest drops only `Authorization` and cookies when a redirect changes host, never a key
-/// header such as `x-api-key`, so following one could hand a key to a host nobody approved.
+/// No provider connection follows a redirect: reqwest removes `Authorization` and cookies
+/// on a host change, but a header such as `x-api-key` could reach an unapproved host.
 fn provider_client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .connect_timeout(PROVIDER_CONNECT_TIMEOUT)

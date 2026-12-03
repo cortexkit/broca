@@ -129,7 +129,7 @@ class DependencyGraphProof(unittest.TestCase):
                 output = tree("-p", package, "-e", "normal,build", "--target", "all")
                 self.assertRegex(output, r"\A" + re.escape(package) + r" v\d")
                 self.assertIsNone(re.search(
-                    r"\b(?:reqwest|rustls|ring|hyper|tungstenite|tokio-tungstenite) v",
+                    r"\b(?:reqwest|rustls|ring|aws-lc-rs|aws-lc-sys|hyper|tungstenite|tokio-tungstenite) v",
                     output,
                 ))
 

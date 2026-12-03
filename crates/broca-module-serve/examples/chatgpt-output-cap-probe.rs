@@ -151,6 +151,7 @@ async fn attempt(body: &str, token: &str, account: &str, session: &str) -> Obser
         extensions.permessage_deflate = Some(DeflateConfig::default());
         let mut config = WebSocketConfig::default();
         config.extensions = extensions;
+        broca_provider::tls::install_crypto_provider();
         let (mut socket, response) =
             match connect_async_with_config(request, Some(config), false).await {
                 Ok(pair) => pair,
@@ -248,6 +249,7 @@ async fn live(requests: [Value; 2]) -> Result<(), &'static str> {
 
 #[tokio::main]
 async fn main() {
+    broca_provider::tls::install_crypto_provider();
     let mut model = DEFAULT_MODEL.to_owned();
     let mut mode = None;
     let mut args = std::env::args().skip(1);

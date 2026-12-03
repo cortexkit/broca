@@ -51,6 +51,7 @@ const LEASE_SWEEP_DELAY: Duration = Duration::from_secs(300);
 const OPENAI_DECISIONS_SERVED: bool = false;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    broca_provider::tls::install_crypto_provider();
     let startup_at = Instant::now();
     broca_module::diagnostics::initialize();
     broca_module_serve::serve::initialize_session_readers();

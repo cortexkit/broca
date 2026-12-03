@@ -375,6 +375,7 @@ async fn live(model: &str) -> Result<(), &'static str> {
 
 #[tokio::main]
 async fn main() {
+    broca_provider::tls::install_crypto_provider();
     let mut model = DEFAULT_MODEL.to_owned();
     let mut run_live = false;
     let mut args = std::env::args().skip(1);

@@ -122,6 +122,7 @@ impl Output {
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() {
+    broca_provider::tls::install_crypto_provider();
     let raw_args: Vec<_> = std::env::args_os().collect();
     let json_requested = raw_args.iter().any(|argument| argument == "--json");
     let args = match Args::try_parse_from(&raw_args) {

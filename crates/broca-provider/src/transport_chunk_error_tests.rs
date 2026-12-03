@@ -109,6 +109,7 @@ data: {"type":"response.incomplete","delta":"cut"#
     let logs = ProviderWarnings::default();
     let mut trace = AttemptTrace::default();
     let clock = broca_core::clock::Clock::default();
+    crate::tls::install_crypto_provider();
     let error = drive_attempt(
         &reqwest::Client::new().into(),
         &request,

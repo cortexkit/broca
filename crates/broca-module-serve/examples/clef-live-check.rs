@@ -253,6 +253,7 @@ fn show(count: Option<u64>) -> String {
 
 #[tokio::main]
 async fn main() -> Result<(), String> {
+    broca_provider::tls::install_crypto_provider();
     let args = Args::parse();
     if args.count == 0 || args.count > MAX_REQUESTS {
         return Err(format!("--count is 1 to {MAX_REQUESTS}"));

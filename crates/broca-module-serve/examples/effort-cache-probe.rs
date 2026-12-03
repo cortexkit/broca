@@ -30,6 +30,7 @@ fn message(role: Role, text: String) -> Message {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    broca_provider::tls::install_crypto_provider();
     let id = CredentialId::parse("chatgpt:openai").ok_or("invalid credential id")?;
     let handle = load_devtools_handle(&id)?;
     let subc = std::env::var_os("SUBC_SOCKET")

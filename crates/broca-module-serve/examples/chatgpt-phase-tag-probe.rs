@@ -985,6 +985,7 @@ fn usage_error(reason: &str) -> ! {
 
 #[tokio::main]
 async fn main() {
+    broca_provider::tls::install_crypto_provider();
     let mut model = DEFAULT_MODEL.to_owned();
     let mut variant = Some(DEFAULT_VARIANT.to_owned());
     let mut mode = None;

@@ -1069,6 +1069,7 @@ fn capture_record(probe: &Probe, capture: &Capture) -> String {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
+    broca_provider::tls::install_crypto_provider();
     if let Err(error) = run(Args::parse()).await {
         eprintln!("clairic-live-probe: {error}");
         std::process::exit(1);

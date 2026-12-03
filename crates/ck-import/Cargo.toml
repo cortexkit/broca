@@ -17,6 +17,7 @@ broca-module = { path = "../broca-module" }
 broca-owner-only.workspace = true
 broca-module-serve = { path = "../broca-module-serve" }
 broca-protocol = { path = "../broca-protocol" }
+broca-provider = { path = "../broca-provider", features = ["live"] }
 broca-subc = { path = "../broca-subc" }
 ck-session-import = { path = "../ck-session-import" }
 clap = { version = "4", features = ["derive"] }
