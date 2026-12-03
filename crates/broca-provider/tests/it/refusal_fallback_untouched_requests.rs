@@ -109,13 +109,23 @@ fn conversation() -> CallOptions {
 fn request(family: &dyn WireFamily, frozen: &FrozenRenderConfig) -> Value {
     let body = family.render(frozen, &conversation());
     let request = family.endpoint(frozen, &AuthHandle::Bearer("token".into()), body);
-    // A per-request correlation id is drawn fresh for each request; only its presence counts.
+    // Three header values change without the request changing, so the pins can't hold them and
+    // only their presence counts: a per-request correlation id drawn fresh for each request, the
+    // Claude Code client's OS and architecture headers, which name the machine running the test,
+    // and broca's own user agent, which carries the release version.
+    let own_user_agent = concat!("broca/", env!("CARGO_PKG_VERSION"));
     let headers: Vec<(String, String)> = request
         .headers
         .into_iter()
         .map(|(name, value)| {
             if name.eq_ignore_ascii_case("x-client-request-id") {
                 (name, "<fresh per request>".into())
+            } else if name.eq_ignore_ascii_case("x-stainless-os")
+                || name.eq_ignore_ascii_case("x-stainless-arch")
+            {
+                (name, "<this machine>".into())
+            } else if name.eq_ignore_ascii_case("user-agent") && value == own_user_agent {
+                (name, "broca/<this release>".into())
             } else {
                 (name, value)
             }

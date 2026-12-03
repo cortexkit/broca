@@ -16,7 +16,7 @@
       ],
       [
         "user-agent",
-        "broca/0.4.181"
+        "broca/<this release>"
       ],
       [
         "authorization",
@@ -78,7 +78,7 @@
       ],
       [
         "x-stainless-arch",
-        "x64"
+        "<this machine>"
       ],
       [
         "x-stainless-lang",
@@ -86,7 +86,7 @@
       ],
       [
         "x-stainless-os",
-        "Linux"
+        "<this machine>"
       ],
       [
         "x-stainless-package-version",
@@ -164,7 +164,7 @@
       ],
       [
         "x-stainless-arch",
-        "x64"
+        "<this machine>"
       ],
       [
         "x-stainless-lang",
@@ -172,7 +172,7 @@
       ],
       [
         "x-stainless-os",
-        "Linux"
+        "<this machine>"
       ],
       [
         "x-stainless-package-version",
