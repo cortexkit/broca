@@ -378,6 +378,10 @@ fn select_provider_profile(
             .limits
             .request_bytes
             .filter(|_| family == provider.wire_family);
+        let document_cap = model
+            .limits
+            .document_bytes_per_request
+            .filter(|_| family == provider.wire_family);
         select_model_profile(
             family,
             quirk,
@@ -385,6 +389,7 @@ fn select_provider_profile(
             model,
             compaction_media_limits,
             request_cap,
+            document_cap,
         )
     };
     if provider.quirks.media.is_none() {
@@ -999,6 +1004,7 @@ pub fn select_model_media_profile(
         model,
         false,
         model.limits.request_bytes,
+        model.limits.document_bytes_per_request,
     )
 }
 
@@ -1009,6 +1015,7 @@ fn select_model_profile(
     model: &ModelSpec,
     compaction_media_limits: bool,
     ordinary_request_cap: Option<u64>,
+    ordinary_document_cap: Option<u64>,
 ) -> MediaProfile {
     let mut profile = select_media_profile(
         family,
@@ -1064,23 +1071,37 @@ fn select_model_profile(
         profile
             .compaction_limits
             .get_or_insert_with(Default::default);
-    } else if let Some(cap) = ordinary_request_cap.filter(|&cap| cap >= 4) {
-        // A whole-body cap cannot replace OpenAI's separate combined-file budget.
-        // Retain the conservative body limit until that file budget can be enforced separately.
-        let cap = match profile.profile {
+    } else {
+        // The catalog now serves OpenAI's separate combined-file budget as
+        // `limit.document_bytes_per_request`. With that budget the whole-request cap is
+        // the smaller catalog fact; without it a catalog whole-body cap still cannot
+        // replace the separate file budget, so ordinary fitting keeps the conservative
+        // body limit. Other families use the catalog whole-body cap directly.
+        let document_cap = ordinary_document_cap.filter(|&cap| cap >= 4);
+        let request_cap = ordinary_request_cap.filter(|&cap| cap >= 4);
+        let effective = match profile.profile {
             MediaProfileId::OpenaiChat | MediaProfileId::OpenaiResponses => {
-                cap.min(profile.request_cap_bytes)
+                match (request_cap, document_cap) {
+                    (Some(request), Some(budget)) => Some(request.min(budget)),
+                    // Without a whole-body fact, broca's body limit still bounds the request:
+                    // the budget covers file inputs only.
+                    (None, Some(budget)) => Some(budget.min(profile.request_cap_bytes)),
+                    (Some(request), None) => Some(request.min(profile.request_cap_bytes)),
+                    (None, None) => None,
+                }
             }
-            _ => cap,
+            _ => request_cap,
         };
-        profile.request_cap_bytes = cap;
-        // Changing the cap must not age more history unless the new ceiling requires it.
-        // Four bytes is the minimum cap that permits positive trigger and target thresholds.
-        profile.aging.byte_trigger = profile.aging.byte_trigger.min(cap / 2);
-        profile.aging.byte_target = profile
-            .aging
-            .byte_target
-            .min(profile.aging.byte_trigger / 2);
+        if let Some(cap) = effective {
+            profile.request_cap_bytes = cap;
+            // Changing the cap must not age more history unless the new ceiling requires it.
+            // Four bytes is the minimum cap that permits positive trigger and target thresholds.
+            profile.aging.byte_trigger = profile.aging.byte_trigger.min(cap / 2);
+            profile.aging.byte_target = profile
+                .aging
+                .byte_target
+                .min(profile.aging.byte_trigger / 2);
+        }
     }
     if let Some(count) = model.limits.images_per_request {
         profile.image.max_count = Some(count);
@@ -1629,7 +1650,10 @@ mod tests {
         let provider = provider("openai", native, Some(MediaQuirk::Openai));
         let id = "gpt-5.5";
         let mut model = model(id, serde_json::json!(["image", "pdf"]), Some(1_000_000));
+        // No document budget: the catalog whole-body cap cannot replace the separate
+        // combined-file budget, so ordinary fitting keeps the conservative body limit.
         model.limits.request_bytes = Some(512 * MB);
+        model.limits.document_bytes_per_request = None;
         for family in [native, chat] {
             let profile = select_model_media_profile(family, provider.quirks.media, id, &model);
             assert_eq!(profile.request_cap_bytes, 50 * MB);
@@ -1637,7 +1661,44 @@ mod tests {
         let switched = select_provider_media_profile(chatgpt, &provider, id, &model);
         assert_eq!(switched.request_cap_bytes, 50 * MB);
 
+        // The catalog now serves the combined-file budget: the cap is the smaller catalog
+        // fact, replacing broca's own 50 MB proxy.
+        model.limits.document_bytes_per_request = Some(50 * MB);
+        for family in [native, chat] {
+            let profile = select_model_media_profile(family, provider.quirks.media, id, &model);
+            assert_eq!(profile.request_cap_bytes, 50 * MB);
+            assert_eq!(profile.validate(), Ok(()));
+        }
+
+        model.limits.document_bytes_per_request = Some(40 * MB);
+        for family in [native, chat] {
+            let profile = select_model_media_profile(family, provider.quirks.media, id, &model);
+            assert_eq!(profile.request_cap_bytes, 40 * MB);
+            assert_eq!(profile.validate(), Ok(()));
+        }
+        // A document budget alone caps the request when the whole-body fact is absent, but
+        // never above broca's own body limit.
+        model.limits.request_bytes = None;
+        for family in [native, chat] {
+            let profile = select_model_media_profile(family, provider.quirks.media, id, &model);
+            assert_eq!(profile.request_cap_bytes, 40 * MB);
+        }
+        model.limits.document_bytes_per_request = Some(100 * MB);
+        for family in [native, chat] {
+            let profile = select_model_media_profile(family, provider.quirks.media, id, &model);
+            assert_eq!(profile.request_cap_bytes, 50 * MB);
+        }
+        model.limits.document_bytes_per_request = Some(40 * MB);
+
+        // A ChatGPT-family route keeps the table value even when the catalog states both
+        // facts for the serving family.
+        model.limits.request_bytes = Some(512 * MB);
+        model.limits.document_bytes_per_request = Some(40 * MB);
+        let switched = select_provider_media_profile(chatgpt, &provider, id, &model);
+        assert_eq!(switched.request_cap_bytes, 50 * MB);
+
         model.limits.request_bytes = Some(40 * MB);
+        model.limits.document_bytes_per_request = None;
         let first_party = select_provider_media_profile(native, &provider, id, &model);
         assert_eq!(first_party.request_cap_bytes, 40 * MB);
         let switched = select_provider_media_profile(chatgpt, &provider, id, &model);

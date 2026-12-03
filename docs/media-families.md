@@ -273,7 +273,7 @@ the model. The tables below describe broca's local policy and fallbacks:
 
 | Limit | Ordinary sessions | Sessions with `compaction-media-limits/v1` |
 |---|---|---|
-| Whole request bytes | `limit.request_bytes` for the serving wire family, otherwise the profile cap. OpenAI Chat and Responses still use at most 50 MB as a proxy for the separate combined-file budget. | The catalog's `limit.request_bytes` when stated, otherwise the profile cap. |
+| Whole request bytes | `limit.request_bytes` for the serving wire family, otherwise the profile cap. OpenAI Chat and Responses use the smaller of that and the catalog's `limit.document_bytes_per_request` when the budget is stated, otherwise at most the 50 MB profile cap as a proxy for the separate combined-file budget. | The catalog's `limit.request_bytes` when stated, otherwise the profile cap. |
 | Request-wide count | `limit.images_per_request` when stated, otherwise the profile's image count; counts images only. Other per-kind totals are local policy. | Catalog count and `limit.images_per_request.counted_kinds` where stated. A catalog count without kinds counts both images and documents. Other per-kind totals stay local. |
 | Image sides | A catalog `limit.image_long_edge_px` replaces the table dimensions along with its conditional `limit.image_long_edge_px.above_images.<n>` facts. Without a base, table dimensions still apply. | Base bound as in ordinary sessions. The request-wide compaction check also uses a catalog conditional even without a base; it counts image and document blocks, and the tightest applicable bound wins. |
 | Per-item bytes, formats, and carriers | broca's profile, wire adapter, and store rules. A format alone does not establish an inline carrier. broca does not measure document pages. | Same local checks. |
@@ -398,9 +398,10 @@ https://developers.openai.com/api/reference/resources/responses/methods/create
 | count limit per request | 1,500 images | all files together at most 50 MB | — | — |
 
 - **Count-dependent dimension limit:** none documented.
-- **Request cap:** the catalog states 512 MB total for covered models, but files
-  have a separate 50 MB combined budget. **broca choice:** ordinary fitting retains
-  the smaller 50 MB body cap until it can enforce the combined-file budget separately.
+- **Request cap:** the catalog states 512 MB total for covered models, and
+  `limit.document_bytes_per_request` states the separate 50 MB combined file budget.
+  Ordinary fitting caps at the smaller stated catalog fact when the budget is stated,
+  otherwise at most the 50 MB body cap as a proxy for that budget.
 - **Token estimate:** image: `⌈1.2 × min(⌈w/32⌉ × ⌈h/32⌉, 30,000)⌉`. OpenAI's current
   models bill 32-px patches times a 1.2 multiplier, after resizing to the model's
   detail budget (for example 2,500 patches at `high`, 10,000 at `original` on
@@ -475,8 +476,9 @@ OpenAI's own Chat Completions endpoint.
 | count limit per request | 1,500 images | 50 MB for all files together | not documented | — |
 
 - **Count-dependent dimension limit:** none documented.
-- **Request cap:** the same 512 MB catalog whole-body limit on covered models and
-  the same 50 MB combined-file proxy for ordinary fitting as `openai_responses`.
+- **Request cap:** the same 512 MB catalog whole-body limit and the same catalog
+  `limit.document_bytes_per_request` combined-file budget as `openai_responses`;
+  ordinary fitting uses the smaller stated fact, otherwise the 50 MB proxy.
 - **Token estimate:** image: the `openai_responses` rule. Document and audio: fixed
   estimates.
 

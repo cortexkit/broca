@@ -68,6 +68,7 @@ pub const FUSIFORM_FACT_PREFIXES: &[&str] = &[
     "limit.images_per_request",
     "limit.images_per_request.counted_kinds",
     "limit.request_bytes",
+    "limit.document_bytes_per_request",
     "limit.image_long_edge_px",
     "capability.attachment",
     "capability.input_modalities",
@@ -221,6 +222,7 @@ struct ServingModel {
     images_per_request: Option<u32>,
     images_per_request_counted_kinds: Option<Vec<broca_protocol::media_limits::MediaKind>>,
     request_bytes: Option<u64>,
+    document_bytes_per_request: Option<u64>,
     image_long_edge_px: Option<u32>,
     image_long_edge_px_above_images: BTreeMap<u32, u32>,
     attachment: CapabilityFlag,
@@ -276,6 +278,7 @@ impl Default for ServingModel {
             images_per_request: None,
             images_per_request_counted_kinds: None,
             request_bytes: None,
+            document_bytes_per_request: None,
             image_long_edge_px: None,
             image_long_edge_px_above_images: BTreeMap::new(),
             attachment: CapabilityFlag::Absent,
@@ -323,6 +326,7 @@ impl ServingModel {
             images_per_request: model.limits.images_per_request,
             images_per_request_counted_kinds: model.limits.images_per_request_counted_kinds.clone(),
             request_bytes: model.limits.request_bytes,
+            document_bytes_per_request: model.limits.document_bytes_per_request,
             image_long_edge_px: model.limits.image_long_edge_px,
             image_long_edge_px_above_images: model.limits.image_long_edge_px_above_images.clone(),
             attachment: model.capabilities.attachment,
@@ -371,6 +375,7 @@ impl ServingModel {
                 images_per_request: self.images_per_request,
                 images_per_request_counted_kinds: self.images_per_request_counted_kinds.clone(),
                 request_bytes: self.request_bytes,
+                document_bytes_per_request: self.document_bytes_per_request,
                 image_long_edge_px: self.image_long_edge_px,
                 image_long_edge_px_above_images: self.image_long_edge_px_above_images.clone(),
             },
@@ -1607,6 +1612,7 @@ fn serving_model_from_facts(
         images_per_request: positive_u32_fact(identity, facts, "limit.images_per_request"),
         images_per_request_counted_kinds: counted_media_kinds_fact(identity, facts),
         request_bytes: request_bytes_fact(identity, facts),
+        document_bytes_per_request: document_bytes_fact(identity, facts),
         image_long_edge_px: positive_u32_fact(identity, facts, "limit.image_long_edge_px"),
         image_long_edge_px_above_images: image_long_edge_conditionals_fact(identity, facts),
         attachment: optional_capability_fact(identity, facts, "capability.attachment")?,
@@ -1938,6 +1944,19 @@ fn request_bytes_fact(identity: &str, facts: &BTreeMap<String, Value>) -> Option
             .as_u64()
             .filter(|value| (1..=9_007_199_254_740_991).contains(value))
     })
+}
+
+fn document_bytes_fact(identity: &str, facts: &BTreeMap<String, Value>) -> Option<u64> {
+    media_fact(
+        identity,
+        facts,
+        "limit.document_bytes_per_request",
+        |value| {
+            value
+                .as_u64()
+                .filter(|value| (1..=9_007_199_254_740_991).contains(value))
+        },
+    )
 }
 
 fn positive_u32_fact(identity: &str, facts: &BTreeMap<String, Value>, key: &str) -> Option<u32> {

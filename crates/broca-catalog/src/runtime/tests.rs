@@ -2852,6 +2852,89 @@ fn the_requested_fact_prefixes_deliver_the_output_limit() {
     );
 }
 
+/// `limit.document_bytes_per_request` parses like `limit.request_bytes`: a positive number
+/// is served, absent and null read as unknown, and a malformed value warns and reads as
+/// unknown without excluding the row. The prefix list must request it, or the fact never
+/// arrives and every omitted budget silently takes the fallback.
+#[test]
+fn document_bytes_per_request_fact_parses_present_absent_and_malformed() {
+    assert!(FUSIFORM_FACT_PREFIXES.contains(&"limit.document_bytes_per_request"));
+    let mut full = response(100);
+    let row = full
+        .models
+        .get_mut("anthropic/claude-sonnet-4-5")
+        .expect("fixture row");
+    row.insert(
+        "limit.document_bytes_per_request".into(),
+        serde_json::json!(50_000_000u64),
+    );
+    for facts in full.models.values_mut() {
+        facts.retain(|fact, _| {
+            FUSIFORM_FACT_PREFIXES
+                .iter()
+                .any(|prefix| fact.starts_with(prefix))
+        });
+    }
+    let served = loaded(&full, CatalogSource::Fusiform, None).expect("filtered response loads");
+    assert_eq!(
+        served
+            .catalog
+            .model_for_serving("anthropic", "claude-sonnet-4-5")
+            .expect("served")
+            .1
+            .limits
+            .document_bytes_per_request,
+        Some(50_000_000),
+        "limit.document_bytes_per_request must survive the prefix filter",
+    );
+
+    let mut absent = response(100);
+    let row = loaded(&absent, CatalogSource::Fusiform, None)
+        .expect("loads")
+        .catalog
+        .model_for_serving("anthropic", "claude-sonnet-4-5")
+        .expect("served")
+        .1;
+    assert_eq!(row.limits.document_bytes_per_request, None);
+    absent
+        .models
+        .get_mut("anthropic/claude-sonnet-4-5")
+        .unwrap()
+        .insert("limit.document_bytes_per_request".into(), Value::Null);
+    let row = loaded(&absent, CatalogSource::Fusiform, None)
+        .expect("null loads")
+        .catalog
+        .model_for_serving("anthropic", "claude-sonnet-4-5")
+        .expect("served")
+        .1;
+    assert_eq!(row.limits.document_bytes_per_request, None);
+
+    for malformed in [
+        serde_json::json!(0),
+        serde_json::json!(-1),
+        serde_json::json!(1.5),
+        serde_json::json!("50000000"),
+        serde_json::json!(true),
+        serde_json::json!([]),
+        serde_json::json!({}),
+        serde_json::json!(9_007_199_254_740_992u64),
+    ] {
+        let mut response = response(100);
+        response
+            .models
+            .get_mut("anthropic/claude-sonnet-4-5")
+            .unwrap()
+            .insert("limit.document_bytes_per_request".into(), malformed.clone());
+        let row = loaded(&response, CatalogSource::Fusiform, None)
+            .expect("a malformed document budget must not exclude the row")
+            .catalog
+            .model_for_serving("anthropic", "claude-sonnet-4-5")
+            .expect("row still serves")
+            .1;
+        assert_eq!(row.limits.document_bytes_per_request, None, "{malformed}");
+    }
+}
+
 /// An equal-version qualified response cannot replace either the serving state or its LKG.
 ///
 /// The in-memory reuse path used to persist qualified responses without materializing them, so

@@ -485,6 +485,10 @@ pub struct Limits {
     /// Maximum bytes of the encoded request body, when published by the catalog.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_bytes: Option<u64>,
+    /// Combined size of all document (file) inputs in one request, when published by
+    /// the catalog as `limit.document_bytes_per_request`. Absent means unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_bytes_per_request: Option<u64>,
     /// Published unconditional longest image side, in pixels. Unknown keeps the adapter table.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_long_edge_px: Option<u32>,
