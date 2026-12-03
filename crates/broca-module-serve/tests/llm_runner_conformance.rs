@@ -5083,6 +5083,7 @@ impl LlmRunnerSubject for BrocaSubject {
         session: &str,
     ) -> Result<bool, HarnessError> {
         retention_clock::deletion_finished(&handle.state_root, &self.bind_identity(session))
+            .map_err(|error| HarnessError::new(format!("checking deletion of {session}: {error}")))
     }
     fn retention_probe_params(
         &self,

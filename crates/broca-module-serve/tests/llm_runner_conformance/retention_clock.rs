@@ -110,6 +110,7 @@ impl BrocaSubject {
         let mut pulse = control["offset_ms"].as_i64().unwrap_or(0);
         let deadline = Instant::now() + DELETION_WAIT;
         let mut next_pulse = Instant::now();
+        let mut last_probe_error = None;
         loop {
             if Instant::now() >= next_pulse {
                 pulse = if pulse == 0 { 1 } else { 0 };
@@ -136,14 +137,20 @@ impl BrocaSubject {
                 next_pulse = Instant::now() + Duration::from_secs(1);
             }
             if log_count(&logs, "retention sweep complete") > before
-                && (!due || deletion_finished(&state, &key)?)
+                && (!due
+                    || poll_deletion(&state, &key, &mut last_probe_error).map_err(|error| {
+                        HarnessError::new(format!("checking deletion of {session}: {error}"))
+                    })?)
             {
                 return Ok(());
             }
             if Instant::now() >= deadline {
-                return Err(HarnessError::new(
-                    "retention clock did not complete due daemon deletion",
-                ));
+                let mut message =
+                    format!("retention clock did not complete due daemon deletion of {session}");
+                if let Some(error) = last_probe_error {
+                    message.push_str(&format!(": checking deletion: {error}"));
+                }
+                return Err(HarnessError::new(message));
             }
             sleep(Duration::from_millis(25)).await;
         }
@@ -293,12 +300,122 @@ async fn clock_replacement_retries_after_a_conflicting_reader_closes() {
     broca_test_support::remove_rig_dir(root);
 }
 
+#[cfg(windows)]
+#[test]
+fn deletion_poll_waits_for_a_windows_delete_pending_address() {
+    use broca_records::session_storage::{session_storage_head, StorageClass};
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetFileInformationByHandle(
+            file: RawHandle,
+            class: i32,
+            info: *const u32,
+            size: u32,
+        ) -> i32;
+    }
+
+    let root = broca_test_support::scratch_root().join("retention-delete-pending-address");
+    let key = broca_protocol::BindIdentity::new(&root, "broca", "retained");
+    let head = session_storage_head(
+        &root,
+        StorageClass::Ephemeral,
+        &broca_core::session_addr(&key),
+    );
+    let folder = head.parent().unwrap();
+    std::fs::create_dir_all(folder).unwrap();
+    std::fs::write(&head, b"session head").unwrap();
+
+    // Retention renames the head before removing the address directory. Hold the directory's
+    // deletion handle between the disposition call used by remove_dir_all and handle close,
+    // so the test probes the otherwise brief window before the name disappears.
+    let deleting = folder.join("head.deleting");
+    std::fs::rename(&head, &deleting).unwrap();
+    std::fs::remove_file(deleting).unwrap();
+    const DELETE: u32 = 0x0001_0000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_DISPOSITION_INFO_EX: i32 = 21;
+    const DELETE_WITH_POSIX_SEMANTICS: u32 = 0x01 | 0x02 | 0x10;
+    let directory = std::fs::OpenOptions::new()
+        .access_mode(DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(folder)
+        .unwrap();
+    // SAFETY: the live directory handle has DELETE access, and FileDispositionInfoEx
+    // reads one u32 of flags from the supplied buffer.
+    let set = unsafe {
+        SetFileInformationByHandle(
+            directory.as_raw_handle(),
+            FILE_DISPOSITION_INFO_EX,
+            &DELETE_WITH_POSIX_SEMANTICS,
+            4,
+        )
+    };
+    assert_ne!(
+        set,
+        0,
+        "marking directory: {}",
+        std::io::Error::last_os_error()
+    );
+    let raw_code = std::fs::metadata(&head).unwrap_err().raw_os_error();
+    assert!(matches!(raw_code, Some(5 | 303)), "{raw_code:?}");
+
+    let mut last_probe_error = None;
+    assert!(!poll_deletion(&root, &key, &mut last_probe_error)
+        .expect("a delete-pending address must not fail the clock advance"));
+    assert_eq!(last_probe_error.as_ref().unwrap().raw_os_error(), raw_code);
+
+    drop(directory);
+    assert!(poll_deletion(&root, &key, &mut last_probe_error).unwrap());
+    assert!(last_probe_error.is_none());
+    broca_test_support::remove_rig_dir(root);
+}
+
+#[test]
+fn deletion_poll_refuses_a_session_in_two_classes() {
+    use broca_records::session_storage::{session_storage_head, SessionInTwoClasses, StorageClass};
+
+    let root = broca_test_support::scratch_root().join("retention-deletion-conflicting-heads");
+    let key = broca_protocol::BindIdentity::new(&root, "broca", "retained");
+    let address = broca_core::session_addr(&key);
+    for class in [StorageClass::Ephemeral, StorageClass::Durable] {
+        let head = session_storage_head(&root, class, &address);
+        std::fs::create_dir_all(head.parent().unwrap()).unwrap();
+        std::fs::write(head, b"session head").unwrap();
+    }
+    let mut last_probe_error = None;
+    let error = poll_deletion(&root, &key, &mut last_probe_error).unwrap_err();
+    assert!(SessionInTwoClasses::of(&error).is_some(), "{error}");
+    assert!(last_probe_error.is_none());
+    broca_test_support::remove_rig_dir(root);
+}
+
+fn poll_deletion(
+    state: &Path,
+    key: &broca_protocol::BindIdentity,
+    last_probe_error: &mut Option<std::io::Error>,
+) -> std::io::Result<bool> {
+    *last_probe_error = None;
+    match deletion_finished(state, key) {
+        #[cfg(windows)]
+        Err(error) if matches!(error.raw_os_error(), Some(5 | 303)) => {
+            // Windows can refuse a head lookup while its address directory is pending
+            // deletion. Neither ERROR_ACCESS_DENIED nor ERROR_DELETE_PENDING proves the
+            // head is gone. Keep polling and report the error if it persists to the deadline.
+            *last_probe_error = Some(error);
+            Ok(false)
+        }
+        result => result,
+    }
+}
+
 /// Whether `key`'s session is gone from the session store: no class holds its head.
 pub(super) fn deletion_finished(
     state: &Path,
     key: &broca_protocol::BindIdentity,
-) -> Result<bool, HarnessError> {
+) -> std::io::Result<bool> {
     broca_records::session_storage::session_storage_class(state, &broca_core::session_addr(key))
         .map(|class| class.is_none())
-        .map_err(|error| HarnessError::new(error.to_string()))
 }
