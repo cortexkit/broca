@@ -102,8 +102,6 @@ On every platform:
   access.
 - The Model Runner doesn't take part in an in-place daemon upgrade. When it starts again, it
   recovers its sessions from disk, as after any restart.
-- Windows archives are built and checked. Releases mark them "release incomplete" because the
-  native Windows release suite is not recorded as passed.
 
 ## Security
 
@@ -115,7 +113,8 @@ On every platform:
 - **Other modules, through the CortexKit daemon.** The daemon tells the Model Runner who is
   calling, and decides which calls reach it.
 - **The message broker**, when [`/bus_run_events_enabled`](#/bus_run_events_enabled) is on. The
-  Model Runner gets its bus credentials through the daemon and connects to the broker directly.
+  Model Runner gets its bus credentials from the Message Bus module. It reaches that module
+  through the daemon and connects to the broker directly.
 - **Credential Vault.** The Model Runner reads a login only when the vault has granted it access
   to that login. Knowing a login's id is not enough.
 - **Files.** It keeps session data in its data folder. Its settings file, the daemon's
@@ -128,8 +127,10 @@ The data folder is:
 
 - macOS and Linux: `$XDG_DATA_HOME/cortexkit/broca` when `XDG_DATA_HOME` is set, otherwise
   `~/.local/share/cortexkit/broca`.
-- Windows: `XDG_DATA_HOME` when it is set, otherwise `%APPDATA%`, otherwise
-  `%USERPROFILE%\AppData\Roaming`, followed by `\cortexkit\broca`.
+- Windows: `%LOCALAPPDATA%\cortexkit\broca` by default. A nonempty `XDG_DATA_HOME` replaces
+  `LOCALAPPDATA` as the base folder. If neither has a value, the base folder is
+  `%USERPROFILE%\AppData\Local`, or `%HOME%\.local\share` if `USERPROFILE` has no value either.
+  The data folder is `cortexkit\broca` under the base folder.
 - A nonempty `BROCA_STATE_ROOT` sets the folder directly.
 
 It holds your sessions: prompts, model replies, tool calls and their results. It also holds the
@@ -190,8 +191,8 @@ provider:
 
 You can change these settings in the desktop app's Settings screen, or in the settings file. On
 macOS and Linux the file is `~/.config/cortexkit/broca.jsonc`, or
-`$XDG_CONFIG_HOME/cortexkit/broca.jsonc` when `XDG_CONFIG_HOME` is set. The file is JSON with
-comments. If your daemon doesn't manage settings, `BROCA_CONFIG_PATH` can name a different file.
+`$XDG_CONFIG_HOME/cortexkit/broca.jsonc` when `XDG_CONFIG_HOME` is set. On Windows the file is
+`%APPDATA%\cortexkit\broca.jsonc`. The file is JSON with comments.
 
 Each setting below says when a change takes effect:
 
@@ -675,7 +676,6 @@ that is `~/.config/cortexkit/broca.jsonc` (or its `$XDG_CONFIG_HOME` equivalent)
   the Settings screen or in the file.
 - [`/context_management/default/kind`](#/context_management/default/kind) or a project's kind
   is `compaction` or `transform`. Only `none` works today.
-- `BROCA_CONFIG_PATH` is set while the daemon manages the settings. Unset it.
 - Another `ck-broca` is already using the same data folder. Only one may run per folder.
 
 **Sessions refuse to open with `key_unavailable`.** Check that the vault is reachable and that
