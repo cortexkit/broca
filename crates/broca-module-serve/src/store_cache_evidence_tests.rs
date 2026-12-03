@@ -12,6 +12,7 @@ fn cached_attempt(account: &str, status: u32, sent: u64) -> broca_session_store:
         tools_digest: None,
         system_digest: None,
         signed_floor: None,
+        removed_reasoning: Vec::new(),
     })
 }
 

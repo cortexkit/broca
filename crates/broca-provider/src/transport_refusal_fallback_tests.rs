@@ -457,3 +457,60 @@ async fn a_fallback_step_sends_the_fallback_model_with_its_recorded_output_cap()
     assert_eq!(sent["model"], FALLBACK);
     assert_eq!(sent["max_tokens"], 600, "the step's recorded cap");
 }
+
+/// The refusal-fallback mode and target plan are omitted when unset, so every config recorded
+/// before them keeps its bytes; set, they round-trip under the member names that the session
+/// store's feature-floor coverage test (`codec/floor_tests.rs`) lists for `record-fields/v3`.
+#[test]
+fn the_mode_and_plan_are_omitted_when_unset_and_named_as_the_floor_table_lists_them() {
+    use crate::wire::{RefusalFallbackPlan, RefusalFallbackRoute};
+    use broca_core::refusal_fallback::RefusalFallbackMode;
+    let frozen = anthropic_frozen_config(SOURCE);
+    let unset = serde_json::to_value(&frozen).unwrap();
+    for member in [
+        FrozenRenderConfig::REFUSAL_FALLBACK_MODE_MEMBER,
+        FrozenRenderConfig::REFUSAL_FALLBACK_PLAN_MEMBER,
+    ] {
+        assert!(unset.get(member).is_none(), "{member}");
+    }
+    assert_eq!(
+        (
+            FrozenRenderConfig::REFUSAL_FALLBACK_MODE_MEMBER,
+            FrozenRenderConfig::REFUSAL_FALLBACK_PLAN_MEMBER
+        ),
+        ("refusal_fallback_mode", "refusal_fallback_plan")
+    );
+    let mut set = frozen.clone();
+    set.refusal_fallback_mode = Some(RefusalFallbackMode::Client);
+    set.refusal_fallback_plan = Some(Box::new(RefusalFallbackPlan {
+        routes: vec![RefusalFallbackRoute {
+            category: "cyber".into(),
+            targets: vec![FALLBACK.into()],
+        }],
+        targets: vec![RefusalFallbackConfig {
+            model: ModelHandle::new("anthropic", FALLBACK),
+            context_limit: Some(200_000),
+            frozen: anthropic_frozen_config(FALLBACK),
+        }],
+    }));
+    let json = serde_json::to_value(&set).unwrap();
+    assert_eq!(json["refusal_fallback_mode"], "client");
+    let decoded: FrozenRenderConfig = serde_json::from_value(json).unwrap();
+    assert_eq!(decoded, set);
+    let plan = decoded.refusal_fallback_plan.unwrap();
+    assert_eq!(plan.targets_for(Some("cyber")), [FALLBACK.to_string()]);
+    assert!(plan.targets_for(Some("bio")).is_empty());
+    assert!(plan.targets_for(None).is_empty());
+    assert_eq!(plan.target(FALLBACK).unwrap().context_limit, Some(200_000));
+    // Rendering ignores both members until a build writes them: the request is unchanged.
+    let opts = CallOptions::new(vec![broca_protocol::Message::new(
+        broca_protocol::Role::User,
+        vec![broca_protocol::ContentBlock::Text {
+            text: "hello".into(),
+        }],
+    )]);
+    assert_eq!(
+        AnthropicMessages.render(&set, &opts),
+        AnthropicMessages.render(&frozen, &opts)
+    );
+}

@@ -93,6 +93,31 @@ pub struct RefusalFallbackSchedule {
     /// to expire a schedule left idle for a day.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at_ms: Option<u64>,
+    /// The category Anthropic gave the refusal that started the round (the final
+    /// `message_delta`'s `stop_details.category`, such as `bio` or `cyber`). The source model's
+    /// fallback targets, and their order, depend on it. Absent on a schedule armed before
+    /// refusals were routed by category.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    /// The round was armed by a refusal that stood for its step, and no fallback target has
+    /// served one of its steps yet: `fallback` names the first target in the category's order,
+    /// and the round's first step may still go to a later one. Omitted when false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub deferred: bool,
+    /// The round's idle clock: the cache lifetime the last accepted round step asked for, in
+    /// milliseconds, and when that step was accepted (or, before a deferred round's first step,
+    /// when the refusal that armed it arrived), Unix milliseconds. A round whose clock has run
+    /// out sends the next step back to the source model. Absent on a schedule recorded before
+    /// rounds had a clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_ttl_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_since_ms: Option<u64>,
+    /// How many prompt messages the source model's last accepted request held before the round
+    /// began: the prefix keep-warm refreshes during the round, and the one the first request
+    /// back marks for the cache so the source model reads it again. Absent when unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_prefix_messages: Option<u64>,
 }
 
 /// Where a refusal-fallback schedule stands.

@@ -41,6 +41,7 @@ fn multi_message_batch() -> Vec<Record> {
             tags_v1: None,
             budget_finalize: None,
             pruned: Vec::new(),
+            fallback_reasoning: Vec::new(),
         }),
         Record::StepEnd(StepEnd {
             run_id: "synthetic-run".into(),

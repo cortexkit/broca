@@ -116,6 +116,7 @@ fn one_of_each() -> Vec<Record> {
             budget_finalize: None,
             tags_v1: None,
             pruned: Vec::new(),
+            fallback_reasoning: Vec::new(),
         }),
         Record::ToolReply(ToolReply {
             run_id: "run-1".into(),
@@ -244,6 +245,7 @@ fn one_of_each() -> Vec<Record> {
             tools_digest: None,
             system_digest: None,
             signed_floor: None,
+            removed_reasoning: Vec::new(),
         }),
         Record::BatchStart(BatchStart {
             run_id: "run-1".into(),
@@ -578,6 +580,78 @@ fn a_system_note_and_an_apply_reason_are_must_understand() {
             .find(|field| field.number == number)
             .unwrap();
         assert!(field.must, "{} field {number}", record.name());
+    }
+}
+
+/// The refusal-fallback facts round-trip. The fallback model's reasoning marks and a pending
+/// credited retry carry the must-understand bit, because a reader that skipped them would render
+/// or route a resumed run differently; the refusal's category and the attempt's removed blocks
+/// are evidence an older reader may skip. A record without them keeps its old bytes.
+#[test]
+fn refusal_fallback_facts_round_trip_with_their_must_understand_bits() {
+    let records = one_of_each();
+    let pick = |kind: &str| {
+        records
+            .iter()
+            .find(|record| record.name() == kind)
+            .cloned()
+            .unwrap()
+    };
+    let (assistant, attempt) = (pick("Assistant"), pick("Attempt"));
+    let refused = Record::StepRefused(StepRefused {
+        run_id: "r".into(),
+        step_id: 1,
+        usage: Usage::default(),
+        served_model: None,
+        usage_iterations: None,
+        discarded_blocks: 2,
+        schedule: serde_json::json!({}),
+        ts_ms: None,
+        by_model: Vec::new(),
+        category: None,
+        credited: None,
+    });
+    let numbers = |record: &Record| {
+        crate::codec::Fields::new(&record.encode_body(), "old reader")
+            .map(Result::unwrap)
+            .map(|field| field.number)
+            .collect::<Vec<_>>()
+    };
+    assert!(!numbers(&assistant).contains(&11));
+    assert!(!numbers(&refused).iter().any(|number| *number >= 10));
+    assert!(!numbers(&attempt).contains(&24));
+    let mut marked = assistant;
+    let Record::Assistant(record) = &mut marked else {
+        unreachable!()
+    };
+    record.fallback_reasoning = vec![0, 2];
+    let mut credited = refused;
+    let Record::StepRefused(record) = &mut credited else {
+        unreachable!()
+    };
+    record.category = Some("cyber".into());
+    record.credited = Some(true);
+    let mut removed = attempt;
+    let Record::Attempt(record) = &mut removed else {
+        unreachable!()
+    };
+    record.removed_reasoning = vec![RemovedReasoning {
+        mid: "m7".into(),
+        part: 1,
+    }];
+    for (record, number, must) in [
+        (&marked, 11, true),
+        (&credited, 10, false),
+        (&credited, 11, true),
+        (&removed, 24, false),
+    ] {
+        let body = record.encode_body();
+        assert_eq!(&Record::decode(record.kind(), &body).unwrap(), record);
+        let field = crate::codec::Fields::new(&body, "old reader")
+            .map(Result::unwrap)
+            .find(|field| field.number == number)
+            .unwrap();
+        assert_eq!(field.must, must, "{} field {number}", record.name());
     }
 }
 

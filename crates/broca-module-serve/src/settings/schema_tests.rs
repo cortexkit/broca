@@ -99,10 +99,22 @@ fn the_new_shapes_default_to_what_broca_does_today() {
         .map(|(source, fallback)| ((*source).to_owned(), json!(fallback)))
         .collect::<serde_json::Map<_, _>>()
         .into();
+    // The resend block is optional, so a view that sets only `mode` holds no old switch: the
+    // mapping's default applies once the block is written.
     assert_eq!(
-        defaults["anthropic_fallbacks"]["refusal_resend"]["models"],
+        super::schema_document()["properties"]["anthropic_fallbacks"]["properties"]
+            ["refusal_resend"]["properties"]["models"]["default"],
         shipped
     );
+    for key in ["mode", "server_side", "refusal_resend"] {
+        assert!(
+            defaults
+                .get("anthropic_fallbacks")
+                .and_then(|block| block.get(key))
+                .is_none(),
+            "{key}"
+        );
+    }
     assert_eq!(
         defaults["context_management"],
         json!({"default": {"kind": "none"}, "projects": {}})

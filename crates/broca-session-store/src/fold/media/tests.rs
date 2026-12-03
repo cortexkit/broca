@@ -246,6 +246,7 @@ pub(crate) fn attempt(run: &str, step: u64) -> Record {
         tools_digest: None,
         system_digest: None,
         signed_floor: None,
+        removed_reasoning: Vec::new(),
     })
 }
 
@@ -268,6 +269,7 @@ pub(crate) fn assistant(run: &str, step: u64, content: Vec<ContentBlock>) -> Rec
         budget_finalize: None,
         tags_v1: None,
         pruned: Vec::new(),
+        fallback_reasoning: Vec::new(),
     })
 }
 

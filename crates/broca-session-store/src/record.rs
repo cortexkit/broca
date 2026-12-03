@@ -201,6 +201,15 @@ message! {
         /// Opaque payloads removed when the record left the open log (see `prune`). A record
         /// carrying any must be rendered without its opaque parts.
         10 rep [must] pruned: crate::prune::PrunedOpaque,
+        /// The positions, among the message's content blocks, of the reasoning blocks a Claude
+        /// refusal fallback model wrote rather than the run's own model: every reasoning block of
+        /// a step a fallback target answered, and those a fallback target added to a refused
+        /// answer it continued. Requests back to the run's own model leave such a block out
+        /// wherever the run's own reasoning comes before it in the same turn, so a reader that
+        /// doesn't know the field would render those requests differently. Empty on every other
+        /// message, which then keeps the bytes it had before the field existed.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        11 rep [must] fallback_reasoning: u32,
     }
 }
 
@@ -930,6 +939,22 @@ message! {
         /// run changed the tool set after that reasoning was generated. Absent when the session
         /// had no floor (`broca_core::compaction_v2::host::signed_floor`).
         23 opt signed_floor: String,
+        /// The reasoning blocks a Claude refusal fallback model wrote that this request, sent to
+        /// the run's own model, left out because the run's own reasoning came before them in the
+        /// same turn (see `Assistant::fallback_reasoning`). Empty when it left out none, and on
+        /// attempts recorded before this was.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        24 rep removed_reasoning: RemovedReasoning,
+    }
+}
+
+message! {
+    /// One reasoning block a request left out: the entry it belongs to, by id, and its position
+    /// among that message's content blocks.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+    pub struct RemovedReasoning {
+        1 req mid: String,
+        2 req part: u32,
     }
 }
 
@@ -1868,6 +1893,18 @@ message! {
         /// The refused step's usage split by model, as `StepEnd::by_model`: a refused step was
         /// billed, so it counts as a step of the model that refused.
         9 rep [must] by_model: ModelStepUsage,
+        /// The category Anthropic gave the refusal (`stop_details.category`, such as `bio` or
+        /// `cyber`), which picks the fallback targets. Absent when the refusal named none.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        10 opt category: String,
+        /// The refusal came with a fallback credit, and the step is retried with it: the exact
+        /// refused request, re-addressed to a fallback target. The credit lives only in memory,
+        /// so a resume that finds this record without the step's end starts the step over on
+        /// the run's own model, and the refusal's `schedule` is not applied: the retry's own
+        /// step end carries the schedule. A reader that doesn't know the field would resume the
+        /// step on the fallback model instead.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        11 opt [must] credited: bool,
     }
 }
 

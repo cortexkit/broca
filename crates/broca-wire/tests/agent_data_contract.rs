@@ -81,7 +81,7 @@ fn broca_describe_names_its_agent_owned_wal_store() {
             r#""stores":[{"name":"broca/session-wals","sync_class":"agent"}],"#,
             r#""external":false,"archive":true,"#,
             r#""formats":{"writes":{"broca-session":"broca/record-fields-v2"},"#,
-            r#""reads":["broca/record-fields-v1","broca/record-fields-v2"]}}"#
+            r#""reads":["broca/record-fields-v1","broca/record-fields-v2","broca/record-fields-v3"]}}"#
         )
     );
 }
@@ -102,7 +102,20 @@ fn describe_formats_follow_every_record_fields_floor_this_build_knows() {
     let mut expected: Vec<String> = known.iter().map(|(_, format)| format.clone()).collect();
     expected.sort();
     assert_eq!(reads, expected);
-    let newest = &known.iter().max().expect("a record-fields floor").1;
+    // A build reads a format one release before it writes it, so it declares the newest format
+    // it writes, which can be older than the newest it reads.
+    let written_floors = broca_records::floor::WRITTEN_RECORD_FIELDS_FEATURES;
+    let newest = format!(
+        "broca/{}",
+        written_floors
+            .last()
+            .expect("a written record-fields floor")
+            .replace('/', "-")
+    );
+    assert!(written_floors
+        .iter()
+        .all(|floor| broca_records::floor::KNOWN_FEATURES.contains(floor)));
+    let newest = &newest;
     assert_eq!(
         formats.writes.keys().collect::<Vec<_>>(),
         reply.ref_kinds.iter().collect::<Vec<_>>()

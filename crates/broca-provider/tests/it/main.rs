@@ -80,6 +80,7 @@ mod provider_state_legacy;
 mod provider_text_state;
 mod reasoning_content_required;
 mod reasoning_context_legacy;
+mod refusal_fallback_untouched_requests;
 mod render_golden_version_enforcement;
 mod renderer_version_reproduction;
 mod responses_cache_write_usage;

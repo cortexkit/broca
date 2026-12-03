@@ -7,7 +7,7 @@ use crate::head::Head;
 use crate::record::{self, PartKind, Record};
 use broca_records::floor::{
     KNOWN_FEATURES, RECORD_FIELDS_FEATURE_V1 as V1, RECORD_FIELDS_FEATURE_V2 as V2,
-    TOOL_ROUTES_FEATURE,
+    RECORD_FIELDS_FEATURE_V3 as V3, TOOL_ROUTES_FEATURE,
 };
 use std::any::TypeId;
 use std::collections::BTreeSet;
@@ -32,7 +32,7 @@ const fn message<T: Message + 'static>(fields: &'static [FloorRow]) -> MessageCo
 
 const MESSAGES: &[MessageCoverage] = &[
     message::<record::Input>(&[(9, "pruned", V1), (10, "media", V1)]),
-    message::<record::Assistant>(&[(10, "pruned", V1)]),
+    message::<record::Assistant>(&[(10, "pruned", V1), (11, "fallback_reasoning", V3)]),
     message::<record::ToolReply>(&[(6, "media", V1)]),
     message::<record::ResultAppend>(&[(6, "send_id", V1), (7, "ride", V1)]),
     message::<record::RideEnvelope>(&[(5, "speaks_for", V1), (6, "named_speaker", V1)]),
@@ -68,7 +68,7 @@ const MESSAGES: &[MessageCoverage] = &[
         (7, "named_speaker", V1),
         (8, "kept_notice", V1),
     ]),
-    message::<record::StepRefused>(&[(9, "by_model", V1)]),
+    message::<record::StepRefused>(&[(9, "by_model", V1), (11, "credited", V3)]),
     message::<record::TranscriptReverted>(&[(6, "tag_high", V1)]),
     message::<Head>(&[(19, "cipher", V1)]),
     message::<PendingInput>(&[
@@ -158,7 +158,23 @@ const ROUTED_SETUP_KIND: (u64, PartKind, &str) = (9, PartKind::RoutedPlan, TOOL_
 // than as a codec message) that change the bytes a run renders. A build that doesn't know one
 // would resume such a run differently, so each takes a floor name like a must-understand field.
 // broca-provider checks that each name is a member `FrozenRenderConfig` serializes.
-const RENDER_CONFIG_MEMBERS: &[(&str, &str)] = &[("preserved_reasoning", V2)];
+const RENDER_CONFIG_MEMBERS: &[(&str, &str)] = &[
+    ("preserved_reasoning", V2),
+    ("refusal_fallback_mode", V3),
+    ("refusal_fallback_plan", V3),
+];
+
+// Members of the Claude refusal-fallback schedule (`RefusalFallbackSchedule`, stored as JSON in
+// a run start's `refusal_schedule`, a step end's `fallback` and a refusal's `schedule`) that
+// change where a resumed session sends its next step or what that request holds. JSON members
+// carry no must-understand bit, so each takes a floor name like a must-understand field.
+const REFUSAL_SCHEDULE_MEMBERS: &[(&str, &str)] = &[
+    ("category", V3),
+    ("deferred", V3),
+    ("idle_ttl_ms", V3),
+    ("idle_since_ms", V3),
+    ("kept_prefix_messages", V3),
+];
 
 fn numbered_names(rows: &[FloorRow]) -> impl Iterator<Item = (u32, &'static str)> + '_ {
     rows.iter().map(|&(number, name, _)| (number, name))
@@ -229,4 +245,49 @@ fn codec_floor_coverage() {
         );
         check_floor(floor);
     }
+
+    // Every listed schedule member is one the schedule writes when it is set, so a member
+    // renamed or added without a floor decision fails here.
+    let schedule = broca_records::record::RefusalFallbackSchedule {
+        source: broca_protocol::request::ModelHandle::new("anthropic", "claude-fable-5"),
+        fallback: broca_protocol::request::ModelHandle::new("anthropic", "claude-opus-5"),
+        phase: broca_records::record::RefusalFallbackPhase::Fallback { remaining: 10 },
+        re_refusals: 0,
+        updated_at_ms: Some(1),
+        category: Some("bio".into()),
+        deferred: true,
+        idle_ttl_ms: Some(300_000),
+        idle_since_ms: Some(1),
+        kept_prefix_messages: Some(3),
+    };
+    let written = serde_json::to_value(&schedule).unwrap();
+    let written: BTreeSet<&str> = written
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let original: BTreeSet<&str> = [
+        "source",
+        "fallback",
+        "phase",
+        "re_refusals",
+        "updated_at_ms",
+    ]
+    .into();
+    let listed: BTreeSet<&str> = REFUSAL_SCHEDULE_MEMBERS
+        .iter()
+        .map(|&(member, floor)| {
+            check_floor(floor);
+            member
+        })
+        .collect();
+    assert_eq!(
+        written
+            .difference(&original)
+            .copied()
+            .collect::<BTreeSet<_>>(),
+        listed,
+        "update the refusal schedule member feature-floor coverage table",
+    );
 }

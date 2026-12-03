@@ -33,6 +33,28 @@ fn the_defaults_pass_review() {
     assert_eq!(tuple.effective, schema().defaults());
 }
 
+/// A file a later build wrote sets only `anthropic_fallbacks.mode`. Its view carries no old
+/// switch, so this build accepts it; one that also sets an old switch is refused at the block.
+#[test]
+fn a_lone_fallback_mode_passes_review_and_one_beside_an_old_switch_is_refused() {
+    let tuple = review(
+        &schema(),
+        &json!({"anthropic_fallbacks": {"mode": "client"}}),
+    )
+    .unwrap();
+    assert_eq!(
+        tuple.effective["anthropic_fallbacks"],
+        json!({"mode": "client"})
+    );
+    let refusal = review(
+        &schema(),
+        &json!({"anthropic_fallbacks": {"mode": "client", "server_side": true}}),
+    )
+    .unwrap_err();
+    assert_eq!(refusal.code, RefusalCode::ValueInvalid);
+    assert_eq!(refusal.path, "/anthropic_fallbacks");
+}
+
 #[test]
 fn a_view_a_reader_refuses_is_refused_at_its_key() {
     let refusal = review(
@@ -177,11 +199,18 @@ mod requests {
 
     /// The daemon checks a reply's paths against the leaves of its views: a map's entries and a
     /// tagged choice's members, never the object above them, and an empty map at its own path.
+    /// The resend block is optional, so the file writes it for its mapping's defaults to show.
     #[test]
     fn fields_are_the_leaves_the_views_name() {
         let reply = review_request(
             &schema(),
-            &ConfigReviewRequest::new(0, vec![user_file(None)], None),
+            &ConfigReviewRequest::new(
+                0,
+                vec![user_file(Some(
+                    r#"{"anthropic_fallbacks": {"refusal_resend": {}}}"#,
+                ))],
+                None,
+            ),
         );
         let paths = changed_paths(&reply);
         for leaf in [
@@ -214,7 +243,9 @@ mod requests {
                 r#"{"max_same_account_wait": {"kind": "max"},
                     "anthropic_fallbacks": {"refusal_resend": {"models": {"claude-opus-5": "claude-opus-4-8", "claude-haiku-5-5": "claude-opus-4-8"}}}}"#,
             ))],
-            Some(approved(json!({}))),
+            Some(approved(
+                json!({"anthropic_fallbacks": {"refusal_resend": {}}}),
+            )),
         );
         let reply = review_request(&schema(), &request);
         assert!(reply.refusals.is_empty(), "{:?}", reply.refusals);

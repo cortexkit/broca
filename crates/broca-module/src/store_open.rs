@@ -23,8 +23,8 @@ use std::time::Duration;
 
 use broca_protocol::BindIdentity;
 use broca_records::floor::{
-    self, FEATURE_FLOOR_FILENAME, RECORD_FIELDS_FEATURE_V1, RECORD_FIELDS_FEATURE_V2,
-    SESSION_STORAGE_FEATURE,
+    self, FEATURE_FLOOR_FILENAME, RECORD_FIELDS_FEATURE_V1, SESSION_STORAGE_FEATURE,
+    WRITTEN_RECORD_FIELDS_FEATURES,
 };
 use broca_records::session_storage::StorageClass;
 use broca_session_loop::parts::{
@@ -253,11 +253,7 @@ impl StoreRuntime {
             .map_err(|error| format!("could not read the session store feature floor: {error}"))?;
         if features.contains(SESSION_STORAGE_FEATURE) || features.contains(RECORD_FIELDS_FEATURE_V1)
         {
-            floor::raise_floor(
-                &floor_path,
-                &[RECORD_FIELDS_FEATURE_V1, RECORD_FIELDS_FEATURE_V2],
-            )
-            .map_err(|error| {
+            floor::raise_floor(&floor_path, WRITTEN_RECORD_FIELDS_FEATURES).map_err(|error| {
                 format!("could not raise the session store record fields feature floor: {error}")
             })?;
         }
@@ -1390,14 +1386,9 @@ impl StoreRuntime {
         let mut session = if create.is_some() {
             // Before the head exists, fence rollback to builds that cannot read the store
             // format or its must-understand records.
-            floor::raise_floor(
-                &self.state_root.join(FEATURE_FLOOR_FILENAME),
-                &[
-                    SESSION_STORAGE_FEATURE,
-                    RECORD_FIELDS_FEATURE_V1,
-                    RECORD_FIELDS_FEATURE_V2,
-                ],
-            )
+            let mut features = vec![SESSION_STORAGE_FEATURE];
+            features.extend_from_slice(WRITTEN_RECORD_FIELDS_FEATURES);
+            floor::raise_floor(&self.state_root.join(FEATURE_FLOOR_FILENAME), &features)
             .map_err(|error| {
                 tracing::warn!(session = ?key, ?error, "raise the feature floor for new storage");
                 OpenError::Open("broca could not create this session. Try again. If it keeps failing, broca's log has the cause.".into())

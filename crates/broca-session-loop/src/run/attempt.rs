@@ -156,6 +156,7 @@ pub(super) fn attempt_record(
         tools_digest: Some(request.tools_digest.clone()),
         system_digest: Some(request.system_digest.clone()),
         signed_floor: request.signed_floor.clone(),
+        removed_reasoning: Vec::new(),
     }))
 }
 

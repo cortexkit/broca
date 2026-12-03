@@ -723,6 +723,8 @@ pub fn resolve_frozen(
         ride_placement: None,
         // Admission freezes the catalog fact; a catalog-built config states none.
         preserved_reasoning: None,
+        refusal_fallback_mode: None,
+        refusal_fallback_plan: None,
     })
 }
 
@@ -825,6 +827,8 @@ fn frozen_from_family_defaults(
         refusal_fallback: None,
         ride_placement: None,
         preserved_reasoning: None,
+        refusal_fallback_mode: None,
+        refusal_fallback_plan: None,
     }
 }
 

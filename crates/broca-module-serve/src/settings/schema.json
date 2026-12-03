@@ -397,11 +397,26 @@
       "title": "Anthropic refusal fallbacks",
       "description": "Fallbacks when an Anthropic model refuses a turn.",
       "properties": {
+        "mode": {
+          "type": "string",
+          "title": "Refusal handling",
+          "description": "Who retries a refused turn: broca (client), Anthropic (server), or nobody (off). Can't be set beside server_side or refusal_resend.",
+          "enum": [
+            "client",
+            "server",
+            "off"
+          ],
+          "x-ck-required": false,
+          "x-ck-apply": "module_restart",
+          "x-ck-layers": [
+            "user"
+          ]
+        },
         "server_side": {
           "type": "boolean",
           "title": "Let Anthropic hand off refused turns",
-          "description": "Ask Anthropic to hand a refused turn to another model itself.",
-          "default": false,
+          "description": "Ask Anthropic to hand a refused turn to another model itself. Off when unset.",
+          "x-ck-required": false,
           "x-ck-apply": "module_restart",
           "x-ck-layers": [
             "user"
@@ -448,6 +463,7 @@
             }
           },
           "unevaluatedProperties": false,
+          "x-ck-required": false,
           "x-ck-apply": "module_restart",
           "x-ck-layers": [
             "user"

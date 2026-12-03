@@ -279,6 +279,12 @@ impl LlmToolsConfig {
 /// requests it always did. `server_side` lets Anthropic hand a refusal to another model itself;
 /// `refusal_resend.enabled` lets broca re-send a refused step to the model its `models` mapping
 /// names. An absent mapping keeps the shipped defaults; an explicit mapping replaces them.
+///
+/// The block may instead hold only `mode` (`client`, `server` or `off`), the one key later
+/// builds write. This build maps it onto the two switches, so a file a later build wrote keeps
+/// its choice here: `client` turns the resend on with the shipped mapping, `server` turns the
+/// server-side switch on, `off` leaves both off. A block holding `mode` beside either switch is
+/// refused: no build writes one, so it is a hand edit a person has to settle.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AnthropicFallbackConfig {
     /// `anthropic_fallbacks.server_side`: ask Anthropic to hand a content-filter refusal to
@@ -287,6 +293,8 @@ pub struct AnthropicFallbackConfig {
     pub server_side: bool,
     /// The client-side switch and source-to-target model mapping, frozen only at admission.
     pub refusal_resend: crate::refusal_fallback_config::RefusalFallbackConfig,
+    /// `anthropic_fallbacks.mode`, when the block names one.
+    pub mode: Option<broca_core::refusal_fallback::RefusalFallbackMode>,
 }
 
 impl AnthropicFallbackConfig {
@@ -303,10 +311,21 @@ impl AnthropicFallbackConfig {
         #[derive(serde::Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Fallbacks {
-            #[serde(default)]
-            server_side: bool,
-            #[serde(default)]
-            refusal_resend: Resend,
+            #[serde(default, deserialize_with = "present")]
+            server_side: Option<bool>,
+            #[serde(default, deserialize_with = "present")]
+            refusal_resend: Option<Resend>,
+            #[serde(default, deserialize_with = "present")]
+            mode: Option<broca_core::refusal_fallback::RefusalFallbackMode>,
+        }
+        // A written key is read as its own type, so `null` is refused as it always was rather
+        // than read as an absent key.
+        fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+            T: serde::Deserialize<'de>,
+        {
+            T::deserialize(deserializer).map(Some)
         }
         #[derive(serde::Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -349,16 +368,37 @@ impl AnthropicFallbackConfig {
             return Ok(Self::default());
         };
         let fallbacks: Fallbacks = serde_json::from_value(block).map_err(|error| {
-            format!("anthropic_fallbacks.refusal_resend or server_side: {error}")
+            format!("anthropic_fallbacks.mode, refusal_resend or server_side: {error}")
         })?;
+        if let Some(mode) = fallbacks.mode {
+            use broca_core::refusal_fallback::RefusalFallbackMode;
+            for (key, present) in [
+                ("server_side", fallbacks.server_side.is_some()),
+                ("refusal_resend", fallbacks.refusal_resend.is_some()),
+            ] {
+                if present {
+                    return Err(format!(
+                        "anthropic_fallbacks.{key}: can't be set beside anthropic_fallbacks.mode; \
+                         keep only mode"
+                    ));
+                }
+            }
+            return Ok(Self {
+                server_side: mode == RefusalFallbackMode::Server,
+                refusal_resend: crate::refusal_fallback_config::RefusalFallbackConfig::default()
+                    .with_enabled(mode == RefusalFallbackMode::Client),
+                mode: Some(mode),
+            });
+        }
         // The nested object's absence must keep the shipped mapping just like an absent block.
-        let resend = fallbacks.refusal_resend;
+        let resend = fallbacks.refusal_resend.unwrap_or_default();
         Ok(Self {
-            server_side: fallbacks.server_side,
+            server_side: fallbacks.server_side.unwrap_or(false),
             refusal_resend: crate::refusal_fallback_config::RefusalFallbackConfig::new(
                 resend.models,
             )?
             .with_enabled(resend.enabled),
+            mode: None,
         })
     }
 }
@@ -480,6 +520,65 @@ mod anthropic_fallback_config_tests {
             let error =
                 AnthropicFallbackConfig::parse(&format!(r#"{{"{key}": {{}}}}"#)).unwrap_err();
             assert!(error.contains(key), "{error}");
+        }
+    }
+
+    /// A file a later build wrote holds only `mode`; this build keeps that choice by mapping it
+    /// onto its two switches.
+    #[test]
+    fn a_lone_mode_maps_onto_the_two_switches() {
+        use broca_core::refusal_fallback::RefusalFallbackMode;
+        for (mode, server_side, resend) in [
+            (RefusalFallbackMode::Client, false, true),
+            (RefusalFallbackMode::Server, true, false),
+            (RefusalFallbackMode::Off, false, false),
+        ] {
+            let config = AnthropicFallbackConfig::parse(&format!(
+                r#"{{"anthropic_fallbacks": {{"mode": "{}"}}}}"#,
+                mode.as_str()
+            ))
+            .unwrap();
+            assert_eq!(config.mode, Some(mode));
+            assert_eq!(config.server_side, server_side, "{mode:?}");
+            assert_eq!(config.refusal_resend.is_enabled(), resend, "{mode:?}");
+            assert_eq!(
+                config.refusal_resend.mappings(),
+                crate::refusal_fallback_config::RefusalFallbackConfig::default().mappings(),
+            );
+        }
+        // Today's keys alone name no mode.
+        let today = AnthropicFallbackConfig::parse(
+            r#"{"anthropic_fallbacks": {"server_side": true, "refusal_resend": {"enabled": true}}}"#,
+        )
+        .unwrap();
+        assert_eq!(today.mode, None);
+        assert!(today.server_side && today.refusal_resend.is_enabled());
+    }
+
+    #[test]
+    fn mode_beside_an_old_switch_or_misspelt_refuses_by_name() {
+        for (block, named) in [
+            (r#"{"mode": "client", "server_side": false}"#, "server_side"),
+            (
+                r#"{"mode": "off", "refusal_resend": {"enabled": false}}"#,
+                "refusal_resend",
+            ),
+            (r#"{"mode": "clients"}"#, "clients"),
+            (r#"{"mode": null}"#, "mode"),
+            (r#"{"mode": true}"#, "mode"),
+            (r#"{"server_side": null}"#, "server_side"),
+        ] {
+            let error =
+                AnthropicFallbackConfig::parse(&format!(r#"{{"anthropic_fallbacks": {block}}}"#))
+                    .unwrap_err();
+            assert!(error.contains(named), "{block}: {error}");
+            if named == "server_side" || named == "refusal_resend" {
+                assert!(
+                    error.contains(&format!("anthropic_fallbacks.{named}: can't be set beside"))
+                        || block.contains("null"),
+                    "{block}: {error}"
+                );
+            }
         }
     }
 }

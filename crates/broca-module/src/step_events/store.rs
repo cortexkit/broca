@@ -756,6 +756,7 @@ mod tests {
             tools_digest: None,
             system_digest: None,
             signed_floor: None,
+            removed_reasoning: Vec::new(),
         }
     }
 

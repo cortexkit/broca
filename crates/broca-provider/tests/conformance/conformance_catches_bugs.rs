@@ -64,6 +64,8 @@ fn frozen() -> FrozenRenderConfig {
         refusal_fallback: None,
         ride_placement: None,
         preserved_reasoning: None,
+        refusal_fallback_mode: None,
+        refusal_fallback_plan: None,
     }
 }
 

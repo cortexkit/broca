@@ -33,6 +33,32 @@ pub enum StepRoute {
     Fallback,
 }
 
+/// A session's refusal-handling choice (`anthropic_fallbacks.mode`), frozen per episode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefusalFallbackMode {
+    /// broca retries a refusal on a fallback target and runs refusal rounds. Requests still
+    /// send the `anthropic-beta` flag that lets Anthropic describe a refusal's fallback options,
+    /// but leave out `fallbacks: "default"`, so Anthropic never hands the refusal on itself.
+    Client,
+    /// Anthropic hands a refusal on to another model itself (`fallbacks: "default"`); broca
+    /// never retries one or starts a round.
+    Server,
+    /// Nobody retries a refusal: it stands.
+    Off,
+}
+
+impl RefusalFallbackMode {
+    /// The setting's spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Client => "client",
+            Self::Server => "server",
+            Self::Off => "off",
+        }
+    }
+}
+
 /// Refusal state at a materialized log boundary. The outer store value is optional:
 /// absent metadata means an older writer did not record it, not an empty schedule.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -78,6 +104,11 @@ pub fn on_source_refusal(
         },
         re_refusals,
         updated_at_ms: at_ms.or(previous.and_then(|previous| previous.updated_at_ms)),
+        category: None,
+        deferred: false,
+        idle_ttl_ms: None,
+        idle_since_ms: None,
+        kept_prefix_messages: None,
     }
 }
 
@@ -383,6 +414,41 @@ mod tests {
         let schedule = finish_round(refuse(None), 4);
         let refused = commit(&schedule, StepRoute::Source, true, false);
         assert_eq!(refused.phase, RefusalFallbackPhase::Probe { clean: 4 });
+    }
+
+    /// A schedule armed the way this build arms one writes no member it didn't write before, and
+    /// the round's category, idle clock and kept prefix round-trip when set.
+    #[test]
+    fn round_members_are_omitted_when_unset_and_round_trip_when_set() {
+        let schedule = refuse(None);
+        assert_eq!(
+            serde_json::to_value(&schedule).unwrap(),
+            serde_json::json!({
+                "source": source(),
+                "fallback": fallback(),
+                "phase": {"kind": "fallback", "remaining": 10},
+                "re_refusals": 0,
+                "updated_at_ms": 1_000,
+            })
+        );
+        let mut round = schedule;
+        round.category = Some("bio".into());
+        round.deferred = true;
+        round.idle_ttl_ms = Some(3_600_000);
+        round.idle_since_ms = Some(1_000);
+        round.kept_prefix_messages = Some(4);
+        let json = serde_json::to_value(&round).unwrap();
+        assert_eq!(json["category"], "bio");
+        assert_eq!(json["deferred"], true);
+        assert_eq!(
+            serde_json::from_value::<RefusalFallbackSchedule>(json).unwrap(),
+            round
+        );
+        // A committed step keeps the round's members as they were.
+        assert_eq!(
+            commit(&round, StepRoute::Fallback, false, false).category,
+            round.category
+        );
     }
 
     #[test]

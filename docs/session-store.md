@@ -60,7 +60,13 @@ must raise that name in the state root's `feature-floor` before writing, so rele
 refuses builds that cannot read those records. A frozen render config member that changes the
 bytes a run renders (such as `preserved_reasoning`) follows the same rule: it takes the next
 `record-fields/vN`, listed in the coverage table's render-config member list, because a build
-that drops the member would resume the run with different requests.
+that drops the member would resume the run with different requests. So does a member of the
+Claude refusal-fallback schedule (stored as JSON in a run start, step end or refusal) that
+changes where a resumed session sends its next step; the coverage table lists those too.
+
+The names a build raises are `WRITTEN_RECORD_FIELDS_FEATURES` in `broca_records::floor`, a
+subset of the names it knows: `record-fields/v3` (the refusal-fallback facts) is known but not
+yet raised.
 
 When broca starts on a state root whose floor already lists `session-storage/v1` or
 `record-fields/v1` (a root whose sessions arrived by move), it durably adds `record-fields/v1`

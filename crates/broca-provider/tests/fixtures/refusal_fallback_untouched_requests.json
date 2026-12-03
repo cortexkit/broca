@@ -1,0 +1,254 @@
+{
+  "claude-fable-5 api key": {
+    "body": "{\"max_tokens\":2048,\"messages\":[{\"content\":[{\"text\":\"first question\",\"type\":\"text\"}],\"role\":\"user\"},{\"content\":[{\"text\":\"an answer\",\"type\":\"text\"}],\"role\":\"assistant\"},{\"content\":[{\"text\":\"second question\",\"type\":\"text\"}],\"role\":\"user\"}],\"model\":\"claude-fable-5\",\"stream\":true,\"system\":[]}",
+    "headers": [
+      [
+        "anthropic-version",
+        "2023-06-01"
+      ],
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "accept",
+        "application/json"
+      ],
+      [
+        "user-agent",
+        "broca/0.4.181"
+      ],
+      [
+        "authorization",
+        "Bearer token"
+      ]
+    ],
+    "url": "https://api.anthropic.com/v1/messages"
+  },
+  "claude-opus-4-8 subscription": {
+    "body": "{\"model\":\"claude-opus-4-8\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"first question\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"thinking it over\",\"signature\":\"signature-1\"},{\"type\":\"text\",\"text\":\"an answer\"}]},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"second question\"}]}],\"system\":[{\"type\":\"text\",\"text\":\"x-anthropic-billing-header: cc_version=2.1.302.ca2; cc_entrypoint=cli; cch=38f93; cc_prompt_id=00000000-0000-4000-8000-000000000003; cc_turn_origin=human; cc_prompt_index=2; cc_turn_index=2;\"},{\"type\":\"text\",\"text\":\"You are Claude Code, Anthropic's official CLI for Claude.\"}],\"metadata\":{\"user_id\":\"{\\\"device_id\\\":\\\"0000000000000000000000000000000000000000000000000000000000000000\\\",\\\"account_uuid\\\":\\\"00000000-0000-4000-8000-000000000001\\\",\\\"session_id\\\":\\\"00000000-0000-4000-8000-000000000002\\\"}\"},\"max_tokens\":2048,\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":1024},\"stream\":true}",
+    "headers": [
+      [
+        "accept",
+        "application/json"
+      ],
+      [
+        "authorization",
+        "Bearer token"
+      ],
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "user-agent",
+        "claude-cli/2.1.302 (external, cli)"
+      ],
+      [
+        "anthropic-beta",
+        "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,mid-conversation-tool-changes-2026-07-01,advanced-tool-use-2025-11-20,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,thinking-binding-controls-2026-08-01,thinking-display-updates-2026-08-18,extended-cache-ttl-2025-04-11,cache-diagnosis-2026-04-07"
+      ],
+      [
+        "anthropic-dangerous-direct-browser-access",
+        "true"
+      ],
+      [
+        "anthropic-version",
+        "2023-06-01"
+      ],
+      [
+        "x-app",
+        "cli"
+      ],
+      [
+        "x-claude-code-prompt-id",
+        "00000000-0000-4000-8000-000000000003"
+      ],
+      [
+        "x-claude-code-request-class",
+        "main"
+      ],
+      [
+        "x-claude-code-session-id",
+        "00000000-0000-4000-8000-000000000002"
+      ],
+      [
+        "x-client-request-id",
+        "<fresh per request>"
+      ],
+      [
+        "x-stainless-arch",
+        "x64"
+      ],
+      [
+        "x-stainless-lang",
+        "js"
+      ],
+      [
+        "x-stainless-os",
+        "Linux"
+      ],
+      [
+        "x-stainless-package-version",
+        "0.128.0"
+      ],
+      [
+        "x-stainless-retry-count",
+        "0"
+      ],
+      [
+        "x-stainless-runtime",
+        "node"
+      ],
+      [
+        "x-stainless-runtime-version",
+        "v26.3.0"
+      ],
+      [
+        "x-stainless-timeout",
+        "600"
+      ]
+    ],
+    "url": "https://api.anthropic.com/v1/messages?beta=true"
+  },
+  "claude-sonnet-5-5 subscription": {
+    "body": "{\"model\":\"claude-sonnet-5-5\",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"first question\"}]},{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"thinking it over\",\"signature\":\"signature-1\"},{\"type\":\"text\",\"text\":\"an answer\"}]},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"second question\"}]}],\"system\":[{\"type\":\"text\",\"text\":\"x-anthropic-billing-header: cc_version=2.1.302.ca2; cc_entrypoint=cli; cch=38f93; cc_prompt_id=00000000-0000-4000-8000-000000000003; cc_turn_origin=human; cc_prompt_index=2; cc_turn_index=2;\"},{\"type\":\"text\",\"text\":\"You are Claude Code, Anthropic's official CLI for Claude.\"}],\"metadata\":{\"user_id\":\"{\\\"device_id\\\":\\\"0000000000000000000000000000000000000000000000000000000000000000\\\",\\\"account_uuid\\\":\\\"00000000-0000-4000-8000-000000000001\\\",\\\"session_id\\\":\\\"00000000-0000-4000-8000-000000000002\\\"}\"},\"max_tokens\":2048,\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":1024},\"stream\":true}",
+    "headers": [
+      [
+        "accept",
+        "application/json"
+      ],
+      [
+        "authorization",
+        "Bearer token"
+      ],
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "user-agent",
+        "claude-cli/2.1.302 (external, cli)"
+      ],
+      [
+        "anthropic-beta",
+        "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,advanced-tool-use-2025-11-20,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,thinking-binding-controls-2026-08-01,thinking-display-updates-2026-08-18,extended-cache-ttl-2025-04-11,cache-diagnosis-2026-04-07"
+      ],
+      [
+        "anthropic-dangerous-direct-browser-access",
+        "true"
+      ],
+      [
+        "anthropic-version",
+        "2023-06-01"
+      ],
+      [
+        "x-app",
+        "cli"
+      ],
+      [
+        "x-claude-code-prompt-id",
+        "00000000-0000-4000-8000-000000000003"
+      ],
+      [
+        "x-claude-code-request-class",
+        "main"
+      ],
+      [
+        "x-claude-code-session-id",
+        "00000000-0000-4000-8000-000000000002"
+      ],
+      [
+        "x-client-request-id",
+        "<fresh per request>"
+      ],
+      [
+        "x-stainless-arch",
+        "x64"
+      ],
+      [
+        "x-stainless-lang",
+        "js"
+      ],
+      [
+        "x-stainless-os",
+        "Linux"
+      ],
+      [
+        "x-stainless-package-version",
+        "0.128.0"
+      ],
+      [
+        "x-stainless-retry-count",
+        "0"
+      ],
+      [
+        "x-stainless-runtime",
+        "node"
+      ],
+      [
+        "x-stainless-runtime-version",
+        "v26.3.0"
+      ],
+      [
+        "x-stainless-timeout",
+        "600"
+      ]
+    ],
+    "url": "https://api.anthropic.com/v1/messages?beta=true"
+  },
+  "gemini-3-pro": {
+    "body": "{\"contents\":[{\"parts\":[{\"text\":\"first question\"}],\"role\":\"user\"},{\"parts\":[{\"text\":\"thinking it over\",\"thought\":true,\"thoughtSignature\":\"signature-1\"},{\"text\":\"an answer\"}],\"role\":\"model\"},{\"parts\":[{\"text\":\"second question\"}],\"role\":\"user\"}],\"generationConfig\":{\"maxOutputTokens\":2048}}",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "accept",
+        "text/event-stream"
+      ],
+      [
+        "authorization",
+        "Bearer token"
+      ]
+    ],
+    "url": "https://generativelanguage.googleapis.com/v1beta/models/gemini-3-pro:streamGenerateContent?alt=sse"
+  },
+  "gpt-5 chat": {
+    "body": "{\"max_tokens\":2048,\"messages\":[{\"content\":\"first question\",\"role\":\"user\"},{\"content\":\"an answer\",\"role\":\"assistant\"},{\"content\":\"second question\",\"role\":\"user\"}],\"model\":\"gpt-5\",\"stream\":true,\"stream_options\":{\"include_usage\":true}}",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "accept",
+        "application/json"
+      ],
+      [
+        "authorization",
+        "Bearer token"
+      ]
+    ],
+    "url": "https://api.openai.com/v1/chat/completions"
+  },
+  "gpt-6.2 responses": {
+    "body": "{\"input\":[{\"content\":\"first question\",\"role\":\"user\",\"type\":\"message\"},{\"content\":\"an answer\",\"role\":\"assistant\",\"type\":\"message\"},{\"content\":\"second question\",\"role\":\"user\",\"type\":\"message\"}],\"max_output_tokens\":2048,\"model\":\"gpt-6.2\",\"stream\":true}",
+    "headers": [
+      [
+        "content-type",
+        "application/json"
+      ],
+      [
+        "accept",
+        "application/json"
+      ],
+      [
+        "authorization",
+        "Bearer token"
+      ]
+    ],
+    "url": "https://api.openai.com/v1/responses"
+  }
+}

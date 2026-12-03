@@ -88,6 +88,7 @@ pub(crate) use dispatch::Known;
 use dispatch::{dispatch_all, entry_guard, known_calls, tool_open_guard, DispatchPlan, Dispatched};
 use model_step::model_step;
 mod pause;
+mod refused;
 use pause::{pause, sign_in_at_start, sign_in_refused, take_deposited};
 pub mod plan_notes;
 use plan_notes::{removed_tools, with_plan_system};
@@ -2697,28 +2698,7 @@ where
                         &fallback,
                         now,
                     );
-                    let refused = Record::StepRefused(broca_session_store::record::StepRefused {
-                        run_id: admission.run_id.clone(),
-                        step_id,
-                        usage: step.served.total(step.usage),
-                        served_model: step.served.served_model.clone(),
-                        usage_iterations: step
-                            .served
-                            .usage_iterations
-                            .as_ref()
-                            .map(serde_json::to_value)
-                            .transpose()
-                            .map_err(|e| LoopError::Parts(e.to_string()))?,
-                        discarded_blocks: step.message.content.len() as u32,
-                        schedule: serde_json::to_value(&schedule)
-                            .map_err(|e| LoopError::Parts(e.to_string()))?,
-                        ts_ms: now,
-                        by_model: step.served.shares(
-                            admission,
-                            None,
-                            step.served.total(step.usage),
-                        ),
-                    });
+                    let refused = refused::record(admission, step_id, step, &schedule, now)?;
                     writer.append(&[refused], true).await?;
                     let mut again = reserve_for(
                         writer,
@@ -3244,6 +3224,7 @@ where
                         tags_v1: None,
                         budget_finalize: finalizing.then_some(true),
                         pruned: Vec::new(),
+                        fallback_reasoning: Vec::new(),
                     }),
                     Record::StepEnd(StepEnd {
                         run_id: admission.run_id.clone(),

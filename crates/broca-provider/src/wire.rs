@@ -420,6 +420,56 @@ pub struct FrozenRenderConfig {
     /// member drops it on decode and refuses the resume as `frozen_render_config_drift`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preserved_reasoning: Option<bool>,
+    /// How this episode handles a Claude refusal, as `anthropic_fallbacks.mode` set it when the
+    /// episode was admitted: broca retries it on a fallback target (`client`), Anthropic hands it
+    /// on itself (`server`), or it stands (`off`). Frozen so a resume keeps the choice whatever
+    /// the settings say by then. Absent on configs recorded before the setting existed, which
+    /// follow `server_side_fallback` and `refusal_fallback` as they always did; such configs keep
+    /// their bytes. A build that doesn't know the member drops it on decode and refuses the
+    /// resume as `frozen_render_config_drift`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal_fallback_mode: Option<broca_core::refusal_fallback::RefusalFallbackMode>,
+    /// Where a `client`-mode episode sends a refused step, by the refusal's category, and each
+    /// target's own complete render config, frozen at admission like `refusal_fallback`. Absent
+    /// on every other config, which then serializes exactly as before the member existed. A
+    /// target's config never carries a plan of its own, so a fallback cannot chain.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal_fallback_plan: Option<Box<RefusalFallbackPlan>>,
+}
+
+/// A `client`-mode episode's fallback targets (see
+/// [`FrozenRenderConfig::refusal_fallback_plan`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RefusalFallbackPlan {
+    /// For each refusal category the source model has fallbacks for, the target model ids in
+    /// the order they are tried. A refusal of any other category, or of none, stands.
+    pub routes: Vec<RefusalFallbackRoute>,
+    /// One frozen config for each target model the routes name, in the order first named.
+    pub targets: Vec<RefusalFallbackConfig>,
+}
+
+/// One refusal category's fallback targets, in the order they are tried.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefusalFallbackRoute {
+    pub category: String,
+    pub targets: Vec<String>,
+}
+
+impl RefusalFallbackPlan {
+    /// The target model ids for a refusal of `category`, in the order they are tried. Empty
+    /// when the category has no route, or the refusal named none.
+    pub fn targets_for(&self, category: Option<&str>) -> &[String] {
+        category
+            .and_then(|category| self.routes.iter().find(|route| route.category == category))
+            .map_or(&[], |route| route.targets.as_slice())
+    }
+
+    /// The frozen config of target `model`.
+    pub fn target(&self, model: &str) -> Option<&RefusalFallbackConfig> {
+        self.targets
+            .iter()
+            .find(|target| target.model.model_id == model)
+    }
 }
 
 /// Where a ride's text goes in a request (see [`FrozenRenderConfig::ride_placement`]). Without
@@ -456,6 +506,10 @@ pub struct RefusalFallbackConfig {
 impl FrozenRenderConfig {
     /// The serialized member that holds [`FrozenRenderConfig::preserved_reasoning`].
     pub const PRESERVED_REASONING_MEMBER: &'static str = "preserved_reasoning";
+    /// The serialized members that hold [`FrozenRenderConfig::refusal_fallback_mode`] and
+    /// [`FrozenRenderConfig::refusal_fallback_plan`].
+    pub const REFUSAL_FALLBACK_MODE_MEMBER: &'static str = "refusal_fallback_mode";
+    pub const REFUSAL_FALLBACK_PLAN_MEMBER: &'static str = "refusal_fallback_plan";
 
     /// Whether a run under this config leaves out the reasoning made before the latest change
     /// to what came before it (a tool set, route, system text or earlier message change).

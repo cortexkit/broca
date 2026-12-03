@@ -173,6 +173,7 @@ fn answer(run: &str, content: Vec<ContentBlock>) -> Record {
         budget_finalize: None,
         tags_v1: None,
         pruned: Vec::new(),
+        fallback_reasoning: Vec::new(),
     })
 }
 

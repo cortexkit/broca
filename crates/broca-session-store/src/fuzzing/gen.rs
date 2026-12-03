@@ -584,6 +584,7 @@ mod records {
         tags_v1,
         budget_finalize,
         pruned,
+        fallback_reasoning,
     });
     crate::fuzzing::gen::fields!(ToolReply {
         run_id,
@@ -814,8 +815,10 @@ mod records {
         requested_cache_ttl_ms,
         tools_digest,
         system_digest,
-        signed_floor
+        signed_floor,
+        removed_reasoning
     });
+    crate::fuzzing::gen::fields!(RemovedReasoning { mid, part });
     crate::fuzzing::gen::fields!(BatchStart {
         run_id,
         batch_id,
@@ -1053,6 +1056,8 @@ mod records {
         schedule,
         ts_ms,
         by_model,
+        category,
+        credited,
     });
     crate::fuzzing::gen::fields!(Billed { run_id });
     crate::fuzzing::gen::fields!(RefreshPolicy {

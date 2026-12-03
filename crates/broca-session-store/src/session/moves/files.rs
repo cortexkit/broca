@@ -2,8 +2,7 @@ use super::*;
 use crate::backend::MemoryBackend;
 use crate::codec::Id128;
 use broca_records::floor::{
-    self, FEATURE_FLOOR_FILENAME, KNOWN_FEATURES, RECORD_FIELDS_FEATURE_V1,
-    RECORD_FIELDS_FEATURE_V2,
+    self, FEATURE_FLOOR_FILENAME, KNOWN_FEATURES, WRITTEN_RECORD_FIELDS_FEATURES,
 };
 use std::io::Write as _;
 
@@ -109,7 +108,7 @@ impl Export {
         }
         // A move can be the receiver's first session. A sender's head need not name the
         // record fields its state root's floor already covers.
-        features.extend([RECORD_FIELDS_FEATURE_V1, RECORD_FIELDS_FEATURE_V2]);
+        features.extend_from_slice(WRITTEN_RECORD_FIELDS_FEATURES);
         floor::raise_floor(&state_root.join(FEATURE_FLOOR_FILENAME), &features)?;
         let head = format!("heads/{}/head", addr.0);
         let paths = self

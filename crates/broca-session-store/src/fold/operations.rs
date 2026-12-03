@@ -2134,7 +2134,11 @@ impl Operations {
             return Ok(());
         }
         if let Record::StepRefused(refused) = record {
-            self.refusal_schedule = Some(refused.schedule.clone());
+            // A refusal with a pending credited retry arms nothing: the retry's own step end
+            // carries the schedule, and a resume starts the step over on the run's own model.
+            if refused.credited != Some(true) {
+                self.refusal_schedule = Some(refused.schedule.clone());
+            }
             SessionUsage::record_step(&mut self.session_usage, &refused.run_id, &refused.by_model);
         }
         if let Record::StepEnd(step) = record {
@@ -2337,10 +2341,14 @@ impl Operations {
             Record::CeilingDecided(decided) if run.finished.is_none() => {
                 run.context_ceiling = decided.detail.clone();
             }
-            // The refused call was billed and counts toward the run.
+            // The refused call was billed and counts toward the run. A refusal whose credited
+            // retry was pending leaves the step to start over on the run's own model: the
+            // credit was only in memory.
             Record::StepRefused(refused) if refused.run_id == run.run_id => {
                 run.usage.accumulate(&refused.usage);
-                run.refused_step = Some(refused.step_id);
+                if refused.credited != Some(true) {
+                    run.refused_step = Some(refused.step_id);
+                }
             }
             Record::StructuredDowngraded(downgraded) if downgraded.run_id == run.run_id => {
                 run.structured_downgraded = true;

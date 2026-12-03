@@ -134,6 +134,7 @@ fn answer(run: &str, text: &str, at: u64) -> Record {
         budget_finalize: None,
         tags_v1: None,
         pruned: Vec::new(),
+        fallback_reasoning: Vec::new(),
     })
 }
 

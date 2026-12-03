@@ -7,8 +7,9 @@ use super::{FoldError, Operations, Resolution};
 use crate::codec::Digest;
 use crate::record::{
     BatchEnd, BatchStart, CallOutcome, Event, Pause, Record, RunEnd, RunStart, Steer, StepEnd,
-    StepStart, ToolHeld, ToolIntent, ToolOutcome,
+    StepRefused, StepStart, ToolHeld, ToolIntent, ToolOutcome,
 };
+use broca_protocol::Usage;
 
 fn start() -> Record {
     Record::RunStart(Box::new(RunStart {
@@ -435,6 +436,50 @@ fn the_refusal_schedule_comes_from_the_run_start_and_the_steps_that_change_it() 
     // A new run without a recorded schedule starts with none.
     let operations = fold(&[first, start()]).unwrap();
     assert_eq!(operations.refusal_schedule, None);
+}
+
+fn refused(credited: Option<bool>) -> Record {
+    Record::StepRefused(StepRefused {
+        run_id: "r".into(),
+        step_id: 0,
+        usage: Usage::default(),
+        served_model: None,
+        usage_iterations: None,
+        discarded_blocks: 1,
+        schedule: serde_json::json!({"phase": "armed"}),
+        ts_ms: None,
+        by_model: Vec::new(),
+        category: Some("bio".into()),
+        credited,
+    })
+}
+
+/// A refusal re-sends its step to the fallback model on resume and arms the schedule it
+/// records, unless its credited retry was pending: the credit was only in memory, so the step
+/// starts over on the run's own model and the schedule stays as it was.
+#[test]
+fn a_credited_refusal_neither_reroutes_its_step_nor_arms_the_schedule() {
+    let mut first = start();
+    if let Record::RunStart(start) = &mut first {
+        start.refusal_schedule = Some(serde_json::json!({"phase": "before"}));
+    }
+    for (credited, refused_step, schedule) in [
+        (None, Some(0), "armed"),
+        (Some(false), Some(0), "armed"),
+        (Some(true), None, "before"),
+    ] {
+        let operations = fold(&[first.clone(), step_start(), refused(credited)]).unwrap();
+        assert_eq!(
+            operations.run.as_ref().unwrap().refused_step,
+            refused_step,
+            "{credited:?}"
+        );
+        assert_eq!(
+            operations.refusal_schedule,
+            Some(serde_json::json!({"phase": schedule})),
+            "{credited:?}"
+        );
+    }
 }
 
 /// An account-limit pause is cleared when the run continues with a step or ends.

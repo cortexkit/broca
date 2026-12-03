@@ -164,6 +164,7 @@ fn run_with_tool_turns(calls: &[&str]) -> Vec<Record> {
             tags_v1: None,
             budget_finalize: None,
             pruned: Vec::new(),
+            fallback_reasoning: Vec::new(),
         }));
         records.push(Record::ToolReply(ToolReply {
             run_id: "run".into(),

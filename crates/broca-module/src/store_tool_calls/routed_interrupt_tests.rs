@@ -38,6 +38,7 @@ fn tool_routes_unsent_interrupted_call_keeps_result_bytes_and_clears_target() {
             budget_finalize: None,
             tags_v1: None,
             pruned: Vec::new(),
+            fallback_reasoning: Vec::new(),
         }),
         Record::BatchStart(BatchStart {
             run_id: "run".into(),

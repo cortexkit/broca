@@ -45,11 +45,19 @@ pub const RECORD_FIELDS_FEATURE_V1: &str = "record-fields/v1";
 /// creates a session, or installs a received session.
 pub const RECORD_FIELDS_FEATURE_V2: &str = "record-fields/v2";
 
+/// State roots that may hold the Claude refusal-fallback facts that change what a resumed run
+/// sends: which thinking blocks a fallback model wrote, a refusal whose credited retry was still
+/// pending, the refusal round's category and idle clock, and the frozen fallback mode and target
+/// plan. A build that doesn't know them would route or render a resumed run differently. Builds
+/// that know this name read them; no build raises the floor with it yet.
+pub const RECORD_FIELDS_FEATURE_V3: &str = "record-fields/v3";
+
 /// Every feature name this build knows, which `ck-broca --known-features` prints for release
 /// placement to check against the floor.
 pub const KNOWN_FEATURES: &[&str] = &[
     RECORD_FIELDS_FEATURE_V1,
     RECORD_FIELDS_FEATURE_V2,
+    RECORD_FIELDS_FEATURE_V3,
     SESSION_STORAGE_FEATURE,
     TOOL_ROUTES_FEATURE,
 ];
@@ -71,12 +79,21 @@ pub fn record_fields_features() -> Vec<&'static str> {
     names.into_iter().map(|(_, name)| name).collect()
 }
 
-/// The newest record-fields floor name in [`KNOWN_FEATURES`]: the one this build raises the
-/// floor to before it writes a session, so the format its new sessions are in.
+/// The record-fields floor names this build raises before it opens existing sessions, creates a
+/// session, or installs a received one, oldest first. A name joins [`KNOWN_FEATURES`] one
+/// release before it joins this list: the build that first reads a format doesn't write it yet,
+/// so a rollback onto that reader stays possible until a later build writes it.
+pub const WRITTEN_RECORD_FIELDS_FEATURES: &[&str] =
+    &[RECORD_FIELDS_FEATURE_V1, RECORD_FIELDS_FEATURE_V2];
+
+/// The newest record-fields floor name this build writes (the last of
+/// [`WRITTEN_RECORD_FIELDS_FEATURES`]): the one it raises the floor to before it writes a
+/// session, so the format its new sessions are in.
 pub fn newest_record_fields_feature() -> &'static str {
-    record_fields_features()
-        .pop()
-        .expect("KNOWN_FEATURES names a record-fields floor")
+    WRITTEN_RECORD_FIELDS_FEATURES
+        .last()
+        .copied()
+        .expect("this build writes a record-fields format")
 }
 
 /// Serializes raises within this process, so two raises at once cannot each read the old floor
