@@ -20,13 +20,14 @@
 # full sha, and REFUSE with exit 2 when the result set is empty — because "no runs" and "the
 # query did not match" are the same output and only one of them is safe to act on.
 #
-# Usage: ci-status.sh [<commit-ish> [--event <event>] [--only] [required-workflow-name ...]]
+# Usage: ci-status.sh [<commit-ish> [--event <event>] [--require-job <workflow> <job>]... [--only] [required-workflow-name ...]]
 # The commit defaults to HEAD. Without --only, every run on the commit must have concluded
 # success. With --only, only runs of the named workflows are judged (each must be present);
 # other workflows' runs are ignored. --event judges only runs GitHub started for that event
 # (push, schedule, pull_request ...), and each required workflow must have such a run. The
 # nightly scheduled CI run builds against the newest sibling revisions rather than the pinned
 # ones, so its result describes those siblings, not this commit's pinned build.
+# --require-job also checks that the named job finished successfully in each run of the workflow.
 # Exit 0 all judged runs concluded success · 1 one failed or is still going · 2 cannot compare.
 
 set -euo pipefail
@@ -82,7 +83,7 @@ trap 'broca_exit_guard rm -f "$RUNS_FILE"' EXIT
 printf '%s' "$RUNS" > "$RUNS_FILE"
 
 python3 - "$FULL" "$RUNS_FILE" "$@" <<'PY'
-import json, sys
+import json, subprocess, sys
 full = sys.argv[1]
 with open(sys.argv[2]) as fh:
     runs = json.load(fh)
@@ -105,12 +106,21 @@ if required[:1] == ["--event"]:
         raise SystemExit(2)
     event = required[1]
     required = required[2:]
+required_jobs = {}
+while required[:1] == ["--require-job"]:
+    if len(required) < 3 or any(not name or name.startswith("--") for name in required[1:3]):
+        print("ci-status: --require-job needs a workflow name and a job name", file=sys.stderr)
+        raise SystemExit(2)
+    workflow, job = required[1:3]
+    required_jobs.setdefault(workflow, set()).add(job)
+    required = required[3:]
 only = bool(required) and required[0] == "--only"
 if only:
     required = required[1:]
-    if not required:
-        print("ci-status: --only needs at least one workflow name", file=sys.stderr)
-        raise SystemExit(2)
+required = set(required) | required_jobs.keys()
+if only and not required:
+    print("ci-status: --only needs at least one workflow name", file=sys.stderr)
+    raise SystemExit(2)
 if any(r.get("headSha") != full for r in runs):
     print("ci-status: a returned run names a different commit -- cannot compare", file=sys.stderr)
     raise SystemExit(2)
@@ -122,7 +132,7 @@ if event is not None:
     runs = [r for r in runs if r.get("event") == event]
 # A green unrelated workflow cannot stand in for a missing required workflow, and a run for
 # another event cannot stand in for a missing run of the required event.
-missing = set(required) - {r.get("name") for r in runs}
+missing = required - {r.get("name") for r in runs}
 if missing:
     suffix = f" (no {event} run)" if event is not None else ""
     print("ci-status: missing required workflows: " + ", ".join(sorted(missing)) + suffix,
@@ -132,7 +142,7 @@ if not runs:
     print(f"ci-status: no {event} runs for {full[:12]} -- cannot compare", file=sys.stderr)
     raise SystemExit(2)
 if only:
-    runs = [r for r in runs if r.get("name") in set(required)]
+    runs = [r for r in runs if r.get("name") in required]
 bad = []
 for r in runs:
     concl = r.get("conclusion") or "-"
@@ -149,6 +159,33 @@ if bad:
     # it either: an unconcluded run is not a passed one.
     print(f"ci-status: {len(bad)} of {len(runs)} run(s) not concluded success", file=sys.stderr)
     raise SystemExit(1)
+
+# A successful workflow can contain skipped jobs. Check the named jobs before reporting OK.
+for run in runs:
+    workflow = run.get("name")
+    if workflow not in required_jobs:
+        continue
+    run_id = run.get("databaseId")
+    try:
+        if type(run_id) is not int or run_id < 1:
+            raise ValueError("invalid run ID")
+        data = json.loads(subprocess.check_output(["gh", "run", "view", str(run_id), "--json", "jobs"], text=True))
+        jobs = data.get("jobs") if isinstance(data, dict) else None
+        if not isinstance(jobs, list) or not all(isinstance(job, dict) for job in jobs):
+            raise ValueError("invalid jobs list")
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        print(f"ci-status: {workflow}: cannot read jobs for run {run_id}: {error}", file=sys.stderr)
+        raise SystemExit(2)
+    for name in sorted(required_jobs[workflow]):
+        matches = [job for job in jobs if job.get("name") == name]
+        if len(matches) != 1:
+            print(f"ci-status: {workflow} run {run_id}: expected one {name} job, found {len(matches)}", file=sys.stderr)
+            raise SystemExit(2)
+        job, = matches
+        if job.get("status") != "completed" or job.get("conclusion") != "success":
+            print(f"ci-status: {workflow} run {run_id}: {name} not concluded success "
+                  f"({job.get('status')}, {job.get('conclusion')})", file=sys.stderr)
+            raise SystemExit(1)
 print(f"ci-status: OK ({len(runs)} run(s) success)")
 PY
 BROCA_EXIT_GUARD_FINISHED=1

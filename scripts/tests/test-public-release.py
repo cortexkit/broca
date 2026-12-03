@@ -137,7 +137,7 @@ class ReleaseSteps(unittest.TestCase):
             shutil.copy2(ROOT / name, self.root / name)
         self.notes = self.root / '.cortexkit/release-notes' / (TAG + '.md')
         self.notes.parent.mkdir(parents=True)
-        self.notes.write_text('Curated notes.\n\nWindows: release incomplete (native suite has not run).\n')
+        self.notes.write_text('Curated notes.\n')
         self.page = self.root / 'docs/module/broca.md'
         self.page.parent.mkdir(parents=True)
         self.page.write_text('# Model Runner\n\nFixture page.\n')
@@ -210,9 +210,8 @@ with open(os.environ['CALLS'], 'a') as log:
         inventory = [{'id': idx, 'name': name, 'state': 'uploaded'} for idx, name in enumerate(names, 100)]
         (self.root / 'fixture-inventory.json').write_text(json.dumps(inventory))
 
-    def test_draft_refuses_missing_blank_or_unmarked_notes_before_github(self):
-        for content, reason in [(None, 'missing or empty'), (' \n', 'missing or empty'),
-                                ('Curated notes without Windows status.\n', 'must contain the line')]:
+    def test_draft_refuses_missing_or_blank_notes_before_github(self):
+        for content in (None, ' \n'):
             with self.subTest(content=content):
                 if content is None:
                     self.notes.unlink()
@@ -220,7 +219,20 @@ with open(os.environ['CALLS'], 'a') as log:
                     self.notes.write_text(content)
                 run = self.run_step('github-assets', 'draft')
                 self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
-                self.assertIn(reason, run.stderr)
+                self.assertIn('missing or empty release notes', run.stderr)
+        self.assertEqual(self.events('gh'), [])
+
+    def test_draft_refuses_a_windows_manifest_other_than_complete_before_github(self):
+        for windows in ({'status': 'release incomplete', 'native_suite_passed': False},
+                        {'status': 'complete', 'native_suite_passed': False},
+                        {'status': 'complete', 'native_suite_passed': 1},
+                        {'status': 'complete', 'native_suite_passed': True, 'extra': None}):
+            with self.subTest(windows=windows):
+                manifest = {'requires_core': '2.3.4', 'windows': windows}
+                (self.root / 'release-manifest.json').write_text(json.dumps(manifest))
+                run = self.run_step('github-assets', 'draft')
+                self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertIn('release-manifest.json must set windows to', run.stderr)
         self.assertEqual(self.events('gh'), [])
 
     def test_draft_creates_unpublished_release_and_emits_id(self):

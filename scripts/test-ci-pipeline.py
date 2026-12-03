@@ -1205,13 +1205,15 @@ class WorkflowGraph(unittest.TestCase):
             self.assertEqual(env['FAKE_SURFACE_BIN'],
                              env['FAKE_AFT_STUB_BIN'].replace('fake-aft-stub', 'fake-surface'))
 
-    def test_public_release_gate_requires_only_push_ci(self):
+    def test_public_release_gate_limits_checks_to_push_ci_and_windows_native_suites(self):
         release = (ROOT / 'scripts/release-ci-gate.sh').read_text()
-        calls = [shlex.split(line) for line in release.splitlines()
+        calls = [shlex.split(line) for line in release.replace('\\\n', '').splitlines()
                  if 'bash scripts/ci-status.sh ' in line]
         self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0], ['GH_REPO=cortexkit/broca', 'bash', 'scripts/ci-status.sh',
-                                    '$sha', '--event', 'push', '--only', 'CI'])
+        call, = calls
+        self.assertEqual(call[:6], ['GH_REPO=cortexkit/broca', 'bash', 'scripts/ci-status.sh',
+                                    '$sha', '--event', 'push'])
+        self.assertEqual(call[call.index('--only') + 1:call.index('||')], ['CI', '$windows'])
 
     def test_required_status_refuses_failed_skipped_cancelled_or_empty_lanes(self):
         job = self.workflow('ci.yml')['jobs']['test']

@@ -40,7 +40,7 @@ class Release(unittest.TestCase):
         package.parent.mkdir(parents=True)
         package.write_text('[package]\nversion.workspace = true\n')
         self.repo.joinpath(NOTES).parent.mkdir(parents=True)
-        self.repo.joinpath(NOTES).write_text('Release notes.\n\nWindows: release incomplete (native suite has not run).\n')
+        self.repo.joinpath(NOTES).write_text('Release notes.\n')
         self.manifest = json.loads((ROOT / 'release-manifest.json').read_text())
         self.write_floor(FLOOR)
         origin = parent / 'origin.git'
@@ -63,7 +63,23 @@ elif args[:2] == ['run', 'list']:
     assert 'event' in args[args.index('--json') + 1].split(',')
     run = {'name': 'CI', 'databaseId': 1, 'headSha': os.environ['EXPECT_SHA'],
            'status': 'completed', 'conclusion': os.environ.get('CI_CONCLUSION', 'success'), 'event': 'push'}
-    print(json.dumps([run, dict(run, event='schedule', conclusion='failure')]))
+    runs = [run, dict(run, event='schedule', conclusion='failure'),
+            dict(run, name='Unrelated workflow', databaseId=3, conclusion='failure')]
+    if not os.getenv('WINDOWS_MISSING'):
+        runs.append(dict(run, name='Windows native release suites', databaseId=2,
+                         status=os.getenv('WINDOWS_STATUS', 'completed'),
+                         conclusion=os.getenv('WINDOWS_CONCLUSION', 'success'),
+                         event=os.getenv('WINDOWS_EVENT', 'push')))
+    print(json.dumps(runs))
+elif args[:2] == ['run', 'view']:
+    assert os.environ['GH_REPO'] == 'cortexkit/broca'
+    assert args[2:] == ['2', '--json', 'jobs'], args
+    jobs = [{'name': f'Native release suites ({arch})', 'status': 'completed', 'conclusion': 'success'}
+            for arch in ['x64', 'arm64'] if arch != os.getenv('WINDOWS_MISSING_JOB')]
+    for job in jobs:
+        if job['name'] == 'Native release suites (arm64)':
+            job['conclusion'] = os.getenv('WINDOWS_ARM64_CONCLUSION', 'success')
+    print(json.dumps({'jobs': jobs}))
 else:
     sys.exit(f'unexpected GitHub command during dry run: {args}')
 ''')
@@ -186,6 +202,36 @@ with open(os.environ['EVENTS'], 'a') as log:
     def test_failed_ci_refuses_before_download(self):
         self.assert_refused(self.release(CI_CONCLUSION='failure'), 'not concluded success')
         self.assertEqual(self.commands('curl'), [])
+
+    def assert_windows_refused(self, reason, **env):
+        run = self.release(**env)
+        self.assert_refused(run, 'Windows native release suites')
+        self.assertIn(reason, run.stdout + run.stderr)
+        self.assertEqual(self.commands('curl'), [])
+
+    def test_failed_windows_native_workflow_refuses_before_download(self):
+        self.assert_windows_refused('failure', WINDOWS_CONCLUSION='failure')
+
+    def test_cancelled_windows_native_workflow_refuses_before_download(self):
+        self.assert_windows_refused('cancelled', WINDOWS_CONCLUSION='cancelled')
+
+    def test_running_windows_native_workflow_refuses_before_download(self):
+        self.assert_windows_refused('in_progress', WINDOWS_STATUS='in_progress', WINDOWS_CONCLUSION='')
+
+    def test_missing_windows_native_push_workflow_refuses_before_download(self):
+        for env in ({'WINDOWS_MISSING': '1'}, {'WINDOWS_EVENT': 'pull_request'}):
+            with self.subTest(env=env):
+                self.assert_windows_refused('missing required workflows', **env)
+
+    def test_green_workflow_without_both_successful_windows_native_jobs_refuses(self):
+        self.assert_windows_refused('Native release suites (x64)', WINDOWS_MISSING_JOB='x64')
+        self.assert_windows_refused('Native release suites (arm64)', WINDOWS_ARM64_CONCLUSION='skipped')
+
+    def test_both_successful_windows_native_jobs_pass(self):
+        run = self.release()
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn('dry run passed', run.stdout)
+        self.assertIn(['run', 'view', '2', '--json', 'jobs'], self.commands('gh'))
 
     def test_bad_core_checksum_refuses_before_cargo(self):
         self.assert_refused(self.release(BAD_CORE='1'), 'checksum mismatch')

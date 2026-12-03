@@ -10,11 +10,7 @@ Pushing a tag does not start the `Release` workflow.
 ## Prepare and release a version
 
 1. Commit nonempty `.cortexkit/release-notes/vX.Y.Z.md` at the version to be
-   released. Its body is used as-is on GitHub; include this standalone line:
-
-   ```text
-   Windows: release incomplete (native suite has not run).
-   ```
+   released. Its body is used as-is on GitHub.
 
 2. Set `release-manifest.json`'s `requires_core` to the first compatible public
    core version (`X.Y.Z`, no `v`). The checked-in placeholder is not a version and
@@ -25,8 +21,10 @@ Pushing a tag does not start the `Release` workflow.
 3. On native macOS or Linux with Git, an authenticated upstream `gh` that can read
    drafts and dispatch Actions, Python 3.11+, curl, Rust and cargo-nextest, check out
    clean `master` at the same commit as `origin/master`. Both the workspace version
-   and the existing remote `vX.Y.Z` tag must identify that commit, and push CI must
-   have passed. Run `scripts/release.sh X.Y.Z --dry-run`, then
+   and the existing remote `vX.Y.Z` tag must identify that commit. Push CI and the
+   push-triggered `Windows native release suites` workflow must have passed on that
+   exact commit, including both native jobs (`x64` and `arm64`). Run
+   `scripts/release.sh X.Y.Z --dry-run`, then
    `scripts/release.sh X.Y.Z` to publish. The version must be newer than any published
    version, with no existing GitHub release (even a draft) for that tag.
 
@@ -65,11 +63,12 @@ The release also has the exact tagged `release-manifest.json` with `requires_cor
 and `windows` status, and `module-broca.md`: the tagged `docs/module/broca.md`, the
 Model Runner's page for the public documentation site
 (<https://docs.cortexkit.io/modules/broca>). The page has a sibling
-`module-broca.md.sha256` in the same `shasum -a 256` format as the archives. Windows ZIPs are
-built, version-smoke-tested and checked like the others; they do **not** attest to
-passing the native suite. Readers can check `windows.status == "release incomplete"`
-and `windows.native_suite_passed == false`. Only change that status once native
-Windows release evidence is available and the release gates have been updated.
+`module-broca.md.sha256` in the same `shasum -a 256` format as the archives. The build
+runs each Windows executable with `--version` and checks that it reports the expected
+release version, just as on other platforms. Separately, both the local preflight and
+the release workflow require successful native Windows jobs on the tagged commit.
+The manifest records `windows.status == "complete"` and
+`windows.native_suite_passed == true`.
 
 The workflow first verifies the commit, tag, notes, manifest and module page and creates a
 GitHub draft. After all five builds succeed, it adds the manifest, the module page and the

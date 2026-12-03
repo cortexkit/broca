@@ -12,7 +12,6 @@ import zipfile
 
 
 VERSION = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
-WINDOWS_NOTE = "Windows: release incomplete (native suite has not run)."
 ARCHIVES = {
     f"{binary}-{platform}.zip"
     for binary in ("ck-broca", "broca-session")
@@ -38,8 +37,6 @@ def inputs(version):
     body = notes.read_text() if notes.is_file() else ""
     if not body.strip():
         raise ValueError(f"missing or empty release notes: {notes}")
-    if WINDOWS_NOTE not in body.splitlines():
-        raise ValueError(f"{notes} must contain the line: {WINDOWS_NOTE}")
     manifest = json.loads(Path("release-manifest.json").read_text())
     if not isinstance(manifest, dict):
         raise ValueError("release-manifest.json must be a JSON object")
@@ -48,10 +45,10 @@ def inputs(version):
         version_key(floor)
     except ValueError as error:
         raise ValueError(f"release-manifest.json requires_core: {error}") from error
-    windows = manifest.get("windows", {})
-    if (not isinstance(windows, dict) or windows.get("status") != "release incomplete"
-            or windows.get("native_suite_passed") is not False):
-        raise ValueError("release-manifest.json must mark Windows release incomplete until its native suite runs")
+    windows = manifest.get("windows")
+    if (not isinstance(windows, dict) or set(windows) != {"status", "native_suite_passed"}
+            or windows["status"] != "complete" or windows["native_suite_passed"] is not True):
+        raise ValueError('release-manifest.json must set windows to {"status": "complete", "native_suite_passed": true}')
     page = MODULE_PAGE_SOURCE.read_text() if MODULE_PAGE_SOURCE.is_file() else ""
     if not page.strip():
         raise ValueError(f"missing or empty module page: {MODULE_PAGE_SOURCE}")
