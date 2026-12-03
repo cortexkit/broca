@@ -75,6 +75,9 @@ pub struct ResolveOptions<'a> {
     /// when the caller's input is text; models with no known media modality keep no profile.
     pub media: bool,
     pub media_profile: Option<&'a broca_provider::media_profile::MediaProfile>,
+    /// The effective compaction provider declared support. Only those admissions freeze the
+    /// additional facts; an ordinary run keeps the exact config older runners can resume.
+    pub compaction_media_limits: bool,
     /// The selected credential method. Most providers use it only for credential lookup;
     /// Anthropic also uses it to freeze the API-key or OAuth request policies.
     pub auth_method: Option<AuthMethod>,
@@ -1338,11 +1341,14 @@ fn resolve_provider_inner(
             } else if let Some((provider, model)) =
                 catalog.model_for_serving(provider_id, catalog_model_id)
             {
-                broca_provider::media_profile::freeze_media_profile(&mut frozen, &provider, &model);
+                broca_provider::media_profile::freeze_media_profile_for_compaction(
+                    &mut frozen,
+                    &provider,
+                    &model,
+                    opts.compaction_media_limits,
+                );
             }
-            frozen.media = frozen
-                .media
-                .filter(|profile| profile.modalities.supports_media());
+            gate_media_profile(&mut frozen, opts);
         }
         let frozen = freeze_tool_aliases(episode_render.apply(frozen), opts)?;
         let resolved_base_url = frozen
@@ -1569,15 +1575,14 @@ fn resolve_provider_inner(
         if let Some(profile) = opts.media_profile {
             frozen.media = Some(profile.clone());
         } else {
-            broca_provider::media_profile::freeze_media_profile(
+            broca_provider::media_profile::freeze_media_profile_for_compaction(
                 &mut frozen,
                 &provider_spec,
                 &model_spec,
+                opts.compaction_media_limits,
             );
         }
-        frozen.media = frozen
-            .media
-            .filter(|profile| profile.modalities.supports_media());
+        gate_media_profile(&mut frozen, opts);
     }
     let mut frozen = freeze_tool_aliases(episode_render.apply(frozen), opts)?;
     if let Some(fallback_model) = opts.refusal_fallback_model {
@@ -1914,10 +1919,11 @@ fn freeze_refusal_fallback(
         return Err("structured output would render differently on the fallback model".into());
     }
     if source.media.is_some() {
-        broca_provider::media_profile::freeze_media_profile(
+        broca_provider::media_profile::freeze_media_profile_for_compaction(
             &mut fallback,
             &provider_spec,
             &model_spec,
+            opts.compaction_media_limits,
         );
     }
     fallback.refusal_fallback = None;
@@ -1926,6 +1932,31 @@ fn freeze_refusal_fallback(
         context_limit: model_spec.limits.context,
         frozen: fallback,
     })
+}
+
+fn gate_media_profile(frozen: &mut FrozenRenderConfig, opts: &ResolveOptions<'_>) {
+    if opts.compaction_media_limits {
+        let profile = frozen.media.get_or_insert_with(|| {
+            broca_provider::media_profile::select_media_profile(
+                frozen.family_id,
+                None,
+                &frozen.wire_model_id,
+                Default::default(),
+                None,
+            )
+        });
+        profile
+            .compaction_limits
+            .get_or_insert_with(Default::default);
+    } else {
+        frozen.media = frozen
+            .media
+            .take()
+            .filter(|profile| profile.modalities.supports_media());
+        if let Some(profile) = &mut frozen.media {
+            profile.compaction_limits = None;
+        }
+    }
 }
 
 /// Freeze the episode's structured-output decision into its render config. A resume applies

@@ -51,6 +51,7 @@ pub mod gateway;
 pub mod ids;
 pub mod json;
 pub mod media_event;
+pub mod media_limits;
 pub mod provider;
 pub mod render_hash;
 pub mod render_provenance;

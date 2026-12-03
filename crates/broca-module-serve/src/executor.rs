@@ -539,6 +539,7 @@ pub fn vault_outcome_to_decision(result: Result<VaultToken, VaultError>) -> Auth
             credential_id: None,
             affordable_max_tokens: None,
             account_continue: None,
+            media_failure: None,
         })),
         Err(e @ VaultError::Transport(_)) => AuthDecision::FailAdmissionTransient(format!(
             "credentials service unreachable (transient — retry): {e}"
@@ -928,6 +929,7 @@ struct EpisodeJob<'a> {
     /// A queued send's service tier level; routing may choose a different one.
     queued_service_tier: &'a mut Option<String>,
     media_profile: &'a Option<Box<broca_provider::media_profile::MediaProfile>>,
+    compaction_media_limits: bool,
     clock: Option<&'a broca_core::Clock>,
     /// For a run moving to another account at a quota wall: the account routing offered,
     /// which the run is admitted to in place of asking routing (see `AccountMoves`).
@@ -1713,6 +1715,7 @@ impl broca_session_loop::account_move::AccountContinue<Box<dyn broca_core::provi
                     conversation_key: &None,
                     queued_service_tier: &mut queued_service_tier,
                     media_profile: &None,
+                    compaction_media_limits: false,
                     clock: self.clock,
                     // Only a run in the session store moves.
                     continue_offer: Some(&choice),
@@ -2311,6 +2314,24 @@ pub struct LiveLoopExecutor {
 }
 
 impl LiveLoopExecutor {
+    async fn compaction_declares_media_limits(
+        &self,
+        manifest: Option<&broca_records::record::PlanManifest>,
+    ) -> bool {
+        use broca_core::compaction_v2::{protocol::provides_media_limits, runtime::CALL_DEADLINE};
+        use broca_core::{CompactionPlane, ProviderCapabilities};
+
+        let Some((plane, (provider, ..))) = self.compaction_plane.as_ref().zip(
+            manifest.and_then(|manifest| broca_core::compaction::item(manifest).ok().flatten()),
+        ) else {
+            return false;
+        };
+        matches!(
+            tokio::time::timeout(CALL_DEADLINE, plane.provider_capabilities(&provider)).await,
+            Ok(ProviderCapabilities::Declared(provides)) if provides_media_limits(&provides)
+        )
+    }
+
     pub fn new(
         state_root: impl Into<PathBuf>,
         plane: Arc<SubcToolPlane>,
@@ -2840,6 +2861,7 @@ impl LiveLoopExecutor {
             ),
             tool_name_aliases: fresh_episode.then_some((&admitted_tools, &aliases)),
             media: fresh_episode,
+            compaction_media_limits: fresh_episode && job.compaction_media_limits,
             media_profile: job.media_profile.as_deref().filter(|_| fresh_episode),
             claude_code_persona: fresh_persona.as_ref(),
             auth_method: resolution.method,
@@ -3356,6 +3378,14 @@ impl LiveLoopExecutor {
             head_seq: stored.head_seq,
             persona: stored.persona,
         };
+        let compaction_media_limits = mode == StoreRunMode::Fresh
+            && broca_session_loop::admit::session_contract(
+                writer.operations(),
+                control.new_log_compaction_plan_version,
+            )
+            && self
+                .compaction_declares_media_limits(control.manifest.as_deref())
+                .await;
         let admitted = self
             .admit_episode(
                 EpisodeJob {
@@ -3365,6 +3395,7 @@ impl LiveLoopExecutor {
                     conversation_key: &control.conversation_key,
                     queued_service_tier: &mut queued_service_tier,
                     media_profile: &None,
+                    compaction_media_limits,
                     clock: control.clock.as_ref(),
                     continue_offer: None,
                     routing_serves_continuation,

@@ -188,6 +188,8 @@ pub(crate) struct Reentry {
     /// again after an `over_limit` ride, and a second such refusal ends the run at the context
     /// ceiling.
     pub overflow: Option<broca_core::compaction_v2::request::Overflow>,
+    /// Media rides and the one resend are independent of account and context-limit reentry.
+    pub media: crate::compaction::media::Step,
     /// The held-release steer baseline the step's start took, which the step keeps when it is
     /// entered again: a steer meanwhile still waits for the next boundary.
     pub release_baseline: Option<u64>,

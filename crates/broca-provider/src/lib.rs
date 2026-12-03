@@ -30,6 +30,7 @@ pub mod hash;
 mod json_parse;
 mod json_text;
 pub mod media_profile;
+mod media_refusal;
 pub mod media_render;
 #[cfg(feature = "live")]
 pub mod media_request;

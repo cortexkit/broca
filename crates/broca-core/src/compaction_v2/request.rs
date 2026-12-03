@@ -1,7 +1,7 @@
 //! Request-boundary orchestration. Applying views, flushing notices, and the
 //! usable-window check all finish before the caller can make a model request.
 
-use broca_protocol::{MediaRef, Message};
+use broca_protocol::{media_limits::MediaOver, MediaRef, Message};
 use cortexkit_role_compaction::{
     notice::{Conditions, Event},
     read::Entry,
@@ -45,7 +45,17 @@ pub struct At<'a> {
     /// The model provider refused this step's request as too long, so it is prepared again
     /// after an `over_limit` ride.
     pub overflow: Option<Overflow>,
+    /// Media-limit violations from the exact render or a model-provider refusal.
+    pub media_over: Option<&'a [MediaOver]>,
+    /// Image count and side checks available without reading or encoding objects.
+    pub media_shape: Option<&'a MediaShape<'a>>,
+    /// The normal causes were already checked before the exact renderer asked for a media ride.
+    pub media_reentry: bool,
+    /// The run loop is replaying a durable step, not reentering a live step for a media ride.
+    pub media_replay: bool,
 }
+
+pub type MediaShape<'a> = dyn Fn(&[Message]) -> Vec<MediaOver> + Sync + 'a;
 
 /// A model provider's refusal of a step's request as too long.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,12 +79,21 @@ pub enum Prepared {
         /// The bytes of the images the applied view inserted, which `prompt` names by reference
         /// only (`host::inserted_media`).
         media: broca_protocol::request::ViewMedia,
+        media_managed: bool,
+        media_frozen: bool,
+        media_ride: Option<MediaRide>,
     },
     CompactionUnavailable,
     ContextCeiling {
         request_tokens: u64,
         usable_window: u64,
     },
+}
+
+#[derive(Debug)]
+pub struct MediaRide {
+    pub checked: Vec<MediaOver>,
+    pub applied: bool,
 }
 
 /// Called before StepStarted. A resumed, already frozen step cannot adopt a
@@ -209,7 +228,7 @@ pub async fn prepare_reading_back(
     let (mut prompt, mut releasable) =
         render_reading_back(&at, view.as_deref(), &mut restored, &mut image, read_back).await?;
     let mut tokens = estimate(&prompt)?;
-    let mut causes = if frozen {
+    let mut causes = if frozen || at.media_reentry {
         Vec::new()
     } else {
         conditions::ride_causes(
@@ -231,19 +250,40 @@ pub async fn prepare_reading_back(
         }
         ride_tokens = overflow.request_tokens;
     }
+    // Count and dimensions can join an already known opportunity. The provider renderer
+    // measures the complete encoded body later, with its final system, notes and output cap.
+    // Both live and recovered steps hold a view snapshot. Only a durable replay must fit
+    // the same view without another media ride; live reentry still gets its opportunity.
+    let media_frozen = at.media_replay;
+    let media_over = if !media_frozen && runtime.provides_media_limits().await {
+        at.media_over.map(<[MediaOver]>::to_vec).or_else(|| {
+            (!causes.is_empty())
+                .then_some(at.media_shape)
+                .flatten()
+                .map(|check| check(&prompt))
+                .filter(|over| !over.is_empty())
+        })
+    } else {
+        None
+    };
+    if media_over.is_some() {
+        causes.push(RideCause::MediaOverLimit);
+    }
+    let mut media_ride = None;
     let usable = conditions::usable_window(at.conditions);
     let mut rode_over_limit = causes.contains(&RideCause::OverLimit);
     if !causes.is_empty() {
-        ride(
+        let applied = ride(
             state,
             runtime,
             journal,
             plane,
             &mut setup,
             &at,
-            (causes, ride_tokens),
+            (causes, ride_tokens, media_over.as_deref()),
         )
         .await?;
+        media_ride = media_over.map(|checked| MediaRide { checked, applied });
         view = state.lock().await.shared_view_for_step(at.step);
         (prompt, releasable) =
             render_reading_back(&at, view.as_deref(), &mut restored, &mut image, read_back).await?;
@@ -259,7 +299,7 @@ pub async fn prepare_reading_back(
             plane,
             &mut setup,
             &at,
-            (vec![RideCause::OverLimit], Some(tokens)),
+            (vec![RideCause::OverLimit], Some(tokens), None),
         )
         .await?;
         rode_over_limit = true;
@@ -293,6 +333,9 @@ pub async fn prepare_reading_back(
             .as_deref()
             .map(super::host::inserted_media)
             .unwrap_or_default(),
+        media_managed: runtime.provides_media_limits().await,
+        media_frozen,
+        media_ride,
     })
 }
 
@@ -303,9 +346,9 @@ async fn ride(
     plane: &dyn Plane,
     setup: &mut cortexkit_role_compaction::setup::SetupRequest,
     at: &At<'_>,
-    opportunity: (Vec<RideCause>, Option<u64>),
-) -> Result<(), String> {
-    let (causes, tokens) = opportunity;
+    opportunity: (Vec<RideCause>, Option<u64>, Option<&[MediaOver]>),
+) -> Result<bool, String> {
+    let (causes, tokens, media_over) = opportunity;
     let deadline = if causes.contains(&RideCause::CacheExpired) {
         COLD_RIDE_DEADLINE
     } else {
@@ -316,8 +359,11 @@ async fn ride(
     if request.causes.contains(&RideCause::OverLimit) {
         request.request_tokens = tokens;
     }
+    request.media_over = media_over
+        .filter(|over| !over.is_empty())
+        .map(<[MediaOver]>::to_vec);
     let Some(received) = runtime.ride(plane, setup, &request).await else {
-        return Ok(());
+        return Ok(false);
     };
     let version = received.view().version;
     let identity = received.view().applied();
@@ -347,9 +393,10 @@ async fn ride(
         Err(refusal) => {
             journal.view_refused(&publication, &super::diagnostics::refusal_code(&refusal));
             runtime.event(Event::ViewRefused { version, refusal });
+            return Ok(false);
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Apply the view a ride answered with at this step's boundary.

@@ -213,16 +213,22 @@ impl RunWait {
                 self.message = error
                     .as_ref()
                     .and_then(broca_protocol::provider::await_message);
-                let error = match error {
-                    Some(error) => Some(
-                        serde_json::to_value(broca_protocol::caller::SharedProviderError::from(
-                            error,
-                        ))
-                        .and_then(serde_json::from_value)
-                        .map_err(|error| format!("a run end's error: {error}"))?,
-                    ),
-                    None => None,
-                };
+                // Await policy needs the code and retry times, not the public error's
+                // diagnostic details. Do not pass the stored error JSON through this type.
+                let error = error.map(|error| {
+                    let shared = broca_protocol::caller::SharedProviderError::from(error);
+                    let mut wait_error = cortexkit_role_llm_runner::run::RunError::new(
+                        shared.class_wire(),
+                        shared.message.as_str(),
+                        shared
+                            .provider_code
+                            .as_deref()
+                            .expect("shared error has a code"),
+                    );
+                    wait_error.retry_after_secs = shared.retry_after_secs;
+                    wait_error.resets_at_ms = shared.resets_at_ms;
+                    wait_error
+                });
                 self.end = Some((end.reason, end.ts_ms, error));
                 self.pause = None;
                 self.held.clear();
@@ -339,6 +345,29 @@ fn account_label(selection: &serde_json::Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_wait_reads_the_clock_without_retyping_open_error_detail() {
+        use broca_session_store::record::RunEnd;
+
+        let detail = r#"{"class":"permanent","detail":{"routing_detail":{"reason":"capacity"}},"message":"no capacity","provider_code":"concurrency_full","retry_after_secs":2.0}"#;
+        let record = Record::RunEnd(RunEnd {
+            run_id: "run".into(),
+            reason: RunFinishReason::Error,
+            usage: None,
+            ts_ms: Some(1000),
+            retries_used: 0,
+            interrupt_reason: None,
+            error: Some(broca_protocol::json::Json::from_text(detail).unwrap()),
+        });
+        let mut wait = RunWait::default();
+        let bytes = serde_json::to_vec(&record).unwrap();
+        wait.record(&record).unwrap();
+        let awaits = wait.snapshot(1999, None, None, None).awaits.unwrap();
+        assert_eq!(awaits.party, AwaitParty::Caller);
+        assert_eq!(awaits.next_ms, Some(3000));
+        assert_eq!(serde_json::to_vec(&record).unwrap(), bytes);
+    }
 
     #[test]
     fn run_awaits_past_floor_is_omitted_without_changing_the_recorded_floor() {

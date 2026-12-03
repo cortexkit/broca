@@ -359,7 +359,7 @@ pub struct DeclaredMessageMarker {
 }
 
 /// The normalized, provider-facing request for ONE step.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct CallOptions {
     /// This call belongs to a retention-bearing session; content-derived diagnostics must not persist.
     #[serde(skip)]
@@ -417,6 +417,31 @@ pub struct CallOptions {
     /// them by reference only. A render input like the fields above, never request content.
     #[serde(skip)]
     pub view_media: Arc<ViewMedia>,
+    /// Per-step media fit mode negotiated with compaction, not request content.
+    #[serde(skip)]
+    pub media_fit: crate::media_limits::Fit,
+}
+
+impl std::fmt::Debug for CallOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The fit mode is control state for the next physical send, not part of the rendered
+        // request or its diagnostic snapshot. Keep the existing field order in that snapshot.
+        f.debug_struct("CallOptions")
+            .field("ephemeral_session", &self.ephemeral_session)
+            .field("prompt", &self.prompt)
+            .field("tools", &self.tools)
+            .field("tool_choice", &self.tool_choice)
+            .field("response_format", &self.response_format)
+            .field("generation", &self.generation)
+            .field("provider_options", &self.provider_options)
+            .field("step_context", &self.step_context)
+            .field("target_model", &self.target_model)
+            .field("marker_order_version", &self.marker_order_version)
+            .field("render_episodes", &self.render_episodes)
+            .field("declared_markers", &self.declared_markers)
+            .field("view_media", &self.view_media)
+            .finish()
+    }
 }
 
 /// The bytes of the media a compaction view inserted, by digest (`MediaRef::sha256`). A view's
@@ -465,6 +490,7 @@ impl CallOptions {
             render_episodes: Arc::default(),
             declared_markers: Vec::new(),
             view_media: Arc::default(),
+            media_fit: Default::default(),
         }
     }
 
@@ -486,6 +512,7 @@ impl CallOptions {
             render_episodes: Arc::clone(&self.render_episodes),
             declared_markers: self.declared_markers.clone(),
             view_media: Arc::clone(&self.view_media),
+            media_fit: self.media_fit.clone(),
         }
     }
 }

@@ -13,7 +13,7 @@ use broca_core::media_request::SessionMedia;
 use broca_protocol::media_event::{MediaEvent, MediaLimits};
 use broca_protocol::{CallOptions, ErrorClass, ProviderError};
 
-use super::{prepare, AgingEvent, MediaAging};
+use super::{prepare_with_fit, AgingEvent, MediaAging, PrepareError};
 use crate::{media_profile::MediaProfile, wire::FrozenRenderConfig};
 
 /// One session's image index (see the module docs).
@@ -104,9 +104,9 @@ impl MediaIndex {
     }
 
     /// The request body for `opts` under the frozen render config `config`, with the media the
-    /// prompt names read and placed as the index says. A prompt naming no media renders as it
-    /// always does. Nothing is written back: a request in an open step crosses the step's
-    /// boundary on a copy of the aging state.
+    /// prompt names read and placed as the index says. A request without media can still ask
+    /// for a smaller view if its encoded body breaks a stated byte limit. An open step's legacy
+    /// aging uses a copy of the state; the render writes nothing back.
     pub fn render_with_provenance(
         &self,
         config: &serde_json::Value,
@@ -117,25 +117,32 @@ impl MediaIndex {
         let frozen = frozen(config)?;
         let family = family(&frozen)?;
         if super::references(&opts.prompt).is_empty() {
-            return Ok(family.render_with_provenance(&frozen, opts, provenance));
+            let body = family.render_with_provenance(&frozen, opts, provenance);
+            return super::check_body_without_media(&frozen, &opts.media_fit, body)
+                .map_err(prepare_refusal);
         }
         // A fallback route can select a different profile without refreezing the episode.
-        let mut aging = self.aging.clone();
-        if let Some(profile) = &frozen.media {
+        let mut aging = if opts.media_fit.managed() {
+            MediaAging::default()
+        } else {
+            self.aging.clone()
+        };
+        if let Some(profile) = frozen.media.as_ref().filter(|_| !opts.media_fit.managed()) {
             if self.profile.as_ref() != Some(profile) {
                 aging.select_view(profile, &self.session.selected_bindings());
             } else if self.step_open {
                 aging.apply(profile, AgingEvent::Boundary);
             }
         }
-        let mut bundle = prepare(
+        let mut bundle = prepare_with_fit(
             &self.session,
             frozen.media.as_ref(),
             &opts.prompt,
             &aging,
             &opts.view_media,
+            &opts.media_fit,
         )
-        .map_err(|error| refusal(error.code(), error.to_string()))?;
+        .map_err(prepare_refusal)?;
         super::render_prepared_with_provenance(
             &*family,
             &frozen,
@@ -144,13 +151,23 @@ impl MediaIndex {
             &|prompt| tagged(config, prompt, render_tags),
             provenance,
         )
-        .map_err(|error| refusal(error.code(), error.to_string()))
+        .map_err(prepare_refusal)
     }
 }
 
-/// The request body for `opts` when the session's index can't be had: a prompt naming no media
-/// renders as it always does, and one naming media is refused with `code` and `reason`, never
-/// sent without them.
+pub(crate) fn prepare_refusal(error: PrepareError) -> Box<ProviderError> {
+    use broca_protocol::error::MediaFailure;
+    let mut refused = refusal(error.code(), error.to_string());
+    refused.media_failure = match error {
+        PrepareError::Over(over) => Some(Box::new(MediaFailure::BeforeSend(over))),
+        PrepareError::RetryBlocked => Some(Box::new(MediaFailure::RetryBlocked)),
+        _ => None,
+    };
+    refused
+}
+
+/// Without the index, a request naming captured media fails with `code` and `reason` rather
+/// than silently losing its attachments. Other requests still use the body checks for the step.
 pub fn render_without_index(
     config: &serde_json::Value,
     opts: &CallOptions,
@@ -161,7 +178,9 @@ pub fn render_without_index(
     let frozen = frozen(config)?;
     let family = family(&frozen)?;
     if super::references(&opts.prompt).is_empty() {
-        return Ok(family.render_with_provenance(&frozen, opts, provenance));
+        let body = family.render_with_provenance(&frozen, opts, provenance);
+        return super::check_body_without_media(&frozen, &opts.media_fit, body)
+            .map_err(prepare_refusal);
     }
     Err(refusal(code, reason.to_owned()))
 }
@@ -216,5 +235,6 @@ fn refusal(code: &str, message: String) -> Box<ProviderError> {
         credential_id: None,
         affordable_max_tokens: None,
         account_continue: None,
+        media_failure: None,
     })
 }

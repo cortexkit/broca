@@ -400,6 +400,36 @@ impl MediaMarkerReason {
 }
 
 pub fn media_not_shown_marker(media: &MediaRef, reason: MediaMarkerReason) -> String {
+    use cortexkit_role_compaction::{
+        media::{render_media_note, MediaNoteReason},
+        Digest,
+    };
+
+    let kind = match media.mime.split_once('/').map(|(top, _)| top) {
+        Some(top) if top.eq_ignore_ascii_case("image") => MediaKind::Image,
+        Some(top) if top.eq_ignore_ascii_case("audio") => MediaKind::Audio,
+        Some(top) if top.eq_ignore_ascii_case("video") => MediaKind::Video,
+        _ => MediaKind::Document,
+    };
+    if kind == media.kind {
+        if let Some(sha256) = Digest::from(&media.sha256).as_bytes() {
+            let reason = match reason {
+                MediaMarkerReason::Modality => MediaNoteReason::Modality,
+                MediaMarkerReason::Carrier => MediaNoteReason::Carrier,
+                MediaMarkerReason::Mime => MediaNoteReason::Mime,
+                MediaMarkerReason::Undecodable => MediaNoteReason::Undecodable,
+                MediaMarkerReason::TooLarge => MediaNoteReason::TooLarge,
+                MediaMarkerReason::RequestCap => MediaNoteReason::RequestCap,
+                MediaMarkerReason::Aged => MediaNoteReason::Aged,
+                MediaMarkerReason::Provenance => MediaNoteReason::Provenance,
+                MediaMarkerReason::StoreFailed => MediaNoteReason::StoreFailed,
+                MediaMarkerReason::NotRequested => MediaNoteReason::NotRequested,
+            };
+            return render_media_note(&media.mime, media.byte_size, sha256, reason);
+        }
+    }
+    // Older references can have a noncanonical digest or a kind that differs from their MIME.
+    // Keep their existing note bytes rather than rewriting the model's cached prefix.
     let digest: String = media.sha256.chars().take(12).collect();
     format!(
         "[media not shown: kind={} mime={} bytes={} sha256={} reason={}]",
@@ -974,6 +1004,78 @@ pub(crate) fn is_generated_image_notice(line: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn contract_media_notes_keep_the_existing_marker_for_every_reason() {
+        use super::*;
+
+        for (reason, word) in [
+            (MediaMarkerReason::Modality, "modality"),
+            (MediaMarkerReason::Carrier, "carrier"),
+            (MediaMarkerReason::Mime, "mime"),
+            (MediaMarkerReason::Undecodable, "undecodable"),
+            (MediaMarkerReason::TooLarge, "too_large"),
+            (MediaMarkerReason::RequestCap, "request_cap"),
+            (MediaMarkerReason::Aged, "aged"),
+            (MediaMarkerReason::Provenance, "provenance"),
+            (MediaMarkerReason::StoreFailed, "store_failed"),
+            (MediaMarkerReason::NotRequested, "not_requested"),
+        ] {
+            for (kind, mime) in [
+                (MediaKind::Image, "image/png"),
+                (MediaKind::Document, "application/pdf"),
+                (MediaKind::Audio, "audio/wav"),
+                (MediaKind::Video, "video/mp4"),
+            ] {
+                let media = MediaRef {
+                    kind,
+                    mime: mime.into(),
+                    byte_size: 13452,
+                    sha256: "0123456789abcdef".repeat(4),
+                    width: None,
+                    height: None,
+                };
+                assert_eq!(
+                    media_not_shown_marker(&media, reason),
+                    format!(
+                        "[media not shown: kind={} mime={mime} bytes=13452 sha256=0123456789ab reason={word}]",
+                        kind.as_str()
+                    )
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn markers_match_the_compaction_media_note_samples() {
+        use super::*;
+        let samples: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("../tests/fixtures/media-notes.json")).unwrap();
+        for sample in samples {
+            let mime = sample["mime"].as_str().unwrap();
+            let kind = match mime {
+                "image/png" | "image/jpeg" => MediaKind::Image,
+                "application/pdf" => MediaKind::Document,
+                "audio/wav" => MediaKind::Audio,
+                "video/mp4" => MediaKind::Video,
+                _ => panic!("unexpected sample MIME: {mime}"),
+            };
+            let reason: MediaMarkerReason =
+                serde_json::from_value(sample["reason"].clone()).unwrap();
+            let media = MediaRef {
+                kind,
+                mime: mime.into(),
+                byte_size: sample["size"].as_u64().unwrap(),
+                sha256: sample["sha256"].as_str().unwrap().into(),
+                width: None,
+                height: None,
+            };
+            assert_eq!(
+                media_not_shown_marker(&media, reason),
+                sample["note"].as_str().unwrap()
+            );
+        }
+    }
+
     #[test]
     fn generated_image_notices_are_image_only_but_real_text_and_other_kinds_are_not() {
         use super::*;

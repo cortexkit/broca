@@ -195,7 +195,7 @@ impl SharedProviderError {
         shared
     }
 
-    /// Attach detail from a queued send refused at admission, rather than from a model attempt.
+    /// Attach detail from a queued admission refusal or a typed terminal run error.
     pub fn with_admission_detail(mut self, detail: Option<Box<serde_json::Value>>) -> Self {
         self.admission_detail = detail;
         self
@@ -549,6 +549,7 @@ mod tests {
             credential_id: None,
             affordable_max_tokens: None,
             account_continue: None,
+            media_failure: None,
         }
     }
 
@@ -632,6 +633,7 @@ mod tests {
                     credential_id: None,
                     affordable_max_tokens: None,
                     account_continue: None,
+                    media_failure: None,
                 },
                 ProviderError {
                     provider_details: None,
@@ -650,6 +652,7 @@ mod tests {
                     credential_id: None,
                     affordable_max_tokens: None,
                     account_continue: None,
+                    media_failure: None,
                 },
             ] {
                 let mut expected = raw.clone();

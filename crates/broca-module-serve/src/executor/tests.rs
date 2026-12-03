@@ -424,6 +424,7 @@ fn resolve_for_test(
             tool_name_aliases: None,
             media: false,
             media_profile: None,
+            compaction_media_limits: false,
             claude_code_persona: None,
             anthropic_server_side_fallback: false,
             auth_method: method,
@@ -458,6 +459,7 @@ fn chatgpt_pause_only_construction_is_gated_and_repaired_resume_is_strict() {
         tool_name_aliases: None,
         media: false,
         media_profile: None,
+        compaction_media_limits: false,
         claude_code_persona: None,
         anthropic_server_side_fallback: false,
         auth_method: Some(AuthMethod::Chatgpt),
@@ -497,6 +499,7 @@ fn chatgpt_pause_only_construction_is_gated_and_repaired_resume_is_strict() {
             credential_id: None,
             affordable_max_tokens: None,
             account_continue: None,
+            media_failure: None,
         }),
         selection: Some(broca_core::AuthSelection {
             billing_vault_facts: None,
@@ -1115,6 +1118,7 @@ fn err_with_status(status: Option<u16>) -> ProviderError {
         credential_id: None,
         affordable_max_tokens: None,
         account_continue: None,
+        media_failure: None,
     }
 }
 
@@ -1174,6 +1178,7 @@ fn an_account_limit_refusal_is_never_reported_to_the_vault() {
         credential_id: None,
         affordable_max_tokens: None,
         account_continue: None,
+        media_failure: None,
     };
     assert_eq!(wire_auth_status(&exhausted), None);
 }
@@ -1627,6 +1632,7 @@ fn only_auth_class_401_403_are_reportable_wire_auth_failures() {
     assert_eq!(wire_auth_status(&err_with_status(Some(403))), Some(403));
     assert_eq!(
         wire_auth_status(&ProviderError {
+            media_failure: None,
             provider_details: None,
             cause: None,
             provider_subcode: None,

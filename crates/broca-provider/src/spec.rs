@@ -479,6 +479,12 @@ pub struct Limits {
     /// Absent means unknown, so the adapter's table remains the fallback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub images_per_request: Option<u32>,
+    /// Catalog-specified kinds sharing the image count cap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub images_per_request_counted_kinds: Option<Vec<broca_protocol::media_limits::MediaKind>>,
+    /// Maximum bytes of the encoded request body, when published by the catalog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_bytes: Option<u64>,
     /// Published unconditional longest image side, in pixels. Unknown keeps the adapter table.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_long_edge_px: Option<u32>,

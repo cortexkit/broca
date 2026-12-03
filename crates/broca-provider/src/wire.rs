@@ -949,6 +949,8 @@ pub trait StreamNormalizer: Send {
     /// Omit untrusted backend error text from diagnostics when the transport requires privacy.
     /// Wrappers forward this; it never changes model-output normalization or request bytes.
     fn private_error_diagnostics(&mut self) {}
+    /// Recognize media refusals only for a request whose runner can make a media ride.
+    fn enable_media_refusals(&mut self) {}
 
     /// Append raw response bytes; return any newly-complete events.
     fn push(&mut self, chunk: &[u8]) -> Result<Vec<NormalizedEvent>, NormalizeError>;

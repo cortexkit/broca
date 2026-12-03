@@ -269,15 +269,32 @@ cache held, while a request carrying a PDF failed. OpenCode Go's other families 
 the conservative profile (`GATEWAY_CHECKED_ROUTES` in
 `crates/broca-provider/src/media_profile.rs`).
 
-At admission, Fusiform's `limit.images_per_request` overrides the table's image
-count when known. A known `limit.image_long_edge_px` replaces the table's image
-dimensions with that unconditional longest-side bound and every known
-`limit.image_long_edge_px.above_images.<n>` bound. A conditional applies when the
-whole request, including history, holds more than `n` image and document blocks.
-The tightest applicable bound wins. Absent or null pixel bounds are unknown;
-without a base bound the profile keeps the table's dimensions unchanged.
-These limits are frozen in the run's media profile, so a catalog refresh does not
-change a resumed run. Catalog pixel bounds do not change byte limits.
+At admission broca freezes the serving model's limits. A catalog refresh does not
+change a resumed run. With a compaction provider declaring
+`compaction-media-limits/v1`, known model catalog facts override the corresponding
+request-wide limits independently: `limit.images_per_request`,
+`limit.images_per_request.counted_kinds`, `limit.image_long_edge_px.above_images.<n>`,
+and `limit.request_bytes`. An invalid limit is ignored and logged once per model
+and fact; it doesn't exclude the model. Otherwise broca states its profile policy where it has
+a limit. The count covers the whole request; for a catalog count with no declared
+kinds, both images and documents count. A conditional side bound applies above
+`n` image and document blocks, and the tightest applicable bound wins.
+
+Per-item bytes and `limit.image_long_edge_px` remain local checks. Separate
+per-kind counts that cannot be represented in the contract also stay local.
+Sessions without the declaration keep the original fit and aging, including the
+legacy table's count-dependent side checks. On those sessions, catalog dimensions
+replace the table only when a base `limit.image_long_edge_px` is known.
+
+For sessions with negotiated media limits, the runner recognizes only captured aggregate-media refusals: Anthropic Messages
+reports too many images and documents in a 400 or `request_too_large` in a 413;
+OpenAI Chat reports `max_images_per_request` in a 400; OpenAI Responses reports
+that code in the stream after HTTP 200. The fixtures live in
+`crates/broca-provider/tests/fixtures/media-refusals/`. Bedrock Converse, Gemini,
+Google Code Assist and ChatGPT/Codex remain unclassified. Gemini's observed 500
+`INTERNAL` after a large image count is not evidence the request broke a media
+limit. Neither a generic HTTP 400 or 413, a context-length refusal, nor an
+unsupported media type is sufficient.
 
 ---
 

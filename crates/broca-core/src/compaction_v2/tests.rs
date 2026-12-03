@@ -499,6 +499,20 @@ fn compaction_v2_entries_page_returns_one_large_entry_and_continuation() {
     assert_eq!(page.head.newest.unwrap().ordinal, 2);
 }
 
+#[test]
+fn setup_media_count_sample_round_trips_byte_for_byte() {
+    use cortexkit_role_compaction::setup::SetupRequest;
+
+    let sample = include_str!("test_vectors/setup-media-count-request.json");
+    let mut envelope: serde_json::Value = serde_json::from_str(sample).unwrap();
+    let request: SetupRequest = serde_json::from_value(envelope["params"].take()).unwrap();
+    envelope["params"] = serde_json::to_value(request).unwrap();
+    assert_eq!(
+        format!("{}\n", serde_json::to_string_pretty(&envelope).unwrap()),
+        sample
+    );
+}
+
 fn setup() -> cortexkit_role_compaction::setup::SetupRequest {
     use cortexkit_role_compaction::setup::{ModelRef, SetupRequest};
     SetupRequest::new(
@@ -526,10 +540,15 @@ fn conditions() -> cortexkit_role_compaction::notice::Conditions {
 struct RecordingPlane {
     calls: std::sync::Mutex<Vec<(String, serde_json::Value)>>,
     answers: std::sync::Mutex<std::collections::VecDeque<serde_json::Value>>,
+    media_limits: bool,
 }
 
 #[async_trait::async_trait]
 impl runtime::Plane for RecordingPlane {
+    async fn provides_media_limits(&self) -> bool {
+        self.media_limits
+    }
+
     async fn call(
         &self,
         method: &str,
@@ -554,6 +573,109 @@ impl runtime::Plane for RecordingPlane {
         }
         serde_json::value::to_raw_value(&answer).map_err(|_| runtime::CallError::Unavailable)
     }
+}
+
+#[tokio::test]
+async fn media_setup_notice_and_rides_follow_the_contract_samples() {
+    use cortexkit_role_compaction::{ride::RideRequest, setup::SetupRequest};
+    let setup: serde_json::Value =
+        serde_json::from_str(include_str!("test_vectors/setup-media-limits-request.json")).unwrap();
+    let model_change: serde_json::Value = serde_json::from_str(include_str!(
+        "test_vectors/ride-media-model-change-request.json"
+    ))
+    .unwrap();
+    let over: serde_json::Value = serde_json::from_str(include_str!(
+        "test_vectors/ride-media-over-limit-request.json"
+    ))
+    .unwrap();
+    let nothing: serde_json::Value = serde_json::from_str(include_str!(
+        "test_vectors/ride-media-over-limit-answer.json"
+    ))
+    .unwrap();
+    let mut setup_request: SetupRequest = serde_json::from_value(setup["params"].clone()).unwrap();
+    setup_request.detects.pop(); // The runtime adds the cause after reading the declaration.
+    let changed: RideRequest = serde_json::from_value(model_change["params"].clone()).unwrap();
+    let exceeded: RideRequest = serde_json::from_value(over["params"].clone()).unwrap();
+
+    let capable = RecordingPlane {
+        media_limits: true,
+        ..Default::default()
+    };
+    capable.answers.lock().unwrap().extend([
+        json!({"answer":"ready"}),
+        json!({"answer":"received"}),
+        nothing.clone(),
+        nothing,
+    ]);
+    let runtime = runtime::Runtime::default();
+    assert!(runtime.setup(&capable, &setup_request).await);
+    runtime.observe(&project(
+        &[text(Role::User, "question")],
+        &facts(1),
+        &Deliveries::new(),
+        true,
+    ));
+    assert!(runtime
+        .ride(&capable, &setup_request, &changed)
+        .await
+        .is_none());
+    assert!(runtime
+        .ride(&capable, &setup_request, &exceeded)
+        .await
+        .is_none());
+    let calls = capable.calls.lock().unwrap();
+    assert_eq!(
+        calls[0],
+        ("compaction.setup".into(), setup["params"].clone())
+    );
+    assert_eq!(calls[1].0, "compaction.notice");
+    assert_eq!(
+        calls[1].1["conditions"]["rules"]["media"],
+        changed
+            .conditions
+            .rules
+            .media
+            .map(|media| serde_json::to_value(media).unwrap())
+            .unwrap()
+    );
+    assert_eq!(
+        calls[2],
+        ("compaction.ride".into(), model_change["params"].clone())
+    );
+    assert_eq!(calls[3], ("compaction.ride".into(), over["params"].clone()));
+}
+
+#[tokio::test]
+async fn undeclared_media_keeps_setup_bytes_and_sends_no_media_ride() {
+    use cortexkit_role_compaction::{
+        ride::{RideCause, RideRequest},
+        setup::SetupRequest,
+    };
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("test_vectors/setup-media-limits-request.json")).unwrap();
+    let setup: SetupRequest = serde_json::from_value(fixture["params"].clone()).unwrap();
+    let plane = RecordingPlane::default();
+    plane
+        .answers
+        .lock()
+        .unwrap()
+        .push_back(json!({"answer":"ready"}));
+    let runtime = runtime::Runtime::default();
+    assert!(runtime.setup(&plane, &setup).await);
+    assert!(runtime
+        .ride(
+            &plane,
+            &setup,
+            &RideRequest::new(vec![RideCause::MediaOverLimit], 1500, conditions())
+        )
+        .await
+        .is_none());
+    let calls = plane.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        serde_json::to_string(&calls[0].1).unwrap(),
+        r#"{"context_window":32768,"detects":["model_change"],"model":{"model":"example-model","provider":"example-provider"},"now":1700000000000,"output_reserve":4096,"preset":"example","rules":{"history_edit_cost":"suffix","signed_parts":"none"}}"#
+    );
 }
 
 /// Compaction contract N6: the first notice after Setup carries only what changed since the

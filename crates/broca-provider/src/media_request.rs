@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use broca_core::media_request::{MediaBinding, MediaChange, MediaId, MediaLocation, SessionMedia};
+use broca_protocol::media_limits::{Fit, MediaLimit, MediaLimits, MediaOver, MediaRefusal, Usage};
 use broca_protocol::{
     content::media_not_shown_marker, media_event::MediaEvent, request::ViewMedia, ContentBlock,
     MediaKind, MediaMarkerReason, MediaRef, Message, ToolOutput, ToolOutputPart,
@@ -20,6 +21,7 @@ use crate::media_profile::{MediaCarrier, MediaProfile};
 use crate::spec::WireFamilyId;
 
 mod index;
+pub(crate) use index::prepare_refusal;
 pub use index::{media_profile, render_without_index, MediaIndex};
 
 /// An occurrence in the assembled prompt. Replacement messages can repeat a captured reference;
@@ -438,6 +440,9 @@ impl PreparedBundle {
 pub enum PrepareError {
     Object(broca_core::media_store::MediaReadError),
     RequestTooLarge,
+    ProtectedMedia(MediaMarkerReason),
+    Over(Vec<MediaOver>),
+    RetryBlocked,
 }
 
 impl PrepareError {
@@ -445,6 +450,10 @@ impl PrepareError {
         match self {
             Self::Object(error) => error.code().unwrap_or("media_object_corrupt"),
             Self::RequestTooLarge => "request_too_large",
+            Self::ProtectedMedia(MediaMarkerReason::TooLarge) => "media_too_large",
+            Self::ProtectedMedia(_) => "media_unsupported",
+            Self::Over(_) => "request_too_large",
+            Self::RetryBlocked => "media_limit_exceeded",
         }
     }
 }
@@ -454,6 +463,9 @@ impl std::fmt::Display for PrepareError {
         match self {
             Self::Object(error) => error.fmt(f),
             Self::RequestTooLarge => f.write_str("request_too_large: protected media or non-media request content still exceeds the frozen profile's limits"),
+            Self::ProtectedMedia(reason) => write!(f, "cannot send unanswered user media: {}", reason.as_str()),
+            Self::Over(_) => f.write_str("request breaks a stated media limit"),
+            Self::RetryBlocked => f.write_str("cannot render a fitting retry of the refused request"),
         }
     }
 }
@@ -474,6 +486,17 @@ pub fn prepare(
     prompt: &[Message],
     aging: &MediaAging,
     view_media: &ViewMedia,
+) -> Result<PreparedBundle, PrepareError> {
+    prepare_with_fit(session, profile, prompt, aging, view_media, &Fit::Legacy)
+}
+
+fn prepare_with_fit(
+    session: &SessionMedia,
+    profile: Option<&MediaProfile>,
+    prompt: &[Message],
+    aging: &MediaAging,
+    view_media: &ViewMedia,
+    fit: &Fit,
 ) -> Result<PreparedBundle, PrepareError> {
     let bindings = session.bindings(prompt);
     let mut by_location: HashMap<_, _> = bindings
@@ -499,11 +522,11 @@ pub fn prepare(
         if binding.is_none() {
             if let Some(bytes) = view_media.get(&reference.sha256) {
                 match profile.map_or(Err(MediaMarkerReason::Modality), |profile| {
-                    eligibility(profile, reference, tool).map(|()| profile)
+                    eligibility_for(fit.managed(), profile, reference, tool).map(|()| profile)
                 }) {
                     Ok(profile) => bundle.media.push(PreparedMedia {
-                        // Ordered before every capture, so request fitting drops it first
-                        // among the user's images: it is the prompt's oldest.
+                        // Legacy fitting sorts this reference before captures. Negotiated
+                        // fitting uses the item's position in the rendered prompt instead.
                         id: Occurrence {
                             capture: MediaId {
                                 record: 0,
@@ -541,14 +564,21 @@ pub fn prepare(
         let reason = if binding.is_none() {
             Some(MediaMarkerReason::Provenance)
         } else if let Some(profile) = profile {
-            eligibility(profile, reference, tool).err().or_else(|| {
-                (binding.is_some_and(|binding| !binding.protected) && aging.is_aged(id.unwrap()))
+            eligibility_for(fit.managed(), profile, reference, tool)
+                .err()
+                .or_else(|| {
+                    (!fit.managed()
+                        && binding.is_some_and(|binding| !binding.protected)
+                        && aging.is_aged(id.unwrap()))
                     .then_some(MediaMarkerReason::Aged)
-            })
+                })
         } else {
             Some(MediaMarkerReason::Modality)
         };
         if let Some(reason) = reason {
+            if fit.managed() && binding.is_some_and(|binding| binding.protected) {
+                return Err(PrepareError::ProtectedMedia(reason));
+            }
             mark(&mut bundle.prompt, location, reference, reason);
             continue;
         }
@@ -569,10 +599,50 @@ pub fn prepare(
             base64: STANDARD.encode(bytes),
         });
     }
-    if let Some(profile) = profile {
-        fit_request(profile, &mut bundle, PreparedBundle::encoded_media_bytes)?;
+    if matches!(fit, Fit::Legacy) {
+        if let Some(profile) = profile {
+            fit_request(profile, &mut bundle, PreparedBundle::encoded_media_bytes)?;
+        }
     }
     Ok(bundle)
+}
+
+fn eligibility_for(
+    managed: bool,
+    profile: &MediaProfile,
+    media: &MediaRef,
+    tool: bool,
+) -> Result<(), MediaMarkerReason> {
+    eligibility(profile, media, tool)?;
+    if managed
+        && media.kind == MediaKind::Image
+        && profile.dimension_limits.iter().any(|side| {
+            side.above_count == 0
+                && media.width.unwrap_or(0).max(media.height.unwrap_or(0)) > side.max_side_px
+        })
+    {
+        return Err(MediaMarkerReason::TooLarge);
+    }
+    Ok(())
+}
+
+/// A pre-render check when another cause already warrants a ride. The real send measures the
+/// media that survived provenance and per-item checks, and adds the exact body size there.
+pub fn shape_over(config: &serde_json::Value, prompt: &[Message]) -> Vec<MediaOver> {
+    let Some(profile) = config
+        .get("media")
+        .and_then(|media| serde_json::from_value::<MediaProfile>(media.clone()).ok())
+    else {
+        return Vec::new();
+    };
+    let eligible = references(prompt)
+        .into_iter()
+        .filter_map(|(_, media, tool)| {
+            eligibility_for(true, &profile, media, tool)
+                .is_ok()
+                .then_some(media)
+        });
+    Usage::of(eligible, None).exceeded(&profile.stated_limits())
 }
 
 fn eligibility(
@@ -847,7 +917,8 @@ pub fn render_prepared_with_provenance(
     provenance: Option<&mut broca_protocol::render_provenance::RenderProvenance>,
 ) -> Result<Vec<u8>, PrepareError> {
     let Some(bundle) = bundle else {
-        return Ok(family.render_with_provenance(frozen, opts, provenance));
+        let body = family.render_with_provenance(frozen, opts, provenance);
+        return check_body_without_media(frozen, &opts.media_fit, body);
     };
     let render =
         |candidate: &PreparedBundle,
@@ -866,14 +937,164 @@ pub fn render_prepared_with_provenance(
             family.render_with_media_and_provenance(frozen, &options, &payloads, provenance)
         };
     if let Some(profile) = &frozen.media {
-        fit_request_with_context(
-            profile,
-            bundle,
-            |candidate| render(candidate, None).len() as u64,
-            Some(frozen.family_id),
-        )?;
+        if matches!(opts.media_fit, Fit::Legacy) {
+            fit_request_with_context(
+                profile,
+                bundle,
+                |candidate| render(candidate, None).len() as u64,
+                Some(frozen.family_id),
+            )?;
+        } else {
+            fit_to_statement(profile, &opts.media_fit, bundle, |candidate| {
+                render(candidate, None)
+            })?;
+        }
+        Ok(render(bundle, provenance))
+    } else {
+        check_body_without_media(frozen, &opts.media_fit, render(bundle, provenance))
     }
-    Ok(render(bundle, provenance))
+}
+
+fn fit_to_statement(
+    profile: &MediaProfile,
+    fit: &Fit,
+    bundle: &mut PreparedBundle,
+    render: impl Fn(&PreparedBundle) -> Vec<u8>,
+) -> Result<(), PrepareError> {
+    let limits = profile.stated_limits();
+    let mut marked = 0u32;
+    loop {
+        let body = render(bundle);
+        let usage = Usage::of(
+            bundle.media.iter().map(|item| &item.reference),
+            Some(body.len() as u64),
+        );
+        let over = usage.exceeded(&limits);
+        if matches!(fit, Fit::Check) && !over.is_empty() {
+            return Err(PrepareError::Over(over));
+        }
+        let retry = match fit {
+            Fit::Retry { refusal, .. } => Some(refusal.as_ref()),
+            _ => None,
+        };
+        let retry_bound = retry.is_some_and(|refusal| {
+            refusal.limits.iter().any(|over| {
+                let actual = match (over.limit, refusal.counted_kinds.as_deref()) {
+                    (MediaLimit::Count, Some(kinds)) => Some(usage.count(Some(kinds))),
+                    (limit, _) => usage.actual(limit, &limits),
+                };
+                retry_cap(over)
+                    .zip(actual)
+                    .is_some_and(|(value, actual)| actual > value)
+            })
+        });
+        let body_blocked = retry_body_blocked(fit, &body);
+        let local_cap = [MediaKind::Document, MediaKind::Audio, MediaKind::Video]
+            .into_iter()
+            .any(|kind| {
+                profile.kind(kind).max_count.is_some_and(|max| {
+                    bundle
+                        .media
+                        .iter()
+                        .filter(|item| item.reference.kind == kind)
+                        .count()
+                        > max as usize
+                })
+            });
+        // Negotiated long-edge rules count documents as well as images. The legacy branch
+        // uses the original profile thresholds and tool-first order to preserve cached bytes.
+        if over.is_empty() && !local_cap && !retry_bound && !body_blocked {
+            if let Some(refusal) = retry {
+                tracing::info!(target: "provider.media.fit", marked, view_applied = refusal.view_applied, reported_bound = refusal.limits.iter().any(|over| over.value.is_some() || over.actual.is_some()), "fitted the single resend after a media refusal");
+            } else if marked > 0 {
+                tracing::info!(target: "provider.media.fit", marked, "used the last-resort media fit after compaction");
+            }
+            return Ok(());
+        }
+        let Some(oldest) = bundle.media.iter().position(|item| !item.protected) else {
+            // These are request-wide limits. The per-item checks ran before fitting, and an
+            // aggregate excess with nothing left to mark belongs to the provider to judge.
+            return if retry.is_some() {
+                Err(PrepareError::RetryBlocked)
+            } else {
+                Ok(())
+            };
+        };
+        bundle.mark(oldest, MediaMarkerReason::RequestCap);
+        marked += 1;
+    }
+}
+
+fn retry_cap(over: &MediaOver) -> Option<u64> {
+    over.value
+        .or_else(|| over.actual.map(|actual| actual.saturating_sub(1)))
+}
+
+fn retry_exceeds_body_cap(refusal: &MediaRefusal, body_len: u64) -> bool {
+    if refusal.limits.iter().any(|over| retry_cap(over).is_some()) {
+        refusal.limits.iter().any(|over| {
+            over.limit == MediaLimit::RequestBytes
+                && retry_cap(over).is_some_and(|cap| body_len > cap)
+        })
+    } else {
+        // A different view is not proof of progress. Without a stated bound, only send a
+        // smaller body than the one the provider refused, using the physical byte count.
+        refusal
+            .request_body_len
+            .is_none_or(|previous| body_len >= previous)
+    }
+}
+
+/// A retry needs evidence of a different body and, for an unbounded refusal, fewer bytes.
+pub(crate) fn retry_body_blocked(fit: &Fit, body: &[u8]) -> bool {
+    use sha2::Digest as _;
+    match fit {
+        Fit::Retry { refusal } => {
+            retry_exceeds_body_cap(refusal, body.len() as u64)
+                || refusal
+                    .request_sha256
+                    .as_ref()
+                    .is_none_or(|previous| format!("{:x}", sha2::Sha256::digest(body)) == *previous)
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn check_body_without_media(
+    frozen: &crate::wire::FrozenRenderConfig,
+    fit: &Fit,
+    body: Vec<u8>,
+) -> Result<Vec<u8>, PrepareError> {
+    if fit.managed() {
+        let limits = frozen
+            .media
+            .as_ref()
+            .map_or_else(Default::default, MediaProfile::stated_limits);
+        check_empty_body(&limits, fit, &body)?;
+    }
+    Ok(body)
+}
+
+/// A complete body with no native media still counts against a stated request byte cap.
+pub(crate) fn check_empty_body(
+    limits: &MediaLimits,
+    fit: &Fit,
+    body: &[u8],
+) -> Result<(), PrepareError> {
+    if retry_body_blocked(fit, body) {
+        return Err(PrepareError::RetryBlocked);
+    }
+    let Some(cap) = limits.request_bytes else {
+        return Ok(());
+    };
+    if matches!(fit, Fit::Check) && body.len() as u64 > cap {
+        return Err(PrepareError::Over(vec![MediaOver::new(
+            MediaLimit::RequestBytes,
+            Some(cap),
+            Some(body.len() as u64),
+        )]));
+    }
+    Ok(())
 }
 
 fn tagged_prepared_prompt(

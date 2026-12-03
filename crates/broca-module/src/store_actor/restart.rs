@@ -196,6 +196,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             credential_id: None,
             affordable_max_tokens: None,
             account_continue: None,
+            media_failure: None,
         };
         let now = (self.now_ms)();
         let held = self.executor.provider_held_lifecycle();

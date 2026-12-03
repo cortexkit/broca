@@ -180,6 +180,8 @@ pub fn conditions_of(
         return Err("compaction statement_seq exceeds the protocol integer range".into());
     }
     conditions.statement_seq = statement_seq;
+    conditions.rules.media =
+        broca_protocol::media_limits::from_frozen_config(config.frozen_render_config);
     conditions.accepts_images = config
         .frozen_render_config
         .pointer("/media/modalities/image")

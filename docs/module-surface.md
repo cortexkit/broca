@@ -3056,9 +3056,41 @@ The provider reads `session.entries`, pushes `session.apply_view` and reads
 Application occurs only at a step boundary and is recorded separately, including ride answers
 used for that same request. Notices, applied-view reads and `generated_under` name the applied
 view. Notices are serialized, coalesced in memory, and flushed completely before every ride;
-they create neither records nor bus outbox work. broca sends a request without sizing it
-first: a provider's context-length refusal asks for a fold (a ride with cause `over_limit`)
+they create neither records nor bus outbox work. broca does not use a length estimate to stop a
+request: a provider's context-length refusal asks for a fold (a ride with cause `over_limit`)
 and resends once, and a second refusal ends the run `context_ceiling`.
+
+### Negotiated media limits
+
+If the session's compaction provider declares `compaction-media-limits/v1`, Setup lists
+`media_over_limit` and Setup, notices and rides carry `rules.media` from the serving model's
+frozen [media profile](media-families.md#profile-selection). Omitted fields are unknown. A
+real route or model change brings the new limits. A one-step fallback can use another media
+profile but does not change the session's model identity or cause a `model_change` ride.
+Only runs admitted while the session's compaction provider declares the capability record the
+frozen compaction media override. An empty
+override still identifies a run using the frozen table policy. Older broca can resume ordinary
+runs; it refuses to resume a negotiated run after that body's first send when the config no
+longer matches. Before the first provider call, an older broca re-resolves the run's frozen
+config from the current catalog, as it always has, and that can drop the marker.
+
+With that declaration, the request renderer does not use broca's age-out budget. It still
+checks per-item eligibility and the stated request-wide limits. Known count and side breaks can
+join an earlier ride; the request-byte check uses the complete encoded body after rendering.
+A `media_over_limit` ride names the broken limits in `media_over`. The answer applies to the
+same step. If the answer is `nothing` or fitting is still needed, broca replaces the oldest
+unprotected items with its stable `reason=request_cap` note. Unanswered user media are never
+replaced. A new attachment over its own per-item limit fails `media_too_large`; an item that
+cannot be sent at all does not cause a ride. If the remaining request is still oversized and
+no more media can be marked, the model provider decides whether it fits.
+
+A positively identified upstream media refusal on the negotiated path gives compaction a chance
+to provide a smaller view before one resend, unless the step's view is frozen. A frozen step
+uses the same last-resort fit without a ride. A retry that cannot produce a different fitting
+body ends with the original refusal; a second refusal also ends the run
+`error` with `provider_code: media_limit_exceeded` and `detail: {limit}` when known, not
+`context_overflow`. Without the compaction declaration, broca sends no new Setup, notice or
+ride fields and keeps its existing request rendering, aging and refusal behavior.
 
 When the provider catalog that decides an entry's attribution cannot be read,
 `session.entries` refuses with `projection_not_ready` and `detail.class: "transient"`, for

@@ -244,6 +244,9 @@ impl Provider for ScriptedProvider {
                 )));
             }
         }
+        if let Some(rendered) = media_limits::render(self, opts) {
+            return rendered;
+        }
         Ok(self.render_request(opts))
     }
 
@@ -278,8 +281,20 @@ impl Provider for ScriptedProvider {
             opts.provider_options = Arc::new(json!({"routed": format!("{route:?}")}));
         }
         let opts = &opts;
+        let rendered = match media_limits::render(self, opts) {
+            Some(Ok(rendered)) => rendered,
+            Some(Err(error)) => {
+                let (tx, rx) = mpsc::channel(1);
+                tx.try_send(NormalizedEvent::Control(ProviderControl::Error {
+                    error: *error,
+                    retries_used: 0,
+                }))
+                .unwrap();
+                return rx;
+            }
+            None => self.render_request(opts),
+        };
         self.sent.lock().unwrap().push(opts.clone());
-        let rendered = self.render_request(opts);
         // Under a compaction script the provider has a window, and refuses a request past it as
         // Anthropic does, before answering anything: the request's size is its rendered bytes at
         // two per token, this provider's own count. No scripted answer is used up.
@@ -322,6 +337,7 @@ impl Provider for ScriptedProvider {
         // as a live provider does; a resume that checks the request it sends again compares
         // against it.
         let script = script.into_iter().map(|mut event| {
+            media_limits::of_rendered_refusal(&mut event, &rendered);
             if let NormalizedEvent::Control(ProviderControl::AttemptFinished { attempt }) =
                 &mut event
             {
@@ -1787,6 +1803,8 @@ enum Ride {
     Drop(u64),
     /// A view that shortens a tool output without removing the request's final turn.
     Trim(u64),
+    /// A view that replaces a tool output with the supplied text.
+    ReplaceTool(u64, &'static str),
     /// A view that cuts through the entry at this ordinal: it and everything before it no
     /// longer render.
     Cut(u64),
@@ -2031,6 +2049,9 @@ impl broca_core::CompactionPlane for CompactionSpy {
         if statement_seq::declared() {
             provides.push(cortexkit_role_compaction::COMPACTION_STATEMENT_SEQ_PROVIDES.into());
         }
+        if media_limits::declared() {
+            provides.push(cortexkit_role_compaction::COMPACTION_MEDIA_LIMITS_PROVIDES.into());
+        }
         broca_core::ProviderCapabilities::Declared(provides)
     }
 
@@ -2074,16 +2095,17 @@ impl broca_core::CompactionPlane for CompactionSpy {
                 Some(ride) => {
                     use cortexkit_role_compaction::view::{Edit, EditOp, View};
                     let mid = |ordinal: u64| self.mids.lock().unwrap()[&ordinal].clone();
-                    let trim = |ordinal| {
+                    let replace_tool = |ordinal, output: &str| {
                         let (part, expect) = self.tool_parts.lock().unwrap()[&ordinal].clone();
                         EditOp::Replace {
                             mid: mid(ordinal),
                             part,
                             field: "output".into(),
-                            value: json!("compacted tool output"),
+                            value: json!(output),
                             expect: expect.into(),
                         }
                     };
+                    let trim = |ordinal| replace_tool(ordinal, "compacted tool output");
                     let version = 1 + self
                         .version
                         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -2093,6 +2115,7 @@ impl broca_core::CompactionPlane for CompactionSpy {
                             part: None,
                         }],
                         Ride::Trim(ordinal) => vec![trim(ordinal)],
+                        Ride::ReplaceTool(ordinal, output) => vec![replace_tool(ordinal, output)],
                         Ride::Cut(ordinal) => vec![EditOp::Cut {
                             through: mid(ordinal),
                         }],
@@ -5000,6 +5023,25 @@ fn cancels_mid_stream(steers: &[(usize, Action)]) -> bool {
 
 #[async_trait]
 impl Provider for SteeringProvider {
+    fn try_render_request(
+        &self,
+        opts: &CallOptions,
+    ) -> Result<Vec<u8>, Box<broca_protocol::ProviderError>> {
+        if media_limits::rendering_enabled() {
+            self.inner.try_render_request(opts)
+        } else {
+            Ok(self.render_request(opts))
+        }
+    }
+
+    fn last_accepted_at_ms(&self, account: &str) -> Option<u64> {
+        if media_limits::rendering_enabled() {
+            self.inner.last_accepted_at_ms(account)
+        } else {
+            None
+        }
+    }
+
     fn admit_temperature(&self, requested: Option<f64>) -> Option<f64> {
         self.inner.admit_temperature(requested)
     }
@@ -12599,6 +12641,8 @@ async fn a_converted_sessions_reading_names_the_view_today_rendered_it_under() {
     );
 }
 
+#[path = "differential/media_limits.rs"]
+mod media_limits;
 /// The probe placement of rides after a tool turn's results, run on the new loop alone.
 #[path = "differential/ride_placement.rs"]
 mod ride_placement;

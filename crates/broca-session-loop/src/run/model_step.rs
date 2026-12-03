@@ -1,0 +1,254 @@
+use super::*;
+
+/// Runs one model call and assembles its answer. Display events go straight to the listener.
+/// Asks the provider for one step. Each HTTP attempt's evidence is appended as the attempt ends,
+/// without a barrier; billing and cache evidence read it. The outer error is the session store's;
+/// the inner one is the step's. `first_attempt` is the ordinal the call's first attempt is
+/// recorded with: zero, or after the attempts already recorded for a step that is entered again.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn model_step<W: Writer, P: Provider, T>(
+    writer: &mut W,
+    seams: &Seams<'_, P, T>,
+    run_id: &str,
+    step_id: u64,
+    opts: Arc<CallOptions>,
+    requested_ttl_ms: Option<u64>,
+    account_limit_pause: bool,
+    first_attempt: u32,
+    selection: Option<&broca_records::record::AuthSelection>,
+    live_display: &mut bool,
+    mut responses_removals: Option<&mut crate::responses_reasoning::ResponsesReasoningRemovals>,
+    through: Option<&Option<String>>,
+) -> Result<Result<Step, StepFailure>, LoopError> {
+    let mut limited: Option<Box<FailedAccountLimitAttempt>> = None;
+    let mut request_body = None;
+    let mut in_flight = live_step::Model::new(seams.step_progress.as_ref());
+    let floor = match through {
+        Some(through) => through.clone(),
+        None => {
+            crate::compaction::floor_through(writer, &[], opts.render_episodes.signed_floor).await?
+        }
+    };
+    let request = RequestFacts::of(&opts, floor);
+    let context = AttemptContext {
+        requested_ttl_ms,
+        account_limit_pause,
+        request,
+    };
+    // The seal lets a graceful stop collect the attempt in flight. The cache-warming driver
+    // also uses it to learn which requests touched the model provider's cache.
+    let send_seal = seams.shutdown_seal.clone().or_else(|| {
+        seams
+            .keep_warm
+            .as_ref()
+            .and_then(|driver| driver.step_seal())
+    });
+    // The call's options are shared with the provider. The published progress names them
+    // weakly, so the session's owner can size the request in flight without keeping it.
+    in_flight.start(StepId(step_id), (seams.now_ms)(), &opts);
+    if let Some(ready) = &seams.model_call_ready {
+        tokio::select! {
+            ready = ready.ready() => {
+                if let Err(error) = ready {
+                    return Ok(Err(StepFailure::Error(Box::new(error), 0, None)));
+                }
+            }
+            _ = seams.cancel.cancelled() => return Ok(Err(StepFailure::Cancelled)),
+        }
+    }
+    let runtime = StepRuntime {
+        cancel: seams.cancel.clone(),
+        deadline: None,
+        seal: send_seal.clone(),
+        progress: seams.step_progress.clone(),
+        first_attempt,
+        attempt_hook: None,
+    };
+    // A cancel drops the call while it hasn't returned its stream, so a call slow to answer
+    // never holds the run's end back.
+    let mut events = tokio::select! {
+        biased;
+        _ = seams.cancel.cancelled() => return Ok(Err(StepFailure::Cancelled)),
+        events = seams
+            .provider
+            .step_with_runtime(StepId(step_id), opts, runtime) => events,
+    };
+    let mut message = None;
+    // The provider's `StepFinished` usage wins; its final `Finished` fills it only when the
+    // step reported none.
+    let mut step_usage = Usage::default();
+    let mut served = Served::default();
+    let mut cuts = Vec::new();
+    let mut join = display::ToolInputJoin::default();
+    let step_mid = display::step_mid(writer);
+    let outcome = loop {
+        // Biased: the cancel is checked before each event, as broca-core's run loop checks it
+        // before its step.
+        let deadline = join.deadline();
+        let event = tokio::select! {
+            biased;
+            _ = seams.cancel.cancelled() => break Err(StepFailure::Cancelled),
+            event = events.recv() => event,
+            () = display::until(deadline) => {
+                join.flush(seams.out, step_mid.as_deref()).await;
+                continue;
+            }
+        };
+        // A held tool-input delta goes out before anything else the step does.
+        if !matches!(event, Some(NormalizedEvent::Display(_))) {
+            join.flush(seams.out, step_mid.as_deref()).await;
+        }
+        match event {
+            Some(NormalizedEvent::Display(display)) => {
+                display::note_live(&display, live_display);
+                if let Some(out) = seams.out {
+                    for display in join.take(display, tokio::time::Instant::now()) {
+                        let display = display::stamp(display, step_mid.as_deref());
+                        let _ = out.send(OutputEvent::Display(display)).await;
+                    }
+                }
+            }
+            Some(NormalizedEvent::Control(ProviderControl::AssistantMessage { message: m })) => {
+                message = Some(m);
+            }
+            Some(NormalizedEvent::Control(ProviderControl::ToolArgsTrailingGarbage { cut })) => {
+                cuts.push(cut);
+            }
+            Some(NormalizedEvent::Control(ProviderControl::StepFinished {
+                usage,
+                raw_finish_reason,
+                service_tier_used,
+                speed_used,
+                served_model,
+                usage_iterations,
+                ..
+            })) => {
+                step_usage = usage;
+                served = Served {
+                    raw_finish_reason: raw_finish_reason.filter(|reason| reason.len() <= 64),
+                    service_tier_used,
+                    speed_used,
+                    served_model,
+                    usage_iterations,
+                };
+            }
+            Some(NormalizedEvent::Control(ProviderControl::Finished {
+                usage,
+                finish_reason,
+                retries_used,
+            })) => {
+                let usage = if step_usage == Usage::default() {
+                    usage
+                } else {
+                    step_usage
+                };
+                let Some(message) = message.take() else {
+                    break Err(StepFailure::Error(
+                        Box::new(incomplete_stream()),
+                        retries_used,
+                        limited,
+                    ));
+                };
+                // Cache warming uses the measured input of the request it repeats to price it.
+                if let Some(seal) = &send_seal {
+                    seal.note_usage(StepId(step_id), usage);
+                }
+                break Ok(Step {
+                    message,
+                    usage,
+                    finish_reason,
+                    retries_used,
+                    served,
+                    cuts,
+                });
+            }
+            Some(NormalizedEvent::Control(ProviderControl::Error {
+                mut error,
+                retries_used,
+            })) => {
+                if let Some(broca_protocol::error::MediaFailure::Refused(ref mut refusal)) =
+                    error.media_failure.as_deref_mut()
+                {
+                    if let Some((sha256, len)) = request_body {
+                        refusal.request_sha256 = Some(sha256);
+                        refusal.request_body_len = Some(len);
+                    }
+                }
+                break Err(StepFailure::Error(Box::new(error), retries_used, limited));
+            }
+            Some(NormalizedEvent::Control(ProviderControl::AttemptFinished { attempt })) => {
+                request_body = (!attempt.request_body_sha256.is_empty()).then(|| {
+                    (
+                        attempt.request_body_sha256.clone(),
+                        attempt.request_body_len,
+                    )
+                });
+                limited = record_attempt(
+                    writer,
+                    seams,
+                    run_id,
+                    step_id,
+                    attempt,
+                    &context,
+                    selection,
+                    responses_removals.as_deref_mut(),
+                )
+                .await?;
+            }
+            None => {
+                break Err(StepFailure::Error(
+                    Box::new(incomplete_stream()),
+                    0,
+                    limited,
+                ))
+            }
+            Some(NormalizedEvent::Control(_)) => {}
+        }
+    };
+    // A step that failed while the run's cancel was tripped is a cancellation, as broca-core's
+    // run loop attributes it (`attribute_step_failure_to_cancel`): the provider may see the
+    // cancel and close its stream before this loop looks at the token again.
+    let outcome = match outcome {
+        Err(StepFailure::Error(..)) if seams.cancel.is_cancelled() => Err(StepFailure::Cancelled),
+        outcome => outcome,
+    };
+    // A cancel stops the step cooperatively: a provider that reports attempt evidence records
+    // its attempt in flight and then closes the stream. Its record is read until then, for at
+    // most `CANCELLED_STEP_ATTEMPT_DRAIN`, so the attempt is recorded and reported before the
+    // run ends, as broca-core's run loop does. Only attempt records are taken: nothing else of
+    // a step that no longer counts is.
+    if matches!(outcome, Err(StepFailure::Cancelled)) && seams.provider.reports_attempt_evidence() {
+        let drained =
+            tokio::time::timeout(broca_core::provider::CANCELLED_STEP_ATTEMPT_DRAIN, async {
+                while let Some(event) = events.recv().await {
+                    if let NormalizedEvent::Control(ProviderControl::AttemptFinished { attempt }) =
+                        event
+                    {
+                        record_attempt(
+                            writer,
+                            seams,
+                            run_id,
+                            step_id,
+                            attempt,
+                            &context,
+                            selection,
+                            responses_removals.as_deref_mut(),
+                        )
+                        .await?;
+                    }
+                }
+                Ok::<(), LoopError>(())
+            })
+            .await;
+        if let Ok(result) = drained {
+            result?;
+        }
+    }
+    if outcome
+        .as_ref()
+        .is_ok_and(|step| step.message.tool_calls().next().is_some())
+    {
+        in_flight.keep_for_tools();
+    }
+    Ok(outcome)
+}

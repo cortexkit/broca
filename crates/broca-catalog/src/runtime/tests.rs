@@ -2554,7 +2554,7 @@ fn catalog_image_dimensions_are_requested_and_survive_equal_version_refresh() {
 }
 
 #[test]
-fn catalog_image_dimensions_null_is_unknown_and_malformed_facts_exclude_the_row() {
+fn catalog_image_dimensions_null_or_invalid_leaves_the_row_and_omits_the_fact() {
     let mut response = response(100);
     for key in [
         "limit.image_long_edge_px",
@@ -2595,15 +2595,14 @@ fn catalog_image_dimensions_null_is_unknown_and_malformed_facts_exclude_the_row(
                 .get_mut("anthropic/claude-sonnet-4-5")
                 .unwrap()
                 .insert(key.into(), malformed.clone());
-            assert!(
-                loaded_excludes_for_fact(&malformed_response, key),
-                "{key}: {malformed}"
-            );
-            assert!(loaded(&malformed_response, CatalogSource::Fusiform, None)
+            let row = loaded(&malformed_response, CatalogSource::Fusiform, None)
                 .unwrap()
                 .catalog
                 .model_for_serving("anthropic", "claude-sonnet-4-5")
-                .is_none());
+                .expect("an invalid media limit must not exclude the row")
+                .1;
+            assert_eq!(row.limits.image_long_edge_px, None, "{key}: {malformed}");
+            assert!(row.limits.image_long_edge_px_above_images.is_empty());
         }
     }
     for suffix in ["", "twenty", "-1", "1.5", "4294967296", "20.extra"] {
@@ -2614,7 +2613,16 @@ fn catalog_image_dimensions_null_is_unknown_and_malformed_facts_exclude_the_row(
             .get_mut("anthropic/claude-sonnet-4-5")
             .unwrap()
             .insert(key.clone(), serde_json::json!(3_000));
-        assert!(loaded_excludes_for_fact(&malformed_response, &key), "{key}");
+        let row = loaded(&malformed_response, CatalogSource::Fusiform, None)
+            .unwrap()
+            .catalog
+            .model_for_serving("anthropic", "claude-sonnet-4-5")
+            .expect("an invalid threshold must not exclude the row")
+            .1;
+        assert!(
+            row.limits.image_long_edge_px_above_images.is_empty(),
+            "{key}"
+        );
     }
     let facts = response
         .models
@@ -2682,7 +2690,7 @@ fn catalog_image_count_is_requested_and_survives_equal_version_refresh() {
 }
 
 #[test]
-fn catalog_image_count_null_is_unknown_and_malformed_counts_exclude_the_row() {
+fn catalog_image_count_null_or_invalid_leaves_the_row_and_omits_the_fact() {
     let mut response = response(100);
     response
         .models
@@ -2711,18 +2719,55 @@ fn catalog_image_count_null_is_unknown_and_malformed_counts_exclude_the_row() {
             .get_mut("anthropic/claude-sonnet-4-5")
             .unwrap()
             .insert("limit.images_per_request".into(), malformed.clone());
-        assert!(
-            loaded_excludes_for_fact(&response, "limit.images_per_request"),
-            "{malformed}"
-        );
-        assert!(
-            loaded(&response, CatalogSource::Fusiform, None)
+        let row = loaded(&response, CatalogSource::Fusiform, None)
+            .unwrap()
+            .catalog
+            .model_for_serving("anthropic", "claude-sonnet-4-5")
+            .expect("an invalid count must not exclude the row")
+            .1;
+        assert_eq!(row.limits.images_per_request, None, "{malformed}");
+    }
+}
+
+#[test]
+fn invalid_negotiated_media_facts_keep_the_row_and_warn_once_per_fact() {
+    use broca_test_support::LogCapture;
+    use serde_json::json;
+    const MODEL: &str = "anthropic/claude-sonnet-4-5";
+    const KINDS: &str = "limit.images_per_request.counted_kinds";
+    const BYTES: &str = "limit.request_bytes";
+    let mut snapshot = response(100);
+    let capture = LogCapture::new();
+    capture.in_scope(|| {
+        for (kinds, bytes) in [
+            (json!(["image", "audio"]), json!(0)),
+            (json!(["video"]), json!(9_007_199_254_740_992u64)),
+        ] {
+            let facts = snapshot.models.get_mut(MODEL).unwrap();
+            facts.insert(KINDS.into(), kinds);
+            facts.insert(BYTES.into(), bytes);
+            facts.insert("limit.images_per_request".into(), json!(20));
+            let row = loaded(&snapshot, CatalogSource::Fusiform, None)
                 .unwrap()
                 .catalog
                 .model_for_serving("anthropic", "claude-sonnet-4-5")
-                .is_none(),
-            "{malformed}"
-        );
+                .unwrap()
+                .1;
+            assert_eq!(row.limits.images_per_request, Some(20));
+            assert_eq!(row.limits.images_per_request_counted_kinds, None);
+            assert_eq!(row.limits.request_bytes, None);
+        }
+    });
+    let events = capture.events();
+    for (key, value) in [(KINDS, r#"["image","audio"]"#), (BYTES, "0")] {
+        let found: Vec<_> = events
+            .iter()
+            .filter(|event| event.fields.get("fact").map(String::as_str) == Some(key))
+            .collect();
+        assert_eq!(found.len(), 1, "{key} must warn once across refreshes");
+        assert_eq!(found[0].level, tracing::Level::WARN);
+        assert_eq!(found[0].fields["model"], MODEL);
+        assert_eq!(found[0].fields["value"], value);
     }
 }
 

@@ -1,0 +1,6 @@
+{
+  "error": {
+    "type": "request_too_large",
+    "message": "Request exceeds the maximum size"
+  }
+}

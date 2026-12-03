@@ -38,6 +38,7 @@ async fn codex_auth_required_pause_retires_healthy_socket() {
                 credential_id: None,
                 affordable_max_tokens: None,
                 account_continue: None,
+                media_failure: None,
         });
         let run = session
             .run(&mut tool_run_request(&bind), &paused, &StubToolPlane::new(), &tx)

@@ -24,6 +24,7 @@ use broca_session_store::session::COMPACTION_PAGE_ENTRIES_IN_MEMORY;
 use crate::run::{Admission, LoopError, Seams};
 use crate::writer::Writer;
 
+pub(crate) mod media;
 mod notes;
 pub(crate) mod prompt;
 mod window;
@@ -378,6 +379,7 @@ pub fn unavailable_error(message: &str) -> broca_protocol::ProviderError {
         credential_id: None,
         affordable_max_tokens: None,
         account_continue: None,
+        media_failure: None,
     }
 }
 
@@ -1326,7 +1328,7 @@ pub async fn apply_boundary<W: Writer, P, T>(
 /// `overflow` is set when the step is prepared again after the model provider refused its
 /// request as too long: the step then rides `over_limit` for a smaller view.
 #[allow(clippy::too_many_arguments)]
-pub async fn prepare<W: Writer, P: broca_core::provider::Provider, T>(
+pub(crate) async fn prepare<W: Writer, P: broca_core::provider::Provider, T>(
     writer: &mut W,
     admission: &Admission,
     seams: &Seams<'_, P, T>,
@@ -1337,6 +1339,8 @@ pub async fn prepare<W: Writer, P: broca_core::provider::Provider, T>(
     rendered: &v2::render::RenderCache,
     moved_from: Option<&Admission>,
     overflow: Option<v2::request::Overflow>,
+    media_step: &mut media::Step,
+    media_replay: bool,
 ) -> Result<Send, LoopError> {
     let transcript = transcript(writer, ctx).await?;
     // The stored prompt puts the sealed messages the transcript names in front of the window's.
@@ -1355,6 +1359,9 @@ pub async fn prepare<W: Writer, P: broca_core::provider::Provider, T>(
             Ok(conditions) => conditions,
             Err(message) => return Ok(Send::Unavailable(message)),
         };
+    if media_step.fallback {
+        conditions.rules.media = media::fallback_limits(&admission.render_config);
+    }
     let current = send_context(admission);
     let previous = previous(writer, moved_from.unwrap_or(admission), ctx)?;
     let plane = v2::runtime::BoundPlane {
@@ -1390,6 +1397,10 @@ pub async fn prepare<W: Writer, P: broca_core::provider::Provider, T>(
         front,
         window_start,
     };
+    let serving = media::serving_config(&admission.render_config, media_step.fallback);
+    let shape = |prompt: &[broca_protocol::Message]| {
+        broca_provider::media_request::shape_over(serving, prompt)
+    };
     let prepared = v2::request::prepare_reading_back(
         &ctx.session.state,
         &ctx.session.runtime,
@@ -1420,15 +1431,21 @@ pub async fn prepare<W: Writer, P: broca_core::provider::Provider, T>(
             next_mid: NEXT_MID,
             render: Some(rendered),
             overflow,
+            media_over: media_step.pending.as_deref(),
+            // Routing may still choose a scheduled fallback after plan notes are projected.
+            // Don't use source geometry for a request that may be sent to a different model.
+            media_shape: (media_step.shape_ride_available()
+                && seams.provider.refusal_fallback_model().is_none())
+            .then_some(&shape as &(dyn Fn(&[broca_protocol::Message]) -> Vec<_> + Sync)),
+            media_reentry: media_step.reentering(),
+            media_replay: media_replay || media_step.replaying(),
         },
         &read_back,
         // A view's inserted image is no medium the session captured: the prompt names it by
         // reference, and its bytes come from the view itself (`Prepared::Ready::media`).
         v2::host::image_reference,
-        // The new loop never sizes a request before sending it: a byte count can't say what a
-        // provider counts (an image's base64 is a few thousand tokens to the provider, not its
-        // bytes), so a guess could stop a run that fits. Every request counts as fitting here;
-        // the provider says when one doesn't, and only that refusal decides.
+        // The byte guard doesn't measure tokens. Only a provider refusal can establish that
+        // the prompt exceeded this route's token window.
         |_prompt| Ok(0),
     )
     .await
@@ -1443,10 +1460,15 @@ pub async fn prepare<W: Writer, P: broca_core::provider::Provider, T>(
             restored,
             releasable,
             media,
+            media_managed,
+            media_frozen,
+            media_ride,
             ..
         } => {
-            let request =
+            media_step.prepared(media_frozen, media_ride);
+            let mut request =
                 Box::new(finish(&opts, prompt, media, admission).map_err(LoopError::Parts)?);
+            request.media_fit = media_step.fit(media_managed);
             release_unread(writer, kept, &restored, &releasable, window_start).await?;
             seams
                 .provider
@@ -1517,6 +1539,18 @@ pub async fn notice<W: Writer, P, T>(
     signed_floor: Option<u64>,
     episodes: Option<&Arc<broca_protocol::request::RenderHistory>>,
 ) -> Result<(), LoopError> {
+    notice_for_route(writer, admission, seams, ctx, signed_floor, episodes, false).await
+}
+
+pub(crate) async fn notice_for_route<W: Writer, P, T>(
+    writer: &W,
+    admission: &Admission,
+    seams: &Seams<'_, P, T>,
+    ctx: &Ctx,
+    signed_floor: Option<u64>,
+    episodes: Option<&Arc<broca_protocol::request::RenderHistory>>,
+    fallback: bool,
+) -> Result<(), LoopError> {
     // Without a frozen window no conditions can be stated, so nothing is announced; the next
     // step's boundary ends the run.
     if admission.context_limit.is_none() {
@@ -1538,6 +1572,9 @@ pub async fn notice<W: Writer, P, T>(
     else {
         return Ok(());
     };
+    if fallback {
+        conditions.rules.media = media::fallback_limits(&admission.render_config);
+    }
     notes::count(
         writer,
         admission,

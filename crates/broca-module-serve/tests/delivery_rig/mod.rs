@@ -687,6 +687,7 @@ impl RunExecutor for CoreExec {
                 credential_id: None,
                 affordable_max_tokens: None,
                 account_continue: None,
+                media_failure: None,
             });
         }
         // A fresh run decides structured output from its send, as the module's provider

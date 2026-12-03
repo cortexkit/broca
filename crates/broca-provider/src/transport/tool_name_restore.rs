@@ -11,6 +11,10 @@ pub(super) struct ToolNameRestoringNormalizer {
 }
 
 impl StreamNormalizer for ToolNameRestoringNormalizer {
+    fn enable_media_refusals(&mut self) {
+        self.inner.enable_media_refusals();
+    }
+
     fn set_raw_sse_observer(&mut self, observer: crate::wire::RawSseObserver) {
         self.inner.set_raw_sse_observer(observer);
     }

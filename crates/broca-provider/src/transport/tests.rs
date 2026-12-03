@@ -568,6 +568,7 @@ impl StreamNormalizer for AnthropicOverloadedNormalizer {
                 status: None,
                 retry_after_secs: None,
                 provider_code: Some("overloaded_error".into()),
+                media_failure: None,
                 resets_at_ms: None,
                 resets_at_source: None,
                 limit_window: None,
@@ -2595,6 +2596,7 @@ fn in_band_retry_after_without_http_status_sets_the_delay_floor() {
         credential_id: None,
         affordable_max_tokens: None,
         account_continue: None,
+        media_failure: None,
     };
     assert_eq!(retry_delay(&error, 0), Duration::from_millis(2_500));
 }
@@ -2618,6 +2620,7 @@ fn retry_after_delay_is_capped_at_one_hundred_twenty_seconds() {
         credential_id: None,
         affordable_max_tokens: None,
         account_continue: None,
+        media_failure: None,
     };
     assert_eq!(retry_delay(&error, 0), Duration::from_secs(120));
 }
@@ -2641,6 +2644,7 @@ fn computed_backoff_doubles_from_two_seconds_to_a_thirty_second_cap() {
         credential_id: None,
         affordable_max_tokens: None,
         account_continue: None,
+        media_failure: None,
     };
     for (failed_attempt_index, nominal_secs) in [
         (0, 2.0),
@@ -2964,7 +2968,10 @@ fn a_refused_service_tier_is_not_relabelled_an_exhausted_account() {
     limit_window: None,
     account_ref: None,
     credential_id: None,
-    affordable_max_tokens: None, account_continue: None, };
+        affordable_max_tokens: None,
+        account_continue: None,
+        media_failure: None,
+    };
     let error = classify_account_limit_exhausted(
         WireFamilyId::AnthropicMessages,
         429,
@@ -3402,6 +3409,7 @@ fn chatgpt_http_refusals_keep_their_recorded_errors() {
         credential_id: None,
         affordable_max_tokens: None,
         account_continue: None,
+        media_failure: None,
     };
     let usage_no_reset =
         r#"{"error":{"type":"usage_limit_reached","message":"The usage limit has been reached"}}"#;
@@ -3884,6 +3892,7 @@ fn xai_spending_limit_403_is_billing_exhausted() {
             credential_id: None,
             affordable_max_tokens: None,
             account_continue: None,
+            media_failure: None,
         };
         let classified = classify_account_limit_exhausted(
             WireFamilyId::OpenAiChat,

@@ -6,6 +6,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use cortexkit_role_compaction::media::MediaOver;
+
 pub const MEDIA_UNSUPPORTED: &str = "media_unsupported";
 pub const MEDIA_OBJECT_MISSING: &str = "media_object_missing";
 pub const MEDIA_OBJECT_CORRUPT: &str = "media_object_corrupt";
@@ -332,6 +334,20 @@ pub struct ProviderError {
     /// routing answered the sign-in continuation request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_continue: Option<Box<AccountContinueAnswer>>,
+    /// Request-local media sizing or upstream classification, not a durable error field.
+    #[serde(skip)]
+    pub media_failure: Option<Box<MediaFailure>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MediaFailure {
+    /// No request was sent: these are the limits the assembled request breaks.
+    BeforeSend(Vec<MediaOver>),
+    /// The model provider refused the sent request for its media. An empty list means the
+    /// refusal did not identify a particular limit.
+    Refused(crate::media_limits::MediaRefusal),
+    /// The retry could not render a different request that fits the refusal.
+    RetryBlocked,
 }
 
 /// Routing's answer to a run that asked to move to another provider account after its own
@@ -458,6 +474,28 @@ impl ProviderError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn media_classification_does_not_change_provider_error_bytes() {
+        let bytes = r#"{"class":"permanent","message":"too many images","status":400}"#;
+        let mut error: ProviderError = serde_json::from_str(bytes).unwrap();
+        error.media_failure = Some(Box::new(MediaFailure::Refused(
+            crate::media_limits::MediaRefusal {
+                provider_detail_code: Some("max_images_per_request".into()),
+                limits: vec![MediaOver::new(
+                    cortexkit_role_compaction::media::MediaLimit::Count,
+                    Some(10),
+                    Some(12),
+                )],
+                ..Default::default()
+            },
+        )));
+        assert_eq!(serde_json::to_string(&error).unwrap(), bytes);
+        assert!(serde_json::from_str::<ProviderError>(bytes)
+            .unwrap()
+            .media_failure
+            .is_none());
+    }
 
     #[test]
     fn provider_message_is_retained_verbatim() {

@@ -181,9 +181,10 @@ impl BrocaRoute {
     /// Keep the latest answer even when the case rejected a terminal state.
     pub(super) async fn observe_run_result(&self, run_id: &str, result: &Value) {
         let session = &self.session.session;
-        let terminal =
-            serde_json::from_value::<cortexkit_role_llm_runner::run::RunResult>(result.clone())
-                .is_ok_and(|result| result.run_state().is_terminal());
+        // The observer only reads the state. Preserve the error details in the evidence.
+        let terminal = result["state"].as_str().is_some_and(|state| {
+            cortexkit_role_llm_runner::run::RunState::parse(state).is_terminal()
+        });
         let polls = {
             let mut cases = self.subject.shared.case_evidence.lock().unwrap();
             let Some(evidence) = cases.session(session) else {

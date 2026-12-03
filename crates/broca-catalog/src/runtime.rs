@@ -66,6 +66,8 @@ pub const FUSIFORM_FACT_PREFIXES: &[&str] = &[
     "limit.temperature_min",
     "limit.temperature_max",
     "limit.images_per_request",
+    "limit.images_per_request.counted_kinds",
+    "limit.request_bytes",
     "limit.image_long_edge_px",
     "capability.attachment",
     "capability.input_modalities",
@@ -217,6 +219,8 @@ struct ServingModel {
     /// served.
     output_limit: Option<u64>,
     images_per_request: Option<u32>,
+    images_per_request_counted_kinds: Option<Vec<broca_protocol::media_limits::MediaKind>>,
+    request_bytes: Option<u64>,
     image_long_edge_px: Option<u32>,
     image_long_edge_px_above_images: BTreeMap<u32, u32>,
     attachment: CapabilityFlag,
@@ -270,6 +274,8 @@ impl Default for ServingModel {
             context_limit: None,
             output_limit: None,
             images_per_request: None,
+            images_per_request_counted_kinds: None,
+            request_bytes: None,
             image_long_edge_px: None,
             image_long_edge_px_above_images: BTreeMap::new(),
             attachment: CapabilityFlag::Absent,
@@ -315,6 +321,8 @@ impl ServingModel {
             context_limit: model.limits.context,
             output_limit: model.limits.max_output,
             images_per_request: model.limits.images_per_request,
+            images_per_request_counted_kinds: model.limits.images_per_request_counted_kinds.clone(),
+            request_bytes: model.limits.request_bytes,
             image_long_edge_px: model.limits.image_long_edge_px,
             image_long_edge_px_above_images: model.limits.image_long_edge_px_above_images.clone(),
             attachment: model.capabilities.attachment,
@@ -361,6 +369,8 @@ impl ServingModel {
                 max_input: None,
                 max_output: self.output_limit,
                 images_per_request: self.images_per_request,
+                images_per_request_counted_kinds: self.images_per_request_counted_kinds.clone(),
+                request_bytes: self.request_bytes,
                 image_long_edge_px: self.image_long_edge_px,
                 image_long_edge_px_above_images: self.image_long_edge_px_above_images.clone(),
             },
@@ -1594,9 +1604,11 @@ fn serving_model_from_facts(
         cost: warm_cost_fact(facts),
         context_limit: context_fact(identity, facts)?,
         output_limit: output_fact(identity, facts)?,
-        images_per_request: images_per_request_fact(identity, facts)?,
-        image_long_edge_px: positive_u32_fact(identity, facts, "limit.image_long_edge_px")?,
-        image_long_edge_px_above_images: image_long_edge_conditionals_fact(identity, facts)?,
+        images_per_request: positive_u32_fact(identity, facts, "limit.images_per_request"),
+        images_per_request_counted_kinds: counted_media_kinds_fact(identity, facts),
+        request_bytes: request_bytes_fact(identity, facts),
+        image_long_edge_px: positive_u32_fact(identity, facts, "limit.image_long_edge_px"),
+        image_long_edge_px_above_images: image_long_edge_conditionals_fact(identity, facts),
         attachment: optional_capability_fact(identity, facts, "capability.attachment")?,
         input_modalities: facts
             .get("capability.input_modalities")
@@ -1684,15 +1696,11 @@ fn optional_capability_fact(
 }
 
 /// `capability.server_side_fallback`: `Some(true)` or `Some(false)` when fusiform states one,
-/// `None` when it is absent or null. A value of any other type is malformed, and this reader is
-/// deliberately the one place a malformed row fact does not exclude its row.
+/// `None` when it is absent, null, or malformed. A malformed value warns without excluding
+/// the model.
 ///
-/// Every other reader here fails closed: a fact it cannot read means the row's route or spec
-/// cannot be trusted. This fact is different because nothing about the row depends on it. It
-/// only asks for an extra request field that the runtime may answer with a handoff, so a value
-/// broca cannot read means "do not ask", which is the same as false. Excluding the row instead
-/// would take a model offline over one optional feature; the WARN names the row so the producer
-/// of the bad value can find it.
+/// The fact controls an optional request field asking the provider for a fallback. If broca
+/// cannot read it, broca sends no field; taking the model offline is unnecessary.
 fn server_side_fallback_fact(identity: &str, facts: &BTreeMap<String, Value>) -> Option<bool> {
     match facts.get(SERVER_SIDE_FALLBACK_FACT) {
         Some(Value::Bool(value)) => Some(*value),
@@ -1878,61 +1886,90 @@ fn output_fact(
     }
 }
 
-/// Read a positive image count that fits the media profile's counter. Absent or null is unknown;
-/// malformed bounds exclude the row rather than silently falling back to a different limit.
-fn images_per_request_fact(
-    identity: &str,
-    facts: &BTreeMap<String, Value>,
-) -> Result<Option<u32>, CatalogError> {
-    positive_u32_fact(identity, facts, "limit.images_per_request")
+fn warn_invalid_media_fact(identity: &str, key: &str, value: &Value) {
+    static WARNED: OnceLock<Mutex<std::collections::BTreeSet<(String, String)>>> = OnceLock::new();
+    let first = WARNED
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap()
+        .insert((identity.into(), key.into()));
+    if first {
+        tracing::warn!(model = identity, fact = key, value = %value, "ignoring an invalid catalog media limit");
+    }
 }
 
-fn positive_u32_fact(
+fn media_fact<T>(
     identity: &str,
     facts: &BTreeMap<String, Value>,
     key: &str,
-) -> Result<Option<u32>, CatalogError> {
-    match facts.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(value) => value
+    parse: impl FnOnce(&Value) -> Option<T>,
+) -> Option<T> {
+    let value = facts.get(key).filter(|value| !value.is_null())?;
+    let result = parse(value);
+    if result.is_none() {
+        warn_invalid_media_fact(identity, key, value);
+    }
+    result
+}
+
+fn counted_media_kinds_fact(
+    identity: &str,
+    facts: &BTreeMap<String, Value>,
+) -> Option<Vec<broca_protocol::media_limits::MediaKind>> {
+    media_fact(
+        identity,
+        facts,
+        "limit.images_per_request.counted_kinds",
+        |value| {
+            let mut kinds = serde_json::from_value::<Vec<broca_protocol::media_limits::MediaKind>>(
+                value.clone(),
+            )
+            .ok()?;
+            kinds.sort_unstable();
+            kinds.dedup();
+            (!kinds.is_empty()).then_some(kinds)
+        },
+    )
+}
+
+fn request_bytes_fact(identity: &str, facts: &BTreeMap<String, Value>) -> Option<u64> {
+    media_fact(identity, facts, "limit.request_bytes", |value| {
+        value
+            .as_u64()
+            .filter(|value| (1..=9_007_199_254_740_991).contains(value))
+    })
+}
+
+fn positive_u32_fact(identity: &str, facts: &BTreeMap<String, Value>, key: &str) -> Option<u32> {
+    media_fact(identity, facts, key, |value| {
+        value
             .as_u64()
             .and_then(|count| u32::try_from(count).ok())
             .filter(|&count| count > 0)
-            .map(Some)
-            .ok_or_else(|| CatalogError::FusiformFact {
-                model: identity.to_string(),
-                fact: key.to_string(),
-                reason: format!(
-                    "expected positive 32-bit unsigned integer or null, found {}",
-                    value_kind(value)
-                ),
-            }),
-    }
+    })
 }
 
 /// Conditional bounds count image and document blocks across the request, including history.
-/// Validate even without a base bound so malformed facts follow the other limit readers.
 fn image_long_edge_conditionals_fact(
     identity: &str,
     facts: &BTreeMap<String, Value>,
-) -> Result<BTreeMap<u32, u32>, CatalogError> {
+) -> BTreeMap<u32, u32> {
     let mut limits = BTreeMap::new();
-    for key in facts.keys() {
+    for (key, value) in facts {
         let Some(suffix) = key.strip_prefix("limit.image_long_edge_px.above_images.") else {
             continue;
         };
-        let above_count = suffix
-            .parse::<u32>()
-            .map_err(|_| CatalogError::FusiformFact {
-                model: identity.to_string(),
-                fact: key.clone(),
-                reason: "expected 32-bit unsigned integer image count suffix".to_string(),
-            })?;
-        if let Some(side) = positive_u32_fact(identity, facts, key)? {
+        let Ok(above_count) = suffix.parse::<u32>() else {
+            if !value.is_null() {
+                warn_invalid_media_fact(identity, key, value);
+            }
+            continue;
+        };
+        if let Some(side) = positive_u32_fact(identity, facts, key) {
             limits.insert(above_count, side);
         }
     }
-    Ok(limits)
+    limits
 }
 
 /// A typed admission refusal used only when neither memory nor the configured LKG has a catalog.

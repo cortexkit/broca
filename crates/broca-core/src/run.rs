@@ -605,5 +605,6 @@ fn attempt_hook_error(detail: impl std::fmt::Display) -> ProviderError {
         credential_id: None,
         affordable_max_tokens: None,
         account_continue: None,
+        media_failure: None,
     }
 }

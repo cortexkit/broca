@@ -537,12 +537,14 @@ impl StoreControl {
             Record::BatchEnd(_) => self.batch_end(units),
             Record::RunEnd(end) => {
                 if let Some(error) = &end.error {
-                    let error: broca_protocol::ProviderError =
-                        serde_json::from_value(error.clone().parse())
-                            .map_err(|e| format!("a run end's error: {e}"))?;
+                    let raw = error.parse();
+                    let detail = broca_protocol::media_limits::terminal_detail(&raw);
+                    let error: broca_protocol::ProviderError = serde_json::from_value(raw)
+                        .map_err(|e| format!("a run end's error: {e}"))?;
                     units.plain(ControlUnit::Error {
                         awaits: None,
-                        error: error.into(),
+                        error: broca_protocol::caller::SharedProviderError::from(error)
+                            .with_admission_detail(detail),
                     });
                 }
                 let run_id = self.run_id();

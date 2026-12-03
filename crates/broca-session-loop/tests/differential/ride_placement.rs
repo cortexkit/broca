@@ -32,13 +32,14 @@ fn selected(mut route: FrozenRenderConfig) -> FrozenRenderConfig {
 /// What one run of the new loop left: the requests it sent, its records (normalized), the
 /// session's messages and compaction entries as reads serve them, and its raw records and parts
 /// for a resume.
-struct Run {
-    requests: Vec<CallOptions>,
+pub(super) struct Run {
+    pub(super) requests: Vec<CallOptions>,
     records: Vec<Value>,
-    raw: Vec<Record>,
-    parts: MemoryParts,
+    pub(super) raw: Vec<Record>,
+    pub(super) parts: MemoryParts,
     messages: Vec<Message>,
     entries: Vec<Value>,
+    pub(super) compaction_calls: Vec<(String, Value)>,
 }
 
 /// The session's compaction entries, on the contract; none off it. Message ids, which each
@@ -83,12 +84,26 @@ async fn served_entries(session: &Session<&MemoryBackend>) -> Vec<Value> {
 /// Runs `scenario` on the new loop under `route`, with the session's actor doing `steers`. With
 /// `start`, the session first holds those records and parts and the loop resumes its run,
 /// answered by `steps`.
-async fn new_only(
+pub(super) async fn new_only(
     scenario: &Scenario,
     route: FrozenRenderConfig,
     steers: Vec<(usize, Action)>,
     start: Option<(&[Record], &MemoryParts)>,
     steps: Vec<Vec<NormalizedEvent>>,
+) -> Run {
+    Box::pin(new_only_expect_pause(
+        scenario, route, steers, start, steps, None,
+    ))
+    .await
+}
+
+pub(super) async fn new_only_expect_pause(
+    scenario: &Scenario,
+    route: FrozenRenderConfig,
+    steers: Vec<(usize, Action)>,
+    start: Option<(&[Record], &MemoryParts)>,
+    steps: Vec<Vec<NormalizedEvent>>,
+    expected_pause: Option<broca_protocol::PauseReason>,
 ) -> Run {
     ROUTE
         .scope(Some(route), async move {
@@ -143,6 +158,7 @@ async fn new_only(
             };
             let now = harness_now;
             let bind = bind();
+            let auth = account_selection();
             let seams = Seams {
                 steer_yields: None,
                 provider: &provider,
@@ -163,8 +179,9 @@ async fn new_only(
                 compaction_changes: false,
                 keep_warm: None,
                 account_reports: None,
-                max_same_account_wait: Default::default(),
-                auth_selection: None,
+                max_same_account_wait: account()
+                    .map_or_else(Default::default, |script| script.wait),
+                auth_selection: auth,
                 step_progress: None,
                 accepting_drain: None,
                 model_call_ready: None,
@@ -185,10 +202,20 @@ async fn new_only(
                 .await)
             }
             .expect("the new loop runs");
-            assert_eq!(finished.paused, None, "the run ends");
+            assert_eq!(finished.paused, expected_pause);
             let raw = writer.records.clone();
-            let messages: Vec<Message> = writer
-                .conversation()
+            let whole = if media_limits::rendering_enabled() {
+                Some(
+                    Box::pin(broca_session_loop::writer::whole_conversation(&writer))
+                        .await
+                        .unwrap(),
+                )
+            } else {
+                None
+            };
+            let messages: Vec<Message> = whole
+                .as_ref()
+                .unwrap_or_else(|| writer.conversation())
                 .held_messages()
                 .unwrap()
                 .iter()
@@ -202,6 +229,9 @@ async fn new_only(
                 parts,
                 messages,
                 entries,
+                compaction_calls: spy
+                    .as_ref()
+                    .map_or_else(Vec::new, |spy| spy.calls.lock().unwrap().clone()),
             }
         })
         .await

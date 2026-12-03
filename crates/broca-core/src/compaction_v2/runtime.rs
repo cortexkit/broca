@@ -71,6 +71,10 @@ pub trait Plane: Send + Sync {
     async fn provides_statement_seq(&self) -> bool {
         false
     }
+    /// Whether the provider plans media removal against the runner's stated limits.
+    async fn provides_media_limits(&self) -> bool {
+        false
+    }
     /// Declarations read together when the runner sends Setup. A catalog-backed plane answers
     /// them from one read.
     async fn declarations(&self) -> Declarations {
@@ -79,6 +83,7 @@ pub trait Plane: Send + Sync {
             signed_floor: self.provides_signed_floor().await,
             notes_tokens: self.provides_notes_tokens().await,
             statement_seq: self.provides_statement_seq().await,
+            media_limits: self.provides_media_limits().await,
         }
     }
 }
@@ -122,6 +127,8 @@ pub struct Declarations {
     pub notes_tokens: bool,
     /// `compaction-statement-seq/v1`: Setup and conditions carry the state stamp.
     pub statement_seq: bool,
+    /// `compaction-media-limits/v1`: receive serving-model media limits and media rides.
+    pub media_limits: bool,
 }
 
 impl Declarations {
@@ -133,6 +140,7 @@ impl Declarations {
             signed_floor: cortexkit_role_compaction::provides_signed_floor(provides),
             notes_tokens: cortexkit_role_compaction::provides_notes_tokens(provides),
             statement_seq: cortexkit_role_compaction::provides_statement_seq(provides),
+            media_limits: cortexkit_role_compaction::provides_media_limits(provides),
         }
     }
 }
@@ -260,6 +268,7 @@ struct Lane {
     signed_floor_declared: bool,
     notes_tokens_declared: bool,
     statement_seq_declared: bool,
+    media_limits_declared: bool,
     /// The epoch the latest Setup carried, which every later notice and ride repeats beside its
     /// stamp (compaction contract W3.5). It is minted fresh at each Setup and kept only in
     /// memory: a restarted process always sends a new Setup first. `None` when the provider
@@ -283,6 +292,7 @@ impl Default for Lane {
             signed_floor_declared: false,
             notes_tokens_declared: false,
             statement_seq_declared: false,
+            media_limits_declared: false,
             statement_epoch: None,
         }
     }
@@ -298,6 +308,9 @@ impl Lane {
         }
         if !self.notes_tokens_declared {
             conditions.notes_tokens = None;
+        }
+        if !self.media_limits_declared {
+            conditions.rules.media = None;
         }
         match &self.statement_epoch {
             Some(epoch) if conditions.statement_seq.is_some() => {
@@ -493,6 +506,11 @@ impl Runtime {
         lane.ready && lane.detects_cache_expired
     }
 
+    /// Whether the provider that received the latest Setup declared media-limit support.
+    pub async fn provides_media_limits(&self) -> bool {
+        self.lane.lock().await.media_limits_declared
+    }
+
     pub async fn ensure_setup(&self, plane: &dyn Plane, request: &SetupRequest) -> bool {
         let mut lane = self.lane.lock().await;
         if !lane.ready && lane.setup_due {
@@ -673,6 +691,16 @@ impl Runtime {
             view: Option<Box<RawValue>>,
         }
         let mut request = request.clone();
+        // A notice can require a new Setup, which may find a different declaration.
+        if !lane.media_limits_declared {
+            request
+                .causes
+                .retain(|cause| *cause != RideCause::MediaOverLimit);
+            request.media_over = None;
+            if request.causes.is_empty() {
+                return None;
+            }
+        }
         request.conditions = lane.conditions(&request.conditions);
         request.conditions.system_tokens = None;
         request.conditions.tools_tokens = None;
@@ -738,6 +766,7 @@ async fn setup(
     lane.signed_floor_declared = declared.signed_floor;
     lane.notes_tokens_declared = declared.notes_tokens;
     lane.statement_seq_declared = declared.statement_seq;
+    lane.media_limits_declared = declared.media_limits;
     lane.statement_epoch = if lane.statement_seq_declared {
         mint_statement_epoch()
     } else {
@@ -746,6 +775,16 @@ async fn setup(
     let mut request = request.clone();
     if !lane.signed_floor_declared {
         request.signed_floor = None;
+    }
+    request
+        .detects
+        .retain(|cause| *cause != RideCause::MediaOverLimit);
+    if lane.media_limits_declared {
+        if request.rules.media.is_some() {
+            request.detects.push(RideCause::MediaOverLimit);
+        }
+    } else {
+        request.rules.media = None;
     }
     match &lane.statement_epoch {
         Some(epoch) if request.statement_seq.is_some() => {

@@ -140,7 +140,7 @@ pub struct RunFacts {
     pub state: ReconciledRunState,
     model_started: bool,
     open_tools: bool,
-    /// The routing detail retained in the error JSON of a refused queued send.
+    /// The routing detail of a refused queued send or typed media detail from a run end.
     admission_error_detail: Option<Box<Value>>,
     /// Why an interrupted run was interrupted, as its end recorded it.
     pub interrupt_reason: Option<String>,
@@ -744,11 +744,14 @@ impl<'a> Walk<'a> {
             Record::RunEnd(end) => {
                 self.active_zero_step_seed = false;
                 if ours {
-                    let error = end
-                        .error
+                    let raw = end.error.as_ref().map(broca_protocol::json::Json::parse);
+                    let error = raw
                         .as_ref()
-                        .map(|error| decode(&(*error).parse(), "a run end's error"))
+                        .map(|error| decode(error, "a run end's error"))
                         .transpose()?;
+                    self.admission_error_detail = raw
+                        .as_ref()
+                        .and_then(broca_protocol::media_limits::terminal_detail);
                     self.end(End {
                         reason: end.reason,
                         usage: end.usage.unwrap_or_default(),

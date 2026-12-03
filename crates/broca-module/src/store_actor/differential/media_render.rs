@@ -90,6 +90,7 @@ fn refusal(code: String) -> broca_protocol::ProviderError {
         credential_id: None,
         affordable_max_tokens: None,
         account_continue: None,
+        media_failure: None,
     }
 }
 

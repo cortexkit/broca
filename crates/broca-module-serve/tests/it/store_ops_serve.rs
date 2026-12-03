@@ -1193,6 +1193,7 @@ async fn request_dump_writes_each_steps_request_for_the_operator_only() {
 async fn request_dump_writes_a_refused_steps_request() {
     let refused = vec![NormalizedEvent::Control(ProviderControl::Error {
         error: broca_protocol::ProviderError {
+            media_failure: None,
             provider_details: None,
             cause: None,
             provider_subcode: None,

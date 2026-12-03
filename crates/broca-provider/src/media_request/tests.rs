@@ -14,6 +14,317 @@ use std::sync::{Arc, Mutex};
 mod render_tests;
 
 #[test]
+fn media_negotiation_bypasses_aging_but_keeps_legacy_request_bytes() {
+    use crate::{
+        families::{frozen_config_for_family, AnthropicMessages},
+        wire::WireFamily,
+    };
+    let fixture = Fixture::new();
+    let person = fixture.person();
+    let assistant = Message::new(
+        Role::Assistant,
+        vec![ContentBlock::Text {
+            text: "answer".into(),
+        }],
+    );
+    let mut prompt = vec![
+        person.clone(),
+        assistant,
+        Message::new(
+            Role::User,
+            vec![ContentBlock::Text {
+                text: "again".into(),
+            }],
+        ),
+    ];
+    broca_protocol::content::stamp_ordinals(&mut prompt);
+    let mut history = History::default();
+    history.start(&[person]).step(1).finished(None).step(2);
+    let session = fixture.session(&mut history);
+    let mut profile = profile();
+    profile.aging = AgingThresholds {
+        byte_trigger: 1,
+        byte_target: 0,
+        token_trigger: 1,
+        token_target: 0,
+    };
+    let mut aging = MediaAging::default();
+    aging.select_view(&profile, &session.bindings(&prompt));
+    assert_eq!(aging.state().aged.len(), 1);
+    let index = MediaIndex::new(session, aging, Some(profile.clone()), true);
+    let mut frozen = frozen_config_for_family(WireFamilyId::AnthropicMessages, "model");
+    frozen.media = Some(profile);
+    let config = serde_json::to_value(&frozen).unwrap();
+    let mut opts = broca_protocol::CallOptions::new(prompt.clone());
+    let legacy = index
+        .render_with_provenance(&config, &opts, false, None)
+        .unwrap();
+    prompt[0].content[0] = ContentBlock::Text {
+        text: format!(
+            "[media not shown: kind=image mime=image/png bytes={} sha256={} reason=aged]",
+            fixture.media.byte_size,
+            &fixture.media.sha256[..12]
+        )
+        .into(),
+    };
+    let expected = AnthropicMessages.render(&frozen, &opts.with_prompt(prompt));
+    assert_eq!(legacy, expected);
+
+    opts.media_fit = Fit::Check;
+    let managed = index
+        .render_with_provenance(&config, &opts, false, None)
+        .unwrap();
+    let body = String::from_utf8(managed).unwrap();
+    assert!(!body.contains("reason=aged"));
+    assert!(body.contains(&STANDARD.encode(&fixture.bytes)));
+}
+
+#[test]
+fn media_fit_checks_complete_bytes_before_marking_and_protects_unanswered_images() {
+    use crate::families::frozen_config_for_family;
+    let fixture = Fixture::new();
+    let person = fixture.person();
+    let assistant = Message::new(
+        Role::Assistant,
+        vec![ContentBlock::Text {
+            text: "answer".into(),
+        }],
+    );
+    let mut prompt = vec![person.clone(), assistant, person.clone()];
+    broca_protocol::content::stamp_ordinals(&mut prompt);
+    let mut history = History::default();
+    history
+        .start(std::slice::from_ref(&person))
+        .step(1)
+        .finished(None)
+        .steer(&[person])
+        .step(2);
+    let session = fixture.session(&mut history);
+    let index = MediaIndex::new(session, MediaAging::default(), None, true);
+    let mut frozen = frozen_config_for_family(WireFamilyId::AnthropicMessages, "model");
+    frozen.media = Some(profile());
+    let mut opts = broca_protocol::CallOptions::new(prompt);
+    opts.media_fit = Fit::Check;
+    let original = index
+        .render_with_provenance(&serde_json::to_value(&frozen).unwrap(), &opts, false, None)
+        .unwrap();
+    let cap = original.len() as u64 - 1;
+    let profile = frozen.media.as_mut().unwrap();
+    profile.image.max_count = Some(1);
+    profile.request_cap_bytes = cap;
+    let config = serde_json::to_value(&frozen).unwrap();
+    let error = index
+        .render_with_provenance(&config, &opts, false, None)
+        .unwrap_err();
+    assert_eq!(
+        error.media_failure.as_deref(),
+        Some(&broca_protocol::error::MediaFailure::BeforeSend(vec![
+            MediaOver::new(MediaLimit::Count, Some(1), Some(2)),
+            MediaOver::new(
+                MediaLimit::RequestBytes,
+                Some(cap),
+                Some(original.len() as u64)
+            ),
+        ]))
+    );
+    opts.media_fit = Fit::LastResort;
+    let fitted = index
+        .render_with_provenance(&config, &opts, false, None)
+        .unwrap();
+    let body = String::from_utf8(fitted).unwrap();
+    assert_eq!(body.matches("reason=request_cap").count(), 1);
+    assert_eq!(body.matches(&STANDARD.encode(&fixture.bytes)).count(), 1);
+    assert!(body.find("reason=request_cap").unwrap() < body.find("answer").unwrap());
+
+    let profile = frozen.media.as_mut().unwrap();
+    profile.image.max_count = None;
+    profile.request_cap_bytes = 32_000_000;
+    use sha2::Digest as _;
+    opts.media_fit = Fit::Retry {
+        refusal: Arc::new(broca_protocol::media_limits::MediaRefusal {
+            limits: vec![MediaOver::new(MediaLimit::RequestBytes, None, None)],
+            request_sha256: Some(format!("{:x}", sha2::Sha256::digest(&original))),
+            request_body_len: Some(original.len() as u64),
+            view_applied: true,
+            ..Default::default()
+        }),
+    };
+    let retry = index
+        .render_with_provenance(&serde_json::to_value(&frozen).unwrap(), &opts, false, None)
+        .unwrap();
+    assert_eq!(
+        retry,
+        body.as_bytes(),
+        "an answer that does not change the body still needs a last-resort note"
+    );
+
+    opts.media_fit = Fit::Retry {
+        refusal: Arc::new(broca_protocol::media_limits::MediaRefusal {
+            limits: vec![MediaOver::new(MediaLimit::Count, Some(0), Some(2))],
+            request_sha256: Some(format!("{:x}", sha2::Sha256::digest(&original))),
+            ..Default::default()
+        }),
+    };
+    let blocked = index
+        .render_with_provenance(&serde_json::to_value(&frozen).unwrap(), &opts, false, None)
+        .unwrap_err();
+    assert_eq!(
+        blocked.provider_code.as_deref(),
+        Some("media_limit_exceeded"),
+        "an aggregate refusal cannot turn into a protected per-item error"
+    );
+
+    opts.media_fit = Fit::LastResort;
+    frozen.media.as_mut().unwrap().image.max_count = Some(0);
+    let aggregate_excess = index
+        .render_with_provenance(&serde_json::to_value(&frozen).unwrap(), &opts, false, None)
+        .unwrap();
+    assert_eq!(
+        aggregate_excess,
+        body.as_bytes(),
+        "the provider judges a remaining aggregate excess, not the runner"
+    );
+
+    use crate::media_profile::ByteLimit;
+    frozen.media.as_mut().unwrap().image.max_item_bytes = Some(ByteLimit::Decoded(1));
+    let protected = index
+        .render_with_provenance(&serde_json::to_value(&frozen).unwrap(), &opts, false, None)
+        .unwrap_err();
+    assert_eq!(protected.provider_code.as_deref(), Some("media_too_large"));
+}
+
+fn text_only_media_request() -> (
+    MediaIndex,
+    crate::wire::FrozenRenderConfig,
+    broca_protocol::CallOptions,
+) {
+    use crate::families::frozen_config_for_family;
+    let fixture = Fixture::new();
+    let index = MediaIndex::new(
+        fixture.session(&mut History::default()),
+        MediaAging::default(),
+        None,
+        true,
+    );
+    let frozen = frozen_config_for_family(WireFamilyId::AnthropicMessages, "model");
+    let opts = broca_protocol::CallOptions::new(vec![Message::new(
+        Role::User,
+        vec![ContentBlock::Text {
+            text: "An oversized text-only request".into(),
+        }],
+    )]);
+    (index, frozen, opts)
+}
+
+#[test]
+fn media_last_resort_sends_oversized_text() {
+    let (index, mut frozen, mut opts) = text_only_media_request();
+    let expected = index
+        .render_with_provenance(&serde_json::to_value(&frozen).unwrap(), &opts, false, None)
+        .unwrap();
+    let mut profile = profile();
+    profile.request_cap_bytes = 1;
+    frozen.media = Some(profile);
+    opts.media_fit = Fit::Check;
+    assert!(index
+        .render_with_provenance(&serde_json::to_value(&frozen).unwrap(), &opts, false, None)
+        .is_err());
+    opts.media_fit = Fit::LastResort;
+    assert_eq!(
+        index
+            .render_with_provenance(&serde_json::to_value(&frozen).unwrap(), &opts, false, None)
+            .unwrap(),
+        expected
+    );
+}
+
+#[test]
+fn media_retry_never_sends_an_identical_body_even_without_a_profile() {
+    use sha2::Digest as _;
+    let (index, mut frozen, mut opts) = text_only_media_request();
+    let expected = index
+        .render_with_provenance(&serde_json::to_value(&frozen).unwrap(), &opts, false, None)
+        .unwrap();
+    opts.media_fit = Fit::Retry {
+        refusal: Arc::new(broca_protocol::media_limits::MediaRefusal {
+            request_sha256: Some(format!("{:x}", sha2::Sha256::digest(&expected))),
+            request_body_len: Some(expected.len() as u64),
+            view_applied: true,
+            ..Default::default()
+        }),
+    };
+    for selected in [None, Some(profile())] {
+        frozen.media = selected;
+        let error = index
+            .render_with_provenance(&serde_json::to_value(&frozen).unwrap(), &opts, false, None)
+            .unwrap_err();
+        assert_eq!(error.provider_code.as_deref(), Some("media_limit_exceeded"));
+    }
+}
+
+#[test]
+fn media_retry_needs_strictly_fewer_bytes_only_when_the_refusal_has_no_bound() {
+    use broca_protocol::media_limits::MediaRefusal;
+    use sha2::Digest as _;
+
+    let original = b"original";
+    let refusal = |limits| Fit::Retry {
+        refusal: Arc::new(MediaRefusal {
+            limits,
+            request_body_len: Some(original.len() as u64),
+            request_sha256: Some(format!("{:x}", sha2::Sha256::digest(original))),
+            ..Default::default()
+        }),
+    };
+    let unbounded = refusal(vec![MediaOver::new(MediaLimit::RequestBytes, None, None)]);
+    assert!(!retry_body_blocked(&unbounded, b"smaller"));
+    assert!(retry_body_blocked(&unbounded, b"new body"));
+    assert!(retry_body_blocked(&unbounded, b"larger body"));
+
+    let count_bound = refusal(vec![MediaOver::new(MediaLimit::Count, Some(10), Some(12))]);
+    assert!(!retry_body_blocked(&count_bound, b"larger body"));
+    let byte_bound = refusal(vec![MediaOver::new(
+        MediaLimit::RequestBytes,
+        Some(7),
+        None,
+    )]);
+    assert!(!retry_body_blocked(&byte_bound, b"smaller"));
+    assert!(retry_body_blocked(&byte_bound, b"new body"));
+}
+
+#[test]
+fn media_shape_counts_documents_toward_a_conditional_longest_side() {
+    let mut profile = profile();
+    profile.dimension_limits = vec![DimensionLimit {
+        above_count: 1,
+        max_side_px: 10,
+        counts_documents: false,
+    }];
+    let mut image = Fixture::new().media;
+    image.width = Some(20);
+    let pdf = MediaRef {
+        kind: MediaKind::Document,
+        mime: "application/pdf".into(),
+        width: None,
+        height: None,
+        ..image.clone()
+    };
+    let config = json!({"media": profile});
+    let prompt = Message::new(
+        Role::User,
+        vec![ContentBlock::Media(image), ContentBlock::Media(pdf)],
+    );
+    assert_eq!(
+        shape_over(&config, &[prompt]),
+        vec![MediaOver::new(
+            MediaLimit::LongEdgeAbove,
+            Some(10),
+            Some(20)
+        )]
+    );
+}
+
+#[test]
 fn prepared_render_does_not_clone_the_original_prompt() {
     use crate::families::{frozen_config_for_family, AnthropicMessages};
     use crate::wire::WireFamily;

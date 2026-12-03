@@ -1,0 +1,8 @@
+{
+    "error": {
+        "message": "Request containted 1501 images, max 1500 images allowed per request.",
+        "type": "max_images_per_request",
+        "param": null,
+        "code": "max_images_per_request"
+    }
+}

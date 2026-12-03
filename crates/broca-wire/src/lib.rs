@@ -4362,24 +4362,11 @@ mod tests {
     }
 
     fn unavailable_error() -> ProviderError {
-        ProviderError {
-            provider_details: None,
-            cause: None,
-            provider_subcode: None,
-            refusal: None,
-            class: ErrorClass::ProviderUnavailable,
-            message: "provider stream disconnected".into(),
-            status: None,
-            retry_after_secs: None,
-            provider_code: None,
-            resets_at_ms: None,
-            resets_at_source: None,
-            limit_window: None,
-            account_ref: None,
-            credential_id: None,
-            affordable_max_tokens: None,
-            account_continue: None,
-        }
+        serde_json::from_value(serde_json::json!({
+            "class": ErrorClass::ProviderUnavailable,
+            "message": "provider stream disconnected"
+        }))
+        .unwrap()
     }
 
     #[test]

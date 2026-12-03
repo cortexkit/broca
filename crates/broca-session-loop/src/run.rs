@@ -83,8 +83,10 @@ mod dispatch;
 mod dispatch_records;
 use dispatch_records::{terminal, terminal_with_reason};
 mod live_step;
+mod model_step;
 pub(crate) use dispatch::Known;
 use dispatch::{dispatch_all, entry_guard, known_calls, tool_open_guard, DispatchPlan, Dispatched};
+use model_step::model_step;
 mod pause;
 use pause::{pause, sign_in_at_start, sign_in_refused, take_deposited};
 pub mod plan_notes;
@@ -2171,22 +2173,33 @@ where
         }
     }
     // A resumed run that enters a step a restart cut numbers the step's tries after those its
-    // records hold, the cut try among them, as a step entered again after a move does.
-    let mut resumed_tries = match &reentry {
+    // records hold, the cut try among them, as a live step reentry does.
+    let (mut resumed_tries, durable_media_step) = match &reentry {
         None if run_state(writer).provider_call_started => {
             let step_id = run_state(writer).completed_steps + 1;
             let records = writer.open_log_records().await?;
-            Some((
-                step_id,
-                attempt::next_attempt(&records, &admission.run_id, step_id),
-            ))
+            // A prior StepEnd may be the last durable boundary. Only an existing start for
+            // the next step makes it a replay; starts written below are live steps.
+            let started = records.iter().any(|(_, record)| matches!(record,
+                Record::StepStart(start) if start.run_id == admission.run_id && start.step_id == step_id
+            ));
+            (
+                Some((
+                    step_id,
+                    attempt::next_attempt(&records, &admission.run_id, step_id),
+                )),
+                started.then_some(step_id),
+            )
         }
-        _ => None,
+        _ => (None, None),
     };
     loop {
-        // A step entered again after a move at a wall started already: it writes no boundary,
+        // A step entered again after a refusal or account move started already: it writes no boundary,
         // and what is steered or delivered meanwhile waits for the next one.
-        let entering = reentry.take();
+        let mut entering = reentry.take();
+        let mut media_step = entering.as_mut().map_or_else(Default::default, |entering| {
+            std::mem::take(&mut entering.media)
+        });
         // A crash can leave a tool turn durable without the budget firings its barrier carried.
         // Any firing the durable call count makes due is written here, before anything else at
         // this boundary; the run loop derives it again before its next request.
@@ -2256,7 +2269,7 @@ where
             Some(_) => Default::default(),
             None => Box::pin(ordered_sends(writer, &mut sends_read)).await?,
         };
-        // A step entered again after a move writes no boundary, unless the run must end or
+        // A step entered again after a refusal or account move writes no boundary, unless the run must end or
         // pause here: a cancel or a stop that came while routing was asked or the move was
         // written is acted on before anything is sent on the new account.
         let boundary = if entering.is_some() && !ending && !seams.is_accepting_drain() {
@@ -2483,6 +2496,8 @@ where
                 &rendered,
                 entering.as_ref().map(|entering| &*entering.accepted_under),
                 entering.as_ref().and_then(|entering| entering.overflow),
+                &mut media_step,
+                durable_media_step == Some(step_id) || account_limit_replay.is_some(),
             )
             .await?
             {
@@ -2571,6 +2586,9 @@ where
         } else {
             opts
         };
+        let mut opts = opts;
+        media_step.use_fallback(target.is_some());
+        opts.media_fit = media_step.fit(compaction.is_some() && opts.media_fit.managed());
         let opts = reserve_for(writer, step_id, opts, target);
         let mut opts = Arc::new(opts);
         // A step resumed after a timed account pause is sent again only if it renders the request
@@ -2602,7 +2620,7 @@ where
         // flag, and the same step is sent again, with the refused attempt counting toward its
         // retries.
         let mut downgraded_now = false;
-        // A step entered again after a move counts the retries its refused attempts used, and
+        // A step entered again counts the retries its refused attempts used, and
         // records its attempts after theirs.
         let entered_retries = entering.as_ref().map_or(0, |entering| entering.retries);
         let first_attempt = match &entering {
@@ -2702,7 +2720,7 @@ where
                         ),
                     });
                     writer.append(&[refused], true).await?;
-                    let again = reserve_for(
+                    let mut again = reserve_for(
                         writer,
                         step_id,
                         fallback_opts
@@ -2710,6 +2728,8 @@ where
                             .unwrap_or_else(|| Arc::unwrap_or_clone(opts)),
                         Some(fallback),
                     );
+                    media_step.use_fallback(true);
+                    again.media_fit = media_step.fit(again.media_fit.managed());
                     opts = Arc::new(again);
                     // The refused attempt's deltas already reached display subscribers.
                     reset_live_display(seams.out, live_display).await;
@@ -2744,13 +2764,81 @@ where
             Err(StepFailure::Error(error, retries, limited)) => {
                 // The error names the run's account or credential where it is scoped to one.
                 let selection = run_selection(seams, admission);
-                let error = Box::new(broca_core::provider_errors::stamp_credential(
+                let mut error = Box::new(broca_core::provider_errors::stamp_credential(
                     *error,
                     selection.and_then(|selection| selection.account_ref.as_deref()),
                     selection.map(|selection| selection.credential_id.as_str()),
                 ));
-                // The provider refused the request as too long. broca never sizes a request
-                // before sending it, so this refusal is what asks the compaction provider for a
+                use broca_protocol::error::MediaFailure;
+                let mut terminal_media = None;
+                let mut terminal_provider =
+                    route.model(&admission.model).provider_module_id.clone();
+                if let Some(failure) = error
+                    .media_failure
+                    .take()
+                    .filter(|_| opts.media_fit.managed())
+                {
+                    let fallback = route.fallback_target().is_some();
+                    let retry = match *failure {
+                        MediaFailure::BeforeSend(over) => {
+                            if matches!(opts.media_fit, broca_protocol::media_limits::Fit::Check) {
+                                media_step.exceeded(over, fallback);
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        MediaFailure::Refused(refusal) if !media_step.already_retried() => {
+                            media_step.refused(
+                                crate::compaction::media::OriginalRefusal {
+                                    detail: refusal,
+                                    error: error.clone(),
+                                    provider: terminal_provider.clone(),
+                                },
+                                fallback,
+                            );
+                            true
+                        }
+                        MediaFailure::Refused(refusal) => {
+                            terminal_media = Some(refusal);
+                            false
+                        }
+                        MediaFailure::RetryBlocked => {
+                            if let Some(original) = media_step.take_refusal() {
+                                error = original.error;
+                                terminal_media = Some(original.detail);
+                                terminal_provider = original.provider;
+                            }
+                            false
+                        }
+                    };
+                    if retry {
+                        let first_attempt = attempt::next_attempt(
+                            &writer.open_log_records().await?,
+                            &admission.run_id,
+                            step_id,
+                        );
+                        let (refused, accepted_under) = match entering {
+                            Some(entering) => (entering.refused, entering.accepted_under),
+                            None => (Vec::new(), Box::new(admission.clone())),
+                        };
+                        reentry = Some(crate::account_move::Reentry {
+                            step_id,
+                            refused,
+                            retries,
+                            first_attempt,
+                            accepted_under,
+                            overflow: None,
+                            media: media_step,
+                            release_baseline: step_guard.release_baseline(),
+                        });
+                        continue;
+                    }
+                }
+                if terminal_media.is_some() {
+                    error.class = broca_protocol::ErrorClass::Permanent;
+                }
+                // Only the provider establishes a token-window refusal, which asks for a
                 // smaller view: the step is entered again, rides `over_limit` with the
                 // provider's own count, and is sent once more on the view it gets. A second
                 // refusal of the same step ends the run at the context ceiling, with the
@@ -2785,6 +2873,7 @@ where
                             overflow: Some(broca_core::compaction_v2::request::Overflow {
                                 request_tokens,
                             }),
+                            media: media_step,
                             release_baseline: step_guard.release_baseline(),
                         });
                         continue;
@@ -2871,6 +2960,7 @@ where
                                         .map(|entry| entry.accepted_under)
                                         .unwrap_or_else(|| Box::new(admission.clone())),
                                     overflow: None,
+                                    media: media_step,
                                     release_baseline: step_guard.release_baseline(),
                                 },
                             });
@@ -2950,7 +3040,6 @@ where
                 }
                 // Without a same-account wait, routing may move the run at a quota wall or tell
                 // it when capacity will be back. Its answer stays on the pause or terminal error.
-                let mut error = error;
                 if let Some(limited) = limited.as_deref() {
                     // The accounts that already refused this step: carried across a move in
                     // this process, else read from the run's records, since a run paused or
@@ -2989,6 +3078,7 @@ where
                                     first_attempt: limited.attempt.attempt.saturating_add(1),
                                     accepted_under,
                                     overflow: None,
+                                    media: media_step,
                                     release_baseline: step_guard.release_baseline(),
                                 },
                             });
@@ -3056,11 +3146,13 @@ where
                 let now = (seams.now_ms)();
                 let mut record = run_end(writer, &admission.run_id, RunFinishReason::Error, now);
                 if let Record::RunEnd(end) = &mut record {
-                    end.error = Some(
-                        serde_json::to_value(&*error)
-                            .map_err(|e| LoopError::Parts(e.to_string()))?
-                            .into(),
-                    );
+                    let error = crate::compaction::media::terminal_error_json(
+                        error.as_ref(),
+                        terminal_media.as_ref(),
+                        &terminal_provider,
+                    )
+                    .map_err(|e| LoopError::Parts(e.to_string()))?;
+                    end.error = Some(error.into());
                     // The failed step wrote no end of its own, so its retries count here.
                     end.retries_used = end.retries_used.saturating_add(retries);
                 }
@@ -3183,13 +3275,14 @@ where
             return limits::stop(writer, seams, &admission.run_id, output_limit).await;
         }
         if let Some(ctx) = compaction {
-            crate::compaction::notice(
+            crate::compaction::notice_for_route(
                 writer,
                 admission,
                 seams,
                 ctx,
                 episodes.signed_floor,
                 Some(&episodes),
+                route_model.is_some(),
             )
             .await?;
         }
@@ -3887,6 +3980,7 @@ fn incomplete_stream() -> ProviderError {
         credential_id: None,
         affordable_max_tokens: None,
         account_continue: None,
+        media_failure: None,
     }
 }
 
@@ -3903,243 +3997,6 @@ enum StepFailure {
 }
 
 use broca_core::account_limit_pause::FailedAccountLimitAttempt;
-
-/// Runs one model call and assembles its answer. Display events go straight to the listener.
-/// Asks the provider for one step. Each HTTP attempt's evidence is appended as the attempt ends,
-/// without a barrier; billing and cache evidence read it. The outer error is the session store's;
-/// the inner one is the step's. `first_attempt` is the ordinal the call's first attempt is
-/// recorded with: zero, or after the attempts a step entered again after an account move already
-/// recorded.
-#[allow(clippy::too_many_arguments)]
-async fn model_step<W: Writer, P: Provider, T>(
-    writer: &mut W,
-    seams: &Seams<'_, P, T>,
-    run_id: &str,
-    step_id: u64,
-    opts: Arc<CallOptions>,
-    requested_ttl_ms: Option<u64>,
-    account_limit_pause: bool,
-    first_attempt: u32,
-    selection: Option<&broca_records::record::AuthSelection>,
-    live_display: &mut bool,
-    mut responses_removals: Option<&mut crate::responses_reasoning::ResponsesReasoningRemovals>,
-    through: Option<&Option<String>>,
-) -> Result<Result<Step, StepFailure>, LoopError> {
-    let mut limited: Option<Box<FailedAccountLimitAttempt>> = None;
-    let mut in_flight = live_step::Model::new(seams.step_progress.as_ref());
-    let floor = match through {
-        Some(through) => through.clone(),
-        None => {
-            crate::compaction::floor_through(writer, &[], opts.render_episodes.signed_floor).await?
-        }
-    };
-    let request = RequestFacts::of(&opts, floor);
-    let context = AttemptContext {
-        requested_ttl_ms,
-        account_limit_pause,
-        request,
-    };
-    // The run's shutdown seal lets a graceful stop collect the attempt in flight; the actor
-    // gives a run that keeps its cache warm keep-warm's seal, on which each send is noted.
-    let send_seal = seams.shutdown_seal.clone().or_else(|| {
-        seams
-            .keep_warm
-            .as_ref()
-            .and_then(|driver| driver.step_seal())
-    });
-    // The call's options are shared with the provider. The published progress names them
-    // weakly, so the session's owner can size the request in flight without keeping it.
-    in_flight.start(StepId(step_id), (seams.now_ms)(), &opts);
-    if let Some(ready) = &seams.model_call_ready {
-        tokio::select! {
-            ready = ready.ready() => {
-                if let Err(error) = ready {
-                    return Ok(Err(StepFailure::Error(Box::new(error), 0, None)));
-                }
-            }
-            _ = seams.cancel.cancelled() => return Ok(Err(StepFailure::Cancelled)),
-        }
-    }
-    let runtime = StepRuntime {
-        cancel: seams.cancel.clone(),
-        deadline: None,
-        seal: send_seal.clone(),
-        progress: seams.step_progress.clone(),
-        first_attempt,
-        attempt_hook: None,
-    };
-    // A cancel drops the call while it hasn't returned its stream, so a call slow to answer
-    // never holds the run's end back.
-    let mut events = tokio::select! {
-        biased;
-        _ = seams.cancel.cancelled() => return Ok(Err(StepFailure::Cancelled)),
-        events = seams
-            .provider
-            .step_with_runtime(StepId(step_id), opts, runtime) => events,
-    };
-    let mut message = None;
-    // The provider's `StepFinished` usage wins; its final `Finished` fills it only when the
-    // step reported none.
-    let mut step_usage = Usage::default();
-    let mut served = Served::default();
-    let mut cuts = Vec::new();
-    let mut join = display::ToolInputJoin::default();
-    let step_mid = display::step_mid(writer);
-    let outcome = loop {
-        // Biased: the cancel is checked before each event, as broca-core's run loop checks it
-        // before its step.
-        let deadline = join.deadline();
-        let event = tokio::select! {
-            biased;
-            _ = seams.cancel.cancelled() => break Err(StepFailure::Cancelled),
-            event = events.recv() => event,
-            () = display::until(deadline) => {
-                join.flush(seams.out, step_mid.as_deref()).await;
-                continue;
-            }
-        };
-        // A held tool-input delta goes out before anything else the step does.
-        if !matches!(event, Some(NormalizedEvent::Display(_))) {
-            join.flush(seams.out, step_mid.as_deref()).await;
-        }
-        match event {
-            Some(NormalizedEvent::Display(display)) => {
-                display::note_live(&display, live_display);
-                if let Some(out) = seams.out {
-                    for display in join.take(display, tokio::time::Instant::now()) {
-                        let display = display::stamp(display, step_mid.as_deref());
-                        let _ = out.send(OutputEvent::Display(display)).await;
-                    }
-                }
-            }
-            Some(NormalizedEvent::Control(ProviderControl::AssistantMessage { message: m })) => {
-                message = Some(m);
-            }
-            Some(NormalizedEvent::Control(ProviderControl::ToolArgsTrailingGarbage { cut })) => {
-                cuts.push(cut);
-            }
-            Some(NormalizedEvent::Control(ProviderControl::StepFinished {
-                usage,
-                raw_finish_reason,
-                service_tier_used,
-                speed_used,
-                served_model,
-                usage_iterations,
-                ..
-            })) => {
-                step_usage = usage;
-                served = Served {
-                    raw_finish_reason: raw_finish_reason.filter(|reason| reason.len() <= 64),
-                    service_tier_used,
-                    speed_used,
-                    served_model,
-                    usage_iterations,
-                };
-            }
-            Some(NormalizedEvent::Control(ProviderControl::Finished {
-                usage,
-                finish_reason,
-                retries_used,
-            })) => {
-                let usage = if step_usage == Usage::default() {
-                    usage
-                } else {
-                    step_usage
-                };
-                let Some(message) = message.take() else {
-                    break Err(StepFailure::Error(
-                        Box::new(incomplete_stream()),
-                        retries_used,
-                        limited,
-                    ));
-                };
-                // The request's measured input labels its send, which a warm's price reads.
-                if let Some(seal) = &send_seal {
-                    seal.note_usage(StepId(step_id), usage);
-                }
-                break Ok(Step {
-                    message,
-                    usage,
-                    finish_reason,
-                    retries_used,
-                    served,
-                    cuts,
-                });
-            }
-            Some(NormalizedEvent::Control(ProviderControl::Error {
-                error,
-                retries_used,
-            })) => break Err(StepFailure::Error(Box::new(error), retries_used, limited)),
-            Some(NormalizedEvent::Control(ProviderControl::AttemptFinished { attempt })) => {
-                limited = record_attempt(
-                    writer,
-                    seams,
-                    run_id,
-                    step_id,
-                    attempt,
-                    &context,
-                    selection,
-                    responses_removals.as_deref_mut(),
-                )
-                .await?;
-            }
-            None => {
-                break Err(StepFailure::Error(
-                    Box::new(incomplete_stream()),
-                    0,
-                    limited,
-                ))
-            }
-            Some(NormalizedEvent::Control(_)) => {}
-        }
-    };
-    // A step that failed while the run's cancel was tripped is a cancellation, as broca-core's
-    // run loop attributes it (`attribute_step_failure_to_cancel`): the provider may see the
-    // cancel and close its stream before this loop looks at the token again.
-    let outcome = match outcome {
-        Err(StepFailure::Error(..)) if seams.cancel.is_cancelled() => Err(StepFailure::Cancelled),
-        outcome => outcome,
-    };
-    // A cancel stops the step cooperatively: a provider that reports attempt evidence records
-    // its attempt in flight and then closes the stream. Its record is read until then, for at
-    // most `CANCELLED_STEP_ATTEMPT_DRAIN`, so the attempt is recorded and reported before the
-    // run ends, as broca-core's run loop does. Only attempt records are taken: nothing else of
-    // a step that no longer counts is.
-    if matches!(outcome, Err(StepFailure::Cancelled)) && seams.provider.reports_attempt_evidence() {
-        let drained =
-            tokio::time::timeout(broca_core::provider::CANCELLED_STEP_ATTEMPT_DRAIN, async {
-                while let Some(event) = events.recv().await {
-                    if let NormalizedEvent::Control(ProviderControl::AttemptFinished { attempt }) =
-                        event
-                    {
-                        record_attempt(
-                            writer,
-                            seams,
-                            run_id,
-                            step_id,
-                            attempt,
-                            &context,
-                            selection,
-                            responses_removals.as_deref_mut(),
-                        )
-                        .await?;
-                    }
-                }
-                Ok::<(), LoopError>(())
-            })
-            .await;
-        if let Ok(result) = drained {
-            result?;
-        }
-    }
-    if outcome
-        .as_ref()
-        .is_ok_and(|step| step.message.tool_calls().next().is_some())
-    {
-        in_flight.keep_for_tools();
-    }
-    Ok(outcome)
-}
 
 /// How a tool batch ended.
 enum BatchOutcome {

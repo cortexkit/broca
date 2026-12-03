@@ -1150,6 +1150,7 @@ pub struct OpenAiResponsesNormalizer {
     finalized_calls: std::collections::HashSet<u64>,
     refusal_completed: bool,
     private_error_diagnostics: bool,
+    media_refusals: bool,
     step_id: StepId,
     reasoning_format: EncryptedReasoningFormat,
     sse: SseDecoder,
@@ -1211,6 +1212,7 @@ impl OpenAiResponsesNormalizer {
             refusal_completed: false,
             step_id,
             private_error_diagnostics: false,
+            media_refusals: false,
             reasoning_format,
             sse: SseDecoder::for_content_family(crate::content_progress::ContentFamily::Responses),
             response_id: None,
@@ -1388,15 +1390,22 @@ impl OpenAiResponsesNormalizer {
         }
 
         match event_type {
-            "error" => {
+            "error" | "response.failed" => {
+                let error = response_stream_error(
+                    v,
+                    event_type == "response.failed",
+                    self.private_error_diagnostics,
+                );
+                // Codex shares the event decoder; only the OpenAI API has a captured refusal.
+                let error = if self.media_refusals
+                    && self.reasoning_format == EncryptedReasoningFormat::OpenAiResponses
+                {
+                    crate::media_refusal::responses_stream(v, error)
+                } else {
+                    error
+                };
                 out.push(NormalizedEvent::Control(ProviderControl::Error {
-                    error: response_stream_error(v, false, self.private_error_diagnostics),
-                    retries_used: 0,
-                }));
-            }
-            "response.failed" => {
-                out.push(NormalizedEvent::Control(ProviderControl::Error {
-                    error: response_stream_error(v, true, self.private_error_diagnostics),
+                    error,
                     retries_used: 0,
                 }));
             }
@@ -2130,6 +2139,10 @@ impl OpenAiResponsesNormalizer {
 }
 
 impl StreamNormalizer for OpenAiResponsesNormalizer {
+    fn enable_media_refusals(&mut self) {
+        self.media_refusals = true;
+    }
+
     fn set_raw_sse_observer(&mut self, observer: crate::wire::RawSseObserver) {
         self.raw_sse_observer = Some(observer);
     }
@@ -2351,6 +2364,7 @@ fn response_stream_error(event: &Value, nested: bool, private_diagnostics: bool)
                 credential_id: None,
                 affordable_max_tokens: None,
                 account_continue: None,
+                media_failure: None,
             };
         }
     }
@@ -2379,6 +2393,7 @@ fn response_stream_error(event: &Value, nested: bool, private_diagnostics: bool)
         credential_id: None,
         affordable_max_tokens: None,
         account_continue: None,
+        media_failure: None,
     }
 }
 

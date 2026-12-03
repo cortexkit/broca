@@ -362,13 +362,24 @@ pub fn select_provider_media_profile(
     wire_model_id: &str,
     model: &ModelSpec,
 ) -> MediaProfile {
+    select_provider_profile(family, provider, wire_model_id, model, false)
+}
+
+fn select_provider_profile(
+    family: WireFamilyId,
+    provider: &ProviderSpec,
+    wire_model_id: &str,
+    model: &ModelSpec,
+    compaction_media_limits: bool,
+) -> MediaProfile {
+    let select =
+        |quirk| select_model_profile(family, quirk, wire_model_id, model, compaction_media_limits);
     if provider.quirks.media.is_none() {
         if let Some((_, _, quirk, kind)) = GATEWAY_CHECKED_ROUTES
             .iter()
             .find(|(id, routed, _, _)| *id == provider.id && *routed == family)
         {
-            let mut profile =
-                select_model_media_profile(family, Some(*quirk), wire_model_id, model);
+            let mut profile = select(Some(*quirk));
             for (other, entry) in [
                 (MediaKind::Image, &mut profile.image),
                 (MediaKind::Document, &mut profile.document),
@@ -387,7 +398,7 @@ pub fn select_provider_media_profile(
         .quirks
         .media
         .or_else(|| media_quirk_for_catalog_provider(&provider.id));
-    select_model_media_profile(family, quirk, wire_model_id, model)
+    select(quirk)
 }
 
 /// The media quirk for a catalog provider id, when the provider has a profile entry.
@@ -506,6 +517,10 @@ pub struct MediaProfile {
     pub dimension_limits: Vec<DimensionLimit>,
     /// The largest request, in encoded bytes with base64 included.
     pub request_cap_bytes: u64,
+    /// Catalog-derived request-wide limits for a compaction provider that plans media removal.
+    /// The legacy fields above keep their established fitting and aging policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_limits: Option<broca_protocol::media_limits::MediaLimits>,
     /// The context window the token thresholds were derived from.
     pub context_tokens: u64,
     pub aging: AgingThresholds,
@@ -519,6 +534,22 @@ pub struct MediaProfile {
 }
 
 impl MediaProfile {
+    pub fn stated_limits(&self) -> broca_protocol::media_limits::MediaLimits {
+        self.compaction_limits
+            .as_ref()
+            .filter(|limits| **limits != Default::default())
+            .cloned()
+            .unwrap_or_else(|| {
+                broca_protocol::media_limits::from_policy(
+                    self.image.max_count.map(u64::from),
+                    self.dimension_limits
+                        .iter()
+                        .map(|side| (u64::from(side.above_count), u64::from(side.max_side_px))),
+                    Some(self.request_cap_bytes),
+                )
+            })
+    }
+
     /// Known per-image admission limits for an accepted image. Request-wide and
     /// multi-image limits are not single-image facts; an unstated limit stays unknown.
     pub fn image_limits(&self) -> (Option<u64>, Option<u32>) {
@@ -900,6 +931,7 @@ fn build_profile(
         video: entry.video,
         dimension_limits: entry.dimension_limits.to_vec(),
         request_cap_bytes: entry.request_cap_bytes,
+        compaction_limits: None,
         context_tokens: window,
         aging: AgingThresholds::derived(entry.request_cap_bytes, window),
         live_gated: gates,
@@ -920,11 +952,21 @@ pub fn freeze_media_profile(
     provider: &ProviderSpec,
     model: &ModelSpec,
 ) {
-    frozen.media = Some(select_provider_media_profile(
+    freeze_media_profile_for_compaction(frozen, provider, model, false);
+}
+
+pub fn freeze_media_profile_for_compaction(
+    frozen: &mut FrozenRenderConfig,
+    provider: &ProviderSpec,
+    model: &ModelSpec,
+    compaction_media_limits: bool,
+) {
+    frozen.media = Some(select_provider_profile(
         frozen.family_id,
         provider,
         &frozen.wire_model_id,
         model,
+        compaction_media_limits,
     ));
 }
 
@@ -936,6 +978,16 @@ pub fn select_model_media_profile(
     wire_model_id: &str,
     model: &ModelSpec,
 ) -> MediaProfile {
+    select_model_profile(family, quirk, wire_model_id, model, false)
+}
+
+fn select_model_profile(
+    family: WireFamilyId,
+    quirk: Option<MediaQuirk>,
+    wire_model_id: &str,
+    model: &ModelSpec,
+    compaction_media_limits: bool,
+) -> MediaProfile {
     let mut profile = select_media_profile(
         family,
         quirk,
@@ -943,6 +995,54 @@ pub fn select_model_media_profile(
         model.input_modalities,
         model.limits.context,
     );
+    let facts = &model.limits;
+    if compaction_media_limits
+        && (facts.images_per_request.is_some()
+            || facts.images_per_request_counted_kinds.is_some()
+            || facts.request_bytes.is_some()
+            || facts.image_long_edge_px.is_some()
+            || !facts.image_long_edge_px_above_images.is_empty())
+    {
+        use broca_protocol::media_limits::{MediaCount, MediaLongEdge};
+        let mut stated = profile.stated_limits();
+        if let Some(max) = facts.images_per_request {
+            stated.count = Some(MediaCount::new(
+                u64::from(max),
+                facts.images_per_request_counted_kinds.clone(),
+            ));
+        } else if let Some((count, kinds)) = stated
+            .count
+            .as_mut()
+            .zip(facts.images_per_request_counted_kinds.as_ref())
+        {
+            count.kinds = Some(kinds.clone());
+        }
+        if facts
+            .image_long_edge_px_above_images
+            .keys()
+            .any(|above| *above > 0)
+        {
+            stated.long_edge_above = Some(
+                facts
+                    .image_long_edge_px_above_images
+                    .iter()
+                    .filter(|(above, _)| **above > 0)
+                    .map(|(&above, &px)| MediaLongEdge::new(u64::from(above), u64::from(px)))
+                    .collect(),
+            );
+        }
+        if let Some(bytes) = facts.request_bytes {
+            stated.request_bytes = Some(bytes);
+        }
+        profile.compaction_limits = Some(stated);
+    }
+    if compaction_media_limits {
+        // Even a table-only run needs the marker: an older renderer must detect drift
+        // rather than resume an in-flight request using legacy aging.
+        profile
+            .compaction_limits
+            .get_or_insert_with(Default::default);
+    }
     if let Some(count) = model.limits.images_per_request {
         profile.image.max_count = Some(count);
     }

@@ -632,9 +632,8 @@ impl RunMedia {
         }
     }
 
-    /// The request body for `opts` under the frozen render config `config`. A prompt naming no
-    /// media renders as it always does. One naming media renders from the index as it stands,
-    /// or is refused by name when the index can't be had.
+    /// Render `opts` under its frozen config and check the body's negotiated limits. Requests
+    /// naming captured media need the index; other requests can render without it.
     pub fn render(
         &self,
         config: &serde_json::Value,
@@ -734,6 +733,7 @@ pub fn refusal(reason: String) -> broca_protocol::ProviderError {
         credential_id: None,
         affordable_max_tokens: None,
         account_continue: None,
+        media_failure: None,
     }
 }
 

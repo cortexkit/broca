@@ -290,6 +290,7 @@ pub fn classify_tier_refusal(
         credential_id: None,
         affordable_max_tokens: None,
         account_continue: None,
+        media_failure: None,
     }
 }
 
@@ -564,6 +565,7 @@ mod tests {
             credential_id: None,
             affordable_max_tokens: None,
             account_continue: None,
+            media_failure: None,
         };
         classify_tier_refusal(
             family,
@@ -680,6 +682,7 @@ mod tests {
             credential_id: None,
             affordable_max_tokens: None,
             account_continue: None,
+            media_failure: None,
         };
         let refused = classify_tier_refusal(
             WireFamilyId::AnthropicMessages,
@@ -770,6 +773,7 @@ mod tests {
             credential_id: None,
             affordable_max_tokens: None,
             account_continue: None,
+            media_failure: None,
         };
         assert_eq!(
             classify_tier_refusal(
