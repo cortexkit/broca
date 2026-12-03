@@ -1,6 +1,8 @@
 use super::*;
 use crate::{
     families::{frozen_config_for_family, AnthropicMessages, BedrockConverse},
+    media_profile::{select_model_media_profile, MediaQuirk},
+    spec::ModelSpec,
     wire::WireFamily,
 };
 use broca_protocol::{
@@ -56,6 +58,180 @@ fn native_requests_measure_complete_bytes_and_fail_closed_at_the_cap() {
             .code(),
             "request_too_large"
         );
+    }
+}
+
+#[test]
+fn ordinary_anthropic_request_keeps_history_image_above_the_old_byte_cap() {
+    let fixture = Fixture::new();
+    let person = fixture.person();
+    let family = WireFamilyId::AnthropicMessages;
+    let model = "claude-sonnet-4-5";
+    let spec: ModelSpec = serde_json::from_value(json!({
+        "id": model,
+        "input_modalities": {"image":true},
+        "limits": {"context":1_000_000,"request_bytes":128_000_000},
+    }))
+    .unwrap();
+    let profile = select_model_media_profile(family, Some(MediaQuirk::Anthropic), model, &spec);
+    let mut frozen = frozen_config_for_family(family, model);
+    frozen.media = Some(profile.clone());
+
+    let opts_with_text = |text| {
+        let mut prompt = vec![
+            person.clone(),
+            Message::new(
+                Role::Assistant,
+                vec![ContentBlock::Text {
+                    text: "answer".into(),
+                }],
+            ),
+            Message::new(Role::User, vec![ContentBlock::Text { text }]),
+        ];
+        broca_protocol::content::stamp_ordinals(&mut prompt);
+        CallOptions::new(prompt)
+    };
+    let mut history = History::default();
+    history
+        .start(std::slice::from_ref(&person))
+        .step(1)
+        .finished(None)
+        .step(2);
+    let session = fixture.session(&mut history);
+    let render = |opts: &CallOptions| {
+        let (mut bundle, _) = planned(&session, &profile, &opts.prompt, &mut MediaAging::default());
+        render_prepared(
+            &AnthropicMessages,
+            &frozen,
+            opts,
+            Some(&mut bundle),
+            &|prompt| prompt.to_vec(),
+        )
+        .unwrap()
+    };
+    let small = render(&opts_with_text("x".into()));
+    let text_len = 32_000_002 - small.len();
+    let body = render(&opts_with_text("x".repeat(text_len).into()));
+    assert!(body.len() < 128_000_000);
+    assert!(
+        body.len() > 32_000_000
+            && String::from_utf8(body)
+                .unwrap()
+                .contains(&STANDARD.encode(&fixture.bytes)),
+        "ordinary fitting must keep the history image in a body just above 32 MB"
+    );
+}
+
+#[test]
+fn ordinary_catalog_request_caps_preserve_under_cap_wire_bytes() {
+    use MediaQuirk as Q;
+    use WireFamilyId as F;
+    let fixture = Fixture::new();
+    let person = fixture.person();
+    let mut prompt = vec![
+        person.clone(),
+        Message::new(
+            Role::Assistant,
+            vec![ContentBlock::Text {
+                text: "answer".into(),
+            }],
+        ),
+        Message::new(
+            Role::User,
+            vec![ContentBlock::Text {
+                text: "look again".into(),
+            }],
+        ),
+    ];
+    broca_protocol::content::stamp_ordinals(&mut prompt);
+    let opts = CallOptions::new(prompt);
+    let session = fixture.session(
+        History::default()
+            .start(&[person])
+            .step(1)
+            .finished(None)
+            .step(2),
+    );
+    let image_base64 = STANDARD.encode(&fixture.bytes);
+    for (id, quirk, model, old_cap, catalog_cap, admitted_cap) in [
+        (
+            F::AnthropicMessages,
+            Some(Q::Anthropic),
+            "claude-sonnet-4-5",
+            32_000_000,
+            Some(128_000_000),
+            128_000_000,
+        ),
+        (
+            F::OpenAiChat,
+            Some(Q::Openai),
+            "gpt-4o",
+            50_000_000,
+            Some(512_000_000),
+            50_000_000,
+        ),
+        (
+            F::OpenAiResponses,
+            Some(Q::Openai),
+            "gpt-5.5",
+            50_000_000,
+            Some(512_000_000),
+            50_000_000,
+        ),
+        (
+            F::OpenAiResponsesChatgpt,
+            None,
+            "gpt-5.5",
+            50_000_000,
+            None,
+            50_000_000,
+        ),
+        (
+            F::Gemini,
+            Some(Q::Google),
+            "gemini-3.8-flash",
+            20_000_000,
+            Some(524_288_000),
+            524_288_000,
+        ),
+        (
+            F::BedrockConverse,
+            None,
+            "anthropic.claude-sonnet-4-5-20250929-v1:0",
+            20_000_000,
+            Some(20_000_000),
+            20_000_000,
+        ),
+    ] {
+        let family = crate::registry::wire_family(id).unwrap();
+        let mut spec: ModelSpec = serde_json::from_value(json!({
+            "id": model,
+            "input_modalities": {"image":true},
+            "limits": {"context":1_000_000},
+        }))
+        .unwrap();
+        let before = select_model_media_profile(id, quirk, model, &spec);
+        assert_eq!(before.request_cap_bytes, old_cap, "{id:?}");
+        spec.limits.request_bytes = catalog_cap;
+        let after = select_model_media_profile(id, quirk, model, &spec);
+        assert_eq!(after.request_cap_bytes, admitted_cap, "{id:?}");
+        let render = |profile: MediaProfile| {
+            let (mut bundle, _) =
+                planned(&session, &profile, &opts.prompt, &mut MediaAging::default());
+            let mut frozen = frozen_config_for_family(id, model);
+            frozen.media = Some(profile);
+            render_prepared(&*family, &frozen, &opts, Some(&mut bundle), &|prompt| {
+                prompt.to_vec()
+            })
+            .unwrap()
+        };
+        let bytes = render(before);
+        assert!((bytes.len() as u64) < old_cap.min(admitted_cap), "{id:?}");
+        assert!(
+            std::str::from_utf8(&bytes).unwrap().contains(&image_base64),
+            "{id:?}: history image missing"
+        );
+        assert_eq!(render(after), bytes, "{id:?}");
     }
 }
 

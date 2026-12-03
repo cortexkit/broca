@@ -4,9 +4,8 @@
 //! Whether a model accepts a modality at all is the catalog's statement (`ModelSpec`'s
 //! `input_modalities`). How the request format carries it is a separate question, answered here:
 //! in a user message, inside a tool result, as a follow-up user message, or not at all (a text
-//! marker), plus the provider's per-item, count, dimension and request-size limits. Every value
-//! comes from `docs/media-families.md`, which cites the provider's primary source; a value that
-//! table marks as a broca choice is a broca choice here too.
+//! marker). The catalog states model limits; this table supplies local policy and fallbacks
+//! described in `docs/media-families.md`.
 //!
 //! A profile is chosen from three frozen inputs: the wire family, the provider's media quirk, and
 //! the wire model id (for documented generation splits such as Gemini 3 versus earlier Gemini).
@@ -372,8 +371,22 @@ fn select_provider_profile(
     model: &ModelSpec,
     compaction_media_limits: bool,
 ) -> MediaProfile {
-    let select =
-        |quirk| select_model_profile(family, quirk, wire_model_id, model, compaction_media_limits);
+    let select = |quirk| {
+        // An auth method can route the model to another endpoint. A body cap for the
+        // catalog row's API is not evidence for the endpoint of that other wire family.
+        let request_cap = model
+            .limits
+            .request_bytes
+            .filter(|_| family == provider.wire_family);
+        select_model_profile(
+            family,
+            quirk,
+            wire_model_id,
+            model,
+            compaction_media_limits,
+            request_cap,
+        )
+    };
     if provider.quirks.media.is_none() {
         if let Some((_, _, quirk, kind)) = GATEWAY_CHECKED_ROUTES
             .iter()
@@ -515,10 +528,10 @@ pub struct MediaProfile {
     /// Image side limits, each applying above an item count. The tightest applicable one wins.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dimension_limits: Vec<DimensionLimit>,
-    /// The largest request, in encoded bytes with base64 included.
+    /// The largest request, in encoded bytes with base64 included, for ordinary fitting.
     pub request_cap_bytes: u64,
     /// Catalog-derived request-wide limits for a compaction provider that plans media removal.
-    /// The legacy fields above keep their established fitting and aging policy.
+    /// This also records that the run negotiated media limits rather than using ordinary fitting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction_limits: Option<broca_protocol::media_limits::MediaLimits>,
     /// The context window the token thresholds were derived from.
@@ -945,7 +958,7 @@ fn build_profile(
 /// family's profile.
 ///
 /// The provider's media quirk comes from its spec when set, otherwise from its catalog provider
-/// id. The model's catalog modalities, context window and image bounds are read once, here; a
+/// id. The model's catalog modalities, context window and limits are read once, here; a
 /// later catalog change leaves the frozen profile as it is.
 pub fn freeze_media_profile(
     frozen: &mut FrozenRenderConfig,
@@ -971,14 +984,22 @@ pub fn freeze_media_profile_for_compaction(
 }
 
 /// Select a fresh episode's profile from catalog facts and the final routed family/model.
-/// Published image counts and dimensions override the table; unknown bounds keep its fallback.
+/// Published image counts, dimensions and whole-request caps override the table where they
+/// describe the same limits; unknown bounds keep its fallback.
 pub fn select_model_media_profile(
     family: WireFamilyId,
     quirk: Option<MediaQuirk>,
     wire_model_id: &str,
     model: &ModelSpec,
 ) -> MediaProfile {
-    select_model_profile(family, quirk, wire_model_id, model, false)
+    select_model_profile(
+        family,
+        quirk,
+        wire_model_id,
+        model,
+        false,
+        model.limits.request_bytes,
+    )
 }
 
 fn select_model_profile(
@@ -987,6 +1008,7 @@ fn select_model_profile(
     wire_model_id: &str,
     model: &ModelSpec,
     compaction_media_limits: bool,
+    ordinary_request_cap: Option<u64>,
 ) -> MediaProfile {
     let mut profile = select_media_profile(
         family,
@@ -1042,6 +1064,23 @@ fn select_model_profile(
         profile
             .compaction_limits
             .get_or_insert_with(Default::default);
+    } else if let Some(cap) = ordinary_request_cap.filter(|&cap| cap >= 4) {
+        // A whole-body cap cannot replace OpenAI's separate combined-file budget.
+        // Retain the conservative body limit until that file budget can be enforced separately.
+        let cap = match profile.profile {
+            MediaProfileId::OpenaiChat | MediaProfileId::OpenaiResponses => {
+                cap.min(profile.request_cap_bytes)
+            }
+            _ => cap,
+        };
+        profile.request_cap_bytes = cap;
+        // Changing the cap must not age more history unless the new ceiling requires it.
+        // Four bytes is the minimum cap that permits positive trigger and target thresholds.
+        profile.aging.byte_trigger = profile.aging.byte_trigger.min(cap / 2);
+        profile.aging.byte_target = profile
+            .aging
+            .byte_target
+            .min(profile.aging.byte_trigger / 2);
     }
     if let Some(count) = model.limits.images_per_request {
         profile.image.max_count = Some(count);
@@ -1556,6 +1595,53 @@ mod tests {
                 "a known base must replace, not augment, table conditionals"
             );
         }
+    }
+
+    #[test]
+    fn ordinary_catalog_request_cap_clamps_but_does_not_raise_aging_thresholds() {
+        let family = WireFamilyId::AnthropicMessages;
+        let quirk = Some(MediaQuirk::Anthropic);
+        let id = "claude-sonnet-4-5";
+        let mut model = model(id, serde_json::json!(["image"]), Some(1_000_000));
+        let mut expected = select_model_media_profile(family, quirk, id, &model);
+
+        model.limits.request_bytes = Some(128 * MB);
+        expected.request_cap_bytes = 128 * MB;
+        assert_eq!(
+            select_model_media_profile(family, quirk, id, &model),
+            expected
+        );
+
+        model.limits.request_bytes = Some(10 * MB);
+        expected.request_cap_bytes = 10 * MB;
+        expected.aging.byte_trigger = 5 * MB;
+        expected.aging.byte_target = 2_500_000;
+        let smaller = select_model_media_profile(family, quirk, id, &model);
+        assert_eq!(smaller, expected);
+        assert_eq!(smaller.validate(), Ok(()));
+    }
+
+    #[test]
+    fn ordinary_openai_catalog_request_cap_preserves_file_budget_and_endpoint_scope() {
+        let native = WireFamilyId::OpenAiResponses;
+        let chat = WireFamilyId::OpenAiChat;
+        let chatgpt = WireFamilyId::OpenAiResponsesChatgpt;
+        let provider = provider("openai", native, Some(MediaQuirk::Openai));
+        let id = "gpt-5.5";
+        let mut model = model(id, serde_json::json!(["image", "pdf"]), Some(1_000_000));
+        model.limits.request_bytes = Some(512 * MB);
+        for family in [native, chat] {
+            let profile = select_model_media_profile(family, provider.quirks.media, id, &model);
+            assert_eq!(profile.request_cap_bytes, 50 * MB);
+        }
+        let switched = select_provider_media_profile(chatgpt, &provider, id, &model);
+        assert_eq!(switched.request_cap_bytes, 50 * MB);
+
+        model.limits.request_bytes = Some(40 * MB);
+        let first_party = select_provider_media_profile(native, &provider, id, &model);
+        assert_eq!(first_party.request_cap_bytes, 40 * MB);
+        let switched = select_provider_media_profile(chatgpt, &provider, id, &model);
+        assert_eq!(switched.request_cap_bytes, 50 * MB);
     }
 
     #[test]

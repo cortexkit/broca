@@ -192,9 +192,7 @@ request cap can carry once base64-encoded:
 broca admits sends from Fusiform's catalog facts on the live serving path.
 
 - **Fact key:** `capability.input_modalities`, requested through `catalog.get` with
-  the `fact_prefixes` argument (an array of prefix strings). broca's current prefix
-  list (`FUSIFORM_FACT_PREFIXES`, `crates/broca-catalog/src/runtime.rs:41-55`) does not
-  yet include it.
+  the `fact_prefixes` argument (an array of prefix strings).
 - **Value:** a JSON array of strings, or `null` when the upstream published no
   modalities. An empty array is a distinct statement from `null`.
 - **Vocabulary:** `text`, `image`, `audio`, `video`, `pdf`. Fusiform keeps any other
@@ -270,21 +268,21 @@ the conservative profile (`GATEWAY_CHECKED_ROUTES` in
 `crates/broca-provider/src/media_profile.rs`).
 
 At admission broca freezes the serving model's limits. A catalog refresh does not
-change a resumed run. With a compaction provider declaring
-`compaction-media-limits/v1`, known model catalog facts override the corresponding
-request-wide limits independently: `limit.images_per_request`,
-`limit.images_per_request.counted_kinds`, `limit.image_long_edge_px.above_images.<n>`,
-and `limit.request_bytes`. An invalid limit is ignored and logged once per model
-and fact; it doesn't exclude the model. Otherwise broca states its profile policy where it has
-a limit. The count covers the whole request; for a catalog count with no declared
-kinds, both images and documents count. A conditional side bound applies above
-`n` image and document blocks, and the tightest applicable bound wins.
+change a running or resumed episode. Invalid facts are ignored rather than excluding
+the model. The tables below describe broca's local policy and fallbacks:
 
-Per-item bytes and `limit.image_long_edge_px` remain local checks. Separate
-per-kind counts that cannot be represented in the contract also stay local.
-Sessions without the declaration keep the original fit and aging, including the
-legacy table's count-dependent side checks. On those sessions, catalog dimensions
-replace the table only when a base `limit.image_long_edge_px` is known.
+| Limit | Ordinary sessions | Sessions with `compaction-media-limits/v1` |
+|---|---|---|
+| Whole request bytes | `limit.request_bytes` for the serving wire family, otherwise the profile cap. OpenAI Chat and Responses still use at most 50 MB as a proxy for the separate combined-file budget. | The catalog's `limit.request_bytes` when stated, otherwise the profile cap. |
+| Request-wide count | `limit.images_per_request` when stated, otherwise the profile's image count; counts images only. Other per-kind totals are local policy. | Catalog count and `limit.images_per_request.counted_kinds` where stated. A catalog count without kinds counts both images and documents. Other per-kind totals stay local. |
+| Image sides | A catalog `limit.image_long_edge_px` replaces the table dimensions along with its conditional `limit.image_long_edge_px.above_images.<n>` facts. Without a base, table dimensions still apply. | Base bound as in ordinary sessions. The request-wide compaction check also uses a catalog conditional even without a base; it counts image and document blocks, and the tightest applicable bound wins. |
+| Per-item bytes, formats, and carriers | broca's profile, wire adapter, and store rules. A format alone does not establish an inline carrier. broca does not measure document pages. | Same local checks. |
+
+Ordinary fitting measures the complete rendered body. Its aging budget comes from the
+local profile, not from a larger catalog cap: increasing that budget would change which
+earlier images are still shown even in requests that fit the smaller cap. If the catalog
+cap is smaller, broca clamps the byte aging thresholds to stay within it. Managed fitting
+does not use legacy aging.
 
 For sessions with negotiated media limits, the runner recognizes only captured aggregate-media refusals: Anthropic Messages
 reports too many images and documents in a 400 or `request_too_large` in a 413;
@@ -324,7 +322,9 @@ https://platform.claude.com/docs/en/api/overview (request size limits)
 - **Count-dependent dimension limit:** the catalog states 3000 px above 20 image
   and document blocks. Without a catalog base bound, the legacy table still uses
   2000 px above 20 image blocks. Earlier turns and nested `tool_result` blocks count.
-- **Request cap:** 32 MB (Messages endpoint).
+- **Request cap:** the catalog states 128 MB for Claude's own Messages API.
+  broca retains its 32 MB fallback for routes without the fact and keeps the separate
+  aging budget derived from that fallback.
 - **Tool results for computer-use and browser-use toolset members** accept only
   `text` and `image` blocks, and the API rejects an oversized `tool_result` image there
   instead of downscaling it. broca's tool results are ordinary client tools, so this
@@ -367,8 +367,8 @@ https://platform.claude.com/docs/en/api/overview (Bedrock request size)
   applies, and document blocks count toward the 20: above 20 image-or-document blocks,
   each image must be at most 2000 px per side. The Converse message limit of 20 images
   already keeps most requests at or below that threshold.
-- **Request cap:** 20 MB (Anthropic's stated Bedrock request limit). Amazon Nova's
-  25 MB payload limit is larger, so 20 MB covers both.
+- **Request cap:** 20 MB from the catalog on covered Claude rows. The 20 MB broca
+  fallback also covers other Bedrock models, including Amazon Nova's 25 MB payload limit.
 - Images and documents may appear only in `user` messages.
 - The Converse reference notes the `image` member as supported by Anthropic Claude 3
   models. Whether a given Bedrock model accepts a kind is decided by the catalog
@@ -398,9 +398,9 @@ https://developers.openai.com/api/reference/resources/responses/methods/create
 | count limit per request | 1,500 images | all files together at most 50 MB | — | — |
 
 - **Count-dependent dimension limit:** none documented.
-- **Request cap:** 512 MB total payload is documented for images, but files are
-  limited to 50 MB combined. **broca choice:** the profile uses 50 MB, the smaller
-  documented bound, for every request.
+- **Request cap:** the catalog states 512 MB total for covered models, but files
+  have a separate 50 MB combined budget. **broca choice:** ordinary fitting retains
+  the smaller 50 MB body cap until it can enforce the combined-file budget separately.
 - **Token estimate:** image: `⌈1.2 × min(⌈w/32⌉ × ⌈h/32⌉, 30,000)⌉`. OpenAI's current
   models bill 32-px patches times a 1.2 multiplier, after resizing to the model's
   detail budget (for example 2,500 patches at `high`, 10,000 at `original` on
@@ -475,7 +475,8 @@ OpenAI's own Chat Completions endpoint.
 | count limit per request | 1,500 images | 50 MB for all files together | not documented | — |
 
 - **Count-dependent dimension limit:** none documented.
-- **Request cap:** **broca choice** 50 MB, as `openai_responses`.
+- **Request cap:** the same 512 MB catalog whole-body limit on covered models and
+  the same 50 MB combined-file proxy for ordinary fitting as `openai_responses`.
 - **Token estimate:** image: the `openai_responses` rule. Document and audio: fixed
   estimates.
 
@@ -645,10 +646,10 @@ https://github.com/googleapis/python-genai/blob/main/google/genai/types.py
   `response` may also reference a part by `{"$ref": displayName}`; broca does not need
   that form.
 - **Count-dependent dimension limit:** none documented.
-- **Request cap:** the image, audio and video guides state 20 MB total for inline
-  data (prompt, system instruction and inline bytes); the file-input-methods guide
-  states 100 MB per request (50 MB for PDFs). **broca choice:** 20 MB, the smaller
-  documented bound.
+- **Request cap:** 500 MiB from the catalog for covered Vertex AI Gemini models.
+  For the Gemini API, the image, audio and video guides state 20 MB total for inline
+  data, while the file-input-methods guide states 100 MB per request (50 MB for PDFs).
+  **broca choice:** 20 MB as the fallback where the catalog does not state a cap.
 - **Token estimate:**
   - image, Gemini 3: 1,120 per image (the default `unspecified` media resolution).
   - image, earlier Gemini: 258 when both sides are at most 384 px; otherwise

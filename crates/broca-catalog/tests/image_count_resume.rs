@@ -1,4 +1,4 @@
-//! Catalog image counts are admission inputs, never resume-time render inputs.
+//! Catalog media limits are admission inputs, never resume-time render inputs.
 
 mod gated {
     use std::{collections::BTreeMap, sync::Arc};
@@ -93,15 +93,16 @@ mod gated {
             )
             .expect("the episode resolves")
         };
-        let legacy =
-            serde_json::to_vec(&resolve(None, false).provider.render_config_blob()).unwrap();
+        let ordinary = resolve(None, false).provider.render_config_blob();
+        assert_eq!(ordinary["media"]["request_cap_bytes"], 20_000_000);
         cache
             .install_for_test(catalog(2, 3_600, true), CatalogSource::Fusiform)
             .unwrap();
-        assert_eq!(
-            serde_json::to_vec(&resolve(None, false).provider.render_config_blob()).unwrap(),
-            legacy
-        );
+        let ordinary = resolve(None, false);
+        let ordinary_config = ordinary.provider.render_config_blob();
+        assert_eq!(ordinary_config["media"]["request_cap_bytes"], 20_000_002);
+        assert!(ordinary_config["media"].get("compaction_limits").is_none());
+        let ordinary_frozen = serde_json::from_value(ordinary_config.clone()).unwrap();
         let admitted = resolve(None, true);
         let recorded = admitted.provider.render_config_blob();
         assert_eq!(recorded["media"]["image"]["max_count"], 3_600);
@@ -130,6 +131,19 @@ mod gated {
             resolve(None, true).provider.render_config_blob()["media"]["image"]["max_count"],
             50,
             "fresh admissions must observe the changed catalog"
+        );
+        assert_eq!(
+            resolve(None, false).provider.render_config_blob()["media"]["request_cap_bytes"],
+            20_000_003
+        );
+        let ordinary_resumed = resolve(Some(&ordinary_frozen), false);
+        assert_eq!(
+            ordinary_resumed.provider.render_config_blob(),
+            ordinary_config
+        );
+        assert_eq!(
+            ordinary_resumed.provider.render_request(&call),
+            ordinary.provider.render_request(&call)
         );
         let resumed = resolve(Some(&frozen), false);
         assert_eq!(resumed.provider.render_config_blob(), recorded);
