@@ -281,8 +281,8 @@ the model. The tables below describe broca's local policy and fallbacks:
 Ordinary fitting measures the complete rendered body. Its aging budget comes from the
 local profile, not from a larger catalog cap: increasing that budget would change which
 earlier images are still shown even in requests that fit the smaller cap. If the catalog
-cap is smaller, broca clamps the byte aging thresholds to stay within it. Managed fitting
-does not use legacy aging.
+cap is smaller, broca clamps the byte aging thresholds to stay within it. Sessions with
+negotiated media limits (`compaction-media-limits/v1`) don't use this aging.
 
 For sessions with negotiated media limits, the runner recognizes only captured aggregate-media refusals: Anthropic Messages
 reports too many images and documents in a 400 or `request_too_large` in a 413;
