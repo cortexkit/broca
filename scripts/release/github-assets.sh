@@ -28,6 +28,7 @@ case "${1:-}" in
         inventory() { gh api "$endpoint" | python3 "$helper" inventory "$tag"; }
         if [[ $1 == verify ]]; then
             cp release-manifest.json assets/
+            python3 "$helper" module-page docs/module/broca.md assets
             python3 "$helper" check-assets assets
             gh release upload "$tag" --repo "$repo" assets/*
             # Read assets by ID from GitHub Releases, not from the build artifact store.

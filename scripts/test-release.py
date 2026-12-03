@@ -30,7 +30,8 @@ class Release(unittest.TestCase):
         self.git('config', 'user.email', 'test@example.invalid')
         self.git('config', 'user.name', 'Release test')
         for name in ('scripts/release.sh', 'scripts/ci-status.sh', 'scripts/release-ci-gate.sh',
-                     'scripts/lib/exit-guard.sh', 'scripts/lib/operator-gh.sh', 'scripts/release/release.py'):
+                     'scripts/lib/exit-guard.sh', 'scripts/lib/operator-gh.sh', 'scripts/release/release.py',
+                     'docs/module/broca.md'):
             self.repo.joinpath(name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / name, self.repo / name)
         self.repo.joinpath('.gitignore').write_text('/target/\n')

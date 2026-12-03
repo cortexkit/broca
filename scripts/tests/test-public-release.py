@@ -32,6 +32,7 @@ SECRETS = {
     'APP_STORE_CONNECT_API_ISSUER_ID',
 }
 SIGNING_SECRETS = {name: '${{ secrets.' + name + ' }}' for name in SECRETS}
+MODULE_PAGE = 'module-broca.md'
 
 
 class Workflow(unittest.TestCase):
@@ -137,6 +138,9 @@ class ReleaseSteps(unittest.TestCase):
         self.notes = self.root / '.cortexkit/release-notes' / (TAG + '.md')
         self.notes.parent.mkdir(parents=True)
         self.notes.write_text('Curated notes.\n\nWindows: release incomplete (native suite has not run).\n')
+        self.page = self.root / 'docs/module/broca.md'
+        self.page.parent.mkdir(parents=True)
+        self.page.write_text('# Model Runner\n\nFixture page.\n')
         manifest = json.loads((ROOT / 'release-manifest.json').read_text())
         (self.root / 'release-manifest.json').write_text(json.dumps({**manifest, 'requires_core': '2.3.4'}))
         self.bin = self.root / 'bin'
@@ -155,7 +159,7 @@ elif args[:2] == ['release', 'create']:
 elif args[:2] == ['release', 'view']:
     print(42)
 elif args[:2] == ['release', 'upload']:
-    assert len([arg for arg in args if arg.startswith('assets/')]) == 21
+    assert len([arg for arg in args if arg.startswith('assets/')]) == 23
 elif args == ['api', 'repos/cortexkit/broca/releases/42']:
     assets = json.loads(pathlib.Path('fixture-inventory.json').read_text())
     if os.getenv('REPLACE_ASSET'):
@@ -200,7 +204,9 @@ with open(os.environ['CALLS'], 'a') as log:
                 data = f'fixture bytes for {name}'.encode()
                 (assets / name).write_bytes(data)
                 (assets / (name + '.sha256')).write_text(f'{hashlib.sha256(data).hexdigest()}  {name}\n')
-        names = sorted([asset.name for asset in assets.iterdir()] + ['release-manifest.json'])
+        # The verify step adds the manifest, the module page and the page's sidecar itself.
+        names = sorted([asset.name for asset in assets.iterdir()]
+                       + ['release-manifest.json', MODULE_PAGE, MODULE_PAGE + '.sha256'])
         inventory = [{'id': idx, 'name': name, 'state': 'uploaded'} for idx, name in enumerate(names, 100)]
         (self.root / 'fixture-inventory.json').write_text(json.dumps(inventory))
 
@@ -224,13 +230,64 @@ with open(os.environ['CALLS'], 'a') as log:
         self.assertEqual([cmd[:2] for cmd in self.events('gh')],
                          [['api', '--paginate'], ['release', 'create'], ['release', 'view']])
 
-    def test_all_21_assets_are_downloaded_before_publish(self):
+    def test_draft_refuses_a_missing_or_blank_module_page_before_github(self):
+        for content in (None, ' \n'):
+            with self.subTest(content=content):
+                if content is None:
+                    self.page.unlink()
+                else:
+                    self.page.write_text(content)
+                run = self.run_step('github-assets', 'draft')
+                self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertIn('missing or empty module page: docs/module/broca.md', run.stderr)
+        self.assertEqual(self.events('gh'), [])
+
+    def test_verify_attaches_the_module_page_with_a_sha256_sidecar(self):
+        self.prepare_assets()
+        run = self.run_step('github-assets', 'verify')
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        page = self.page.read_bytes()
+        sidecar = f'{hashlib.sha256(page).hexdigest()}  {MODULE_PAGE}\n'
+        for directory in ('assets', 'verified-assets/downloads'):
+            with self.subTest(directory=directory):
+                self.assertEqual((self.root / directory / MODULE_PAGE).read_bytes(), page)
+                self.assertEqual((self.root / directory / (MODULE_PAGE + '.sha256')).read_text(), sidecar)
+        upload, = [call for call in self.events('gh') if call[:2] == ['release', 'upload']]
+        self.assertIn(f'assets/{MODULE_PAGE}', upload)
+        self.assertIn(f'assets/{MODULE_PAGE}.sha256', upload)
+        inventory = (self.root / 'verified-assets/inventory.txt').read_text().split()
+        self.assertIn(MODULE_PAGE, inventory)
+        self.assertIn(MODULE_PAGE + '.sha256', inventory)
+
+    def test_a_module_page_among_the_build_artifacts_refuses_before_upload(self):
+        self.prepare_assets()
+        (self.root / 'assets' / MODULE_PAGE).write_text('# Not from the tagged commit\n')
+        run = self.run_step('github-assets', 'verify')
+        self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn(MODULE_PAGE, run.stderr)
+        self.assertEqual(self.events('gh'), [])
+
+    def test_asset_check_refuses_a_module_page_that_does_not_match_its_sidecar(self):
+        self.prepare_assets()
+        assets = self.root / 'assets'
+        shutil.copy2(self.root / 'release-manifest.json', assets)
+        helper = ['python3', 'scripts/release/release.py']
+        page = subprocess.run([*helper, 'module-page', 'docs/module/broca.md', 'assets'], cwd=self.root,
+                              text=True, capture_output=True, timeout=20)
+        self.assertEqual(page.returncode, 0, page.stdout + page.stderr)
+        (assets / MODULE_PAGE).write_text('# Model Runner\n\nEdited after hashing.\n')
+        run = subprocess.run([*helper, 'check-assets', 'assets'], cwd=self.root, text=True,
+                             capture_output=True, timeout=20)
+        self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn(f'{MODULE_PAGE} checksum mismatch', run.stderr)
+
+    def test_all_23_assets_are_downloaded_before_publish(self):
         self.prepare_assets()
         run = self.run_step('github-assets', 'verify')
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         calls = self.events('gh')
         self.assertEqual(calls[0][:2], ['release', 'upload'])
-        self.assertEqual(len([call for call in calls if call[:2] == ['api', '-H']]), 21)
+        self.assertEqual(len([call for call in calls if call[:2] == ['api', '-H']]), 23)
         self.assertNotIn('PATCH', [arg for call in calls for arg in call])
         self.stub('git', '''
 if args[0] == 'rev-parse':

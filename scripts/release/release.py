@@ -18,7 +18,12 @@ ARCHIVES = {
     for binary in ("ck-broca", "broca-session")
     for platform in ("darwin-arm64", "linux-x64", "linux-arm64", "windows-x64", "windows-arm64")
 }
-ASSETS = ARCHIVES | {name + ".sha256" for name in ARCHIVES} | {"release-manifest.json"}
+# The module's page for the public documentation site ships with every release, so the site
+# can show the page that matches the installed version.
+MODULE_PAGE_SOURCE = Path("docs/module/broca.md")
+MODULE_PAGE = "module-broca.md"
+CHECKSUMMED = ARCHIVES | {MODULE_PAGE}
+ASSETS = CHECKSUMMED | {name + ".sha256" for name in CHECKSUMMED} | {"release-manifest.json"}
 
 
 def version_key(value):
@@ -47,6 +52,9 @@ def inputs(version):
     if (not isinstance(windows, dict) or windows.get("status") != "release incomplete"
             or windows.get("native_suite_passed") is not False):
         raise ValueError("release-manifest.json must mark Windows release incomplete until its native suite runs")
+    page = MODULE_PAGE_SOURCE.read_text() if MODULE_PAGE_SOURCE.is_file() else ""
+    if not page.strip():
+        raise ValueError(f"missing or empty module page: {MODULE_PAGE_SOURCE}")
     print(floor)
 
 
@@ -80,13 +88,26 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def check_sidecar(archive):
-    sidecar = archive.with_name(archive.name + ".sha256")
+def check_sidecar(asset):
+    sidecar = asset.with_name(asset.name + ".sha256")
     match = re.fullmatch(r"([a-fA-F0-9]{64}) [ *](.+)\n?", sidecar.read_text())
-    if not match or match[2] != archive.name:
-        raise ValueError(f"{sidecar.name} must name exactly {archive.name}")
-    if digest(archive) != match[1].lower():
-        raise ValueError(f"{archive.name} checksum mismatch")
+    if not match or match[2] != asset.name:
+        raise ValueError(f"{sidecar.name} must name exactly {asset.name}")
+    if digest(asset) != match[1].lower():
+        raise ValueError(f"{asset.name} checksum mismatch")
+
+
+def module_page(source, directory):
+    """Copy the module page into the asset directory with a sidecar in `sha256sum` format."""
+    source, directory = Path(source), Path(directory)
+    data = source.read_bytes()
+    if not data.strip():
+        raise ValueError(f"missing or empty module page: {source}")
+    # Exclusive creation: a page already among the build artifacts is refused, not replaced.
+    with (directory / MODULE_PAGE).open("xb") as stream:
+        stream.write(data)
+    with (directory / (MODULE_PAGE + ".sha256")).open("x") as stream:
+        stream.write(f"{hashlib.sha256(data).hexdigest()}  {MODULE_PAGE}\n")
 
 
 def unpack_core(archive, destination):
@@ -111,7 +132,7 @@ def assert_names(names):
 
 def check_assets(directory):
     assert_names([entry.name for entry in directory.iterdir() if entry.is_file()])
-    for name in sorted(ARCHIVES):
+    for name in sorted(CHECKSUMMED):
         check_sidecar(directory / name)
 
 
@@ -136,6 +157,8 @@ def main():
         release_available(args[0], json.load(sys.stdin))
     elif command == "unpack-core":
         unpack_core(*args)
+    elif command == "module-page":
+        module_page(*args)
     elif command == "check-assets":
         check_assets(Path(args[0]))
     elif command == "inventory":

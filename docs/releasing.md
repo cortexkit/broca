@@ -20,6 +20,8 @@ Pushing a tag does not start the `Release` workflow.
    core version (`X.Y.Z`, no `v`). The checked-in placeholder is not a version and
    both the script and the workflow refuse it. Land the notes and manifest **before**
    the chosen version is tagged by the internal lane; never retag a prior deploy.
+   Keep `docs/module/broca.md` current at that commit too: the release attaches it as
+   the documentation site's page, and a missing or empty page refuses the release.
 3. On native macOS or Linux with Git, an authenticated upstream `gh` that can read
    drafts and dispatch Actions, Python 3.11+, curl, Rust and cargo-nextest, check out
    clean `master` at the same commit as `origin/master`. Both the workspace version
@@ -60,16 +62,20 @@ For each of `darwin-arm64`, `linux-x64`, `linux-arm64`, `windows-x64`, and
 `broca-session-<os>-<arch>.zip`. Each archive contains its executable at the
 root (`.exe` on Windows) and has a sibling `.zip.sha256` in `shasum -a 256` format.
 The release also has the exact tagged `release-manifest.json` with `requires_core`
-and `windows` status. Windows ZIPs are
+and `windows` status, and `module-broca.md`: the tagged `docs/module/broca.md`, the
+Model Runner's page for the public documentation site
+(<https://docs.cortexkit.io/modules/broca>). The page has a sibling
+`module-broca.md.sha256` in the same `shasum -a 256` format as the archives. Windows ZIPs are
 built, version-smoke-tested and checked like the others; they do **not** attest to
 passing the native suite. Readers can check `windows.status == "release incomplete"`
 and `windows.native_suite_passed == false`. Only change that status once native
 Windows release evidence is available and the release gates have been updated.
 
-The workflow first verifies the commit, tag, notes and manifest and creates a
-GitHub draft. After all five builds succeed, it uploads the complete asset set to
+The workflow first verifies the commit, tag, notes, manifest and module page and creates a
+GitHub draft. After all five builds succeed, it adds the manifest, the module page and the
+page's checksum to the build artifacts, uploads the complete asset set (23 files) to
 that draft, downloads each asset from GitHub Releases by ID, and compares the
-bytes and ZIP checksums against the builds. The publish job rechecks the draft's
+bytes and checksums against the uploaded files. The publish job rechecks the draft's
 asset IDs and tag before making it public. Failed builds or asset checks leave
 only a draft. Inspect the failed job and the draft before retrying; the script
 will not overwrite a draft or republish a released version.
