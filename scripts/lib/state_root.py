@@ -4,7 +4,7 @@ The daemon's rule lives in crates/broca-module-serve/src/state_root.rs. In order
 
   1. BROCA_STATE_ROOT, when set and non-empty, exactly as given.
   2. $XDG_DATA_HOME/cortexkit/broca, when XDG_DATA_HOME is set and non-empty.
-  3. On Windows, $APPDATA/cortexkit/broca or $USERPROFILE/AppData/Roaming/cortexkit/broca.
+  3. On Windows, $LOCALAPPDATA/cortexkit/broca or $USERPROFILE/AppData/Local/cortexkit/broca.
   4. $HOME/.local/share/cortexkit/broca.
 
 There is no fallback to a guessed relative path. With none of those set the daemon refuses to start rather than use a
@@ -13,7 +13,7 @@ is not using and report a clean result about the wrong machine state.
 
 Every operator script that locates the state root goes through default_state_root() so there is one
 copy of the rule on this side too. scripts/test-state-root.py checks that no script spells the old
-hard-coded path any more, and that the shell reader in feature-floor.sh agrees with this one.
+hard-coded path any more, and that the shell reader in feature-floor.sh agrees on Unix.
 
 Operator config uses default_config_home(), a separate ladder matching the supervisor's
 config resolver: XDG_CONFIG_HOME, Windows APPDATA or USERPROFILE/AppData/Roaming, then
@@ -68,7 +68,7 @@ def default_state_root(env: Optional[Mapping[str, str]] = None, *, platform: str
         return pathlib.Path(explicit)
     homes = [("XDG_DATA_HOME", ())]
     if platform == "win32":
-        homes += [("APPDATA", ()), ("USERPROFILE", ("AppData", "Roaming"))]
+        homes += [("LOCALAPPDATA", ()), ("USERPROFILE", ("AppData", "Local"))]
     homes += [("HOME", (".local", "share"))]
     for var, suffix in homes:
         value = env.get(var)
@@ -83,7 +83,7 @@ def default_state_root(env: Optional[Mapping[str, str]] = None, *, platform: str
         return data_home / "cortexkit" / "broca"
     variables = f"{STATE_ROOT_ENV}, XDG_DATA_HOME and HOME"
     if platform == "win32":
-        variables = f"{STATE_ROOT_ENV}, XDG_DATA_HOME, APPDATA, USERPROFILE and HOME"
+        variables = f"{STATE_ROOT_ENV}, XDG_DATA_HOME, LOCALAPPDATA, USERPROFILE and HOME"
     raise StateRootError(
         f"cannot resolve broca's state root: {variables} are all "
         "unset; set one of them or pass --state-root"

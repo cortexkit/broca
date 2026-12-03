@@ -5,16 +5,11 @@
 //!
 //! 1. `BROCA_STATE_ROOT`, when set and non-empty, used exactly as given.
 //! 2. `<data home>/cortexkit/broca`, where the data home is `XDG_DATA_HOME`, else (on Windows)
-//!    `APPDATA` or `USERPROFILE\AppData\Roaming`, else `HOME/.local/share`. These are the same
-//!    rungs, in the same order, as `default_data_home` in the subc daemon that supervises broca,
-//!    and its mirror
-//!    `cortexkit_store_types::resolve_data_home`, which every CortexKit store and broca's own log
-//!    directory already resolve through. That crate ships a golden file of environment cases
-//!    and the data home each must produce; the parity test below runs this ladder over it.
-//! 3. Nothing. When neither the variable nor a home directory is available, broca refuses to
-//!    start and says so by name. It never falls back to a relative path: that would place the
-//!    sessions under whatever directory the process happened to start in, and a later start from
-//!    another directory would find an empty history and report success.
+//!    `LOCALAPPDATA` or `USERPROFILE\AppData\Local`, else `HOME/.local/share`. These rungs match
+//!    `default_data_home` in the daemon, as checked against the golden in `cortexkit-store-types`.
+//! 3. Nothing. If no data home is set or the winning data home is relative, broca refuses to
+//!    start rather than store sessions under its working directory. Starting from another
+//!    directory could then find an empty history and report success.
 //!
 //! THE LOCATION IS A CONTRACT WITH ANOTHER MODULE. Astrocyte reads broca's usage straight from
 //! `<data home>/cortexkit/broca/run-index.db`, and it cannot tell a missing index from "broca is
@@ -40,13 +35,20 @@ pub enum StateRootError {
 impl fmt::Display for StateRootError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Unresolvable => write!(
-                f,
-                "cannot resolve broca's state root: {STATE_ROOT_ENV} is not set and there is no \
-                 data home (XDG_DATA_HOME and HOME are both unset). Refusing to start rather than \
-                 placing broca's state under a relative path. Set {STATE_ROOT_ENV} to the \
-                 directory that holds broca's session store and run index."
-            ),
+            Self::Unresolvable => {
+                let unset = if cfg!(windows) {
+                    "XDG_DATA_HOME, LOCALAPPDATA, USERPROFILE and HOME are all unset"
+                } else {
+                    "XDG_DATA_HOME and HOME are both unset"
+                };
+                write!(
+                    f,
+                    "cannot resolve broca's state root: {STATE_ROOT_ENV} is not set and there is no \
+                     data home ({unset}). Refusing to start rather than placing broca's state under \
+                     a relative path. Set {STATE_ROOT_ENV} to the directory that holds broca's \
+                     session store and run index."
+                )
+            }
             Self::RelativeDataHome { var, value } => write!(
                 f,
                 "cannot resolve broca's state root: {var} is the relative path {}, which would \
@@ -68,22 +70,21 @@ fn non_empty(value: Option<OsString>) -> Option<OsString> {
 
 /// The platform data home and the variable that supplied it, or `None` when no rung is set.
 ///
-/// The value is returned RAW, relative or not, so the parity test can compare it with the golden
-/// cases; [`resolve_state_root_with`] is where a relative value is refused. One golden case is
-/// deliberately not followed: with no variable set at all the golden expects the relative
-/// `.local/share`, while here that case is `None` and broca refuses to start.
+/// The shared resolver's public API returns a lossy string without the source variable. Use
+/// its selection order here to preserve native paths and name a relative path's source in the
+/// error. Return `None` instead of guessing `.local/share` if no data-home variable is set.
 fn data_home_with(env: &impl Fn(&str) -> Option<OsString>) -> Option<(PathBuf, &'static str)> {
     if let Some(xdg) = non_empty(env("XDG_DATA_HOME")) {
         return Some((PathBuf::from(xdg), "XDG_DATA_HOME"));
     }
     #[cfg(windows)]
     {
-        if let Some(app_data) = non_empty(env("APPDATA")) {
-            return Some((PathBuf::from(app_data), "APPDATA"));
+        if let Some(local_app_data) = non_empty(env("LOCALAPPDATA")) {
+            return Some((PathBuf::from(local_app_data), "LOCALAPPDATA"));
         }
         if let Some(profile) = non_empty(env("USERPROFILE")) {
             return Some((
-                PathBuf::from(profile).join("AppData").join("Roaming"),
+                PathBuf::from(profile).join("AppData").join("Local"),
                 "USERPROFILE",
             ));
         }
@@ -201,6 +202,10 @@ mod tests {
         for name in [STATE_ROOT_ENV, "XDG_DATA_HOME", "HOME"] {
             assert!(message.contains(name), "{message}");
         }
+        #[cfg(windows)]
+        for name in ["LOCALAPPDATA", "USERPROFILE"] {
+            assert!(message.contains(name), "{message}");
+        }
     }
 
     /// A relative data home would put the state root wherever the process happened to start.
@@ -218,7 +223,7 @@ mod tests {
         );
     }
 
-    /// The data-home rungs match the golden shipped by cortexkit-store-types 0.2.2 at
+    /// The data-home rungs match the golden shipped by cortexkit-store-types 0.2.3 at
     /// `tests/golden/data_home_resolution.json`, vendored byte for byte into this crate.
     /// Refresh the fixture and its SHA-256 when that dependency is bumped, so broca's
     /// state directory stays aligned with the supervisor's resolver.
@@ -226,11 +231,11 @@ mod tests {
     fn data_home_rungs_match_the_shared_supervisor_golden() {
         use sha2::{Digest, Sha256};
         let bytes = include_bytes!(
-            "../tests/fixtures/cortexkit-store-types-0.2.2/data_home_resolution.json"
+            "../tests/fixtures/cortexkit-store-types-0.2.3/data_home_resolution.json"
         );
         assert_eq!(
             format!("{:x}", Sha256::digest(bytes)),
-            "0390a2734f3e4ca9f853f23839e017b774b0319b9f47a39fa7dd44e47d436d09",
+            "7375cf056990f12692dc0e4cdf41a11adcec0c0b1e1e5aa92eefaed6ab502d6c",
             "refresh the cortexkit-store-types fixture and its reviewed SHA-256 together"
         );
         let golden: serde_json::Value =
@@ -265,16 +270,16 @@ mod tests {
             let name = case["name"].as_str().unwrap_or("?");
             match data_home_with(&env) {
                 Some((path, _)) => assert_eq!(path, PathBuf::from(expect), "golden row {name}"),
-                // The one deliberate difference: with no variable set, broca refuses instead of
-                // using the relative `.local/share`.
+                // When no data-home variable is set, broca refuses instead of using the
+                // daemon's relative `.local/share` fallback.
                 None => assert_eq!(
                     expect,
                     Path::new(".local").join("share").to_string_lossy(),
-                    "golden row {name}: only the all-unset row may resolve to nothing"
+                    "golden row {name}: only the relative fallback may resolve to nothing"
                 ),
             }
             checked += 1;
         }
-        assert!(checked >= 5, "only {checked} golden rows applied");
+        assert_eq!(checked, if cfg!(windows) { 9 } else { 6 });
     }
 }

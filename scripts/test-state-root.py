@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Executable verification suite for how operator scripts locate broca's state root.
 
-The daemon resolves it as BROCA_STATE_ROOT, else $XDG_DATA_HOME/cortexkit/broca, else
-$HOME/.local/share/cortexkit/broca (crates/broca-module-serve/src/state_root.rs). A script that
-used a different rule would read, gate or sweep a tree the daemon is not using and still report a
-clean result, so this checks the Python helper, the shell reader and every script against it.
+The Python helper must match the daemon's state-root resolver
+(crates/broca-module-serve/src/state_root.rs). The shell reader is used only on macOS and Linux.
+A different rule could read, gate or sweep a tree the daemon is not using and still report a
+clean result.
 """
 
 from __future__ import annotations
@@ -38,6 +38,7 @@ CASES = [
 ]
 
 
+@unittest.skipIf(sys.platform == "win32", "uses Unix paths")
 class PythonHelper(unittest.TestCase):
     def test_rungs_resolve_in_order(self) -> None:
         for name, env, expected in CASES:
@@ -55,6 +56,46 @@ class PythonHelper(unittest.TestCase):
             state_root.default_state_root({"XDG_DATA_HOME": "relative/path"})
 
 
+class WindowsPythonHelper(unittest.TestCase):
+    def test_windows_data_home_rungs(self) -> None:
+        root = pathlib.Path(SCRIPTS.anchor, "test-state-root")
+        local = root / "local"
+        roaming = root / "roaming"
+        profile = root / "profile"
+        home = root / "home"
+        xdg = root / "xdg"
+        homes = {
+            "LOCALAPPDATA": str(local), "APPDATA": str(roaming),
+            "USERPROFILE": str(profile), "HOME": str(home),
+        }
+        cases = [
+            ("xdg before local", {**homes, "XDG_DATA_HOME": str(xdg)}, xdg),
+            ("local before profile and roaming", homes, local),
+            ("profile when local is empty", {**homes, "LOCALAPPDATA": ""},
+             profile / "AppData" / "Local"),
+            ("home when only roaming is set otherwise", {"APPDATA": str(roaming), "HOME": str(home)},
+             home / ".local" / "share"),
+        ]
+        for name, env, expected in cases:
+            with self.subTest(name):
+                self.assertEqual(
+                    state_root.default_state_root(env, platform="win32"),
+                    expected / "cortexkit" / "broca",
+                )
+        self.assertEqual(
+            state_root.default_state_root({**homes, "BROCA_STATE_ROOT": "custom"}, platform="win32"),
+            pathlib.Path("custom"),
+        )
+
+    def test_windows_roaming_alone_is_not_a_data_home(self) -> None:
+        roaming = pathlib.Path(SCRIPTS.anchor, "roaming")
+        with self.assertRaises(state_root.StateRootError) as caught:
+            state_root.default_state_root({"APPDATA": str(roaming)}, platform="win32")
+        self.assertIn("LOCALAPPDATA", str(caught.exception))
+        self.assertIn("USERPROFILE", str(caught.exception))
+
+
+@unittest.skipIf(sys.platform == "win32", "the release shell reader is for macOS and Linux")
 class ShellReader(unittest.TestCase):
     """feature-floor.sh, which place-release.sh and stage-release.sh source, agrees with the helper."""
 

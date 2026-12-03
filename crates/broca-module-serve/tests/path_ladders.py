@@ -27,12 +27,12 @@ class PathLadders(unittest.TestCase):
         return rows
 
     def test_state_supervisor_golden(self):
-        fixture = "cortexkit-store-types-0.2.2/data_home_resolution.json"
+        fixture = "cortexkit-store-types-0.2.3/data_home_resolution.json"
         self.assertEqual(
             hashlib.sha256((FIXTURES / fixture).read_bytes()).hexdigest(),
-            "0390a2734f3e4ca9f853f23839e017b774b0319b9f47a39fa7dd44e47d436d09",
+            "7375cf056990f12692dc0e4cdf41a11adcec0c0b1e1e5aa92eefaed6ab502d6c",
         )
-        for row in self.cases(fixture, 8 if sys.platform == "win32" else 6):
+        for row in self.cases(fixture, 9 if sys.platform == "win32" else 6):
             with self.subTest(row["name"]):
                 # Passing only the row clears inherited homes without modifying os.environ.
                 env = row["env"]

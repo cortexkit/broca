@@ -2576,9 +2576,8 @@ authority (the export facts) or operational state. The full layout, with every f
 maintained in [data-model.md §1](data-model.md#1-the-state-root); that list wins where the two
 differ.
 
-The state root shown above is the default. It resolves to `BROCA_STATE_ROOT` when set and
-non-empty, else `$XDG_DATA_HOME/cortexkit/broca`, else `~/.local/share/cortexkit/broca`, and
-broca refuses to start when none is available (`crates/broca-module-serve/src/state_root.rs`).
+The path shown above is the default on macOS and Linux. See
+[the state root](data-model.md#1-the-state-root) for how broca chooses the path on each platform.
 Astrocyte reads `run-index.db` at that data-home path, so the location is a contract. Older
 builds defaulted to `broca-state` beside the subc connection file; when only that old
 directory holds state and `BROCA_STATE_ROOT` is unset, broca refuses to start and names both

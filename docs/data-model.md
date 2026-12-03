@@ -14,9 +14,10 @@ rules every external reader must follow. Read both before building on anything e
 All state lives under one directory, the **state root**:
 
 - `$BROCA_STATE_ROOT` when that variable is set and non-empty, used exactly as given;
-- otherwise `<data home>/cortexkit/broca`, where the data home is `XDG_DATA_HOME`, else (on
-  Windows) `APPDATA` or `USERPROFILE\AppData\Roaming`, else `HOME/.local/share`;
-- otherwise broca refuses to start.
+- otherwise `<data home>/cortexkit/broca`, where the data home is the first non-empty value:
+  `XDG_DATA_HOME`, then (on Windows) `LOCALAPPDATA` or `USERPROFILE\AppData\Local`, then
+  `HOME/.local/share`;
+- if no data home is set or the selected data home is relative, broca refuses to start.
 
 Older builds defaulted to `broca-state` beside the subc connection file. When only that
 directory holds state and `BROCA_STATE_ROOT` is unset, broca refuses to start and names both
