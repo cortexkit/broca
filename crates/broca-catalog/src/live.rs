@@ -39,6 +39,7 @@ mod service_tier;
 mod unresolved_endpoint;
 pub use service_tier::check_service_tier_level;
 use service_tier::{apply_service_tier, TierModes};
+pub use unresolved_endpoint::direct_url_placeholder;
 use unresolved_endpoint::refuse_unresolved_base_url;
 
 /// Variant admission must use the same immutable snapshot that selected the default route.
@@ -91,9 +92,9 @@ pub struct ResolveOptions<'a> {
     /// per-session correlation id the backend may thread on). Only consulted for the
     /// `OpenAiResponsesChatgpt` family; ignored otherwise. `None` ⇒ a fixed fallback.
     pub session_id: Option<&'a str>,
-    /// The vault-served account id for a ChatGPT credential — the authoritative source
-    /// for the `ChatGPT-Account-Id` header (the vault parses it at refresh time, so it
-    /// tracks re-logins). `None` falls back to decoding the token's JWT claims locally.
+    /// The vault-served account id. ChatGPT uses it for the `ChatGPT-Account-Id` header,
+    /// falling back to JWT claims when absent. Workers AI requires it when the base URL
+    /// has an account path template, which is filled only for the HTTP send.
     pub account_id: Option<&'a str>,
     /// Prompt-cache policy resolved by the module before freeze. `None` preserves the
     /// historical frozen-config shape and rendered bytes.
@@ -552,8 +553,14 @@ pub fn provider_for_recorded_config_with_quota_observer(
     quota_observer: Option<Arc<dyn broca_provider::quota::QuotaObserver>>,
 ) -> Result<Box<dyn broca_core::provider::Provider>, String> {
     let model = format!("{provider_id}/{model_id}");
-    refuse_unresolved_base_url(provider_id, frozen.base_url.as_deref())
-        .map_err(|error| error.to_string())?;
+    refuse_unresolved_base_url(
+        provider_id,
+        frozen.base_url.as_deref(),
+        frozen.family_id,
+        auth,
+        served_account_ref,
+    )
+    .map_err(|error| error.to_string())?;
     let provider_id = recorded_auth_provider(&frozen, &model, provider_id);
     let auth_kind = provider_route_auth_kind(
         provider_id,
@@ -959,7 +966,13 @@ fn resolve_provider_inner(
         let model_provider = model
             .split_once('/')
             .map_or("openai-compatible", |(provider, _)| provider);
-        refuse_unresolved_base_url(model_provider, recorded.base_url.as_deref())?;
+        refuse_unresolved_base_url(
+            model_provider,
+            recorded.base_url.as_deref(),
+            recorded.family_id,
+            auth,
+            opts.account_id,
+        )?;
         let provider_id = recorded_auth_provider(recorded, model, model_provider);
         let mut frozen = recorded.clone();
         frozen.opencode_go_session_id = episode_render.opencode_go_session_id.map(str::to_owned);
@@ -1046,6 +1059,9 @@ fn resolve_provider_inner(
         refuse_unresolved_base_url(
             "openai-compatible",
             episode_render.base_url.or(Some(base_url)),
+            WireFamilyId::OpenAiChat,
+            auth,
+            opts.account_id,
         )?;
         // No catalog model on this path: the endpoint is opaque, so the default is the fallback.
         let max_tokens = max_tokens_for(WireFamilyId::OpenAiChat, None, None);
@@ -1248,6 +1264,9 @@ fn resolve_provider_inner(
         refuse_unresolved_base_url(
             provider_id,
             episode_render.base_url.or(frozen.base_url.as_deref()),
+            family,
+            auth,
+            opts.account_id,
         )?;
         if family == WireFamilyId::GoogleCodeAssist {
             frozen.caller_max_output_tokens = caller_max_tokens;
@@ -1466,6 +1485,9 @@ fn resolve_provider_inner(
     refuse_unresolved_base_url(
         provider_id,
         episode_render.base_url.or(frozen.base_url.as_deref()),
+        family,
+        auth,
+        opts.account_id,
     )?;
     // GPT-6.2 never caches a Responses request's top-level `instructions`, so a fresh run on
     // OpenAI's own API sends the system prompt as a leading developer message instead. Other

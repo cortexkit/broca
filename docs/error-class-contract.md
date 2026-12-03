@@ -106,8 +106,11 @@ reporting; a 403 must not invalidate a valid credential.
 
 ## Sibling fields and the detail channel
 
-A `session.send` whose selected provider base URL still contains a `${…}` template is refused
-before `RunStart` with code `provider_url_unresolved` and `detail.class: "permanent"`.
+A `session.send` whose selected provider base URL contains an unsupported `${…}` template is
+refused before `RunStart` with code `provider_url_unresolved` and `detail.class: "permanent"`.
+Workers AI chat supports `${CLOUDFLARE_ACCOUNT_ID}` as its account path segment. A missing or
+invalid credential account id produces the same refusal. The frozen URL retains the template;
+the HTTP attempt fills it using the credential it sends.
 `detail.provider` names the provider and `detail.placeholder` names the unresolved marker.
 Neither the message nor the detail includes the full URL or credential values. If the marker
 is malformed, `detail.placeholder` is just `${`.

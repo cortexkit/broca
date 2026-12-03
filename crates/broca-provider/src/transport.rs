@@ -148,7 +148,10 @@ mod failure;
 #[cfg(test)]
 mod media_refusal_tests;
 mod render_job;
-use failure::{check_endpoint_url, transport_error};
+use failure::{
+    attempt_url, check_endpoint_url, read_error_text, redact_account_path, redact_endpoint_error,
+    transport_error, without_endpoint,
+};
 
 pub use responses_websocket::Connections as ChatgptConnections;
 
@@ -4180,6 +4183,9 @@ async fn drive_http_attempt(
         normalizer.private_error_diagnostics();
     }
     trace.transport = Some("https".into());
+    let account_path = request
+        .url
+        .contains(crate::workers_ai::ACCOUNT_ID_PLACEHOLDER);
     let anthropic_api_host = request_gzip::is_anthropic_api_host(&request.url);
     let gzip = encode_request_gzip(client, anthropic_api_host, &request.body).await;
     // Legacy telemetry treats the uncompressed retry as the attempt. The billing hook instead
@@ -4197,7 +4203,7 @@ async fn drive_http_attempt(
             request_gzip::HeaderVerdict::Pass => None,
             request_gzip::HeaderVerdict::Rejected(rejection) => Some(rejection),
             request_gzip::HeaderVerdict::NeedsBody => {
-                let text = read_error_text(&mut resp, trace, &mut deadlines).await;
+                let text = read_error_text(&mut resp, trace, &mut deadlines, account_path).await;
                 let rejection = request_gzip::body_shows_invalid_json(&text)
                     .then_some(request_gzip::Rejection::InvalidJsonAtOrigin);
                 if rejection.is_none() {
@@ -4269,8 +4275,10 @@ async fn drive_http_attempt(
             .is_some_and(|value| value.eq_ignore_ascii_case("false"));
         let text = match error_text {
             Some(text) => text,
-            None => read_error_text(&mut resp, trace, &mut deadlines).await,
+            None => read_error_text(&mut resp, trace, &mut deadlines, account_path).await,
         };
+        let account_id = trace.served_account_ref.as_deref().filter(|_| account_path);
+        let text = redact_account_path(&text, account_id);
         if trace.attempt_hook.is_some() {
             if let Ok(response) = serde_json::from_str::<Value>(&text) {
                 normalizer.observe_error_response(&response);
@@ -4311,7 +4319,8 @@ async fn drive_http_attempt(
             None => error,
         };
         let error = opencode_payment_required(&request.url, code, error);
-        let error = inception_payment_required(&request.url, code, error);
+        let mut error = inception_payment_required(&request.url, code, error);
+        redact_endpoint_error(&mut error, account_id);
         if code == 429
             && matches!(
                 request.family,
@@ -4354,7 +4363,8 @@ async fn drive_http_attempt(
     let mut normalizer = normalizer;
     normalizer.observe_response_headers(&response_headers(resp.headers()));
     let result = drive_live_body(
-        resp.bytes_stream(),
+        resp.bytes_stream()
+            .map(|chunk| chunk.map_err(|error| without_endpoint(error, account_path))),
         normalizer,
         tx,
         MAX_STREAM_BYTES,
@@ -4362,6 +4372,11 @@ async fn drive_http_attempt(
         deadlines,
     )
     .await;
+    let result = result.map_err(|mut failure| {
+        let account_id = trace.served_account_ref.as_deref().filter(|_| account_path);
+        redact_endpoint_error(&mut failure.error, account_id);
+        failure
+    });
     apply_chatgpt_response_deadline(result, request, trace)
 }
 
@@ -4375,9 +4390,13 @@ async fn send_attempt(
     (header_timeout, content_limit): (Duration, Option<Duration>),
     trace: &mut AttemptTrace,
 ) -> Result<(reqwest::Response, StepDeadlines), AttemptFailure> {
+    let url = attempt_url(&request.url, trace.served_account_ref.as_deref()).map_err(|error| {
+        AttemptFailure::transport_without_reissue(*error, AttemptOutcome::ProviderError)
+    })?;
+    let account_path = matches!(url, std::borrow::Cow::Owned(_));
     let builder = attempt_request_builder(
         client,
-        &request.url,
+        &url,
         &request.headers,
         anthropic_api_host,
         gzip.is_some(),
@@ -4457,6 +4476,7 @@ async fn send_attempt(
             } else {
                 AttemptOutcome::NoStatus
             };
+            let e = without_endpoint(e, account_path);
             AttemptFailure::transport(transport_error(&e.to_string()), outcome)
         })?;
     deadlines.headers();
@@ -4467,31 +4487,6 @@ async fn send_attempt(
         observer.headers(response.headers(), now_millis());
     }
     Ok((response, deadlines))
-}
-
-/// Read a non-2xx body for its diagnostic text into `trace`, leaving the response's headers
-/// readable.
-async fn read_error_text(
-    resp: &mut reqwest::Response,
-    trace: &mut AttemptTrace,
-    deadlines: &mut StepDeadlines,
-) -> String {
-    let chunks = futures::stream::unfold(resp, |resp| async move {
-        resp.chunk().await.transpose().map(|chunk| (chunk, resp))
-    });
-    match before_expiry!(
-        deadlines,
-        collect_error_body_traced(chunks, MAX_HTTP_ERROR_BODY_READ_BYTES, trace)
-    ) {
-        Some(Ok(text)) => text,
-        None => "<error body unreadable: provider stream idle: reading error body>".into(),
-        Some(Err(failure)) => {
-            // HTTP headers remain authoritative when the diagnostic body is broken.
-            // Preserve their classification and retry metadata instead of treating the
-            // body-read problem as a network failure.
-            format!("<error body unreadable: {}>", failure.error.message)
-        }
-    }
 }
 
 fn apply_chatgpt_response_deadline(

@@ -50,7 +50,11 @@ impl<F: WireFamily + 'static> RenderJob<F> {
                 crate::media_request::PrepareError::RetryBlocked,
             ));
         }
-        check_endpoint_url(&endpoint.url)?;
+        if self.frozen.family_id == crate::spec::WireFamilyId::OpenAiChat {
+            failure::check_chat_endpoint_url(&endpoint.url)?;
+        } else {
+            check_endpoint_url(&endpoint.url)?;
+        }
         self.credential_hosts.check(&self.auth, &endpoint.url)?;
         let mut request = PreparedHttpRequest::from(endpoint);
         request.ephemeral_session = self.opts.ephemeral_session;

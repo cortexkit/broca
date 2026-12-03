@@ -54,6 +54,7 @@ mod tool_schema_enum_types;
 pub mod turn_system;
 pub mod variant;
 pub mod wire;
+pub mod workers_ai;
 
 #[cfg(feature = "live")]
 pub mod factory;

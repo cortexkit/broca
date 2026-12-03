@@ -111,8 +111,8 @@ fn served_list(
         let catalog_route = present_chat
             .then(|| catalog.catalog_route(provider, model).ok())
             .flatten();
-        let direct_route = catalog_route.as_ref().is_some_and(|(_, url)| {
-            broca_provider::wire::unresolved_url_placeholder(url).is_none()
+        let direct_route = catalog_route.as_ref().is_some_and(|(family, url)| {
+            broca_catalog::live::direct_url_placeholder(provider, *family, Some(url)).is_none()
         });
         // These logins bring their own request protocol and endpoint. An absent wire.api is
         // not a refusal on either path; admission uses the same persona or Code Assist facts.

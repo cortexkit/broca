@@ -110,10 +110,9 @@ pub struct AuthResolution {
     /// credential (a body render input the google-codeassist family freezes). `None`
     /// otherwise. Off the secret path (it's a project name, not a token).
     pub project_id: Option<String>,
-    /// The provider-side account the credential belongs to — `Some` only for a ChatGPT
-    /// credential (the vault parses it from the token at refresh time, so it tracks
-    /// re-logins). The authoritative `ChatGPT-Account-Id` header source; the catalog's
-    /// local JWT decode is the fallback. Off the secret path (an account id, not a token).
+    /// The provider-side account the vault says the credential belongs to. ChatGPT uses it
+    /// for the `ChatGPT-Account-Id` header; Workers AI uses it in the account path of the
+    /// outgoing HTTP request. Neither use changes the frozen render config.
     pub account_id: Option<String>,
     /// The record_version of the vault credential THIS run was served (from
     /// `GetResult.record_version`); `None` off the vault path or when no token was

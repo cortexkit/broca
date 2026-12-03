@@ -39,8 +39,9 @@ use super::{ClassifierProvider, ProviderReply};
 /// replaces it, as it does for a chat provider.
 pub const DEFAULT_BASE_URL: &str = "https://api.cloudflare.com/client/v4";
 
+use broca_provider::workers_ai::is_account_id;
 /// The catalog provider id, which is also the key of its base-URL override.
-pub const PROVIDER_ID: &str = "cloudflare-workers-ai";
+pub use broca_provider::workers_ai::PROVIDER_ID;
 
 /// The credential Workers AI calls present. The vault returns the account id with the token.
 pub const CREDENTIAL_ID: &str = "apikey:cloudflare-workers-ai";
@@ -107,16 +108,6 @@ impl WorkersAi {
             .extend(self.model_path.split('/'));
         Ok(url)
     }
-}
-
-/// A Cloudflare account id is 32 hex digits; anything outside letters, digits, `-` and `_`
-/// could change the URL's path, so it is refused rather than escaped.
-fn is_account_id(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 128
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
 /// The parts of the Cloudflare API envelope this client reads. `result` is kept as its exact

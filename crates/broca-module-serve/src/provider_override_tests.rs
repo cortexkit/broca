@@ -323,19 +323,24 @@ fn assert_resume_replays_the_admitted_cache_policy(
 // The live catalog is process-global. Each catalog-replacement proof runs in its own test
 // process so parallel tests cannot replace its two snapshots between resolution calls.
 fn run_catalog_drift_child(test_name: &str) -> bool {
+    run_catalog_drift_child_with(test_name, |_| {})
+}
+
+fn run_catalog_drift_child_with(test_name: &str, configure: impl FnOnce(&mut std::process::Command)) -> bool {
     const CHILD: &str = "BROCA_TEST_CATALOG_DRIFT_CHILD";
     if std::env::var_os(CHILD).is_some() {
         return true;
     }
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
         .args([
             "--exact",
             &format!("executor::tests::{test_name}"),
             "--nocapture",
         ])
-        .env(CHILD, "1")
-        .output()
-        .unwrap();
+        .env(CHILD, "1");
+    configure(&mut command);
+    let output = command.output().unwrap();
     assert!(
         output.status.success(),
         "{}\n{}",

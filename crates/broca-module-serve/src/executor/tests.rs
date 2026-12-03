@@ -33,6 +33,7 @@ impl Drop for TestCatalog {
 }
 include!("../provider_override_tests.rs");
 include!("../recorded_resume_tests.rs");
+include!("../workers_ai_chat_tests.rs");
 include!("../store_run_tests.rs");
 include!("../store_cache_evidence_tests.rs");
 include!("../store_run_cancel_tests.rs");

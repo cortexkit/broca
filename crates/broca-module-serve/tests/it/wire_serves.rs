@@ -89,6 +89,13 @@ fn catalog(cache: &CatalogCache, version: i64, extra_provider: bool) {
                 ),
             ),
         ),
+        (
+            "cloudflare-workers-ai/gateway-templated".into(),
+            row(
+                "@ai-sdk/openai-compatible",
+                Some("https://gateway.ai.cloudflare.com/v1/accounts/${CLOUDFLARE_ACCOUNT_ID}/${GATEWAY_ID}"),
+            ),
+        ),
         ("openai/gpt-fixture".into(), openai()),
         ("google/gemini-fixture".into(), gemini()),
         ("google/antigravity-fixture".into(), antigravity),
@@ -348,6 +355,7 @@ async fn role_describe_serves_tracks_complete_catalog_and_gateway_snapshots() {
             "anthropic",
             "anthropic-gw-acme",
             "anthropic-platform",
+            "cloudflare-workers-ai",
             "google",
             "meta",
             "mixed",
@@ -377,12 +385,14 @@ async fn role_describe_serves_tracks_complete_catalog_and_gateway_snapshots() {
         "the gateway supplies its own URL"
     );
     assert_eq!(entries[2].except.as_deref().unwrap(), ["templated"]);
-    assert_eq!(entries[3].except.as_deref().unwrap(), ["no-endpoint"]);
+    assert_eq!(entries[3].models, ServesModels::All);
+    assert_eq!(entries[3].except.as_deref().unwrap(), ["gateway-templated"]);
+    assert_eq!(entries[4].except.as_deref().unwrap(), ["no-endpoint"]);
     assert_eq!(
-        entries[5].except.as_deref().unwrap(),
+        entries[6].except.as_deref().unwrap(),
         ["templated", "unsupported"]
     );
-    assert_eq!(entries[8].except.as_deref().unwrap(), ["hosted-free"]);
+    assert_eq!(entries[9].except.as_deref().unwrap(), ["hosted-free"]);
     check_serves_golden(&wire);
     save_samples(&hello.body, &default, &wire);
 
