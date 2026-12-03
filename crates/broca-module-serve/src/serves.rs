@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 use crate::account_routing::is_readable_gateway;
 use crate::auth_routing::{catalog_provider, CatalogProvider};
-use crate::manifest::{BROCA_HARNESS, BROCA_HARNESSES, BROCA_UNCAPPED_HARNESS};
+use crate::manifest::{BROCA_HARNESS, BROCA_HARNESSES};
 
 pub(crate) async fn describe(
     handler: &impl broca_module::serve::ServeHandler,
@@ -78,18 +78,12 @@ fn snapshot(
     listing: Option<&ScopedList>,
 ) -> Serves {
     let mut harnesses = BTreeMap::new();
-    if let Some(catalog) = catalog {
-        harnesses.insert(
-            BROCA_UNCAPPED_HARNESS.to_owned(),
-            vec![ServesEntry::new("openai", ServesModels::All)],
-        );
-        if gateways_ready {
-            match capped_list(catalog, listing) {
-                Ok(entries) => {
-                    harnesses.insert(BROCA_HARNESS.to_owned(), entries);
-                }
-                Err(error) => tracing::warn!(%error, "broca serves list is not representable"),
+    if let Some(catalog) = catalog.filter(|_| gateways_ready) {
+        match served_list(catalog, listing) {
+            Ok(entries) => {
+                harnesses.insert(BROCA_HARNESS.to_owned(), entries);
             }
+            Err(error) => tracing::warn!(%error, "broca serves list is not representable"),
         }
     }
     let canonical = serde_jcs::to_vec(&harnesses).expect("serves contains only strings and lists");
@@ -104,7 +98,7 @@ struct Models<'a> {
 
 type CatalogModels<'a> = BTreeMap<&'a str, Models<'a>>;
 
-fn capped_list(
+fn served_list(
     catalog: &CatalogSnapshot,
     listing: Option<&ScopedList>,
 ) -> Result<Vec<ServesEntry>, String> {
@@ -131,12 +125,14 @@ fn capped_list(
         // OpenCode's free models run through Thalamus (Third-Party Harnesses), not broca. On
         // OpenCode Go they share the provider with its paid plan, so they go on its except list.
         let served = !free_opencode_go(catalog, provider, model);
-        record(
-            &mut models,
-            provider,
-            model,
-            served && (direct_route || login_route),
-        );
+        // `openai` means a ChatGPT login. Its auth method selects the renderer and endpoint;
+        // admission needs an exact chat model in the catalog, not the platform's wire facts.
+        let account_route = if provider == "openai" {
+            present_chat
+        } else {
+            direct_route || login_route
+        };
+        record(&mut models, provider, model, served && account_route);
         record(&mut api_key_models, provider, model, served && direct_route);
         // A gateway replaces the catalog URL, so only the underlying renderer needs a route.
         record(
@@ -177,6 +173,10 @@ fn capped_list(
             .flat_map(|row| row.provider_ids.iter().map(String::as_str))
             .collect();
         for provider in gateways {
+            // The `openai` account provider describes ChatGPT, even if a gateway uses that id.
+            if provider == "openai" {
+                continue;
+            }
             let served = match catalog_provider(listing, provider, |id| catalog.serves_provider(id))
             {
                 CatalogProvider::Own => provider,
@@ -232,10 +232,9 @@ fn add_entry<'a>(
     provider: &'a str,
     models: &Models<'_>,
 ) -> Result<(), String> {
-    // ChatGPT logins are listed only under the uncapped harness (`BROCA_UNCAPPED_HARNESS`, built
-    // in `snapshot` above). OpenCode Zen (`opencode`) runs through Thalamus (Third-Party
-    // Harnesses), not broca. OpenCode Go's paid models are served here.
-    if matches!(provider, "openai" | "opencode") || models.admitted.is_empty() {
+    // OpenCode Zen (`opencode`) runs through Thalamus (Third-Party Harnesses), not broca.
+    // OpenCode Go's paid models are served here.
+    if provider == "opencode" || models.admitted.is_empty() {
         return Ok(());
     }
     // The contract only carries provider ids that start with a lowercase letter, and the

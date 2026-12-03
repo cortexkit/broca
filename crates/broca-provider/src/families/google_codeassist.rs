@@ -339,21 +339,20 @@ fn normalize_antigravity_arch(arch: &str) -> &str {
     }
 }
 
-/// Apply Antigravity's model-resolver defaults after the shared Gemini request is built.
-/// An explicit cap is bounded by both admission's model maximum and the tier ceiling;
-/// omission retains the tier default. All three inputs are frozen for resume.
+pub(super) const CATALOG_BOUNDED_DEFAULT_RENDERER_VERSION: u32 = 11;
+
+/// Apply Antigravity's tier ceiling after the shared Gemini request is built. Current
+/// requests also respect the frozen cap, whether it came from the caller or admission.
 fn apply_antigravity_generation_defaults(body: &mut Value, frozen: &FrozenRenderConfig) {
     if let Some(tier_ceiling) = antigravity_max_output_tokens(&frozen.wire_model_id) {
         let max_output_tokens = frozen
             .caller_max_output_tokens
-            .map_or(tier_ceiling, |explicit| {
-                let capped = explicit.min(tier_ceiling);
-                if frozen.renderer_version >= 7 {
-                    capped.min(frozen.max_output_tokens)
-                } else {
-                    capped
-                }
-            });
+            .map_or(tier_ceiling, |explicit| explicit.min(tier_ceiling));
+        let max_output_tokens = if tier_renders_frozen_output_cap(frozen) {
+            max_output_tokens.min(frozen.max_output_tokens)
+        } else {
+            max_output_tokens
+        };
         body["generationConfig"]["maxOutputTokens"] = json!(max_output_tokens);
     }
     if let Some(tier) = antigravity_tier(&frozen.wire_model_id) {
@@ -366,18 +365,21 @@ fn apply_antigravity_generation_defaults(body: &mut Value, frozen: &FrozenRender
     }
 }
 
-/// Whether the request body's `maxOutputTokens` is `frozen.max_output_tokens` (or bounded by
-/// it), so a step that lowers that value lowers the cap sent. An Antigravity tier model without
-/// a caller cap renders its tier ceiling instead, and before renderer version 7 a caller cap is
-/// bounded only by the tier ceiling. Its one caller, `FrozenRenderConfig::output_limits`, exists
-/// only in builds with broca-core linked, so this does too.
-#[cfg(any(feature = "live", test))]
-pub(crate) fn renders_frozen_output_cap(frozen: &FrozenRenderConfig) -> bool {
-    antigravity_max_output_tokens(&frozen.wire_model_id).is_none()
+fn tier_renders_frozen_output_cap(frozen: &FrozenRenderConfig) -> bool {
+    frozen.renderer_version >= CATALOG_BOUNDED_DEFAULT_RENDERER_VERSION
         || (frozen.caller_max_output_tokens.is_some() && frozen.renderer_version >= 7)
 }
 
-fn antigravity_max_output_tokens(wire_model_id: &str) -> Option<u32> {
+/// Whether lowering the frozen cap can lower the cap on the wire. Earlier tier renderers
+/// use the tier ceiling for a default cap, and before v7 only the ceiling bounds an explicit cap.
+/// The caller, `FrozenRenderConfig::output_limits`, is available only with broca-core linked.
+#[cfg(any(feature = "live", test))]
+pub(crate) fn renders_frozen_output_cap(frozen: &FrozenRenderConfig) -> bool {
+    antigravity_max_output_tokens(&frozen.wire_model_id).is_none()
+        || tier_renders_frozen_output_cap(frozen)
+}
+
+pub(super) fn antigravity_max_output_tokens(wire_model_id: &str) -> Option<u32> {
     match wire_model_id {
         "gemini-3.5-flash-low"
         | "gemini-3.5-flash-extra-low"
@@ -762,14 +764,14 @@ mod tests {
     }
 
     #[test]
-    fn a_claude_model_freezes_v9_and_a_gemini_model_v10() {
+    fn code_assist_freezes_the_version_for_each_models_wire_shape() {
         assert_eq!(
             crate::families::google_codeassist_renderer_version("claude-sonnet-5-5-high"),
             9
         );
         assert_eq!(
             crate::families::google_codeassist_renderer_version("gemini-3.5-flash-low"),
-            10
+            11
         );
         assert_eq!(
             crate::families::google_codeassist_frozen_config("claude-opus-5-5-thinking")

@@ -256,11 +256,10 @@ diagnostic `routing_provider_ambiguous` and the same transient `routing_unavaila
 
 #### What broca advertises to routing
 
-Broca's HELLO `routing/v1` slot lists its harnesses and their capabilities, not request formats
-or login kinds. `role.describe {"serves": true}` returns the current provider and model lists by
-harness. `broca` supports output caps; `broca-uncapped` serves the ChatGPT login (`openai`) because
-that backend refuses output caps. OpenAI and Anthropic API keys use the vault's `openai-platform`
-and `anthropic-platform` account provider ids. OpenCode routes are not placed on broca.
+Broca's HELLO `routing/v1` slot declares one harness, `broca`, with `output_cap`.
+`role.describe {"serves": true}` returns its current provider and model lists, including ChatGPT
+logins (`openai`). OpenAI and Anthropic API keys use the vault's `openai-platform` and
+`anthropic-platform` account provider ids. OpenCode Zen routes are not placed on broca.
 
 Broca reads the loaded catalog and its own vault listing for this answer. If it cannot give a
 harness's complete list yet, it omits that harness rather than claiming it serves nothing.
@@ -1078,10 +1077,14 @@ absence is recorded; resume never re-applies current catalog facts. A joining se
 temperature is normalized using the run's frozen model and current catalog facts only to check
 compatibility with that recorded setting; no rendered setting changes. If the model row is
 unavailable, the join compares temperatures literally. An omitted temperature still inherits
-the run's setting without re-normalizing it. Explicit output caps on ordinary catalog routes
-are bounded by the catalog's model maximum. Newly admitted ChatGPT runs send the caller's
-`generation.max_output_tokens`, or 32,000 when omitted; this includes reasoning tokens.
-Older ChatGPT runs that froze a renderer without this field still omit it on resume.
+the run's setting without re-normalizing it. Broca bounds a requested output cap by the model's
+catalog maximum when known. When omitted, broca uses the catalog output maximum (up to 131,072)
+if it is positive and below any known context window. Otherwise it defaults to 32,000, reduced
+to fit below any known positive context window. Antigravity tiers also bound the cap by the
+tier ceiling. ChatGPT instead defaults to 32,000, still bounded by the model's output maximum.
+The ChatGPT backend counts reasoning toward `max_output_tokens` (measured 26 Nov and 3 Dec 2026).
+OpenAI routes refuse caps below 16; broca does not raise them. Older runs replay the original
+renderer behavior, including ChatGPT runs frozen before the renderer sent the cap.
 `tools: []` offers no tools; on a plan session
 any non-null `tools` on a later send is refused `invalid_params {field: "tools"}` before
 queueing, steering or interrupting, even if it repeats the frozen surface.

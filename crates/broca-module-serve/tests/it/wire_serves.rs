@@ -32,7 +32,7 @@ impl Vault {
                 account_id: None,
                 email: None,
                 org_name: None,
-                provider_ids: vec![provider.into()],
+                provider_ids: vec![provider.into(), "openai".into()],
                 auth_method: Some("gateway".into()),
             }],
             grants: 1,
@@ -93,7 +93,9 @@ fn catalog(cache: &CatalogCache, version: i64, extra_provider: bool) {
         ("google/gemini-fixture".into(), gemini()),
         ("google/antigravity-fixture".into(), antigravity),
         ("google/no-endpoint".into(), row("@ai-sdk/google", None)),
-        ("not-a-runner/clef".into(), batch),
+        ("not-a-runner/clef".into(), batch.clone()),
+        ("openai/decision-fixture".into(), batch),
+        ("openai/login-only-fixture".into(), row("other-sdk", None)),
         (
             "not-supported/no-family".into(),
             row("other-sdk", Some("https://other.example")),
@@ -168,7 +170,7 @@ fn serves(body: &[u8]) -> Serves {
     result
 }
 
-fn save_samples(hello: &[u8], describe: &[u8]) {
+fn save_samples(hello: &[u8], default: &[u8], with_serves: &[u8]) {
     let Some(dir) = std::env::var_os("BROCA_SERVES_SAMPLE_DIR") else {
         return;
     };
@@ -184,11 +186,16 @@ fn save_samples(hello: &[u8], describe: &[u8]) {
     }
     let hello: Hello<'_> = serde_json::from_slice(hello).unwrap();
     let slot = hello.manifest.role_declarations[cortexkit_role_routing::ROLE_DECLARATIONS_KEY];
-    let reply: Reply<'_> = serde_json::from_slice(describe).unwrap();
     let dir = std::path::PathBuf::from(dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("hello-routing-slot.json"), slot.get()).unwrap();
-    std::fs::write(dir.join("role-describe-serves.json"), reply.result.get()).unwrap();
+    for (name, body) in [
+        ("role-describe.json", default),
+        ("role-describe-serves.json", with_serves),
+    ] {
+        let reply: Reply<'_> = serde_json::from_slice(body).unwrap();
+        std::fs::write(dir.join(name), reply.result.get()).unwrap();
+    }
 }
 
 fn check_serves_golden(wire: &[u8]) {
@@ -210,6 +217,47 @@ fn check_serves_golden(wire: &[u8]) {
             include_str!("../golden/role_describe.serves.json").trim_end()
         );
     }
+}
+
+#[test]
+fn chatgpt_models_share_brocas_output_cap_harness() {
+    use cortexkit_role_routing::declarations::parse_consumer_declarations_serving;
+    use cortexkit_role_routing::placement::HarnessCapability;
+
+    let manifest = broca_module_serve::manifest::manifest("broca");
+    let slot = &manifest.role_declarations[cortexkit_role_routing::ROLE_DECLARATIONS_KEY];
+    let runner = parse_consumer_declarations_serving(
+        &Value::Object(slot.clone()),
+        &[cortexkit_role_routing::capabilities::SELECT_WORKLOAD],
+    )
+    .unwrap()
+    .runner
+    .unwrap();
+    let limits = runner.typed_harness_limits().unwrap().unwrap();
+    assert!(limits["broca"]
+        .capabilities
+        .as_ref()
+        .unwrap()
+        .contains(&HarnessCapability::OutputCap));
+
+    let cache = CatalogCache::empty();
+    catalog(&cache, 1, false);
+    let listing = ScopedList {
+        credentials: vec![],
+        grants: 0,
+        grant_tuples: vec![],
+        view: "fixture".into(),
+    };
+    let serves =
+        broca_module_serve::serves::snapshot_from_loaded(&cache.snapshot().unwrap(), &listing);
+    let chatgpt = serves
+        .list_for(Some("broca"))
+        .unwrap()
+        .iter()
+        .find(|entry| entry.provider == "openai")
+        .expect("the output-capable broca harness serves ChatGPT logins");
+    assert_eq!(chatgpt.models, ServesModels::All);
+    assert_eq!(chatgpt.except.as_deref().unwrap(), ["decision-fixture"]);
 }
 
 #[tokio::test]
@@ -282,17 +330,17 @@ async fn role_describe_serves_tracks_complete_catalog_and_gateway_snapshots() {
 
     catalog(&catalog_cache, 1, false);
     let no_vault = serves(&describe(&mut reader, &mut writer, opt_in(), 3).await);
-    assert!(no_vault.list_for(Some("broca")).is_none());
-    assert_eq!(
-        no_vault.list_for(Some("broca-uncapped")).unwrap()[0].provider,
-        "openai"
-    );
+    assert_eq!(no_vault.harnesses, Some(BTreeMap::new()));
     vault.set_gateway("anthropic-gw-acme");
-    let wire = describe(&mut reader, &mut writer, opt_in(), 4).await;
+    let default = describe(&mut reader, &mut writer, json!({}), 4).await;
+    let reply: Reply<'_> = serde_json::from_slice(&default).unwrap();
+    let default_result: Value = serde_json::from_str(reply.result.get()).unwrap();
+    assert!(default_result.get("serves").is_none());
+    let wire = describe(&mut reader, &mut writer, opt_in(), 5).await;
     let first = serves(&wire);
-    let capped = first.list_for(Some("broca")).unwrap();
+    let entries = first.list_for(Some("broca")).unwrap();
     assert_eq!(
-        capped
+        entries
             .iter()
             .map(|entry| entry.provider.as_str())
             .collect::<Vec<_>>(),
@@ -303,56 +351,56 @@ async fn role_describe_serves_tracks_complete_catalog_and_gateway_snapshots() {
             "google",
             "meta",
             "mixed",
+            "openai",
             "openai-platform",
             "opencode-go",
         ]
     );
-    let uncapped = first.list_for(Some("broca-uncapped")).unwrap();
-    assert_eq!(uncapped.len(), 1);
-    assert_eq!(uncapped[0].provider, "openai");
-    assert_eq!(uncapped[0].models, ServesModels::All);
-    let platform = capped
+    let platform = entries
         .iter()
         .find(|entry| entry.provider == "openai-platform")
-        .expect("routing can place OpenAI API keys on the capped harness");
+        .expect("routing can place OpenAI API keys on broca");
     assert_eq!(platform.models, ServesModels::All);
+    assert_eq!(
+        platform.except.as_deref().unwrap(),
+        ["decision-fixture", "login-only-fixture"]
+    );
     assert!(platform.includes(
         "gpt-fixture",
         &std::collections::BTreeSet::from(["gpt-fixture".into()])
     ));
-    assert!(!capped.iter().any(|entry| entry.provider == "openai"));
-    assert!(!capped.iter().any(|entry| entry.provider == "opencode"));
-    assert_eq!(capped[0].except.as_deref().unwrap(), ["templated"]);
-    assert_eq!(capped[1].models, ServesModels::All);
+    assert!(!entries.iter().any(|entry| entry.provider == "opencode"));
+    assert_eq!(entries[0].except.as_deref().unwrap(), ["templated"]);
+    assert_eq!(entries[1].models, ServesModels::All);
     assert!(
-        capped[1].except.is_none(),
+        entries[1].except.is_none(),
         "the gateway supplies its own URL"
     );
-    assert_eq!(capped[2].except.as_deref().unwrap(), ["templated"]);
-    assert_eq!(capped[3].except.as_deref().unwrap(), ["no-endpoint"]);
+    assert_eq!(entries[2].except.as_deref().unwrap(), ["templated"]);
+    assert_eq!(entries[3].except.as_deref().unwrap(), ["no-endpoint"]);
     assert_eq!(
-        capped[5].except.as_deref().unwrap(),
+        entries[5].except.as_deref().unwrap(),
         ["templated", "unsupported"]
     );
-    assert_eq!(capped[7].except.as_deref().unwrap(), ["hosted-free"]);
+    assert_eq!(entries[8].except.as_deref().unwrap(), ["hosted-free"]);
     check_serves_golden(&wire);
-    save_samples(&hello.body, &wire);
+    save_samples(&hello.body, &default, &wire);
 
     catalog(&catalog_cache, 2, false);
-    let same = serves(&describe(&mut reader, &mut writer, opt_in(), 5).await);
+    let same = serves(&describe(&mut reader, &mut writer, opt_in(), 6).await);
     assert_eq!(same, first, "only changes to the lists advance generation");
     catalog(&catalog_cache, 3, true);
-    let next = serves(&describe(&mut reader, &mut writer, opt_in(), 6).await);
+    let next = serves(&describe(&mut reader, &mut writer, opt_in(), 7).await);
     assert_ne!(next.generation, same.generation);
     assert_eq!(next.list_for(Some("broca")).unwrap()[0].provider, "added");
     vault.set_gateway("anthropic-gw-other");
-    let other = serves(&describe(&mut reader, &mut writer, opt_in(), 7).await);
+    let other = serves(&describe(&mut reader, &mut writer, opt_in(), 8).await);
     assert_ne!(other.generation, next.generation);
-    let capped = other.list_for(Some("broca")).unwrap();
-    assert!(capped
+    let entries = other.list_for(Some("broca")).unwrap();
+    assert!(entries
         .iter()
         .any(|entry| entry.provider == "anthropic-gw-other"));
-    assert!(!capped
+    assert!(!entries
         .iter()
         .any(|entry| entry.provider == "anthropic-gw-acme"));
 

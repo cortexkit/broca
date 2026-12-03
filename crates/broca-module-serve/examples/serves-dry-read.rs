@@ -119,10 +119,10 @@ mod tests {
         assert_eq!(
             std::str::from_utf8(&stdout).unwrap(),
             concat!(
-                r#"{"generation":"b3f646d18c33a941e7271a54d4ad0d6e92255b3d596841457ec54f24bd40b3d0","harnesses":{"broca":["#,
+                r#"{"generation":"80b42ec549ea0aca683c1efc0bf3c37422c5fd33a547a236551a3f001dbccd81","harnesses":{"broca":["#,
                 r#"{"provider":"anthropic","models":"all"},{"provider":"anthropic-gw-fixture","models":"all"},"#,
-                r#"{"provider":"anthropic-platform","models":"all"},{"provider":"openai-platform","models":"all"}],"#,
-                r#""broca-uncapped":[{"provider":"openai","models":"all"}]}}"#,
+                r#"{"provider":"anthropic-platform","models":"all"},{"provider":"openai","models":"all"},"#,
+                r#"{"provider":"openai-platform","models":"all"}]}}"#,
             )
         );
         std::fs::remove_dir_all(dir).unwrap();

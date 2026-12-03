@@ -497,8 +497,10 @@ pub fn earlier_renderer_versions(family: WireFamilyId) -> &'static [(u32, Earlie
             (7, Reproducible),
             // v9 changes a request only when its config was frozen at v9.
             (8, Reproducible),
-            // v10 marks unsigned steps only in requests whose config was frozen at v10.
+            // v10 leaves v9's unsigned steps unchanged.
             (9, Reproducible),
+            // v11 bounds the tier default only in newly frozen requests.
+            (10, Reproducible),
         ],
         WireFamilyId::OpenAiResponsesChatgpt => &[
             (
@@ -1060,17 +1062,21 @@ pub fn frozen_config_for_family(
 /// which Claude requires.
 /// v10: a request to a Gemini model gives a step of the current exchange whose calls carry no
 /// thought signature Google's documented placeholder on its first call, as Gemini v5 does.
-pub const GOOGLE_CODEASSIST_RENDERER_VERSION: u32 = 10;
+/// v11: a tier with a default output cap bounds it by the frozen model limit.
+pub const GOOGLE_CODEASSIST_RENDERER_VERSION: u32 =
+    google_codeassist::CATALOG_BOUNDED_DEFAULT_RENDERER_VERSION;
 
 /// The Code Assist render ABI version a config for `wire_model_id` freezes: the version that last
-/// changed that model's requests. v8 and v9 changed only a Claude model's requests and v10 only a
-/// Gemini model's, so a Claude model freezes v9 and any other model v10. Recording a version
+/// changed that model's requests. Claude models freeze v9; Gemini models freeze v10 unless
+/// they have a tier ceiling, in which case v11 bounds their default cap. Recording a version
 /// that didn't change a model's bytes would make a later rollback refuse to resume its runs.
 pub fn google_codeassist_renderer_version(wire_model_id: &str) -> u32 {
     if google_codeassist::is_claude_wire_model(wire_model_id) {
         9
-    } else {
+    } else if google_codeassist::antigravity_max_output_tokens(wire_model_id).is_some() {
         GOOGLE_CODEASSIST_RENDERER_VERSION
+    } else {
+        10
     }
 }
 
@@ -1087,7 +1093,7 @@ pub fn google_codeassist_frozen_config(wire_model_id: impl Into<String>) -> Froz
 /// version is independent so a Responses change doesn't silently move this family's resume
 /// domain.
 /// v2: added the codex-required `store:false` + the per-run `prompt_cache_key` to the body.
-/// v3: strip `max_output_tokens` — the codex backend rejects its presence outright.
+/// v3: strip `max_output_tokens` for the older codex backend.
 /// v4: the shared Responses body now renders `CallOptions.generation` temperature/top_p.
 /// v5: reasoning-enabled requests ask for encrypted reasoning and same-model continuations echo
 /// the captured reasoning item byte-verbatim. Old in-flight runs fail the renderer-version

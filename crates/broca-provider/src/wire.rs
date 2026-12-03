@@ -561,8 +561,8 @@ impl FrozenRenderConfig {
     /// it would change nothing:
     ///
     /// - ChatGPT configs frozen before renderer version 9 omit the cap;
-    /// - an Antigravity tier model renders its tier ceiling unless the caller set a cap and the
-    ///   renderer is version 7 or later;
+    /// - Antigravity tier configs use the frozen cap from v11, or from v7 if the caller set a cap;
+    ///   older defaults render the tier ceiling regardless of the frozen cap;
     /// - Bedrock before renderer version 3 renders the caller's cap without bounding it.
     ///
     /// Anthropic requires `max_tokens` above the thinking budget, so with thinking enabled the
@@ -1605,12 +1605,15 @@ mod output_cap_tests {
         );
         chatgpt.renderer_version = 8;
         assert_eq!(chatgpt.output_limits(), None);
-        // An Antigravity tier model without a caller cap renders its tier ceiling.
-        let tier = frozen_config_for_family(WireFamilyId::GoogleCodeAssist, "gemini-3-flash-agent");
+        // v11 respects the frozen cap even when the caller omits one. A v10 default
+        // renders the tier ceiling instead, so lowering its frozen cap has no effect.
+        let mut tier =
+            frozen_config_for_family(WireFamilyId::GoogleCodeAssist, "gemini-3-flash-agent");
+        assert_eq!(tier.output_limits().unwrap().max, tier.max_output_tokens);
+        tier.renderer_version = 10;
         assert_eq!(tier.output_limits(), None);
-        let mut capped = tier.clone();
-        capped.caller_max_output_tokens = Some(10_000);
-        assert!(capped.output_limits().is_some());
+        tier.caller_max_output_tokens = Some(10_000);
+        assert_eq!(tier.output_limits().unwrap().max, tier.max_output_tokens);
 
         let responses = frozen_config_for_family(WireFamilyId::OpenAiResponses, "m");
         let limits = responses.output_limits().unwrap();

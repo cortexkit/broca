@@ -400,8 +400,6 @@ pub fn broca_role_describe_with_writers(
     ]
     .map(String::from)
     .to_vec();
-    // ChatGPT rejects an output-cap field, so this runner cannot promise the
-    // max_output_tokens group across all of its model routes.
     let mut capabilities = [
         "transcript_reads",
         cortexkit_role_llm_runner::capabilities::SERVES,
@@ -451,6 +449,9 @@ pub fn broca_role_describe_with_writers(
         cortexkit_role_llm_runner::capabilities::STRUCTURED_OUTPUT,
         cortexkit_role_llm_runner::capabilities::SEND_STATUS,
         cortexkit_role_llm_runner::capabilities::MAX_STEPS,
+        // All routes honor the cap. ChatGPT counts reasoning toward it, as measured on
+        // 26 Nov and 3 Dec 2026. OpenAI routes refuse caps below 16 rather than raising them.
+        cortexkit_role_llm_runner::capabilities::MAX_OUTPUT_TOKENS,
         cortexkit_role_llm_runner::capabilities::TEMPERATURE,
         cortexkit_role_llm_runner::capabilities::NO_TOOLS,
         RUN_TOOL_CALLS_GROUP,
@@ -1391,15 +1392,12 @@ mod pinned_reply_bytes {
         for group in [
             capabilities::SEND_STATUS,
             capabilities::MAX_STEPS,
+            capabilities::MAX_OUTPUT_TOKENS,
             capabilities::TEMPERATURE,
             capabilities::NO_TOOLS,
         ] {
             assert!(role.declares(group), "{group}");
         }
-        assert!(
-            !role.declares(capabilities::MAX_OUTPUT_TOKENS),
-            "ChatGPT cannot enforce an output cap"
-        );
     }
 
     #[test]
@@ -1594,7 +1592,7 @@ mod pinned_reply_bytes {
         assert_golden(
             broca_role_describe("0.0.0-reader-golden"),
             "role_describe_reader.json",
-            "c5cea0557a360939d311dc110975c5f23870495280bff9c906e694a42a65444f",
+            "899bd10804928177ad07ef47100abe92016d73132943e7663b56990c12c5c5ae",
         );
     }
 
@@ -1794,7 +1792,7 @@ mod pinned_reply_bytes {
     const SEND_REPLY_PENDING_SHA256: &str =
         "64757351eb175035f70b80cb349f0ecc17f83549bd912d17a739a5351f628772";
     const ROLE_DESCRIBE_SHA256: &str =
-        "7239376e6a2555e019c19662fd05bcd7aff1b471c4354cc73cca9eef5f3559a7";
+        "73241a397a04cbd95950450b1f58b200e114b33eaf9db574cf226ccfb6edf0d8";
     const RUN_TOOL_CALLS_PAGE_SHA256: &str =
         "6978763bd48c30edffbf61a4b4a0966d7efdfc146b94023f4a36cca4bda0881d";
     const DELIVERED_STEP_SHA256: &str =

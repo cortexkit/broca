@@ -1029,11 +1029,9 @@ fn resolve_provider_inner(
     let max_tokens_override = episode_render.max_output_tokens;
     let max_tokens_for = |family, output_limit: Option<u64>, context_limit: Option<u64>| {
         max_tokens_override.unwrap_or_else(|| {
-            if family == WireFamilyId::OpenAiResponsesChatgpt {
-                return caller_max_tokens
-                    .unwrap_or(broca_provider::families::CHATGPT_DEFAULT_MAX_OUTPUT_TOKENS);
-            }
-            caller_max_tokens.map_or_else(
+            let chatgpt_default = (family == WireFamilyId::OpenAiResponsesChatgpt)
+                .then_some(broca_provider::families::CHATGPT_DEFAULT_MAX_OUTPUT_TOKENS);
+            caller_max_tokens.or(chatgpt_default).map_or_else(
                 || default_max_output_tokens(output_limit, context_limit),
                 |requested| {
                     output_limit
@@ -1237,8 +1235,8 @@ fn resolve_provider_inner(
         frozen.preserved_reasoning =
             catalog.preserved_reasoning(provider_id, catalog_model_id, family);
         frozen.repetition_after_input = true;
-        // Except on ChatGPT, use the catalog limit even with an endpoint override. An unlisted
-        // tier alias gets the fallback rather than a guess about its base model's capacity.
+        // Use the catalog limit even with an endpoint override. An unlisted tier alias gets
+        // the fallback rather than a guess about its base model's capacity.
         frozen.max_output_tokens = max_tokens_for(
             family,
             catalog.output_limit(provider_id, catalog_model_id),
@@ -3071,6 +3069,48 @@ mod tests {
         cache.install_parsed_for_test(catalog, 0, crate::CatalogSource::Fusiform);
         crate::install_global_catalog_cache(cache);
         body()
+    }
+
+    #[test]
+    fn chatgpt_output_caps_are_bounded_by_the_catalog_maximum() {
+        let catalog = crate::Catalog::from_json_str(
+            r#"{"openai":{"id":"openai","npm":"@ai-sdk/openai","models":{
+                "small":{"id":"small","limit":{"context":65536,"output":8192}},
+                "large":{"id":"large","limit":{"context":131072,"output":65536}}
+            }}}"#,
+            "{}",
+        )
+        .unwrap();
+        with_test_catalog(&catalog, || {
+            for (model, caller, expected) in [
+                ("openai/small", Some(10_000), 8192),
+                ("openai/small", Some(15), 15),
+                ("openai/small", None, 8192),
+                ("openai/large", None, 32_000),
+            ] {
+                let resolved = resolve_chatgpt_pause_provider_with_client(
+                    model,
+                    caller,
+                    None,
+                    &ResolveOptions {
+                        auth_method: Some(AuthMethod::Chatgpt),
+                        family_override: Some(WireFamilyId::OpenAiResponsesChatgpt),
+                        ..ResolveOptions::default()
+                    },
+                    broca_provider::build_provider_http_client(),
+                )
+                .unwrap();
+                assert_eq!(
+                    resolved.provider.render_config_blob()["max_output_tokens"],
+                    expected,
+                    "{model} with caller cap {caller:?}"
+                );
+                let body: serde_json::Value =
+                    serde_json::from_slice(&resolved.provider.render_request(&moved_run_options()))
+                        .unwrap();
+                assert_eq!(body["max_output_tokens"], expected);
+            }
+        });
     }
 
     /// Resolve one Anthropic episode of `model` and return its frozen config and step-one body.

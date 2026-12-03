@@ -2623,7 +2623,7 @@ async fn hello_bind_send_status_roundtrip() {
         .runner
         .expect("HELLO declares broca as a runner");
     assert!(runner.follows_account_choice);
-    assert_eq!(runner.harnesses.unwrap(), ["broca", "broca-uncapped"]);
+    assert_eq!(runner.harnesses.unwrap(), ["broca"]);
     assert_eq!(declarations.consumers[0].name, "broca.complete");
     assert_eq!(
         declarations.consumers[0].defaults.workload.as_deref(),

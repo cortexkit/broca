@@ -12,10 +12,8 @@ use broca_protocol::{
     request::{CallOptions, Tool, ToolChoice},
     StepContext, ToolCallId,
 };
-use broca_provider::families::{
-    google_codeassist_frozen_config, GoogleCodeAssist, GOOGLE_CODEASSIST_RENDERER_VERSION,
-};
-use broca_provider::wire::WireFamily;
+use broca_provider::families::{google_codeassist_frozen_config, GoogleCodeAssist};
+use broca_provider::wire::{FrozenRenderConfig, WireFamily};
 use serde_json::{json, Value};
 
 pub(crate) fn fixed_request() -> CallOptions {
@@ -241,7 +239,7 @@ fn google_codeassist_render_matches_golden() {
         rendered.as_bytes(),
         GOLDEN.as_bytes(),
         GOLDEN_VERSION,
-        GOOGLE_CODEASSIST_RENDERER_VERSION,
+        frozen.renderer_version,
         "Google Code Assist",
     ) {
         return;
@@ -251,7 +249,7 @@ fn google_codeassist_render_matches_golden() {
         rendered.as_bytes(),
         GOLDEN.as_bytes(),
         GOLDEN_VERSION,
-        GOOGLE_CODEASSIST_RENDERER_VERSION,
+        frozen.renderer_version,
         "Google Code Assist",
     );
 }
@@ -306,6 +304,7 @@ fn google_codeassist_inherits_object_wrapping_for_array_json_tool_results() {
 fn gemini_3_5_flash_tier_uses_its_budget_and_output_limit() {
     let mut frozen = google_codeassist_frozen_config("gemini-3.5-flash-low");
     frozen.project_id = Some("encouraging-env-qwp21".into());
+    frozen.max_output_tokens = 100_000;
     assert_eq!(frozen.caller_max_output_tokens, None);
 
     let bytes = GoogleCodeAssist.render(&frozen, &fixed_request());
@@ -319,6 +318,53 @@ fn gemini_3_5_flash_tier_uses_its_budget_and_output_limit() {
     assert!(
         generation["thinkingConfig"].get("thinkingLevel").is_none(),
         "Gemini 3.5 Flash tiers use numeric budgets, not thinking levels"
+    );
+}
+
+#[test]
+fn antigravity_default_cap_keeps_the_catalog_bound_without_changing_v10_bytes() {
+    let mut frozen = google_codeassist_frozen_config("gemini-3.5-flash-low");
+    frozen.project_id = Some("test-project".into());
+    frozen.max_output_tokens = 2048;
+    frozen.codeassist_identity = Some(broca_provider::wire::CodeAssistIdentity {
+        session_id: "-123456789".into(),
+        agent_id: "11111111-1111-4111-8111-111111111111".into(),
+        trajectory_id: "22222222-2222-4222-8222-222222222222".into(),
+        step_offset: 1,
+        admitted_at_ms: 1_700_000_000_000,
+    });
+    let mut request = CallOptions::new(vec![Message::new(
+        Role::User,
+        vec![ContentBlock::Text { text: "hi".into() }],
+    )]);
+    request.step_context = Some(StepContext {
+        session_address: None,
+        credential_id: None,
+        account_ref: None,
+        run_id: "run-1".into(),
+        step_index: 1,
+        max_output_tokens: None,
+    });
+    // Pin the body only; client headers vary by host and the broca build.
+    let v11 = concat!(
+        r#"{"model":"gemini-3.5-flash-low","project":"test-project","request":{"contents":[{"parts":[{"text":"hi"}],"role":"user"}],"#,
+        r#""generationConfig":{"maxOutputTokens":2048,"thinkingConfig":{"includeThoughts":true,"thinkingBudget":4000}},"#,
+        r#""labels":{"last_step_index":"1","trajectory_id":"22222222-2222-4222-8222-222222222222","used_claude":"false","used_claude_conservative":"false"},"sessionId":"-123456789"},"#,
+        r#""requestId":"agent/11111111-1111-4111-8111-111111111111/1700000000000/22222222-2222-4222-8222-222222222222/2","requestType":"agent","userAgent":"antigravity"}"#,
+    );
+    let render = |frozen: &FrozenRenderConfig| {
+        String::from_utf8(render_golden_support::render_without_bundle(
+            &GoogleCodeAssist,
+            frozen,
+            &request,
+        ))
+        .unwrap()
+    };
+    assert_eq!(render(&frozen), v11);
+    frozen.renderer_version = 10;
+    assert_eq!(
+        render(&frozen),
+        v11.replace(r#""maxOutputTokens":2048"#, r#""maxOutputTokens":65536"#)
     );
 }
 

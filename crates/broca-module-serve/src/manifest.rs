@@ -475,24 +475,14 @@ pub(crate) fn observability_surfaces() -> Vec<ObservabilitySurface> {
 }
 
 fn routing_declarations() -> ConsumerDeclarations {
-    // The ChatGPT backend refuses max_output_tokens, so its harness does not promise
-    // output_cap. Routing places it separately using the runner's current serves list.
-    let mut capped_capabilities = BROCA_HARNESS_CAPABILITIES.to_vec();
-    capped_capabilities.push(HarnessCapability::OutputCap);
     let mut runner = RunnerDeclaration::new();
     runner.follows_account_choice = true;
     runner = runner
         .with_harnesses(BROCA_HARNESSES.map(String::from).to_vec())
-        .with_harness_limits(BTreeMap::from([
-            (
-                BROCA_HARNESS.into(),
-                HarnessLimits::new().with_capabilities(capped_capabilities),
-            ),
-            (
-                BROCA_UNCAPPED_HARNESS.into(),
-                HarnessLimits::new().with_capabilities(BROCA_HARNESS_CAPABILITIES.to_vec()),
-            ),
-        ]));
+        .with_harness_limits(BTreeMap::from([(
+            BROCA_HARNESS.into(),
+            HarnessLimits::new().with_capabilities(BROCA_HARNESS_CAPABILITIES.to_vec()),
+        )]));
     runner
         .typed_harness_limits()
         .expect("broca declares harness limits")
@@ -509,24 +499,22 @@ fn routing_declarations() -> ConsumerDeclarations {
     declarations
 }
 
-/// The harness for every route that honors an output cap, which is every route but ChatGPT's.
+/// The routing harness for all models broca serves.
 pub(crate) const BROCA_HARNESS: &str = "broca";
 
-/// The harness for ChatGPT routes, whose backend refuses an output cap.
-pub(crate) const BROCA_UNCAPPED_HARNESS: &str = "broca-uncapped";
-
-/// The same programs are named by the routing declaration and the serves conformance check.
+/// The routing declaration and the serves conformance check use the same harness list.
 #[doc(hidden)]
-pub const BROCA_HARNESSES: [&str; 2] = [BROCA_HARNESS, BROCA_UNCAPPED_HARNESS];
+pub const BROCA_HARNESSES: [&str; 1] = [BROCA_HARNESS];
 
-/// What both of broca's harnesses can do, as routing places tasks by them (routing contract
-/// §16.2). Only [`BROCA_HARNESS`] adds `output_cap`.
-const BROCA_HARNESS_CAPABILITIES: [HarnessCapability; 5] = [
+/// What broca's one harness can do. Routing places a task only on a harness that declares
+/// every capability the task needs; `output_cap` means every route honors a caller's reply cap.
+const BROCA_HARNESS_CAPABILITIES: [HarnessCapability; 6] = [
     HarnessCapability::OneOff,
     HarnessCapability::ForkAnswer,
     HarnessCapability::SubmitTool,
     HarnessCapability::FinalText,
     HarnessCapability::Plans,
+    HarnessCapability::OutputCap,
 ];
 
 /// The manifest for a fully configured process: the resolved consumer routes shape `consumes`.
@@ -827,12 +815,11 @@ mod routing_tests {
 
     /// Placement comes from `role.describe`; the routing slot states only durable harness facts.
     #[test]
-    fn routing_slot_declares_the_broca_harnesses_and_only_supported_capabilities() {
+    fn routing_slot_declares_one_harness_and_only_supported_capabilities() {
         let expected = concat!(
             r#"{"consumers":[{"name":"broca.complete","workload":"quick"}],"runner":{"follows_account_choice":true,"harness_limits":{"#,
-            r#""broca":{"capabilities":["one_off","fork_answer","submit_tool","final_text","plans","output_cap"]},"#,
-            r#""broca-uncapped":{"capabilities":["one_off","fork_answer","submit_tool","final_text","plans"]}},"#,
-            r#""harnesses":["broca","broca-uncapped"]}}"#,
+            r#""broca":{"capabilities":["one_off","fork_answer","submit_tool","final_text","plans","output_cap"]}},"#,
+            r#""harnesses":["broca"]}}"#,
         );
         let slot = serialized_routing_slot();
         assert_eq!(
@@ -855,11 +842,6 @@ mod routing_tests {
             .expect("broca declares harness limits")
             .expect("the ungated producer validator accepts the harness facts");
         assert!(limits["broca"]
-            .capabilities
-            .as_ref()
-            .unwrap()
-            .contains(&HarnessCapability::OutputCap));
-        assert!(!limits["broca-uncapped"]
             .capabilities
             .as_ref()
             .unwrap()

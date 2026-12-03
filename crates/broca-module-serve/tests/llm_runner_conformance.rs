@@ -3801,6 +3801,7 @@ impl LlmRunnerSubject for BrocaSubject {
             Capability::StructuredOutput,
             Capability::SendStatus,
             Capability::MaxSteps,
+            Capability::MaxOutputTokens,
             Capability::Temperature,
             Capability::NoTools,
             Capability::RunStatus,
@@ -4750,8 +4751,7 @@ impl LlmRunnerSubject for BrocaSubject {
     async fn configure_runner_enforced_cap(&self, _session: &str) -> Result<bool, HarnessError> {
         // This fixture's ordinary provider is OpenAI Chat, which accepts the request's output
         // cap. It has no capless scripted route to select; dropping that cap would fake the
-        // runner-enforced path instead of exercising it. Broca also leaves max_output_tokens
-        // undeclared, so the kit marks this case inapplicable before asking for the fixture.
+        // runner-enforced path instead of exercising it.
         Ok(false)
     }
 
@@ -6407,21 +6407,6 @@ async fn ck_broca_passes_the_llm_runner_conformance_suite() {
     );
     check_routed_account_cases(&report.cases).unwrap();
     check_head_selection_cases(&report.cases, subject.service_tier_enabled).unwrap();
-    // Broca does not promise caller-selected output caps on every provider. Only that
-    // prerequisite is skipped; provider-limit finish normalization must still pass below.
-    assert_eq!(
-        report
-            .cases
-            .iter()
-            .find(|case| case.case == "finish_reason_output_cap")
-            .expect("finish_reason_output_cap")
-            .outcome,
-        CaseOutcome::Skipped {
-            missing: vec![Capability::MaxOutputTokens]
-        },
-        "{}",
-        report.render()
-    );
     for name in [
         "sender_succession_same_payload_receipt",
         "sender_succession_changed_payload_refused",
@@ -6484,6 +6469,7 @@ async fn ck_broca_passes_the_llm_runner_conformance_suite() {
         "display_own_run_records_model",
         "client_message_id_on_display_rows_never_in_read",
         "display_row_names_the_sender_never_in_read",
+        "finish_reason_output_cap",
         "finish_reason_provider_limit",
         "finish_reason_last_model_step",
         "output_refs_without_compaction_unknown_tag",
@@ -8118,14 +8104,14 @@ async fn conformance_subject_always_declares_attachments() {
 }
 
 #[tokio::test]
-async fn conformance_subject_declares_serves_and_both_harnesses() {
+async fn conformance_subject_declares_serves_and_one_harness() {
     let root = broca_test_support::scratch_root().join("subject-serves");
     let subject = BrocaSubject::new(&root).await;
     assert!(subject.capabilities().contains(&Capability::Serves));
-    assert_eq!(
-        subject.serves_harnesses().unwrap(),
-        ["broca", "broca-uncapped"]
-    );
+    assert!(subject
+        .capabilities()
+        .contains(&Capability::MaxOutputTokens));
+    assert_eq!(subject.serves_harnesses().unwrap(), ["broca"]);
 }
 
 #[test]
