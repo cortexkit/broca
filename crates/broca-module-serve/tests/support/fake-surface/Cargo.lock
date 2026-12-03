@@ -338,9 +338,9 @@ dependencies = [
 
 [[package]]
 name = "subc-transport"
-version = "0.18.6"
+version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "673ee3218a34ba162494042d81ccc007eb235ed14719b845d4557013489333fd"
+checksum = "c35412847aad65c607f695685532eb0c873ece379f18d397a16f12a230c54632"
 dependencies = [
  "getrandom",
  "hmac",
