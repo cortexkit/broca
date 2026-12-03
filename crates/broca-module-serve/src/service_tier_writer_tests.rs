@@ -1155,6 +1155,8 @@ async fn chatgpt_service_tier_admission_does_not_require_api_prices() {
     rig.close().await;
     vault.assert_healthy();
     drop(vault);
+    // The test's own handle keeps run-index.db open, and Windows refuses to delete an open file.
+    drop(export);
     std::fs::remove_dir_all(root).unwrap();
 }
 
