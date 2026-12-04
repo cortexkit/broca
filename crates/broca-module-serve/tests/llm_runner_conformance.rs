@@ -5101,6 +5101,14 @@ impl LlmRunnerSubject for BrocaSubject {
             "session.send_status" => Ok(None),
             // A run's admission report: its storage, fetches and scope, never message content.
             "run.admission" => Ok(None),
+            // A harness move's sealed list is served only before the session's first run, and
+            // only to the module its import named. An expired session holds no list, so the
+            // probe's page read must be refused like every other read.
+            broca_wire::head_import::OP_HARNESS_MOVE_LIST_PAGE => Ok(Some(vec![json!({
+                "list_id": "expired-session-list",
+                "offset": 0,
+                "limit": 1,
+            })])),
             _ => Err(HarnessError::new(format!(
                 "unclassified retention probe op: {method}"
             ))),
