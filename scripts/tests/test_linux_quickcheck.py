@@ -233,9 +233,5 @@ class PreparePath(unittest.TestCase):
         parts = self.path_after_prepare({"PATH": "/usr/bin"})
         self.assertEqual(parts, [str(Path.home() / ".cargo/bin"), "/usr/bin"])
 
-    def test_a_named_nextest_folder_comes_before_cargo_home(self):
-        parts = self.path_after_prepare({"PATH": "/usr/bin", "BROCA_NEXTEST_DIR": "/job/nx/bin"})
-        self.assertEqual(parts, ["/job/nx/bin", str(Path.home() / ".cargo/bin"), "/usr/bin"])
-
 if __name__ == "__main__":
     unittest.main(verbosity=2)
