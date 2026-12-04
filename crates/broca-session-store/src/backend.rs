@@ -1263,8 +1263,8 @@ fn read_head_at(path: &Path) -> Result<Option<(Vec<u8>, Version)>, BackendError>
     Ok(Some((bytes.split_off(VERSION_LEN), version)))
 }
 
-/// Makes a folder's entries durable. Windows has no folder sync; durability of renames there is
-/// unproven and is tested before the Windows backend is relied on.
+/// Makes a folder's entries durable on Unix and Windows NTFS, including the current directory
+/// when `path` is the empty parent of a single-component relative path.
 pub(crate) fn sync_dir(path: &Path) -> io::Result<()> {
     // The parent of a single-component relative path is the current directory.
     let path = if path.as_os_str().is_empty() {
@@ -1272,9 +1272,11 @@ pub(crate) fn sync_dir(path: &Path) -> io::Result<()> {
     } else {
         path
     };
-    crate::durable::sync_dir(path)?;
-    #[cfg(all(test, unix))]
-    tests::observe_dir_sync(path);
+    let _synced = crate::durable::sync_dir_with_outcome(path)?;
+    #[cfg(all(test, any(unix, windows)))]
+    if _synced {
+        tests::observe_dir_sync(path);
+    }
     Ok(())
 }
 

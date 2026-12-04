@@ -249,7 +249,7 @@ fn new_folders_are_created_with_their_parents() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod namespace_barriers {
     use super::*;
     use std::cell::RefCell;
@@ -518,5 +518,5 @@ mod namespace_barriers {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(super) use namespace_barriers::observe_dir_sync;

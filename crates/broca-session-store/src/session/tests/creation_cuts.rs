@@ -211,7 +211,7 @@ fn io(kind: &str, path: &str, state: AtCut) -> (String, AtCut) {
 }
 
 fn directory_io(path: &str, state: AtCut) -> (String, AtCut) {
-    let kind = if cfg!(unix) {
+    let kind = if cfg!(any(unix, windows)) {
         "directory sync"
     } else {
         "directory sync skipped"

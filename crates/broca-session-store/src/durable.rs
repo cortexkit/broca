@@ -48,21 +48,33 @@ pub fn sync_file(path: &Path) -> io::Result<()> {
     sync(&std::fs::OpenOptions::new().write(true).open(path)?)
 }
 
-/// Makes the entries of folder `path` (names created, renamed or removed in it) durable on Unix.
-/// This is a no-op on Windows, where the durability of directory entry changes is unproven.
+/// Makes the entries of folder `path` (names created, renamed or removed in it) durable on Unix
+/// and Windows NTFS.
 pub fn sync_dir(path: &Path) -> io::Result<()> {
+    sync_dir_with_outcome(path).map(drop)
+}
+
+pub(crate) fn sync_dir_with_outcome(path: &Path) -> io::Result<bool> {
     #[cfg(unix)]
-    sync_handle(&File::open(path)?)?;
-    #[cfg(not(unix))]
-    let _ = path;
+    let synced = {
+        sync_handle(&File::open(path)?)?;
+        true
+    };
+    #[cfg(windows)]
+    let synced = broca_owner_only::flush_directory(path)?;
+    #[cfg(not(any(unix, windows)))]
+    let synced = {
+        let _ = path;
+        false
+    };
     #[cfg(test)]
     crate::session::after_creation_path_io(
-        if cfg!(unix) {
+        if synced {
             "directory sync"
         } else {
             "directory sync skipped"
         },
         path,
     );
-    Ok(())
+    Ok(synced)
 }

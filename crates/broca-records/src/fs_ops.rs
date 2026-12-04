@@ -211,7 +211,11 @@ impl FsOps for RealFs {
         {
             std::fs::File::open(path)?.sync_all()
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            broca_owner_only::flush_directory(path).map(drop)
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = path;
             Ok(())

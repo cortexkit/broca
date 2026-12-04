@@ -1,7 +1,6 @@
 use std::{io, path::Path};
 
-/// Directory handles are syncable on Unix. On other platforms this function
-/// deliberately performs no directory I/O rather than trying to open a directory.
+/// Syncs directory entries with the native backend (Unix or Windows NTFS).
 pub fn sync_dir(path: &Path) -> io::Result<()> {
     let path = if path.as_os_str().is_empty() {
         Path::new(".")

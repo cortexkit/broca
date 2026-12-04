@@ -1,4 +1,4 @@
-//! Creation-time permissions for files containing prompts, credentials or durable state.
+//! Creation-time permissions and native filesystem operations for broca's private state.
 #![deny(unsafe_code)]
 
 use std::{fs::File, io, path::Path};
@@ -6,6 +6,9 @@ use std::{fs::File, io, path::Path};
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod windows;
+
+#[cfg(windows)]
+pub use windows::flush_directory;
 
 #[cfg(all(windows, any(test, feature = "test-support")))]
 pub mod test_support;

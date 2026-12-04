@@ -135,7 +135,7 @@ fn set_aside(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Make the new directory entry durable where the platform allows syncing a directory.
+/// Try to make the new entry durable on Unix or Windows NTFS. The cache is best-effort.
 fn sync_parent(path: &Path) {
     #[cfg(unix)]
     if let Some(parent) = path.parent() {
@@ -143,7 +143,11 @@ fn sync_parent(path: &Path) {
             let _ = directory.sync_all();
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    if let Some(parent) = path.parent() {
+        let _ = broca_owner_only::flush_directory(parent);
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = path;
 }
 

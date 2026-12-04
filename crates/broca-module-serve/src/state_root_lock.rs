@@ -155,13 +155,15 @@ fn create_root_if_missing(root: &Path) -> Result<(), StateRootLockError> {
 }
 
 fn sync_dir(dir: &Path) -> io::Result<()> {
-    // Directory handles can be synced on Unix only, the same choice the state-format marker
-    // and the session-log directory sync make.
     #[cfg(unix)]
     {
         File::open(dir)?.sync_all()
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        broca_owner_only::flush_directory(dir).map(drop)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = dir;
         Ok(())

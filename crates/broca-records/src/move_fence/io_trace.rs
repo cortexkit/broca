@@ -30,11 +30,16 @@ impl<'a> SyncFile<'a> {
         observe(self.event.clone())
     }
 }
-/// Only Unix syncs directories (see `move_fence::sync_dir`), so only Unix records the event.
-#[cfg(unix)]
+/// Report a successful barrier only when the platform actually synced the directory.
+#[cfg(any(unix, windows))]
 pub(crate) fn sync_dir(path: &std::path::Path) -> io::Result<()> {
     observe(Event::BeforeDirectorySync(path.to_owned()))?;
+    #[cfg(unix)]
     crate::fs_ops::sync_dir(path)?;
+    #[cfg(windows)]
+    if !broca_owner_only::flush_directory(path)? {
+        return Ok(());
+    }
     observe(Event::DirectorySync(path.to_owned()))
 }
 type Hook = Box<dyn FnMut(Event) -> io::Result<()>>;

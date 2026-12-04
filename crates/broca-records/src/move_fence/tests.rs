@@ -43,7 +43,7 @@ fn owner(cut: &str) -> Freeze {
 }
 
 #[test]
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn existing_directory_retry_pays_every_parent_barrier_within_state_root() {
     use super::io_trace::{self, Event};
     use std::{cell::RefCell, rc::Rc};

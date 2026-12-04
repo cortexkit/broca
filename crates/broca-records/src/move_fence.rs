@@ -85,9 +85,8 @@ impl std::fmt::Display for MoveRefusal {
 }
 impl std::error::Error for MoveRefusal {}
 
-/// Makes a rename, create or unlink inside `path` durable. On unix that takes an fsync of the
-/// directory itself, and a failure must propagate.
-#[cfg(unix)]
+/// Makes a rename, create or unlink inside `path` durable on Unix and Windows NTFS.
+#[cfg(any(unix, windows))]
 pub fn sync_dir(path: &Path) -> io::Result<()> {
     #[cfg(any(test, feature = "test-io-trace"))]
     {
@@ -99,10 +98,7 @@ pub fn sync_dir(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Non-Unix builds currently perform no directory sync. `File::open` cannot open
-/// Windows directories this way; this helper makes no Windows directory-durability
-/// guarantee and emits no successful directory-sync observation there.
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub fn sync_dir(_path: &Path) -> io::Result<()> {
     Ok(())
 }
@@ -117,7 +113,7 @@ fn sync_file(file: &fs::File) -> io::Result<()> {
 /// state root. Existing directories may be remnants of an interrupted creation;
 /// their existence does not prove that their parent entries were synced.
 /// The state root must already exist. No directory above it is created or synced.
-/// Directory barriers are implemented only on Unix; see `sync_dir`.
+/// Directory barriers are implemented on Unix and Windows NTFS; see `sync_dir`.
 pub fn durable_dir(state_root: &Path, path: &Path) -> io::Result<()> {
     let root = fs::canonicalize(state_root).map_err(|error| {
         io::Error::new(

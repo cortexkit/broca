@@ -36,6 +36,9 @@ use windows_sys::Win32::{
     System::Threading::{GetCurrentProcess, OpenProcessToken},
 };
 
+mod directory_flush;
+pub use directory_flush::flush_directory;
+
 // Win32's simple access-allowed ACE header type (winnt.h).
 const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
 
