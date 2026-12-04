@@ -213,9 +213,9 @@ fn local_backend_temporary_files_are_owner_only_before_rename() {
         // A directory at the destination makes rename fail, leaving the temporary file intact.
         std::fs::create_dir_all(dir.join(name)).unwrap();
         let result = if is_head {
-            super::write_head_file(&dir, temp, name, 1, b"private")
+            super::write_head_file(&addr(), &dir, temp, name, 1, b"private")
         } else {
-            super::write_file(&dir, temp, name, &[b"private"])
+            super::write_file(&dir, temp, name, &[b"private"], None)
         };
         assert!(result.is_err(), "rename onto a directory must fail");
         let path = dir.join(temp);
@@ -230,18 +230,21 @@ fn local_backend_temporary_files_are_owner_only_before_rename() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
-/// Folders are created whole, and asking again for one that exists changes nothing.
+/// Folders are created whole, and a retry keeps the same directory tree.
 #[test]
 fn new_folders_are_created_with_their_parents() {
     let root = broca_test_support::scratch_root()
         .join(format!("create-dir-durably-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
+    let backend = LocalBackend::new(&root);
     let dir = root.join("heads/addr/v");
-    super::create_dir_durably(&dir).unwrap();
+    backend.create_dir_durably(&dir).unwrap();
     assert!(dir.is_dir());
-    super::create_dir_durably(&dir).unwrap();
-    super::create_dir_durably(&root.join("heads/other")).unwrap();
+    backend.create_dir_durably(&dir).unwrap();
+    backend
+        .create_dir_durably(&root.join("heads/other"))
+        .unwrap();
     assert!(root.join("heads/other").is_dir());
     std::fs::remove_dir_all(&root).unwrap();
 }
@@ -254,7 +257,7 @@ mod namespace_barriers {
 
     struct DirectorySyncs {
         entry: PathBuf,
-        // Whether the watched entry exists when each directory barrier starts.
+        // Whether the watched entry exists when each directory barrier completes.
         calls: Vec<(PathBuf, bool)>,
     }
 
@@ -289,7 +292,8 @@ mod namespace_barriers {
             block_on(backend.put_setup("plain/aa", b"part")).unwrap();
         });
         std::fs::remove_dir_all(&root).unwrap();
-        assert_eq!(calls, [(root, false), (setup, true)]);
+        let parent = root.parent().unwrap().to_owned();
+        assert_eq!(calls, [(root, false), (parent, false), (setup, true)]);
     }
 
     #[test]
@@ -305,11 +309,177 @@ mod namespace_barriers {
         crate::durable::sync_file(&temporary).unwrap();
         std::fs::rename(&temporary, &entry).unwrap();
         let backend = LocalBackend::new(&root);
-        let calls = trace_dir_syncs(entry, || {
+        let calls = trace_dir_syncs(entry.clone(), || {
+            block_on(backend.put_setup("aa", b"part")).unwrap();
+        });
+        let repeat = trace_dir_syncs(entry, || {
             block_on(backend.put_setup("aa", b"part")).unwrap();
         });
         std::fs::remove_dir_all(&root).unwrap();
-        assert_eq!(calls, [(root, true), (setup, true)]);
+        let parent = root.parent().unwrap().to_owned();
+        assert_eq!(calls, [(root, true), (parent, true), (setup.clone(), true)]);
+        assert_eq!(repeat, [(setup, true)]);
+    }
+
+    fn synced_directories(fixture: &Path, operation: impl FnOnce()) -> Vec<PathBuf> {
+        trace_dir_syncs(fixture.to_owned(), operation)
+            .into_iter()
+            .map(|(dir, _)| dir)
+            .collect()
+    }
+
+    #[test]
+    fn repeated_writes_sync_only_their_own_directory_entries() {
+        use crate::codec::Id128;
+
+        let root = root();
+        let backend = LocalBackend::new(&root);
+        let addr = addr();
+        let change = Id128([7; 16]);
+        let first_object = format!("{}/pages/00", hex(&change.0));
+        let second_object = format!("{}/pages/01", hex(&change.0));
+        block_on(async {
+            backend.write_head(&addr, b"head", None, 1).await.unwrap();
+            backend.create_log(&addr, &Id128([1; 16]), 1).await.unwrap();
+            backend
+                .put_object(&addr, &first_object, b"one", 1)
+                .await
+                .unwrap();
+        });
+
+        let head = synced_directories(&root, || {
+            block_on(backend.write_head(&addr, b"updated", Some(1), 2)).unwrap();
+        });
+        let log = synced_directories(&root, || {
+            block_on(backend.create_log(&addr, &Id128([2; 16]), 2)).unwrap();
+        });
+        let object = synced_directories(&root, || {
+            block_on(backend.put_object(&addr, &second_object, b"two", 2)).unwrap();
+        });
+        let cold_head = synced_directories(&root, || {
+            let reopened = LocalBackend::new(&root);
+            block_on(reopened.write_head(&addr, b"reopened", Some(2), 3)).unwrap();
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+
+        // A head has two published names, a new log has one, and object names are synced
+        // separately by sync_objects. None of these needs to re-sync an already durable folder.
+        assert_eq!(head, [versions_dir(&root), backend.head_dir(&addr)]);
+        assert_eq!(log, [backend.log_dir(&addr)]);
+        assert!(
+            object.is_empty(),
+            "unexpected object directory syncs: {object:?}"
+        );
+        assert_eq!(
+            cold_head,
+            [
+                backend.head_dir(&addr),
+                root.join("heads"),
+                root.clone(),
+                root.parent().unwrap().to_owned(),
+                versions_dir(&root),
+                backend.head_dir(&addr),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_deleted_subtree_does_not_keep_its_directory_barriers() {
+        use crate::codec::Id128;
+
+        let root = root();
+        let backend = LocalBackend::new(&root);
+        let addr = addr();
+        let change = Id128([7; 16]);
+        let object = format!("{}/pages/00", hex(&change.0));
+        let path = backend.object_path(&addr, &object).unwrap();
+        let dir = path.parent().unwrap();
+        block_on(async {
+            backend.write_head(&addr, b"head", None, 1).await.unwrap();
+            backend
+                .put_object(&addr, &object, b"first", 1)
+                .await
+                .unwrap();
+            backend.delete_change(&addr, &change, 1).await.unwrap();
+        });
+        // A retry can find the removed path visible again before its new entries are synced.
+        std::fs::create_dir_all(dir).unwrap();
+        let calls = synced_directories(&root, || {
+            block_on(backend.put_object(&addr, &object, b"second", 1)).unwrap();
+        });
+        block_on(backend.delete_session(&addr, 1)).unwrap();
+        let head = backend.head_dir(&addr);
+        std::fs::create_dir_all(versions_dir(&root)).unwrap();
+        let new_head = synced_directories(&root, || {
+            block_on(backend.write_head(&addr, b"new", None, 1)).unwrap();
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+
+        assert!(calls.contains(&dir.parent().unwrap().to_owned()));
+        assert!(new_head.contains(&head.parent().unwrap().to_owned()));
+    }
+
+    #[test]
+    fn a_retried_creation_keeps_inherited_directories_after_namespace_loss() {
+        use crate::head::SessionTriple;
+        use crate::keys::DeploymentKey;
+        use crate::session::Session;
+
+        for interrupted_at in ["logs/0123456789abcdef", "heads/0123456789abcdef", ""] {
+            let fixture = root();
+            let store = fixture.join("store");
+            // These names are visible after the first process died in mkdir, but they have not
+            // been synced in their parents. In the last case, only the store root was created.
+            let visible = store.join(interrupted_at);
+            std::fs::create_dir_all(&visible).unwrap();
+            let at_risk: Vec<_> = if interrupted_at.is_empty() {
+                vec![store.as_path()]
+            } else {
+                visible
+                    .ancestors()
+                    .take_while(|path| *path != store)
+                    .collect()
+            };
+            let triple = SessionTriple {
+                project_root: "project".into(),
+                harness: "test".into(),
+                session: "retry".into(),
+            };
+            let deployment = DeploymentKey::unloaded(None);
+            let calls = trace_dir_syncs(visible.clone(), || {
+                block_on(Session::create(
+                    LocalBackend::new(&store),
+                    addr(),
+                    triple.clone(),
+                    &deployment,
+                    false,
+                ))
+                .unwrap();
+            });
+            // Model a subsequent power loss by discarding any of those directory entries whose
+            // parent the successful retry did not sync. Start at the deepest entry so removing
+            // a parent never hides an unchecked child.
+            let mut lost = Vec::new();
+            for entry in at_risk {
+                let parent = entry.parent().unwrap();
+                if !calls.iter().any(|(dir, _)| dir == parent) {
+                    std::fs::remove_dir_all(entry).unwrap();
+                    lost.push(entry);
+                }
+            }
+            let reopen_error = block_on(Session::load(
+                LocalBackend::new(&store),
+                addr(),
+                &triple,
+                &deployment,
+            ))
+            .err();
+            std::fs::remove_dir_all(&fixture).unwrap();
+            assert!(
+                lost.is_empty() && reopen_error.is_none(),
+                "retry after mkdir of {visible:?} lost {lost:?}: {reopen_error:?}"
+            );
+        }
     }
 
     #[test]

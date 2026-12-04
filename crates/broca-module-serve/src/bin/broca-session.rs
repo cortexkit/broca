@@ -451,6 +451,9 @@ enum Cmd {
 
 #[derive(clap::Args, Debug)]
 struct AdmissionArgs {
+    /// Seconds to wait for broca's answer to each send, not for the run to finish.
+    #[arg(long, default_value_t = broca_subc::connection::RESPONSE_TIMEOUT.as_secs(), value_parser = clap::value_parser!(u64).range(1..))]
+    send_timeout_secs: u64,
     /// Session class to freeze on the first send (for example, "acceptance").
     #[arg(long)]
     session_class: Option<String>,
@@ -547,13 +550,9 @@ fn auth_params(method: Option<String>, account: Option<String>) -> Option<AuthPa
     })
 }
 
-/// The admission-time knobs, grouped because they travel together and are all optional.
-///
-/// Clippy refused the eighth positional parameter on `run_turn`, and it was right to: the
-/// fields here are all `Option`, all admission-only, and all resolved once before the loop starts.
-/// A caller passing them positionally has adjacent `None`s and no way to see a transposition.
-#[derive(Default)]
+/// Admission-time settings, named at the call site so adjacent options cannot be transposed.
 struct SendKnobs {
+    deadline: std::time::Duration,
     session_class: Option<String>,
     plan: Option<serde_json::Value>,
     max_output_tokens: Option<u64>,
@@ -768,6 +767,7 @@ async fn run(args: Args) -> Result<i32, String> {
                 &model,
                 &tools,
                 SendKnobs {
+                    deadline: std::time::Duration::from_secs(admission.send_timeout_secs),
                     session_class: admission.session_class,
                     plan,
                     max_output_tokens,
@@ -805,6 +805,7 @@ async fn run(args: Args) -> Result<i32, String> {
             let (provider, model_id) = split_model(&model)?;
             let tools = parse_tools(&tools)?;
             let budget = parse_budget(&budget_json)?;
+            let deadline = std::time::Duration::from_secs(admission.send_timeout_secs);
             // Send each prompt back-to-back on the SAME connection. A 2nd send while the 1st
             // run is active deterministically queues; a send to an IDLE lineage with prior
             // episodes auto-appends a new episode (the coordinator decides from run_id
@@ -818,25 +819,28 @@ async fn run(args: Args) -> Result<i32, String> {
                     }
                 });
                 let outcome = client
-                    .send(SendSpec {
-                        prompt,
-                        system: system.as_deref(),
-                        provider: &provider,
-                        model: &model_id,
-                        variant: variant.as_deref(),
-                        service_tier,
-                        tools: tools.clone(),
-                        send_id: prompt_send_id.as_deref(),
-                        max_output_tokens,
-                        // Only a session's creating send may carry its cache policy.
-                        cache: if idx == 0 { cache.clone() } else { None },
-                        budget: budget.clone(),
-                        auth: None,
-                        one_shot: None,
-                        context_management: None,
-                        session_class: admission.session_class.as_deref(),
-                        plan: plan.clone(),
-                    })
+                    .send_with_deadline(
+                        SendSpec {
+                            prompt,
+                            system: system.as_deref(),
+                            provider: &provider,
+                            model: &model_id,
+                            variant: variant.as_deref(),
+                            service_tier,
+                            tools: tools.clone(),
+                            send_id: prompt_send_id.as_deref(),
+                            max_output_tokens,
+                            // Only a session's creating send may carry its cache policy.
+                            cache: if idx == 0 { cache.clone() } else { None },
+                            budget: budget.clone(),
+                            auth: None,
+                            one_shot: None,
+                            context_management: None,
+                            session_class: admission.session_class.as_deref(),
+                            plan: plan.clone(),
+                        },
+                        deadline,
+                    )
                     .await;
                 let outcome = match outcome {
                     Ok(outcome) => outcome,
@@ -1897,6 +1901,7 @@ async fn run_turn(
     knobs: SendKnobs,
 ) -> Result<i32, String> {
     let SendKnobs {
+        deadline,
         session_class,
         plan,
         max_output_tokens,
@@ -1919,24 +1924,27 @@ async fn run_turn(
         .map_err(|e| format!("subscribe: {e}"))?;
 
     let outcome = client
-        .send(SendSpec {
-            prompt,
-            system: None,
-            provider: &provider,
-            model: &model_id,
-            variant: variant.as_deref(),
-            service_tier,
-            tools,
-            send_id: None,
-            max_output_tokens,
-            cache,
-            budget,
-            auth,
-            one_shot: None,
-            context_management,
-            session_class: session_class.as_deref(),
-            plan,
-        })
+        .send_with_deadline(
+            SendSpec {
+                prompt,
+                system: None,
+                provider: &provider,
+                model: &model_id,
+                variant: variant.as_deref(),
+                service_tier,
+                tools,
+                send_id: None,
+                max_output_tokens,
+                cache,
+                budget,
+                auth,
+                one_shot: None,
+                context_management,
+                session_class: session_class.as_deref(),
+                plan,
+            },
+            deadline,
+        )
         .await;
     let outcome = match outcome {
         Ok(outcome) => outcome,
@@ -3409,6 +3417,26 @@ mod tests {
             assert_eq!(admission.session_class.as_deref(), Some("acceptance"));
             assert_eq!(admission.plan, Some(PathBuf::from("plan.json")));
             assert_eq!(max_output_tokens, Some(32));
+        }
+    }
+
+    #[test]
+    fn run_and_send_use_ten_seconds_unless_the_send_timeout_is_set() {
+        for command in ["run", "send"] {
+            let args = ["broca-session", command, "--prompt", "hi", "--model", "p/m"];
+            for (extra, expected) in [(None, 10), (Some("30"), 30)] {
+                let all = args.into_iter().chain(
+                    extra
+                        .into_iter()
+                        .flat_map(|secs| ["--send-timeout-secs", secs]),
+                );
+                match Args::try_parse_from(all).unwrap().cmd {
+                    Cmd::Run { admission, .. } | Cmd::Send { admission, .. } => {
+                        assert_eq!(admission.send_timeout_secs, expected);
+                    }
+                    _ => panic!("expected run or send"),
+                }
+            }
         }
     }
 

@@ -17,7 +17,7 @@
 //! `setup`). It isn't fenced: a part is named by its content, so two writers storing the same
 //! name store the same bytes.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
@@ -74,7 +74,8 @@ pub trait SessionBackend {
         expected: Option<Version>,
         next: Version,
     ) -> Result<Version, BackendError>;
-    /// Creates `log` empty, or empties it if a crashed creation left it behind.
+    /// Creates `log` empty, or empties it if a crashed creation left it behind. This does not
+    /// sync the empty file. The caller must sync the first append before publishing the log.
     async fn create_log(
         &self,
         s: &SessionAddr,
@@ -368,8 +369,8 @@ struct MemorySession {
     head: Option<(Vec<u8>, Version)>,
     logs: HashMap<Id128, Vec<u8>>,
     /// Each log's length at its last barrier: what [`MemoryBackend::power_loss`] keeps, as the
-    /// file backend's sync makes only that much survive. Creating and truncating a log count as
-    /// synced, as the file backend syncs both.
+    /// file backend's sync makes only that much survive. An empty draft has no synced bytes;
+    /// truncating an already committed log is synced by the file backend.
     synced: HashMap<Id128, usize>,
     objects: std::collections::BTreeMap<String, Vec<u8>>,
 }
@@ -833,6 +834,9 @@ pub struct LocalBackend {
     feature_floor: Option<PathBuf>,
     fences: Mutex<HashMap<SessionAddr, Version>>,
     open_logs: Mutex<HashMap<(SessionAddr, Id128), File>>,
+    /// Directory names whose parent barriers have completed in this backend. A new writer
+    /// does not assume the previous one finished those barriers.
+    durable_dirs: Mutex<HashSet<PathBuf>>,
     /// Counts of actual file reads, for tests: reads of a log, and reads of only a log's
     /// checkpoint frame (see [`crate::log::reads_checkpoint_frame_only`]).
     #[cfg(feature = "fs-override")]
@@ -880,6 +884,7 @@ impl LocalBackend {
             feature_floor,
             fences: Mutex::new(HashMap::new()),
             open_logs: Mutex::new(HashMap::new()),
+            durable_dirs: Mutex::new(HashSet::new()),
             #[cfg(feature = "fs-override")]
             log_reads: None,
             #[cfg(feature = "fs-override")]
@@ -1077,7 +1082,7 @@ impl LocalBackend {
     /// deletion mark, so a crash part way leaves it to be found again.
     fn remove_session_folders(&self, s: &SessionAddr) -> Result<(), BackendError> {
         for dir in [self.log_dir(s), self.object_dir(s), self.head_dir(s)] {
-            match std::fs::remove_dir_all(&dir) {
+            match self.remove_cached_subtree(&dir) {
                 Ok(()) => {
                     if let Some(parent) = dir.parent() {
                         sync_dir(parent)?;
@@ -1152,7 +1157,8 @@ impl LocalBackend {
     }
 
     fn fence(&self, s: &SessionAddr, at: Version) -> Result<(), BackendError> {
-        let mut fences = self.fences.lock().unwrap();
+        let probe = crate::metrics::OpenProbe::new(&s.0, Some(at));
+        let mut fences = probe.time("fence_lock", || self.fences.lock().unwrap());
         let current = match fences.get(s) {
             Some(version) => *version,
             None => {
@@ -1177,7 +1183,8 @@ impl LocalBackend {
         log: &Id128,
         act: impl FnOnce(&mut File) -> Result<T, BackendError>,
     ) -> Result<T, BackendError> {
-        let mut open_logs = self.open_logs.lock().unwrap();
+        let probe = crate::metrics::OpenProbe::new(&s.0, None);
+        let mut open_logs = probe.time("open_logs_lock", || self.open_logs.lock().unwrap());
         let key = (s.clone(), *log);
         if !open_logs.contains_key(&key) {
             let file = OpenOptions::new()
@@ -1265,61 +1272,140 @@ pub(crate) fn sync_dir(path: &Path) -> io::Result<()> {
     } else {
         path
     };
+    crate::durable::sync_dir(path)?;
     #[cfg(all(test, unix))]
     tests::observe_dir_sync(path);
-    crate::durable::sync_dir(path)
+    Ok(())
 }
 
-/// `create_dir_all` that also makes each folder it creates durable in its parent. A new
-/// session's `heads/<addr>`, `logs/<addr>` and object folders are entries in folders that
-/// already existed; syncing the new folder itself doesn't keep its entry through a power loss.
-/// Returns whether it synced parents for directories that were missing.
-fn create_dir_durably(dir: &Path) -> io::Result<bool> {
-    let mut created = Vec::new();
-    let mut at = Some(dir);
-    while let Some(path) = at.filter(|path| !path.as_os_str().is_empty() && !path.exists()) {
-        created.push(path);
-        at = path.parent();
-    }
-    if created.is_empty() {
-        return Ok(false);
-    }
-    broca_owner_only::create_dir_all(dir)?;
-    for path in created {
-        if let Some(parent) = path.parent() {
-            sync_dir(parent)?;
+impl LocalBackend {
+    /// Create a directory and persist its name and its ancestors before using it. A directory
+    /// inherited from another writer may be visible even though its parent was never synced.
+    fn create_dir_durably(&self, dir: &Path) -> io::Result<()> {
+        debug_assert!(dir.starts_with(&self.root));
+        let mut durable = self.durable_dirs.lock().unwrap();
+        if durable.contains(dir) {
+            return Ok(());
         }
+        let existing = dir
+            .ancestors()
+            .find(|path| path.as_os_str().is_empty() || path.exists());
+        // Include the store root's own entry, and any directories created above the store root.
+        let mut stop = match (self.root.parent(), existing) {
+            (Some(parent), Some(existing)) if parent.starts_with(existing) => Some(existing),
+            (parent, _) => parent,
+        };
+        if existing != Some(dir) {
+            broca_owner_only::create_dir_all(dir)?;
+            #[cfg(test)]
+            crate::session::after_creation_path_io("mkdir", dir);
+            // A new child under a known ancestor needs the barrier for its own name, but the
+            // known ancestor's name has already been made durable.
+            if let Some(known) = dir.ancestors().skip(1).find(|path| durable.contains(*path)) {
+                stop = Some(known);
+            }
+        }
+        for parent in dir.ancestors().skip(1) {
+            sync_dir(parent)?;
+            if Some(parent) == stop {
+                break;
+            }
+        }
+        // Syncing a folder persists its children, not its own name. Only remember entries
+        // below the last folder synced, and only after all of their barriers succeeded.
+        durable.extend(
+            dir.ancestors()
+                .take_while(|path| Some(*path) != stop && path.starts_with(&self.root))
+                .map(Path::to_owned),
+        );
+        Ok(())
     }
-    Ok(true)
+
+    fn remove_cached_subtree(&self, dir: &Path) -> io::Result<()> {
+        let mut durable = self.durable_dirs.lock().unwrap();
+        // Even a failed recursive removal may already have removed some children.
+        durable.retain(|path| !path.starts_with(dir));
+        std::fs::remove_dir_all(dir)
+    }
 }
 
 /// Writes a head file, its version then its bytes, as `name` in `dir`: to the temporary file
 /// `temp` first, synced, then renamed into place, and the folder synced.
 fn write_head_file(
+    session: &SessionAddr,
     dir: &Path,
     temp: &str,
     name: &str,
     version: Version,
     head: &[u8],
 ) -> io::Result<()> {
-    write_file(dir, temp, name, &[&version.to_le_bytes(), head])
+    write_file(
+        dir,
+        temp,
+        name,
+        &[&version.to_le_bytes(), head],
+        Some((session, version)),
+    )
 }
 
 /// Writes complete parts to a temporary file before publishing them with a durable rename.
-fn write_file(dir: &Path, temp: &str, name: &str, parts: &[&[u8]]) -> io::Result<()> {
+fn write_file(
+    dir: &Path,
+    temp: &str,
+    name: &str,
+    parts: &[&[u8]],
+    session: Option<(&SessionAddr, Version)>,
+) -> io::Result<()> {
+    let probe = crate::metrics::OpenProbe::optional(
+        session.map(|(session, _)| session.0.as_str()),
+        session.map(|(_, version)| version),
+    );
     let temp = dir.join(temp);
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&temp)?;
-    for part in parts {
-        file.write_all(part)?;
-    }
-    crate::durable::sync(&file)?;
+    let mut file = probe.time("head_open_owner_only", || {
+        OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&temp)
+    })?;
+    #[cfg(test)]
+    crate::session::after_creation_path_io("head temp open", &temp);
+    probe.time("head_write", || {
+        for part in parts {
+            file.write_all(part)?;
+            #[cfg(test)]
+            crate::session::after_creation_path_io("head part write", &temp);
+        }
+        Ok::<(), io::Error>(())
+    })?;
+    let sync_step = if name == "head" {
+        "current_head_sync"
+    } else {
+        "kept_head_sync"
+    };
+    match session {
+        Some((session, _)) => probe.time(sync_step, || sync_for_session(&file, session, sync_step)),
+        None => crate::durable::sync(&file),
+    }?;
     drop(file);
-    std::fs::rename(&temp, dir.join(name))?;
-    sync_dir(dir)
+    probe.time("head_rename", || {
+        let target = dir.join(name);
+        std::fs::rename(&temp, &target)?;
+        #[cfg(test)]
+        crate::session::after_creation_path_io("head rename", &target);
+        Ok::<(), io::Error>(())
+    })?;
+    probe.time("head_directory_sync", || sync_dir(dir))
+}
+
+fn sync_for_session(file: &File, session: &SessionAddr, _kind: &'static str) -> io::Result<()> {
+    let timing = crate::metrics::Phase::Sync.start();
+    #[cfg(test)]
+    let synced = crate::session::with_creation_sync_kind(_kind, || crate::durable::sync(file));
+    #[cfg(not(test))]
+    let synced = crate::durable::sync(file);
+    timing.finish(Some(&session.0));
+    synced
 }
 
 /// The head versions kept in `versions`, oldest first. A file whose name isn't a version, such as
@@ -1399,28 +1485,37 @@ impl SessionBackend for LocalBackend {
         expected: Option<Version>,
         next: Version,
     ) -> Result<Version, BackendError> {
-        let current = self.read_head_file(s)?.map(|(_, version)| version);
+        let probe = crate::metrics::OpenProbe::new(&s.0, Some(next));
+        let _commit = probe.start("head_commit");
+        let current = probe
+            .time("read_prior_head", || self.read_head_file(s))?
+            .map(|(_, version)| version);
         if current != expected || expected.is_some_and(|expected| next <= expected) {
             return Err(BackendError::Fenced);
         }
         if expected.is_none() {
             // A session created where a deletion was cut short: what that session left goes
             // first, so none of it is mistaken for the new session's.
-            self.finish_deletion(s)?;
+            probe.time("finish_deletion", || self.finish_deletion(s))?;
         }
         let dir = self.head_dir(s);
         let versions = dir.join(VERSIONS_DIR);
-        create_dir_durably(&versions)?;
+        probe.time("head_mkdir_owner_only", || {
+            self.create_dir_durably(&versions)
+        })?;
         // The version's own file first, so `head` never names a version that isn't kept.
         write_head_file(
+            s,
             &versions,
             &format!(".{next}.tmp"),
             &next.to_string(),
             next,
             head,
         )?;
-        write_head_file(&dir, "head.tmp", "head", next, head)?;
-        self.fences.lock().unwrap().insert(s.clone(), next);
+        write_head_file(s, &dir, "head.tmp", "head", next, head)?;
+        probe.time("fence_update", || {
+            self.fences.lock().unwrap().insert(s.clone(), next)
+        });
         // The head is committed, so a failure to delete old versions mustn't read as a failed
         // write: the versions stay, and the next write deletes them.
         // A move pins a pre-freeze head version. Even an old version must survive every
@@ -1431,7 +1526,9 @@ impl SessionBackend for LocalBackend {
                 | crate::head::Residence::Moved(_)
                 | crate::head::Residence::Archived(_))
         ) {
-            let _ = prune_versions(&versions, std::time::SystemTime::now());
+            let _ = probe.time("prune_versions", || {
+                prune_versions(&versions, std::time::SystemTime::now())
+            });
         }
         Ok(next)
     }
@@ -1443,20 +1540,29 @@ impl SessionBackend for LocalBackend {
         at: Version,
     ) -> Result<(), BackendError> {
         self.fence(s, at)?;
+        let probe = crate::metrics::OpenProbe::new(&s.0, Some(at));
+        let _creation = probe.start("create_empty_log");
         let dir = self.log_dir(s);
-        create_dir_durably(&dir)?;
-        let file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .read(true)
-            .write(true)
-            .open(self.log_path(s, log))?;
-        crate::durable::sync(&file)?;
-        sync_dir(&dir)?;
-        self.open_logs
-            .lock()
-            .unwrap()
-            .insert((s.clone(), *log), file);
+        probe.time("log_mkdir_owner_only", || self.create_dir_durably(&dir))?;
+        let file = probe.time("log_open_owner_only", || {
+            OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .read(true)
+                .write(true)
+                .open(self.log_path(s, log))
+        })?;
+        #[cfg(test)]
+        crate::session::after_creation_path_io("draft log open", &dir);
+        // The directory still needs to be synced. The first checkpoint append
+        // syncs this same file, including its creation/truncation, before any head opens the log.
+        probe.time("log_directory_sync", || sync_dir(&dir))?;
+        probe.time("open_logs_insert", || {
+            self.open_logs
+                .lock()
+                .unwrap()
+                .insert((s.clone(), *log), file)
+        });
         Ok(())
     }
 
@@ -1499,17 +1605,35 @@ impl SessionBackend for LocalBackend {
         barrier: bool,
     ) -> Result<u64, BackendError> {
         self.fence(s, at)?;
+        let probe = crate::metrics::OpenProbe::new(&s.0, Some(at));
+        let _append = probe.start(if expected_end == 0 {
+            "checkpoint_append"
+        } else {
+            "log_append"
+        });
         self.with_log(s, log, |file| {
             if file.metadata()?.len() != expected_end {
                 return Err(BackendError::Fenced);
             }
             file.seek(SeekFrom::Start(expected_end))?;
-            file.write_all(bytes)?;
+            #[cfg(test)]
+            if expected_end != 0 {
+                crate::session::cut_creation_log_write(file, bytes)?;
+            }
+            probe.time("log_write", || file.write_all(bytes))?;
+            #[cfg(test)]
+            crate::session::after_creation_io(if expected_end == 0 {
+                "checkpoint write"
+            } else {
+                "log append write"
+            });
             if barrier {
-                let timing = crate::metrics::Phase::Sync.start();
-                let synced = crate::durable::sync(file);
-                timing.finish(Some(&s.0));
-                synced?;
+                let step = if expected_end == 0 {
+                    "checkpoint_sync"
+                } else {
+                    "log_append_sync"
+                };
+                probe.time(step, || sync_for_session(file, s, step))?;
             }
             Ok(expected_end + bytes.len() as u64)
         })
@@ -1562,7 +1686,7 @@ impl SessionBackend for LocalBackend {
         let dir = path
             .parent()
             .expect("an object lives in its change's folder");
-        create_dir_durably(dir)?;
+        self.create_dir_durably(dir)?;
         let mut file = OpenOptions::new()
             .write(true)
             .create(true)
@@ -1670,7 +1794,7 @@ impl SessionBackend for LocalBackend {
         at: Version,
     ) -> Result<(), BackendError> {
         self.fence(s, at)?;
-        match std::fs::remove_dir_all(self.object_dir(s).join(hex(&change.0))) {
+        match self.remove_cached_subtree(&self.object_dir(s).join(hex(&change.0))) {
             Ok(()) => sync_dir(&self.object_dir(s))?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
@@ -1702,10 +1826,7 @@ impl SessionBackend for LocalBackend {
         let dir = path
             .parent()
             .expect("a setup part lives in the setup folder");
-        if !create_dir_durably(dir)? {
-            // Another writer may have created the folder without syncing its entry yet.
-            sync_dir(&self.root)?;
-        }
+        self.create_dir_durably(dir)?;
         if path.exists() {
             // Another writer may have renamed the part but not yet synced its name.
             sync_dir(dir)?;
@@ -1717,7 +1838,7 @@ impl SessionBackend for LocalBackend {
             .expect("a setup part's path ends in its hex name");
         // A unique temporary name, so two writers storing the same part never share a file.
         let temp = format!(".{file_name}.{}.tmp", hex(&crate::keys::random_id().0));
-        write_file(dir, &temp, file_name, &[bytes])?;
+        write_file(dir, &temp, file_name, &[bytes], None)?;
         Ok(())
     }
 

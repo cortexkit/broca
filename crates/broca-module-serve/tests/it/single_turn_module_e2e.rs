@@ -565,6 +565,10 @@ struct VaultSeed {
 /// The account a seeded subscription sign-in belongs to.
 const RIG_ACCOUNT: &str = "acct1";
 
+// Let a first send open and sync a new session on a slow CI disk before checking its reply.
+// This is a test wait budget, not a latency guarantee for session admission.
+const CI_FIRST_SEND_TIMEOUT_SECS: u64 = 30;
+
 /// Where the rig sends one provider's traffic instead of its catalog endpoint.
 ///
 /// Both variants use the module's operator endpoint override (`providers.<id>.base_url` in the
@@ -591,10 +595,14 @@ struct Daemon {
     vault_probe_handle: Option<String>,
     /// The routing stand-in every run's account decision goes to.
     routing: tokio::task::JoinHandle<()>,
+    trace_session_open: bool,
 }
 
 impl Drop for Daemon {
     fn drop(&mut self) {
+        if self.trace_session_open {
+            self.print_session_open_timings();
+        }
         if std::thread::panicking() {
             eprintln!(
                 "{}",
@@ -613,6 +621,33 @@ impl Drop for Daemon {
 }
 
 impl Daemon {
+    /// Print session creation timings to test stderr even when the test succeeds.
+    fn print_session_open_timings(&self) {
+        use std::io::BufRead;
+
+        let directory = self.dir.join("runtime/data-home/cortexkit/broca/logs");
+        let mut files: Vec<_> = std::fs::read_dir(directory)
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .collect();
+        files.sort();
+        eprintln!("--- session open timings: {} ---", self.dir.display());
+        let mut count = 0;
+        for path in files {
+            if let Ok(file) = std::fs::File::open(path) {
+                for line in std::io::BufReader::new(file).lines().map_while(Result::ok) {
+                    if line.contains("session open timing") {
+                        eprintln!("{line}");
+                        count += 1;
+                    }
+                }
+            }
+        }
+        eprintln!("--- {count} session open timing rows ---");
+    }
+
     /// Spawn subc-core with a TWO-module config: `broca` (the real module-serve binary,
     /// pointed at aimock for its provider + fake-aft for tools) and `aft` (the stub). Returns
     /// None when a required binary is absent (skip locally / panic in CI).
@@ -951,6 +986,11 @@ impl Daemon {
         for (key, value) in broca_env {
             config["modules"]["broca"]["env"][*key] = json!(value);
         }
+        let trace_session_open = cfg!(feature = "test-clock")
+            && matches!(tag, "shared-tool-module" | "vault-provider-401");
+        if trace_session_open {
+            config["modules"]["broca"]["env"]["BROCA_TEST_SESSION_OPEN_TIMINGS"] = json!("1");
+        }
         // No deployment-key vault here: sessions are stored plain. A provider route adds its
         // URL overrides to the same file.
         let mut broca_config = super::stored_log::plain_storage();
@@ -1151,6 +1191,7 @@ impl Daemon {
             connection_file,
             vault_probe_handle,
             routing,
+            trace_session_open,
         };
         // Wait until the broca MODULE is actually LIVE (registered + bindable), not just
         // until subc is up. A supervised module spawns + HELLO-registers ASYNCHRONOUSLY after
@@ -1697,6 +1738,7 @@ async fn run_shared_module_client(
         }
     }])
     .to_string();
+    let send_timeout = CI_FIRST_SEND_TIMEOUT_SECS.to_string();
     let args = [
         "run",
         "--prompt",
@@ -1705,6 +1747,8 @@ async fn run_shared_module_client(
         slot.model,
         "--tools",
         tools.as_str(),
+        "--send-timeout-secs",
+        send_timeout.as_str(),
     ];
     run_client_with_probe(daemon, project_root, &slot.session, &args, Some(probe)).await
 }
@@ -2818,6 +2862,7 @@ async fn a_provider_401_evicts_the_current_real_vault_credential_from_process_ca
 
     let project_root = daemon.dir.join("vault-provider-401-project");
     std::fs::create_dir_all(&project_root).unwrap();
+    let send_timeout = CI_FIRST_SEND_TIMEOUT_SECS.to_string();
     let run_args = [
         "run",
         "--prompt",
@@ -2826,6 +2871,8 @@ async fn a_provider_401_evicts_the_current_real_vault_credential_from_process_ca
         "atomic-chat/cache-eviction-probe",
         "--tools",
         "[]",
+        "--send-timeout-secs",
+        send_timeout.as_str(),
     ];
 
     let rejected = timeout(

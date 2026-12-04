@@ -1,9 +1,10 @@
 //! A session's writer: creating a session, loading it, and appending to its open log.
 //!
 //! **Creating** writes the head first, naming the log it is about to create, then creates that
-//! log with its checkpoint, syncs it, and commits by a second head update. A crash in between
-//! leaves a head in `Creating`, and the next load finishes exactly that log, so no log ever
-//! exists that no head names.
+//! log with its checkpoint, syncs it, and commits the first writer's generation in the head that
+//! makes the session local. A crash before that commit leaves a head in `Creating`, and the next
+//! load finishes exactly that log, so no log ever exists that no head names. The writer then syncs
+//! `WriterOpened` before it can mint any identities, as an established writer does on reopen.
 //!
 //! **Loading** reads the head, then the whole open log, and decides how the log ends before
 //! writing anything. A clean log or a torn tail (an append that never finished) opens. A torn
@@ -529,6 +530,7 @@ impl<B: SessionBackend> Session<B> {
         appends_in_conversation: bool,
         history_version: u64,
     ) -> Result<Self, SessionError> {
+        let key_timing = crate::metrics::OpenProbe::new(&addr.0, None).start("session_key");
         let session_id = random_id();
         let (key, wrapped, cipher) = match deployment.new_sessions() {
             Cipher::XChaCha20Poly1305 => {
@@ -545,6 +547,7 @@ impl<B: SessionBackend> Session<B> {
             }
             Cipher::None => (DataKey::plain(), Vec::new(), Some(Cipher::None)),
         };
+        drop(key_timing);
         let log = random_id();
         let head = Head {
             format: head::HEAD_FORMAT,
@@ -583,7 +586,7 @@ impl<B: SessionBackend> Session<B> {
         let version = backend
             .write_head(&addr, &head::seal(&head, key), None, 1)
             .await?;
-        let mut session = Self::create_log(
+        Self::finish_creation(
             backend,
             addr,
             head,
@@ -592,15 +595,12 @@ impl<B: SessionBackend> Session<B> {
             log,
             appends_in_conversation,
         )
-        .await?;
-        session.open_writer(key).await?;
-        Ok(session)
+        .await
     }
 
-    /// Creates log `log` holding only an empty checkpoint, syncs it, and commits the head that
-    /// names it as the open log. Used by creation and by a load that finishes a crashed
-    /// creation.
-    async fn create_log(
+    /// Syncs the new log's checkpoint before publishing the local head and its writer generation.
+    /// A retry from `Creating` names the same draft log, but has never had a writer to resume.
+    async fn finish_creation(
         backend: B,
         addr: SessionAddr,
         mut head: Head,
@@ -637,6 +637,11 @@ impl<B: SessionBackend> Session<B> {
             .await?;
         encoder.written(&encoded);
         encoder.synced();
+        // The head is already being committed to publish the checkpoint. Fence the new writer
+        // in that commit, before any record can use its generation, rather than rewriting the head.
+        head.generation = random_id();
+        head.next_seq = encoder.next_seq();
+        head.cold_since_ms = None;
         head.residence = Residence::Local(());
         head.open_log = Some(OpenLog {
             change: log,
@@ -646,7 +651,10 @@ impl<B: SessionBackend> Session<B> {
             .write_head(&addr, &head::seal(&head, key), Some(version), version + 1)
             .await?;
         let head_next_seq = head.next_seq;
-        Ok(Self {
+        let opened = Record::WriterOpened(WriterOpened {
+            generation: head.generation,
+        });
+        let mut session = Self {
             backend,
             addr,
             head,
@@ -670,7 +678,9 @@ impl<B: SessionBackend> Session<B> {
             retired_tag_floor: 1,
             interner: Default::default(),
             reply_fallbacks: Default::default(),
-        })
+        };
+        session.append(&[opened], true).await?;
+        Ok(session)
     }
 
     /// Loads the session at `addr` and opens it for writing. `triple` must be the one it was
@@ -692,10 +702,7 @@ impl<B: SessionBackend> Session<B> {
             } => {
                 // Creation crashed before its commit, so the session has no records yet.
                 let appends = head.appends_in_conversation.unwrap_or(false);
-                let mut session =
-                    Self::create_log(backend, addr, *head, version, &key, log, appends).await?;
-                session.open_writer(&key).await?;
-                Ok(session)
+                Self::finish_creation(backend, addr, *head, version, &key, log, appends).await
             }
             Loaded::Open {
                 mut session,
@@ -935,24 +942,6 @@ impl<B: SessionBackend> Session<B> {
             log: &self.log,
             kept: None,
         }
-    }
-
-    /// Opens the writer on a log nothing but its checkpoint was written to.
-    async fn open_writer(&mut self, key: &DataKey) -> Result<(), SessionError> {
-        let end = self.encoder.offset();
-        let read = ReadLog {
-            checkpoint: Vec::new(),
-            records: Vec::new(),
-            end: LogEnd::Clean,
-            durable_bound: end,
-            complete_through: end,
-            frames: 1,
-            last: self.encoder.last(),
-            last_seq: None,
-            batches: Vec::new(),
-            batch_starts: Vec::new(),
-        };
-        self.open_writer_over(key, &read, end).await
     }
 
     /// Commits a new generation and next seq in the head, cuts a torn tail, and appends
@@ -1451,3 +1440,8 @@ pub mod restore;
 mod budget_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::creation_cuts::{
+    after_creation_file_sync, after_creation_io, after_creation_path_io, cut_creation_log_write,
+    with_creation_sync_kind,
+};

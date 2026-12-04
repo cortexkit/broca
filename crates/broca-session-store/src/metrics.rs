@@ -192,6 +192,71 @@ pub struct Timer {
     elapsed: Duration,
 }
 
+/// Per-call timings, logged only in filesystem-instrumented builds (`fs-override`). The
+/// real-daemon test setup turns them on for the sessions it measures, so ordinary tests and
+/// shipping builds don't emit these detailed logs.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct OpenProbe<'a> {
+    session: Option<&'a str>,
+    version: Option<u64>,
+}
+
+impl<'a> OpenProbe<'a> {
+    pub fn new(session: &'a str, version: Option<u64>) -> Self {
+        Self::optional(Some(session), version)
+    }
+
+    pub fn optional(session: Option<&'a str>, version: Option<u64>) -> Self {
+        Self { session, version }
+    }
+
+    pub fn time<T>(&self, step: &'static str, action: impl FnOnce() -> T) -> T {
+        let _timing = self.start(step);
+        action()
+    }
+
+    pub fn start(&self, step: &'static str) -> OpenStep<'a> {
+        #[cfg(feature = "fs-override")]
+        let started = {
+            static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let enabled = self.session.is_some()
+                && *ENABLED.get_or_init(|| {
+                    std::env::var_os("BROCA_TEST_SESSION_OPEN_TIMINGS")
+                        .is_some_and(|value| value == "1")
+                });
+            enabled.then(Instant::now)
+        };
+        OpenStep {
+            probe: *self,
+            step,
+            #[cfg(feature = "fs-override")]
+            started,
+        }
+    }
+}
+
+#[doc(hidden)]
+pub struct OpenStep<'a> {
+    probe: OpenProbe<'a>,
+    step: &'static str,
+    #[cfg(feature = "fs-override")]
+    started: Option<Instant>,
+}
+
+impl Drop for OpenStep<'_> {
+    fn drop(&mut self) {
+        let (session, version, step) = (self.probe.session, self.probe.version, self.step);
+        #[cfg(not(feature = "fs-override"))]
+        let _ = (session, version, step);
+        #[cfg(feature = "fs-override")]
+        if let Some(started) = self.started {
+            tracing::info!(target: "session_storage", session, version, step,
+                elapsed_us = started.elapsed().as_micros() as u64, "session open timing");
+        }
+    }
+}
+
 /// Finishes on every exit, including errors and cancelled futures. Address construction is lazy
 /// so normal phases pay only for the monotonic clock and relaxed atomic updates.
 pub struct ScopedTimer<F: FnOnce() -> Option<String>> {

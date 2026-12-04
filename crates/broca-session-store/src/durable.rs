@@ -28,6 +28,13 @@ pub fn configure_full_flush(full: bool) {
 
 /// Makes what was written to `file` durable (see the module's note on macOS).
 pub fn sync(file: &File) -> io::Result<()> {
+    sync_handle(file)?;
+    #[cfg(test)]
+    crate::session::after_creation_file_sync();
+    Ok(())
+}
+
+fn sync_handle(file: &File) -> io::Result<()> {
     #[cfg(target_vendor = "apple")]
     if !FULL_FLUSH.load(Ordering::Relaxed) {
         return rustix::fs::fsync(file).map_err(io::Error::from);
@@ -45,8 +52,17 @@ pub fn sync_file(path: &Path) -> io::Result<()> {
 /// This is a no-op on Windows, where the durability of directory entry changes is unproven.
 pub fn sync_dir(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
-    sync(&File::open(path)?)?;
+    sync_handle(&File::open(path)?)?;
     #[cfg(not(unix))]
     let _ = path;
+    #[cfg(test)]
+    crate::session::after_creation_path_io(
+        if cfg!(unix) {
+            "directory sync"
+        } else {
+            "directory sync skipped"
+        },
+        path,
+    );
     Ok(())
 }

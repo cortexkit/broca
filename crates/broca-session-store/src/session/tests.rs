@@ -8,6 +8,8 @@ use crate::head::SessionTriple;
 use crate::keys::{Cipher, DeploymentKey};
 use crate::record::{Event, Input, Placement, Record};
 
+pub(super) mod creation_cuts;
+
 cipher_tests!(
     a_created_session_loads_back_with_the_same_state,
     the_same_holds_on_local_files,
@@ -163,7 +165,7 @@ fn unpublished_staging_has_byte_identical_final_artifacts() {
                     .unwrap();
                 session.append(&[event("complete")], true).await.unwrap();
                 assert_eq!(session.head().history_version, 519);
-                assert_eq!(session.version, 3);
+                assert_eq!(session.version, 2);
                 session.close().await.unwrap();
             })
         });
@@ -183,14 +185,10 @@ fn unpublished_staging_has_byte_identical_final_artifacts() {
         build(&backend, cipher);
         backend.finish().unwrap();
         let mut expected = tree(&live);
-        for version in [1, 2] {
-            expected
-                .remove(&std::path::PathBuf::from(format!(
-                    "heads/{}/v/{version}",
-                    addr().0
-                )))
-                .unwrap();
-        }
+        // The live backend keeps the creation marker; staging keeps only its final head version.
+        expected
+            .remove(&std::path::PathBuf::from(format!("heads/{}/v/1", addr().0)))
+            .unwrap();
         let actual = tree(&staged);
         #[cfg(unix)]
         {

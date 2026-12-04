@@ -243,11 +243,22 @@ impl SessionClient {
     /// `session.send`: start a run (idle lineage) or durably queue it (active). Arguments
     /// are bundled in `SendSpec` so the call stays tidy.
     pub async fn send(&self, spec: SendSpec<'_>) -> Result<SendOutcome, ConnError> {
-        let params = send_params(spec);
-        let result: SendResult = self
-            .request("session.send", &params, "decode send result")
+        self.send_with_deadline(spec, broca_subc::connection::RESPONSE_TIMEOUT)
+            .await
+    }
+
+    /// Like [`Self::send`], with an explicit budget for the admission reply, not the run.
+    pub async fn send_with_deadline(
+        &self,
+        spec: SendSpec<'_>,
+        deadline: std::time::Duration,
+    ) -> Result<SendOutcome, ConnError> {
+        let body = request_body("session.send", &send_params(spec))?;
+        let response = self
+            .conn
+            .route_request_raw_with_deadline(&self.cmd_route, body, deadline)
             .await?;
-        send_outcome(result)
+        send_outcome(decode_result_envelope(&response, "decode send result")?)
     }
 
     /// `session.import`: seed canonical history as one completed provider-free episode.

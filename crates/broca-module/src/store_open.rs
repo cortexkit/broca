@@ -1374,6 +1374,9 @@ impl StoreRuntime {
             .start()
             .with_session(|| Some(broca_core::session_addr(key)));
         let addr = SessionAddr(broca_core::session_addr(key));
+        let probe_addr = (cfg!(feature = "test-clock") && create.is_some()).then(|| addr.0.clone());
+        let probe = broca_session_store::metrics::OpenProbe::optional(probe_addr.as_deref(), None);
+        let open_probe = probe.start("actor_open_storage");
         let triple = triple(key);
         let class = match create {
             Some(class) => class,
@@ -1382,13 +1385,15 @@ impl StoreRuntime {
                 .ok_or_else(|| open_error(key, SessionError::Missing, false))?,
         };
         let backend = self.backend(class);
-        let floors = self.expiry_markers(key)?;
+        let floors = probe.time("expiry_markers", || self.expiry_markers(key))?;
         let mut session = if create.is_some() {
             // Before the head exists, fence rollback to builds that cannot read the store
             // format or its must-understand records.
             let mut features = vec![SESSION_STORAGE_FEATURE];
             features.extend_from_slice(WRITTEN_RECORD_FIELDS_FEATURES);
-            floor::raise_floor(&self.state_root.join(FEATURE_FLOOR_FILENAME), &features)
+            probe.time("feature_floor", || {
+                floor::raise_floor(&self.state_root.join(FEATURE_FLOOR_FILENAME), &features)
+            })
             .map_err(|error| {
                 tracing::warn!(session = ?key, ?error, "raise the feature floor for new storage");
                 OpenError::Open("broca could not create this session. Try again. If it keeps failing, broca's log has the cause.".into())
@@ -1439,6 +1444,7 @@ impl StoreRuntime {
                 .max()
                 .unwrap_or(1),
         );
+        drop(open_probe);
         drop(timing);
         // The session reads and stores its setup parts in its own root and mode.
         let cipher = session.head().cipher();
