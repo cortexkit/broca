@@ -34,6 +34,7 @@ impl Scratch {
             .env("BROCA_STATE_ROOT", self.root.join("state"))
             .env_remove("BROCA_CONFIG_PATH")
             .env_remove("SUBC_LAUNCH_NONCE_FD")
+            .env_remove("SUBC_MODULE_ID")
             .output()
         })
         .unwrap()
@@ -99,6 +100,28 @@ fn fast_probes_remain_side_effect_free() {
     }
 }
 
+/// `ck daemon lint` runs `<program> --manifest` with no daemon and reads the manifest the module
+/// registers with from stdout.
+#[test]
+fn manifest_prints_the_registration_manifest_without_side_effects() {
+    let scratch = Scratch::new("manifest");
+    let output = scratch.spawn(&["--manifest"]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(stdout.lines().count(), 1, "one JSON line: {stdout}");
+    let manifest: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(manifest["module_id"], "broca");
+    assert_eq!(manifest["display_name"], "Model Runner");
+    assert_eq!(manifest["module_name"], "Broca");
+    assert_eq!(manifest["module_version"], env!("CARGO_PKG_VERSION"));
+    assert!(manifest["protocol_ver"].is_u64(), "{manifest}");
+    assert!(manifest.get("ready").is_none(), "{manifest}");
+    let roles = manifest["provides"].as_array().expect("provides is a list");
+    assert!(!roles.is_empty(), "{manifest}");
+    scratch.assert_untouched();
+}
+
 #[test]
 fn help_prints_usage_and_exits_zero_without_side_effects() {
     let scratch = Scratch::new("help");
@@ -115,6 +138,7 @@ fn help_prints_usage_and_exits_zero_without_side_effects() {
             "--subc <connection-file>",
             "--version, -V",
             "--known-features",
+            "--manifest",
             "--help, -h",
         ] {
             assert!(stdout.contains(option), "{option} missing from:\n{stdout}");

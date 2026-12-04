@@ -110,7 +110,7 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     // Reject stray invocations before opening logs or reading config: discovery probes are
     // not daemon boots and must not leave records in the operator's production log.
     let args = parse_launch_args(std::env::args_os().skip(1)).unwrap_or_else(|error| {
-        eprintln!("ck-broca: {error}\nvalid arguments: --subc <connection-file>, --version (-V), --known-features, --help (-h)");
+        eprintln!("ck-broca: {error}\nvalid arguments: --subc <connection-file>, --version (-V), --known-features, --manifest, --help (-h)");
         std::process::exit(2);
     });
     let conn_path = match args {
@@ -132,6 +132,21 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
             }
             return Ok(());
         }
+        LaunchArgs::Manifest => {
+            // `ck daemon lint` reads this to check the capability grammar and protocol version:
+            // the manifest HELLO would send, as one JSON line, built without the daemon,
+            // settings or state. Only `ready` differs: registration adds it, this leaves it out.
+            let manifest = broca_module_serve::serve::hello_manifest(
+                &launch_module_id(),
+                &launch_consumer_routes(launch_mock_provider_path()),
+                false,
+            );
+            println!(
+                "{}",
+                serde_json::to_string(&manifest).expect("the module manifest is serializable")
+            );
+            return Ok(());
+        }
         LaunchArgs::Daemon(path) => path,
     };
     // BROCA RESOLVES ITS OWN MODULE ID AND THE LOGGER USES THAT ANSWER. Reading the variable
@@ -141,10 +156,7 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     // hand to check a config -- the case the provider-override boot test stands for -- would
     // then be told the module id is missing instead of what is wrong with their config. One
     // variable, one reader, and the fallback stays where it is documented.
-    let module_id = std::env::var(SUBC_MODULE_ID_ENV)
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_MODULE_ID.to_string());
+    let module_id = launch_module_id();
     // INSTALL THE LOGGER BEFORE ANYTHING THAT CAN LOG, which is everything below this line.
     // The next statement is one of them: loading the archive config warns when the retention
     // knob is set below the safe floor, and a subscriber installed any later would drop that
@@ -211,8 +223,7 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     // broca's settings, read once: every component they shape reads its own section from here.
     // broca registers first, and takes the daemon's settings when the daemon manages them;
     // then it never reads the file. Under a daemon that doesn't, it reads broca.jsonc.
-    let mock_provider_path =
-        std::env::var("BROCA_PROVIDER_BASE_URL").is_ok_and(|value| !value.trim().is_empty());
+    let mock_provider_path = launch_mock_provider_path();
     // The start writes into the state root (the old settings file's saved copy) before the
     // settings arrive, so it takes the lock first.
     lock_state_root(&state_root)?;
@@ -1493,14 +1504,7 @@ async fn start_gated(
     startup: &mut StartupPhases,
 ) -> Result<Option<(broca_module_serve::settings::Settings, Gated)>, ServeIoError> {
     use broca_module_serve::settings::{gate, Settings};
-    // The routes broca consumes are named before its settings are known; no setting changes them.
-    let consumer_routes = ConsumerRoutes::resolve(
-        std::env::var(broca_module_serve::consumer_routes::TOOL_MODULE_ENV)
-            .ok()
-            .as_deref(),
-        !mock_provider_path,
-    )
-    .with_bus_events(true);
+    let consumer_routes = launch_consumer_routes(mock_provider_path);
     const CONFIG_PATH_ENV: &str = broca_module_serve::cache_routing::CONFIG_PATH_ENV;
     let (old_file, explicit) =
         match broca_module_serve::config_home::config_file(CONFIG_PATH_ENV, "broca.jsonc") {
@@ -1775,6 +1779,31 @@ mod endpoint_connect_tests {
     }
 }
 
+/// broca's module id: `SUBC_MODULE_ID` when the daemon set it, else the documented default.
+fn launch_module_id() -> String {
+    std::env::var(SUBC_MODULE_ID_ENV)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_MODULE_ID.to_string())
+}
+
+/// Whether `BROCA_PROVIDER_BASE_URL` points every provider at a mock or other override.
+fn launch_mock_provider_path() -> bool {
+    std::env::var("BROCA_PROVIDER_BASE_URL").is_ok_and(|value| !value.trim().is_empty())
+}
+
+/// The routes broca consumes. They are named before its settings are known, and no setting
+/// changes them, so registration and `--manifest` declare the same ones.
+fn launch_consumer_routes(mock_provider_path: bool) -> ConsumerRoutes {
+    ConsumerRoutes::resolve(
+        std::env::var(broca_module_serve::consumer_routes::TOOL_MODULE_ENV)
+            .ok()
+            .as_deref(),
+        !mock_provider_path,
+    )
+    .with_bus_events(true)
+}
+
 /// What `ck-broca --help` prints. The daemon starts `ck-broca`; a person runs `ck-broca` only for
 /// the probe arguments listed here.
 const USAGE: &str = "\
@@ -1785,12 +1814,14 @@ Usage:
   ck-broca --subc <connection-file>  serve the daemon connection named in <connection-file>
   ck-broca --version, -V             print the version
   ck-broca --known-features          print the storage features this build can read, one per line
+  ck-broca --manifest                print the module manifest broca registers with, as one JSON line
   ck-broca --help, -h                print this help
 ";
 
 enum LaunchArgs {
     Daemon(PathBuf),
     Help,
+    Manifest,
     Version,
     WalKnownFeatures,
 }
@@ -1801,6 +1832,7 @@ fn parse_launch_args(args: impl IntoIterator<Item = OsString>) -> Result<LaunchA
     let mut version = false;
     let mut known_features = false;
     let mut help = false;
+    let mut manifest = false;
     while let Some(arg) = args.next() {
         if arg == "--help" || arg == "-h" {
             help = true;
@@ -1817,6 +1849,8 @@ fn parse_launch_args(args: impl IntoIterator<Item = OsString>) -> Result<LaunchA
             version = true;
         } else if arg == "--known-features" {
             known_features = true;
+        } else if arg == "--manifest" {
+            manifest = true;
         } else {
             return Err(format!("unknown argument {arg:?}"));
         }
@@ -1829,6 +1863,9 @@ fn parse_launch_args(args: impl IntoIterator<Item = OsString>) -> Result<LaunchA
     }
     if known_features {
         return Ok(LaunchArgs::WalKnownFeatures);
+    }
+    if manifest {
+        return Ok(LaunchArgs::Manifest);
     }
     conn_path
         .map(LaunchArgs::Daemon)
