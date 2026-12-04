@@ -1874,7 +1874,7 @@ pub trait ServeHandler: Send + Sync {
     /// Serve one `compaction-runner/v1` operation (`bind`, `session.entries`,
     /// `session.apply_view`, `session.applied_view`) for the session a route is bound to.
     /// `caller` is the daemon-attested module id, never a body field. Handlers without
-    /// mode-3 sessions refuse every operation as `unknown_method`.
+    /// sessions on the compaction contract refuse every operation as `unknown_method`.
     async fn compaction_runner(
         &self,
         _session: &LineageKey,
@@ -2285,7 +2285,7 @@ pub trait ServeHandler: Send + Sync {
         Ok(None)
     }
 
-    /// The two facts that spell a live event's public message ids: whether the log is a mode-3
+    /// The two facts that spell a live event's public message ids: whether the log is a compaction
     /// log, and its lineage. A live subscription asks for these once, so it reads only the
     /// newest page and the log's first run, never the head's media, run or spend facts.
     async fn message_identity(

@@ -119,7 +119,7 @@ impl ModuleHandler for Compactor {
                     "initial":{"compaction_id":"empty", "version":1,
                     "range":{"from":0,"to":0}, "replacement":[]}})
             }
-            // A mode-3 session reports its first conditions as a notice before the step.
+            // A compaction session reports its first conditions as a notice before the step.
             Some("compaction.notice") => json!({"answer":"received"}),
             Some("compaction.ride") => json!({"answer":"nothing"}),
             _ => panic!("unexpected compaction request: {request}"),
@@ -159,7 +159,7 @@ async fn scoped_worker_send_stamps_compaction_setup_with_scope_workdir() {
     let reply = owner.route_request(&route, serde_json::to_vec(&json!({
         "method":"session.send", "params":{
             "prompt":"hi", "send_id":"scoped-compaction", "model":{"provider":"mock","model":"mock-model"},
-            // Mode-3 compaction needs a frozen context limit; the mock model has none in the catalog.
+            // Compaction needs a frozen context limit; the mock model has none in the catalog.
             "context_limit": 32000,
             "plan":compaction_plan()
         }

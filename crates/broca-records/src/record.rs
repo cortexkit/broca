@@ -975,10 +975,10 @@ pub struct RunConfig {
     /// run. Must-understand when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub computed_tags: Option<ComputedTagRules>,
-    /// Frozen global instructions for a mode-3 run without a fetch plan. Planned
+    /// Frozen global instructions for a compaction run without a fetch plan. Planned
     /// runs use their own manifest.system_text; legacy runs keep their input layout.
-    /// The compaction-v2 feature protects rollback execution while older readers
-    /// ignore this optional member and continue to read only transcript input.
+    /// It is optional and not must-understand: a reader that doesn't know it skips it and
+    /// reads only the transcript input.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub global_system: Option<Arc<Vec<Message>>>,
 }

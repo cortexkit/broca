@@ -25,7 +25,8 @@ pub struct HeadProjection {
     senders: Vec<cortexkit_role_llm_runner::delivery_order::PlanSender>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     queued_times: std::collections::BTreeMap<String, u64>,
-    /// Mode-3 placement and provenance continuation; native message bytes stay in rows.
+    /// Where the compaction view's numbered parts sit and which send or step each message came
+    /// from, carried across opens so reads need not rescan the log. Message bytes stay in rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction_metadata: Option<crate::compaction_v2::metadata::Fold>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

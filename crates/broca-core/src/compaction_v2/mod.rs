@@ -1,9 +1,9 @@
-//! Mode-3 compaction operates on neutral entries, but renders the stored host blocks.
+//! Compaction operates on neutral entries, but renders the stored host blocks.
 //! The legacy compaction fold and renderer remain independent for recorded requests.
 
 /// The signed floor every view check and render plan takes (`host::view_floor`).
 pub use cortexkit_compaction_view::rules::Floor;
-/// The view library's render-plan version that a new mode-3 run freezes.
+/// The view library's render-plan version that a new compaction run freezes.
 pub use cortexkit_compaction_view::PLAN_VERSION;
 pub use cortexkit_role_compaction as protocol;
 

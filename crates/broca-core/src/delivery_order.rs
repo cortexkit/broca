@@ -128,7 +128,7 @@ pub fn carrier<'a>(results: impl IntoIterator<Item = &'a ToolResult>) -> Option<
         .map(|result| &result.tool_call_id)
 }
 
-/// Mode-3 renders delivered text after the result, independently of its native
+/// Compaction renders delivered text after the result, independently of its native
 /// output kind. Called only for the newly completed batch's first placement.
 pub fn carrier_mode3<'a>(
     results: impl IntoIterator<Item = &'a ToolResult>,

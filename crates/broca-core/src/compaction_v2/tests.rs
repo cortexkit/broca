@@ -1449,9 +1449,9 @@ fn compaction_v2_delivery_origin_distinguishes_person_input_from_runner_delivery
 }
 
 #[test]
-fn compaction_v2_bind_requires_mode3_selected_provider_authority() {
+fn compaction_v2_bind_requires_on_contract_provider_authority() {
     use super::{authority::check_bind, protocol::wire::not_permitted_reasons as reasons};
-    for (mode3, provider, caller, reason) in [
+    for (on_contract, provider, caller, reason) in [
         (
             false,
             Some("ck-mc"),
@@ -1466,7 +1466,7 @@ fn compaction_v2_bind_requires_mode3_selected_provider_authority() {
             reasons::PROVIDER_MISMATCH,
         ),
     ] {
-        let refusal = check_bind(mode3, provider, caller).unwrap_err();
+        let refusal = check_bind(on_contract, provider, caller).unwrap_err();
         assert_eq!(refusal.code, "compaction_not_permitted");
         assert_eq!(refusal.detail, Some(json!({"reason":reason})));
     }

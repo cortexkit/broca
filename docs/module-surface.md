@@ -433,7 +433,7 @@ If the legacy `session.read` timestamp derivation has no creation time, history 
 `history_unrepresentable`, class `permanent`, and `detail: {ordinal, field}` naming
 the first unrepresentable row and `written_at`. It never substitutes an
 invented value or returns a partial page. Raw `session.read` remains the recovery path.
-Mode-3 logs materialize creation times using the preceding entry's time, or zero for an
+Compaction logs materialize creation times using the preceding entry's time, or zero for an
 untimed prefix; later appends cannot change a time already served.
 Under llm-runner 0.6.13 §4.7, assistant rows carry their recorded producing model.
 Imported or adopted messages without one omit `model` (unknown); the projection
@@ -493,7 +493,7 @@ Flow sessions recorded without `agent_id_frozen` retain their historical admissi
 After a rollback, an older build cannot send to a flow session created with an `agent_id` and does not enforce the absence freeze on new flow sessions; existing flow sessions are unaffected.
 
 Tool and step-transform plan items may omit `preset`. Broca preserves the omission
-on catalog and declaration calls; it never substitutes an empty string. Mode-3 compaction
+on catalog and declaration calls; it never substitutes an empty string. Compaction
 items require a string `preset` at admission, before any write. Frozen legacy compaction
 items may still omit it and make no provider calls. An explicit
 `"worker"` tool preset still requires scope. A runner declaring `system_text_default` also accepts
@@ -927,7 +927,7 @@ strings remain verbatim. For new ChatGPT sign-in attempts, the reply's `service_
 is not a report. It contributes no served tier to run usage, including `usage.generation`,
 or to export facts; it does not change the applied tier or token counts.
 The existing durable run/step records rebuild this projection;
-there is no new durable usage accumulator. A mode-3 compaction session sends `compaction.ride` with
+there is no new durable usage accumulator. A compaction session sends `compaction.ride` with
 cause `tier_change` before the first changed-tier request,
 including a return to standard, and its next notice
 carries the change event and non-standard condition. Unchanged tiers do not ride.
@@ -3037,17 +3037,17 @@ Compaction Setup continues to omit `ride_wait_max_ms`, `view_apply` and child-ru
 `session_retention`: broca does not promise provider-chosen ride waits, marked
 next-step view application, or storage policies for a compaction provider's child runs.
 
-## Mode-3 compaction
+## Compaction
 
-A log whose first `RunStart` carries `compaction_plan_version` uses mode-3 semantics.
+A log whose first `RunStart` carries `compaction_plan_version` is a compaction log.
 New compaction sessions use one session-scoped `compaction-provider/v2` route. Broca declares
 `compaction-runner/v1`; a route for that role is authorized only for the provider in the
 session's effective plan, not a pending refresh. Provider, preset and params remain fixed for
 the session's lifetime.
 
-Setup is content-free. A mode-3 compaction send must resolve a real context limit before
+Setup is content-free. A compaction send must resolve a real context limit before
 admission; otherwise it refuses `invalid_params`, field `context_limit`, without writing.
-Frozen legacy sessions do not acquire that prerequisite. An invalid frozen mode-3 run that
+Frozen legacy sessions do not acquire that prerequisite. An invalid frozen compaction run that
 reaches execution without a limit ends `compaction_unavailable` before model I/O, naming the
 missing limit. Setup reports the frozen model, window, output reserve, library rules,
 all supported ride causes, applied view and newest entry. A refusal, unknown answer or timeout

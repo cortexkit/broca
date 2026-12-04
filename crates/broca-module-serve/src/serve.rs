@@ -2940,8 +2940,8 @@ where
                             }
                         }
                     }
-                    if let Some((mode3, lineage)) = &message_identity {
-                        if let Err(error) = public_delivery_mids(&mut delivery, *mode3, lineage.as_deref()) {
+                    if let Some((on_contract, lineage)) = &message_identity {
+                        if let Err(error) = public_delivery_mids(&mut delivery, *on_contract, lineage.as_deref()) {
                             tracing::warn!(?session, ?error, "project stored message ids for a subscription");
                             let _ = send_subscribe_error_body(&writer, (ver, channel, epoch, corr), next_seq,
                                 ErrorBody::new("subscribe_replay_failed", "broca could not read the session's saved messages. Reconnecting won't help.")).await;
@@ -3081,11 +3081,11 @@ fn delivery_has_mid(delivery: &Delivery) -> bool {
 /// or provider requests. Legacy subscriptions retain their original bytes.
 fn public_delivery_mids(
     delivery: &mut Delivery,
-    mode3: bool,
+    on_contract: bool,
     lineage: Option<&str>,
 ) -> Result<(), String> {
     use cortexkit_role_llm_runner::live::LiveEvent;
-    if !mode3 {
+    if !on_contract {
         return Ok(());
     }
     let translate = |mid: &mut String| -> Result<(), String> {

@@ -64,7 +64,7 @@ The run checks, in order:
   it (applied, refused, or passed over for a newer view), since a decision
   clears the receipt; then the broker ACK, the applied view, and that broca
   applied the newest announced version;
-- every view broca applied satisfies Magic Context's worker mode-3 drop rules:
+- every view broca applied satisfies Magic Context's worker compaction drop rules:
   a drop outside the protection window lands on the first view after its
   stamp, a drop inside it may stay held until newer tool output pushes it
   out, no view ever

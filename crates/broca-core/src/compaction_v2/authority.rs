@@ -3,14 +3,14 @@
 
 use super::protocol::wire::{not_permitted_reasons, Refusal};
 
-/// `mode3` must already be proved by the shared log classifier or cached head.
+/// `on_contract` must already be proved by the shared log classifier or cached head.
 /// Unknown history is an I/O failure at the caller, never evidence of legacy mode.
 pub fn check_bind(
-    mode3: bool,
+    on_contract: bool,
     provider: Option<&str>,
     caller: Option<&str>,
 ) -> Result<(), Refusal> {
-    if !mode3 {
+    if !on_contract {
         return Err(Refusal::compaction_not_permitted(
             not_permitted_reasons::SESSION_NOT_HELD,
         ));

@@ -51,7 +51,7 @@ pub enum ProviderCapabilities {
 /// Each call carries the session's frozen scope so opening a provider route cannot drop it.
 #[async_trait]
 pub trait CompactionPlane: Send + Sync {
-    /// Content-free mode-3 calls on a separate session-bound v2 route. Keeping
+    /// Content-free compaction calls on a separate session-bound v2 route. Keeping
     /// this seam distinct prevents a legacy Setup body from reaching v2.
     async fn call_v2(
         &self,

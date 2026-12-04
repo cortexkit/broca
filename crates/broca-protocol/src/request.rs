@@ -279,7 +279,7 @@ pub struct EpisodeRenderInput {
 #[derive(Clone, Default, PartialEq)]
 pub struct RenderHistory {
     pub episodes: Vec<EpisodeRenderInput>,
-    /// Mode-3 episode boundaries use native transcript ordinals, excluding global
+    /// Compaction episode boundaries use native transcript ordinals, excluding global
     /// instructions and view insertions. Render-only prefixes must not shift them.
     pub raw_ordinals: bool,
     /// Number of canonical messages present when the compaction view was applied.

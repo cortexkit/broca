@@ -10,9 +10,13 @@ fn lineage_prefix(lineage: Option<&str>) -> Option<&str> {
 }
 
 /// Build from the session's resolved mode and native stored position, not its public ordinal.
-/// Legacy logs preserve their original ids; mode-3 logs include the durable lineage prefix.
-pub fn message_mid(mode3: bool, lineage: Option<&str>, position: u64) -> Result<String, String> {
-    if !mode3 {
+/// Legacy logs preserve their original ids; compaction logs include the durable lineage prefix.
+pub fn message_mid(
+    on_contract: bool,
+    lineage: Option<&str>,
+    position: u64,
+) -> Result<String, String> {
+    if !on_contract {
         return Ok(format!("m{position}"));
     }
     let prefix = lineage_prefix(lineage)
@@ -21,9 +25,9 @@ pub fn message_mid(mode3: bool, lineage: Option<&str>, position: u64) -> Result<
 }
 
 /// Decode only an id in this log's vocabulary. A different log's prefix is never a cursor.
-pub fn position_of_mid(mid: &str, mode3: bool, lineage: Option<&str>) -> Option<u64> {
+pub fn position_of_mid(mid: &str, on_contract: bool, lineage: Option<&str>) -> Option<u64> {
     let value = mid.strip_prefix('m')?;
-    let digits = if mode3 {
+    let digits = if on_contract {
         let (prefix, digits) = value.split_once('.')?;
         if lineage_prefix(lineage) != Some(prefix) {
             return None;
@@ -64,7 +68,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_ids_survive_and_mode3_ids_fence_recreated_logs() {
+    fn legacy_ids_survive_and_compaction_ids_fence_recreated_logs() {
         assert_eq!(message_mid(false, None, 0).unwrap(), "m0");
         let lineage = "abc0123487654321";
         assert_eq!(message_mid(true, Some(lineage), 7).unwrap(), "mabc01234.7");
@@ -80,9 +84,12 @@ mod tests {
             None
         );
         for position in [0, 1, 7, u64::MAX] {
-            for mode3 in [false, true] {
-                let mid = message_mid(mode3, Some(lineage), position).unwrap();
-                assert_eq!(position_of_mid(&mid, mode3, Some(lineage)), Some(position));
+            for on_contract in [false, true] {
+                let mid = message_mid(on_contract, Some(lineage), position).unwrap();
+                assert_eq!(
+                    position_of_mid(&mid, on_contract, Some(lineage)),
+                    Some(position)
+                );
             }
         }
     }

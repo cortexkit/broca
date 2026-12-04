@@ -75,7 +75,7 @@ fn compaction_and_step_items_preserve_an_absent_preset() {
 }
 
 #[test]
-fn mode3_compaction_item_requires_a_string_preset_before_fetching() {
+fn compaction_item_requires_a_string_preset_before_fetching() {
     let mut raw = raw_plan("magic-context", Some("magic-context"), "replace");
     raw["compaction_item"]
         .as_object_mut()

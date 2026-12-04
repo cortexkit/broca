@@ -310,9 +310,10 @@ pub(crate) async fn build_with_retry<B: SessionBackend>(
         rich_ui: latest_manifest.and_then(|manifest| manifest.rich_ui.clone()),
         usage: crate::store_read::session_usage(operations.session_usage.as_ref()),
         title: operations.title.clone(),
-        // Mode 3 is the session being on the current compaction contract, read from its latest
-        // run as every reader in the session store reads it (`Operations::on_contract`): a
-        // session that moved onto it serves as mode 3 from that run on.
+        // The session is on the current compaction contract when its latest run froze a
+        // compaction plan version, read as every reader in the session store reads it
+        // (`Operations::on_contract`): a session that moved onto the contract serves
+        // under it from that run on.
         mode3: operations.on_contract(),
         updated_at: Some(updated_at),
         resume_not_before_ms: latest
