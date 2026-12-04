@@ -238,14 +238,30 @@ impl Rig {
         let path = self
             .dir
             .join("runtime/data-home/cortexkit/run/live-children.json");
-        let roster: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        let child = roster["children"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|child| child["module_id"] == module_id)
-            .expect("the rig daemon supervises the target module");
+        // The daemon rewrites its roster file on its own schedule after a module starts, so a
+        // module that already answers calls can be missing from it for a moment. Wait for the
+        // entry rather than reading the file once.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let child = loop {
+            let listed = std::fs::read(&path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .and_then(|roster| {
+                    roster["children"]
+                        .as_array()?
+                        .iter()
+                        .find(|child| child["module_id"] == module_id)
+                        .cloned()
+                });
+            if let Some(child) = listed {
+                break child;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the rig daemon supervises the target module"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
         let pid = u32::try_from(child["pid"].as_u64().unwrap()).unwrap();
         let birth = child["start_time"]
             .as_u64()
