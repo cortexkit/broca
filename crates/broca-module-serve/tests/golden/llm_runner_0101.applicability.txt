@@ -1,4 +1,4 @@
 PASS step_liveness_shape
 PASS cut_call_not_run
 PASS three_cut_steps_end_run
-N/A runner_enforced_cap: max_output_tokens is not declared
+N/A runner_enforced_cap: adapter has no scripted provider path without an output cap

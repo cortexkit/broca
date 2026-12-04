@@ -11,6 +11,9 @@ broca-catalog|reasoning_routes|-|crates/broca-catalog/tests/reasoning_routes.rs|
 broca-catalog|service_tier|-|crates/broca-catalog/tests/service_tier.rs|an_absent_tier_renders_no_tier_bytes_on_any_family|Checks service-tier rendering from local catalog fixtures.
 broca-provider|warm_allocation|broca-provider/live,broca-provider/test-harness|crates/broca-provider/tests/warm_allocation.rs|legacy_warm_allocations_match_base_path|Pins legacy warm parsing and allocation work against the original path.
 broca-provider|provider_http_client_tls|broca-provider/live|crates/broca-provider/tests/provider_http_client_tls.rs|provider_http_client_builds_before_main_installs_tls|Checks provider HTTP pool construction with no TLS provider installed at process startup.
+# Runs the provider's render goldens when it changes: a renderer change whose goldens
+# weren't regenerated fails only in this target.
+broca-provider|it|broca-provider/live,broca-provider/test-harness|crates/broca-provider/tests/it/gemini_merged_text_regression.rs|pre_fix_merged_text_renders_byte_identically_for_codeassist|Pins each wire family's rendered request bytes against stored goldens without network or credentials.
 broca-module-serve|media_runtime|broca-module-serve/test-clock|crates/broca-module-serve/tests/media_runtime.rs|shipping_runtime_media_on|Pins runtime media on/off behavior through serve without native daemons or provider access.
 # Runs the session loop's record pins when its package changes: a new field on any record the
 # loop writes changes them, and only this target notices.
