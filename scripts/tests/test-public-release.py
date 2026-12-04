@@ -86,16 +86,43 @@ class Workflow(unittest.TestCase):
         sign_step, = [step for step in build['steps'] if 'macos-sign-notarize.sh' in step.get('run', '')]
         self.assertEqual(sign_step['if'], "runner.os == 'macOS'")
         self.assertEqual(sign_step['env'], SIGNING_SECRETS)
-        # Linux builds run in a digest-pinned Debian bookworm image and must pass the glibc floor;
-        # every other runner builds natively with the same script.
-        image = workflow['env']['LINUX_BUILD_IMAGE']
-        self.assertRegex(image, r'^rust:[0-9.]+-bookworm@sha256:[0-9a-f]{64}$')
-        builds = {step['if']: step['run'] for step in build['steps'] if 'build-binaries.sh' in step.get('run', '')}
-        self.assertEqual(set(builds), {"runner.os != 'Linux'", "runner.os == 'Linux'"})
-        linux = builds["runner.os == 'Linux'"]
-        self.assertIn('"$LINUX_BUILD_IMAGE" bash scripts/release/build-binaries.sh', linux)
-        self.assertIn('scripts/release/check-glibc-floor.sh', linux)
-        self.assertLess(linux.index('build-binaries.sh'), linux.index('check-glibc-floor.sh'))
+
+    def test_linux_uses_pinned_zigbuild_before_checking_glibc(self):
+        build = self.workflow(Path(RELEASE_BUILD).name)['jobs']['build']
+        linux = {row['platform']: row for row in build['strategy']['matrix']['include']
+                 if row['platform'].startswith('linux-')}
+        self.assertEqual({platform: (row['zig_sha256'], row['zigbuild_sha256'])
+                          for platform, row in linux.items()}, {
+            'linux-x64': ('02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239',
+                          'c636e4f72b6f40a40ddf0414c8c6056f78b87eea3be0edf01f08d65fa028a373'),
+            'linux-arm64': ('958ed7d1e00d0ea76590d27666efbf7a932281b3d7ba0c6b01b0ff26498f667f',
+                            '5917d5416884cba0f23c2653016f7f2df2ec04e74eb6b259598fecc066f8c429'),
+        })
+        steps = build['steps']
+        toolchain, = [step for step in steps if step.get('uses', '').startswith('dtolnay/rust-toolchain@')]
+        self.assertNotIn('if', toolchain)
+        self.assertEqual(toolchain['with']['targets'], '${{ matrix.target }}')
+        install, = [step for step in steps if step.get('name') == 'Install Zig and cargo-zigbuild']
+        self.assertEqual(install['if'], "runner.os == 'Linux'")
+        self.assertEqual(install['env'], {
+            'ZIG_VERSION': '0.15.2', 'CARGO_ZIGBUILD_VERSION': '0.23.0',
+            'ZIG_SHA256': '${{ matrix.zig_sha256 }}',
+            'CARGO_ZIGBUILD_SHA256': '${{ matrix.zigbuild_sha256 }}',
+        })
+        self.assertIn('$ZIG_SHA256  $zig.tar.xz', install['run'])
+        self.assertIn('$CARGO_ZIGBUILD_SHA256  $zigbuild.tar.xz', install['run'])
+        self.assertLess(install['run'].index('sha256sum --check'), install['run'].index('tar -xJf'))
+        compile_step, = [step for step in steps if 'build-binaries.sh' in step.get('run', '')]
+        self.assertEqual(compile_step['run'], 'bash scripts/release/build-binaries.sh')
+        self.assertNotIn('if', compile_step)
+        floor, = [step for step in steps if 'check-glibc-floor.sh' in step.get('run', '')]
+        self.assertEqual(floor['if'], "runner.os == 'Linux'")
+        self.assertEqual(floor['run'], 'bash scripts/release/check-glibc-floor.sh '
+                         '"target/$TARGET/release/ck-broca" "target/$TARGET/release/broca-session"')
+        package, = [step for step in steps if step.get('name') == 'Smoke-test and package Linux and Windows binaries']
+        self.assertLess(steps.index(install), steps.index(compile_step))
+        self.assertLess(steps.index(compile_step), steps.index(floor))
+        self.assertLess(steps.index(floor), steps.index(package))
 
     def test_rehearsal_checks_version_and_uses_the_release_build(self):
         workflow = self.workflow('release-rehearsal.yml')
@@ -132,7 +159,8 @@ class ReleaseSteps(unittest.TestCase):
         self.root = Path(tmp.name)
         for name in ('scripts/release/github-assets.sh', 'scripts/release/macos-sign-notarize.sh',
                      'scripts/release/wait-workflow.sh', 'scripts/release/release.py',
-                     'scripts/release/check-glibc-floor.sh', 'scripts/lib/exit-guard.sh'):
+                     'scripts/release/build-binaries.sh', 'scripts/release/check-glibc-floor.sh',
+                     'scripts/lib/exit-guard.sh'):
             (self.root / name).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / name, self.root / name)
         self.notes = self.root / '.cortexkit/release-notes' / (TAG + '.md')
@@ -386,17 +414,50 @@ print(json.dumps({'id': 'fixture', 'status': os.getenv('NOTARY_RESULT', 'Accepte
             executable.chmod(0o755)
         return {name: 'Zml4dHVyZQ==' if name.endswith('BASE64') else 'fixture' for name in SECRETS}
 
-    def test_glibc_floor_admits_2_34_and_refuses_newer_or_unversioned(self):
+    def test_standalone_checks_precede_linux_zigbuild_or_native_release_build(self):
+        self.stub('cargo', 'pass\n')
+        for platform, target in TARGETS.items():
+            with self.subTest(platform=platform):
+                self.calls.unlink(missing_ok=True)
+                run = self.run_step('build-binaries', TARGET=target)
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                linux = platform.startswith('linux-')
+                release_command = ['zigbuild', '--target', f'{target}.2.28'] if linux else ['build', '--target', target]
+                package = ['-p', 'broca-module-serve']
+                self.assertEqual(self.events('cargo'), [
+                    ['check', '--locked', *package, '--bin', binary, '--target', target]
+                    for binary in ('ck-broca', 'broca-session')
+                ] + [[*release_command, '--locked', '--release', *package,
+                      '--bin', 'ck-broca', '--bin', 'broca-session']])
+
+    def test_glibc_floor_admits_2_28_and_refuses_2_29(self):
         executable = self.root / 'ck-broca'
         executable.write_bytes(b'fixture')
-        for needed, accepted in [('GLIBC_2.17 GLIBC_2.34', True), ('GLIBC_2.34 GLIBC_2.39', False),
-                                 ('GLIBC_2.4 GLIBC_2.28', True), ('', False)]:
+        for needed, accepted in [('GLIBC_2.28', True), ('GLIBC_2.29', False)]:
             with self.subTest(needed=needed):
-                self.stub('objdump', f'print({needed!r})\n')
+                versions = f'Version needs section:\n  Name: {needed}\n  Name: GLIBC_2.4'
+                self.stub('readelf', f"assert args == ['-V', {str(executable)!r}]\nprint({versions!r})\n")
                 run = self.run_step('check-glibc-floor', str(executable))
-                self.assertEqual(run.returncode == 0, accepted, run.stdout + run.stderr)
-                if not accepted:
-                    self.assertIn('::error::', run.stderr)
+                if accepted:
+                    self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                    self.assertIn(f'needs {needed} (floor GLIBC_2.28)', run.stdout)
+                else:
+                    self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
+                    self.assertIn(f'::error::{executable} needs {needed}; the release floor is GLIBC_2.28',
+                                  run.stderr)
+
+    def test_glibc_floor_refuses_missing_or_failed_readelf_output(self):
+        executable = self.root / 'ck-broca'
+        executable.write_bytes(b'fixture')
+        for body, error in [('pass', 'lists no glibc symbol versions'),
+                            ("print('Name: GLIBC_2.28'); sys.exit(1)", 'readelf failed')]:
+            with self.subTest(error=error):
+                self.stub('readelf', body + '\n')
+                run = self.run_step('check-glibc-floor', str(executable))
+                self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertIn('::error::', run.stderr)
+                self.assertIn(error, run.stderr)
+                self.assertIn(str(executable), run.stderr)
 
     def test_macos_notarizes_each_signed_binary_before_writing_checksums(self):
         credentials = self.prepare_macos()

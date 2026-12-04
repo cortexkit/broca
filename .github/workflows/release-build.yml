@@ -23,8 +23,6 @@ permissions:
 
 env:
   CARGO_INCREMENTAL: '0'
-  # Debian bookworm (glibc 2.34), pinned by digest like the actions above.
-  LINUX_BUILD_IMAGE: rust:1.99-bookworm@sha256:e6f2cff35d0f309acf8433b4f05878ed77092602c5065cc81801177da0bb3a9c
 
 jobs:
   build:
@@ -41,9 +39,13 @@ jobs:
           - platform: linux-x64
             runner: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+            zig_sha256: 02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239
+            zigbuild_sha256: c636e4f72b6f40a40ddf0414c8c6056f78b87eea3be0edf01f08d65fa028a373
           - platform: linux-arm64
             runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
+            zig_sha256: 958ed7d1e00d0ea76590d27666efbf7a932281b3d7ba0c6b01b0ff26498f667f
+            zigbuild_sha256: 5917d5416884cba0f23c2653016f7f2df2ec04e74eb6b259598fecc066f8c429
           - platform: windows-x64
             runner: windows-latest
             target: x86_64-pc-windows-msvc
@@ -62,22 +64,35 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@686976e191b89faba57d3206551f0f330d8cb249 # stable
-        if: runner.os != 'Linux'
         with:
           targets: ${{ matrix.target }}
-      - name: Check standalone binaries and build without dev features
-        if: runner.os != 'Linux'
-        run: bash scripts/release/build-binaries.sh
-      # Linux builds run in Debian bookworm so the executables need glibc 2.34 at
-      # most; the runner's own Ubuntu 24.04 would raise that to 2.39. Each Linux
-      # runner matches its target's architecture, so the image runs natively.
-      - name: Check standalone binaries and build without dev features (bookworm)
+      - name: Install Zig and cargo-zigbuild
         if: runner.os == 'Linux'
+        env:
+          ZIG_VERSION: '0.15.2'
+          CARGO_ZIGBUILD_VERSION: '0.23.0'
+          ZIG_SHA256: ${{ matrix.zig_sha256 }}
+          CARGO_ZIGBUILD_SHA256: ${{ matrix.zigbuild_sha256 }}
         run: |
-          docker run --rm -v "$PWD:/src" -w /src -e TARGET -e CARGO_INCREMENTAL \
-            "$LINUX_BUILD_IMAGE" bash scripts/release/build-binaries.sh
-          sudo chown -R "$(id -u):$(id -g)" target
-          bash scripts/release/check-glibc-floor.sh "target/$TARGET/release/ck-broca" "target/$TARGET/release/broca-session"
+          cd "$RUNNER_TEMP"
+          zig="zig-${TARGET%%-*}-linux-$ZIG_VERSION"
+          zigbuild="cargo-zigbuild-$TARGET"
+          curl --fail --silent --show-error --location --retry 3 -o "$zig.tar.xz" \
+            "https://ziglang.org/download/$ZIG_VERSION/$zig.tar.xz"
+          curl --fail --silent --show-error --location --retry 3 -o "$zigbuild.tar.xz" \
+            "https://github.com/rust-cross/cargo-zigbuild/releases/download/v$CARGO_ZIGBUILD_VERSION/$zigbuild.tar.xz"
+          sha256sum --check <<EOF
+          $ZIG_SHA256  $zig.tar.xz
+          $CARGO_ZIGBUILD_SHA256  $zigbuild.tar.xz
+          EOF
+          tar -xJf "$zig.tar.xz"
+          tar -xJf "$zigbuild.tar.xz"
+          printf '%s\n' "$RUNNER_TEMP/$zig" "$RUNNER_TEMP/$zigbuild" >> "$GITHUB_PATH"
+      - name: Check standalone binaries and build without dev features
+        run: bash scripts/release/build-binaries.sh
+      - name: Check Linux glibc requirements
+        if: runner.os == 'Linux'
+        run: bash scripts/release/check-glibc-floor.sh "target/$TARGET/release/ck-broca" "target/$TARGET/release/broca-session"
       - name: Sign, notarize and checksum macOS ZIPs
         if: runner.os == 'macOS'
         env:

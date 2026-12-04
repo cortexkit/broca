@@ -70,6 +70,10 @@ the release workflow require successful native Windows jobs on the tagged commit
 The manifest records `windows.status == "complete"` and
 `windows.native_suite_passed == true`.
 
+Both Linux targets use checksum-pinned Zig and cargo-zigbuild to build against
+glibc 2.28, the CortexKit core minimum. Before packaging, the workflow uses
+`readelf -V` to verify that neither Linux executable requires a newer glibc.
+
 The workflow first verifies the commit, tag, notes, manifest and module page and creates a
 GitHub draft. After all five builds succeed, it adds the manifest, the module page and the
 page's checksum to the build artifacts, uploads the complete asset set (23 files) to
