@@ -177,6 +177,9 @@ pub fn schema() -> &'static subc_config::Schema {
 }
 
 #[cfg(test)]
+mod module_page_tests;
+
+#[cfg(test)]
 mod schema_tests;
 
 #[cfg(test)]
