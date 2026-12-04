@@ -208,14 +208,83 @@ fn keys_in_unchanged_shapes_pass_through() {
         "bus_run_events_enabled": true,
         "service_tier": {"enabled": true},
         "llm_tools": {"advertise_tags": true},
-        "anthropic_fallbacks": {"refusal_resend": {"enabled": true}},
+        "anthropic_fallbacks": {"mode": "server"},
         "providers": {"typesafe": {"base_url": "http://127.0.0.1:9/v1"}},
     });
     converts(file.clone(), file);
 }
 
-/// A file shaped like the live config files at the time the schema was written: removed keys
-/// beside keys whose shapes stay and one whose shape changed.
+/// The two keys `anthropic_fallbacks.mode` replaced are removed with a note each, and the
+/// choice they made is written as the mode: the resend on is `client` (whatever server_side
+/// says), the server-side hand-off alone `server`, and both off `off`. A block naming a mode
+/// keeps it, and a block without either key is left alone.
+#[test]
+fn removed_fallback_switches_keep_their_choice_as_the_mode() {
+    for (block, mode) in [
+        (
+            json!({"server_side": true, "refusal_resend": {"enabled": true}}),
+            "client",
+        ),
+        (
+            json!({"refusal_resend": {"enabled": true, "models": {"claude-opus-5": "claude-opus-4-8"}}}),
+            "client",
+        ),
+        (json!({"server_side": true}), "server"),
+        (
+            json!({"server_side": true, "refusal_resend": {"enabled": false}}),
+            "server",
+        ),
+        (
+            json!({"server_side": false, "refusal_resend": {"enabled": false}}),
+            "off",
+        ),
+        (json!({"server_side": false}), "off"),
+        (json!({"refusal_resend": {}}), "off"),
+    ] {
+        let converted = convert(&object(json!({
+            "anthropic_fallbacks": block.clone(),
+            "bus_run_events_enabled": true,
+        })))
+        .unwrap();
+        assert_eq!(
+            Value::Object(converted.document.clone()),
+            json!({"anthropic_fallbacks": {"mode": mode}, "bus_run_events_enabled": true}),
+            "{block}"
+        );
+        assert!(
+            converted
+                .notes
+                .last()
+                .unwrap()
+                .contains(&format!("mode {mode}")),
+            "{:?}",
+            converted.notes
+        );
+        converts(
+            json!({"anthropic_fallbacks": block.clone()}),
+            json!({"anthropic_fallbacks": {"mode": mode}}),
+        );
+    }
+    converts(
+        json!({"anthropic_fallbacks": {"mode": "off", "server_side": true}}),
+        json!({"anthropic_fallbacks": {"mode": "off"}}),
+    );
+    converts(
+        json!({"anthropic_fallbacks": {}}),
+        json!({"anthropic_fallbacks": {}}),
+    );
+    for block in [
+        json!({"server_side": "yes"}),
+        json!({"refusal_resend": true}),
+        json!({"refusal_resend": {"enabled": 1}}),
+    ] {
+        assert!(
+            convert(&object(json!({"anthropic_fallbacks": block.clone()}))).is_err(),
+            "{block}"
+        );
+    }
+}
+
 #[test]
 fn a_file_in_the_shapes_in_use_converts_and_validates() {
     let converted = convert(&object(json!({
@@ -231,15 +300,16 @@ fn a_file_in_the_shapes_in_use_converts_and_validates() {
     .unwrap();
     assert_eq!(
         Value::Object(converted.document.clone()),
+        // Both fallback switches in the file were on; the resend's choice is kept as the mode.
         json!({
-            "anthropic_fallbacks": {"server_side": true, "refusal_resend": {"enabled": true}},
+            "anthropic_fallbacks": {"mode": "client"},
             "bus_run_events_enabled": true,
             "llm_tools": {"advertise_tags": true, "image_references": true},
             "service_tier": {"enabled": true},
             "tool_name_aliases": {"oauth:example": {"kind": "prefix_all", "prefix": "client_"}},
         })
     );
-    assert_eq!(converted.notes.len(), 4, "{:?}", converted.notes);
+    assert_eq!(converted.notes.len(), 7, "{:?}", converted.notes);
     let schema = Schema::new(serde_json::from_str(super::super::SCHEMA).unwrap()).unwrap();
     schema
         .validate_layer(

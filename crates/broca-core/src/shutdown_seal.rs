@@ -30,6 +30,10 @@ use crate::cache_warm::{CacheClock, SentRequest};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
 /// One run's shutdown stop signal. Clones share state: the actor keeps one, and the run's
 /// provider transport gets another through [`crate::RunControl::shutdown_seal`] with each model
 /// step.
@@ -51,6 +55,12 @@ struct Inner {
     /// during the run re-sends exactly those bytes. Separate from `state` so reading it never
     /// waits on the seal.
     last_sent: Mutex<Option<SentRequest>>,
+    /// A `client`-mode episode's latest send to its own model, held until its answer is accepted:
+    /// only then does it become `last_sent`, so a refused request is never what a warm re-sends.
+    staged: Mutex<Option<SentRequest>>,
+    /// The step the run's latest attempt belongs to, and where it went: the step a warm during
+    /// its tool wait counts under.
+    current_step: Mutex<Option<(StepId, crate::refusal_fallback::StepRoute)>>,
     /// The session's cache clock, which every send of this run moves.
     cache_clock: Option<CacheClock>,
 }
@@ -96,6 +106,48 @@ impl ShutdownSeal {
             .last_sent
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = Some(request);
+    }
+
+    /// Transport side: like [`Self::note_sent`], but with `staged` the request waits in a
+    /// staging slot until [`Self::accept_staged`] confirms its answer was accepted; the cache
+    /// clock moves at once either way, since the send reached the cache.
+    pub fn note_or_stage_sent(
+        &self,
+        request: SentRequest,
+        cache_ttl_ms: Option<u64>,
+        staged: bool,
+    ) {
+        if !staged {
+            return self.note_sent(request, cache_ttl_ms);
+        }
+        if let Some(clock) = &self.inner.cache_clock {
+            clock.note_sent(request.sent_at_ms, cache_ttl_ms);
+        }
+        *lock(&self.inner.staged) = Some(request);
+    }
+
+    /// Run side: step `step_id`'s answer to its staged send was accepted (not refused), so that
+    /// send becomes what a warm re-sends. A staged send of another step stays staged.
+    pub fn accept_staged(&self, step_id: StepId) {
+        let mut staged = lock(&self.inner.staged);
+        if staged.as_ref().is_some_and(|sent| sent.step_id == step_id) {
+            *lock(&self.inner.last_sent) = staged.take();
+        }
+    }
+
+    /// Run side: the staged send was refused, so it never becomes what a warm re-sends.
+    pub fn drop_staged(&self) {
+        *lock(&self.inner.staged) = None;
+    }
+
+    /// Transport side: an attempt of step `step_id`, sent to `route`, is starting.
+    pub fn note_step(&self, step_id: StepId, route: crate::refusal_fallback::StepRoute) {
+        *lock(&self.inner.current_step) = Some((step_id, route));
+    }
+
+    /// The step the run's latest attempt belongs to, and where it went.
+    pub fn current_step(&self) -> Option<(StepId, crate::refusal_fallback::StepRoute)> {
+        *lock(&self.inner.current_step)
     }
 
     /// Label the matching send with its response's input occupancy. A warm sent later keeps
@@ -269,5 +321,51 @@ mod tests {
         assert!(!seal.seal_and_wait(Duration::from_millis(300)).await);
         seal.hand_over(StepId(1), attempt());
         assert_eq!(seal.take_handed_over(), None);
+    }
+}
+
+#[cfg(test)]
+mod staging_tests {
+    use super::*;
+    use crate::refusal_fallback::StepRoute;
+
+    fn sent(step: u64) -> SentRequest {
+        SentRequest {
+            step_id: StepId(step),
+            body: Arc::new(format!("step {step}").into_bytes()),
+            sha256: String::new(),
+            sent_at_ms: step,
+            route: StepRoute::Source,
+        }
+    }
+
+    /// A staged send becomes what a warm re-sends only once its step's answer is accepted; a
+    /// refused one is dropped and leaves the last accepted send in place.
+    #[test]
+    fn a_staged_send_counts_only_once_accepted() {
+        let seal = ShutdownSeal::default();
+        seal.note_or_stage_sent(sent(1), None, true);
+        assert!(seal.last_sent().is_none());
+        seal.accept_staged(StepId(2));
+        assert!(
+            seal.last_sent().is_none(),
+            "another step's answer accepts nothing"
+        );
+        seal.accept_staged(StepId(1));
+        assert_eq!(seal.last_sent().unwrap().step_id, StepId(1));
+        seal.note_or_stage_sent(sent(2), None, true);
+        seal.drop_staged();
+        seal.accept_staged(StepId(2));
+        assert_eq!(
+            seal.last_sent().unwrap().step_id,
+            StepId(1),
+            "the refused send never counts"
+        );
+        seal.note_or_stage_sent(sent(3), None, false);
+        assert_eq!(
+            seal.last_sent().unwrap().step_id,
+            StepId(3),
+            "an unstaged send counts at once"
+        );
     }
 }

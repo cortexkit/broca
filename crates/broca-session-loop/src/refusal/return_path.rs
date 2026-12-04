@@ -1,0 +1,137 @@
+//! Requests back to the run's own model leave out reasoning a Claude refusal fallback model
+//! wrote wherever the run's own reasoning comes before it in the same turn.
+//!
+//! When the run's own model refuses part-way through a turn and a fallback target continues the
+//! answer, the turn holds the own model's signed thinking followed by the target's. While that
+//! turn is the latest, Anthropic refuses the request back to the own model ("thinking blocks in
+//! the latest assistant message cannot be modified"); it accepts the turn without the target's
+//! thinking. The removal is made on every later request back, not only while the turn is the
+//! latest, so the prefix the own model saw when it wrote its later thinking, and the prompt
+//! cache, stay the same from one request to the next: it is rebuilt each time from the marks the
+//! committed answers recorded (`EntryState::fallback_reasoning`), never guessed. A message whose
+//! marks are missing (a state written without them) leaves nothing out.
+//!
+//! A turn is the assistant messages and tool results between two user messages; system
+//! messages placed in it don't end it. A block is kept when leaving it out would leave its
+//! message empty.
+
+use broca_protocol::content::{ContentBlock, Message, Role};
+use broca_session_store::fold::conversation::Conversation;
+use broca_session_store::record::RemovedReasoning;
+
+/// A reasoning block a provider signed: the only kind a request echoes.
+pub(crate) fn is_reasoning(block: &ContentBlock) -> bool {
+    match block {
+        ContentBlock::Reasoning { signature, .. } => signature.is_some(),
+        ContentBlock::RedactedReasoning { data, .. } => !data.is_empty(),
+        _ => false,
+    }
+}
+
+/// Whether `sent` is `stored` block for block where `marks` point: the same number of blocks,
+/// and each marked block the same signed reasoning in both.
+fn lines_up(stored: &[ContentBlock], sent: &[ContentBlock], marks: &[u32]) -> bool {
+    stored.len() == sent.len()
+        && marks.iter().all(|at| {
+            let at = *at as usize;
+            match (stored.get(at), sent.get(at)) {
+                (
+                    Some(ContentBlock::Reasoning {
+                        signature: Some(stored),
+                        ..
+                    }),
+                    Some(ContentBlock::Reasoning {
+                        signature: Some(sent),
+                        ..
+                    }),
+                ) => stored == sent,
+                (
+                    Some(ContentBlock::RedactedReasoning { data: stored, .. }),
+                    Some(ContentBlock::RedactedReasoning { data: sent, .. }),
+                ) => stored == sent && !stored.is_empty(),
+                _ => false,
+            }
+        })
+}
+
+/// Leaves the fallback reasoning out of `prompt` (see the module doc), returning each block left
+/// out by its entry id and its position in the stored message.
+pub(crate) fn strip(conversation: &Conversation, prompt: &mut [Message]) -> Vec<RemovedReasoning> {
+    if conversation
+        .entries
+        .iter()
+        .chain(conversation.open_entry.iter())
+        .all(|entry| entry.fallback_reasoning.is_empty())
+    {
+        return Vec::new();
+    }
+    let mut removed = Vec::new();
+    let mut own_in_turn = false;
+    for message in prompt.iter_mut() {
+        match message.role {
+            Role::User => {
+                own_in_turn = false;
+                continue;
+            }
+            Role::Assistant => {}
+            _ => continue,
+        }
+        let window = message
+            .ordinal
+            .and_then(|ordinal| conversation.window_entry(ordinal + 1));
+        let entry = window.map(|(_, entry)| entry);
+        let stored = window.and_then(|(stored, _)| stored.held());
+        let marks = entry.map_or(&[][..], |entry| entry.fallback_reasoning.as_slice());
+        // The marks are positions in the stored message. They apply to the message the request
+        // sends only when its blocks line up with the stored ones: the same number of blocks, and
+        // each marked one the same signed reasoning. A message a compaction view or a projection
+        // rewrote fails that, and is sent as it is; its own model's reasoning then still counts
+        // for the rest of the turn.
+        let aligned =
+            stored.is_some_and(|stored| lines_up(&stored.content, &message.content, marks));
+        let marks = if aligned { marks } else { &[][..] };
+        let mid = entry
+            .and_then(|entry| entry.facts.as_ref())
+            .map(|facts| facts.mid.clone());
+        let mut leave_out = Vec::new();
+        for (at, block) in message.content.iter().enumerate() {
+            if !is_reasoning(block) {
+                continue;
+            }
+            if marks.contains(&(at as u32)) {
+                if own_in_turn {
+                    leave_out.push(at);
+                }
+            } else {
+                own_in_turn = true;
+            }
+        }
+        // Without the entry's id the request couldn't declare what it left out.
+        let Some(mid) = mid else { continue };
+        if leave_out.is_empty() || leave_out.len() == message.content.len() {
+            continue;
+        }
+        if let Some(prefix) = message.cache_prefix_blocks.as_mut() {
+            let before = leave_out
+                .iter()
+                .filter(|at| **at < *prefix as usize)
+                .count();
+            *prefix -= before as u32;
+        }
+        let mut at = 0;
+        message.content.retain(|_| {
+            let keep = !leave_out.contains(&at);
+            at += 1;
+            keep
+        });
+        removed.extend(leave_out.into_iter().map(|part| RemovedReasoning {
+            mid: mid.clone(),
+            part: part as u32,
+        }));
+    }
+    removed
+}
+
+#[cfg(test)]
+#[path = "return_path_tests.rs"]
+mod tests;

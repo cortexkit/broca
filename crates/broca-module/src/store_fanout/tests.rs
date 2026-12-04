@@ -186,6 +186,8 @@ fn step_start(step: u64) -> Record {
         run_id: "r1".into(),
         step_id: step,
         mid: Some(format!("m{step}")),
+        started_at_ms: None,
+        account_ref: None,
     })
 }
 

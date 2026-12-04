@@ -843,6 +843,16 @@ message! {
         /// carries the same id, and a fold refuses one that doesn't. A step that writes no
         /// message leaves it unused. Absent on steps written before it was recorded.
         3 opt mid: String,
+        /// On a step of a `client`-mode refusal-fallback episode: the time its refusal round
+        /// decided where the step goes, so a step resumed after a restart decides as its first
+        /// send did, not by the time of the resume. Absent on every other step; a resume
+        /// without it decides afresh.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        4 opt started_at_ms: u64,
+        /// On the same steps: the provider account the run sent on when the step started,
+        /// which the round compares with its last step's.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        5 opt account_ref: String,
     }
 }
 
@@ -1897,12 +1907,13 @@ message! {
         /// `cyber`), which picks the fallback targets. Absent when the refusal named none.
         #[serde(skip_serializing_if = "Option::is_none")]
         10 opt category: String,
-        /// The refusal came with a fallback credit, and the step is retried with it: the exact
-        /// refused request, re-addressed to a fallback target. The credit lives only in memory,
-        /// so a resume that finds this record without the step's end starts the step over on
-        /// the run's own model, and the refusal's `schedule` is not applied: the retry's own
-        /// step end carries the schedule. A reader that doesn't know the field would resume the
-        /// step on the fallback model instead.
+        /// A `client`-mode refusal, written before the step is retried in the same request on a
+        /// fallback target (the exact refused request, re-addressed, with the refusal's credit
+        /// when it gave one), or the record of such a retry refused too. The credit lives only in
+        /// memory, so a resume that finds this record without the step's end starts the step
+        /// over on the run's own model, and the record's `schedule` is not applied: the step's
+        /// own end carries the schedule a served retry starts. A reader that doesn't know the
+        /// field would resume the step on the fallback model instead.
         #[serde(skip_serializing_if = "Option::is_none")]
         11 opt [must] credited: bool,
     }

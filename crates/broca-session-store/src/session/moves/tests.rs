@@ -337,7 +337,7 @@ fn tool_routes_floor_fences_deduplicated_append_checkpoint_and_move_activation()
             .unwrap();
         assert_eq!(
             std::fs::read_to_string(&floor).unwrap(),
-            "record-fields/v1\nrecord-fields/v2\ntool-routes/v1\n"
+            "record-fields/v1\nrecord-fields/v2\nrecord-fields/v3\ntool-routes/v1\n"
         );
         assert!(receiver.read_head(&addr()).await.unwrap().is_some());
     });
@@ -381,7 +381,7 @@ fn record_fields_floor_fences_a_move_without_declared_features() {
         activate().unwrap();
         assert_eq!(
             std::fs::read_to_string(&floor).unwrap(),
-            "record-fields/v1\nrecord-fields/v2\n"
+            "record-fields/v1\nrecord-fields/v2\nrecord-fields/v3\n"
         );
         assert!(receiver.read_head(&addr()).await.unwrap().is_some());
     });

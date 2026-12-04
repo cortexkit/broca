@@ -35,7 +35,7 @@ pub(super) fn render(frozen: &FrozenRenderConfig, opts: &CallOptions) -> Vec<u8>
     AnthropicMessages.render(frozen, opts)
 }
 
-pub(super) async fn session_at(records: &[Record]) -> Session<MemoryBackend> {
+pub(crate) async fn session_at(records: &[Record]) -> Session<MemoryBackend> {
     let mut session = Session::create(
         MemoryBackend::default(),
         SessionAddr("0123456789abcdef".into()),

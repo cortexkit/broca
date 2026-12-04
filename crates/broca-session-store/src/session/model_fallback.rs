@@ -170,6 +170,8 @@ mod tests {
                 run_id: "run".into(),
                 step_id: 1,
                 mid: Some("reply".into()),
+                started_at_ms: None,
+                account_ref: None,
             }),
             ..Default::default()
         }

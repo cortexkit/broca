@@ -94,6 +94,33 @@ impl Provider for LiveAnthropicProvider {
     fn set_step_route(&self, route: broca_core::refusal_fallback::StepRoute) {
         self.inner.set_step_route(route);
     }
+    fn refusal_fallback_plan(&self) -> Option<broca_core::refusal_fallback::ClientPlan> {
+        self.inner.refusal_fallback_plan()
+    }
+    fn set_fallback_target(&self, model: Option<&str>) {
+        self.inner.set_fallback_target(model);
+    }
+    fn sent_cache_ttl_ms(&self) -> Option<u64> {
+        self.inner.sent_cache_ttl_ms()
+    }
+    fn credited_retry_ready(
+        &self,
+        step_id: StepId,
+        retry: &broca_core::provider::CreditedRetry,
+    ) -> bool {
+        self.inner.credited_retry_ready(step_id, retry)
+    }
+    async fn credited_retry(
+        &self,
+        step_id: StepId,
+        opts: Arc<CallOptions>,
+        retry: broca_core::provider::CreditedRetry,
+        runtime: broca_core::provider::StepRuntime,
+    ) -> Option<tokio::sync::mpsc::Receiver<broca_protocol::NormalizedEvent>> {
+        self.inner
+            .credited_retry(step_id, opts, retry, runtime)
+            .await
+    }
     async fn step_with_runtime(
         &self,
         step_id: StepId,

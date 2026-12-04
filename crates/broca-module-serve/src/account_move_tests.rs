@@ -1125,6 +1125,8 @@ async fn a_routed_run_its_seal_ends_reports_its_end_to_routing() {
                         run_id: "sealed-run".into(),
                         step_id: 1,
                         mid: None,
+                        started_at_ms: None,
+                        account_ref: None,
                     },
                 ),
             ],

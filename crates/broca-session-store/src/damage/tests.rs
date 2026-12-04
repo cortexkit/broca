@@ -53,6 +53,8 @@ fn step(step_id: u64) -> Record {
         run_id: "r".into(),
         step_id,
         mid: None,
+        started_at_ms: None,
+        account_ref: None,
     })
 }
 

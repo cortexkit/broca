@@ -42,6 +42,12 @@ pub struct DeclaredMarker {
     pub stability_rank: u32,
 }
 
+/// Whether a request with marker order `version` places declared markers: versions 1 and 2 do;
+/// an absent (or unknown) version plans markers as before declarations existed and ignores them.
+pub fn places_declared_markers(version: Option<u32>) -> bool {
+    matches!(version, Some(1 | 2))
+}
+
 /// Select cache markers using the priority fixed when the session was admitted.
 /// Version 1 selects tail, ranked declarations, then system. An absent version preserves
 /// the original marker placement and therefore the original rendered request bytes.
@@ -62,7 +68,7 @@ pub fn plan_markers(
     version: Option<u32>,
     declared: &[DeclaredMarker],
 ) -> MarkerPlan {
-    if !matches!(version, Some(1 | 2)) {
+    if !places_declared_markers(version) {
         return plan_legacy_markers(
             lookback_blocks,
             max_breakpoints,

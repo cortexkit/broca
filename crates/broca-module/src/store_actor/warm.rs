@@ -338,6 +338,7 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> St
             let record = match super::keep_warm::warmed(
                 &broca_protocol::RunId(pending.run_id.clone()),
                 pending.step_id,
+                "keep_warm",
                 &pending.request_body_sha256,
                 &sent,
                 pending.ttl_ms,

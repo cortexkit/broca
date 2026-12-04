@@ -237,6 +237,8 @@ pub fn small_record(input: &mut Input<'_>) -> Record {
             run_id: input.string(),
             step_id: input.number(),
             mid: None,
+            started_at_ms: None,
+            account_ref: None,
         }),
         1 => Record::Marker(Marker {
             view_version: input.number(),

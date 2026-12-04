@@ -231,6 +231,8 @@ pub async fn store_snapshot(
                     run_id: NEXT_RUN.into(),
                     step_id: 1,
                     mid: None,
+                    started_at_ms: None,
+                    account_ref: None,
                 }),
             ];
             use broca_session_loop::Writer as _;

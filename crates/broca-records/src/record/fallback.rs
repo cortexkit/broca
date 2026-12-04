@@ -118,6 +118,21 @@ pub struct RefusalFallbackSchedule {
     /// back marks for the cache so the source model reads it again. Absent when unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kept_prefix_messages: Option<u64>,
+    /// The provider account the round's last step was sent on, when the run named one. A step
+    /// on another account ends the round before it. Skippable: absent, as on a schedule recorded
+    /// before it existed, nothing ends the round on an account move.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round_account: Option<String>,
+    /// A digest of the kept prefix (`kept_prefix_messages`' messages, role and content), which
+    /// the first request back checks before it marks that prefix for the cache. Skippable:
+    /// absent, the request back places no marker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_prefix_digest: Option<String>,
+    /// The version of the compaction view the round's last step was sent with, 0 when none had
+    /// been applied. A step with another view applied ends the round before it. Skippable:
+    /// absent, nothing ends the round on a view change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round_view: Option<u64>,
 }
 
 /// Where a refusal-fallback schedule stands.

@@ -29,6 +29,7 @@ fn attempt(
         recorded_at_ms: 2_000 + seq,
         served_account_ref: None,
         input_transformations: None,
+        routed_model: None,
     }
 }
 

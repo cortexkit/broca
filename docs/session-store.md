@@ -62,17 +62,20 @@ bytes a run renders (such as `preserved_reasoning`) follows the same rule: it ta
 `record-fields/vN`, listed in the coverage table's render-config member list, because a build
 that drops the member would resume the run with different requests. So does a member of the
 Claude refusal-fallback schedule (stored as JSON in a run start, step end or refusal) that
-changes where a resumed session sends its next step; the coverage table lists those too.
+changes where a resumed session sends its next step; the coverage table lists those too. The
+exception is a schedule member that can only end a round early (`round_account`, `round_view`):
+the table lists it as skippable, it takes no floor name, and a reader that drops it keeps the
+round going, as builds before it did.
 
 The names a build raises are `WRITTEN_RECORD_FIELDS_FEATURES` in `broca_records::floor`, a
-subset of the names it knows: `record-fields/v3` (the refusal-fallback facts) is known but not
-yet raised.
+subset of the names it knows: today `record-fields/v1` to `record-fields/v3` (v3 covers the
+refusal-fallback facts).
 
 When broca starts on a state root whose floor already lists `session-storage/v1` or
-`record-fields/v1` (a root whose sessions arrived by move), it durably adds `record-fields/v1`
-and `record-fields/v2` before opening sessions. An empty root does not raise these names at
-startup. Creating the first session raises all three names before writing it.
-Installing a received session also raises both record-fields names, even if the transfer did not
+`record-fields/v1` (a root whose sessions arrived by move), it durably adds every record-fields
+name it writes before opening sessions. An empty root does not raise these names at startup.
+Creating the first session raises them and `session-storage/v1` before writing it.
+Installing a received session also raises every record-fields name, even if the transfer did not
 declare them: the sender may have recorded the requirement in its state root's floor instead of
 the session head. If a raise fails, the operation stops rather than opening, creating, or
 installing a session without the required floor.
@@ -142,6 +145,17 @@ joins them again.
 History behind the view is read back on demand, block by block: the transcript directory finds the
 segment by ordinal, its header and index are read (and cached), and only the block holding the
 wanted entry is fetched, authenticated, decompressed and folded.
+
+A checkpoint's window entry (`EntryState`) may carry `fallback_reasoning` (field 4): the positions
+of the reasoning a Claude refusal fallback model wrote in that answer, copied from its Assistant
+record. The field is skippable and no `record-fields` floor covers it: a checkpoint without it, or
+a build that drops it, leaves no fallback reasoning out of requests back to the run's own model,
+which is the behaviour before the field existed.
+
+A checkpoint's run state (`Run`) may carry `client_step` (field 35): set when the current step's
+`StepStart` carries the client-mode stamp, so the run's `source_keep_warm` warms count toward the
+wait's keep-warm cap and spend. The field is skippable and no floor covers it: without it a source
+warm is not counted, which is how every run without a client plan folds.
 
 ## Resume
 

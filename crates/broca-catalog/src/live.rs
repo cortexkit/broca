@@ -35,8 +35,10 @@ pub use broca_provider::wire::{
 
 pub use broca_protocol::AuthMethod;
 
+mod client_plan;
 mod service_tier;
 mod unresolved_endpoint;
+use client_plan::freeze_client_fallback_plan;
 pub use service_tier::check_service_tier_level;
 use service_tier::{apply_service_tier, TierModes};
 pub use unresolved_endpoint::direct_url_placeholder;
@@ -145,6 +147,11 @@ pub struct ResolveOptions<'a> {
     /// resume keeps whatever its recorded config froze. `None` freezes nothing, so the episode's
     /// config and request bytes are exactly what they would be without the fallback.
     pub refusal_fallback_model: Option<&'a str>,
+    /// Freeze a `client`-mode fallback plan for a fresh episode whose model has an entry in
+    /// [`broca_core::refusal_fallback::CLIENT_FALLBACK_TABLE`] and is eligible (see
+    /// [`freeze_client_fallback_plan`]). False, and for every other episode, freezes nothing, so
+    /// the episode's config and request bytes are exactly what they would be without it.
+    pub refusal_fallback_client: bool,
 }
 
 fn freeze_tool_aliases(
@@ -1625,6 +1632,17 @@ fn resolve_provider_inner(
             ),
         }
     }
+    if opts.refusal_fallback_client {
+        freeze_client_fallback_plan(
+            &mut frozen,
+            &catalog,
+            provider_id,
+            model_id,
+            auth_method,
+            opts,
+            &|output_limit, context_limit| max_tokens_for(family, output_limit, context_limit),
+        );
+    }
     let resolved_base_url = frozen
         .base_url
         .clone()
@@ -2498,6 +2516,7 @@ mod preserved_reasoning_tests;
 
 #[cfg(test)]
 mod tests {
+    mod client_plan;
     #[test]
     fn temperature_catalog_resolution_and_join_use_current_model_facts() {
         use broca_protocol::request::ModelHandle;

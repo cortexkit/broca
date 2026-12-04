@@ -295,3 +295,15 @@ pub(super) fn name_resumed_from(batch: &mut [Record], first_seq: u64) {
         }
     }
 }
+
+/// How many messages a batch that closes the open tool turn places before anything after it:
+/// the assistant message and its results.
+pub(super) fn closing_places(
+    conversation: &broca_session_store::fold::conversation::Conversation,
+) -> u64 {
+    if conversation.open_tool_turn().is_some() {
+        2
+    } else {
+        0
+    }
+}

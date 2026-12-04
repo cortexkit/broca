@@ -504,6 +504,18 @@ pub struct RefusalFallbackConfig {
 }
 
 impl FrozenRenderConfig {
+    /// The render config a request this episode routed to `model` was rendered with: the
+    /// `client`-mode plan's target of that model, or else the single fallback the episode froze.
+    pub fn routed(&self, model: &broca_protocol::request::ModelHandle) -> Option<&Self> {
+        match &self.refusal_fallback_plan {
+            Some(plan) => plan.target(&model.model_id).map(|target| &target.frozen),
+            None => self
+                .refusal_fallback
+                .as_ref()
+                .map(|fallback| &fallback.frozen),
+        }
+    }
+
     /// The serialized member that holds [`FrozenRenderConfig::preserved_reasoning`].
     pub const PRESERVED_REASONING_MEMBER: &'static str = "preserved_reasoning";
     /// The serialized members that hold [`FrozenRenderConfig::refusal_fallback_mode`] and

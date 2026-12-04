@@ -211,6 +211,23 @@ fn same_call(held: &DisplayEvent, next: &DisplayEvent) -> bool {
     }
 }
 
+/// Tells a live display to drop what the step showed, when it showed anything: the call it came
+/// from failed or was discarded.
+pub(super) async fn reset_live_display(
+    out: Option<&tokio::sync::mpsc::Sender<broca_core::output_events::OutputEvent>>,
+    live: &mut bool,
+) {
+    if std::mem::take(live) {
+        if let Some(out) = out {
+            let _ = out
+                .send(broca_core::output_events::OutputEvent::Display(
+                    broca_protocol::DisplayEvent::DisplayReset,
+                ))
+                .await;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

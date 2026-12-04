@@ -91,6 +91,8 @@ fn retention_request_dumps_are_suppressed_before_any_write() {
                     auth: Arc::new(AuthHandle::None),
                     opts: Arc::new(options(ephemeral_session)),
                     step_id: StepId(1),
+                    kept: None,
+                    prepared: None,
                 }
                 .render()
                 .unwrap()
@@ -185,6 +187,8 @@ async fn retention_https_calls_private_diagnostics_on_every_retry() {
         auth: Arc::new(AuthHandle::None),
         opts: Arc::new(options(true)),
         step_id: StepId(1),
+        kept: None,
+        prepared: None,
     }
     .render()
     .unwrap();
@@ -214,6 +218,8 @@ async fn retention_https_calls_private_diagnostics_on_every_retry() {
             cache_ttl_ms: None,
             first_attempt: 0,
             route: broca_core::refusal_fallback::StepRoute::Source,
+            notes_sends: true,
+            stages_sends: false,
         },
         &clock,
         None,

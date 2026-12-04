@@ -1,7 +1,7 @@
 //! broca's settings schema is one the daemon's settings contract accepts, and its defaults
 //! are the defaults broca's readers already use.
 
-use serde_json::{json, Value};
+use serde_json::json;
 use subc_config::{Layer, Schema, ValidationContext};
 
 use super::{Settings, SCHEMA};
@@ -94,23 +94,18 @@ fn the_new_shapes_default_to_what_broca_does_today() {
         broca_core::SameAccountWait::default(),
         broca_core::SameAccountWait::Minutes(15)
     );
-    let shipped: Value = crate::refusal_fallback_config::DEFAULT_MAPPINGS
-        .iter()
-        .map(|(source, fallback)| ((*source).to_owned(), json!(fallback)))
-        .collect::<serde_json::Map<_, _>>()
-        .into();
-    // The resend block is optional, so a view that sets only `mode` holds no old switch: the
-    // mapping's default applies once the block is written.
+    // The mode's default is what a file without the block runs: broca retries refusals itself.
+    assert_eq!(defaults["anthropic_fallbacks"]["mode"], json!("client"));
     assert_eq!(
-        super::schema_document()["properties"]["anthropic_fallbacks"]["properties"]
-            ["refusal_resend"]["properties"]["models"]["default"],
-        shipped
+        crate::config::AnthropicFallbackConfig::default()
+            .mode
+            .as_str(),
+        "client"
     );
-    for key in ["mode", "server_side", "refusal_resend"] {
+    for key in ["server_side", "refusal_resend"] {
         assert!(
-            defaults
-                .get("anthropic_fallbacks")
-                .and_then(|block| block.get(key))
+            super::schema_document()["properties"]["anthropic_fallbacks"]["properties"]
+                .get(key)
                 .is_none(),
             "{key}"
         );
@@ -151,7 +146,7 @@ fn a_file_in_todays_unchanged_shapes_is_a_valid_user_layer() {
         "llm_tools": {"advertise_tags": true, "image_references": true},
         "backup_classes": ["head", "worker"],
         "providers": {"typesafe": {"base_url": "http://127.0.0.1:9/v1"}},
-        "anthropic_fallbacks": {"refusal_resend": {"enabled": true}},
+        "anthropic_fallbacks": {"mode": "server"},
         "session_storage": {"deployment_key_id": 1, "encryption": "on"},
     });
     schema()

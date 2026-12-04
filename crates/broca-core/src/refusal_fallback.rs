@@ -14,6 +14,9 @@
 use broca_protocol::request::ModelHandle;
 use broca_records::{record::RefusalFallbackPhase, record::RefusalFallbackSchedule};
 
+mod client;
+pub use client::*;
+
 /// Committed fallback responses in a round before the first doubling.
 pub const ROUND_STEPS: u32 = 10;
 /// Clean source responses after a round that make the next refusal start again at
@@ -109,6 +112,9 @@ pub fn on_source_refusal(
         idle_ttl_ms: None,
         idle_since_ms: None,
         kept_prefix_messages: None,
+        round_account: None,
+        round_view: None,
+        kept_prefix_digest: None,
     }
 }
 
@@ -169,6 +175,84 @@ pub fn on_episode_admitted(
         }
     }
     Some(schedule)
+}
+
+/// A `client`-mode episode's fallback table: for each requested model, the refusal categories it
+/// has fallbacks for and their targets, in the order they are tried. Anthropic names the
+/// category on the refusal (`stop_details.category`); only these two are routed, and a refusal
+/// of any other category, or of none, stands. The table matches anthropic-auth 2.18.0's, which
+/// has no per-model override, so it is fixed here rather than read from settings.
+pub const CLIENT_FALLBACK_TABLE: &[(&str, ClientFallbackRoutes)] = &[
+    ("claude-fable-5", FABLE_ROUTES),
+    ("claude-fable-5-1", FABLE_ROUTES),
+    ("claude-fable-5-2", FABLE_ROUTES),
+    (
+        "claude-opus-5-5",
+        &[
+            ("bio", &["claude-opus-4-8", "claude-opus-5"]),
+            ("cyber", &["claude-opus-4-8", "claude-opus-5"]),
+        ],
+    ),
+    (
+        "claude-opus-5",
+        &[
+            ("bio", &["claude-opus-4-8"]),
+            ("cyber", &["claude-opus-4-8"]),
+        ],
+    ),
+];
+
+/// One requested model's routes: each refusal category and its targets, in the order tried.
+pub type ClientFallbackRoutes = &'static [(&'static str, &'static [&'static str])];
+
+const FABLE_ROUTES: ClientFallbackRoutes = &[
+    ("bio", &["claude-opus-5", "claude-opus-4-8"]),
+    ("cyber", &["claude-opus-4-8", "claude-opus-5"]),
+];
+
+/// The provider every table model belongs to: a fallback runs on the same Claude account.
+pub const CLIENT_FALLBACK_PROVIDER: &str = "anthropic";
+
+/// `model`'s routes in [`CLIENT_FALLBACK_TABLE`], or `None` for a model with no client fallback.
+pub fn client_fallback_routes(model: &str) -> Option<ClientFallbackRoutes> {
+    CLIENT_FALLBACK_TABLE
+        .iter()
+        .find(|(source, _)| *source == model)
+        .map(|(_, routes)| *routes)
+}
+
+/// A `client`-mode episode's fallback plan as the run loop reads it: for each routed refusal
+/// category, the target models in the order they are tried, and what the loop needs to know
+/// about each target. The provider holds each target's render config.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientPlan {
+    pub routes: Vec<(String, Vec<String>)>,
+    pub targets: Vec<ClientTarget>,
+}
+
+/// One fallback target of a [`ClientPlan`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientTarget {
+    pub model: ModelHandle,
+    /// The target's context window, when the catalog knew it at admission. A request that
+    /// doesn't fit it isn't sent there.
+    pub context_limit: Option<u64>,
+}
+
+impl ClientPlan {
+    /// The target model ids for a refusal of `category`, in the order they are tried. Empty
+    /// when the category has no route, or the refusal named none.
+    pub fn targets_for(&self, category: Option<&str>) -> &[String] {
+        category
+            .and_then(|category| self.routes.iter().find(|(routed, _)| routed == category))
+            .map_or(&[], |(_, targets)| targets.as_slice())
+    }
+
+    pub fn target(&self, model: &str) -> Option<&ClientTarget> {
+        self.targets
+            .iter()
+            .find(|target| target.model.model_id == model)
+    }
 }
 
 /// Where the next step goes: the fallback model while a round is running and the run is
@@ -277,6 +361,35 @@ impl<'a> StepServing<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_client_table_routes_bio_and_cyber_in_the_reference_order() {
+        for fable in ["claude-fable-5", "claude-fable-5-1", "claude-fable-5-2"] {
+            assert_eq!(
+                client_fallback_routes(fable),
+                Some(
+                    &[
+                        ("bio", &["claude-opus-5", "claude-opus-4-8"][..]),
+                        ("cyber", &["claude-opus-4-8", "claude-opus-5"][..]),
+                    ][..]
+                ),
+                "{fable}"
+            );
+        }
+        let opus_5_5: &[(&str, &[&str])] = &[
+            ("bio", &["claude-opus-4-8", "claude-opus-5"]),
+            ("cyber", &["claude-opus-4-8", "claude-opus-5"]),
+        ];
+        assert_eq!(client_fallback_routes("claude-opus-5-5"), Some(opus_5_5));
+        let opus_5: &[(&str, &[&str])] = &[
+            ("bio", &["claude-opus-4-8"]),
+            ("cyber", &["claude-opus-4-8"]),
+        ];
+        assert_eq!(client_fallback_routes("claude-opus-5"), Some(opus_5));
+        for other in ["claude-opus-4-8", "claude-sonnet-5-5", "claude-haiku-5-5"] {
+            assert_eq!(client_fallback_routes(other), None, "{other}");
+        }
+    }
 
     fn source() -> ModelHandle {
         ModelHandle::new("anthropic", "claude-opus-5-5")

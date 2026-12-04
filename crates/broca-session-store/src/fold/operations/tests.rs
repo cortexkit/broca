@@ -55,6 +55,8 @@ fn step_start() -> Record {
         run_id: "r".into(),
         step_id: 1,
         mid: None,
+        started_at_ms: None,
+        account_ref: None,
     })
 }
 
@@ -1010,4 +1012,45 @@ fn a_view_that_kept_the_conversations_head_is_no_prefix_rebuild() {
         rebuilt(None),
         "a view recorded before the head was told apart"
     );
+}
+
+fn source_warm() -> Record {
+    Record::Warmed(crate::record::Warmed {
+        run_id: "r".into(),
+        step_id: 1,
+        trigger: Some("source_keep_warm".into()),
+        request_body_sha256: Digest([1; 32]),
+        warm_body_sha256: Digest([2; 32]),
+        usage: Usage::default(),
+        served_account_ref: None,
+        sent_at_ms: 10,
+        ttl_ms: None,
+        expires_at_ms: None,
+        attempt_id: None,
+        billing: None,
+        ratelimit_headers: None,
+        reached_cache: Some(true),
+        requested_cache_ttl_ms: None,
+    })
+}
+
+/// A run whose step carries the client-mode stamp counts its source warms toward the wait's
+/// keep-warm cap and spend, so they survive a restart; a run without the stamp folds a source
+/// warm exactly as before: not counted.
+#[test]
+fn only_a_client_step_counts_its_source_warms() {
+    let stamped = Record::StepStart(StepStart {
+        run_id: "r".into(),
+        step_id: 1,
+        mid: None,
+        started_at_ms: Some(5),
+        account_ref: None,
+    });
+    for (step, counted) in [(stamped, 1), (step_start(), 0)] {
+        let mut ops = Operations::default();
+        for record in [start(), step, source_warm()] {
+            ops.apply(&record).unwrap();
+        }
+        assert_eq!(ops.run.as_ref().unwrap().warms.len(), counted);
+    }
 }

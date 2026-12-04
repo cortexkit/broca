@@ -48,8 +48,9 @@ pub const RECORD_FIELDS_FEATURE_V2: &str = "record-fields/v2";
 /// State roots that may hold the Claude refusal-fallback facts that change what a resumed run
 /// sends: which thinking blocks a fallback model wrote, a refusal whose credited retry was still
 /// pending, the refusal round's category and idle clock, and the frozen fallback mode and target
-/// plan. A build that doesn't know them would route or render a resumed run differently. Builds
-/// that know this name read them; no build raises the floor with it yet.
+/// plan. A build that doesn't know them would route or render a resumed run differently. The
+/// store adds this name to the state root's feature floor before it writes any of these facts,
+/// as it does for the earlier names.
 pub const RECORD_FIELDS_FEATURE_V3: &str = "record-fields/v3";
 
 /// Every feature name this build knows, which `ck-broca --known-features` prints for release
@@ -83,8 +84,11 @@ pub fn record_fields_features() -> Vec<&'static str> {
 /// session, or installs a received one, oldest first. A name joins [`KNOWN_FEATURES`] one
 /// release before it joins this list: the build that first reads a format doesn't write it yet,
 /// so a rollback onto that reader stays possible until a later build writes it.
-pub const WRITTEN_RECORD_FIELDS_FEATURES: &[&str] =
-    &[RECORD_FIELDS_FEATURE_V1, RECORD_FIELDS_FEATURE_V2];
+pub const WRITTEN_RECORD_FIELDS_FEATURES: &[&str] = &[
+    RECORD_FIELDS_FEATURE_V1,
+    RECORD_FIELDS_FEATURE_V2,
+    RECORD_FIELDS_FEATURE_V3,
+];
 
 /// The newest record-fields floor name this build writes (the last of
 /// [`WRITTEN_RECORD_FIELDS_FEATURES`]): the one it raises the floor to before it writes a

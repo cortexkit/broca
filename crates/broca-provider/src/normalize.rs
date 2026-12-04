@@ -226,6 +226,10 @@ pub struct AnthropicNormalizer {
     /// Drop blocks the stream never finished when the response is a refusal that came after
     /// at least one completed tool call; see [`Self::with_refusal_tool_use_trim`].
     trim_refusal_after_tool_use: bool,
+    /// The final `message_delta`'s refusal details, when the response ended in a refusal.
+    refusal: Option<broca_protocol::provider::RefusalStop>,
+    /// The message's `message_start` carried content inline, which no block event repeats.
+    inline_content: bool,
 }
 
 impl AnthropicNormalizer {
@@ -293,6 +297,8 @@ impl AnthropicNormalizer {
             usage_iterations: None,
             requested_model: None,
             trim_refusal_after_tool_use: false,
+            refusal: None,
+            inline_content: false,
         }
     }
 
@@ -382,6 +388,10 @@ impl AnthropicNormalizer {
                 if let Some(u) = msg.and_then(|m| m.get("usage")) {
                     self.merge_usage(u);
                 }
+                self.inline_content = msg
+                    .and_then(|m| m.get("content"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|content| !content.is_empty());
                 // Each entry is kept even when its shape is unexpected: a report that cannot be
                 // read field by field still counts as a report.
                 if let Some(entries) = msg
@@ -607,6 +617,13 @@ impl AnthropicNormalizer {
                         evidence.lock().unwrap().finish_reason = Some(self.finish_reason);
                     }
                     self.stop_reason = Some(sr.to_owned());
+                    self.refusal = (sr == "refusal").then(|| {
+                        let mut stop = refusal_stop(
+                            v.get("delta").and_then(|delta| delta.get("stop_details")),
+                        );
+                        stop.unheld_content = self.inline_content;
+                        stop
+                    });
                 }
                 if let Some(u) = v.get("usage") {
                     self.merge_usage(u);
@@ -624,6 +641,11 @@ impl AnthropicNormalizer {
                 out.push(NormalizedEvent::Control(
                     ProviderControl::AssistantMessage { message },
                 ));
+                if let Some(refusal) = self.refusal.take() {
+                    out.push(NormalizedEvent::Control(ProviderControl::RefusalDetails {
+                        refusal,
+                    }));
+                }
                 out.push(NormalizedEvent::Control(ProviderControl::StepFinished {
                     raw_finish_reason: self.stop_reason.take(),
                     step_id: self.step_id,
@@ -998,6 +1020,29 @@ fn block_index(v: &Value) -> usize {
     v.get("index").and_then(Value::as_u64).unwrap_or(0) as usize
 }
 
+/// The refusal details Anthropic puts on the final `message_delta` (`stop_details` with
+/// `type: "refusal"`). A member of another shape is left out rather than guessed at.
+fn refusal_stop(details: Option<&Value>) -> broca_protocol::provider::RefusalStop {
+    let details =
+        details.filter(|details| details.get("type").and_then(Value::as_str) == Some("refusal"));
+    let text = |key: &str| {
+        details
+            .and_then(|details| details.get(key))
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+    };
+    broca_protocol::provider::RefusalStop {
+        category: text("category").map(str::to_owned),
+        prefill_claim: details
+            .and_then(|details| details.get("fallback_has_prefill_claim"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        credit: text("fallback_credit_token")
+            .map(|token| broca_protocol::provider::FallbackCredit::new(token.to_owned())),
+        unheld_content: false,
+    }
+}
+
 pub(crate) fn map_stop_reason(sr: &str) -> FinishReason {
     match sr {
         "end_turn" | "stop_sequence" => FinishReason::Stop,
@@ -1176,6 +1221,55 @@ mod tests {
             FinishReason::Length
         );
         assert_eq!(map_stop_reason("max_tokens"), FinishReason::Length);
+    }
+
+    /// A refusal's category, prefill claim and credit reach the run loop as one event before
+    /// the step finishes; the credit never prints or serializes. A refusal content block alone,
+    /// or a response that didn't end in a refusal, reports none.
+    #[test]
+    fn a_refusal_reports_its_details_and_keeps_its_credit_out_of_every_form() {
+        const TOKEN: &str = "fct_secret_credit_value";
+        let run = |delta: &str| {
+            let mut normalizer = AnthropicNormalizer::new(StepId(1));
+            normalizer.push_json(r#"{"type":"message_start","message":{"id":"m","usage":{"input_tokens":3,"output_tokens":1}}}"#).unwrap();
+            normalizer.push_json(delta).unwrap();
+            normalizer.push_json(r#"{"type":"message_stop"}"#).unwrap()
+        };
+        let events = run(&format!(
+            r#"{{"type":"message_delta","delta":{{"stop_reason":"refusal","stop_details":{{"type":"refusal","category":"cyber","fallback_credit_token":"{TOKEN}","fallback_has_prefill_claim":true}}}},"usage":{{"output_tokens":2}}}}"#
+        ));
+        let position = |wanted: fn(&ProviderControl) -> bool| {
+            events.iter().position(
+                |event| matches!(event, NormalizedEvent::Control(control) if wanted(control)),
+            )
+        };
+        let details = position(|c| matches!(c, ProviderControl::RefusalDetails { .. })).unwrap();
+        assert!(details < position(|c| matches!(c, ProviderControl::StepFinished { .. })).unwrap());
+        let NormalizedEvent::Control(ProviderControl::RefusalDetails { refusal }) =
+            &events[details]
+        else {
+            unreachable!()
+        };
+        assert_eq!(refusal.category.as_deref(), Some("cyber"));
+        assert!(refusal.prefill_claim);
+        assert_eq!(refusal.credit.as_ref().unwrap().expose(), TOKEN);
+        assert!(!format!("{events:?}").contains(TOKEN));
+        let NormalizedEvent::Control(control) = &events[details] else {
+            unreachable!()
+        };
+        assert!(!serde_json::to_string(control).unwrap().contains(TOKEN));
+        // A refusal without details reports an empty one; another stop reports none.
+        let bare = run(r#"{"type":"message_delta","delta":{"stop_reason":"refusal"}}"#);
+        assert!(bare.iter().any(|event| matches!(
+            event,
+            NormalizedEvent::Control(ProviderControl::RefusalDetails { refusal })
+                if *refusal == broca_protocol::provider::RefusalStop::default()
+        )));
+        let done = run(r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"}}"#);
+        assert!(!done.iter().any(|event| matches!(
+            event,
+            NormalizedEvent::Control(ProviderControl::RefusalDetails { .. })
+        )));
     }
 
     #[test]

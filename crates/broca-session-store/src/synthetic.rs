@@ -399,6 +399,8 @@ impl Writer {
             run_id: run_id.to_owned(),
             step_id,
             mid: Some(Self::mid(assistant_ordinal)),
+            started_at_ms: None,
+            account_ref: None,
         });
         let attempt = self.attempt(run_id, step_id);
         let assistant = self.assistant(run_id, step_id, content);
@@ -505,6 +507,8 @@ impl Writer {
             run_id: run_id.to_owned(),
             step_id,
             mid: Some(Self::mid(ordinal)),
+            started_at_ms: None,
+            account_ref: None,
         });
         let attempt = self.attempt(run_id, step_id);
         let text = self.text.words(self.shape.assistant_text_bytes * 2);

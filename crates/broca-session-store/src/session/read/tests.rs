@@ -762,6 +762,8 @@ fn an_id_a_steps_start_announced_resolves_in_the_window_and_sealed_history(ciphe
                 run_id: "r".into(),
                 step_id: 9,
                 mid: Some(mid.clone()),
+                started_at_ms: None,
+                account_ref: None,
             })
         };
         // A step that wrote nothing, then one whose answer is the next message.
@@ -870,6 +872,8 @@ fn records_from_a_seq_read_both_streams_sealed_and_open(cipher: Cipher) {
                         run_id: "r".into(),
                         step_id: (4 * n + part) as u64,
                         mid: None,
+                        started_at_ms: None,
+                        account_ref: None,
                     }),
                 );
                 let first = session.append(&batch, true).await.unwrap();

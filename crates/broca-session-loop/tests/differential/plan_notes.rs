@@ -557,7 +557,7 @@ async fn readiness_failure_sends_nothing_and_delivers_no_more_plan_notes() {
 #[path = "plan_notes/conservative.rs"]
 mod conservative;
 #[path = "plan_notes/historical.rs"]
-mod historical;
+pub(super) mod historical;
 
 #[path = "plan_notes/in_place.rs"]
 mod in_place;

@@ -314,6 +314,8 @@ async fn network_retry_cancel_interrupts_the_wait_without_model_deadlines() {
                     cache_ttl_ms: None,
                     first_attempt: 0,
                     route: broca_core::refusal_fallback::StepRoute::Source,
+                    notes_sends: true,
+                    stages_sends: false,
                 },
                 &RetryClock::default(),
                 None,

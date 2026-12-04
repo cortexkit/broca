@@ -55,6 +55,7 @@ async fn late_warm(actor: &mut StoreActor<LocalBackend>, run: &str) {
     let record = crate::store_actor::keep_warm::warmed(
         &RunId(run.into()),
         1,
+        "keep_warm",
         &"11".repeat(32),
         &sent,
         3_600_000,

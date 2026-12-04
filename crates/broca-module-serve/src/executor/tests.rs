@@ -443,6 +443,7 @@ fn resolve_for_test(
             frozen_account_ref: None,
             clock: None,
             refusal_fallback_model: None,
+            refusal_fallback_client: false,
             quota_observer: None,
         },
     );
@@ -478,6 +479,7 @@ fn chatgpt_pause_only_construction_is_gated_and_repaired_resume_is_strict() {
         frozen_account_ref: None,
         clock: None,
         refusal_fallback_model: None,
+        refusal_fallback_client: false,
         quota_observer: None,
     };
     let paused = AuthResolution {

@@ -28,7 +28,8 @@ fields!(Delivered {
 fields!(EntryState {
     facts,
     delivered,
-    turn
+    turn,
+    fallback_reasoning
 });
 fields!(Episode {
     run_id,

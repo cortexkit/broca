@@ -81,6 +81,12 @@ crate::message! {
         2 rep delivered: Delivered,
         /// For an assistant message that made tool calls: what reads serve about each call.
         3 opt turn: Arc<TurnFacts>,
+        /// For an assistant message: the positions, among its content blocks, of the reasoning a
+        /// Claude refusal fallback model wrote, from its record's `fallback_reasoning`. Requests
+        /// back to the run's own model leave such a block out where the run's own reasoning
+        /// comes before it in the same turn. Skippable: a reader that drops it, or a state
+        /// written without it, leaves no block out, as before the field existed.
+        4 rep fallback_reasoning: u32,
     }
 }
 
@@ -769,28 +775,42 @@ impl Conversation {
                         _ => None,
                     })
                     .collect();
+                let marked = EntryState {
+                    fallback_reasoning: assistant.fallback_reasoning.clone(),
+                    ..EntryState::default()
+                };
                 if assistant.budget_finalize == Some(true) {
                     // A run's budget-finalize step is its last, and the calls a provider emits in
                     // it anyway are never run, so they have no results. Its message enters at
-                    // once without them, keeping its text.
+                    // once without them, keeping its text, and its marks follow the blocks kept.
                     let mut message = Message::clone(&assistant.message);
+                    let kept: Vec<u32> = (0..message.content.len() as u32)
+                        .filter(|at| {
+                            !matches!(message.content[*at as usize], ContentBlock::ToolCall(_))
+                        })
+                        .collect();
                     message
                         .content
                         .retain(|block| !matches!(block, ContentBlock::ToolCall(_)));
-                    self.place(Arc::new(message), EntryState::default(), sources());
+                    let marked = EntryState {
+                        fallback_reasoning: marked
+                            .fallback_reasoning
+                            .iter()
+                            .filter_map(|at| kept.iter().position(|k| k == at))
+                            .map(|at| at as u32)
+                            .collect(),
+                        ..EntryState::default()
+                    };
+                    self.place(Arc::new(message), marked, sources());
                 } else if calls.is_empty() {
-                    self.place(
-                        Arc::clone(&assistant.message),
-                        EntryState::default(),
-                        sources(),
-                    );
+                    self.place(Arc::clone(&assistant.message), marked, sources());
                 } else {
                     self.open = Some(ToolTurn {
                         assistant: Arc::clone(&assistant.message),
                         calls,
                         replies: Vec::new(),
                     });
-                    self.open_entry = Some(EntryState::default());
+                    self.open_entry = Some(marked);
                     self.open_sources = OpenSources(seq.map(|seq| vec![seq]));
                 }
             }

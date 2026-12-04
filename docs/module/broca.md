@@ -431,56 +431,24 @@ For the `prefix_all` form: the text put before every tool name.
 
 ### `/anthropic_fallbacks`
 
-What happens when an Anthropic model refuses a turn. Choose with
-[`/anthropic_fallbacks/mode`](#/anthropic_fallbacks/mode), or with the older
-[`/anthropic_fallbacks/server_side`](#/anthropic_fallbacks/server_side) and
-[`/anthropic_fallbacks/refusal_resend`](#/anthropic_fallbacks/refusal_resend) settings. Don't
-use both ways at once.
+What happens when an Anthropic model refuses a turn, chosen with
+[`/anthropic_fallbacks/mode`](#/anthropic_fallbacks/mode). Earlier versions had two other
+switches here, `server_side` and `refusal_resend`. The Model Runner no longer accepts them,
+and converting the settings replaces them with the matching `mode`.
 
 ### `/anthropic_fallbacks/mode`
 
 Who retries a refused turn:
 
-- `client`: the Model Runner sends the refused turn again to another model, using the built-in
-  model list.
-- `server`: Anthropic hands the refused turn to another model itself.
-- `off`: nobody retries it.
+- `client`: the Model Runner sends the refused turn again to a fallback model, chosen from a
+  built-in list by the kind of refusal. For a while after that, the following requests also go
+  to the fallback model. Once the conversation has been idle longer than its prompt cache
+  lasts, requests go back to the model you asked for.
+- `server`: Anthropic hands the refused turn to another model itself, where the Model Catalog
+  says the model supports it, on Anthropic sign-in routes.
+- `off`: nobody retries it, and the refusal stands.
 
-It can't be set beside `server_side` or `refusal_resend`; keep only `mode`.
-
-- Default: unset, so the older settings decide
-- Takes effect: restart
-
-### `/anthropic_fallbacks/server_side`
-
-Asks Anthropic to hand a refused turn to another model itself. It applies only where the Model
-Catalog says the model supports it, and only on Anthropic sign-in (OAuth) routes.
-
-- Default: off
-- Takes effect: restart
-
-### `/anthropic_fallbacks/refusal_resend`
-
-Has the Model Runner send a refused turn again to another Anthropic model. Turn it on with
-[`/anthropic_fallbacks/refusal_resend/enabled`](#/anthropic_fallbacks/refusal_resend/enabled),
-and choose the models with
-[`/anthropic_fallbacks/refusal_resend/models`](#/anthropic_fallbacks/refusal_resend/models).
-An eligible Anthropic sign-in run resends the refused step once, to its mapped fallback model.
-
-### `/anthropic_fallbacks/refusal_resend/enabled`
-
-Turns the resend on. The model list does nothing while this is off.
-
-- Default: off
-- Takes effect: restart
-
-### `/anthropic_fallbacks/refusal_resend/models`
-
-Maps a refusing model to the model the turn is sent to. A list you set must not be empty, and
-it replaces the built-in list.
-
-- Default: `claude-opus-5-5`, `claude-opus-5`, `claude-fable-5` and `claude-fable-5-1` go to
-  `claude-opus-4-8`
+- Default: `client`
 - Takes effect: restart
 
 ### `/cache`

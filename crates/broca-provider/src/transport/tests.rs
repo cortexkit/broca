@@ -125,6 +125,8 @@ async fn assert_offloaded_render_matches_direct<F>(
         auth: Arc::new(AuthHandle::None),
         opts: Arc::new(opts),
         step_id: StepId(7),
+        kept: None,
+        prepared: None,
     };
     let offloaded = tokio::task::spawn_blocking(move || job.render())
         .await
@@ -277,6 +279,8 @@ async fn render_job_builds_tool_name_map_once() {
                 auth: Arc::new(AuthHandle::None),
                 opts: Arc::new(opts.clone()),
                 step_id: StepId(7),
+                kept: None,
+                prepared: None,
             };
             let builds = tokio::task::spawn_blocking(move || {
                 crate::tool_name_alias::reset_map_builds();
@@ -633,7 +637,7 @@ impl StreamNormalizer for SuccessAttemptNormalizer {
 }
 
 #[derive(Clone)]
-enum ScriptResponse {
+pub(super) enum ScriptResponse {
     Http {
         status: u16,
         headers: Vec<(&'static str, &'static str)>,
@@ -648,8 +652,8 @@ enum ScriptResponse {
     Disconnect,
 }
 
-struct ScriptedServer {
-    url: String,
+pub(super) struct ScriptedServer {
+    pub(super) url: String,
     requests: Arc<Mutex<Vec<Vec<u8>>>>,
     heads: Arc<Mutex<Vec<String>>>,
     task: tokio::task::JoinHandle<()>,
@@ -663,7 +667,7 @@ impl Drop for ScriptedServer {
 }
 
 impl ScriptedServer {
-    async fn start(script: Vec<ScriptResponse>) -> Self {
+    pub(super) async fn start(script: Vec<ScriptResponse>) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let address = listener.local_addr().unwrap();
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -712,7 +716,7 @@ impl ScriptedServer {
         }
     }
 
-    fn request_bodies(&self) -> Vec<Vec<u8>> {
+    pub(super) fn request_bodies(&self) -> Vec<Vec<u8>> {
         self.requests.lock().unwrap().clone()
     }
 
@@ -958,6 +962,8 @@ fn legacy_render_keeps_billing_only_metadata_absent() {
         auth: Arc::new(AuthHandle::None),
         opts: Arc::new(CallOptions::new(Vec::new())),
         step_id: StepId(1),
+        kept: None,
+        prepared: None,
     }
     .render()
     .unwrap();
@@ -2705,9 +2711,9 @@ async fn a_long_retry_after_chain_stops_at_the_retry_wall_budget() {
 }
 
 /// Serves one fixed fresh credential on every refresh request and counts the requests.
-struct FixedRefresher {
-    account_ref: Option<String>,
-    calls: std::sync::atomic::AtomicUsize,
+pub(super) struct FixedRefresher {
+    pub(super) account_ref: Option<String>,
+    pub(super) calls: std::sync::atomic::AtomicUsize,
 }
 
 impl super::CredentialRefresher for FixedRefresher {

@@ -60,9 +60,11 @@ use crate::writer::Writer;
 
 mod account_limit;
 mod attempt;
+pub(crate) use account_limit::run_selection;
 use account_limit::{account_limit_of, account_limit_pause, waited_for_routing};
 use attempt::{record_attempt, AttemptContext, RequestFacts};
 mod display;
+use display::reset_live_display;
 use display::restream;
 mod warming;
 pub(crate) use warming::Warming;
@@ -82,11 +84,12 @@ use call_plan::{hook_plan, plan_calls, CallPlan};
 mod dispatch;
 mod dispatch_records;
 use dispatch_records::{terminal, terminal_with_reason};
+mod client_fallback;
 mod live_step;
 mod model_step;
 pub(crate) use dispatch::Known;
 use dispatch::{dispatch_all, entry_guard, known_calls, tool_open_guard, DispatchPlan, Dispatched};
-use model_step::model_step;
+use model_step::{incomplete_stream, model_step};
 mod pause;
 mod refused;
 use pause::{pause, sign_in_at_start, sign_in_refused, take_deposited};
@@ -96,8 +99,8 @@ mod resolved;
 use resolved::{resolve, Resolved};
 mod stops;
 use stops::{
-    append_end, finish, finish_idle, hard_stop, name_resumed_from, pause_before_batch,
-    stop_before_batch, stopped_batch, stopped_batch_in,
+    append_end, closing_places, finish, finish_idle, hard_stop, name_resumed_from,
+    pause_before_batch, stop_before_batch, stopped_batch, stopped_batch_in,
 };
 mod sealing;
 pub use sealing::{continues_after_cut, seal, RESTART_RESENDS};
@@ -1946,18 +1949,6 @@ where
     result
 }
 
-async fn reset_live_display(out: Option<&mpsc::Sender<OutputEvent>>, live: &mut bool) {
-    if std::mem::take(live) {
-        if let Some(out) = out {
-            let _ = out
-                .send(OutputEvent::Display(
-                    broca_protocol::DisplayEvent::DisplayReset,
-                ))
-                .await;
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn drive_from_inner<W, P, T>(
     writer: &mut W,
@@ -2175,6 +2166,10 @@ where
     }
     // A resumed run that enters a step a restart cut numbers the step's tries after those its
     // records hold, the cut try among them, as a live step reentry does.
+    let mut step_clock = None;
+    // A `client`-mode round step the serving model refused for its context window: the step is
+    // entered again with the round ended, and goes once to the run's own model, uncompacted.
+    let mut round_overflowed = false;
     let (mut resumed_tries, durable_media_step) = match &reentry {
         None if run_state(writer).provider_call_started => {
             let step_id = run_state(writer).completed_steps + 1;
@@ -2184,6 +2179,8 @@ where
             let started = records.iter().any(|(_, record)| matches!(record,
                 Record::StepStart(start) if start.run_id == admission.run_id && start.step_id == step_id
             ));
+            let account = run_selection(seams, admission).and_then(|s| s.account_ref.clone());
+            step_clock = client_fallback::recorded_clock(&records, admission, step_id, account);
             (
                 Some((
                     step_id,
@@ -2266,6 +2263,7 @@ where
         }
         // Queued sends with a delivery order are read before the batch is built, since their
         // records may be sealed. One queued after this read waits for the next boundary.
+        client_fallback::start_clock(&mut step_clock, seams, admission, entering.is_none());
         let ordered = match entering {
             Some(_) => Default::default(),
             None => Box::pin(ordered_sends(writer, &mut sends_read)).await?,
@@ -2385,11 +2383,14 @@ where
                         batch.extend(placed_copies(operations, &run_id));
                         batch.extend(delivered);
                         step_guard = tool_open_guard(seams).at_step_start();
+                        let (started_at_ms, account_ref) = client_fallback::started(&step_clock);
                         batch.push(Record::StepStart(StepStart {
                             run_id: run_id.clone(),
                             step_id,
                             // Minted by the entry-facts writer once the batch's seqs are known.
                             mid: None,
+                            started_at_ms,
+                            account_ref,
                         }));
                         batch
                     },
@@ -2574,23 +2575,37 @@ where
         };
         // Client-side refusal fallback: the step goes to the run's refusal-fallback model while
         // the session's schedule says so, or when it is a step already refused and re-sent.
-        let fallback_allowed = plan_notes::fallback_carries(writer, admission)
+        let fallback_allowed = !std::mem::take(&mut round_overflowed)
+            && plan_notes::fallback_carries(writer, admission)
             && crate::refusal::carries_notes(&admission.render_config, &opts)
             && fallback_opts.as_ref().is_none_or(|fallback| {
                 crate::refusal::carries_notes(&admission.render_config, fallback)
             });
-        let mut route =
-            crate::refusal::Route::decide(writer, seams.provider, step_id, fallback_allowed)?;
+        let clock = || {
+            step_clock
+                .take()
+                .unwrap_or_else(|| client_fallback::clock(seams, admission))
+        };
+        let mut route = crate::refusal::Route::decide(
+            writer,
+            seams.provider,
+            step_id,
+            fallback_allowed,
+            clock,
+        )?;
         let target = route.fallback_target();
-        let opts = if target.is_some() {
+        let mut opts = if target.is_some() {
             fallback_opts.take().unwrap_or(opts)
         } else {
             opts
         };
-        let mut opts = opts;
         media_step.use_fallback(target.is_some());
         opts.media_fit = media_step.fit(compaction.is_some() && opts.media_fit.managed());
-        let opts = reserve_for(writer, step_id, opts, target);
+        let opts = route.prepare(
+            writer.conversation(),
+            reserve_for(writer, step_id, opts, target),
+            seams.provider.reasoning_is_prefix_bound(),
+        );
         let mut opts = Arc::new(opts);
         // A step resumed after a timed account pause is sent again only if it renders the request
         // the provider refused byte for byte; otherwise, the run ends interrupted rather than
@@ -2652,6 +2667,8 @@ where
                 live_display,
                 responses_removals.as_mut(),
                 tool_sets.through(),
+                None,
+                route.routing(),
             )
             .await?;
             // A failed call may be retried on a downgraded grammar or another account.
@@ -2680,6 +2697,21 @@ where
                     continue;
                 }
             }
+            // A `client`-mode episode retries or defers its own model's refusal itself.
+            let outcome = match outcome {
+                Ok(step) if route.client.is_some() => {
+                    client_fallback::after_refusal(writer, seams, admission, step_id, &opts)
+                        .refused(
+                            step,
+                            &mut route,
+                            first_attempt,
+                            live_display,
+                            tool_sets.through(),
+                        )
+                        .await?
+                }
+                outcome => outcome,
+            };
             // The run's own model refused the step: the refusal's billed usage and the schedule
             // it arms are durable before the same step is re-sent to the fallback model. The
             // refused answer is not kept. A resume after that barrier sends the step there.
@@ -2741,6 +2773,7 @@ where
             Err(StepFailure::Cancelled) => {
                 return finish(writer, seams, &admission.run_id, RunFinishReason::Cancelled).await;
             }
+            Err(StepFailure::NotSent) => unreachable!("only a fallback retry goes unsent"),
             Err(StepFailure::Error(error, retries, limited)) => {
                 // The error names the run's account or credential where it is scoped to one.
                 let selection = run_selection(seams, admission);
@@ -2824,16 +2857,18 @@ where
                 // refusal of the same step ends the run at the context ceiling, with the
                 // provider's numbers. Without a compaction provider the refusal ends the run as
                 // any error does.
+                let round_step = route.client.is_some() && route.fallback_target().is_some();
                 if error.class == broca_protocol::ErrorClass::ContextOverflow
-                    && compaction.is_some()
+                    && (compaction.is_some() || round_step)
                 {
                     use broca_core::compaction::view::{
                         reported_limit_tokens, reported_prompt_tokens,
                     };
                     let request_tokens = reported_prompt_tokens(&error.message);
-                    if entering
-                        .as_ref()
-                        .is_none_or(|entering| entering.overflow.is_none())
+                    if round_step
+                        || entering
+                            .as_ref()
+                            .is_none_or(|entering| entering.overflow.is_none())
                     {
                         let first_attempt = attempt::next_attempt(
                             &writer.open_log_records().await?,
@@ -2850,12 +2885,13 @@ where
                             retries,
                             first_attempt,
                             accepted_under,
-                            overflow: Some(broca_core::compaction_v2::request::Overflow {
-                                request_tokens,
-                            }),
+                            overflow: (!round_step).then_some(
+                                broca_core::compaction_v2::request::Overflow { request_tokens },
+                            ),
                             media: media_step,
                             release_baseline: step_guard.release_baseline(),
                         });
+                        round_overflowed = round_step;
                         continue;
                     }
                     let window = reported_limit_tokens(&error.message).or(admission.context_limit);
@@ -3175,7 +3211,7 @@ where
             &step.message,
             step.finish_reason == FinishReason::ContentFilter,
             step.served.served_model.as_deref(),
-            Some((seams.now_ms)()).filter(|at| *at != 0),
+            client_fallback::commit_clock(seams),
         )?;
         if refusal.after_tool_use {
             step.finish_reason = FinishReason::ToolCalls;
@@ -3224,7 +3260,7 @@ where
                         tags_v1: None,
                         budget_finalize: finalizing.then_some(true),
                         pruned: Vec::new(),
-                        fallback_reasoning: Vec::new(),
+                        fallback_reasoning: route.fallback_reasoning(&step.message.content),
                     }),
                     Record::StepEnd(StepEnd {
                         run_id: admission.run_id.clone(),
@@ -3861,6 +3897,8 @@ struct Step {
     retries_used: u32,
     served: Served,
     cuts: Vec<broca_protocol::provider::ToolArgsTrailingGarbage>,
+    /// Why the provider refused the step and how it may be retried, on a refused step.
+    refusal: Option<broca_protocol::provider::RefusalStop>,
 }
 
 /// What the provider said about how it served a step, from its `StepFinished`, recorded exactly
@@ -3939,34 +3977,10 @@ impl Served {
     }
 }
 
-/// The error a step fails with when the provider's stream ends without an answer and its final
-/// `Finished`.
-fn incomplete_stream() -> ProviderError {
-    ProviderError {
-        provider_details: None,
-        cause: None,
-        provider_subcode: None,
-        refusal: None,
-        class: broca_protocol::ErrorClass::ProviderUnavailable,
-        message:
-            "provider stream ended without an assembled assistant message and Finished control"
-                .into(),
-        status: None,
-        retry_after_secs: None,
-        provider_code: None,
-        resets_at_ms: None,
-        resets_at_source: None,
-        limit_window: None,
-        account_ref: None,
-        credential_id: None,
-        affordable_max_tokens: None,
-        account_continue: None,
-        media_failure: None,
-    }
-}
-
 enum StepFailure {
     Cancelled,
+    /// A fallback retry the provider never sent (only a refused step's retry can be one).
+    NotSent,
     /// The step failed, after this many retries. `limited` is its last attempt the provider
     /// refused because the account's limit was reached, with its record's seq: the evidence a
     /// timed pause on the same account may rest on.
@@ -4614,17 +4628,6 @@ fn structured_of(
     ))
 }
 
-/// The account the run uses: the one routing gives it now, else the one it froze at admission.
-pub(crate) fn run_selection<'a, P, T>(
-    seams: &'a Seams<'_, P, T>,
-    admission: &'a Admission,
-) -> Option<&'a broca_records::record::AuthSelection> {
-    seams
-        .auth_selection
-        .as_ref()
-        .or(admission.auth_selection.as_ref())
-}
-
 /// The step's request for the model it goes to, the run's own or the refusal-fallback model,
 /// with its output cap (see `output::reserve`).
 fn reserve_for<W: Writer>(
@@ -4645,16 +4648,6 @@ pub(crate) fn requested_cache_ttl(admission: &Admission) -> Option<u64> {
     let frozen: broca_provider::wire::FrozenRenderConfig =
         serde_json::from_value(Value::clone(&admission.render_config)).ok()?;
     broca_provider::cache_warm::requested_ttl_ms(&admission.model.provider_module_id, &frozen)
-}
-
-/// How many messages a batch that closes the open tool turn places before anything after it:
-/// the assistant message and its results.
-fn closing_places(conversation: &broca_session_store::fold::conversation::Conversation) -> u64 {
-    if conversation.open_tool_turn().is_some() {
-        2
-    } else {
-        0
-    }
 }
 
 /// What a resume finds of a submit the crash stopped before the run's end: the open turn's

@@ -33,26 +33,29 @@ fn the_defaults_pass_review() {
     assert_eq!(tuple.effective, schema().defaults());
 }
 
-/// A file a later build wrote sets only `anthropic_fallbacks.mode`. Its view carries no old
-/// switch, so this build accepts it; one that also sets an old switch is refused at the block.
+/// A file sets `anthropic_fallbacks.mode` alone; a view that still carries a removed switch is
+/// refused under the block, beside the mode or without it.
 #[test]
-fn a_lone_fallback_mode_passes_review_and_one_beside_an_old_switch_is_refused() {
+fn a_fallback_mode_passes_review_and_a_removed_switch_is_refused() {
     let tuple = review(
         &schema(),
-        &json!({"anthropic_fallbacks": {"mode": "client"}}),
+        &json!({"anthropic_fallbacks": {"mode": "server"}}),
     )
     .unwrap();
     assert_eq!(
         tuple.effective["anthropic_fallbacks"],
-        json!({"mode": "client"})
+        json!({"mode": "server"})
     );
-    let refusal = review(
-        &schema(),
-        &json!({"anthropic_fallbacks": {"mode": "client", "server_side": true}}),
-    )
-    .unwrap_err();
-    assert_eq!(refusal.code, RefusalCode::ValueInvalid);
-    assert_eq!(refusal.path, "/anthropic_fallbacks");
+    for view in [
+        json!({"anthropic_fallbacks": {"mode": "client", "server_side": true}}),
+        json!({"anthropic_fallbacks": {"refusal_resend": {"enabled": true}}}),
+    ] {
+        let refusal = review(&schema(), &view).unwrap_err();
+        assert!(
+            refusal.path.starts_with("/anthropic_fallbacks"),
+            "{view}: {refusal:?}"
+        );
+    }
 }
 
 #[test]
@@ -199,7 +202,6 @@ mod requests {
 
     /// The daemon checks a reply's paths against the leaves of its views: a map's entries and a
     /// tagged choice's members, never the object above them, and an empty map at its own path.
-    /// The resend block is optional, so the file writes it for its mapping's defaults to show.
     #[test]
     fn fields_are_the_leaves_the_views_name() {
         let reply = review_request(
@@ -207,7 +209,7 @@ mod requests {
             &ConfigReviewRequest::new(
                 0,
                 vec![user_file(Some(
-                    r#"{"anthropic_fallbacks": {"refusal_resend": {}}}"#,
+                    r#"{"cache": {"provider_ttl": {"anthropic": {"kind": "markers", "primary": "1h", "ephemeral": "5m"}}}}"#,
                 ))],
                 None,
             ),
@@ -217,7 +219,7 @@ mod requests {
             "/max_same_account_wait/kind",
             "/max_same_account_wait/minutes",
             "/context_management/default/kind",
-            "/anthropic_fallbacks/refusal_resend/models/claude-opus-5",
+            "/cache/provider_ttl/anthropic/primary",
             "/providers",
         ] {
             assert!(paths.contains(&leaf), "{leaf} missing from {paths:?}");
@@ -234,18 +236,20 @@ mod requests {
 
     /// A change inside a map or a tagged choice is reported at the leaves it changes, with the
     /// apply kind of the setting they belong to; a member the new choice drops reads null, and
-    /// map entries the file doesn't name keep their defaults.
+    /// a map entry the file repeats unchanged is no field.
     #[test]
     fn changes_inside_maps_and_choices_name_their_leaves() {
         let request = ConfigReviewRequest::new(
             1,
             vec![user_file(Some(
                 r#"{"max_same_account_wait": {"kind": "max"},
-                    "anthropic_fallbacks": {"refusal_resend": {"models": {"claude-opus-5": "claude-opus-4-8", "claude-haiku-5-5": "claude-opus-4-8"}}}}"#,
+                    "cache": {"provider_ttl": {
+                        "anthropic": {"kind": "markers", "primary": "1h", "ephemeral": "5m"},
+                        "openai": {"kind": "retention", "retention": "24h"}}}}"#,
             ))],
-            Some(approved(
-                json!({"anthropic_fallbacks": {"refusal_resend": {}}}),
-            )),
+            Some(approved(json!({"cache": {"provider_ttl": {
+                "anthropic": {"kind": "markers", "primary": "1h", "ephemeral": "5m"}
+            }}}))),
         );
         let reply = review_request(&schema(), &request);
         assert!(reply.refusals.is_empty(), "{:?}", reply.refusals);
@@ -264,16 +268,12 @@ mod requests {
             serde_json::to_value(&minutes.new).unwrap(),
             serde_json::to_value(subc_config::RecordedValue::new(Value::Null)).unwrap()
         );
-        let added = field("/anthropic_fallbacks/refusal_resend/models/claude-haiku-5-5");
+        let added = field("/cache/provider_ttl/openai/retention");
         assert_eq!(added.apply, ApplyKind::ModuleRestart);
         assert_eq!(added.old_source, Layer::Default);
-        // The entry the file repeats changes only its source; the others aren't fields at all.
-        assert_eq!(
-            field("/anthropic_fallbacks/refusal_resend/models/claude-opus-5").new_source,
-            Layer::User
-        );
         assert!(!changed_paths(&reply)
-            .contains(&"/anthropic_fallbacks/refusal_resend/models/claude-fable-5"));
+            .iter()
+            .any(|path| path.starts_with("/cache/provider_ttl/anthropic")));
     }
 
     #[test]

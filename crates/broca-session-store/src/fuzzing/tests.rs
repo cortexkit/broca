@@ -214,6 +214,8 @@ fn reading_a_small_block_allocates_in_proportion_to_it(cipher: Cipher) {
             run_id: "r".into(),
             step_id: 1,
             mid: None,
+            started_at_ms: None,
+            account_ref: None,
         }),
     )];
     let meta = segment::SegmentMeta {

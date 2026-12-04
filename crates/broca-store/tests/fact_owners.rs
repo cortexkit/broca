@@ -121,6 +121,7 @@ fn session_facts(flow: bool) -> RunAttemptFacts {
         recorded_at_ms: 1_015,
         served_account_ref: None,
         input_transformations: None,
+        routed_model: None,
     }];
     compute_attempt_facts(
         &records,

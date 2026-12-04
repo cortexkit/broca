@@ -66,6 +66,29 @@ pub type MediaRequestRenderer = dyn Fn(
     + Send
     + Sync;
 
+/// One in-request retry of a refused Claude step on a fallback target (see
+/// [`Provider::credited_retry`]). The retry is the refused request with only these changes: the
+/// target's model and an output cap that fits it, no `fallbacks`, the credit (when there is one)
+/// as `fallback_credit_token`, the billing signature made again, and, for a continuation, the
+/// refused answer's streamed blocks appended as the last message.
+#[derive(Clone)]
+pub struct CreditedRetry {
+    /// The target's catalog model id, on the run's provider.
+    pub model: String,
+    /// The refused attempt's measured input (uncached, cache-read and cache-written tokens),
+    /// which decides whether the request fits the target's window.
+    pub input_tokens: u64,
+    /// The refusal's credit, when Anthropic gave one. Without it the retry is still the refused
+    /// request, but its prompt is billed as an ordinary send.
+    pub credit: Option<broca_protocol::provider::FallbackCredit>,
+    /// The refused answer's streamed blocks, to continue from.
+    pub prefill: Option<Vec<broca_protocol::ContentBlock>>,
+    /// Fold per-message effort markers into one top-level effort, for a target that doesn't
+    /// take them. A folded retry carries no credit, because its body is no longer the refused
+    /// one; the provider refuses it when the body has no markers to fold.
+    pub folded: bool,
+}
+
 /// Per-call runtime state, kept out of the frozen request and rendering/cache domain.
 pub struct StepRuntime {
     pub cancel: CancellationToken,
@@ -213,6 +236,46 @@ pub trait Provider: Send + Sync {
     /// frozen-config blob always describe the episode's own (source) model. A provider without
     /// a refusal fallback ignores it.
     fn set_step_route(&self, _route: crate::refusal_fallback::StepRoute) {}
+
+    /// The `client`-mode fallback plan this episode froze at admission, or `None` when it froze
+    /// none: a refusal then never starts an in-request retry or a round of its own.
+    fn refusal_fallback_plan(&self) -> Option<crate::refusal_fallback::ClientPlan> {
+        None
+    }
+
+    /// Which of the plan's targets a fallback-routed step goes to. `None` sends it to the
+    /// single fallback the episode froze, if any. A provider without a plan ignores it.
+    fn set_fallback_target(&self, _model: Option<&str>) {}
+
+    /// The cache lifetime the last request this provider sent asked for, in milliseconds: the
+    /// longest its cache markers name, or the five-minute default when it placed none. `None`,
+    /// the default, when the provider didn't keep the request to read it from.
+    fn sent_cache_ttl_ms(&self) -> Option<u64> {
+        None
+    }
+
+    /// Whether [`Self::credited_retry`] would send `retry` for step `step_id`: the provider kept
+    /// the step's request and the target can take it. Asked before the step's refusal is made
+    /// durable, so a refusal no retry follows is recorded as the step's answer alone. The
+    /// default, false, is a provider that keeps no request.
+    fn credited_retry_ready(&self, _step_id: StepId, _retry: &CreditedRetry) -> bool {
+        false
+    }
+
+    /// Retry step `step_id`'s refused request on a fallback target: the exact request the step
+    /// was refused on, re-addressed as [`CreditedRetry`] describes. Its events stream as a
+    /// step's do. `None`, the default, when this provider kept no request for the step, the
+    /// target isn't in the plan, or the request can't be sent there (it doesn't fit the
+    /// target's window or output budget, or its effort markers don't suit the target).
+    async fn credited_retry(
+        &self,
+        _step_id: StepId,
+        _opts: Arc<CallOptions>,
+        _retry: CreditedRetry,
+        _runtime: StepRuntime,
+    ) -> Option<mpsc::Receiver<NormalizedEvent>> {
+        None
+    }
 
     /// Run ONE model step for `opts`. The returned receiver streams normalized
     /// events until the provider's terminal `Finished`/`Error`.
@@ -525,6 +588,32 @@ impl Provider for Box<dyn Provider> {
 
     fn set_step_route(&self, route: crate::refusal_fallback::StepRoute) {
         (**self).set_step_route(route);
+    }
+
+    fn refusal_fallback_plan(&self) -> Option<crate::refusal_fallback::ClientPlan> {
+        (**self).refusal_fallback_plan()
+    }
+
+    fn set_fallback_target(&self, model: Option<&str>) {
+        (**self).set_fallback_target(model);
+    }
+
+    fn credited_retry_ready(&self, step_id: StepId, retry: &CreditedRetry) -> bool {
+        (**self).credited_retry_ready(step_id, retry)
+    }
+
+    fn sent_cache_ttl_ms(&self) -> Option<u64> {
+        (**self).sent_cache_ttl_ms()
+    }
+
+    async fn credited_retry(
+        &self,
+        step_id: StepId,
+        opts: Arc<CallOptions>,
+        retry: CreditedRetry,
+        runtime: StepRuntime,
+    ) -> Option<mpsc::Receiver<NormalizedEvent>> {
+        (**self).credited_retry(step_id, opts, retry, runtime).await
     }
 
     async fn step(&self, step_id: StepId, opts: &CallOptions) -> mpsc::Receiver<NormalizedEvent> {

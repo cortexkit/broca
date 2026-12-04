@@ -995,6 +995,7 @@ pub(crate) mod tests {
                         recorded_at_ms: 160,
                         served_account_ref: None,
                         input_transformations: None,
+                        routed_model: None,
                     })
                 }
                 _ => None,

@@ -497,6 +497,15 @@ state! {
             reset: "step_start",
             bound: Bound::Fixed,
         },
+        /// Set when the current step's `StepStart` carries the client-mode stamp
+        /// (`StepStart::started_at_ms`, written only by an episode with a client fallback plan):
+        /// then the run's source warms (`source_keep_warm`) count toward its keep-warm cap and
+        /// spend like its other warms. Every other run counts only `keep_warm` warms.
+        35 opt pub client_step: bool => {
+            owner: "run loop",
+            reset: "step_start",
+            bound: Bound::Fixed,
+        },
     }
 }
 
@@ -600,6 +609,7 @@ impl Run {
             end_error: None,
             end_usage: None,
             step_mid: None,
+            client_step: None,
             warms: Vec::new(),
             keep_warm: start.keep_warm.clone(),
             on_restart: start.on_restart.clone(),
@@ -2208,6 +2218,7 @@ impl Operations {
                 run.step_request = None;
                 run.step_attempt = None;
                 run.step_mid = start.mid.clone();
+                run.client_step = start.started_at_ms.map(|_| true);
                 run.warms.clear();
                 run.provider_call_started = true;
                 run.account_limit_pause = None;
@@ -2363,8 +2374,10 @@ impl Operations {
                 run.refrozen_auth = Some(refrozen.auth_selection.clone());
             }
             Record::Warmed(warmed)
-                if warmed.trigger.as_deref() == Some("keep_warm")
-                    && warmed.run_id == run.run_id =>
+                if warmed.run_id == run.run_id
+                    && (warmed.trigger.as_deref() == Some("keep_warm")
+                        || (warmed.trigger.as_deref() == Some("source_keep_warm")
+                            && run.client_step == Some(true))) =>
             {
                 run.warms.push(WarmSpend {
                     step_id: warmed.step_id,

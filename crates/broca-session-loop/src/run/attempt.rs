@@ -82,6 +82,7 @@ pub(super) fn attempt_record(
         requested_ttl_ms,
         account_limit_pause,
         request,
+        routed_model,
     } = context;
     let disposition = account_limit_pause
         .then(|| {
@@ -119,6 +120,13 @@ pub(super) fn attempt_record(
         broca_core::cache_warm::attempt_reached_the_cache(attempt.http_status, &attempt.outcome);
     let request_body_sha256 = digest(take("request_body_sha256"), "request_body_sha256")?;
     let response_body_sha256 = digest(take("response_body_sha256"), "response_body_sha256")?;
+    // Kept beside the provider's evidence; billing reads it (see `crate::billing`).
+    if let Some(model) = routed_model {
+        fields.insert(
+            ROUTED_MODEL.into(),
+            serde_json::to_value(model).map_err(|e| invalid(&e.to_string()))?,
+        );
+    }
     let telemetry = (!fields.is_empty()).then(|| Value::Object(std::mem::take(fields)));
     Ok(Record::Attempt(Attempt {
         run_id: run_id.into(),
@@ -156,7 +164,7 @@ pub(super) fn attempt_record(
         tools_digest: Some(request.tools_digest.clone()),
         system_digest: Some(request.system_digest.clone()),
         signed_floor: request.signed_floor.clone(),
-        removed_reasoning: Vec::new(),
+        removed_reasoning: request.removed_reasoning.clone(),
     }))
 }
 
@@ -175,6 +183,7 @@ pub(super) fn cut_attempt_record(
         cut.tools_digest = None;
         cut.system_digest = None;
         cut.signed_floor = None;
+        cut.removed_reasoning = Vec::new();
     }
     Ok(record)
 }
@@ -195,6 +204,9 @@ pub(super) fn next_attempt(records: &[(u64, Record)], run_id: &str, step_id: u64
         .unwrap_or(0)
 }
 
+/// The telemetry member naming the fallback target a `client`-mode attempt went to.
+pub(crate) const ROUTED_MODEL: &str = "routed_model";
+
 /// What every attempt of one step records alike.
 #[derive(Debug, Clone, Default)]
 pub(super) struct AttemptContext {
@@ -207,6 +219,9 @@ pub(super) struct AttemptContext {
     pub account_limit_pause: bool,
     /// What the step's request offered.
     pub request: RequestFacts,
+    /// The fallback target a `client`-mode step's request went to instead of the run's own
+    /// model, which billing names as the attempt's model.
+    pub routed_model: Option<broca_protocol::request::ModelHandle>,
 }
 
 /// What a step's request offers its provider, for the step events that compare requests: its
@@ -218,6 +233,8 @@ pub(super) struct RequestFacts {
     pub tools_digest: String,
     pub system_digest: String,
     pub signed_floor: Option<String>,
+    /// The fallback reasoning the request left out (see `crate::refusal::return_path`).
+    pub removed_reasoning: Vec<broca_session_store::record::RemovedReasoning>,
 }
 
 impl RequestFacts {
@@ -248,6 +265,7 @@ impl RequestFacts {
             tools_digest: digest(json!(opts.tools.as_slice())),
             system_digest: digest(json!(system)),
             signed_floor,
+            removed_reasoning: Vec::new(),
         }
     }
 }

@@ -504,10 +504,9 @@ fn rebuild_predecessor(recorded: broca_core::provider::CachePredecessor) -> Opti
         .clone();
     let frozen: FrozenRenderConfig =
         serde_json::from_value(request.config.frozen_render_config).ok()?;
-    let frozen = if request.route.is_some() {
-        frozen.refusal_fallback?.frozen
-    } else {
-        frozen
+    let frozen = match &request.route {
+        Some(route) => frozen.routed(&route.model)?.clone(),
+        None => frozen,
     };
     let mut provenance = broca_protocol::render_provenance::RenderProvenance::default();
     let body = crate::registry::wire_family(frozen.family_id)?.render_with_provenance(

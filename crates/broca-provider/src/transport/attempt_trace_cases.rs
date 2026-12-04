@@ -597,6 +597,8 @@ pub(super) fn seal() -> StepSeal<'static> {
         cache_ttl_ms: None,
         first_attempt: FIRST_ATTEMPT,
         route: broca_core::refusal_fallback::StepRoute::Source,
+        notes_sends: true,
+        stages_sends: false,
     }
 }
 

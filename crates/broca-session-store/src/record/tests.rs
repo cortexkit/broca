@@ -198,6 +198,8 @@ fn one_of_each() -> Vec<Record> {
             run_id: "run-1".into(),
             step_id: 1,
             mid: Some("gabc.4".into()),
+            started_at_ms: None,
+            account_ref: None,
         }),
         Record::StepEnd(StepEnd {
             run_id: "run-1".into(),
@@ -725,4 +727,178 @@ fn tag_ranges_hold_exactly_their_numbers() {
     assert!(TagRange::holds(&ranges, u64::MAX));
     assert!(TagRange::of_sorted(&[]).is_empty());
     assert!(!TagRange::holds(&[], 1));
+}
+
+/// What a client-mode episode writes that an older broca can meet after a rollback, one record
+/// per shape: a step start with the client-mode stamp, an attempt naming its routed model and
+/// the fallback reasoning its request left out, a refusal recorded before its retry (credited,
+/// with its category and no schedule), an answer with the fallback model's reasoning marked, a
+/// step end whose round carries every schedule member this build writes, and a source warm.
+fn client_mode_records() -> Vec<Record> {
+    let records = one_of_each();
+    let pick = |kind: &str| {
+        records
+            .iter()
+            .find(|record| record.name() == kind)
+            .cloned()
+            .unwrap()
+    };
+    let model = |id: &str| serde_json::json!({"provider_module_id": "anthropic", "model_id": id});
+    let schedule = serde_json::json!({
+        "source": model("claude-opus-5-5"),
+        "fallback": model("claude-opus-4-8"),
+        "phase": {"kind": "fallback", "remaining": 9},
+        "re_refusals": 0,
+        "updated_at_ms": 1_800_000_000_000_u64,
+        "category": "cyber",
+        "idle_ttl_ms": 300_000,
+        "idle_since_ms": 1_800_000_000_000_u64,
+        "kept_prefix_messages": 1,
+        "kept_prefix_digest": "5f".repeat(32),
+        "round_account": "acct-a",
+        "round_view": 0,
+    });
+    serde_json::from_value::<broca_records::record::RefusalFallbackSchedule>(schedule.clone())
+        .expect("this build's schedule");
+    let mut start = pick("StepStart");
+    if let Record::StepStart(record) = &mut start {
+        record.started_at_ms = Some(1_800_000_000_000);
+        record.account_ref = Some("acct-a".into());
+    }
+    let mut attempt = pick("Attempt");
+    if let Record::Attempt(record) = &mut attempt {
+        record.telemetry =
+            Some(serde_json::json!({"routed_model": model("claude-opus-4-8")}).into());
+        record.removed_reasoning = vec![RemovedReasoning {
+            mid: "m7".into(),
+            part: 1,
+        }];
+    }
+    let refused = Record::StepRefused(StepRefused {
+        run_id: "run-1".into(),
+        step_id: 1,
+        usage: Usage {
+            input_tokens: Some(100),
+            ..Usage::default()
+        },
+        served_model: None,
+        usage_iterations: None,
+        discarded_blocks: 0,
+        schedule: serde_json::Value::Null,
+        ts_ms: Some(1_800_000_000_000),
+        by_model: Vec::new(),
+        category: Some("cyber".into()),
+        credited: Some(true),
+    });
+    let mut assistant = pick("Assistant");
+    if let Record::Assistant(record) = &mut assistant {
+        record.fallback_reasoning = vec![0, 2];
+    }
+    let mut end = pick("StepEnd");
+    if let Record::StepEnd(record) = &mut end {
+        record.fallback = Some(
+            serde_json::json!({
+                "route": {"model": model("claude-opus-4-8"), "reason": "refusal"},
+                "refusal_fallback": schedule,
+            })
+            .into(),
+        );
+    }
+    let warmed = Record::Warmed(Warmed {
+        run_id: "run-1".into(),
+        step_id: 1,
+        trigger: Some("source_keep_warm".into()),
+        request_body_sha256: Digest([1; 32]),
+        warm_body_sha256: Digest([2; 32]),
+        usage: Usage::default(),
+        served_account_ref: None,
+        sent_at_ms: 1_800_000_000_000,
+        ttl_ms: Some(300_000),
+        expires_at_ms: Some(1_800_000_300_000),
+        attempt_id: None,
+        billing: None,
+        ratelimit_headers: None,
+        reached_cache: Some(true),
+        requested_cache_ttl_ms: None,
+    });
+    vec![
+        pick("RunStart"),
+        start,
+        attempt,
+        refused,
+        assistant,
+        end,
+        warmed,
+    ]
+}
+
+/// The checkpoint a client-mode session's next log starts with, folded from
+/// [`client_mode_records`]: its conversation holds the answer with the fallback model's reasoning
+/// marked (the window entry's `fallback_reasoning`, field 4), and its run state was stamped by a
+/// client-mode step (`client_step`, field 35).
+fn client_mode_checkpoint() -> crate::checkpoint::Checkpoint {
+    let records = client_mode_records();
+    let mut conversation = crate::fold::conversation::Conversation::new(false);
+    let input = one_of_each()
+        .into_iter()
+        .find(|record| record.name() == "Input")
+        .unwrap();
+    conversation.apply(&input).expect("the input folds");
+    let mut operational = crate::fold::operations::Operations::default();
+    for record in &records {
+        match record.stream() {
+            Stream::Transcript => conversation.apply(record).expect("the answer folds"),
+            Stream::Ledger => operational.apply(record).expect("the ledger folds"),
+        }
+    }
+    let run = operational.run.as_ref().expect("a run");
+    assert_eq!(run.client_step, Some(true), "the step's stamp folded");
+    assert!(
+        conversation
+            .entries
+            .iter()
+            .chain(conversation.open_entry.iter())
+            .any(|entry| !entry.fallback_reasoning.is_empty()),
+        "the answer's marks folded"
+    );
+    crate::checkpoint::Checkpoint {
+        covers_through: records.len() as u64 + 1,
+        next_seq: records.len() as u64 + 2,
+        conversation,
+        operational,
+        transcript_base: None,
+        ledger_base: None,
+        activity_ms: None,
+        media: None,
+    }
+}
+
+/// The bytes of [`client_mode_records`], one `kind hex-body` line each, and of
+/// [`client_mode_checkpoint`] on a last `checkpoint hex-body` line. The fixture is what an older
+/// build is checked against: 0.4.183 decodes every line, folds the records and loads the
+/// checkpoint, with that release's own codec. A change to these bytes needs that check again
+/// before it ships. To re-run it: set `BROCA_WRITE_ROLLBACK_FIXTURE` to a path and run this test
+/// to write the fixture there, then run `.cortexkit/scripts/rollback-0.4.183-check.sh` from the
+/// worktree root on a Linux build host (it builds 0.4.183 from its tag and checks the file).
+#[test]
+fn client_mode_records_keep_the_bytes_an_older_reader_was_checked_on() {
+    use crate::codec::Message as _;
+    let mut text: String = client_mode_records()
+        .iter()
+        .map(|record| {
+            format!(
+                "{} {}\n",
+                record.kind(),
+                crate::codec::hex(&record.encode_body())
+            )
+        })
+        .collect();
+    text.push_str(&format!(
+        "checkpoint {}\n",
+        crate::codec::hex(&client_mode_checkpoint().encode())
+    ));
+    if let Ok(path) = std::env::var("BROCA_WRITE_ROLLBACK_FIXTURE") {
+        std::fs::write(path, &text).unwrap();
+    }
+    assert_eq!(text, include_str!("rollback_fixture.txt"));
 }

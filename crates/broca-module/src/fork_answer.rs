@@ -418,14 +418,11 @@ impl Rebuilt {
         let source: broca_provider::wire::FrozenRenderConfig =
             serde_json::from_value(request.config.frozen_render_config.clone())
                 .map_err(|error| format!("the head's media render config: {error}"))?;
-        let frozen = if request.route.is_some() {
-            &source
-                .refusal_fallback
-                .as_ref()
-                .ok_or("the head's recorded fallback has no frozen render config")?
-                .frozen
-        } else {
-            &source
+        let frozen = match &request.route {
+            Some(route) => source
+                .routed(&route.model)
+                .ok_or("the head's recorded fallback has no frozen render config")?,
+            None => &source,
         };
         media.render(frozen, &request.opts)
     }

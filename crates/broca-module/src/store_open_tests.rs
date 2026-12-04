@@ -1384,7 +1384,7 @@ async fn record_fields_floor_is_raised_on_startup_before_sessions_are_opened() {
     let runtime = runtime(&root).await;
     assert_eq!(
         std::fs::read_to_string(&floor).unwrap(),
-        "record-fields/v1\nrecord-fields/v2\nsession-storage/v1\n",
+        "record-fields/v1\nrecord-fields/v2\nrecord-fields/v3\nsession-storage/v1\n",
         "the floor must be on disk before the restarted store opens or writes a session"
     );
     let (opener, registry) = module(&root, runtime.clone());
@@ -1414,7 +1414,7 @@ async fn record_fields_floor_is_raised_on_startup_of_a_move_only_root() {
     let _runtime = runtime(&root).await;
     assert_eq!(
         std::fs::read_to_string(&floor).unwrap(),
-        "record-fields/v1\nrecord-fields/v2\n"
+        "record-fields/v1\nrecord-fields/v2\nrecord-fields/v3\n"
     );
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -1443,7 +1443,7 @@ async fn record_fields_floor_is_raised_by_the_first_session_on_a_new_root() {
     );
     assert_eq!(
         std::fs::read_to_string(&floor).unwrap(),
-        "record-fields/v1\nrecord-fields/v2\nsession-storage/v1\n"
+        "record-fields/v1\nrecord-fields/v2\nrecord-fields/v3\nsession-storage/v1\n"
     );
     assert!(registry.stop_and_seal().await);
     std::fs::remove_dir_all(root).unwrap();

@@ -176,6 +176,11 @@ const REFUSAL_SCHEDULE_MEMBERS: &[(&str, &str)] = &[
     ("kept_prefix_messages", V3),
 ];
 
+// Schedule members a reader may drop without changing a resumed session's next request beyond
+// what it did before they existed: each only ends a round early, so a reader without it keeps
+// the round going, as it always did. They take no floor name.
+const SKIPPABLE_SCHEDULE_MEMBERS: &[&str] = &["round_account", "round_view", "kept_prefix_digest"];
+
 fn numbered_names(rows: &[FloorRow]) -> impl Iterator<Item = (u32, &'static str)> + '_ {
     rows.iter().map(|&(number, name, _)| (number, name))
 }
@@ -259,6 +264,9 @@ fn codec_floor_coverage() {
         idle_ttl_ms: Some(300_000),
         idle_since_ms: Some(1),
         kept_prefix_messages: Some(3),
+        round_account: Some("account".into()),
+        round_view: Some(2),
+        kept_prefix_digest: Some("d".into()),
     };
     let written = serde_json::to_value(&schedule).unwrap();
     let written: BTreeSet<&str> = written
@@ -282,12 +290,14 @@ fn codec_floor_coverage() {
             member
         })
         .collect();
+    let skippable: BTreeSet<&str> = SKIPPABLE_SCHEDULE_MEMBERS.iter().copied().collect();
+    assert!(listed.is_disjoint(&skippable));
     assert_eq!(
         written
             .difference(&original)
             .copied()
             .collect::<BTreeSet<_>>(),
-        listed,
+        listed.union(&skippable).copied().collect::<BTreeSet<_>>(),
         "update the refusal schedule member feature-floor coverage table",
     );
 }

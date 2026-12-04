@@ -1,4 +1,15 @@
-use super::{run_selection, run_state, Admission, LoopError, Seams, Writer};
+use super::{run_state, Admission, LoopError, Seams, Writer};
+
+/// The account the run uses: the one routing gives it now, else the one it froze at admission.
+pub(crate) fn run_selection<'a, P, T>(
+    seams: &'a Seams<'_, P, T>,
+    admission: &'a Admission,
+) -> Option<&'a broca_records::record::AuthSelection> {
+    seams
+        .auth_selection
+        .as_ref()
+        .or(admission.auth_selection.as_ref())
+}
 use broca_core::account_limit_pause::{FailedAccountLimitAttempt, PauseBudget};
 use broca_core::provider::Provider;
 use broca_protocol::{PauseReason, ProviderError, StepId};

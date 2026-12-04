@@ -71,6 +71,51 @@ impl ToolArgsTrailingGarbage {
     }
 }
 
+/// What a provider reported about a refusal (Anthropic's `stop_details` with `type: "refusal"`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefusalStop {
+    /// What the refusal was about (`bio`, `cyber`, ...), which picks the fallback targets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    /// `fallback_has_prefill_claim`: a credited retry may continue the refused answer from
+    /// the content already streamed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prefill_claim: bool,
+    /// `fallback_credit_token`, when the refused prefix was cache-warm: it lets one retry of
+    /// the exact refused request on another model read that prefix from the cache. A secret,
+    /// held in memory only for that retry: it never serializes and never prints.
+    #[serde(skip)]
+    pub credit: Option<FallbackCredit>,
+    /// The refused answer showed content its assembled message doesn't hold block for block
+    /// (Anthropic's `message_start` can carry content inline, which no block event repeats): it
+    /// counts as streamed, but can't be continued exactly.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unheld_content: bool,
+}
+
+/// A fallback credit token. Its `Debug` form hides the value, and it has no `Serialize`, so it
+/// can reach no record, log line, dump or reply by accident; [`FallbackCredit::expose`] is the
+/// one way to read it, for the retry request that spends it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct FallbackCredit(String);
+
+impl FallbackCredit {
+    pub fn new(token: String) -> Self {
+        Self(token)
+    }
+
+    /// The token itself, for the one request body that carries it.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for FallbackCredit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FallbackCredit(<redacted>)")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ProviderControl {
@@ -86,6 +131,10 @@ pub enum ProviderControl {
     /// A locally cut attempt completed the step, but this call must receive an error,
     /// never dispatch. Transient control metadata; persisted using the existing ToolResult.
     ToolArgsTrailingGarbage { cut: ToolArgsTrailingGarbage },
+    /// The step ended in a refusal, and the provider said why and how it may be retried
+    /// (Anthropic's `stop_details` on the final `message_delta`). Sent just before
+    /// `StepFinished`. Transient: never stored, and its credit never serializes.
+    RefusalDetails { refusal: RefusalStop },
     /// Step boundary closed, with authoritative usage + finish reason.
     StepFinished {
         step_id: StepId,

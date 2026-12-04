@@ -20,7 +20,10 @@ impl<F: WireFamily + 'static> RenderJob<F> {
             &tools,
             &self.opts.prompt,
         ));
-        let body = if let Some(renderer) = &self.media_renderer {
+        let body = if let Some(prepared) = &self.prepared {
+            // A credited retry re-sends the refused request as edited, never a new render.
+            prepared.body.clone()
+        } else if let Some(renderer) = &self.media_renderer {
             // A media render builds its own tool-name map: this callback API carries no shared map.
             renderer(
                 &serde_json::to_value(&*self.frozen).expect("frozen render config serializes"),
@@ -96,12 +99,85 @@ impl<F: WireFamily + 'static> RenderJob<F> {
         request.cache_model = self
             .cache_provider
             .map(|provider| format!("{provider}/{}", self.frozen.wire_model_id));
-        maybe_dump_rendered_request(&request.body, &self.opts, self.step_id);
+        match &self.prepared {
+            // The retry's body carries the credit, which a dump never holds.
+            Some(prepared) => {
+                request.send_once = true;
+                request.credit = prepared
+                    .secret
+                    .clone()
+                    .map(broca_protocol::provider::FallbackCredit::new);
+                maybe_dump_rendered_request(&prepared.masked(), &self.opts, self.step_id)
+            }
+            None => {
+                maybe_dump_rendered_request(&request.body, &self.opts, self.step_id);
+                if let Some(kept) = &self.kept {
+                    *kept.lock().unwrap() = Some((self.step_id, request.body.clone()));
+                }
+            }
+        }
         let request_digest = RequestDigest::of(&request.body);
         Ok(RenderedRequest {
             request,
             name_map,
             request_digest,
         })
+    }
+}
+
+/// THE EARLY RETURN MUST STAY ABOVE EVERY LINE BELOW IT.
+///
+/// Nothing after this point is free: the filename is built, the path joined, and `body` is
+/// refcount-bumped and moved into a closure handed to a blocking thread. All of that is work
+/// whose only purpose is to be discarded when the dump is off, which is every production run --
+/// this fires once per model step on the hot path.
+///
+/// The hazard is that the wrong version is a one-line edit no reviewer would flag: hoisting the
+/// clone or the filename above the gate reads identically to leaving it below, and the dump file
+/// produced is byte-identical either way. The artefact cannot witness the work done to produce
+/// it, so nothing downstream would ever notice the regression -- hence this note rather than a
+/// test, which would have to observe a refcount to see the difference at all.
+pub(super) fn maybe_dump_rendered_request(body: &Bytes, opts: &CallOptions, step_id: StepId) {
+    if opts.ephemeral_session {
+        return;
+    }
+    let Some(dir) = dump_request_dir() else {
+        return;
+    };
+    DUMP_WARNING.call_once(|| {
+        tracing::warn!(
+            target: "transport",
+            "WARNING: BROCA_DUMP_REQUEST_DIR '{}' receives unredacted request bodies containing prompts and tool arguments",
+            dir.display()
+        );
+    });
+    let dir = dir.to_path_buf();
+    let fallback_run_id = now_millis().to_string();
+    let filename = request_dump_filename(opts.step_context.as_ref(), &fallback_run_id, step_id.0);
+    let path = dir.join(filename);
+    let body = body.clone();
+    let write_dump = move || {
+        if let Err(error) = create_dump_dir(&dir) {
+            tracing::warn!(
+                target: "transport",
+                "could not create BROCA_DUMP_REQUEST_DIR '{}': {error}",
+                dir.display()
+            );
+            return;
+        }
+        if let Err(error) = write_dump_file(&path, &body) {
+            tracing::warn!(
+                target: "transport",
+                "could not write rendered request dump '{}': {error}",
+                path.display()
+            );
+            return;
+        }
+        maybe_schedule_dump_retention_sweep(&dir);
+    };
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        std::mem::drop(spawn_blocking_on(&handle, JobKind::Dump, write_dump));
+    } else {
+        std::mem::drop(broca_owner_only::thread::spawn(write_dump));
     }
 }

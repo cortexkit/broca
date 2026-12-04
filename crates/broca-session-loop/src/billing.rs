@@ -270,10 +270,18 @@ pub fn attempt_evidence(records: &[(u64, Record)], run_id: &str) -> Vec<AttemptE
                     .telemetry
                     .as_ref()
                     .and_then(reported_input_transformations),
+                routed_model: attempt.telemetry.as_ref().and_then(routed_model),
             }),
             _ => None,
         })
         .collect()
+}
+
+/// The fallback target an attempt record's telemetry names, when the request went to one.
+fn routed_model(
+    telemetry: &broca_protocol::json::Json,
+) -> Option<broca_protocol::request::ModelHandle> {
+    serde_json::from_value(telemetry.parse().get("routed_model")?.clone()).ok()
 }
 
 /// The provider's input-transformation report an attempt record's telemetry keeps, under the

@@ -134,6 +134,9 @@ impl ScriptedProvider {
         if let Some((_, config)) = plan_notes::route() {
             return serde_json::to_value(config).unwrap();
         }
+        if let Some(blob) = client_fallback::frozen_blob() {
+            return blob;
+        }
         let mut blob = self.frozen_blob_without_fallback();
         if let Some(script) = fallback() {
             blob["refusal_fallback"] = json!({ "model": script.model });
@@ -181,6 +184,9 @@ const GRAMMAR_REFUSED: &str = "scripted_grammar_too_large";
 
 #[async_trait]
 impl Provider for ScriptedProvider {
+    fn reports_attempt_evidence(&self) -> bool {
+        client_fallback::reports_attempts()
+    }
     fn renderer_version(&self) -> u32 {
         if plan_notes::route().is_none() && plan_notes::RAW_RENDER.try_with(|_| ()).is_err() {
             return broca_core::render::CANONICAL_RENDERER_VERSION;
@@ -225,6 +231,60 @@ impl Provider for ScriptedProvider {
 
     fn set_step_route(&self, route: broca_core::refusal_fallback::StepRoute) {
         *self.route.lock().unwrap() = Some(route);
+    }
+
+    fn refusal_fallback_plan(&self) -> Option<broca_core::refusal_fallback::ClientPlan> {
+        client_fallback::plan()
+    }
+
+    fn reasoning_is_prefix_bound(&self) -> bool {
+        client_fallback::signed_reasoning()
+    }
+
+    fn sent_cache_ttl_ms(&self) -> Option<u64> {
+        client_fallback::sent_ttl()
+    }
+
+    fn set_fallback_target(&self, model: Option<&str>) {
+        client_fallback::set_target(model);
+    }
+
+    fn credited_retry_ready(
+        &self,
+        _step_id: StepId,
+        retry: &broca_core::provider::CreditedRetry,
+    ) -> bool {
+        client_fallback::retry_ready(retry)
+    }
+
+    async fn credited_retry(
+        &self,
+        step_id: StepId,
+        opts: Arc<CallOptions>,
+        retry: broca_core::provider::CreditedRetry,
+        runtime: broca_core::provider::StepRuntime,
+    ) -> Option<mpsc::Receiver<NormalizedEvent>> {
+        if !client_fallback::retry_sent(&retry) {
+            return None;
+        }
+        // A live transport numbers a call's attempts from the ordinal the loop gave it.
+        let mut scripted = self.step(step_id, &opts).await;
+        let (tx, rx) = mpsc::channel(64);
+        tokio::spawn(async move {
+            let mut ordinal = runtime.first_attempt;
+            while let Some(mut event) = scripted.recv().await {
+                if let NormalizedEvent::Control(ProviderControl::AttemptFinished { attempt }) =
+                    &mut event
+                {
+                    attempt.attempt = ordinal;
+                    ordinal += 1;
+                }
+                if tx.send(event).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Some(rx)
     }
 
     fn last_accepted_at_ms(&self, _: &str) -> Option<u64> {
@@ -279,6 +339,12 @@ impl Provider for ScriptedProvider {
         let mut opts = opts.clone();
         if let Some(route) = *self.route.lock().unwrap() {
             opts.provider_options = Arc::new(json!({"routed": format!("{route:?}")}));
+            if let Some(target) = client_fallback::target() {
+                opts.provider_options = Arc::new(json!({
+                    "routed": format!("{route:?}"),
+                    "target": target,
+                }));
+            }
         }
         let opts = &opts;
         let rendered = match media_limits::render(self, opts) {
@@ -12643,6 +12709,9 @@ async fn a_converted_sessions_reading_names_the_view_today_rendered_it_under() {
 
 #[path = "differential/media_limits.rs"]
 mod media_limits;
+
+#[path = "differential/client_fallback.rs"]
+mod client_fallback;
 /// The probe placement of rides after a tool turn's results, run on the new loop alone.
 #[path = "differential/ride_placement.rs"]
 mod ride_placement;

@@ -287,12 +287,33 @@ impl StoreWarmer {
         {
             return stop("unsupported", "cache_expired".into());
         }
+        // A warm counts under the step whose tool wait it runs in. When that isn't the step whose
+        // request it repeats (a client round's step, or a refused one, is under way), it warms
+        // only the episode's own model's cache: a source warm.
+        let mut trigger = "keep_warm";
         let (base, step_id, job_config) = match self.seal.last_sent() {
             Some(sent) => {
-                let step = sent.step_id;
+                let step = match self.seal.current_step() {
+                    Some((current, route))
+                        if current != sent.step_id
+                            || route == broca_core::refusal_fallback::StepRoute::Fallback =>
+                    {
+                        trigger = broca_core::cache_warm::SOURCE_KEEP_WARM_TRIGGER;
+                        current
+                    }
+                    _ => sent.step_id,
+                };
                 (WarmBase::InFlight(sent), step, config.clone())
             }
             None => match self.recorded.as_ref() {
+                Some(Ok((request, _)))
+                    if !warms_recorded(
+                        request.route.as_ref(),
+                        &request.config.frozen_render_config,
+                    ) =>
+                {
+                    return stop("unsupported", "warm_prefix_on_fallback_model".into());
+                }
                 Some(Ok((request, renderer))) => (
                     WarmBase::RecordedMedia {
                         request: Box::new(request.clone()),
@@ -353,6 +374,7 @@ impl StoreWarmer {
         let record = match warmed(
             run_id,
             step_id.0,
+            trigger,
             &digest,
             &sent,
             timing.ttl_ms,
@@ -407,6 +429,7 @@ impl StoreWarmer {
 pub(super) fn warmed(
     run_id: &RunId,
     step_id: u64,
+    trigger: &str,
     request_body_sha256: &str,
     sent: &broca_core::WarmSent,
     ttl_ms: u64,
@@ -420,7 +443,7 @@ pub(super) fn warmed(
     Ok(Warmed {
         run_id: run_id.0.clone(),
         step_id,
-        trigger: Some("keep_warm".into()),
+        trigger: Some(trigger.into()),
         request_body_sha256: digest(request_body_sha256)?,
         warm_body_sha256: digest(&sent.warm_body_sha256)?,
         usage: sent.usage,
@@ -753,5 +776,80 @@ mod tests {
             Some(record.sent_at_ms),
             "the warm moved the cache clock"
         );
+    }
+
+    /// During a client round's tool wait the warm re-sends the episode's own model's last
+    /// accepted request, and its record counts under the round step whose wait it runs in, as a
+    /// source warm.
+    #[tokio::test]
+    async fn a_warm_during_a_round_counts_under_the_waits_step_as_a_source_warm() {
+        let executor = Arc::new(Counting::default());
+        let (warmer, mut warming) = driver(&executor);
+        let body = b"the own model's accepted request".to_vec();
+        let seal = warmer.step_seal().unwrap();
+        seal.note_sent(
+            broca_core::SentRequest {
+                step_id: broca_protocol::StepId(2),
+                body: Arc::new(body.clone()),
+                sha256: broca_core::render::request_digest_hex(&body),
+                sent_at_ms: crate::actor::epoch_ms(),
+                route: broca_core::refusal_fallback::StepRoute::Source,
+            },
+            None,
+        );
+        seal.note_step(
+            broca_protocol::StepId(3),
+            broca_core::refusal_fallback::StepRoute::Fallback,
+        );
+        let run_id = RunId("r1".into());
+        let warm = warmer.warm_run(&run_id);
+        tokio::pin!(warm);
+        let kept = tokio::select! {
+            _ = &mut warm => panic!("the warm waits for its record"),
+            kept = warming.records.recv() => kept.unwrap(),
+        };
+        let Record::Warmed(record) = &kept.record else {
+            panic!("a warm's record");
+        };
+        assert_eq!(record.step_id, 3);
+        assert_eq!(
+            record.trigger.as_deref(),
+            Some(broca_core::cache_warm::SOURCE_KEEP_WARM_TRIGGER)
+        );
+        kept.durable.send(Ok(())).unwrap();
+        assert!(matches!(warm.await, WarmTick::Sent));
+        assert_eq!(*executor.sent.lock().unwrap(), [body]);
+    }
+}
+
+/// Whether keep-warm may warm a request recorded before a restart, sent on `route` by an
+/// episode that froze `frozen`. A `client`-mode episode's keep-warm warms its own model only, so
+/// a request a refusal round sent to a fallback target is not warmed: the round's own requests
+/// keep that model's cache.
+fn warms_recorded(
+    route: Option<&broca_records::record::StepRoute>,
+    frozen: &serde_json::Value,
+) -> bool {
+    route.is_none() || frozen["refusal_fallback_mode"] != "client"
+}
+
+#[cfg(test)]
+mod recorded_route_tests {
+    use super::*;
+
+    #[test]
+    fn a_client_mode_round_request_is_not_warmed_after_a_restart() {
+        let client = serde_json::json!({"refusal_fallback_mode": "client"});
+        let plain = serde_json::json!({"render_config": "stateless"});
+        let route = broca_records::record::StepRoute {
+            model: broca_protocol::request::ModelHandle::new("anthropic", "claude-opus-4-8"),
+            reason: broca_records::record::StepRouteReason::Schedule,
+        };
+        assert!(warms_recorded(None, &client), "a source request");
+        assert!(
+            warms_recorded(Some(&route), &plain),
+            "the single fallback of an episode without a mode"
+        );
+        assert!(!warms_recorded(Some(&route), &client));
     }
 }

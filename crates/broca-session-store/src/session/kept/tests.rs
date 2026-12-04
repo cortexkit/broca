@@ -667,6 +667,8 @@ fn step_start(run: &str, step: u64) -> Record {
         run_id: run.into(),
         step_id: step,
         mid: None,
+        started_at_ms: None,
+        account_ref: None,
     })
 }
 

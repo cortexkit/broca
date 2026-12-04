@@ -204,6 +204,7 @@ fn message_ids_copy_rebased_facts_not_a_converted_steps_earlier_announcement() {
             end_error: None,
             end_usage: None,
             step_mid: Some("m1".into()),
+            client_step: None,
             warms: Vec::new(),
             keep_warm: None,
             on_restart: None,
@@ -221,6 +222,8 @@ fn message_ids_copy_rebased_facts_not_a_converted_steps_earlier_announcement() {
             run_id: "synthetic-run".into(),
             step_id: 4,
             mid: None,
+            started_at_ms: None,
+            account_ref: None,
         }),
     );
     let calls = OpenCalls::default();

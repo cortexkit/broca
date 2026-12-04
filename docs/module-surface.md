@@ -891,7 +891,7 @@ The boot-only root setting in `broca.jsonc` is `"service_tier": {"enabled": true
 An absent block, an empty block or `"enabled": false` leaves it **off**. A bare boolean,
 an unknown member in the block, or a non-boolean `enabled` refuses boot naming
 `service_tier.enabled`. Other root settings remain owned by their existing loaders.
-Like `anthropic_fallbacks.refusal_resend.enabled`, changing this switch requires a restart.
+Like `anthropic_fallbacks.mode`, changing this switch requires a restart.
 
 Off preserves the legacy `flex`/`default`/`priority` admission and frozen bundles, record bytes,
 discovery, default replies and provider requests. It does not declare the `service_tier`

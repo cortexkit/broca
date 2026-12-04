@@ -216,6 +216,8 @@ fn ledger_records_and_misplaced_records_refuse() {
         run_id: "r".into(),
         step_id: 1,
         mid: None,
+        started_at_ms: None,
+        account_ref: None,
     });
     assert_eq!(
         fold(&[ledger], false).unwrap_err(),
@@ -742,4 +744,79 @@ fn a_read_back_that_folds_to_another_message_is_refused() {
         conversation.read_back(3, &wrong),
         Err(super::ReadBackError::Mismatch(3))
     );
+}
+
+mod fallback_reasoning {
+    use super::*;
+    use crate::codec::Message as _;
+    use crate::fold::conversation::EntryState;
+    use crate::record::TurnFacts;
+    use std::sync::Arc;
+
+    fn marked(calls: &[&str], marks: Vec<u32>) -> Record {
+        let Record::Assistant(mut step) = assistant(calls) else {
+            unreachable!()
+        };
+        step.fallback_reasoning = marks;
+        Record::Assistant(step)
+    }
+
+    /// The fold keeps an answer's fallback-reasoning marks beside its window entry, for an
+    /// answer placed at once and for one placed when its tool turn closes.
+    #[test]
+    fn the_fold_keeps_each_answers_marks_with_its_entry() {
+        let conversation = fold(
+            &[
+                input("q", Placement::RunInput),
+                marked(&["c1"], vec![0]),
+                reply("c1", "ok"),
+                marked(&[], vec![0]),
+            ],
+            false,
+        )
+        .unwrap();
+        let marks = |ordinal| {
+            conversation
+                .window_entry(ordinal)
+                .map(|(_, entry)| entry.fallback_reasoning.clone())
+        };
+        assert_eq!(marks(1), Some(Vec::new()));
+        assert_eq!(marks(2), Some(vec![0]));
+        assert_eq!(marks(3), Some(Vec::new()));
+        assert_eq!(marks(4), Some(vec![0]));
+    }
+
+    crate::message! {
+        /// `EntryState` as builds before the marks decode it.
+        #[derive(Debug, Clone, Default, PartialEq)]
+        struct EntryStateWithoutMarks {
+            1 opt facts: Arc<EntryFacts>,
+            2 rep delivered: Delivered,
+            3 opt turn: Arc<TurnFacts>,
+        }
+    }
+
+    /// The marks are skippable: a build that doesn't know them decodes the rest of the entry
+    /// unchanged, and an entry written without them decodes to no marks.
+    #[test]
+    fn a_reader_without_the_marks_skips_them_and_a_state_without_them_has_none() {
+        let Record::EntryFacts(facts) = facts(2, 20) else {
+            unreachable!()
+        };
+        let state = EntryState {
+            facts: Some(Arc::clone(&facts)),
+            fallback_reasoning: vec![0, 3],
+            ..EntryState::default()
+        };
+        let old = EntryStateWithoutMarks::decode(&state.encode()).expect("an older build decodes");
+        assert_eq!(old.facts, state.facts);
+        assert!(old.delivered.is_empty() && old.turn.is_none());
+        let written_before = EntryStateWithoutMarks {
+            facts: Some(facts),
+            ..EntryStateWithoutMarks::default()
+        };
+        let read = EntryState::decode(&written_before.encode()).expect("this build decodes");
+        assert!(read.fallback_reasoning.is_empty());
+        assert_eq!(read.facts, written_before.facts);
+    }
 }

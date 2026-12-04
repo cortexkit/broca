@@ -292,8 +292,8 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     let account_selection =
         broca_module_serve::account_routing::AccountSelectionConfig::from_settings(&settings)
             .map_err(ServeIoError)?;
-    // The operator switches for content-filter fallback, both layers under one key. A malformed
-    // block refuses boot by name, like the sections above; without one, both stay off.
+    // How a Claude refusal is handled (`anthropic_fallbacks.mode`). A malformed block refuses
+    // boot by name, like the sections above; without one, the mode is `client`.
     let anthropic_fallbacks =
         broca_module_serve::config::AnthropicFallbackConfig::from_settings(&settings)
             .map_err(ServeIoError)?;

@@ -767,7 +767,9 @@ mod records {
     crate::fuzzing::gen::fields!(StepStart {
         run_id,
         step_id,
-        mid
+        mid,
+        started_at_ms,
+        account_ref
     });
     crate::fuzzing::gen::fields!(StepEnd {
         run_id,
@@ -1312,7 +1314,8 @@ mod operations {
         step_attempt,
         end_error,
         end_usage,
-        step_mid
+        step_mid,
+        client_step
     });
     crate::fuzzing::gen::fields!(StepAttempt { step_id, ts_ms });
     crate::fuzzing::gen::fields!(StepRequest {

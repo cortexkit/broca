@@ -2893,15 +2893,19 @@ impl LiveLoopExecutor {
                 .map(|refresh| refresh.refresher.clone()),
             credential_hosts: resolution.credential_hosts.clone(),
             structured_output: job.req.structured_output.as_ref().filter(|_| fresh_episode),
-            // Off unless an operator turned it on; a resume keeps its recorded value.
-            anthropic_server_side_fallback: self.anthropic_fallbacks.server_side,
-            // Offered only to a fresh episode, and only with the operator switch on; the
-            // catalog then decides whether the episode is eligible and freezes it.
-            refusal_fallback_model: self
+            // `anthropic_fallbacks.mode`: `server` lets Anthropic hand a refusal on itself, and
+            // `client` (the default) freezes a fresh episode's fallback plan when its model has
+            // one; the catalog decides whether the episode is eligible. A resume keeps what its
+            // recorded config froze.
+            anthropic_server_side_fallback: self
                 .anthropic_fallbacks
-                .refusal_resend
-                .offer_for(catalog_provider, job.req.model.model_id.as_str())
-                .filter(|_| fresh_episode),
+                .admission(fresh_episode)
+                .server_side,
+            refusal_fallback_model: None,
+            refusal_fallback_client: self
+                .anthropic_fallbacks
+                .admission(fresh_episode)
+                .client_plan,
         };
         let chatgpt_wire = broca_module_serve::chatgpt_identity::for_episode(
             family_override.filter(|_| fresh_episode),

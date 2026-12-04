@@ -200,6 +200,8 @@ mod tests {
             cache_ttl_ms: None,
             first_attempt: 0,
             route: broca_core::refusal_fallback::StepRoute::Source,
+            notes_sends: true,
+            stages_sends: false,
         }
     }
 

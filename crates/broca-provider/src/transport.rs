@@ -135,6 +135,9 @@ use completion::{
 use content_deadline::content_timeout_error;
 pub(crate) use content_deadline::STREAM_CONTENT_TIMEOUT;
 use content_gaps::{ContentGaps, SseObservationGuard};
+mod credited_retry;
+mod sent_note;
+use sent_note::SentNote;
 mod step_deadlines;
 mod step_stream;
 use step_deadlines::{before_expiry, StepDeadlines};
@@ -143,7 +146,10 @@ use step_stream::drive_body_stream_traced;
 use step_stream::drive_live_body;
 mod http_error_body;
 pub use http_error_body::OAUTH_NOT_ALLOWED_FOR_ORGANIZATION;
-use http_error_body::{extract_provider_code, normalize_oauth_policy_code, parse_http_error_body};
+use http_error_body::{
+    extract_provider_code, http_error_message, normalize_oauth_policy_code, parse_http_error_body,
+    truncate_error_body,
+};
 mod failure;
 #[cfg(test)]
 mod media_refusal_tests;
@@ -417,6 +423,11 @@ pub struct LiveProvider<F: WireFamily + 'static> {
     cache_session: std::sync::Mutex<Option<Arc<cache_runtime::Session>>>,
     cache_predecessor_loader:
         std::sync::Mutex<Option<Arc<dyn broca_core::provider::CachePredecessorLoader>>>,
+    /// The last request body of a step, kept for its credited retry (see [`credited_retry`]).
+    refused_requests: credited_retry::KeptRequests,
+    /// The plan target (its provider and config) a fallback-routed step goes to, when the run
+    /// chose one; see `Provider::set_fallback_target`.
+    target: std::sync::RwLock<Option<(String, Arc<FrozenRenderConfig>)>>,
     #[cfg(test)]
     escape_client_builds: std::sync::Arc<AtomicUsize>,
     #[cfg(any(test, feature = "test-harness"))]
@@ -456,6 +467,11 @@ struct PreparedHttpRequest {
     account_ref: Option<String>,
     wire_model_id: Option<String>,
     speed_requested: Option<String>,
+    /// A fallback retry, sent at most once: never compressed (so never resent uncompressed), and
+    /// any failure but a connection that never opened ends the step.
+    send_once: bool,
+    /// The credit a fallback retry's body carries, which its error is checked against.
+    credit: Option<broca_protocol::provider::FallbackCredit>,
 }
 
 type CompletedOutputRenderer =
@@ -486,6 +502,8 @@ impl From<HttpRequest> for PreparedHttpRequest {
             account_ref: None,
             wire_model_id: None,
             speed_requested: None,
+            send_once: false,
+            credit: None,
         }
     }
 }
@@ -506,6 +524,11 @@ struct RenderJob<F: WireFamily + 'static> {
     credential_hosts: CredentialHosts,
     opts: Arc<CallOptions>,
     step_id: StepId,
+    /// Where the rendered body is kept for a credited retry of the step, when the episode can
+    /// make one (see [`credited_retry`]).
+    kept: Option<credited_retry::KeptRequests>,
+    /// A credited retry's body, sent in place of a render.
+    prepared: Option<credited_retry::Prepared>,
 }
 
 struct RenderedRequest {
@@ -897,18 +920,13 @@ impl<F: WireFamily + 'static> LiveProvider<F> {
         }
         // Reuse the route of the request being warmed, including a refusal fallback.
         let fallback = self.routed_fallback();
-        let warm_frozen = match fallback {
+        let warm_frozen = match &fallback {
             Some(fallback) => Arc::clone(fallback),
             None => Arc::clone(&self.frozen),
         };
         if let Some(policy) = policy {
             policy.auth_refreshed = served.auth_refreshed;
-            policy.provider = fallback.and_then(|_| {
-                self.frozen
-                    .refusal_fallback
-                    .as_ref()
-                    .map(|f| f.model.provider_module_id.clone())
-            });
+            policy.provider = fallback.and_then(|_| self.routed_fallback_provider());
             policy.ttl_ms = warm_frozen
                 .cache
                 .as_ref()
@@ -981,21 +999,14 @@ impl<F: WireFamily + 'static> LiveProvider<F> {
             return self.effective_frozen();
         };
         if !self.grammar_downgraded.load(Ordering::Acquire) {
-            return Arc::clone(fallback);
+            return fallback;
         }
-        let mut frozen = (**fallback).clone();
+        let mut frozen = (*fallback).clone();
         if let Some(so) = &mut frozen.structured_output {
             so.downgrade_grammar();
         }
         Arc::new(frozen)
     }
-    /// The fallback model's config when the route currently sends steps there.
-    fn routed_fallback(&self) -> Option<&Arc<FrozenRenderConfig>> {
-        self.fallback
-            .as_ref()
-            .filter(|_| self.route.load(Ordering::Acquire) == ROUTE_FALLBACK)
-    }
-
     /// Convenience constructor for one-shot callers that do not own a shared HTTP client.
     pub fn new(family: F, frozen: FrozenRenderConfig, auth: AuthHandle) -> Self {
         Self::new_with_clock(family, frozen, auth, Clock::default())
@@ -1051,6 +1062,8 @@ impl<F: WireFamily + 'static> LiveProvider<F> {
             websocket_lease: std::sync::Mutex::new(None),
             cache_session: std::sync::Mutex::new(None),
             cache_predecessor_loader: std::sync::Mutex::new(None),
+            refused_requests: Default::default(),
+            target: std::sync::RwLock::new(None),
             #[cfg(test)]
             escape_client_builds: std::sync::Arc::new(AtomicUsize::new(0)),
             #[cfg(any(test, feature = "test-harness"))]
@@ -1157,6 +1170,27 @@ impl<F: WireFamily + 'static> LiveProvider<F> {
         first_attempt: u32,
         attempt_hook: Option<Arc<dyn broca_core::run::AttemptHook>>,
     ) -> mpsc::Receiver<NormalizedEvent> {
+        let runtime = (
+            cancel,
+            deadline,
+            seal,
+            progress,
+            first_attempt,
+            attempt_hook,
+        );
+        self.start_step_with(step_id, opts, runtime, None)
+    }
+
+    /// Starts a step, or with `retry` the credited retry of its refused request.
+    fn start_step_with(
+        &self,
+        step_id: StepId,
+        opts: Arc<CallOptions>,
+        runtime: credited_retry::Runtime,
+        retry: Option<credited_retry::Retry>,
+    ) -> mpsc::Receiver<NormalizedEvent> {
+        let (cancel, deadline, seal, progress, first_attempt, attempt_hook) = runtime;
+        let retrying = retry.is_some();
         self.auth
             .write()
             .unwrap_or_else(|poison| poison.into_inner())
@@ -1180,14 +1214,14 @@ impl<F: WireFamily + 'static> LiveProvider<F> {
             });
             return rx;
         }
+        let retried = retry.as_ref().map(|retry| Arc::clone(&retry.frozen));
         let render_job = RenderJob {
             quota_observer: self.quota_observer.clone(),
             cache_session: self.cache_session.lock().unwrap().clone(),
-            cache_provider: if self.routed_fallback().is_some() {
-                self.frozen
-                    .refusal_fallback
-                    .as_ref()
-                    .map(|f| f.model.provider_module_id.clone())
+            cache_provider: if let Some(retry) = &retry {
+                Some(retry.provider.clone())
+            } else if self.routed_fallback().is_some() {
+                self.routed_fallback_provider()
             } else {
                 opts.target_model
                     .as_ref()
@@ -1198,11 +1232,13 @@ impl<F: WireFamily + 'static> LiveProvider<F> {
             media_render_tags: self.media_render_tags.load(Ordering::Relaxed),
             auth_revision: served.revision,
             family: Arc::clone(&self.family),
-            frozen: step_frozen(self.route_frozen(), &opts),
+            frozen: retried.unwrap_or_else(|| step_frozen(self.route_frozen(), &opts)),
             auth: served.auth,
             credential_hosts: served.hosts,
             opts,
             step_id,
+            kept: self.keeps_refused_requests(),
+            prepared: retry.map(|retry| retry.prepared),
         };
         #[cfg(any(test, feature = "test-harness"))]
         let retry_clock = self.retry_clock.clone();
@@ -1214,7 +1250,7 @@ impl<F: WireFamily + 'static> LiveProvider<F> {
             frozen_account_ref: self.frozen_account_ref.clone(),
         });
 
-        let route = if self.routed_fallback().is_some() {
+        let route = if retrying || self.routed_fallback().is_some() {
             broca_core::refusal_fallback::StepRoute::Fallback
         } else {
             broca_core::refusal_fallback::StepRoute::Source
@@ -1443,12 +1479,44 @@ impl<F: WireFamily + 'static> Provider for LiveProvider<F> {
 
     fn set_step_route(&self, route: broca_core::refusal_fallback::StepRoute) {
         let route = match route {
-            broca_core::refusal_fallback::StepRoute::Fallback if self.fallback.is_some() => {
+            broca_core::refusal_fallback::StepRoute::Fallback
+                if self.fallback.is_some() || self.target.read().unwrap().is_some() =>
+            {
                 ROUTE_FALLBACK
             }
             _ => ROUTE_SOURCE,
         };
         self.route.store(route, Ordering::Release);
+    }
+
+    fn refusal_fallback_plan(&self) -> Option<broca_core::refusal_fallback::ClientPlan> {
+        self.client_plan()
+    }
+
+    fn set_fallback_target(&self, model: Option<&str>) {
+        self.choose_target(model);
+    }
+
+    fn sent_cache_ttl_ms(&self) -> Option<u64> {
+        self.kept_cache_ttl_ms()
+    }
+
+    fn credited_retry_ready(
+        &self,
+        step_id: StepId,
+        retry: &broca_core::provider::CreditedRetry,
+    ) -> bool {
+        self.credited_retry_sendable(step_id, retry)
+    }
+
+    async fn credited_retry(
+        &self,
+        step_id: StepId,
+        opts: Arc<CallOptions>,
+        retry: broca_core::provider::CreditedRetry,
+        runtime: broca_core::provider::StepRuntime,
+    ) -> Option<mpsc::Receiver<NormalizedEvent>> {
+        self.start_credited_retry(step_id, opts, retry, runtime)
     }
 
     async fn step(&self, step_id: StepId, opts: &CallOptions) -> mpsc::Receiver<NormalizedEvent> {
@@ -2577,63 +2645,6 @@ fn dump_request_dir() -> Option<&'static PathBuf> {
         .as_ref()
 }
 
-/// THE EARLY RETURN MUST STAY ABOVE EVERY LINE BELOW IT.
-///
-/// Nothing after this point is free: the filename is built, the path joined, and `body` is
-/// refcount-bumped and moved into a closure handed to a blocking thread. All of that is work
-/// whose only purpose is to be discarded when the dump is off, which is every production run --
-/// this fires once per model step on the hot path.
-///
-/// The hazard is that the wrong version is a one-line edit no reviewer would flag: hoisting the
-/// clone or the filename above the gate reads identically to leaving it below, and the dump file
-/// produced is byte-identical either way. The artefact cannot witness the work done to produce
-/// it, so nothing downstream would ever notice the regression -- hence this note rather than a
-/// test, which would have to observe a refcount to see the difference at all.
-fn maybe_dump_rendered_request(body: &Bytes, opts: &CallOptions, step_id: StepId) {
-    if opts.ephemeral_session {
-        return;
-    }
-    let Some(dir) = dump_request_dir() else {
-        return;
-    };
-    DUMP_WARNING.call_once(|| {
-        tracing::warn!(
-            target: "transport",
-            "WARNING: BROCA_DUMP_REQUEST_DIR '{}' receives unredacted request bodies containing prompts and tool arguments",
-            dir.display()
-        );
-    });
-    let dir = dir.to_path_buf();
-    let fallback_run_id = now_millis().to_string();
-    let filename = request_dump_filename(opts.step_context.as_ref(), &fallback_run_id, step_id.0);
-    let path = dir.join(filename);
-    let body = body.clone();
-    let write_dump = move || {
-        if let Err(error) = create_dump_dir(&dir) {
-            tracing::warn!(
-                target: "transport",
-                "could not create BROCA_DUMP_REQUEST_DIR '{}': {error}",
-                dir.display()
-            );
-            return;
-        }
-        if let Err(error) = write_dump_file(&path, &body) {
-            tracing::warn!(
-                target: "transport",
-                "could not write rendered request dump '{}': {error}",
-                path.display()
-            );
-            return;
-        }
-        maybe_schedule_dump_retention_sweep(&dir);
-    };
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        std::mem::drop(spawn_blocking_on(&handle, JobKind::Dump, write_dump));
-    } else {
-        std::mem::drop(broca_owner_only::thread::spawn(write_dump));
-    }
-}
-
 fn create_dump_dir(dir: &Path) -> std::io::Result<()> {
     broca_owner_only::create_dir_all(dir)
 }
@@ -2896,6 +2907,11 @@ fn spawn_transport_task<F: WireFamily + 'static>(
         // only for jobs that have not started, and it moves the prompt's release back onto this
         // task — so it trades the paragraph above for the one below it, and needs both weighed
         // together rather than either fixed alone.
+        let source = route == broca_core::refusal_fallback::StepRoute::Source;
+        let (notes_sends, stages_sends) = (
+            source || render_job.kept.is_none(),
+            source && render_job.kept.is_some(),
+        );
         let render = spawn_blocking(JobKind::Render, move || render_job.render());
         let rendered = match deadline {
             Some(deadline) => {
@@ -3036,6 +3052,8 @@ fn spawn_transport_task<F: WireFamily + 'static>(
                     cache_ttl_ms: crate::cache_warm::marker_ttl_ms(&frozen),
                     first_attempt,
                     route,
+                    notes_sends,
+                    stages_sends,
                 },
                 &retry_clock,
                 Some(websocket.as_ref()),
@@ -3438,6 +3456,9 @@ where
                     }
                     use_escape_client = false;
                     continue;
+                }
+                if request.send_once {
+                    return Err((failure.error, attempts.retries_used()));
                 }
                 let facts = AttemptFacts {
                     error: &failure.error,
@@ -3864,34 +3885,6 @@ enum AttemptStop {
     Ended(Box<Result<Vec<NormalizedEvent>, AttemptFailure>>),
 }
 
-/// What an attempt tells the step's shutdown seal once its request has reached a server (see
-/// [`StepSeal::sent_note`]). A connection that never opened put no bytes anywhere: it refreshed
-/// no provider cache, so it must not restart the session's cache clock.
-#[derive(Clone)]
-struct SentNote {
-    seal: ShutdownSeal,
-    step_id: StepId,
-    body: Arc<dyn AsRef<[u8]> + Send + Sync>,
-    sha256: String,
-    route: broca_core::refusal_fallback::StepRoute,
-    cache_ttl_ms: Option<u64>,
-}
-
-impl SentNote {
-    fn note(&self, sent_at_ms: u64) {
-        self.seal.note_sent(
-            broca_core::SentRequest {
-                step_id: self.step_id,
-                body: Arc::clone(&self.body),
-                sha256: self.sha256.clone(),
-                sent_at_ms,
-                route: self.route,
-            },
-            self.cache_ttl_ms,
-        );
-    }
-}
-
 /// The shutdown seal for one step, if the caller supplied one, plus the step id the seal's
 /// record needs. Without a seal every method is a no-op and `tripped` never resolves.
 #[derive(Clone, Copy)]
@@ -3905,24 +3898,40 @@ struct StepSeal<'a> {
     first_attempt: u32,
     /// The model the step is sent to, which a warm of its bytes must address too.
     route: broca_core::refusal_fallback::StepRoute,
+    /// Whether a send of this step becomes what a cache warm re-sends and restarts the cache
+    /// clock. A `client`-mode refusal round's sends don't: keep-warm keeps warming the
+    /// episode's own model's last prefix, and the round's own requests keep its target's cache.
+    notes_sends: bool,
+    /// A `client`-mode episode's send to its own model becomes that only once its answer is
+    /// accepted (see `ShutdownSeal::note_or_stage_sent`).
+    stages_sends: bool,
 }
 
 impl StepSeal<'_> {
     fn begin_attempt(&self) -> bool {
-        self.seal.is_none_or(ShutdownSeal::begin_attempt)
+        self.seal.is_none_or(|seal| {
+            // Only a `client`-mode episode's step (one whose own sends are staged, or a round's,
+            // which aren't noted) tells keep-warm which step a warm counts under; every other
+            // episode's warms keep the step of the request they repeat.
+            if self.stages_sends || !self.notes_sends {
+                seal.note_step(self.step_id, self.route);
+            }
+            seal.begin_attempt()
+        })
     }
 
     /// The note an attempt gives the seal once its bytes have reached a server: the exact
     /// bytes, so a cache warm during the run re-sends them, and when they went, which restarts
     /// the session's cache clock.
     fn sent_note(&self, body: &Bytes, digest: &RequestDigest) -> Option<SentNote> {
-        self.seal.map(|seal| SentNote {
+        self.seal.filter(|_| self.notes_sends).map(|seal| SentNote {
             seal: seal.clone(),
             step_id: self.step_id,
             body: Arc::new(body.clone()),
             sha256: digest.sha256.clone(),
             route: self.route,
             cache_ttl_ms: self.cache_ttl_ms,
+            staged: self.stages_sends,
         })
     }
 
@@ -4187,7 +4196,8 @@ async fn drive_http_attempt(
         .url
         .contains(crate::workers_ai::ACCOUNT_ID_PLACEHOLDER);
     let anthropic_api_host = request_gzip::is_anthropic_api_host(&request.url);
-    let gzip = encode_request_gzip(client, anthropic_api_host, &request.body).await;
+    let body = &request.body;
+    let gzip = encode_request_gzip(client, anthropic_api_host && !request.send_once, body).await;
     // Legacy telemetry treats the uncompressed retry as the attempt. The billing hook instead
     // settles each physical send, preserving the compressed refusal before resetting the trace.
     let unsent_trace = gzip.is_some().then(|| trace.clone());
@@ -4277,6 +4287,9 @@ async fn drive_http_attempt(
             Some(text) => text,
             None => read_error_text(&mut resp, trace, &mut deadlines, account_path).await,
         };
+        // A fallback retry's rejection keeps only its typed error, before anything reads,
+        // logs or truncates it: the rest could echo the request, credit and all.
+        let text = credited_retry::reduce_rejection(request, text);
         let account_id = trace.served_account_ref.as_deref().filter(|_| account_path);
         let text = redact_account_path(&text, account_id);
         if trace.attempt_hook.is_some() {
@@ -5035,14 +5048,6 @@ fn parse_retry_after_value(value: &str, now: SystemTime) -> Option<f64> {
             .unwrap_or_default()
             .as_secs_f64(),
     )
-}
-
-fn http_error_message(code: u16, text: &str, class: ErrorClass) -> String {
-    if class == ErrorClass::Auth {
-        format!("{code}: auth rejected — re-authenticate to get a fresh token. body: {text}")
-    } else {
-        format!("{code}: {text}")
-    }
 }
 
 /// Classify one non-2xx provider answer the way a live step does: the provider-code and status
@@ -6279,18 +6284,6 @@ fn http_error_in_family(
     } else {
         crate::request_invalid::classify_request_invalid(error, error_object)
     }
-}
-
-fn truncate_error_body(text: &str) -> &str {
-    if text.len() <= MAX_ERROR_BODY_BYTES {
-        return text;
-    }
-
-    let mut end = MAX_ERROR_BODY_BYTES;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
 }
 
 #[cfg(test)]

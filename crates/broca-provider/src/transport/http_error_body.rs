@@ -57,3 +57,26 @@ pub(super) fn parse_http_error_body(text: &str) -> Option<Value> {
     }
     Some(body)
 }
+
+/// The message of a non-2xx answer: its status and body text, with a re-authentication hint
+/// when the credential was refused.
+pub(super) fn http_error_message(code: u16, text: &str, class: super::ErrorClass) -> String {
+    if class == super::ErrorClass::Auth {
+        format!("{code}: auth rejected — re-authenticate to get a fresh token. body: {text}")
+    } else {
+        format!("{code}: {text}")
+    }
+}
+
+/// `text` cut to the diagnostic cap on a character boundary.
+pub(super) fn truncate_error_body(text: &str) -> &str {
+    if text.len() <= super::MAX_ERROR_BODY_BYTES {
+        return text;
+    }
+
+    let mut end = super::MAX_ERROR_BODY_BYTES;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}

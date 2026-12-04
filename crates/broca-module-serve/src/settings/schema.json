@@ -400,70 +400,13 @@
         "mode": {
           "type": "string",
           "title": "Refusal handling",
-          "description": "Who retries a refused turn: broca (client), Anthropic (server), or nobody (off). Can't be set beside server_side or refusal_resend.",
+          "description": "Who retries a refused turn: broca (client), Anthropic (server), or nobody (off).",
           "enum": [
             "client",
             "server",
             "off"
           ],
-          "x-ck-required": false,
-          "x-ck-apply": "module_restart",
-          "x-ck-layers": [
-            "user"
-          ]
-        },
-        "server_side": {
-          "type": "boolean",
-          "title": "Let Anthropic hand off refused turns",
-          "description": "Ask Anthropic to hand a refused turn to another model itself. Off when unset.",
-          "x-ck-required": false,
-          "x-ck-apply": "module_restart",
-          "x-ck-layers": [
-            "user"
-          ]
-        },
-        "refusal_resend": {
-          "type": "object",
-          "title": "Resend refused turns",
-          "description": "Send a refused turn again to another model.",
-          "properties": {
-            "enabled": {
-              "type": "boolean",
-              "title": "Enabled",
-              "description": "Turn the resend on.",
-              "default": false,
-              "x-ck-apply": "module_restart",
-              "x-ck-layers": [
-                "user"
-              ]
-            },
-            "models": {
-              "type": "object",
-              "title": "Fallback models",
-              "description": "Refusing model to the model the turn is sent to.",
-              "patternProperties": {
-                "^[a-z0-9][a-z0-9.-]{0,127}$": {
-                  "type": "string",
-                  "title": "Fallback model",
-                  "description": "The fallback model.",
-                  "x-ck-required": true
-                }
-              },
-              "unevaluatedProperties": false,
-              "default": {
-                "claude-opus-5-5": "claude-opus-4-8",
-                "claude-opus-5": "claude-opus-4-8",
-                "claude-fable-5": "claude-opus-4-8",
-                "claude-fable-5-1": "claude-opus-4-8"
-              },
-              "x-ck-apply": "module_restart",
-              "x-ck-layers": [
-                "user"
-              ]
-            }
-          },
-          "unevaluatedProperties": false,
-          "x-ck-required": false,
+          "default": "client",
           "x-ck-apply": "module_restart",
           "x-ck-layers": [
             "user"

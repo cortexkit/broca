@@ -268,7 +268,19 @@ fn persona_endpoint(
     let base = frozen.base_url.as_deref().unwrap_or(DEFAULT_BASE);
     let url = format!("{}/v1/messages?beta=true", base.trim_end_matches('/'));
     // The betas depend only on the body's other members, never its transcript.
-    let parsed = persona_rules::body_without_messages(&body);
+    let mut parsed = persona_rules::body_without_messages(&body);
+    // A client-mode episode retries refusals itself, so its requests advertise the fallback
+    // beta, as a server-mode request does, but without asking Anthropic to hand a refusal on
+    // (no `fallbacks` member). The beta list is chosen from this view only, never sent.
+    if frozen.refusal_fallback_mode
+        == Some(broca_core::refusal_fallback::RefusalFallbackMode::Client)
+        && frozen.refusal_fallback_plan.is_some()
+        && parsed.get("fallbacks").is_none()
+    {
+        if let Some(view) = parsed.as_object_mut() {
+            view.insert("fallbacks".into(), Value::String("default".into()));
+        }
+    }
     let legacy = persona.version == "2.1.280";
     let betas = if legacy {
         persona_rules::select_legacy_betas(&parsed, &frozen.wire_model_id, &[])
@@ -357,7 +369,9 @@ fn attach_auth(headers: &mut Vec<(String, String)>, auth: &AuthHandle) {
 /// render config passed to each method.
 pub struct AnthropicMessages;
 
+mod credited_retry;
 mod raw_fallback;
+pub use credited_retry::{credited_retry_body, exact_prefill_blocks, prefill_blocks, RetryTarget};
 
 impl WireFamily for AnthropicMessages {
     fn shape(&self, frozen: &FrozenRenderConfig, opts: &CallOptions) -> Value {

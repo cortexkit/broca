@@ -19,6 +19,8 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
     live_display: &mut bool,
     mut responses_removals: Option<&mut crate::responses_reasoning::ResponsesReasoningRemovals>,
     through: Option<&Option<String>>,
+    retry: Option<broca_core::provider::CreditedRetry>,
+    routing: crate::refusal::StepRouting<'_>,
 ) -> Result<Result<Step, StepFailure>, LoopError> {
     let mut limited: Option<Box<FailedAccountLimitAttempt>> = None;
     let mut request_body = None;
@@ -29,11 +31,13 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
             crate::compaction::floor_through(writer, &[], opts.render_episodes.signed_floor).await?
         }
     };
-    let request = RequestFacts::of(&opts, floor);
+    let mut request = RequestFacts::of(&opts, floor);
+    request.removed_reasoning = routing.removed.to_vec();
     let context = AttemptContext {
         requested_ttl_ms,
         account_limit_pause,
         request,
+        routed_model: routing.routed_model.cloned(),
     };
     // The seal lets a graceful stop collect the attempt in flight. The cache-warming driver
     // also uses it to learn which requests touched the model provider's cache.
@@ -66,12 +70,27 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
     };
     // A cancel drops the call while it hasn't returned its stream, so a call slow to answer
     // never holds the run's end back.
-    let mut events = tokio::select! {
-        biased;
-        _ = seams.cancel.cancelled() => return Ok(Err(StepFailure::Cancelled)),
-        events = seams
-            .provider
-            .step_with_runtime(StepId(step_id), opts, runtime) => events,
+    let retrying = retry.is_some();
+    let mut events = match retry {
+        None => tokio::select! {
+            biased;
+            _ = seams.cancel.cancelled() => return Ok(Err(StepFailure::Cancelled)),
+            events = seams
+                .provider
+                .step_with_runtime(StepId(step_id), opts, runtime) => events,
+        },
+        // A retry of the step's refused request on a fallback target; the provider answers
+        // `None` when it can't send it there.
+        Some(retry) => match tokio::select! {
+            biased;
+            _ = seams.cancel.cancelled() => return Ok(Err(StepFailure::Cancelled)),
+            events = seams
+                .provider
+                .credited_retry(StepId(step_id), opts, retry, runtime) => events,
+        } {
+            Some(events) => events,
+            None => return Ok(Err(StepFailure::NotSent)),
+        },
     };
     let mut message = None;
     // The provider's `StepFinished` usage wins; its final `Finished` fills it only when the
@@ -79,6 +98,7 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
     let mut step_usage = Usage::default();
     let mut served = Served::default();
     let mut cuts = Vec::new();
+    let mut refusal = None;
     let mut join = display::ToolInputJoin::default();
     let step_mid = display::step_mid(writer);
     let outcome = loop {
@@ -113,6 +133,9 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
             }
             Some(NormalizedEvent::Control(ProviderControl::ToolArgsTrailingGarbage { cut })) => {
                 cuts.push(cut);
+            }
+            Some(NormalizedEvent::Control(ProviderControl::RefusalDetails { refusal: found })) => {
+                refusal = Some(found);
             }
             Some(NormalizedEvent::Control(ProviderControl::StepFinished {
                 usage,
@@ -149,8 +172,15 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
                         limited,
                     ));
                 };
-                // Cache warming uses the measured input of the request it repeats to price it.
-                if let Some(seal) = &send_seal {
+                // Cache warming uses the measured input of the request it repeats to price it. A
+                // request whose answer was refused is never what a warm repeats, and a retry of
+                // the step is a request to another model, whose usage labels nothing here.
+                if let Some(seal) = send_seal.as_ref().filter(|_| !retrying) {
+                    if finish_reason == FinishReason::ContentFilter {
+                        seal.drop_staged();
+                    } else {
+                        seal.accept_staged(StepId(step_id));
+                    }
                     seal.note_usage(StepId(step_id), usage);
                 }
                 break Ok(Step {
@@ -160,6 +190,7 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
                     retries_used,
                     served,
                     cuts,
+                    refusal: refusal.take(),
                 });
             }
             Some(NormalizedEvent::Control(ProviderControl::Error {
@@ -251,4 +282,30 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
         in_flight.keep_for_tools();
     }
     Ok(outcome)
+}
+
+/// The error a step fails with when the provider's stream ends without an answer and its final
+/// `Finished`.
+pub(super) fn incomplete_stream() -> ProviderError {
+    ProviderError {
+        provider_details: None,
+        cause: None,
+        provider_subcode: None,
+        refusal: None,
+        class: broca_protocol::ErrorClass::ProviderUnavailable,
+        message:
+            "provider stream ended without an assembled assistant message and Finished control"
+                .into(),
+        status: None,
+        retry_after_secs: None,
+        provider_code: None,
+        resets_at_ms: None,
+        resets_at_source: None,
+        limit_window: None,
+        account_ref: None,
+        credential_id: None,
+        affordable_max_tokens: None,
+        account_continue: None,
+        media_failure: None,
+    }
 }

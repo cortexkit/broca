@@ -106,7 +106,68 @@ pub fn convert(document: &Map<String, Value>) -> Result<Converted, String> {
     }
     charge_basis(&mut document, &mut notes)?;
     context_management(&mut document, &mut notes)?;
+    anthropic_fallbacks(&mut document, &mut notes)?;
     Ok(Converted { document, notes })
+}
+
+/// The keys of `anthropic_fallbacks` no setting reads any more, removed with a note each, and
+/// the choice they made written as `anthropic_fallbacks.mode`: the resend on is `client`, the
+/// server-side hand-off alone is `server`, and both off is `off`. A block that already names a
+/// mode keeps it. A block without either key is in today's shape and is left as it is.
+fn anthropic_fallbacks(
+    document: &mut Map<String, Value>,
+    notes: &mut Vec<String>,
+) -> Result<(), String> {
+    let Some(Value::Object(block)) = document.get_mut("anthropic_fallbacks") else {
+        return Ok(());
+    };
+    let flag = |value: Option<&Value>, key: &str| match value {
+        None => Ok(false),
+        Some(Value::Bool(on)) => Ok(*on),
+        Some(other) => Err(format!(
+            "anthropic_fallbacks.{key} must be a boolean, got {other}"
+        )),
+    };
+    let server_side = block.get("server_side");
+    let resend = block.get("refusal_resend");
+    if server_side.is_none() && resend.is_none() {
+        return Ok(());
+    }
+    let resend_on = match resend {
+        None => false,
+        Some(Value::Object(resend)) => flag(resend.get("enabled"), "refusal_resend.enabled")?,
+        Some(other) => {
+            return Err(format!(
+                "anthropic_fallbacks.refusal_resend must be an object, got {other}"
+            ))
+        }
+    };
+    let server_on = flag(server_side, "server_side")?;
+    for (key, why) in [
+        ("server_side", "anthropic_fallbacks.mode replaced it"),
+        (
+            "refusal_resend",
+            "anthropic_fallbacks.mode replaced it; the fallback models are fixed",
+        ),
+    ] {
+        if block.remove(key).is_some() {
+            notes.push(format!("removed anthropic_fallbacks.{key}: {why}"));
+        }
+    }
+    if !block.contains_key("mode") {
+        let mode = if resend_on {
+            "client"
+        } else if server_on {
+            "server"
+        } else {
+            "off"
+        };
+        block.insert("mode".into(), Value::String(mode.into()));
+        notes.push(format!(
+            "wrote anthropic_fallbacks.mode {mode}: the choice the removed switches made"
+        ));
+    }
+    Ok(())
 }
 
 fn object_mut<'a>(value: &'a mut Value, key: &str) -> Result<&'a mut Map<String, Value>, String> {

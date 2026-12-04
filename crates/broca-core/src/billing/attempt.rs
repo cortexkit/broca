@@ -57,6 +57,10 @@ pub struct AttemptEvidence {
     /// attempt's record keeps it; `None` when there was no report, or the request didn't ask for
     /// one.
     pub input_transformations: Option<Vec<broca_protocol::InputTransformation>>,
+    /// The fallback target a `client`-mode refusal fallback sent the attempt's request to, as its
+    /// record names it; `None` for a request to the run's own model, and on records written
+    /// before attempts named it.
+    pub routed_model: Option<broca_protocol::request::ModelHandle>,
 }
 
 /// One model's share of an attempt's usage.
@@ -234,15 +238,30 @@ fn share_owners<'s>(
             owners.push((*owner_at.get(&share.seq)?, share));
             continue;
         }
-        let owner = by_step
-            .get(&share.step_id)?
-            .iter()
-            .rev()
-            .copied()
-            .find(|&index| {
+        let owner = by_step.get(&share.step_id).and_then(|indexes| {
+            indexes.iter().rev().copied().find(|&index| {
                 let attempt = &attempts[index];
                 attempt.seq < share.seq && after.is_none_or(|after| attempt.seq > after)
-            })?;
+            })
+        });
+        // A share with no usage and no attempt of its own (the end of a step whose refusals'
+        // records already billed every send) belongs to no attempt.
+        let Some(owner) = owner else {
+            if share.usage == broca_protocol::Usage::default() {
+                continue;
+            }
+            return None;
+        };
+        // Nor does a share with no usage for another model than its attempt went to: the end of
+        // a step that stands on its refusal after a fallback retry failed, where the refusal's
+        // record billed the refused send and the failed retry billed nothing.
+        if share.usage == broca_protocol::Usage::default()
+            && attempts[owner].routed_model.as_ref().is_some_and(|routed| {
+                routed.model_id != share.model || routed.provider_module_id != share.provider
+            })
+        {
+            continue;
+        }
         claimed.insert(share.step_id, share.seq);
         owner_at.insert(share.seq, owner);
         owners.push((owner, share));
@@ -366,7 +385,8 @@ fn attempt_fact<R: ChargeBasisResolver>(
         .get(&attempt.step_id)
         .filter(|refused| attempt.seq > **refused)
         .and_then(|_| context.routed.get(&attempt.step_id));
-    let (provider, model) = match routed {
+    // The target an attempt's own record names wins: a step can try several.
+    let (provider, model) = match attempt.routed_model.as_ref().or(routed) {
         Some(model) => (model.provider_module_id.to_string(), model.model_id.clone()),
         None => (
             config.billed_provider().to_owned(),

@@ -258,11 +258,13 @@ pub async fn rebuild_at<W: Writer>(
     if let Some(context) = opts.step_context.as_mut() {
         context.max_output_tokens = cap.map(|cap| cap.max_output_tokens);
     }
-    let route = crate::run::offline_step_route(
+    let route = crate::refusal::recorded_prepare(
+        &before.conversation,
         &before.operations,
         &config.frozen_render_config,
         step,
-        &opts,
+        attempt,
+        &mut opts,
     )
     .map_err(|error| format!("the recorded step's route: {error:?}"))?;
     Ok(RecordedRequest {

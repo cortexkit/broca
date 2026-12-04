@@ -135,6 +135,14 @@ const MID_CONVERSATION_SYSTEM_BETA: &str = "mid-conversation-system-2026-04-07";
 const PER_TURN_CONTROL_BETA: &str = "per-turn-control-2026-07-01";
 const FAST_MODE_BETA: &str = "fast-mode-2026-02-01";
 const SERVER_SIDE_FALLBACK_BETA: &str = "server-side-fallback-2026-07-01";
+
+/// Whether a body's request carries Anthropic's fallback beta: it asks Anthropic to hand a
+/// refusal on itself (`fallbacks: "default"`), or it is a credited retry of a refused request
+/// (`fallback_credit_token`), which Anthropic accepts only under that beta.
+fn names_fallback_beta(body: &Value) -> bool {
+    body.get("fallbacks").and_then(Value::as_str) == Some("default")
+        || body.get("fallback_credit_token").is_some()
+}
 const THINKING_BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
 const THINKING_DISPLAY_UPDATES_BETA: &str = "thinking-display-updates-2026-08-18";
 const MID_CONVERSATION_OUTPUT_CONFIG_BETA: &str = "mid-conversation-output-config-2026-07-01";
@@ -492,7 +500,7 @@ pub fn select_legacy_betas(body: &Value, model: &str, host_betas: &[&str]) -> St
                 .map(str::to_string),
         );
     }
-    if body.get("fallbacks").and_then(Value::as_str) == Some("default") {
+    if names_fallback_beta(body) {
         betas.push(SERVER_SIDE_FALLBACK_BETA.to_string());
     }
     if matches!(
@@ -585,9 +593,7 @@ pub fn select_betas(body: &Value, model: &str, host_betas: &[&str]) -> String {
             }
         }
     }
-    if body.get("fallbacks").and_then(Value::as_str) == Some("default")
-        && !betas.contains(&SERVER_SIDE_FALLBACK_BETA)
-    {
+    if names_fallback_beta(body) && !betas.contains(&SERVER_SIDE_FALLBACK_BETA) {
         betas.push(SERVER_SIDE_FALLBACK_BETA);
     }
     betas.join(",")
