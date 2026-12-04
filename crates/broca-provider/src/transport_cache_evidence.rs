@@ -3,6 +3,7 @@
 use super::*;
 use crate::cache_evidence::{compare_fingerprints, fingerprint, RequestFingerprint, TtlKind, View};
 use crate::wire::{CacheClass, CacheTtl};
+use broca_records::account_identity::same_account;
 use std::{collections::HashMap, sync::Mutex};
 
 #[derive(Clone, Default)]
@@ -99,13 +100,27 @@ struct State {
 impl State {
     fn accepted_evidence(&self, account: &str) -> broca_core::provider::AcceptedSendEvidence {
         use broca_core::provider::AcceptedSendEvidence;
-        if let Some(sent) = self.accepted_by_account.get(account) {
-            AcceptedSendEvidence::At(*sent)
+        if let Some(sent) = self.last_accepted_at_ms(account) {
+            AcceptedSendEvidence::At(sent)
         } else if let Some(evidence) = self.accepted_evidence.get(account) {
             *evidence
         } else {
             AcceptedSendEvidence::NotLoaded
         }
+    }
+
+    fn last_accepted_at_ms(&self, account: &str) -> Option<u64> {
+        // Only live observations carry the actual served account spelling. A loaded ledger
+        // result is evidence for its exact query, not for other spellings that match it.
+        let observed = self
+            .accepted_by_account
+            .iter()
+            .filter_map(|(served, sent)| same_account(served, account).then_some(*sent));
+        let loaded = self
+            .accepted_evidence
+            .get(account)
+            .and_then(|evidence| evidence.loaded_at_ms().flatten());
+        observed.chain(loaded).max()
     }
 }
 
@@ -170,14 +185,17 @@ impl Session {
         evidence: broca_core::provider::AcceptedSendEvidence,
     ) {
         let mut state = self.0.lock().unwrap();
-        if let broca_core::provider::AcceptedSendEvidence::At(sent) = evidence {
-            let previous = state
-                .accepted_by_account
-                .entry(account.to_owned())
-                .or_insert(sent);
-            *previous = (*previous).max(sent);
+        let slot = state
+            .accepted_evidence
+            .entry(account.to_owned())
+            .or_insert(evidence);
+        if let Some(sent) = slot.loaded_at_ms().flatten() {
+            *slot = broca_core::provider::AcceptedSendEvidence::At(
+                sent.max(evidence.loaded_at_ms().flatten().unwrap_or(sent)),
+            );
+        } else {
+            *slot = evidence;
         }
-        state.accepted_evidence.insert(account.to_owned(), evidence);
     }
 
     pub(super) fn set_view(&self, view: Option<u64>) {
@@ -198,12 +216,7 @@ impl Session {
     }
 
     pub(super) fn last_accepted_at_ms(&self, account: &str) -> Option<u64> {
-        self.0
-            .lock()
-            .unwrap()
-            .accepted_by_account
-            .get(account)
-            .copied()
+        self.0.lock().unwrap().last_accepted_at_ms(account)
     }
     pub(super) fn recorded(&self, locator: Option<String>) {
         self.0.lock().unwrap().locator = locator;
@@ -237,11 +250,17 @@ impl Session {
                 evidence.idle_gap_ms = p.sent.zip(c.sent).map_or(0, |(a, b)| b.saturating_sub(a));
                 (evidence.cache_ttl_ms, evidence.ttl_kind) = p.ttl.clone();
                 evidence.model_changed = p.model != c.model;
-                evidence.account_changed = p
-                    .account
-                    .as_ref()
-                    .zip(c.account.as_ref())
-                    .is_some_and(|(a, b)| a != b);
+                evidence.account_changed =
+                    p.account
+                        .as_ref()
+                        .zip(c.account.as_ref())
+                        .is_some_and(|(a, b)| {
+                            if c.family == crate::spec::WireFamilyId::OpenAiResponsesChatgpt {
+                                a != b
+                            } else {
+                                !same_account(a, b)
+                            }
+                        });
                 evidence.view = (p.view.is_some() || c.view.is_some()).then_some(View {
                     applied: c.view,
                     previous: p.view,
@@ -833,7 +852,17 @@ mod tests {
             session.annotate(&mut attempt);
         }
         assert_eq!(session.last_accepted_at_ms("a"), Some(300));
+        assert_eq!(session.last_accepted_at_ms("a:org"), Some(300));
         assert_eq!(session.last_accepted_at_ms("b"), Some(200));
         assert_eq!(session.last_accepted_at_ms("other"), None);
+
+        // A bare query can witness a qualified send, but that result does not stand for
+        // another organization. A positive seed does not carry the original spelling.
+        session.seed_accepted_send(
+            "person",
+            broca_core::provider::AcceptedSendEvidence::At(600),
+        );
+        assert_eq!(session.last_accepted_at_ms("person"), Some(600));
+        assert_eq!(session.last_accepted_at_ms("person:other-org"), None);
     }
 }

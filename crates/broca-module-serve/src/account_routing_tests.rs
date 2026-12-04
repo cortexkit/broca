@@ -1511,7 +1511,11 @@ fn candidates_accept_new_provider_ids_without_parsing_credential_names() {
     credential.provider_ids.push("another-new-provider".into());
     let rows = listing(vec![credential]);
     let candidates = Candidates::from_listing(&rows, AuthMethod::Oauth, "future-provider");
-    assert!(candidates.offers("acct-future", "oauth:future-provider:work"));
+    assert!(candidates.offers_for_method(
+        "acct-future:org",
+        "oauth:future-provider:work",
+        AuthMethod::Oauth
+    ));
     assert!(
         Candidates::from_listing(&rows, AuthMethod::Oauth, "anthropic")
             .accounts

@@ -111,8 +111,12 @@ mod retention_tests;
 #[path = "transport_refusal_fallback_tests.rs"]
 mod refusal_fallback_tests;
 
+mod account_identity;
 #[path = "transport_websocket.rs"]
 mod responses_websocket;
+use account_identity::{
+    account_changed_error, changed_vault_account, refreshed_account_changed_error,
+};
 
 #[path = "transport_cache_evidence.rs"]
 mod cache_runtime;
@@ -415,6 +419,7 @@ pub struct LiveProvider<F: WireFamily + 'static> {
     /// a run builds its own provider, so a refresh never changes what another run sends.
     auth: Arc<std::sync::RwLock<ServedAuth>>,
     frozen_account_ref: Option<String>,
+    oauth_vault_account: bool,
     /// Where a fresh token for the same credential comes from after an HTTP 401. `None` keeps
     /// the historical behavior: the 401 ends the step.
     pub(crate) refresher: Option<Arc<dyn CredentialRefresher>>,
@@ -894,14 +899,19 @@ impl<F: WireFamily + 'static> LiveProvider<F> {
     /// side cannot establish a mismatch. ChatGPT also carries an account in its token's own
     /// `chatgpt-account-id` header, and a re-login can replace that account behind an
     /// unchanged vault record, so the header must match as well.
-    fn changed_served_account<'a>(&self, served: &'a ServedAuth) -> Option<&'a str> {
+    fn changed_served_account<'a>(&self, served: &'a ServedAuth) -> Option<(&str, &'a str)> {
         let frozen = self.frozen_account_ref.as_deref()?;
-        let changed = |account: Option<&'a str>| account.filter(|account| *account != frozen);
-        changed(served.account_ref.as_deref()).or_else(|| {
+        let changed = changed_vault_account(
+            frozen,
+            served.account_ref.as_deref(),
+            self.oauth_vault_account,
+        )
+        .or_else(|| {
             (self.frozen.family_id == crate::spec::WireFamilyId::OpenAiResponsesChatgpt)
-                .then(|| changed(chatgpt_account(&served.auth)))
+                .then(|| chatgpt_account(&served.auth).filter(|account| *account != frozen))
                 .flatten()
-        })
+        })?;
+        Some((frozen, changed))
     }
 
     fn prepare_warm_request(
@@ -912,9 +922,9 @@ impl<F: WireFamily + 'static> LiveProvider<F> {
         let served = self.current_auth();
         // The same refusal a step makes: a warm sends the session's prompt with the held token,
         // so a token now belonging to another account must not carry it either.
-        if let Some(served_account) = self.changed_served_account(&served) {
+        if let Some((frozen, served_account)) = self.changed_served_account(&served) {
             return Err(broca_core::WarmFailure::AccountChanged {
-                frozen: self.frozen_account_ref.clone(),
+                frozen: Some(frozen.to_owned()),
                 served: Some(served_account.to_owned()),
             });
         }
@@ -1057,6 +1067,7 @@ impl<F: WireFamily + 'static> LiveProvider<F> {
                 hosts: CredentialHosts::default(),
             })),
             frozen_account_ref: None,
+            oauth_vault_account: false,
             refresher: None,
             websocket: Arc::new(responses_websocket::Session::default()),
             websocket_lease: std::sync::Mutex::new(None),
@@ -1098,6 +1109,7 @@ impl<F: WireFamily + 'static> LiveProvider<F> {
     /// prepaid API keys and replenishing subscriptions. Bearer headers alone cannot tell them apart.
     pub fn with_auth_method(mut self, method: Option<&str>) -> Self {
         self.subscription_auth = method.is_some_and(|method| method != "apikey");
+        self.oauth_vault_account = method == Some("oauth");
         self
     }
 
@@ -1197,12 +1209,8 @@ impl<F: WireFamily + 'static> LiveProvider<F> {
             .definite_auth_failure = None;
         let (tx, rx) = mpsc::channel::<NormalizedEvent>(256);
         let served = self.current_auth();
-        let error = self
-            .changed_served_account(&served)
-            .and_then(|served_account| {
-                account_changed_error(self.frozen_account_ref.as_deref(), Some(served_account))
-            });
-        if let Some(mut error) = error {
+        if let Some((frozen, served_account)) = self.changed_served_account(&served) {
+            let mut error = account_changed_error(frozen, served_account);
             redact_chatgpt_account_error(&mut error, Some(self.frozen.family_id));
             tokio::spawn(async move {
                 let _ = tx
@@ -1248,6 +1256,7 @@ impl<F: WireFamily + 'static> LiveProvider<F> {
             refresher: Arc::clone(refresher),
             current: Arc::clone(&self.auth),
             frozen_account_ref: self.frozen_account_ref.clone(),
+            oauth_vault_account: self.oauth_vault_account,
         });
 
         let route = if retrying || self.routed_fallback().is_some() {
@@ -3209,6 +3218,7 @@ where
                     recovery.recovery.frozen_account_ref.as_deref(),
                     &recovery.sent_auth,
                     &refreshed,
+                    recovery.recovery.oauth_vault_account,
                 ) {
                     redact_chatgpt_account_error(&mut error, request.family);
                     return Err((error, attempt_index.saturating_sub(1) as u32));
@@ -3557,6 +3567,7 @@ where
                                 recovery.recovery.frozen_account_ref.as_deref(),
                                 &recovery.sent_auth,
                                 refreshed,
+                                recovery.recovery.oauth_vault_account,
                             )
                             .map(|mut error| {
                                 redact_chatgpt_account_error(&mut error, request.family);
@@ -3765,51 +3776,6 @@ fn redact_chatgpt_account_error(
     }
 }
 
-/// A resumed step can receive a replacement token before its first request, just as a
-/// running step can receive one after a 401. Both must preserve the account selected when
-/// the run was admitted; unknown account metadata alone cannot establish a mismatch.
-fn account_changed_error(frozen: Option<&str>, served: Option<&str>) -> Option<ProviderError> {
-    let (Some(frozen), Some(served)) = (frozen, served) else {
-        return None;
-    };
-    if frozen == served {
-        return None;
-    }
-    Some(ProviderError { provider_details: None, cause: None, provider_subcode: None,
-    refusal: None,
-    class: ErrorClass::Auth,
-    message: format!("credential account changed: frozen account {frozen}, served account {served}; re-admission required"),
-    provider_code: Some("account_changed".into()),
-    status: None,
-    retry_after_secs: None,
-    resets_at_ms: None,
-    resets_at_source: None,
-    limit_window: None,
-    account_ref: None,
-    credential_id: None,
-        affordable_max_tokens: None,
-        account_continue: None,
-        media_failure: None,
-    })
-}
-
-/// ChatGPT carries an account in its headers as well as in vault metadata. Neither may
-/// change during a run: a re-login can replace the account behind the same credential id.
-fn refreshed_account_changed_error(
-    frozen: Option<&str>,
-    sent_auth: &AuthHandle,
-    refreshed: &crate::credential_refresh::RefreshedCredential,
-) -> Option<ProviderError> {
-    let sent_account = chatgpt_account(sent_auth);
-    let frozen = frozen.or(sent_account);
-    account_changed_error(frozen, refreshed.account_ref.as_deref()).or_else(|| {
-        sent_account.and_then(|_| {
-            // An absent JWT claim shapes an empty account header and must also be refused.
-            account_changed_error(frozen, Some(chatgpt_account(&refreshed.auth).unwrap_or("")))
-        })
-    })
-}
-
 /// Keep each token together with its associated account when carrying auth between steps.
 #[derive(Clone)]
 struct ServedAuth {
@@ -3829,6 +3795,7 @@ struct ServedAuth {
 /// Recovery after a 401 and the account selected at admission that recovery must preserve.
 struct AuthRecovery {
     frozen_account_ref: Option<String>,
+    oauth_vault_account: bool,
     refresher: Arc<dyn CredentialRefresher>,
     current: Arc<std::sync::RwLock<ServedAuth>>,
 }

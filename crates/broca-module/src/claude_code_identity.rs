@@ -204,9 +204,10 @@ pub fn fresh_persona(
     cc_version_suffix: Option<String>,
     prompt_ordinal: u64,
 ) -> std::io::Result<ClaudeCodePersona> {
-    let account = account_id
+    let person = account_id
         .filter(|id| !id.is_empty())
-        .unwrap_or(credential_id);
+        .map(broca_records::account_identity::person_part);
+    let account = person.unwrap_or(credential_id);
     // Provider conversation ids must not change when the observer reference changes.
     let session_ref = broca_core::session_refs::legacy_session_ref(
         &session.harness,
@@ -218,7 +219,7 @@ pub fn fresh_persona(
     Ok(ClaudeCodePersona {
         version: ClaudeCodePersona::CURRENT_VERSION.to_string(),
         device_id: ClaudeCodePersona::derive_device_id(install_id, account),
-        account_uuid: account_id.filter(|id| is_uuid(id)).map(str::to_string),
+        account_uuid: person.filter(|id| is_uuid(id)).map(str::to_string),
         session_id: ClaudeCodePersona::derive_session_id(&session_ref),
         prompt_id: Some(uuid_v4_text(prompt)),
         cc_version_suffix,
@@ -266,6 +267,24 @@ pub fn moved_persona(
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_qualified_account_keeps_the_legacy_persona() {
+        let session = BindIdentity::new("/project", "harness", "s1");
+        let account = "00000000-0000-4000-8000-00000000000a";
+        let qualified = format!("{account}:00000000-0000-4000-8000-00000000000b");
+        let build = |id| fresh_persona("install", Some(id), "cred", &session, None, 1).unwrap();
+        let bare = build(account);
+        let mut with_org = build(&qualified);
+        assert_eq!(bare.account_uuid.as_deref(), Some(account));
+        assert_eq!(
+            bare.device_id,
+            "24b0fb763cdf3f96e56d5a05dd84aa6035348cabfc86eebe35a6fd4dabbc89c9"
+        );
+        // Prompt IDs are intentionally random, even for the same account and session.
+        with_org.prompt_id.clone_from(&bare.prompt_id);
+        assert_eq!(with_org, bare);
+    }
+
     /// A move keeps every value that names the session and its billing text, and takes the new
     /// account's device and account ids and a new prompt id, as a fresh run there would.
     #[test]
@@ -283,7 +302,9 @@ mod tests {
         )
         .unwrap();
         recorded.version = "2.1.0".into();
-        let moved = moved_persona(&recorded, "install", Some(new), "cred-b", &session).unwrap();
+        let qualified = format!("{new}:00000000-0000-4000-8000-00000000000c");
+        let moved =
+            moved_persona(&recorded, "install", Some(&qualified), "cred-b", &session).unwrap();
         let fresh = fresh_persona(
             "install",
             Some(new),

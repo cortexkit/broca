@@ -795,11 +795,12 @@ fn validate_routed_account(
     token: &VaultToken,
     routed_vault_id: &str,
     routed_account: &str,
+    method: AuthMethod,
 ) -> Result<(), RunError> {
     if token
         .account_id
         .as_deref()
-        .is_some_and(|served| served != routed_account)
+        .is_some_and(|served| !routed_account_matches(method, served, routed_account))
     {
         return Err(RunError::Config(format!(
             "account_identity_mismatch: routing chose account {routed_account} \
@@ -808,6 +809,12 @@ fn validate_routed_account(
         )));
     }
     Ok(())
+}
+
+fn routed_account_matches(method: AuthMethod, left: &str, right: &str) -> bool {
+    left == right
+        || (method == AuthMethod::Oauth
+            && broca_records::account_identity::same_account(left, right))
 }
 
 fn should_check_wire_auth(outcome: &Result<RunSummary, RunError>) -> bool {
@@ -1621,9 +1628,6 @@ impl broca_session_loop::account_move::AccountContinue<Box<dyn broca_core::provi
         };
         // The loop checks the reservation just before it writes the move, and asks again
         // once if it lapsed; an account that refused this step is never offered usefully.
-        if wall.refused_accounts.contains(&offer.account) {
-            return refuse("the offered account already refused this step");
-        }
         let method = wall
             .selection
             .auth_method
@@ -1637,6 +1641,13 @@ impl broca_session_loop::account_move::AccountContinue<Box<dyn broca_core::provi
         else {
             return refuse("the run's credential names no auth method");
         };
+        if wall
+            .refused_accounts
+            .iter()
+            .any(|account| routed_account_matches(method, account, &offer.account))
+        {
+            return refuse("the offered account already refused this step");
+        }
         let Some(vault) = self.executor.vault.as_ref() else {
             return refuse("the offered credential's vault metadata is unavailable");
         };
@@ -1738,12 +1749,21 @@ impl broca_session_loop::account_move::AccountContinue<Box<dyn broca_core::provi
                 if !admitted.fresh_episode
                     && admitted.resolution.pause.is_none()
                     && admitted.routing_decision_error.is_none()
-                    && selection.account_ref.as_deref() == Some(offer.account.as_str()) =>
+                    && selection.account_ref.as_deref().is_some_and(|account| {
+                        routed_account_matches(method, account, &offer.account)
+                    }) =>
             {
                 selection
             }
             _ => return refuse("its credential isn't usable for the offered account"),
         };
+        if selection.account_ref.as_deref().is_some_and(|served| {
+            wall.refused_accounts
+                .iter()
+                .any(|account| routed_account_matches(method, account, served))
+        }) {
+            return refuse("the served account already refused this step");
+        }
         let provider = admitted.resolved.provider;
         provider.set_chatgpt_https_policy(broca_module_serve::transport_config::default_policy());
         if let Some(media) = &self.media {
@@ -1852,8 +1872,12 @@ fn persona_for_resumed_account(
     let (Some(persona), Some(selection)) = (frozen.claude_code_persona.as_ref(), selection) else {
         return Ok(());
     };
-    let account = selection.account_ref.as_deref();
-    if account.is_none() || account == previous_account {
+    let Some(account) = selection.account_ref.as_deref() else {
+        return Ok(());
+    };
+    if previous_account
+        .is_some_and(|previous| broca_records::account_identity::same_account(previous, account))
+    {
         return Ok(());
     }
     let install_id =
@@ -1861,7 +1885,7 @@ fn persona_for_resumed_account(
     let moved = broca_module_serve::claude_code_identity::moved_persona(
         persona,
         install_id,
-        account,
+        Some(account),
         &selection.credential_id,
         session,
     )
@@ -2694,7 +2718,16 @@ impl LiveLoopExecutor {
                 .zip(recorded_selection)
                 .is_some_and(|(now, recorded)| {
                     now.credential_id != recorded.credential_id
-                        || now.account_ref != recorded.account_ref
+                        || match (
+                            resolution.method,
+                            now.account_ref.as_deref(),
+                            recorded.account_ref.as_deref(),
+                        ) {
+                            (Some(method), Some(now), Some(recorded)) => {
+                                !routed_account_matches(method, now, recorded)
+                            }
+                            (_, now, recorded) => now != recorded,
+                        }
                 });
         if !resumed_on_another_credential {
             preserve_billing_vault_snapshot(&mut resolution.selection, recorded_selection);
@@ -4027,7 +4060,7 @@ impl LiveLoopExecutor {
             if let (Some((routed_vault_id, routed_account, ..)), Ok(token)) = (&routed, &got.result)
             {
                 vault.gauge.stamp_ok();
-                validate_routed_account(token, routed_vault_id, routed_account)?;
+                validate_routed_account(token, routed_vault_id, routed_account, credential_method)?;
             }
             let outcome = resolve_vault_outcome(
                 &vault.cache,
@@ -4073,7 +4106,12 @@ impl LiveLoopExecutor {
                 }
                 // A credential that resolves to another account than the one routing chose
                 // would spend on an account nobody selected.
-                Ok(token) => validate_routed_account(token, routed_vault_id, routed_account)?,
+                Ok(token) => validate_routed_account(
+                    token,
+                    routed_vault_id,
+                    routed_account,
+                    credential_method,
+                )?,
                 _ => {}
             }
         }

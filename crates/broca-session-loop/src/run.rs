@@ -944,25 +944,13 @@ where
     };
     let mut refrozen = Vec::new();
     if let Resolution::Paused(reason) = resolution {
-        // A paused run resumed on another account than it froze (routing gave it one), on a
-        // route whose render config names the account: the Claude Code persona, which the
-        // request body carries. The provider renders the persona refrozen for the new account,
-        // and the run takes it even after a provider call, as a move inside a run does: the
-        // next request is the first on that account, which holds none of the old one's cache.
-        // Any other difference still ends the run.
-        let persona_follows_account = seams
-            .auth_selection
-            .as_ref()
-            .and_then(|selection| selection.account_ref.as_deref())
-            .is_some_and(|account| {
-                reason != PauseReason::AccountLimit
-                    && admission
-                        .auth_selection
-                        .as_ref()
-                        .and_then(|frozen| frozen.account_ref.as_deref())
-                        != Some(account)
-            })
-            && seams.provider.renderer_version() == admission.renderer_version
+        // A new account has none of the old one's cache, so its request can use a refrozen persona.
+        let persona_follows_account = crate::account_move::resumed_persona_account_changed(
+            reason,
+            seams.auth_selection.as_ref(),
+            admission.auth_selection.as_ref(),
+        ) && seams.provider.renderer_version()
+            == admission.renderer_version
             && differs_only_in_persona(&seams.provider.render_config_blob(), &provider_config);
         if let Some(error) = &drift {
             // Before any provider call no request depends on the old config, so the run takes
@@ -3028,9 +3016,16 @@ where
                 // The provider refused the account's limit, which resets soon enough that the
                 // session's cache on that account outlives the wait: the run pauses on the same
                 // account until then.
-                if let Some(pause_on) = limited.as_deref().and_then(|limited| {
-                    account_limit_pause(seams, admission, step_id, limited, &error)
-                }) {
+                if let Some(pause_on) = account_limit_pause(
+                    writer,
+                    seams,
+                    admission,
+                    step_id,
+                    limited.as_deref(),
+                    &error,
+                )
+                .await?
+                {
                     // After a routing wait, a repeat wall on that account asks routing again
                     // even if the provider's own reset is now close enough to wait for.
                     if seams.account_continue.is_none()

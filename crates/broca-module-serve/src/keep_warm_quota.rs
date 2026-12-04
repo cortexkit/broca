@@ -119,7 +119,13 @@ pub async fn automatic_warm_quota(
     let deadline = tokio::time::Instant::now() + ADMISSION_BUDGET;
     match client.account_status(provider, account_id, deadline).await {
         StatusOutcome::Answer(status) => {
-            if status.provider != provider || status.account_id != account_id {
+            let matches = status.account_id == account_id
+                || (method == AuthMethod::Oauth
+                    && broca_records::account_identity::same_account(
+                        &status.account_id,
+                        account_id,
+                    ));
+            if status.provider != provider || !matches {
                 return QuotaDecision::Stop {
                     code: "account_unknown".into(),
                 };

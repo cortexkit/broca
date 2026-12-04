@@ -269,10 +269,11 @@ pub(super) fn decide<P: Provider>(
             .map(|target| target.model.clone());
         // The round ends before a step sent on another account, or with another compaction
         // view applied, than its last step: a request the round's model hasn't seen.
-        let moved = schedule
-            .round_account
-            .as_ref()
-            .is_some_and(|account| client.clock.account.as_ref() != Some(account));
+        let moved = schedule.round_account.as_deref().is_some_and(|account| {
+            client.clock.account.as_deref().is_none_or(|current| {
+                !broca_records::account_identity::same_account(account, current)
+            })
+        });
         let viewed = schedule.round_view.is_some_and(|version| version != view);
         match candidate {
             Some(model)

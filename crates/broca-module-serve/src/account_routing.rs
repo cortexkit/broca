@@ -1067,10 +1067,31 @@ impl Candidates {
         }
     }
 
-    /// Whether routing's pick is one of these candidates, account and credential together.
+    /// Whether the exact account and credential pair is in this listing.
     pub fn offers(&self, account_id: &str, credential_id: &str) -> bool {
+        self.offers_matching(account_id, credential_id, str::eq)
+    }
+
+    fn offers_for_method(&self, account_id: &str, credential_id: &str, method: AuthMethod) -> bool {
+        if method == AuthMethod::Oauth {
+            self.offers_matching(
+                account_id,
+                credential_id,
+                broca_records::account_identity::same_account,
+            )
+        } else {
+            self.offers(account_id, credential_id)
+        }
+    }
+
+    fn offers_matching(
+        &self,
+        account_id: &str,
+        credential_id: &str,
+        matches: impl Fn(&str, &str) -> bool,
+    ) -> bool {
         self.accounts.iter().any(|candidate| {
-            candidate.credential_id == credential_id && candidate.account_id == account_id
+            candidate.credential_id == credential_id && matches(&candidate.account_id, account_id)
         })
     }
 }
@@ -2161,7 +2182,7 @@ where
         } => {
             // Every answer must name an offered account/credential pair. Answers for a key
             // (an API key or a gateway key) must also confirm the offered key's method.
-            let valid_pick = candidates.offers(&account_id, &credential_id)
+            let valid_pick = candidates.offers_for_method(&account_id, &credential_id, method)
                 && (!matches!(method, AuthMethod::ApiKey | AuthMethod::Gateway)
                     || answered_method.as_deref() == Some(method.as_token()));
             if !valid_pick {

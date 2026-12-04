@@ -547,6 +547,7 @@ pub(super) fn recovery(case: &Case) -> Option<StepAuthRecovery<'static>> {
         StepAuthRecovery {
             recovery: AuthRecovery {
                 frozen_account_ref: Some("account".into()),
+                oauth_vault_account: false,
                 refresher: Arc::new(Refresher {
                     result,
                     elapsed: case.refresh_elapsed,

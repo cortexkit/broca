@@ -13,7 +13,10 @@ pub(crate) fn run_selection<'a, P, T>(
 use broca_core::account_limit_pause::{FailedAccountLimitAttempt, PauseBudget};
 use broca_core::provider::Provider;
 use broca_protocol::{PauseReason, ProviderError, StepId};
-use broca_records::record::AccountLimitPause;
+use broca_records::{
+    account_identity::{same_account, selection_uses_oauth},
+    record::{AccountLimitPause, AuthSelection},
+};
 use broca_session_store::record::Record;
 
 /// The timed account-limit pause the run's state holds, if it is paused on one.
@@ -62,30 +65,75 @@ pub(super) async fn waited_for_routing<W: Writer>(
 
 /// A wait for the spent account's own reset requires consent at admission and a reset within
 /// both the boot cap and the remaining lifetime of that account's cache.
-pub(super) fn account_limit_pause<P: Provider, T>(
+pub(super) async fn account_limit_pause<W: Writer, P: Provider, T>(
+    writer: &W,
     seams: &Seams<'_, P, T>,
     admission: &Admission,
     step_id: u64,
-    limited: &FailedAccountLimitAttempt,
+    limited: Option<&FailedAccountLimitAttempt>,
     error: &ProviderError,
-) -> Option<Box<AccountLimitPause>> {
+) -> Result<Option<Box<AccountLimitPause>>, LoopError> {
+    let Some(limited) = limited else {
+        return Ok(None);
+    };
     let selection = run_selection(seams, admission);
-    let last_accepted = limited
+    let setting = if admission.account_limit_pause {
+        seams.max_same_account_wait
+    } else {
+        broca_core::SameAccountWait::Minutes(0)
+    };
+    let now = (seams.now_ms)();
+    let account = limited
         .attempt
         .served_account_ref
         .as_deref()
-        .or_else(|| selection.and_then(|selection| selection.account_ref.as_deref()))
-        .and_then(|account| seams.provider.last_accepted_at_ms(account));
+        .or_else(|| selection.and_then(|selection| selection.account_ref.as_deref()));
     let budget = PauseBudget {
-        setting: if admission.account_limit_pause {
-            seams.max_same_account_wait
+        setting,
+        cache_expiry_ms: if setting.enabled() {
+            account_cache_expiry(
+                writer,
+                seams.provider,
+                account,
+                admission.auth_selection.as_ref(),
+                &admission.render_config,
+                now,
+            )
+            .await?
         } else {
-            broca_core::SameAccountWait::Minutes(0)
+            None
         },
-        cache_expiry_ms: broca_core::session_account_cache_expiry_ms(
-            last_accepted,
-            &admission.render_config,
-        ),
     };
-    limited.pause(StepId(step_id), (seams.now_ms)(), error, selection, &budget)
+    Ok(limited.pause(StepId(step_id), now, error, selection, &budget))
 }
+
+async fn account_cache_expiry<W: Writer, P: Provider>(
+    writer: &W,
+    provider: &P,
+    account: Option<&str>,
+    frozen_selection: Option<&AuthSelection>,
+    render_config: &serde_json::Value,
+    now_ms: u64,
+) -> Result<Option<u64>, LoopError> {
+    if let Some(account) = account {
+        if frozen_selection
+            .filter(|selection| selection_uses_oauth(selection))
+            .and_then(|selection| selection.account_ref.as_deref())
+            .is_some_and(|frozen| frozen != account && same_account(frozen, account))
+        {
+            // A cold resume may have loaded evidence under the old spelling only. Load the
+            // new spelling from the ledger rather than borrowing a timestamp whose actual
+            // served organization is unknown.
+            crate::transport::seed(writer, provider, Some(account), render_config, now_ms).await?;
+        }
+    }
+    let accepted = account.and_then(|account| provider.last_accepted_at_ms(account));
+    Ok(broca_core::session_account_cache_expiry_ms(
+        accepted,
+        render_config,
+    ))
+}
+
+#[cfg(test)]
+#[path = "account_limit_tests.rs"]
+mod tests;

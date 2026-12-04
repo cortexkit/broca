@@ -481,7 +481,7 @@ async fn synthetic_response_evidence_refresh_witness_is_sticky_but_served_accoun
     let mut frozen = families::openai_chat_frozen_config("retry-test");
     frozen.base_url = Some(server.url.clone());
     let refresher = Arc::new(FixedRefresher {
-        account_ref: Some("quota-account".into()),
+        account_ref: Some("quota-account:org".into()),
         calls: Default::default(),
     });
     let mut provider = LiveProvider::new(
@@ -489,6 +489,7 @@ async fn synthetic_response_evidence_refresh_witness_is_sticky_but_served_accoun
         frozen,
         AuthHandle::Bearer("rejected-test-token".into()),
     )
+    .with_auth_method(Some("oauth"))
     .with_account_refs(Some("quota-account".into()), Some("quota-account".into()))
     .with_credential_refresher(refresher);
     use_virtual_retry_waits(&mut provider);
@@ -518,15 +519,24 @@ async fn synthetic_response_evidence_refresh_witness_is_sticky_but_served_accoun
             .collect::<Vec<_>>(),
         [false, true, true, true]
     );
-    assert!(sends
-        .iter()
-        .all(|(_, send)| send.account_ref.as_deref() == Some("quota-account")));
+    assert_eq!(
+        sends
+            .iter()
+            .map(|(_, send)| send.account_ref.as_deref())
+            .collect::<Vec<_>>(),
+        [
+            Some("quota-account"),
+            Some("quota-account:org"),
+            Some("quota-account:org"),
+            Some("quota-account:org")
+        ]
+    );
     let mut policy = broca_core::cache_warm::WarmSendPolicy::default();
     let _ = provider.prepare_warm_request(b"{}", Some(&mut policy));
     assert!(policy.auth_refreshed);
     assert_eq!(
         provider.current_auth().account_ref.as_deref(),
-        Some("quota-account")
+        Some("quota-account:org")
     );
 }
 

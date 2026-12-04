@@ -311,10 +311,19 @@ async fn prepare<P, T>(seams: &Seams<'_, P, T>, mut wall: Wall<'_>) -> AtWall<P>
         };
         // The executor checks these too, before it reads the offered credential, and logs what
         // it refuses; they are checked again here because the loop is what must never send on
-        // such an account: one that refused this step already (the walled one included), or a
-        // selection that names another account than the offer.
-        if wall.refused_accounts.contains(&moved.account)
-            || moved.selection.account_ref.as_deref() != Some(moved.account.as_str())
+        // an account that refused this step already (the walled one included). Check both the
+        // offer and the served spelling, and make sure they still name the same account.
+        let account_matches = |left: &str, right: &str| {
+            left == right
+                || (broca_records::account_identity::selection_uses_oauth(wall.selection)
+                    && broca_records::account_identity::same_account(left, right))
+        };
+        let Some(served) = moved.selection.account_ref.as_deref() else {
+            return AtWall::Ignored;
+        };
+        if wall.refused_accounts.iter().any(|account| {
+            account_matches(account, &moved.account) || account_matches(account, served)
+        }) || !account_matches(served, &moved.account)
         {
             return AtWall::Ignored;
         }
@@ -566,9 +575,12 @@ pub fn refused_in_step(records: &[(u64, Record)], run_id: &str, step_id: u64) ->
                     .get("account_ref")
                     .and_then(Value::as_str)
                     .map(str::to_owned);
-                if current_step == step_id && current_account != next {
+                if current_step == step_id {
                     if let Some(account) = &current_account {
-                        if !refused.contains(account) {
+                        if !next.as_deref().is_some_and(|next| {
+                            broca_records::account_identity::same_account(account, next)
+                        }) && !refused.contains(account)
+                        {
                             refused.push(account.clone());
                         }
                     }
@@ -594,6 +606,25 @@ pub fn resume_can_record_account_change(run: &broca_session_store::fold::operati
             broca_protocol::PauseReason::AuthRequired | broca_protocol::PauseReason::Restart
         )
     )
+}
+
+/// A resume may refreeze its Claude Code persona when routing selected another account,
+/// except for a quota pause, which must continue on the account that reached its limit.
+pub(crate) fn resumed_persona_account_changed(
+    reason: broca_protocol::PauseReason,
+    current: Option<&broca_records::record::AuthSelection>,
+    frozen: Option<&broca_records::record::AuthSelection>,
+) -> bool {
+    reason != broca_protocol::PauseReason::AccountLimit
+        && current
+            .and_then(|selection| selection.account_ref.as_deref())
+            .is_some_and(|account| {
+                frozen
+                    .and_then(|selection| selection.account_ref.as_deref())
+                    .is_none_or(|previous| {
+                        !broca_records::account_identity::same_account(previous, account)
+                    })
+            })
 }
 
 /// The account `run` sends on now: its newest `AuthRefrozen` (a move to another account at a

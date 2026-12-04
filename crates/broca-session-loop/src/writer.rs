@@ -440,10 +440,11 @@ impl<B: SessionBackend> Writer for Session<B> {
                 evidence = AcceptedSendEvidence::NoneWithinWindow;
                 return true;
             }
-            if attempt.served_account_ref.as_deref() == Some(account)
-                && attempt
-                    .http_status
-                    .is_some_and(|status| (200..300).contains(&status))
+            if attempt.served_account_ref.as_deref().is_some_and(|served| {
+                broca_records::account_identity::same_account(served, account)
+            }) && attempt
+                .http_status
+                .is_some_and(|status| (200..300).contains(&status))
             {
                 if let Some(sent) = attempt.sent_at_ms {
                     evidence = AcceptedSendEvidence::At(sent);

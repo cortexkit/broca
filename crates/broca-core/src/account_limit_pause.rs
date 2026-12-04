@@ -168,7 +168,15 @@ pub fn same_selection(actual: &AuthSelection, frozen: Option<&AuthSelection>) ->
     frozen.is_some_and(|frozen| {
         actual.credential_id == frozen.credential_id
             && actual.auth_method == frozen.auth_method
-            && known_ids_match(&actual.account_ref, &frozen.account_ref)
+            && actual
+                .account_ref
+                .as_deref()
+                .zip(frozen.account_ref.as_deref())
+                .is_none_or(|(a, b)| {
+                    a == b
+                        || (broca_records::account_identity::selection_uses_oauth(actual)
+                            && broca_records::account_identity::same_account(a, b))
+                })
             && known_ids_match(
                 &actual.resolved_credential_id,
                 &frozen.resolved_credential_id,

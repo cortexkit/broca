@@ -768,6 +768,19 @@ fn cached_token(expires_at_ms: Option<i64>) -> VaultToken {
     }
 }
 
+#[test]
+fn validate_routed_account_accepts_the_legacy_spelling_but_not_another_organization() {
+    let mut token = cached_token(None);
+    token.account_id = Some("A:O2".into());
+    validate_routed_account(&token, "oauth:anthropic:fixture", "A", AuthMethod::Oauth).unwrap();
+    let error =
+        validate_routed_account(&token, "oauth:anthropic:fixture", "A:O1", AuthMethod::Oauth)
+            .unwrap_err();
+    assert!(
+        matches!(error, RunError::Config(message) if message.contains("account_identity_mismatch"))
+    );
+}
+
 /// AN UNREACHABLE VAULT SERVED FROM CACHE RECORDS NO REQUEST -- and still serves the token.
 ///
 /// This is the production case the record was wrong for: a warm cache, a vault that does

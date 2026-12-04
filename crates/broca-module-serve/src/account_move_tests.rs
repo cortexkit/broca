@@ -485,7 +485,7 @@ async fn a_claude_run_with_a_refusal_fallback_offered_b(
             offered_credential: "oauth:anthropic:second",
             offered_account: "claude-b",
         },
-        "claude-b",
+        "claude-b:org",
         Duration::ZERO,
     )
     .await;
@@ -508,6 +508,11 @@ async fn a_claude_run_with_a_refusal_fallback_moves_to_the_offered_account() {
             panic!("{label}: the offer is taken");
         };
         assert_eq!(moved.account, "claude-b", "{label}");
+        assert_eq!(
+            moved.selection.account_ref.as_deref(),
+            Some("claude-b:org"),
+            "{label}"
+        );
         assert_eq!(moved.selection.credential_id, "oauth:anthropic:second", "{label}");
     }
 }

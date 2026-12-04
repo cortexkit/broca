@@ -42,7 +42,11 @@ impl LiveLoopExecutor {
                     service_tier_chosen,
                     ..
                 } => {
-                    let mismatch = if account_id != account {
+                    let matches = account_id == account
+                        || (selection.account_ref.is_some()
+                            && broca_records::account_identity::selection_uses_oauth(selection)
+                            && broca_records::account_identity::same_account(&account_id, account));
+                    let mismatch = if !matches {
                         Some("account")
                     } else if credential_id != selection.credential_id {
                         Some("credential")

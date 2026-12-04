@@ -1402,6 +1402,38 @@ fn terminal_error(events: &[NormalizedEvent]) -> &ProviderError {
         .expect("step should emit a terminal provider error")
 }
 
+#[tokio::test]
+async fn frozen_vault_account_allows_qualification_but_refuses_a_different_organization() {
+    let server = ScriptedServer::start(vec![ScriptResponse::Http {
+        status: 200,
+        headers: vec![],
+        body: b"done",
+    }])
+    .await;
+    let provider = |frozen_account: &str| {
+        let mut frozen = crate::families::frozen_config_for_family(
+            crate::spec::WireFamilyId::AnthropicMessages,
+            "claude-test",
+        );
+        frozen.base_url = Some(server.url.clone());
+        LiveProvider::new(
+            RetryTestFamily::new(0),
+            frozen,
+            AuthHandle::Bearer("test-token".into()),
+        )
+        .with_auth_method(Some("oauth"))
+        .with_account_refs(Some(frozen_account.into()), Some("A:O2".into()))
+    };
+    let allowed = collect_step_events(&provider("A"), CancellationToken::new(), None).await;
+    assert_eq!(server.requests.lock().unwrap().len(), 1, "{allowed:?}");
+    assert!(terminal_error_if_any(&allowed).is_none(), "{allowed:?}");
+    let refused = collect_step_events(&provider("A:O1"), CancellationToken::new(), None).await;
+    let error = terminal_error(&refused);
+    assert_eq!(error.provider_code.as_deref(), Some("account_changed"));
+    assert_eq!(error.class, ErrorClass::Auth);
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
+}
+
 #[test]
 fn prepared_retry_requests_share_rendered_body_allocation() {
     let body = vec![b'x'; 1024 * 1024];
