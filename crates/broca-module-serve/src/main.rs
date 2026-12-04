@@ -110,10 +110,14 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     // Reject stray invocations before opening logs or reading config: discovery probes are
     // not daemon boots and must not leave records in the operator's production log.
     let args = parse_launch_args(std::env::args_os().skip(1)).unwrap_or_else(|error| {
-        eprintln!("ck-broca: {error}\nvalid arguments: --subc <connection-file>, --version (-V), --known-features");
+        eprintln!("ck-broca: {error}\nvalid arguments: --subc <connection-file>, --version (-V), --known-features, --help (-h)");
         std::process::exit(2);
     });
     let conn_path = match args {
+        LaunchArgs::Help => {
+            print!("{USAGE}");
+            return Ok(());
+        }
         LaunchArgs::Version => {
             println!("ck-broca {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
@@ -1771,8 +1775,22 @@ mod endpoint_connect_tests {
     }
 }
 
+/// What `ck-broca --help` prints. The daemon starts `ck-broca`; a person runs `ck-broca` only for
+/// the probe arguments listed here.
+const USAGE: &str = "\
+ck-broca: Model Runner, the CortexKit module that runs model sessions.
+The CortexKit daemon starts ck-broca. Run it by hand only for the probes below.
+
+Usage:
+  ck-broca --subc <connection-file>  serve the daemon connection named in <connection-file>
+  ck-broca --version, -V             print the version
+  ck-broca --known-features          print the storage features this build can read, one per line
+  ck-broca --help, -h                print this help
+";
+
 enum LaunchArgs {
     Daemon(PathBuf),
+    Help,
     Version,
     WalKnownFeatures,
 }
@@ -1782,8 +1800,11 @@ fn parse_launch_args(args: impl IntoIterator<Item = OsString>) -> Result<LaunchA
     let mut conn_path = None;
     let mut version = false;
     let mut known_features = false;
+    let mut help = false;
     while let Some(arg) = args.next() {
-        if arg == "--subc" {
+        if arg == "--help" || arg == "-h" {
+            help = true;
+        } else if arg == "--subc" {
             if conn_path.is_some() {
                 return Err("duplicate --subc argument".into());
             }
@@ -1799,6 +1820,9 @@ fn parse_launch_args(args: impl IntoIterator<Item = OsString>) -> Result<LaunchA
         } else {
             return Err(format!("unknown argument {arg:?}"));
         }
+    }
+    if help {
+        return Ok(LaunchArgs::Help);
     }
     if version {
         return Ok(LaunchArgs::Version);

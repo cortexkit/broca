@@ -98,3 +98,28 @@ fn fast_probes_remain_side_effect_free() {
         scratch.assert_untouched();
     }
 }
+
+#[test]
+fn help_prints_usage_and_exits_zero_without_side_effects() {
+    let scratch = Scratch::new("help");
+    for args in [
+        vec!["--help"],
+        vec!["-h"],
+        vec!["--subc", "unused-connection-file", "--help"],
+    ] {
+        let output = scratch.spawn(&args);
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.starts_with("ck-broca: Model Runner"), "{stdout}");
+        for option in [
+            "--subc <connection-file>",
+            "--version, -V",
+            "--known-features",
+            "--help, -h",
+        ] {
+            assert!(stdout.contains(option), "{option} missing from:\n{stdout}");
+        }
+        assert!(output.stderr.is_empty(), "{output:?}");
+        scratch.assert_untouched();
+    }
+}
