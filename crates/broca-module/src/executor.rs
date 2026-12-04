@@ -109,6 +109,15 @@ pub trait RunExecutor: Send + Sync + 'static {
         Err("this runner can't resolve a model's context limit".into())
     }
 
+    /// Resolve the model facts that compaction Setup would send for a fresh default run,
+    /// without admitting one or selecting a provider account.
+    async fn move_setup(
+        &self,
+        _request: &broca_wire::head_import::SealMoveList,
+    ) -> Result<crate::store_import::MoveSetup, String> {
+        Err("this runner can't resolve compaction Setup for a harness move".into())
+    }
+
     /// Validate the abstract level before a send can enter the durable queue.
     fn check_service_tier(
         &self,

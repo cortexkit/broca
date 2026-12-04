@@ -1581,6 +1581,7 @@ pub enum ServeError {
         code: &'static str,
         message: String,
     },
+    MoveModelMismatch(serde_json::Value),
     /// A send asked the session store for `feature`, which it doesn't serve: a creating send's
     /// feature, as a head starts nowhere else, or a send continuing a session compacted under
     /// the first compaction protocol, which moved read-only. Refused
@@ -1733,6 +1734,7 @@ impl std::fmt::Display for ServeError {
                 outcome,
             } => write!(f, "submission '{submission_id}' ended {outcome}"),
             ServeError::DeliveryRefused { message, .. } => f.write_str(message),
+            ServeError::MoveModelMismatch(_) => f.write_str("the first send's model or preset differs from the sealed move list"),
             ServeError::NotServedOnNewStorage { feature } => {
                 f.write_str(&crate::store_actor::unserved_message(feature))
             }
@@ -3233,6 +3235,7 @@ impl ServeHandler for crate::LineageRegistry {
                 }))
             }
             SendOutcome::PlanRefused(refusal) => Err(ServeError::PlanRefused(refusal)),
+            SendOutcome::MoveModelMismatch(detail) => Err(ServeError::MoveModelMismatch(detail)),
             SendOutcome::PreUserUnavailable { provider } => {
                 Err(ServeError::PreUserUnavailable { provider })
             }

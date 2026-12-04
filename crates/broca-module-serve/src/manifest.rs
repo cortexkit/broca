@@ -267,6 +267,14 @@ pub(crate) fn management_operations() -> Vec<ManagementOperation> {
             ),
         },
         ManagementOperation {
+            name: broca_wire::head_import::OP_HARNESS_MOVE_LIST_PAGE.to_string(),
+            kind: ManagementOperationKind::Query,
+            description: Some(
+                "Read a sealed import's Magic Context move list in byte pages on the destination's compaction-runner route."
+                    .to_string(),
+            ),
+        },
+        ManagementOperation {
             name: OP_RETRACT.to_string(),
             kind: ManagementOperationKind::Mutate,
             description: Some(

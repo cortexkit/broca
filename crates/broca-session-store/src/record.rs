@@ -812,6 +812,26 @@ message! {
         4 rep moves: ImportedMove,
         5 req imported_messages: u64,
         6 req dropped_system_messages: u64,
+        /// Older readers still use the receipt without this field. The JSON lives in separate
+        /// objects so replay and first-send admission don't have to load it.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        7 opt sealed_move: SealedMove,
+    }
+}
+
+message! {
+    /// Settings and byte identity of the Magic Context request sealed with an import.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+    pub struct SealedMove {
+        1 req reader: String,
+        2 req preset: String,
+        3 req provider: String,
+        4 req model: String,
+        5 opt variant: String,
+        6 req id: String,
+        7 req messages: u64,
+        8 req bytes: u64,
+        9 req sha256: String,
     }
 }
 

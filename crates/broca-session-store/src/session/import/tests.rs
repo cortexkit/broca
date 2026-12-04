@@ -177,6 +177,7 @@ fn receipt() -> ImportReceipt {
         ],
         imported_messages: 3,
         dropped_system_messages: 1,
+        sealed_move: None,
     }
 }
 
@@ -194,6 +195,40 @@ fn import_receipts_without_finished_summary_remain_readable() {
     plugin.moves[1].finished_summary = Some(false);
     assert_eq!(ImportReceipt::decode(&plugin.encode()).unwrap(), plugin);
     assert_ne!(plugin.encode(), old.encode());
+}
+
+#[test]
+fn sealed_move_receipt_can_be_read_by_the_previous_decoder() {
+    // The receipt schema before the sealed-list field. The store's codec rejects unknown
+    // must-understand fields, so a newer receipt must decode unchanged under this schema.
+    crate::message! {
+        struct LegacyReceipt {
+            1 req import_id: String,
+            2 req digest: String,
+            3 req shape: String,
+            4 rep moves: ImportedMove,
+            5 req imported_messages: u64,
+            6 req dropped_system_messages: u64,
+        }
+    }
+    let old = receipt();
+    let mut sealed = old.clone();
+    sealed.sealed_move = Some(crate::record::SealedMove {
+        reader: "synthetic-reader".into(),
+        preset: "head".into(),
+        provider: "stub".into(),
+        model: "m".into(),
+        variant: Some("high".into()),
+        id: "synthetic-list".into(),
+        messages: 3,
+        bytes: 42,
+        sha256: "synthetic-sha256".into(),
+    });
+    assert_eq!(
+        LegacyReceipt::decode(&sealed.encode()).unwrap().encode(),
+        old.encode()
+    );
+    assert_eq!(ImportReceipt::decode(&sealed.encode()).unwrap(), sealed);
 }
 
 /// An imported history of three messages, the first carrying an image, each message followed

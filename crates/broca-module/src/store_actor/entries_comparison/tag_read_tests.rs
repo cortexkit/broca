@@ -336,6 +336,7 @@ async fn imported_session() -> (Side, u64) {
                 tag_floor: floor["tag_floor"].as_u64(),
                 retention: None,
                 moves_from: None,
+                move_list: None,
             },
             principal: owner.clone(),
             scope: Some(scope.clone()),

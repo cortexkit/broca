@@ -1015,6 +1015,7 @@ where
                 broca_module::store_import::InstallViewCommand {
                     view: params.view,
                     principal,
+                    tag_checkpoint: params.tag_checkpoint,
                 },
             ));
             send_store_outcome(

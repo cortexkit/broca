@@ -555,6 +555,8 @@ pub fn broca_role_describe_with_writers(
         capabilities.push(cortexkit_role_llm_runner::capabilities::RETENTION.into());
     }
     let mut ops = ops;
+    // The operation is bound to the destination on the compaction-runner route.
+    ops.push(crate::head_import::OP_HARNESS_MOVE_LIST_PAGE.into());
     // Storage policies and `session.release` (llm-runner `session_retention`) delete sessions,
     // so they come with the retention writer, as `retention` (whole-session seconds) does.
     if retention_writer {
@@ -1592,7 +1594,7 @@ mod pinned_reply_bytes {
         assert_golden(
             broca_role_describe("0.0.0-reader-golden"),
             "role_describe_reader.json",
-            "899bd10804928177ad07ef47100abe92016d73132943e7663b56990c12c5c5ae",
+            "d6f907974c4c265ec7201e3e98f623d2b5d95f19cbacaa3a808de5df03f19997",
         );
     }
 
@@ -1792,7 +1794,7 @@ mod pinned_reply_bytes {
     const SEND_REPLY_PENDING_SHA256: &str =
         "64757351eb175035f70b80cb349f0ecc17f83549bd912d17a739a5351f628772";
     const ROLE_DESCRIBE_SHA256: &str =
-        "73241a397a04cbd95950450b1f58b200e114b33eaf9db574cf226ccfb6edf0d8";
+        "8500a2dff49415c4af7a3bec73844bee1f1d5201ecfb4929be662725a13f819e";
     const RUN_TOOL_CALLS_PAGE_SHA256: &str =
         "6978763bd48c30edffbf61a4b4a0966d7efdfc146b94023f4a36cca4bda0881d";
     const DELIVERED_STEP_SHA256: &str =

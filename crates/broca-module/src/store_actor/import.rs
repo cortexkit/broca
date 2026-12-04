@@ -19,6 +19,10 @@ struct ImportFacts<'a> {
     principal: &'a broca_protocol::BindPrincipal,
     scope: Option<&'a broca_protocol::SessionScope>,
     now_ms: u64,
+    move_setup: Option<(
+        &'a crate::store_import::move_list::SourceMap,
+        crate::store_import::MoveSetup,
+    )>,
 }
 
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
@@ -104,6 +108,42 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 ))
             }
         }
+    }
+
+    /// The provider prepared the first view for this pair of model and preset. Check it after
+    /// owner admission but before any send record can be appended.
+    pub(super) async fn check_move_start(
+        &self,
+        request: &broca_protocol::request::SubmissionRequest,
+        plan: Option<&crate::actor::SendPlan>,
+    ) -> Result<(), crate::actor::SendOutcome> {
+        use crate::actor::SendOutcome;
+        let receipt = self.session.import_receipt().await.map_err(|error| {
+            super::warn_refusal(&self.key, None, "check the sealed move's first send", error);
+            SendOutcome::Transient("broca could not read this import's sealed settings".into())
+        })?;
+        let Some(seal) = receipt.and_then(|receipt| receipt.sealed_move) else {
+            return Ok(());
+        };
+        let preset = plan
+            .and_then(|plan| plan.manifest.as_deref())
+            .and_then(|manifest| broca_core::compaction::item(manifest).ok().flatten())
+            .and_then(|(_, preset, ..)| preset);
+        let sent = &request.model;
+        if sent.provider_module_id == seal.provider
+            && sent.model_id == seal.model
+            && request.variant == seal.variant
+            && preset.as_deref() == Some(&seal.preset)
+        {
+            return Ok(());
+        }
+        let model = (!sent.provider_module_id.is_empty() && !sent.model_id.is_empty()).then(|| {
+            serde_json::json!({"provider": sent.provider_module_id, "model": sent.model_id, "variant": request.variant})
+        });
+        Err(SendOutcome::MoveModelMismatch(serde_json::json!({
+            "sealed": {"preset": seal.preset, "model": {"provider": seal.provider, "model": seal.model, "variant": seal.variant}},
+            "sent": {"preset": preset, "model": model},
+        })))
     }
 
     /// Imported inputs and their entry facts are immutable. Read the receipt's last imported
@@ -268,6 +308,33 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 );
             }
         };
+        let move_setup = if let Some((request, source)) =
+            params.move_list.as_ref().zip(sources.move_source.as_ref())
+        {
+            if request.reader.is_empty() || request.preset.is_empty() {
+                return (
+                    StoreOutcome::Refused(ImportRefusal::new(
+                        "invalid_params",
+                        "move_list requires a reader module and a preset",
+                    )),
+                    false,
+                );
+            }
+            match self.executor.move_setup(request).await {
+                Ok(setup) => Some((source, setup)),
+                Err(message) => {
+                    return (
+                        StoreOutcome::Refused(
+                            ImportRefusal::new("invalid_params", message)
+                                .with_detail(serde_json::json!({"field": "move_list.model"})),
+                        ),
+                        false,
+                    )
+                }
+            }
+        } else {
+            None
+        };
         // The import is written into a replacement of this empty session in a private staging
         // folder, in as many batches as it needs, and published whole over it (see
         // `store_import_stage`).
@@ -287,9 +354,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             principal: &principal,
             scope: scope.as_ref(),
             now_ms,
+            move_setup,
         };
         let written = self
-            .import_staged(staging.as_ref(), &attempt, history, &facts)
+            .import_staged(staging.as_ref(), &attempt, history, facts)
             .await;
         // A published attempt's staging folder holds nothing more, and a failed one's is never
         // published.
@@ -311,7 +379,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         staging: &dyn ImportStaging<B>,
         attempt: &str,
         history: ck_session_import::head::HeadHistory,
-        facts: &ImportFacts<'_>,
+        facts: ImportFacts<'_>,
     ) -> Result<broca_session_store::record::ImportReceipt, (ImportRefusal, bool)> {
         let key = self.key.clone();
         let write_failed = |error: String| {
@@ -339,7 +407,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .await
             .map_err(|error| (refused(error), false))?;
         let prefix = staged.message_id_prefix();
-        let seed = seed(
+        let mut seed = seed(
             history,
             &SeedFacts {
                 params: facts.params,
@@ -351,8 +419,34 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             },
         )
         .map_err(|refusal| (refusal, false))?;
+        let move_list = if let Some((source, setup)) = facts.move_setup {
+            let (meta, bytes) = crate::store_import::move_list::seal(
+                &key,
+                facts
+                    .params
+                    .move_list
+                    .as_ref()
+                    .expect("only a list import resolves its Setup"),
+                source,
+                setup,
+                &seed,
+                facts.now_ms,
+                facts.params.tag_floor.unwrap_or(0),
+            )
+            .map_err(|refusal| (refusal, false))?;
+            seed.receipt.sealed_move = Some(meta);
+            Some(bytes)
+        } else {
+            None
+        };
         let prepared = staged
-            .prepare_import(&seed.records, seed.media, seed.ids, &seed.receipt)
+            .prepare_import(
+                &seed.records,
+                seed.media,
+                seed.ids,
+                &seed.receipt,
+                move_list.as_deref(),
+            )
             .await
             .map_err(|error| (refused(error), false))?;
         self.import_step("before_first_batch").await;
@@ -440,6 +534,35 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 "install_view_refused",
                 "the session has run a step, so its view comes from its compaction provider",
             );
+        }
+        if let Some(sent) = command.tag_checkpoint {
+            let expected = match broca_session_store::placement::lifetime_tag_high(
+                &self.session.conversation,
+                operations,
+            ) {
+                Ok(expected) => expected,
+                Err(error) => {
+                    super::warn_refusal(
+                        &self.key,
+                        None,
+                        "check the imported tag checkpoint",
+                        error,
+                    );
+                    return refuse(
+                        "session_needs_recovery",
+                        "broca could not read this import's tag checkpoint",
+                    );
+                }
+            };
+            if sent != expected {
+                return StoreOutcome::Refused(
+                    ImportRefusal::new(
+                        "tag_checkpoint_mismatch",
+                        "tag_checkpoint differs from the imported history's highest part number",
+                    )
+                    .with_detail(serde_json::json!({"expected": expected, "sent": sent})),
+                );
+            }
         }
         let received = match broca_core::compaction_v2::received::ReceivedView::parse(&command.view)
         {

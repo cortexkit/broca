@@ -387,6 +387,8 @@ pub enum SendOutcome {
     /// The send's fetch plan, or a member it carried beside a frozen plan, was refused. Nothing
     /// was written.
     PlanRefused(broca_fetch_plan::Refusal),
+    /// The imported view was sealed for different destination settings.
+    MoveModelMismatch(serde_json::Value),
     /// A send using the `delivery_order` group was refused before anything was written: `code`
     /// names why (`sender_not_permitted`, `idle_start_not_granted`, or `invalid_params` for a
     /// list that can never be delivered or an expiry already past, with `field` naming it).

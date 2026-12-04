@@ -365,6 +365,28 @@ fn install_drift_revision(reasoning: bool, output: u64) -> TestCatalog {
     install_catalog(cache)
 }
 
+#[tokio::test]
+async fn move_setup_uses_catalog_context_and_default_output() {
+    if !run_catalog_drift_child("move_setup_uses_catalog_context_and_default_output") {
+        return;
+    }
+    let _catalog = install_drift_revision(true, 12_345);
+    let dir = fresh_vault_root("move-setup");
+    let (executor, server) = stand_in_executor(&dir).await;
+    let executor = executor.with_runner_module("synthetic-runner".into());
+    let request = serde_json::from_value(serde_json::json!({
+        "reader":"synthetic-compactor", "preset":"head",
+        "model":{"provider":"anthropic","model":"resume-drift"},
+        "source_map":{"path":"/synthetic/source-map.json","sha256":"synthetic"}
+    })).unwrap();
+    let setup = executor.move_setup(&request).await.unwrap();
+    assert_eq!(setup.context_window, 200_000);
+    assert_eq!(setup.output_reserve, 12_345);
+    assert_eq!(setup.runner, "synthetic-runner");
+    server.abort();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 fn drift_request(root: &std::path::Path) -> broca_core::RunRequest {
     broca_core::RunRequest { route_decision_id: None, account_route: None,
     input_written_at_ms: None, directives: None, session_class: None, retention: None, retention_policy: None, title: None, on_restart: None, keep_warm: None, send_id: None, request_identity_digest: None,

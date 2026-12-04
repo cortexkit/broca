@@ -505,7 +505,8 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     plan_conn.follow_catalog();
     let tool_route_health_plane = Arc::clone(&plane);
     let executor_impl =
-        executor::LiveLoopExecutor::new(state_root.clone(), plane, provider_base_url);
+        executor::LiveLoopExecutor::new(state_root.clone(), plane, provider_base_url)
+            .with_runner_module(module_id.clone());
     let mut executor_impl = executor_impl
     .with_provider_held_lifecycle(held_runtime.slots.clone())
     .with_hook_plane(Arc::new(broca_subc::SubcHookPlane::new(plan_conn.clone())))

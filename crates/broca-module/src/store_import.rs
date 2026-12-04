@@ -157,6 +157,7 @@ pub fn delete_sources(roots: &ImportRoots, harness: ImportHarness, sources: &Imp
 pub struct ImportSources {
     pub source: ReadFile,
     pub side_files: Vec<ReadFile>,
+    pub(crate) move_source: Option<move_list::SourceMap>,
 }
 
 /// A file an import read, and how it stood when it was read.
@@ -271,6 +272,7 @@ fn copy_hashed(path: &Path, scratch: &Path) -> std::io::Result<(SourceCopy, Stri
 pub struct ImportRefusal {
     pub code: &'static str,
     pub message: String,
+    pub detail: Option<serde_json::Value>,
 }
 
 impl ImportRefusal {
@@ -278,7 +280,13 @@ impl ImportRefusal {
         Self {
             code,
             message: message.into(),
+            detail: None,
         }
+    }
+
+    pub fn with_detail(mut self, detail: serde_json::Value) -> Self {
+        self.detail = Some(detail);
+        self
     }
 }
 
@@ -313,6 +321,7 @@ pub struct ImportCommand {
 pub struct InstallViewCommand {
     pub view: Box<serde_json::value::RawValue>,
     pub principal: BindPrincipal,
+    pub tag_checkpoint: Option<u64>,
 }
 
 /// `session.apply_view` on the `compaction-runner/v1` route, once the route admitted its caller
@@ -368,6 +377,12 @@ pub fn read_source(
     params: &FileImportParams,
     roots: &ImportRoots,
 ) -> Result<(ImportSources, HeadHistory), ImportRefusal> {
+    if params.move_list.is_some() && params.source.harness != ImportHarness::OpenCode2 {
+        return Err(ImportRefusal::new(
+            "invalid_params",
+            "move_list requires an OpenCode 2 export",
+        ));
+    }
     let path = roots.admit(Path::new(&params.source.path))?;
     let unreadable = |error| {
         ImportRefusal::new(
@@ -402,7 +417,19 @@ pub fn read_source(
         broca_core::media_validation::validate_media(bytes, mime)
             .map_err(|reason| format!("{reason:?}"))
     };
+    let mut side_files = Vec::new();
+    let mut move_source = None;
     let mut history = match params.source.harness {
+        ImportHarness::OpenCode2 if params.move_list.is_some() => {
+            let rows = ck_session_import::head::opencode2::export_rows(&bytes)?;
+            let map = &params.move_list.as_ref().expect("checked above").source_map;
+            let (read, source) = move_list::read_source_map(map, roots, &rows)?;
+            side_files.push(read);
+            let history = ck_session_import::head::opencode2::read_rows(&rows, &mut check)?;
+            source.check_merge_targets(&history)?;
+            move_source = Some(source);
+            history
+        }
         ImportHarness::OpenCode2 => ck_session_import::head::opencode2::read(&bytes, &mut check)?,
         ImportHarness::Pi => {
             ck_session_import::head::pi::read(&bytes, &params.source.session, &mut check)?
@@ -415,7 +442,6 @@ pub fn read_source(
         }
     };
     drop(copy);
-    let mut side_files = Vec::new();
     let calls = ck_session_import::head::calls_path(&path);
     if calls.exists() {
         let calls = roots.admit(&calls)?;
@@ -443,8 +469,18 @@ pub fn read_source(
         ck_session_import::head::apply_sends(&mut history, rows)?;
         side_files.push(read);
     }
-    Ok((ImportSources { source, side_files }, history))
+    Ok((
+        ImportSources {
+            source,
+            side_files,
+            move_source,
+        },
+        history,
+    ))
 }
+
+pub(crate) mod move_list;
+pub use move_list::MoveSetup;
 
 /// The highest part number the protocol's integers carry.
 const MAX_PART_NUMBER: u64 = 9_007_199_254_740_991;
@@ -808,6 +844,7 @@ pub fn seed(history: HeadHistory, at: &SeedFacts<'_>) -> Result<Seed, ImportRefu
         ),
         imported_messages: history.messages.len() as u64,
         dropped_system_messages: history.dropped_system_messages as u64,
+        sealed_move: None,
     };
     Ok(Seed {
         records,
@@ -1019,6 +1056,15 @@ pub fn reply_of(
         incarnation,
         imported_messages: receipt.imported_messages,
         dropped_system_messages: receipt.dropped_system_messages,
+        list: receipt
+            .sealed_move
+            .as_ref()
+            .map(|list| broca_wire::head_import::SealedMoveList {
+                id: list.id.clone(),
+                messages: list.messages,
+                bytes: list.bytes,
+                sha256: list.sha256.clone(),
+            }),
     })
 }
 

@@ -60,6 +60,12 @@ pub fn export_rows(bytes: &[u8]) -> Result<Vec<Value>, HeadError> {
 /// medium's bytes.
 pub fn read(bytes: &[u8], check: &mut MediaCheck<'_>) -> Result<HeadHistory, HeadError> {
     let rows = export_rows(bytes)?;
+    read_rows(&rows, check)
+}
+
+/// Projects already parsed export rows. A harness move also uses the raw rows to check that its
+/// source map includes even the rows this projector doesn't carry into the history.
+pub fn read_rows(rows: &[Value], check: &mut MediaCheck<'_>) -> Result<HeadHistory, HeadError> {
     let mut drafts = Vec::new();
     let mut moves = Vec::new();
     let mut dropped_system_messages = 0;

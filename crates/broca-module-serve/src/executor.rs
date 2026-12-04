@@ -22,6 +22,7 @@ use broca_catalog::live::WireFamilyId;
 use broca_module_serve::account_routing::{AccountChoice, RoutingClient};
 use broca_module_serve::{AuthMethod, CacheTtlTable};
 
+mod move_setup;
 mod plan_selection;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2285,6 +2286,7 @@ struct EpisodeAccountPreference<'a> {
 /// (or a base_url override), dispatches tools through the shared `SubcToolPlane`, and
 /// threads the admission ack so the coordinator admits a run only once it's durable.
 pub struct LiveLoopExecutor {
+    runner_module: String,
     /// broca's state root. It keeps the random seed this installation derives its Claude Code
     /// and ChatGPT device ids from, so subscription requests name the same device every run.
     state_root: PathBuf,
@@ -2341,16 +2343,22 @@ impl LiveLoopExecutor {
         &self,
         manifest: Option<&broca_records::record::PlanManifest>,
     ) -> bool {
+        let Some((provider, ..)) =
+            manifest.and_then(|manifest| broca_core::compaction::item(manifest).ok().flatten())
+        else {
+            return false;
+        };
+        self.provider_declares_media_limits(&provider).await
+    }
+
+    async fn provider_declares_media_limits(&self, provider: &str) -> bool {
         use broca_core::compaction_v2::{protocol::provides_media_limits, runtime::CALL_DEADLINE};
         use broca_core::{CompactionPlane, ProviderCapabilities};
-
-        let Some((plane, (provider, ..))) = self.compaction_plane.as_ref().zip(
-            manifest.and_then(|manifest| broca_core::compaction::item(manifest).ok().flatten()),
-        ) else {
+        let Some(plane) = self.compaction_plane.as_ref() else {
             return false;
         };
         matches!(
-            tokio::time::timeout(CALL_DEADLINE, plane.provider_capabilities(&provider)).await,
+            tokio::time::timeout(CALL_DEADLINE, plane.provider_capabilities(provider)).await,
             Ok(ProviderCapabilities::Declared(provides)) if provides_media_limits(&provides)
         )
     }
@@ -2361,6 +2369,7 @@ impl LiveLoopExecutor {
         provider_base_url: Option<String>,
     ) -> Self {
         Self {
+            runner_module: "broca".into(),
             state_root: state_root.into(),
             plane,
             hooks: None,
@@ -2381,6 +2390,11 @@ impl LiveLoopExecutor {
             max_same_account_wait: Default::default(),
             unreleased_forks: Default::default(),
         }
+    }
+
+    pub fn with_runner_module(mut self, module: String) -> Self {
+        self.runner_module = module;
+        self
     }
 
     /// Install the id the Claude Code persona's device id derives from.
@@ -4366,20 +4380,7 @@ impl RunExecutor for LiveLoopExecutor {
         &self,
         model: &cortexkit_role_llm_runner::head_selection::PlanModel,
     ) -> Result<Option<u64>, String> {
-        let method = self
-            .vault
-            .as_ref()
-            .filter(|_| self.provider_base_url.is_none())
-            .map(|vault| {
-                broca_module_serve::auth_routing::resolve_credential_id(
-                    &model.provider,
-                    None,
-                    None,
-                    &vault.methods,
-                    FALLBACK_METHOD,
-                )
-                .method
-            });
+        let method = self.default_compaction_auth_method(&model.provider);
         broca_catalog::live::episode_context_limit(
             &format!("{}/{}", model.provider, model.model),
             self.provider_base_url.as_deref(),
@@ -4387,6 +4388,13 @@ impl RunExecutor for LiveLoopExecutor {
             model.variant.as_deref(),
         )
         .map_err(|error| error.to_string())
+    }
+
+    async fn move_setup(
+        &self,
+        request: &broca_wire::head_import::SealMoveList,
+    ) -> Result<broca_module::store_import::MoveSetup, String> {
+        self.resolve_move_setup(request).await
     }
 
     async fn check_creating_plan_selection(

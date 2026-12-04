@@ -1289,6 +1289,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         let _ = reply.send(outcome);
                         return false;
                     }
+                    if let Err(outcome) = self.check_move_start(&request, plan.as_deref()).await {
+                        let _ = reply.send(outcome);
+                        return false;
+                    }
                     if plan.is_none() {
                         let _ = reply.send(SendOutcome::DeliveryRefused {
                             code: "invalid_params",

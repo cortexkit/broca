@@ -51,6 +51,25 @@ struct HeadRunner {
 
 #[async_trait]
 impl RunExecutor for HeadRunner {
+    async fn move_setup(
+        &self,
+        request: &broca_wire::head_import::SealMoveList,
+    ) -> Result<broca_module::store_import::MoveSetup, String> {
+        use broca_core::compaction_v2::{conditions, protocol::setup::ModelRef};
+        let facts = conditions::conditions(
+            ModelRef::new(&request.model.provider, &request.model.model),
+            200_000,
+            0,
+            false,
+        );
+        Ok(broca_module::store_import::MoveSetup {
+            runner: "broca".into(),
+            context_window: facts.context_window,
+            output_reserve: facts.output_reserve,
+            rules: facts.rules,
+        })
+    }
+
     fn head_selection_wire(
         &self,
         _: &cortexkit_role_llm_runner::head_selection::PlanModel,
@@ -237,16 +256,20 @@ struct Rig {
     reader: tokio::io::ReadHalf<tokio::io::DuplexStream>,
     writer: tokio::io::WriteHalf<tokio::io::DuplexStream>,
     _serve: tokio::task::JoinHandle<Result<ServeEnd, broca_module_serve::serve::ServeIoError>>,
+    registry: Arc<LineageRegistry>,
     corr: u64,
     runner: HeadRunner,
     admitter: Arc<HeadPlan>,
     /// How long a request waits for its reply.
     reply_within: Duration,
+    remove_on_drop: bool,
 }
 
 impl Drop for Rig {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
+        if self.remove_on_drop {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
     }
 }
 
@@ -260,6 +283,10 @@ impl Rig {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        Self::open(dir).await
+    }
+
+    async fn open(dir: PathBuf) -> Self {
         let runner = HeadRunner::default();
         let executor: Arc<dyn RunExecutor> = Arc::new(runner.clone());
         let runtime = Arc::new(
@@ -301,13 +328,14 @@ impl Rig {
         let (client, server) = tokio::io::duplex(256 * 1024);
         let (mut reader, mut writer) = tokio::io::split(client);
         let (server_read, server_write) = tokio::io::split(server);
+        let serve_registry = registry.clone();
         let serve = tokio::spawn(async move {
             serve_connection(
                 server_read,
                 server_write,
                 "broca",
-                registry.clone(),
-                registry,
+                serve_registry.clone(),
+                serve_registry,
                 broca_module_serve::serve::VaultGauge::not_in_use(),
             )
             .await
@@ -336,10 +364,12 @@ impl Rig {
             reader,
             writer,
             _serve: serve,
+            registry,
             corr: 1,
             runner,
             admitter,
             reply_within: Duration::from_secs(20),
+            remove_on_drop: true,
         }
     }
 
@@ -436,6 +466,24 @@ impl Rig {
         scope: Option<ScopeStamp>,
         role_versions: Option<std::collections::BTreeMap<String, String>>,
     ) {
+        let reply = self
+            .bind_reply(channel, principal, scope, role_versions)
+            .await;
+        assert_eq!(
+            reply.header.ty,
+            FrameType::Response,
+            "{}",
+            String::from_utf8_lossy(&reply.body)
+        );
+    }
+
+    async fn bind_reply(
+        &mut self,
+        channel: u16,
+        principal: Principal,
+        scope: Option<ScopeStamp>,
+        role_versions: Option<std::collections::BTreeMap<String, String>>,
+    ) -> Frame {
         let bind = ModuleControlRequest::RouteBind {
             route_channel: channel,
             epoch: 1,
@@ -450,13 +498,7 @@ impl Rig {
             role_versions,
             call_mode: None,
         };
-        let reply = self.request(0, serde_json::to_value(bind).unwrap()).await;
-        assert_eq!(
-            reply.header.ty,
-            FrameType::Response,
-            "{}",
-            String::from_utf8_lossy(&reply.body)
-        );
+        self.request(0, serde_json::to_value(bind).unwrap()).await
     }
 
     async fn bind_compactor(&mut self, channel: u16) {
@@ -517,6 +559,8 @@ impl Rig {
             .to_owned()
     }
 }
+
+mod sealed_move;
 
 fn view(version: u64) -> serde_json::Value {
     serde_json::to_value(broca_core::compaction_v2::protocol::view::View::seal(

@@ -634,6 +634,18 @@ mod records {
         moves,
         imported_messages,
         dropped_system_messages,
+        sealed_move,
+    });
+    crate::fuzzing::gen::fields!(SealedMove {
+        reader,
+        preset,
+        provider,
+        model,
+        variant,
+        id,
+        messages,
+        bytes,
+        sha256,
     });
     crate::fuzzing::gen::fields!(TurnFacts { ordinal, calls });
     crate::fuzzing::gen::fields!(CallFacts {

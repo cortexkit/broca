@@ -8,6 +8,9 @@ use serde_json::value::RawValue;
 /// Records the compaction view a moved head's provider already applies as the session's applied
 /// view, before the session's first step.
 pub const OP_SESSION_INSTALL_VIEW: &str = "session.install_view";
+/// Reads bytes of the sealed Magic Context move request for this destination.
+pub const OP_HARNESS_MOVE_LIST_PAGE: &str = "harness_move.list_page";
+pub const MOVE_LIST_PAGE_MAX: u64 = 1_048_576;
 
 /// The host whose history a file source holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +47,24 @@ pub struct ImportOrigin {
     pub source_ref: String,
 }
 
+/// The destination settings for which Magic Context will prepare the imported history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SealMoveList {
+    pub reader: String,
+    pub preset: String,
+    pub model: crate::ModelParams,
+    pub source_map: MoveSourceMapFile,
+}
+
+/// The attested coordinates of the old chat's exported messages.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MoveSourceMapFile {
+    pub path: String,
+    pub sha256: String,
+}
+
 /// `session.import` with a file source.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -69,6 +90,10 @@ pub struct FileImportParams {
     /// reply carries every row, and a list too large for one reply frame isn't served.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub moves_from: Option<u64>,
+    /// Also seal a Magic Context move request. Unlike `moves_from`, this changes the import's
+    /// payload and must be repeated exactly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub move_list: Option<SealMoveList>,
 }
 
 /// Which move-list shape a reply carries, decided by where the head was.
@@ -136,6 +161,35 @@ pub struct FileImportReply {
     pub imported_messages: u64,
     /// System messages left out: broca builds a run's system text from its plan.
     pub dropped_system_messages: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list: Option<SealedMoveList>,
+}
+
+/// Identity and integrity of the whole sealed move request, not just one byte page.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SealedMoveList {
+    pub id: String,
+    pub messages: u64,
+    pub bytes: u64,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MoveListPageParams {
+    pub list_id: String,
+    pub offset: u64,
+    pub limit: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MoveListPageReply {
+    pub list_id: String,
+    pub offset: u64,
+    pub data_base64: String,
+    pub next_offset: Option<u64>,
 }
 
 /// `session.install_view`: the compaction view the moved head's compaction provider already
@@ -144,6 +198,8 @@ pub struct FileImportReply {
 #[serde(deny_unknown_fields)]
 pub struct InstallViewParams {
     pub view: Box<RawValue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag_checkpoint: Option<u64>,
 }
 
 /// The reply to `session.install_view`: the view the session now applies.

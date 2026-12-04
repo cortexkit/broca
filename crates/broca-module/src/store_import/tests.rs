@@ -131,6 +131,7 @@ fn read_now(source: &Path) -> ImportSources {
     .map(|path| ReadFile::now(&path).unwrap())
     .collect();
     ImportSources {
+        move_source: None,
         source: ReadFile::now(source).unwrap(),
         side_files,
     }
@@ -216,6 +217,7 @@ fn params(harness: ImportHarness, path: &Path, sha256: String) -> FileImportPara
         tag_floor: Some(100),
         retention: None,
         moves_from: None,
+        move_list: None,
     }
 }
 
@@ -410,6 +412,7 @@ fn an_imports_retention_gives_the_session_a_deadline() {
 /// A reply whose move list holds `rows` rows, each about 60 bytes on the wire.
 fn reply_with_rows(rows: u64) -> broca_wire::head_import::FileImportReply {
     broca_wire::head_import::FileImportReply {
+        list: None,
         moves: broca_wire::head_import::MoveList {
             shape: broca_wire::head_import::MoveListShape::Plugin,
             rows: (1..=rows)

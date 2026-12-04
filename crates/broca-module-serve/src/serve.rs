@@ -3395,6 +3395,7 @@ fn refused_send_code(error: &ServeError) -> String {
         ServeError::SendRetracted { .. } => "send_retracted".into(),
         ServeError::SendEnded { .. } => "send_ended".into(),
         ServeError::DeliveryRefused { code, .. } => (*code).into(),
+        ServeError::MoveModelMismatch(_) => "move_model_mismatch".into(),
         ServeError::TagReadRefused { code, .. } => (*code).into(),
         ServeError::NotServedOnNewStorage { .. } => NOT_SERVED_ON_NEW_STORAGE.into(),
         ServeError::MediaTooLarge(_) => cortexkit_role_llm_runner::errors::MEDIA_TOO_LARGE.into(),
@@ -3537,16 +3538,21 @@ async fn send_store_outcome<H: ServeHandler + ?Sized>(
             send_json_response(writer, ver, channel, epoch, corr, &reply).await
         }
         Ok(StoreOutcome::Refused(refusal)) => {
-            send_error(
-                writer,
-                ver,
-                channel,
-                epoch,
-                corr,
-                refusal.code,
-                &refusal.message,
-            )
-            .await
+            if let Some(detail) = refusal.detail {
+                let error = ErrorBody::new(refusal.code, refusal.message).with_detail(detail);
+                send_error_body(writer, ver, channel, epoch, corr, error).await
+            } else {
+                send_error(
+                    writer,
+                    ver,
+                    channel,
+                    epoch,
+                    corr,
+                    refusal.code,
+                    &refusal.message,
+                )
+                .await
+            }
         }
         Ok(StoreOutcome::ScopeRefused(refusal)) => {
             let error = ServeError::ScopeRefused(refusal);
@@ -3610,6 +3616,7 @@ async fn send_serve_error(
         | ServeError::ToolAliasInvalid(_)
         | ServeError::ProviderUrlUnresolved(_)
         | ServeError::DeliveryRefused { .. }
+        | ServeError::MoveModelMismatch(_)
         | ServeError::NotServedOnNewStorage { .. }
         | ServeError::MediaTooLarge(_)
         | ServeError::SendIdReuse { .. }

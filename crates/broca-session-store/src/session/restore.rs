@@ -442,11 +442,37 @@ impl<B: SessionBackend> Objects<'_, B> {
                     return Ok(Some(format!("import id map {map}")));
                 }
                 let receipt = super::import::receipt_name(ids);
-                let whole = self
+                let Some(decoded) = self
                     .sealed_object(&receipt)
                     .await?
-                    .is_some_and(|bytes| ImportReceipt::decode(&bytes).is_ok());
-                Ok((!whole).then(|| format!("import receipt {receipt}")))
+                    .and_then(|bytes| ImportReceipt::decode(&bytes).ok())
+                else {
+                    return Ok(Some(format!("import receipt {receipt}")));
+                };
+                if let Some(list) = decoded.sealed_move {
+                    use super::import::{move_list_name, MOVE_LIST_CHUNK_BYTES};
+                    let mut remaining = list.bytes;
+                    let mut hash = Sha256::new();
+                    for index in 0..remaining.div_ceil(MOVE_LIST_CHUNK_BYTES as u64) {
+                        let name = move_list_name(ids, index);
+                        let expected = remaining.min(MOVE_LIST_CHUNK_BYTES as u64);
+                        let Some(bytes) = self
+                            .sealed_object(&name)
+                            .await?
+                            .filter(|bytes| bytes.len() as u64 == expected)
+                        else {
+                            return Ok(Some(format!("sealed move list chunk {name}")));
+                        };
+                        hash.update(bytes);
+                        remaining -= expected;
+                    }
+                    if list.bytes == 0 || hex(&hash.finalize()) != list.sha256 {
+                        return Ok(Some(format!(
+                            "sealed move list of import receipt {receipt}"
+                        )));
+                    }
+                }
+                Ok(None)
             }
             Named::Enrollment(overlay) => {
                 let name = super::enrollment::enrollment_name(overlay);

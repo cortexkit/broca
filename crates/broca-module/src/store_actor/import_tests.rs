@@ -175,6 +175,7 @@ impl Source {
             tag_floor: Some(40),
             retention: None,
             moves_from: None,
+            move_list: None,
         }
     }
 
@@ -503,6 +504,7 @@ fn view(version: u64) -> Box<serde_json::value::RawValue> {
 
 fn install(principal: BindPrincipal, version: u64) -> StoreCommand {
     StoreCommand::InstallView(Box::new(InstallViewCommand {
+        tag_checkpoint: None,
         view: view(version),
         principal,
     }))
@@ -1100,6 +1102,7 @@ fn view_of(version: u64, edits: Vec<(u64, EditOp)>) -> View {
 
 fn install_view(view: &View) -> StoreCommand {
     StoreCommand::InstallView(Box::new(InstallViewCommand {
+        tag_checkpoint: None,
         view: serde_json::value::to_raw_value(view).unwrap(),
         principal: core(),
     }))

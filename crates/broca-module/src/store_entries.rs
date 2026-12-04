@@ -258,6 +258,12 @@ pub(crate) async fn serve_compaction_with_actor<B: SessionBackend>(
     token_counts: Option<&std::sync::Mutex<broca_core::compaction_v2::tokens::Counts>>,
     actor: Option<&CompactionSession>,
 ) -> Result<Box<RawValue>, Refusal> {
+    if method == broca_wire::head_import::OP_HARNESS_MOVE_LIST_PAGE {
+        return move_list::page(session, caller, params).await;
+    }
+    if method == "bind" && move_list::admit_bind(session, caller).await? {
+        return to_raw_value(&serde_json::json!({})).map_err(|error| internal(error.to_string()));
+    }
     let session = admit(parts, session, caller)?;
     match method {
         "bind" => to_raw_value(&serde_json::json!({})).map_err(|error| internal(error.to_string())),
@@ -398,6 +404,7 @@ fn applied_answer(state: &State) -> Result<Box<RawValue>, Refusal> {
     to_raw_value(&answer).map_err(|error| internal(error.to_string()))
 }
 
+pub(crate) mod move_list;
 mod page;
 
 /// How many entries a byte-capped `session.entries` read with no count limit reads first; each

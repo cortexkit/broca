@@ -25,7 +25,7 @@ use crate::backend::{SessionBackend, Version};
 use crate::codec::{hex, Message as _};
 use crate::head::{Head, PendingDeletion, Residence};
 use crate::keys::random_id;
-use crate::record::{ImportReceipt, ImportedId, ImportedIdMap, ImportedIds, Record};
+use crate::record::{ImportReceipt, ImportedId, ImportedIdMap, ImportedIds, Record, SealedMove};
 
 /// The most records one log batch holds: a frame's header counts its batch's records in 16 bits.
 pub const MAX_BATCH_RECORDS: usize = u16::MAX as usize;
@@ -84,6 +84,13 @@ pub(crate) fn receipt_name(ids: &ImportedIds) -> String {
     )
 }
 
+/// A page decrypts only the chunks it crosses, rather than the whole imported list.
+pub(crate) const MOVE_LIST_CHUNK_BYTES: usize = 1_048_576;
+
+pub(crate) fn move_list_name(ids: &ImportedIds, chunk: u64) -> String {
+    format!("{}-move-list-{chunk}", receipt_name(ids))
+}
+
 /// An import ready to append (see [`Session::prepare_import`]).
 pub struct PreparedImport {
     /// The seq the import's first record takes.
@@ -116,7 +123,9 @@ impl<B: SessionBackend> Session<B> {
         ids: Vec<(String, u64)>,
         receipt: &ImportReceipt,
     ) -> Result<(u64, Vec<Record>), SessionError> {
-        let prepared = self.prepare_import(records, media, ids, receipt).await?;
+        let prepared = self
+            .prepare_import(records, media, ids, receipt, None)
+            .await?;
         for batch in prepared.records.chunks(MAX_BATCH_RECORDS) {
             self.append_import_batch(&prepared, batch).await?;
         }
@@ -125,7 +134,7 @@ impl<B: SessionBackend> Session<B> {
 
     /// Stores, synced, what an import's records name: each medium `media` lists, checked against
     /// the reference its message holds; the id map of `ids` (source id and ordinal); and the
-    /// import's `receipt`. Appends nothing: the records come back with the first, the seeded run
+    /// import's `receipt` and optional sealed move list. Appends nothing: the records come back with the first, the seeded run
     /// start, naming where the id map and receipt are, and each input naming its stored media,
     /// for [`Session::append_import_batch`] to append in order from the session's next seq.
     pub async fn prepare_import(
@@ -134,6 +143,7 @@ impl<B: SessionBackend> Session<B> {
         media: Vec<NewInputMedia>,
         ids: Vec<(String, u64)>,
         receipt: &ImportReceipt,
+        move_list: Option<&[u8]>,
     ) -> Result<PreparedImport, SessionError> {
         if self.poisoned {
             return Err(SessionError::Poisoned);
@@ -171,14 +181,25 @@ impl<B: SessionBackend> Session<B> {
             return Err(SessionError::Fold("an imported message id repeats".into()));
         }
         let map = ImportedIdMap { ids };
+        match (&receipt.sealed_move, move_list) {
+            (None, None) => {}
+            (Some(meta), Some(bytes)) if meta.bytes == bytes.len() as u64 && !bytes.is_empty() => {
+                for (index, chunk) in bytes.chunks(MOVE_LIST_CHUNK_BYTES).enumerate() {
+                    self.put_import_object(&move_list_name(&pointer, index as u64), chunk)
+                        .await?;
+                }
+            }
+            _ => {
+                return Err(SessionError::Fold(
+                    "the sealed move list does not match the import receipt".into(),
+                ))
+            }
+        }
         for (name, body) in [
             (self.id_map_name(&pointer), map.encode()),
             (self.receipt_name(&pointer), receipt.encode()),
         ] {
-            let sealed = self.key.frame_key().seal_unit(name.as_bytes(), &body);
-            self.backend
-                .put_object(&self.addr, &name, &sealed, self.version)
-                .await?;
+            self.put_import_object(&name, &body).await?;
         }
         start.imported_ids = Some(pointer);
         self.backend
@@ -189,6 +210,14 @@ impl<B: SessionBackend> Session<B> {
             records,
             map: Arc::new(map),
         })
+    }
+
+    async fn put_import_object(&self, name: &str, body: &[u8]) -> Result<(), SessionError> {
+        let sealed = self.key.frame_key().seal_unit(name.as_bytes(), body);
+        self.backend
+            .put_object(&self.addr, name, &sealed, self.version)
+            .await?;
+        Ok(())
     }
 
     /// Appends `batch`, synced: the next records of `prepared` (`prepared.records` in order, at
@@ -289,6 +318,44 @@ impl<B: SessionBackend> Session<B> {
         ImportReceipt::decode(&bytes)
             .map(Some)
             .map_err(|error| SessionError::ImportedIdsDamaged(format!("{name}: {error}")))
+    }
+
+    /// Reads the half-open byte range of the sealed list described by this session's receipt.
+    pub async fn import_move_bytes(
+        &self,
+        list: &SealedMove,
+        mut offset: u64,
+        end: u64,
+    ) -> Result<Vec<u8>, SessionError> {
+        let chunk_size = MOVE_LIST_CHUNK_BYTES as u64;
+        let Some(ids) = self.operations.imported_ids.as_ref() else {
+            return Err(SessionError::ImportedIdsDamaged(
+                "no import for the sealed move list".into(),
+            ));
+        };
+        if end > list.bytes || offset > end || end - offset > chunk_size {
+            return Err(SessionError::Fold(
+                "invalid sealed move list byte range".into(),
+            ));
+        }
+        let mut bytes = Vec::with_capacity((end - offset) as usize);
+        while offset < end {
+            let index = offset / chunk_size;
+            let chunk_start = index * chunk_size;
+            let name = move_list_name(ids, index);
+            let chunk = self.read_import_object(&name).await?;
+            if chunk.len() as u64 != (list.bytes - chunk_start).min(chunk_size) {
+                return Err(SessionError::ImportedIdsDamaged(format!(
+                    "{name}: incorrect length"
+                )));
+            }
+            let through = end.min(chunk_start.saturating_add(chunk_size));
+            bytes.extend_from_slice(
+                &chunk[(offset - chunk_start) as usize..(through - chunk_start) as usize],
+            );
+            offset = through;
+        }
+        Ok(bytes)
     }
 
     /// The decrypted bytes of an import's object `name`; missing or unopenable is damage.

@@ -215,6 +215,7 @@ async fn scale_gate_imported_head() {
         .route_store_command(
             &module.key,
             StoreCommand::InstallView(Box::new(InstallViewCommand {
+                tag_checkpoint: None,
                 view: serde_json::value::to_raw_value(&installed).unwrap(),
                 principal: core(),
             })),

@@ -2805,6 +2805,47 @@ is refused `response_too_large`, though the import itself is durable. A `moves_f
 list's end is `invalid_params`. Like the import, a page is refused `session_busy` while the
 session runs a run.
 
+#### Sealed harness moves onto broca
+
+When a Thalamus chat moves onto broca, its file import can also carry `move_list`:
+
+```json
+{"reader":"magic-context","preset":"head","model":{"provider":"anthropic","model":"claude-haiku-5-5"},"source_map":{"path":"/absolute/import-sources/source-map.json","sha256":"…"}}
+```
+
+`model.variant` is optional. The required `source_map` uses the same import roots and digest
+check as the OpenCode 2 export. It names the old chat in `source: {harness, session}` and has
+`rows: [{id, source_mid, source_entry}]`, where `id` is the exported message id. Each exported
+id occurs once, in export order. Source ordinals are positive and strictly increasing. A source
+message folded into an earlier exported message has `id: null` and `merged_into` naming that
+export id. A map that cannot account for the export, including a merge target that gets no broca
+entry, refuses `import_source_map_invalid` before publishing the import. The map is deleted under
+the same rules as the export once the import is durable.
+
+The whole `move_list` is part of the import payload. An identical retry (also after reopening)
+answers the original list identity; a change under the same `import_id` refuses `send_id_reuse`.
+Only these imports add `list: {id, messages, bytes, sha256}` to the reply. Its count covers all
+rows, including merged, omitted and broca-added rows. The digest covers all bytes of the sealed
+Magic Context request. The import publishes the immutable, encrypted chunks with its history;
+the receipt's optional metadata can be skipped by older readers, with no change to the session's
+required log features.
+
+Read `harness_move.list_page {list_id, offset, limit}` on the destination's session-bound
+`compaction-runner/v1` route, the same route as `session.entries`. The daemon-attested `reader`
+may open this route before there's a plan, but that grants only list access. `offset` and `limit`
+are byte counts, starting at offset 0; a positive limit is capped at 1,048,576. The bare page is
+`{list_id, offset, data_base64, next_offset}`, with `next_offset: null` after the last byte.
+`harness_move_list_gone` means the list is unknown to this session, the session was released, or
+the first run has started. After that, an import retry can still identify its original list but
+cannot make it readable again. Another module is refused `compaction_not_permitted`.
+
+`session.install_view {view, tag_checkpoint?}` accepts the checkpoint only when it equals the
+highest imported part number, counting from `tag_floor`. Otherwise it refuses
+`tag_checkpoint_mismatch` with `detail: {expected, sent}` and does not install the view. A repeat
+with the same view and checkpoint answers the same way as the original install. The sealed move's
+first `session.send` must use the sealed provider, model, optional variant and compaction preset;
+otherwise `move_model_mismatch` reports `detail: {sealed, sent}` and writes no send.
+
 OpenCode 1 source rows cover every session message, ordered by `time_created`, then id, even
 when a row projects nothing and has `entry: null`. The extract preserves both ordering columns.
 `finished_summary` is true when summary is true/numeric 1 and finish is `stop`, regardless of

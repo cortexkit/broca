@@ -1428,12 +1428,17 @@ impl LineageRegistry {
         let not_held =
             || Refusal::compaction_not_permitted(not_permitted_reasons::SESSION_NOT_HELD);
         let entries = method == "session.entries";
+        let move_list = method == broca_wire::head_import::OP_HARNESS_MOVE_LIST_PAGE;
         let store = self.store_holding(key).map_err(|error| {
-            if entries
+            if (entries || move_list)
                 && matches!(error, OpenError::Open(_) | OpenError::Classified { .. })
                 && self.policy_deleted_without_head(key)
             {
-                not_held()
+                if move_list {
+                    crate::store_entries::move_list::gone()
+                } else {
+                    not_held()
+                }
             } else {
                 internal(error.to_string())
             }
@@ -1445,16 +1450,24 @@ impl LineageRegistry {
             let reply =
                 crate::store_entries::compaction_runner(self, &store, key, caller, method, params)
                     .await;
-            if entries
+            if (entries || move_list)
                 && matches!(&reply, Err(error) if error.code == "internal_error")
                 && self.policy_deleted_without_head(key)
             {
-                return Err(not_held());
+                return Err(if move_list {
+                    crate::store_entries::move_list::gone()
+                } else {
+                    not_held()
+                });
             }
             return reply;
         }
         // A session the store doesn't hold exists nowhere, so no compaction provider holds it.
-        Err(not_held())
+        Err(if move_list {
+            crate::store_entries::move_list::gone()
+        } else {
+            not_held()
+        })
     }
 
     /// Install the admitter for sends carrying a fetch plan. Set once, before serving; only the

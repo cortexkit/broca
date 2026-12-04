@@ -147,6 +147,7 @@ async fn imported_side(
             .route_store_command(
                 &side.side.key,
                 StoreCommand::InstallView(Box::new(InstallViewCommand {
+                    tag_checkpoint: None,
                     view: serde_json::value::to_raw_value(&view(&results_mid)).unwrap(),
                     principal: super::super::core(),
                 })),
