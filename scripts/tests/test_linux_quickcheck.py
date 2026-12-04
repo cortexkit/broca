@@ -218,5 +218,24 @@ if os.environ.get('FAIL_DOC') and any('/' + os.environ['FAIL_DOC'] + '/' in arg 
         self.assertIn("cannot identify the doctest source", result.stderr)
 
 
+
+class PreparePath(unittest.TestCase):
+    def setUp(self):
+        cwd = os.getcwd()
+        self.addCleanup(os.chdir, cwd)
+
+    def path_after_prepare(self, env):
+        with patch.dict(os.environ, env, clear=True):
+            LANE.prepare()
+            return os.environ["PATH"].split(os.pathsep)
+
+    def test_cargo_home_comes_first_by_default(self):
+        parts = self.path_after_prepare({"PATH": "/usr/bin"})
+        self.assertEqual(parts, [str(Path.home() / ".cargo/bin"), "/usr/bin"])
+
+    def test_a_named_nextest_folder_comes_before_cargo_home(self):
+        parts = self.path_after_prepare({"PATH": "/usr/bin", "BROCA_NEXTEST_DIR": "/job/nx/bin"})
+        self.assertEqual(parts, ["/job/nx/bin", str(Path.home() / ".cargo/bin"), "/usr/bin"])
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

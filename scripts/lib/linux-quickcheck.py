@@ -103,7 +103,13 @@ def available_cpus():
 
 def prepare():
     os.chdir(ROOT)
-    os.environ["PATH"] = str(Path.home() / ".cargo/bin") + os.pathsep + os.environ["PATH"]
+    path = [str(Path.home() / ".cargo/bin"), os.environ["PATH"]]
+    # A job can install a newer cargo-nextest than the build server carries, for a fix the
+    # server's copy lacks. BROCA_NEXTEST_DIR names the folder holding it, ahead of ~/.cargo/bin.
+    nextest_dir = os.environ.get("BROCA_NEXTEST_DIR")
+    if nextest_dir:
+        path.insert(0, nextest_dir)
+    os.environ["PATH"] = os.pathsep.join(path)
     # A remote job sees exactly the CPUs it asked for, so build on all of them. A fixed 2 left
     # an 8-CPU job compiling the workspace on a quarter of its machine, past its time limit.
     os.environ.setdefault("CARGO_BUILD_JOBS", str(available_cpus()))
