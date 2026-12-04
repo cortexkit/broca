@@ -542,6 +542,10 @@ pub fn manifest_configured(module_id: &str, consumer_routes: &ConsumerRoutes) ->
     // under its declared display name; the approved name is "Model Runner".
     .display_name(Some("Model Runner".into()))
     .expect("broca's display name is trimmed plain text within bounds")
+    // The Settings row shows the module name as is, so it is the capitalised project
+    // name "Broca" rather than the lowercase module id "broca".
+    .module_name(Some("Broca".into()))
+    .expect("broca's module name is trimmed plain text within bounds")
     .trust_tier(Some(TrustTier::FirstParty))
     .bindings(Some(Bindings {
         // broca owns the per-session log + materialized store (its own schema).
@@ -883,6 +887,7 @@ mod provenance_tests {
                 "events",
                 "flow_operations",
                 "module_id",
+                "module_name",
                 "module_version",
                 "protocol_ver",
                 "provider_declarations",
@@ -914,6 +919,7 @@ mod provenance_tests {
         // indistinguishable from one nobody considered. That is the whole reason it exists.
         assert_eq!(obj["module_id"], "broca");
         assert_eq!(obj["display_name"], "Model Runner");
+        assert_eq!(obj["module_name"], "Broca");
         assert_eq!(obj["trust_tier"], "first_party");
         assert_eq!(
             obj["consumes"],
@@ -937,6 +943,19 @@ mod provenance_tests {
         let hello = serde_json::json!({ "manifest": encoded });
         subc_protocol::manifest::validate_hello_display_name(&hello)
             .expect("the daemon accepts the declared display name");
+    }
+
+    /// The Settings row shows the module name as is, so the manifest states the
+    /// capitalised project name rather than the lowercase module id it registers under.
+    #[test]
+    fn the_manifest_declares_broca_as_its_module_name() {
+        let declared = manifest("broca").module_name;
+        assert_eq!(declared.as_deref(), Some("Broca"));
+        let encoded = serde_json::to_value(manifest("broca")).expect("manifest serialises");
+        assert_eq!(encoded["module_name"], "Broca");
+        let hello = serde_json::json!({ "manifest": encoded });
+        subc_protocol::manifest::validate_hello_module_name(&hello)
+            .expect("the daemon accepts the declared module name");
     }
 
     /// broca publishes its run events and its compaction advance notices
