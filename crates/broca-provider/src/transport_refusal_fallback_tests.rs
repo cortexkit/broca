@@ -634,14 +634,47 @@ fn unchanged_part(sent: &[u8]) -> Value {
     value
 }
 
+/// `dump_request_dir` reads `BROCA_DUMP_REQUEST_DIR` once per process, so a test that checks
+/// the dumps of its own requests can't set the variable in a process other tests share. The
+/// test runs again in a child process that has the variable set: in the child this returns the
+/// empty dump folder, and in the parent it returns `None` once the child has passed.
+fn dump_dir_in_child(test: &str, folder: &str) -> Option<std::path::PathBuf> {
+    const CHILD: &str = "BROCA_TEST_FALLBACK_DUMP_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let dir = std::path::PathBuf::from(
+            std::env::var_os("BROCA_DUMP_REQUEST_DIR").expect("the parent sets the dump folder"),
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        return Some(dir);
+    }
+    let dir = broca_test_support::scratch_root().join(folder);
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env(CHILD, "1")
+        .env("BROCA_DUMP_REQUEST_DIR", &dir)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "dump child failed:\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    None
+}
+
 /// A credited retry is the refused request itself, re-addressed: only the model, the output
 /// cap and the credit change (and the signature over them). The credit is in the body sent and
 /// in nothing else: the request dump holds a mask in its place.
 #[tokio::test]
 async fn a_credited_retry_resends_the_refused_request_with_only_the_allowed_changes() {
-    let dumps = std::env::temp_dir().join(format!("broca-credit-dumps-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dumps);
-    std::env::set_var("BROCA_DUMP_REQUEST_DIR", &dumps);
+    let Some(dumps) = dump_dir_in_child(
+        "transport::refusal_fallback_tests::a_credited_retry_resends_the_refused_request_with_only_the_allowed_changes",
+        "credit-dumps",
+    ) else {
+        return;
+    };
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
         .unwrap();
@@ -1158,9 +1191,12 @@ async fn refuse_then_retry(
 #[tokio::test]
 async fn an_escaped_credit_reaches_no_dump_and_no_error() {
     use super::tests::ScriptResponse;
-    let dumps = std::env::temp_dir().join(format!("broca-odd-credit-dumps-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dumps);
-    std::env::set_var("BROCA_DUMP_REQUEST_DIR", &dumps);
+    let Some(dumps) = dump_dir_in_child(
+        "transport::refusal_fallback_tests::an_escaped_credit_reaches_no_dump_and_no_error",
+        "odd-credit-dumps",
+    ) else {
+        return;
+    };
     let echo: &'static [u8] = Box::leak(
         format!(
             "{{\"type\":\"error\",\"error\":{{\"type\":\"invalid_request_error\",\"message\":\"fallback_credit_token: expired: {}\"}}}}",
@@ -1231,7 +1267,6 @@ async fn an_escaped_credit_reaches_no_dump_and_no_error() {
         }
     }
     let _ = std::fs::remove_dir_all(&dumps);
-    std::env::remove_var("BROCA_DUMP_REQUEST_DIR");
 }
 
 /// A rejection that echoes the retry's request, credit and all, leaves no part of the credit in
