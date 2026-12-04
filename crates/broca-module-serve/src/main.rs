@@ -110,7 +110,7 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     // Reject stray invocations before opening logs or reading config: discovery probes are
     // not daemon boots and must not leave records in the operator's production log.
     let args = parse_launch_args(std::env::args_os().skip(1)).unwrap_or_else(|error| {
-        eprintln!("ck-broca: {error}\nvalid arguments: --subc <connection-file>, --version (-V), --known-features, --manifest, --help (-h)");
+        eprintln!("ck-broca: {error}\nRun 'ck-broca --help' for usage.");
         std::process::exit(2);
     });
     let conn_path = match args {

@@ -63,7 +63,11 @@ fn unknown_flags_refuse_before_logger_or_state_creation() {
         assert_eq!(output.status.code(), Some(2));
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains(flag), "{stderr}");
-        assert!(stderr.contains("valid arguments:"), "{stderr}");
+        assert!(
+            stderr.contains("Run 'ck-broca --help' for usage."),
+            "{stderr}"
+        );
+        assert!(output.stdout.is_empty(), "{output:?}");
         scratch.assert_untouched();
     }
 }
@@ -76,7 +80,10 @@ fn missing_subc_refuses_before_logger_or_state_creation() {
         assert_eq!(output.status.code(), Some(2));
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains("--subc"), "{stderr}");
-        assert!(stderr.contains("valid arguments:"), "{stderr}");
+        assert!(
+            stderr.contains("Run 'ck-broca --help' for usage."),
+            "{stderr}"
+        );
         scratch.assert_untouched();
     }
 }
