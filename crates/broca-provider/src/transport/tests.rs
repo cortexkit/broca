@@ -5487,12 +5487,25 @@ async fn a_connect_failure_does_not_restart_the_seal_cache_clock() {
 /// nothing.
 #[tokio::test]
 async fn a_tripped_seal_takes_the_record_of_the_attempt_streaming() {
+    assert_streaming_attempt_handover(None).await;
+}
+
+#[tokio::test]
+async fn a_tripped_seal_keeps_the_catalog_handle_of_the_rendered_fallback() {
+    assert_streaming_attempt_handover(Some(broca_protocol::ModelHandle::new(
+        "anthropic",
+        "claude-opus-4-8",
+    )))
+    .await;
+}
+
+async fn assert_streaming_attempt_handover(target: Option<broca_protocol::ModelHandle>) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let address = listener.local_addr().unwrap();
     let (sent_tx, sent_rx) = tokio::sync::oneshot::channel();
     let server = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
-        let (_, body) = read_http_request(&mut socket).await;
+        let request = read_http_request(&mut socket).await;
         socket
             .write_all(
                 b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
@@ -5501,11 +5514,30 @@ async fn a_tripped_seal_takes_the_record_of_the_attempt_streaming() {
             .await
             .unwrap();
         socket.flush().await.unwrap();
-        let _ = sent_tx.send(body);
+        let _ = sent_tx.send(request);
         // The response stays open, as a model still generating keeps it.
         std::future::pending::<()>().await;
     });
-    let provider = retry_test_provider_at(format!("http://{address}"));
+    let provider = match &target {
+        Some(target) => {
+            let mut frozen = openai_chat_frozen_config("source-model");
+            frozen.base_url = Some(format!("http://{address}"));
+            let mut fallback = openai_chat_frozen_config("fallback-wire-model");
+            fallback.base_url = Some(format!("http://{address}/fallback"));
+            frozen.refusal_fallback = Some(Box::new(crate::wire::RefusalFallbackConfig {
+                model: target.clone(),
+                context_limit: None,
+                frozen: fallback,
+            }));
+            let provider = LiveProvider::new(RetryTestFamily::new(0), frozen, AuthHandle::None);
+            broca_core::Provider::set_step_route(
+                &provider,
+                broca_core::refusal_fallback::StepRoute::Fallback,
+            );
+            provider
+        }
+        None => retry_test_provider_at(format!("http://{address}")),
+    };
     let seal = broca_core::ShutdownSeal::default();
     let mut rx = broca_core::Provider::step_with_shutdown_seal(
         &provider,
@@ -5516,13 +5548,20 @@ async fn a_tripped_seal_takes_the_record_of_the_attempt_streaming() {
         seal.clone(),
     )
     .await;
-    let body = sent_rx.await.unwrap();
+    let (headers, body) = sent_rx.await.unwrap();
+    let path = if target.is_some() {
+        "POST /fallback/retry HTTP/1.1"
+    } else {
+        "POST /retry HTTP/1.1"
+    };
+    assert_eq!(headers.lines().next(), Some(path));
     assert!(
         seal.seal_and_wait(Duration::from_secs(10)).await,
         "the transport hands its attempt over"
     );
     let sealed = seal.take_handed_over().unwrap();
     assert_eq!(sealed.step_id, StepId(4));
+    assert_eq!(sealed.routed_model, target);
     assert_eq!(sealed.attempt.outcome, AttemptOutcome::SealedInFlight);
     assert_eq!(sealed.attempt.attempt, 0);
     assert_eq!(

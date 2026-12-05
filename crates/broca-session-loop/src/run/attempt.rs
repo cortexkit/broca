@@ -175,10 +175,13 @@ pub(super) fn attempt_record(
 /// of a stream, and billing reads the attempt's usage as unknown, never zero.
 pub(super) fn cut_attempt_record(
     run_id: &str,
-    step_id: u64,
-    attempt: ModelAttempt,
+    cut: broca_core::SealedAttempt,
 ) -> Result<Record, LoopError> {
-    let mut record = attempt_record(run_id, step_id, attempt, &AttemptContext::default())?;
+    let context = AttemptContext {
+        routed_model: cut.routed_model,
+        ..AttemptContext::default()
+    };
+    let mut record = attempt_record(run_id, cut.step_id.0, cut.attempt, &context)?;
     if let Record::Attempt(cut) = &mut record {
         cut.tools_digest = None;
         cut.system_digest = None;
@@ -204,7 +207,7 @@ pub(super) fn next_attempt(records: &[(u64, Record)], run_id: &str, step_id: u64
         .unwrap_or(0)
 }
 
-/// The telemetry member naming the fallback target a `client`-mode attempt went to.
+/// The telemetry member naming the fallback target an attempt went to.
 pub(crate) const ROUTED_MODEL: &str = "routed_model";
 
 /// What every attempt of one step records alike.
@@ -219,8 +222,8 @@ pub(super) struct AttemptContext {
     pub account_limit_pause: bool,
     /// What the step's request offered.
     pub request: RequestFacts,
-    /// The fallback target a `client`-mode step's request went to instead of the run's own
-    /// model, which billing names as the attempt's model.
+    /// The fallback target the request went to instead of the run's own model, when recorded
+    /// for billing.
     pub routed_model: Option<broca_protocol::request::ModelHandle>,
 }
 

@@ -45,7 +45,7 @@ use broca_protocol::{
         GoogleRpcQuotaViolation, GoogleRpcRetryInfo, ProviderError, ACCOUNT_LIMIT_EXHAUSTED,
         BILLING_EXHAUSTED, CREDIT_INSUFFICIENT,
     },
-    AttemptOutcome, CallOptions, CredentialRefresh, GenerationConfig, ModelAttempt,
+    AttemptOutcome, CallOptions, CredentialRefresh, GenerationConfig, ModelAttempt, ModelHandle,
     NormalizedEvent, ProviderControl, StepId, ToolChoice,
 };
 use broca_records::record::{AttemptEnvelope, AttemptId, BillingAttemptOutcome};
@@ -430,9 +430,9 @@ pub struct LiveProvider<F: WireFamily + 'static> {
         std::sync::Mutex<Option<Arc<dyn broca_core::provider::CachePredecessorLoader>>>,
     /// The last request body of a step, kept for its credited retry (see [`credited_retry`]).
     refused_requests: credited_retry::KeptRequests,
-    /// The plan target (its provider and config) a fallback-routed step goes to, when the run
+    /// The plan target (its catalog handle and config) a fallback-routed step goes to, when the run
     /// chose one; see `Provider::set_fallback_target`.
-    target: std::sync::RwLock<Option<(String, Arc<FrozenRenderConfig>)>>,
+    target: std::sync::RwLock<Option<(ModelHandle, Arc<FrozenRenderConfig>)>>,
     #[cfg(test)]
     escape_client_builds: std::sync::Arc<AtomicUsize>,
     #[cfg(any(test, feature = "test-harness"))]
@@ -931,12 +931,12 @@ impl<F: WireFamily + 'static> LiveProvider<F> {
         // Reuse the route of the request being warmed, including a refusal fallback.
         let fallback = self.routed_fallback();
         let warm_frozen = match &fallback {
-            Some(fallback) => Arc::clone(fallback),
+            Some((_, frozen)) => Arc::clone(frozen),
             None => Arc::clone(&self.frozen),
         };
         if let Some(policy) = policy {
             policy.auth_refreshed = served.auth_refreshed;
-            policy.provider = fallback.and_then(|_| self.routed_fallback_provider());
+            policy.provider = fallback.map(|(model, _)| model.provider_module_id);
             policy.ttl_ms = warm_frozen
                 .cache
                 .as_ref()
@@ -1000,23 +1000,6 @@ impl<F: WireFamily + 'static> LiveProvider<F> {
         Arc::new(frozen)
     }
 
-    /// The base config the next step is rendered with, before the step's own output cap is
-    /// applied (see [`step_frozen`]): the refusal-fallback model's while the route says so,
-    /// otherwise [`Self::effective_frozen`]. A grammar downgrade applies to the fallback's
-    /// structured output too, which admission froze identical to the source's.
-    fn route_frozen(&self) -> Arc<FrozenRenderConfig> {
-        let Some(fallback) = self.routed_fallback() else {
-            return self.effective_frozen();
-        };
-        if !self.grammar_downgraded.load(Ordering::Acquire) {
-            return fallback;
-        }
-        let mut frozen = (*fallback).clone();
-        if let Some(so) = &mut frozen.structured_output {
-            so.downgrade_grammar();
-        }
-        Arc::new(frozen)
-    }
     /// Convenience constructor for one-shot callers that do not own a shared HTTP client.
     pub fn new(family: F, frozen: FrozenRenderConfig, auth: AuthHandle) -> Self {
         Self::new_with_clock(family, frozen, auth, Clock::default())
@@ -1202,7 +1185,6 @@ impl<F: WireFamily + 'static> LiveProvider<F> {
         retry: Option<credited_retry::Retry>,
     ) -> mpsc::Receiver<NormalizedEvent> {
         let (cancel, deadline, seal, progress, first_attempt, attempt_hook) = runtime;
-        let retrying = retry.is_some();
         self.auth
             .write()
             .unwrap_or_else(|poison| poison.into_inner())
@@ -1222,25 +1204,20 @@ impl<F: WireFamily + 'static> LiveProvider<F> {
             });
             return rx;
         }
-        let retried = retry.as_ref().map(|retry| Arc::clone(&retry.frozen));
+        let (routed_model, frozen) = self.step_render(&opts, retry.as_ref());
         let render_job = RenderJob {
             quota_observer: self.quota_observer.clone(),
             cache_session: self.cache_session.lock().unwrap().clone(),
-            cache_provider: if let Some(retry) = &retry {
-                Some(retry.provider.clone())
-            } else if self.routed_fallback().is_some() {
-                self.routed_fallback_provider()
-            } else {
-                opts.target_model
-                    .as_ref()
-                    .map(|m| m.provider_module_id.clone())
-            },
+            cache_provider: routed_model
+                .as_ref()
+                .or(opts.target_model.as_ref())
+                .map(|model| model.provider_module_id.clone()),
             subscription_auth: self.subscription_auth,
             media_renderer: self.media_renderer.read().unwrap().clone(),
             media_render_tags: self.media_render_tags.load(Ordering::Relaxed),
             auth_revision: served.revision,
             family: Arc::clone(&self.family),
-            frozen: retried.unwrap_or_else(|| step_frozen(self.route_frozen(), &opts)),
+            frozen,
             auth: served.auth,
             credential_hosts: served.hosts,
             opts,
@@ -1259,7 +1236,7 @@ impl<F: WireFamily + 'static> LiveProvider<F> {
             oauth_vault_account: self.oauth_vault_account,
         });
 
-        let route = if retrying || self.routed_fallback().is_some() {
+        let route = if routed_model.is_some() {
             broca_core::refusal_fallback::StepRoute::Fallback
         } else {
             broca_core::refusal_fallback::StepRoute::Source
@@ -1285,7 +1262,7 @@ impl<F: WireFamily + 'static> LiveProvider<F> {
             tx,
             cancel,
             deadline,
-            seal,
+            seal.map(|seal| seal.with_routed_model(routed_model)),
             progress,
             attempt_hook,
             retry_clock,

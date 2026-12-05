@@ -132,7 +132,7 @@ where
         .and_then(broca_core::ShutdownSeal::take_handed_over)
         .filter(|cut| cut.step_id.0 == step_id)
     {
-        records.push(attempt::cut_attempt_record(&run_id, step_id, cut.attempt)?);
+        records.push(attempt::cut_attempt_record(&run_id, cut)?);
     }
     let resend_limit = if continues {
         let cuts = restart_cuts(writer, &run_id).await?;

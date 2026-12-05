@@ -6,6 +6,7 @@
 
 use super::*;
 use broca_core::billing::attempt::AttemptFact;
+use broca_session_store::codec::{Digest, Message};
 
 /// The session's `Attempt` records, with the seq each took.
 async fn attempts(rig: &Rig) -> Vec<(u64, broca_session_store::record::Attempt)> {
@@ -74,6 +75,11 @@ fn frozen_selection() -> broca_records::record::AuthSelection {
 /// step's usage, numbered from the call's first ordinal.
 fn resent_step() -> Vec<NormalizedEvent> {
     let mut step = super::super::super::tests::text_step("a1", "the whole answer");
+    step.insert(0, completed_attempt());
+    step
+}
+
+fn completed_attempt() -> NormalizedEvent {
     let attempt = serde_json::from_value(serde_json::json!({
         "attempt": 0, "request_body_len": 512, "request_body_sha256": "0".repeat(64),
         "http_status": 200, "response_body_len": 64, "response_body_sha256": "1".repeat(64),
@@ -81,11 +87,7 @@ fn resent_step() -> Vec<NormalizedEvent> {
         "first_content_at_ms": 2_050, "last_content_at_ms": 2_060,
     }))
     .unwrap();
-    step.insert(
-        0,
-        NormalizedEvent::Control(broca_protocol::ProviderControl::AttemptFinished { attempt }),
-    );
-    step
+    NormalizedEvent::Control(broca_protocol::ProviderControl::AttemptFinished { attempt })
 }
 
 /// A graceful stop while the step's attempt streams writes exactly one `Attempt` for it, outcome
@@ -106,18 +108,37 @@ async fn a_graceful_stop_records_the_streaming_attempt_ahead_of_the_restart_paus
         pause_seq(&original).await,
         "just before the pause"
     );
-    assert_eq!(attempt.outcome, "sealed_in_flight");
-    assert_eq!(attempt.step_id, 1);
-    assert_eq!(attempt.attempt, 0);
     let sent = original.provider.sent();
     assert_eq!(sent.len(), 1);
     assert_eq!(hex(&attempt.request_body_sha256.0), sent[0]);
-    assert_eq!(attempt.response_body_len, 48);
-    assert_eq!(attempt.first_content_at_ms, Some(1_050));
-    assert_eq!(attempt.tools_digest, None);
-    assert_eq!(attempt.system_digest, None);
-    assert_eq!(attempt.signed_floor, None);
     assert!(attempt.attempt_id.is_some());
+    let unchanged = broca_session_store::record::Attempt {
+        run_id: "r1".into(),
+        step_id: 1,
+        attempt: 0,
+        attempt_id: attempt.attempt_id.clone(),
+        outcome: "sealed_in_flight".into(),
+        http_status: Some(200),
+        request_body_len: 512,
+        request_body_sha256: attempt.request_body_sha256,
+        response_body_len: 48,
+        response_body_sha256: Digest(broca_core::render::request_digest(b"half of an ans")),
+        ts_ms: 1_100,
+        sent_at_ms: Some(1_000),
+        first_content_at_ms: Some(1_050),
+        last_content_at_ms: Some(1_060),
+        transport: None,
+        served_account_ref: None,
+        billing: None,
+        telemetry: None,
+        reached_cache: Some(true),
+        requested_cache_ttl_ms: None,
+        tools_digest: None,
+        system_digest: None,
+        signed_floor: None,
+        removed_reasoning: Vec::new(),
+    };
+    assert_eq!(attempt.encode(), unchanged.encode(), "{attempt:?}");
 }
 
 /// Once the run continues after the restart and ends, its billing gives the cut attempt its own
@@ -200,6 +221,51 @@ async fn the_cut_attempt_gets_an_export_fact_with_unknown_usage_once_the_run_end
         write_sample(&restarted, std::path::Path::new(&dir));
     }
     restarted.stop().await;
+}
+
+#[tokio::test]
+async fn a_restart_cut_on_a_scheduled_fallback_exports_the_fallback_model() {
+    use broca_protocol::{FinishReason, ModelHandle, ProviderControl};
+
+    let target = ModelHandle::new("anthropic", "claude-opus-4-8");
+    // The source refuses after calling a tool, so the *next* step goes to the fallback
+    // without a refusal on that step.
+    let mut refused = super::super::super::tests::read_step("refused");
+    let Some(NormalizedEvent::Control(ProviderControl::Finished { finish_reason, .. })) =
+        refused.last_mut()
+    else {
+        panic!("the tool step ends with a finish reason");
+    };
+    *finish_reason = FinishReason::ContentFilter;
+    refused.insert(0, completed_attempt());
+    let mut provider = Cutting::new(1, partial_reply(), vec![refused]).on_seal(OnSeal::HandsOver);
+    provider.first_cut_step = 2;
+    provider.inner = provider.inner.with_refusal_fallback(target.clone(), None);
+    let original = Rig::new(provider).await;
+    original.send_and_hang(request("hello")).await;
+    original.stop().await;
+    let story = original.story().await;
+    assert_eq!(story.last().unwrap(), "pause Restart", "{story:?}");
+    assert!(story.contains(&"attempt 2".into()), "{story:?}");
+
+    let mut provider = Cutting::new(0, Vec::new(), vec![resent_step()]);
+    provider.inner = provider.inner.with_refusal_fallback(target.clone(), None);
+    let restarted = original.restarted(provider).await;
+    restarted.ended().await;
+    assert_eq!(restarted.status().await["state"], "completed");
+    restarted.stop().await;
+    let facts = attempt_facts(&restarted);
+    let cut = facts
+        .iter()
+        .find(|fact| fact.outcome == "sealed_in_flight")
+        .expect("the scheduled step's cut attempt is exported");
+    assert_eq!((cut.step_id, cut.attempt), (2, 0));
+    assert_eq!(cut.usage_by_model, None, "no usage was received");
+    assert_eq!(
+        (cut.provider.as_str(), cut.model.as_str()),
+        (target.provider_module_id.as_str(), target.model_id.as_str()),
+        "the cut attempt is attributed to the fallback it went to"
+    );
 }
 
 /// Writes the cut attempt's row of the usage export as the export database stores it: its

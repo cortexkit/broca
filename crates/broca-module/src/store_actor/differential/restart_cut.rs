@@ -22,6 +22,7 @@ use std::sync::atomic::Ordering;
 struct Cutting {
     inner: broca_core::provider::StubProvider,
     cuts: Arc<std::sync::Mutex<usize>>,
+    first_cut_step: u64,
     partial: Vec<NormalizedEvent>,
     sent: Arc<std::sync::Mutex<Vec<String>>>,
     /// Notified once a cut call has streamed its `partial` and hangs.
@@ -50,6 +51,7 @@ impl Cutting {
         Self {
             inner: broca_core::provider::StubProvider::new(steps),
             cuts: Arc::new(std::sync::Mutex::new(cuts)),
+            first_cut_step: 1,
             partial,
             sent: Arc::default(),
             hung: Arc::default(),
@@ -86,8 +88,8 @@ impl Cutting {
         self.sent.lock().unwrap().push(digest.clone());
         let cut = {
             let mut cuts = self.cuts.lock().unwrap();
-            let cut = *cuts > 0;
-            *cuts = cuts.saturating_sub(1);
+            let cut = step_id.0 >= self.first_cut_step && *cuts > 0;
+            *cuts -= usize::from(cut);
             cut
         };
         if !cut {
@@ -96,7 +98,11 @@ impl Cutting {
         let (tx, rx) = mpsc::channel(64);
         let partial = self.partial.clone();
         let hung = Arc::clone(&self.hung);
-        let seal = seal.filter(|_| self.on_seal != OnSeal::Ignores);
+        let routed_model = broca_core::Provider::refusal_fallback_model(&self.inner)
+            .filter(|model| opts.target_model.as_ref() == Some(model));
+        let seal = seal
+            .filter(|_| self.on_seal != OnSeal::Ignores)
+            .map(|seal| seal.with_routed_model(routed_model));
         let hands_over = self.on_seal == OnSeal::HandsOver;
         tokio::spawn(async move {
             if seal.as_ref().is_some_and(|seal| !seal.begin_attempt()) {
@@ -145,6 +151,10 @@ fn cut_attempt(request_sha256: &str, outcome: &str) -> broca_protocol::ModelAtte
 
 #[async_trait]
 impl broca_core::provider::Provider for Cutting {
+    fn refusal_fallback_model(&self) -> Option<broca_protocol::ModelHandle> {
+        self.inner.refusal_fallback_model()
+    }
+
     fn reports_attempt_evidence(&self) -> bool {
         self.on_seal != OnSeal::Ignores
     }

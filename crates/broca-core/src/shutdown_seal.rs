@@ -24,7 +24,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use broca_protocol::{ModelAttempt, StepId};
+use broca_protocol::{ModelAttempt, ModelHandle, StepId};
 
 use crate::cache_warm::{CacheClock, SentRequest};
 use tokio::sync::Notify;
@@ -40,6 +40,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[derive(Clone, Default)]
 pub struct ShutdownSeal {
     inner: Arc<Inner>,
+    routed_model: Option<ModelHandle>,
 }
 
 #[derive(Default)]
@@ -82,6 +83,8 @@ pub struct SealedAttempt {
     pub step_id: StepId,
     /// The attempt record, with outcome `sealed_in_flight`.
     pub attempt: ModelAttempt,
+    /// The catalog handle the transport rendered against, if it went to a fallback.
+    pub routed_model: Option<ModelHandle>,
 }
 
 impl ShutdownSeal {
@@ -92,7 +95,15 @@ impl ShutdownSeal {
                 cache_clock: Some(cache_clock),
                 ..Inner::default()
             }),
+            routed_model: None,
         }
+    }
+
+    /// Keep sharing the run's stop signal, but label attempts handed over through this
+    /// transport's handle with its selected fallback, if any.
+    pub fn with_routed_model(mut self, routed_model: Option<ModelHandle>) -> Self {
+        self.routed_model = routed_model;
+        self
     }
 
     /// Transport side: an attempt started sending `request`. A provider whose cache lives
@@ -201,7 +212,11 @@ impl ShutdownSeal {
         let mut state = self.inner.state.lock().unwrap();
         state.in_flight = false;
         if !state.gave_up {
-            state.handed_over = Some(SealedAttempt { step_id, attempt });
+            state.handed_over = Some(SealedAttempt {
+                step_id,
+                attempt,
+                routed_model: self.routed_model.clone(),
+            });
         }
         drop(state);
         self.inner.changed.notify_waiters();

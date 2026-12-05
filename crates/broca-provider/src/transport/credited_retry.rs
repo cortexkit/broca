@@ -35,11 +35,11 @@ pub(super) struct Prepared {
     pub(super) secret: Option<String>,
 }
 
-/// A credited retry ready to send: the target's frozen config, which addresses and normalizes
-/// it, the target's provider, and the body.
+/// A credited retry ready to send: the body, the target's catalog handle, and the target's frozen
+/// config, which addresses the request and normalizes its response.
 pub(super) struct Retry {
     pub(super) frozen: Arc<FrozenRenderConfig>,
-    pub(super) provider: String,
+    pub(super) model: ModelHandle,
     pub(super) prepared: Prepared,
 }
 
@@ -291,30 +291,50 @@ pub(super) fn redacted(
 }
 
 impl<F: WireFamily + 'static> LiveProvider<F> {
-    /// The fallback model's config when the route currently sends steps there: the plan target
-    /// the run chose, else the single fallback the episode froze.
-    pub(super) fn routed_fallback(&self) -> Option<Arc<FrozenRenderConfig>> {
+    /// The fallback's catalog handle and render config when the route sends steps there: the
+    /// plan target the run chose, else the single fallback the episode froze.
+    pub(super) fn routed_fallback(&self) -> Option<(ModelHandle, Arc<FrozenRenderConfig>)> {
         if self.route.load(Ordering::Acquire) != ROUTE_FALLBACK {
             return None;
         }
-        let target = self
-            .target
-            .read()
-            .unwrap()
-            .as_ref()
-            .map(|(_, frozen)| Arc::clone(frozen));
-        target.or_else(|| self.fallback.clone())
+        self.target.read().unwrap().clone().or_else(|| {
+            let model = &self.frozen.refusal_fallback.as_ref()?.model;
+            Some((model.clone(), Arc::clone(self.fallback.as_ref()?)))
+        })
     }
 
-    /// The provider of the model [`Self::routed_fallback`] names.
-    pub(super) fn routed_fallback_provider(&self) -> Option<String> {
-        if let Some((provider, _)) = self.target.read().unwrap().as_ref() {
-            return Some(provider.clone());
+    /// The base config the next step is rendered with, before its own output cap is applied.
+    pub(super) fn route_frozen(&self) -> Arc<FrozenRenderConfig> {
+        self.render_route().1
+    }
+
+    fn render_route(&self) -> (Option<ModelHandle>, Arc<FrozenRenderConfig>) {
+        let Some((model, fallback)) = self.routed_fallback() else {
+            return (None, self.effective_frozen());
+        };
+        if !self.grammar_downgraded.load(Ordering::Acquire) {
+            return (Some(model), fallback);
         }
-        self.frozen
-            .refusal_fallback
-            .as_ref()
-            .map(|f| f.model.provider_module_id.clone())
+        // Admission freezes structured output identically for the source and fallback.
+        let mut frozen = (*fallback).clone();
+        if let Some(so) = &mut frozen.structured_output {
+            so.downgrade_grammar();
+        }
+        (Some(model), Arc::new(frozen))
+    }
+
+    /// Keep the catalog handle with the config selected for this send. The wire model id can
+    /// differ, and a later step can choose a different route.
+    pub(super) fn step_render(
+        &self,
+        opts: &CallOptions,
+        retry: Option<&Retry>,
+    ) -> (Option<ModelHandle>, Arc<FrozenRenderConfig>) {
+        if let Some(retry) = retry {
+            return (Some(retry.model.clone()), Arc::clone(&retry.frozen));
+        }
+        let (model, frozen) = self.render_route();
+        (model, step_frozen(frozen, opts))
     }
 
     /// Where this episode keeps each step's rendered body: only a client-mode Claude episode
@@ -357,12 +377,7 @@ impl<F: WireFamily + 'static> LiveProvider<F> {
         let target = model
             .zip(self.frozen.refusal_fallback_plan.as_deref())
             .and_then(|(model, plan)| plan.target(model))
-            .map(|target| {
-                (
-                    target.model.provider_module_id.clone(),
-                    Arc::new(target.frozen.clone()),
-                )
-            });
+            .map(|target| (target.model.clone(), Arc::new(target.frozen.clone())));
         *self.target.write().unwrap() = target;
     }
 
@@ -461,7 +476,7 @@ impl<F: WireFamily + 'static> LiveProvider<F> {
         };
         Some(Retry {
             frozen: Arc::new(target.frozen.clone()),
-            provider: target.model.provider_module_id.clone(),
+            model: target.model.clone(),
             prepared: Prepared {
                 body,
                 masked,
