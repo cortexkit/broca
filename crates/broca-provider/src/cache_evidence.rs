@@ -345,7 +345,19 @@ fn scan(
             ("instructions", "tools", "input", "content", false)
         }
     };
-    if let Some(mut raw) = get(body, tools)? {
+    // Collect in JSON key order, then emit in cache-prefix order.
+    let (mut tools_raw, mut system_raw, mut messages_raw) = (None, None, None);
+    object(body, |key, value| {
+        if key == tools {
+            tools_raw = Some(value);
+        } else if key == system {
+            system_raw = Some(value);
+        } else if key == messages {
+            messages_raw = Some(value);
+        }
+        Ok(())
+    })?;
+    if let Some(mut raw) = tools_raw {
         if bedrock && raw.get().starts_with('{') {
             // toolConfig's non-tool settings occupy a separate provider-state segment.
             let mut value: Value = serde_json::from_str("{}").expect("empty object");
@@ -360,7 +372,7 @@ fn scan(
         }
         scanner.parts(Region::Tools, None, raw, bedrock)?;
     }
-    if let Some(mut raw) = get(body, system)? {
+    if let Some(mut raw) = system_raw {
         if matches!(
             family,
             WireFamilyId::Gemini | WireFamilyId::GoogleCodeAssist
@@ -369,7 +381,7 @@ fn scan(
         }
         scanner.parts(Region::System, None, raw, bedrock)?;
     }
-    if let Some(raw) = get(body, messages)? {
+    if let Some(raw) = messages_raw {
         array(raw, |index, raw| {
             if raw.get().starts_with('{') {
                 let system = get(raw, "role")?

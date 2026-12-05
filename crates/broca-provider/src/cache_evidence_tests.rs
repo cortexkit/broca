@@ -44,6 +44,90 @@ fn render(id: WireFamilyId, opts: &CallOptions) -> Vec<u8> {
 }
 
 #[test]
+fn fingerprints_match_three_lookup_baseline_for_each_wire_family() {
+    // Pin the old scanner's segment hashes in emission order, including their coordinates
+    // and the final breakpoint. The fixtures put messages before tools on the wire.
+    let fixtures: [(WireFamilyId, &[u8], &str); 7] = [
+        (
+            WireFamilyId::AnthropicMessages,
+            br#"{
+                "messages": [{"role":"user","content":[{"type":"text","text":"prompt"}]}],
+                "system": [{"type":"text","text":"rules","cache_control":{"type":"ephemeral"}}],
+                "tools": [{"name":"lookup","input_schema":{"type":"object"}}],
+                "model": "claude", "max_tokens": 64
+            }"#,
+            "46739e507ebd93c6b8ed1b8001e631546284c8d9c312a0d5e17e8ab8879e9808",
+        ),
+        (
+            WireFamilyId::BedrockConverse,
+            br#"{
+                "messages": [{"role":"user","content":[{"text":"prompt"},{"cachePoint":{"type":"default"}}]}],
+                "system": [{"text":"rules"},{"cachePoint":{"type":"default"}}],
+                "toolConfig": {"toolChoice":{"auto":{}},"tools":[{"toolSpec":{"name":"lookup","inputSchema":{"json":{"type":"object"}}}}]},
+                "inferenceConfig": {"maxTokens":64,"temperature":0.5}
+            }"#,
+            "c844bf98ccf1ac2bc0f476690dabdb22435e53f1bc5d3ad3133a01b87b402886",
+        ),
+        (
+            WireFamilyId::Gemini,
+            br#"{
+                "contents": [{"role":"user","parts":[{"text":"prompt"}]}],
+                "systemInstruction": {"parts":[{"text":"rules"}]},
+                "tools": [{"functionDeclarations":[{"name":"lookup"}]}],
+                "generationConfig": {"maxOutputTokens":64,"temperature":0.5}
+            }"#,
+            "03879d8a794aae5e410194a31e626a7826e1bc8123ec6cd43aeb35f5c6110261",
+        ),
+        (
+            WireFamilyId::GoogleCodeAssist,
+            br#"{
+                "model":"gemini", "project":"project", "requestId":"rotating",
+                "request": {
+                    "contents": [{"role":"user","parts":[{"text":"prompt"}]}],
+                    "systemInstruction": {"parts":[{"text":"rules"}]},
+                    "tools": [{"functionDeclarations":[{"name":"lookup"}]}],
+                    "generationConfig": {"maxOutputTokens":64,"temperature":0.5}
+                }
+            }"#,
+            "ac95aecb76e6046c77f3b55b295fd96325018b5a2e137ee70b7b1cec53f82f1d",
+        ),
+        (
+            WireFamilyId::OpenAiChat,
+            br#"{
+                "messages": [{"role":"system","content":"rules"},{"role":"user","content":"prompt"}],
+                "tools": [{"type":"function","function":{"name":"lookup"}}],
+                "model": "chat", "max_completion_tokens": 64
+            }"#,
+            "7778963b5ff227b7e387400f8428e203a6edcc3d1739153bc43b0471696bffc8",
+        ),
+        (
+            WireFamilyId::OpenAiResponses,
+            br#"{
+                "input": [{"role":"user","content":[{"type":"input_text","text":"prompt"}]}],
+                "instructions": "rules", "tools": [{"type":"function","name":"lookup"}],
+                "model": "responses", "max_output_tokens": 64
+            }"#,
+            "ae6a051be1085b9877c18a42e4ab34d09826f8072f163a763e1af7268935fcce",
+        ),
+        (
+            WireFamilyId::OpenAiResponsesChatgpt,
+            br#"{
+                "input": [{"role":"user","content":[{"type":"input_text","text":"prompt"}]}],
+                "instructions": "rules", "tools": [{"type":"function","name":"lookup"}],
+                "model": "chatgpt", "client_metadata": {"session_id":"rotating","custom":"stable"}
+            }"#,
+            "4a5394591192664c0619d56a0c807668ea64bafabc4a48bbec447673c5bc25f3",
+        ),
+    ];
+    for (id, body, expected) in fixtures {
+        let actual = fingerprint(id, body).unwrap();
+        assert_eq!(actual.family, id);
+        let bytes = serde_json::to_vec(&(actual.segments, actual.breakpoint)).unwrap();
+        assert_eq!(format!("{:x}", Sha256::digest(bytes)), expected, "{id:?}");
+    }
+}
+
+#[test]
 fn every_family_clean_append_is_not_a_divergence() {
     for id in families() {
         let old = options();
