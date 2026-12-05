@@ -763,6 +763,11 @@ pub fn manifest_configured(module_id: &str, consumer_routes: &ConsumerRoutes) ->
             .clone(),
     )]))
     .provider_declarations(Some(provider_declarations()))
+    // The daemon applies a module's declarations only when the module states it runs no code
+    // from anyone else in its own process; otherwise it falls back to the operator-approved set,
+    // which is empty on a fresh install. broca loads no plugin, script or outside library at run
+    // time: tools run in their own modules and models are reached over HTTPS.
+    .hosts_third_party_code(false)
     .build()
 }
 
@@ -894,6 +899,7 @@ mod provenance_tests {
                 "display_name",
                 "events",
                 "flow_operations",
+                "hosts_third_party_code",
                 "module_id",
                 "module_name",
                 "module_version",
@@ -1059,6 +1065,18 @@ mod provenance_tests {
         assert!(
             subc_protocol::manifest::validate_hello_provider_declarations(&hello(&malformed))
                 .is_err()
+        );
+    }
+
+    /// The daemon applies the declarations above only when broca states it hosts no code from
+    /// anyone else; without the member it keeps the operator-approved set, empty on a fresh
+    /// install, and the vault never sees broca's grants. So the member must be present and false.
+    #[test]
+    fn the_manifest_states_it_hosts_no_third_party_code() {
+        let encoded = serde_json::to_value(manifest("broca")).expect("manifest serialises");
+        assert_eq!(
+            encoded.get("hosts_third_party_code"),
+            Some(&serde_json::Value::Bool(false))
         );
     }
 
