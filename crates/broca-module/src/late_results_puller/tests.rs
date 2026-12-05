@@ -869,6 +869,61 @@ async fn a_pin_warns_once_after_five_minutes() {
     assert_eq!(rig.intake.overdue_pins(), 0);
 }
 
+#[cfg(feature = "test-clock")]
+#[tokio::test(start_paused = true)]
+async fn pins_on_two_pages_keep_their_ages_and_warn_once() {
+    let rig = Rig::new("two-page-pin-warn", None, Vec::new()).await;
+    let a = dispatching_bind("page-a", "a:4", &rig).await;
+    let b = dispatching_bind("page-b", "b:4", &rig).await;
+    register_more(
+        &rig.store,
+        &[
+            registration("a:4", "tools", &a),
+            registration("b:4", "tools", &b),
+        ],
+    )
+    .await;
+    let _puller = rig.puller("tools");
+    let page_a = || reply(vec![entry(kinds::RESULT, "a:4", "event-a")], 1, true);
+    let page_b = || reply(vec![entry(kinds::RESULT, "b:4", "event-b")], 2, false);
+
+    let ((), logs) = broca_test_support::capture_logs(async {
+        for (elapsed, overdue) in [(0, 0), (100, 0), (100, 0), (101, 2), (3, 2)] {
+            tokio::time::advance(Duration::from_secs(elapsed)).await;
+            rig.feed.replies(vec![page_a(), page_b()]);
+            rig.intake.tick("tools").await.unwrap();
+            assert!(rig.feed.acks().is_empty(), "the ack cannot pass entry A");
+            assert_eq!(rig.intake.overdue_pins(), overdue);
+        }
+
+        // The missing second reply returns a retryable pull error after A is revisited.
+        rig.feed.replies(vec![page_a()]);
+        rig.intake.tick("tools").await.unwrap();
+        assert_eq!(rig.intake.overdue_pins(), 2, "B was not revisited");
+        rig.feed.replies(vec![page_a(), page_b()]);
+        rig.intake.tick("tools").await.unwrap();
+        assert_eq!(rig.intake.overdue_pins(), 2);
+        assert!(rig.feed.acks().is_empty(), "the ack cannot pass entry A");
+    })
+    .await;
+    let mut warned: Vec<_> = logs
+        .iter()
+        .filter(|event| event.target == "late_results" && event.level == tracing::Level::WARN)
+        .map(|event| {
+            (
+                event.fields["module"].as_str(),
+                event.fields["call_key"].as_str(),
+                event.fields["event_id"].as_str(),
+            )
+        })
+        .collect();
+    warned.sort_unstable();
+    assert_eq!(
+        warned,
+        [("tools", "a:4", "event-a"), ("tools", "b:4", "event-b")]
+    );
+}
+
 #[tokio::test]
 async fn an_entry_for_a_held_call_is_delivered_then_acked_through_the_providers_cursor() {
     let call_key = "lineage:4";

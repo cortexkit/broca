@@ -172,13 +172,6 @@ pub enum StartOutcome {
     Held,
 }
 
-struct PullerState {
-    /// Entries an earlier reply left unacked because one of them could not be settled, in reply
-    /// order.
-    pinned: Vec<IntakeKey>,
-    ages: HashMap<IntakeKey, PinAge>,
-}
-
 struct PinAge {
     since: tokio::time::Instant,
     warned: bool,
@@ -186,7 +179,8 @@ struct PinAge {
 
 /// One running feed.
 pub struct Puller {
-    state: Mutex<PullerState>,
+    /// Unsettled entries from the last complete round, updated by each revisited page.
+    pins: Mutex<HashMap<IntakeKey, PinAge>>,
     interval: Mutex<Duration>,
     stopped: Mutex<bool>,
     wake: tokio::sync::Notify,
@@ -200,35 +194,57 @@ impl Puller {
 
     fn new() -> Self {
         Self {
-            state: Mutex::new(PullerState {
-                pinned: Vec::new(),
-                ages: HashMap::new(),
-            }),
+            pins: Mutex::new(HashMap::new()),
             interval: Mutex::new(PULL_INTERVAL),
             stopped: Mutex::new(false),
             wake: tokio::sync::Notify::new(),
         }
     }
 
-    /// Entries an earlier reply left unacked because one of them could not be settled.
+    /// Entries that could not be settled when last read.
     pub fn pinned(&self) -> Vec<IntakeKey> {
-        self.state.lock().expect("puller state").pinned.clone()
+        self.pins
+            .lock()
+            .expect("puller pins")
+            .keys()
+            .cloned()
+            .collect()
     }
 
-    fn set_pinned(&self, pinned: Vec<IntakeKey>) {
-        let mut state = self.state.lock().expect("puller state");
-        state.ages.retain(|key, _| pinned.contains(key));
-        for key in &pinned {
-            state.ages.entry(key.clone()).or_insert_with(|| PinAge {
+    fn has_pins(&self) -> bool {
+        !self.pins.lock().expect("puller pins").is_empty()
+    }
+
+    fn note_page_pins(&self, module: &str, entries: &[LateEntry], still: &[IntakeKey]) {
+        let mut pins = self.pins.lock().expect("puller pins");
+        // Only a revisited entry can be marked settled mid-round: the next pull can fail
+        // before it reaches any of the later pins.
+        if !pins.is_empty() {
+            let unresolved: HashSet<_> = still.iter().collect();
+            for entry in entries {
+                let key = entry.intake_key(module);
+                if !unresolved.contains(&key) {
+                    pins.remove(&key);
+                }
+            }
+        }
+        for key in still {
+            pins.entry(key.clone()).or_insert_with(|| PinAge {
                 since: tokio::time::Instant::now(),
                 warned: false,
             });
         }
-        state.pinned = pinned;
+    }
+
+    fn finish_pin_round(&self, round_pins: &HashSet<IntakeKey>) {
+        self.pins
+            .lock()
+            .expect("puller pins")
+            .retain(|key, _| round_pins.contains(key));
     }
 
     fn warn_overdue(&self, module: &str) {
-        for (key, age) in &mut self.state.lock().expect("puller state").ages {
+        for (key, age) in &mut *self.pins.lock().expect("puller pins") {
             if !age.warned && age.since.elapsed() >= PIN_WARN_AFTER {
                 age.warned = true;
                 tracing::warn!(target: "late_results", module, call_key = key.call_key,
@@ -240,10 +256,9 @@ impl Puller {
     }
 
     fn overdue_pins(&self) -> usize {
-        self.state
+        self.pins
             .lock()
-            .expect("puller state")
-            .ages
+            .expect("puller pins")
             .values()
             .filter(|age| age.since.elapsed() >= PIN_WARN_AFTER)
             .count()
@@ -652,9 +667,8 @@ impl LateResultsIntake {
             Ok(()) => puller.reset_interval(),
             Err(FeedError::CursorIncarnationChanged) => {
                 // The provider changed incarnation. Its `event_id`s are deterministic across
-                // restarts, so the receipts absorb the re-read from the start.
+                // restarts, so receipts and pin ages still apply on the re-read from the start.
                 let _ = self.store.forget_cursor(module);
-                puller.set_pinned(Vec::new());
                 puller.reset_interval();
             }
             // Read afresh: a delivery this round may have settled a call since the round read it.
@@ -749,8 +763,8 @@ impl LateResultsIntake {
 
     /// Settle the pinned entries again, then deliver everything newer. An entry the ack cannot
     /// pass pins the ack where it is and never keeps a newly published entry from being
-    /// delivered: the pinned entries are read from the start of the incarnation, and pages after
-    /// that reply from its cursor, so no page is read twice.
+    /// delivered: the scan starts at the acked position and keeps reading from each reply's
+    /// cursor even when the ack stops advancing.
     async fn pull_round(
         &self,
         module: &str,
@@ -762,7 +776,8 @@ impl LateResultsIntake {
             .feed(module)
             .map_err(FeedError::Retryable)?
             .and_then(|row| row.position);
-        if !puller.pinned().is_empty() {
+        let mut round_pins = HashSet::new();
+        if puller.has_pins() {
             let reply = self
                 .pull(module, read_from.as_ref(), Some(FEED_PAGE_SIZE))
                 .await?;
@@ -772,30 +787,17 @@ impl LateResultsIntake {
             });
             // While anything in the pinned reply is unsettled it is never acked: any ack
             // covering it would pass the pin.
-            let (settled, still) = self.settle(module, &reply.entries, views).await?;
-            if still.is_empty() {
-                // Every entry of the reply settled, so nothing pins the ack any more. The reply
-                // was read from the acked position, so its cursor covers only settled entries.
-                // Without this ack the feed would stay unacked for as long as the puller lives.
-                puller.set_pinned(Vec::new());
-                if !reply.entries.is_empty() {
-                    self.ack(module, &reply.cursor, &reply.entries).await?;
-                }
-                if !reply.more {
-                    return Ok(());
-                }
-            } else {
-                let mut pins = still;
-                for entry in &reply.entries[settled..] {
-                    let key = entry.intake_key(module);
-                    if !pins.contains(&key) {
-                        pins.push(key);
-                    }
-                }
-                puller.set_pinned(pins);
-                if !reply.more {
-                    return Ok(());
-                }
+            let (_, still) = self.settle(module, &reply.entries, views).await?;
+            puller.note_page_pins(module, &reply.entries, &still);
+            if still.is_empty() && !reply.entries.is_empty() {
+                // This reply starts at the acked position and its cursor covers only settled
+                // entries, even if a pin on a later page has not been revisited yet.
+                self.ack(module, &reply.cursor, &reply.entries).await?;
+            }
+            round_pins.extend(still);
+            if !reply.more {
+                puller.finish_pin_round(&round_pins);
+                return Ok(());
             }
         }
         loop {
@@ -809,14 +811,13 @@ impl LateResultsIntake {
                 provider_incarnation: reply.cursor.provider_incarnation.clone(),
                 seq: reply.cursor.seq,
             });
-            let pinned_before_page = !puller.pinned().is_empty();
+            let pinned_before_page = !round_pins.is_empty();
             // An entry delivered on a page is durable before anything can ack that page: a
             // delivery that could not be made pins the ack here instead.
             let (settled, still) = self.settle(module, &reply.entries, views).await?;
-            if !still.is_empty() {
-                puller.set_pinned(still);
-            }
-            let ackable = puller.pinned().is_empty();
+            puller.note_page_pins(module, &reply.entries, &still);
+            round_pins.extend(still);
+            let ackable = round_pins.is_empty();
             if ackable && reply.entries.is_empty() {
                 // Nothing after the acked position: an ack would cover no entry, and sending one
                 // on every idle poll only adds a round trip to the provider. Nothing unacked
@@ -836,6 +837,7 @@ impl LateResultsIntake {
                     .await?;
             }
             if !reply.more {
+                puller.finish_pin_round(&round_pins);
                 return Ok(());
             }
             read_from = next;
