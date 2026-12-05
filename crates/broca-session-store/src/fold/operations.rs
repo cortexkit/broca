@@ -2214,6 +2214,23 @@ impl Operations {
             _ => {}
         }
         match record {
+            // Older writers could place copies before the quota replay's start. Honor those
+            // placements when reopening one of their logs.
+            Record::Input(input)
+                if run.account_limit_pause.is_some()
+                    && input.run_id == run.run_id
+                    && matches!(
+                        input.placement,
+                        crate::record::Placement::Steer
+                            | crate::record::Placement::Delivered
+                            | crate::record::Placement::DeliveredTurnSystem
+                    ) =>
+            {
+                if let Some(seq) = input.receipt_seq {
+                    run.pending_steers
+                        .retain(|pending| pending.seq != Some(seq));
+                }
+            }
             Record::StepStart(start) => {
                 run.step_request = None;
                 run.step_attempt = None;
@@ -2221,10 +2238,14 @@ impl Operations {
                 run.client_step = start.started_at_ms.map(|_| true);
                 run.warms.clear();
                 run.provider_call_started = true;
+                // A quota replay restarts the attempt but leaves pending input for the next new
+                // step. Older readers clear that input on every start, even this replay's.
+                if run.account_limit_pause.is_none() {
+                    run.pending_steers.clear();
+                }
                 run.account_limit_pause = None;
                 run.paused = None;
                 run.natural_end = None;
-                run.pending_steers.clear();
             }
             Record::StepEnd(step) => {
                 run.output_cap = None;

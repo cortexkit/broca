@@ -29,7 +29,7 @@
 //! completed run whose final message a revert has since removed (`final_message_reverted`).
 //! `run.tool_calls` isn't served here.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use broca_core::{ReconciledRunState, RunIndexState};
@@ -38,7 +38,7 @@ use broca_session_loop::parts::Parts;
 use broca_session_store::backend::SessionBackend;
 use broca_session_store::fold::operations::{CallState, Resolution, Run};
 use broca_session_store::idindex::IdKind;
-use broca_session_store::record::{CallOutcome, Record, RunStart};
+use broca_session_store::record::{CallOutcome, Placement, Record, RunStart};
 use broca_session_store::session::{Session, SessionError};
 use serde_json::Value;
 
@@ -541,7 +541,8 @@ struct Walk<'a> {
     total_retries_used: u32,
     last_step_finish_reason: Option<broca_protocol::content::FinishReason>,
     indeterminate: broca_core::projection::IndeterminateToolCalls,
-    pending_steer_ids: Vec<String>,
+    /// Send ids by the sequence of the steer receipt that the placed copies name.
+    pending_steers: BTreeMap<u64, String>,
     found: Option<ReconciledRunState>,
     admission_error_detail: Option<Box<Value>>,
     auth_selection: Option<broca_records::record::AuthSelection>,
@@ -580,7 +581,7 @@ impl<'a> Walk<'a> {
             total_retries_used: 0,
             last_step_finish_reason: None,
             indeterminate: Default::default(),
-            pending_steer_ids: Vec::new(),
+            pending_steers: BTreeMap::new(),
             found: None,
             admission_error_detail: None,
             auth_selection: None,
@@ -604,7 +605,7 @@ impl<'a> Walk<'a> {
         self.active_run.as_deref() == Some(self.run_id)
     }
 
-    fn record(&mut self, record: &Record) -> Result<(), StatusError> {
+    fn record(&mut self, seq: u64, record: &Record) -> Result<(), StatusError> {
         let ours = self.ours();
         match record {
             Record::RunStart(start) => self.run_start(start)?,
@@ -707,7 +708,6 @@ impl<'a> Walk<'a> {
             }
             Record::StepStart(_) => {
                 self.active_zero_step_seed = false;
-                self.pending_steer_ids.clear();
                 if self.usage_active {
                     self.steps.boundary();
                 }
@@ -723,7 +723,7 @@ impl<'a> Walk<'a> {
                 );
             }
             Record::ToolReply(reply) => self.last_reply = Some(reply.result.tool_call_id.clone()),
-            Record::Steer(steer) => {
+            Record::Steer(steer) if ours => {
                 if let Some(send_id) = steer
                     .receipt
                     .as_ref()
@@ -732,7 +732,14 @@ impl<'a> Walk<'a> {
                     .and_then(|receipt| receipt.get("send_id"))
                     .and_then(Value::as_str)
                 {
-                    self.pending_steer_ids.push(send_id.to_owned());
+                    self.pending_steers.insert(seq, send_id.to_owned());
+                }
+            }
+            Record::Input(input)
+                if input.run_id == self.run_id && input.placement == Placement::Steer =>
+            {
+                if let Some(receipt_seq) = input.receipt_seq {
+                    self.pending_steers.remove(&receipt_seq);
                 }
             }
             Record::EntryFacts(facts) if facts.run_id.as_deref() == Some(self.run_id) => {
@@ -838,7 +845,7 @@ impl<'a> Walk<'a> {
         self.active_run = Some(start.run_id.clone());
         self.budget_detail = None;
         self.context_ceiling = None;
-        self.pending_steer_ids.clear();
+        self.pending_steers.clear();
         self.active_zero_step_seed = start.seeded == Some(true);
         self.has_completed_step = false;
         self.total_usage = Default::default();
@@ -949,7 +956,7 @@ impl<'a> Walk<'a> {
         state.finish = self.found.as_ref().and_then(|state| state.finish.clone());
         state.context_ceiling.clone_from(&self.context_ceiling);
         state.structured_output = structured_output;
-        state.undelivered_steers = Some(self.pending_steer_ids.clone());
+        state.undelivered_steers = Some(self.pending_steers.values().cloned().collect());
         state.final_step_finish_reason = self.last_step_finish_reason;
         state.indeterminate_tool_calls =
             (end.reason == RunFinishReason::Interrupted).then(|| self.indeterminate.snapshot());
@@ -974,14 +981,19 @@ impl<'a> Walk<'a> {
         };
         if self.active_run.as_deref() == Some(self.run_id) && self.active_zero_step_seed {
             let mut state = fresh_state(RunIndexState::Interrupted);
-            state.undelivered_steers = Some(self.pending_steer_ids);
+            state.undelivered_steers = Some(self.pending_steers.into_values().collect());
             state.indeterminate_tool_calls = Some(Vec::new());
             state.run_usage = self.usage;
             state.auth_selection = self.auth_selection;
             state.title = self.title;
             return Some((state, rest));
         }
-        let state = self.found?;
+        let mut state = self.found?;
+        if matches!(state.state, RunIndexState::Active | RunIndexState::Paused)
+            && !self.pending_steers.is_empty()
+        {
+            state.undelivered_steers = Some(self.pending_steers.into_values().collect());
+        }
         Some((
             ReconciledRunState {
                 auth_selection: self.auth_selection,
@@ -1140,8 +1152,8 @@ pub async fn run_facts<B: SessionBackend>(
     };
     let mut walk = Walk::new(run_id, parts);
     let mut wait = crate::store_awaits::RunWait::default();
-    for (_, record) in &records {
-        walk.record(record)?;
+    for (seq, record) in &records {
+        walk.record(*seq, record)?;
         wait.record(record).map_err(damaged)?;
     }
     let unfinished = latest.filter(|run| run.finished.is_none() && run.paused.is_none());

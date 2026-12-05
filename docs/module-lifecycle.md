@@ -114,10 +114,10 @@ path. A daemon shutdown can also take over an accepting drain this way.
    still driving work after grace are sealed concurrently. A run cut mid model
    step (its request awaiting a response, or its reply streaming text or tool-call
    arguments) with no `ToolIntent` in that step is paused `Pause{reason: restart}`:
-   the replacement sends that step again from its start, with the cut attempt's
-   request bytes, and drops the half-written reply, which was never stored. Before the
-   run task is stopped, the session's actor trips the run's shutdown seal and waits up
-   to 300 ms for the transport to hand over the attempt in flight; that attempt is
+   the replacement sends that step again from its start, adding any messages steered
+   in during the cut attempt. The half-written reply is discarded; it was never stored.
+   Before the run task is stopped, the session's actor tells the run's transport to give
+   up the attempt in flight and waits up to 300 ms for it to be handed over; that attempt is
    recorded as an `Attempt` with outcome `sealed_in_flight` just ahead of the pause,
    with usage absent (unknown, never zero, in the usage export), and the step sent
    again numbers its tries after it. A transport that does not hand it over in time,
@@ -128,7 +128,7 @@ path. A daemon shutdown can also take over an accepting drain this way.
    `outcome_unknown` and `Interrupted`, never a resumable restart pause. Crash
    recovery at the next start applies the same rule to a run a crash left running.
 5. A replacement resumes durable restart pauses through ordinary admission checks
-   with the same run/send IDs and reconstructed provider request bytes. Queued
+   with the same run/send IDs and a request rebuilt from the stored conversation. Queued
    work is recovered after the unfinished episode. See
    [graceful restart policy](module-surface.md#graceful-restart-policy).
 

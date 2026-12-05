@@ -61,7 +61,7 @@ struct Limited {
     routing_enabled: AtomicBool,
     release_limit: Arc<Notify>,
     release_success: Arc<Notify>,
-    sent: std::sync::Mutex<Vec<Vec<u8>>>,
+    sent: std::sync::Mutex<Vec<(StepId, Vec<u8>)>>,
 }
 
 impl Limited {
@@ -110,12 +110,12 @@ impl Provider for Limited {
 
     async fn step_with_runtime(
         &self,
-        _: StepId,
+        step: StepId,
         opts: Arc<broca_protocol::request::CallOptions>,
         runtime: broca_core::provider::StepRuntime,
     ) -> mpsc::Receiver<NormalizedEvent> {
         let bytes = self.render_request(&opts);
-        self.sent.lock().unwrap().push(bytes.clone());
+        self.sent.lock().unwrap().push((step, bytes.clone()));
         let limited =
             self.calls.fetch_add(1, Ordering::SeqCst) < self.quota_calls.load(Ordering::SeqCst);
         let window = self
@@ -432,7 +432,16 @@ impl Side {
         delivery: broca_protocol::Delivery,
         order: Option<broca_protocol::DeliveryOrder>,
     ) -> SendOutcome {
-        let mut request = request("hello");
+        self.send_text(run, "hello", delivery, order).await
+    }
+    async fn send_text(
+        &self,
+        run: &str,
+        text: &str,
+        delivery: broca_protocol::Delivery,
+        order: Option<broca_protocol::DeliveryOrder>,
+    ) -> SendOutcome {
+        let mut request = request(text);
         request.tools = None;
         request.policy_allowed.clear();
         request.on_restart = Some(broca_protocol::request::OnRestart::Resume);
@@ -474,6 +483,23 @@ impl Side {
         )
         .unwrap()
     }
+    async fn undelivered_steers(&self, run: &str) -> Vec<String> {
+        let runtime = self.registry.store_runtime().unwrap();
+        let class = runtime.class_of(&self.key).unwrap().unwrap();
+        let view = runtime
+            .durable_view(&self.registry, &self.key, "account pause test")
+            .await
+            .unwrap()
+            .unwrap();
+        let parts = runtime.parts_for(class, view.head().cipher());
+        crate::store_status::run_facts(&view, parts, run, true, None)
+            .await
+            .unwrap()
+            .unwrap()
+            .state
+            .undelivered_steers
+            .unwrap_or_default()
+    }
     async fn wait_state(&self, run: &str, state: &str) -> Value {
         broca_test_support::wait_until("account run state", || async {
             let value = self.state(run).await;
@@ -493,6 +519,9 @@ impl Side {
             self.send("r1", broca_protocol::Delivery::Queue).await,
             SendOutcome::Active { .. }
         ));
+        self.release_limit_and_park().await;
+    }
+    async fn release_limit_and_park(&self) {
         self.executor.provider.release_limit.notify_one();
         let state = self.wait_state("r1", "paused").await;
         assert_eq!(state["reason"], "account_limit");
@@ -960,7 +989,7 @@ async fn account_limit_timer_waits_then_resumes_the_same_run_alike() {
             "the timer restores the run id and recorded policies"
         );
         let sent = side.executor.provider.sent.lock().unwrap().clone();
-        broca_test_support::pin!("the frozen request is sent again", sent[1]);
+        broca_test_support::pin!("the frozen request is sent again", sent[1].1);
         assert_eq!(sent[1], sent[0], "the frozen request is sent again");
         side.executor.provider.release_success.notify_one();
         side.wait_state("r1", "completed").await;
@@ -969,6 +998,155 @@ async fn account_limit_timer_waits_then_resumes_the_same_run_alike() {
         histories.push(side.records().await);
     }
     broca_test_support::pin!("alike", histories[0]);
+}
+
+#[tokio::test]
+async fn account_limit_timer_replays_before_placing_pending_input() {
+    use broca_protocol::Delivery;
+
+    const STEER: &str = "steered while the refused request was in flight";
+    const ORDERED: &str = "ordered while the refused request was in flight";
+    let side = Side::new(true).await;
+    assert!(matches!(
+        side.send("r1", Delivery::Queue).await,
+        SendOutcome::Active { .. }
+    ));
+    side.calls(1).await;
+    let steer = side.send_text("steer", STEER, Delivery::Steer, None).await;
+    assert!(matches!(steer, SendOutcome::Active { run_id, .. } if run_id.0 == "r1"));
+    let order = serde_json::from_value(json!({"modes":["steer"]})).unwrap();
+    assert!(matches!(
+        side.send_text("ordered", ORDERED, Delivery::Queue, Some(order))
+            .await,
+        SendOutcome::Pending { .. }
+    ));
+    // Let the refusal arrive only after both sends have been acknowledged.
+    side.executor.provider.release_limit.notify_one();
+    let paused = side.wait_state("r1", "paused").await;
+    assert_eq!(paused["reason"], "account_limit");
+    side.idle().await;
+    let pending_while_paused = side.undelivered_steers("r1").await;
+
+    side.set_time(RESET);
+    let woke = broca_test_support::wait_until("account replay sent or run interrupted", || async {
+        let status = side.state("r1").await;
+        if status["state"] == "interrupted"
+            || (status["state"] == "active"
+                && side.executor.provider.calls.load(Ordering::SeqCst) >= 2)
+        {
+            Ok(status)
+        } else {
+            Err(status.to_string())
+        }
+    })
+    .await;
+    assert_eq!(
+        woke["state"], "active",
+        "wake must replay the refused request: {woke}"
+    );
+    {
+        let sent = side.executor.provider.sent.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].0, StepId(1));
+        assert_eq!(sent[1], sent[0], "the same step sends identical bytes");
+    }
+    assert_eq!(pending_while_paused, ["steer"]);
+    assert_eq!(side.undelivered_steers("r1").await, ["steer"]);
+
+    // A final answer must still allow the pending steer to elicit another model step.
+    side.executor.provider.release_success.notify_one();
+    side.calls(3).await;
+    {
+        let sent = side.executor.provider.sent.lock().unwrap();
+        let (step, request) = &sent[2];
+        assert_eq!(*step, StepId(2));
+        let request: Value = serde_json::from_slice(request).unwrap();
+        let texts: Vec<_> = request["prompt"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|message| message["content"].as_array().unwrap())
+            .filter_map(|block| block["text"].as_str())
+            .collect();
+        assert_eq!(texts, ["hello", "done", STEER, ORDERED]);
+    }
+    assert!(side.undelivered_steers("r1").await.is_empty());
+    side.executor.provider.release_success.notify_one();
+    let completed = side.wait_state("r1", "completed").await;
+    assert_eq!(completed["undelivered_steers"], json!([]));
+    side.stop().await;
+}
+
+#[tokio::test]
+async fn account_limit_terminal_status_counts_only_unplaced_steers() {
+    use broca_protocol::{Delivery, RunFinishReason};
+    use broca_session_store::{
+        backend::{LocalBackend, SessionAddr},
+        record::{Record, RunEnd},
+    };
+
+    for place_on_cancel in [true, false] {
+        let side = Side::new(true).await;
+        assert!(matches!(
+            side.send("r1", Delivery::Queue).await,
+            SendOutcome::Active { .. }
+        ));
+        side.calls(1).await;
+        assert!(matches!(
+            side.send_text("steer", "a pending steer", Delivery::Steer, None).await,
+            SendOutcome::Active { run_id, .. } if run_id.0 == "r1"
+        ));
+        side.release_limit_and_park().await;
+        if place_on_cancel {
+            assert_eq!(
+                side.registry
+                    .route_cancel(&side.key, RunId("r1".into()))
+                    .await
+                    .unwrap(),
+                crate::actor::CancelOutcome::Ack
+            );
+            let cancelled = side.wait_state("r1", "cancelled").await;
+            assert_eq!(cancelled["undelivered_steers"], json!([]));
+            side.stop().await;
+        } else {
+            // Normal cancellation writes the steer copy with the end. Write an end without any
+            // placement to verify what the public status reports for such a log.
+            side.stop().await;
+            let runtime = side.registry.store_runtime().unwrap();
+            let class = runtime.class_of(&side.key).unwrap().unwrap();
+            let mut session = Session::load(
+                LocalBackend::new(class.store_root(&side.dir)),
+                SessionAddr(broca_core::session_addr(&side.key)),
+                &crate::store_open::triple(&side.key),
+                runtime.deployment(),
+            )
+            .await
+            .unwrap();
+            session
+                .append(
+                    &[Record::RunEnd(RunEnd {
+                        run_id: "r1".into(),
+                        reason: RunFinishReason::Cancelled,
+                        usage: None,
+                        ts_ms: None,
+                        retries_used: 0,
+                        interrupt_reason: None,
+                        error: None,
+                    })],
+                    true,
+                )
+                .await
+                .unwrap();
+            let parts = runtime.parts_for(class, session.head().cipher());
+            let facts = crate::store_status::run_facts(&session, parts, "r1", false, None)
+                .await
+                .unwrap();
+            let cancelled = crate::store_status::status_response(facts, "r1", None).unwrap();
+            let cancelled = serde_json::to_value(cancelled).unwrap();
+            assert_eq!(cancelled["state"], "cancelled");
+            assert_eq!(cancelled["undelivered_steers"], json!(["steer"]));
+        }
+    }
 }
 
 #[tokio::test]
@@ -1214,7 +1392,7 @@ async fn account_limit_wake_pauses_for_sign_in_alike() {
         ));
         side.calls(2).await;
         let sent = side.executor.provider.sent.lock().unwrap().clone();
-        broca_test_support::pin!("alike", sent[1]);
+        broca_test_support::pin!("alike", sent[1].1);
         assert_eq!(sent[1], sent[0]);
         side.executor.provider.release_success.notify_one();
         side.wait_state("r1", "completed").await;

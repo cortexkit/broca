@@ -2180,16 +2180,16 @@ where
         _ => (None, None),
     };
     loop {
-        // A step entered again after a refusal or account move started already: it writes no boundary,
-        // and what is steered or delivered meanwhile waits for the next one.
+        // A live reentry writes no start. A timed account-limit replay writes a start to end
+        // the pause but takes no new input: its request must match the one the provider refused.
         let mut entering = reentry.take();
+        let replaying_account_limit = account_limit_replay.is_some();
         let mut media_step = entering.as_mut().map_or_else(Default::default, |entering| {
             std::mem::take(&mut entering.media)
         });
-        // A crash can leave a tool turn durable without the budget firings its barrier carried.
-        // Any firing the durable call count makes due is written here, before anything else at
-        // this boundary; the run loop derives it again before its next request.
-        if entering.is_none() {
+        // Rederive any budget firings a crash left unwritten after a durable tool turn, before
+        // the next new step.
+        if entering.is_none() && !replaying_account_limit {
             writer
                 .append_with(
                     &mut |conversation, operations, first_seq| {
@@ -2205,14 +2205,9 @@ where
         debug_assert!(entering
             .as_ref()
             .is_none_or(|entering| entering.step_id == step_id));
-        // The boundary: messages steered or delivered since the last one enter the conversation
-        // here, in the same batch as either the step's start or, when a caller cancelled the run
-        // now or at this boundary, the run's end. The run's state is read as the batch is built,
-        // so a cancel recorded while the last step ran ends the run here.
-        //
-        // A stop request (the runner is shutting down) is checked after the cancel: the run
-        // pauses here for the restart, whatever restart policy its send named, with the steered
-        // messages left for the resume.
+        // A new step or a cancel places waiting messages with its start or end record. Check
+        // for cancellation as the batch is built, before a shutdown pause, which leaves steers
+        // for the resume regardless of the run's restart policy.
         let run_id = admission.run_id.clone();
         let cancelled_now = seams.cancel.is_cancelled();
         let stopping = seams.stop.is_cancelled();
@@ -2225,8 +2220,8 @@ where
             error: None,
             account_limit: None,
         }));
-        // A view the compaction provider handed over applies here, before the step starts; a
-        // boundary that ends the run applies none.
+        // Apply any view the compaction provider handed over before the next new step starts.
+        // A boundary that ends the run applies none; a timed replay keeps the refused view.
         let ending = cancelled_now
             || stopping
             || seams.is_accepting_drain()
@@ -2235,7 +2230,7 @@ where
                 .run
                 .as_ref()
                 .is_some_and(|run| run.cancel.is_some());
-        if let (Some(ctx), false) = (compaction, ending) {
+        if let (Some(ctx), false) = (compaction, ending || replaying_account_limit) {
             if let Err(message) = crate::compaction::apply_boundary(
                 writer,
                 admission,
@@ -2252,13 +2247,12 @@ where
         // Queued sends with a delivery order are read before the batch is built, since their
         // records may be sealed. One queued after this read waits for the next boundary.
         client_fallback::start_clock(&mut step_clock, seams, admission, entering.is_none());
-        let ordered = match entering {
-            Some(_) => Default::default(),
-            None => Box::pin(ordered_sends(writer, &mut sends_read)).await?,
+        let ordered = if entering.is_none() && !replaying_account_limit {
+            Box::pin(ordered_sends(writer, &mut sends_read)).await?
+        } else {
+            Default::default()
         };
-        // A step entered again after a refusal or account move writes no boundary, unless the run must end or
-        // pause here: a cancel or a stop that came while routing was asked or the move was
-        // written is acted on before anything is sent on the new account.
+        // A live reentry still checks for a cancel or stop that came while routing ran.
         let boundary = if entering.is_some() && !ending && !seams.is_accepting_drain() {
             Vec::new()
         } else {
@@ -2274,6 +2268,20 @@ where
                             let mut batch = placed_copies(operations, &run_id);
                             batch.extend(cancelled_end.take());
                             return batch;
+                        }
+                        let (started_at_ms, account_ref) = client_fallback::started(&step_clock);
+                        let start = Record::StepStart(StepStart {
+                            run_id: run_id.clone(),
+                            step_id,
+                            // The message id is assigned once the batch's record seqs are known.
+                            mid: None,
+                            started_at_ms,
+                            account_ref,
+                        });
+                        if replaying_account_limit {
+                            // Keep the accepted messages pending until a new step can show them
+                            // to the model. The replay starts only an attempt, not a new boundary.
+                            return vec![start];
                         }
                         // A step starts: ordered sends whose first possible mode here is `steer` or
                         // `turn_system` are delivered, and expired ones end, in queue order,
@@ -2371,15 +2379,7 @@ where
                         batch.extend(placed_copies(operations, &run_id));
                         batch.extend(delivered);
                         step_guard = tool_open_guard(seams).at_step_start();
-                        let (started_at_ms, account_ref) = client_fallback::started(&step_clock);
-                        batch.push(Record::StepStart(StepStart {
-                            run_id: run_id.clone(),
-                            step_id,
-                            // Minted by the entry-facts writer once the batch's seqs are known.
-                            mid: None,
-                            started_at_ms,
-                            account_ref,
-                        }));
+                        batch.push(start);
                         batch
                     },
                     false,
