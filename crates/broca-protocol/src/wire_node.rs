@@ -213,10 +213,28 @@ impl<'a> Node<'a> {
                 put(out, b"]");
             }
             Node::Object(members) => {
-                let mut sorted: Vec<&(Cow<'a, str>, Node<'a>)> = members.iter().collect();
+                // Request objects usually have only a few fields. Sort references on the
+                // stack for those objects, without moving the members or allocating scratch.
+                const INLINE_MEMBERS: usize = 8;
+                let mut inline;
+                let mut heap;
+                let sorted: &mut [_] = match members.as_slice() {
+                    [] => &mut [],
+                    [first, ..] if members.len() <= INLINE_MEMBERS => {
+                        inline = [first; INLINE_MEMBERS];
+                        for (slot, member) in inline.iter_mut().zip(members) {
+                            *slot = member;
+                        }
+                        &mut inline[..members.len()]
+                    }
+                    _ => {
+                        heap = members.iter().collect::<Vec<_>>();
+                        &mut heap
+                    }
+                };
                 sorted.sort_unstable_by(|left, right| left.0.cmp(&right.0));
                 put(out, b"{");
-                for (index, (key, value)) in sorted.into_iter().enumerate() {
+                for (index, (key, value)) in sorted.iter().enumerate() {
                     if index > 0 {
                         put(out, b",");
                     }
@@ -281,6 +299,83 @@ impl From<Value> for Node<'_> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    // Keep the original Vec sort as a byte oracle for both object paths, including nested
+    // objects. Leaf nodes have no member references to sort.
+    fn write_with_vec_sort(node: &Node<'_>, out: &mut Vec<u8>) {
+        use crate::canonical::put;
+
+        match node {
+            Node::Array(items) => {
+                put(out, b"[");
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        put(out, b",");
+                    }
+                    write_with_vec_sort(item, out);
+                }
+                put(out, b"]");
+            }
+            Node::Object(members) => {
+                let mut sorted: Vec<_> = members.iter().collect();
+                sorted.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+                put(out, b"{");
+                for (index, (key, value)) in sorted.into_iter().enumerate() {
+                    if index > 0 {
+                        put(out, b",");
+                    }
+                    serde_json::to_writer(&mut *out, key.as_ref()).unwrap();
+                    put(out, b":");
+                    write_with_vec_sort(value, out);
+                }
+                put(out, b"}");
+            }
+            Node::Value(_) | Node::Str(_) | Node::Json(_) => node.write_canonical(out),
+        }
+    }
+
+    #[test]
+    fn canonical_objects_match_vec_sort_bytes_and_length() {
+        let keys = [
+            "\n", r"\n", "\"", r#"\""#, "é", "e\u{301}", "a", "A", "a ", " a", "a\t", r"a\t", "",
+            "0", "00", "aa", "🦀", "\u{0}", r"\u0000", "\\",
+        ];
+        for size in 0..=keys.len() {
+            // Rotations in both directions vary insertion order while keeping the values
+            // tied to their keys. The zero-member case has one rotation.
+            for shift in 0..size.max(1) {
+                for reverse in [false, true] {
+                    let node = Node::Object(
+                        (0..size)
+                            .map(|offset| {
+                                let index = if reverse {
+                                    (shift + size - offset) % size
+                                } else {
+                                    (shift + offset) % size
+                                };
+                                let value = Node::Array(vec![
+                                    Node::value(json!(index)),
+                                    Node::object([
+                                        ("z", Node::str(keys[index])),
+                                        ("a", Node::Object(vec![])),
+                                    ]),
+                                ]);
+                                (Cow::Borrowed(keys[index]), value)
+                            })
+                            .collect(),
+                    );
+                    let mut expected = Vec::new();
+                    write_with_vec_sort(&node, &mut expected);
+                    assert_eq!(
+                        node.canonical_bytes(),
+                        expected,
+                        "size={size}, shift={shift}, reverse={reverse}"
+                    );
+                    assert_eq!(node.canonical_len(), expected.len());
+                }
+            }
+        }
+    }
 
     /// Every node shape writes the bytes `canonical_json_bytes` writes for the same value,
     /// including keys that sort differently from their insertion order, escapes, numbers of
