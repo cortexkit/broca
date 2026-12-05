@@ -42,6 +42,12 @@ pub enum CallError {
     Unavailable,
 }
 
+pub enum RideReply {
+    View(ReceivedView),
+    NoView,
+    Unanswered,
+}
+
 /// Transport identity is supplied by the session-bound adapter, never in bodies.
 #[async_trait]
 pub trait Plane: Send + Sync {
@@ -668,13 +674,13 @@ impl Runtime {
     }
 
     /// A ride cannot overtake either an in-flight notice or changes accumulated
-    /// while it was unanswered. Unknown and late ride answers mean `nothing`.
+    /// while it was unanswered. Only a reply that arrives by the deadline can supply a view.
     pub async fn ride(
         &self,
         plane: &dyn Plane,
         setup_request: &SetupRequest,
         request: &RideRequest,
-    ) -> Option<ReceivedView> {
+    ) -> RideReply {
         let mut lane = self.lane.lock().await;
         self.flush_locked(
             &mut lane,
@@ -698,14 +704,14 @@ impl Runtime {
                 .retain(|cause| *cause != RideCause::MediaOverLimit);
             request.media_over = None;
             if request.causes.is_empty() {
-                return None;
+                return RideReply::NoView;
             }
         }
         request.conditions = lane.conditions(&request.conditions);
         request.conditions.system_tokens = None;
         request.conditions.tools_tokens = None;
         request.conditions.notes_tokens = None;
-        let answer: Result<RawRideAnswer, _> = call(
+        let answer = call_raw(
             plane,
             "compaction.ride",
             &request,
@@ -713,30 +719,34 @@ impl Runtime {
         )
         .await;
         match answer {
-            Ok(RawRideAnswer {
-                answer,
-                view: Some(view),
-            }) if answer == "view" => match ReceivedView::parse(&view) {
-                Ok(received) => Some(received),
-                Err(_) => {
-                    plane.view_refused(&view, "invalid_params");
-                    None
+            Ok(raw) => match serde_json::from_str::<RawRideAnswer>(raw.get()) {
+                Ok(RawRideAnswer {
+                    answer,
+                    view: Some(view),
+                }) if answer == "view" => match ReceivedView::parse(&view) {
+                    Ok(received) => RideReply::View(received),
+                    Err(_) => {
+                        plane.view_refused(&view, "invalid_params");
+                        RideReply::NoView
+                    }
+                },
+                Ok(RawRideAnswer { answer, .. }) if answer == "nothing" => RideReply::NoView,
+                Ok(_) => {
+                    tracing::warn!(
+                        method = "compaction.ride",
+                        "compaction provider returned an unknown or malformed ride answer"
+                    );
+                    RideReply::NoView
                 }
+                Err(_) => RideReply::NoView,
             },
             Err(CallError::Refused(ref refusal)) if refusal.code == "unknown_session" => {
                 lane.ready = false;
                 lane.setup_due = true;
-                None
+                RideReply::NoView
             }
-            Ok(RawRideAnswer { answer, .. }) if answer == "nothing" => None,
-            Ok(_) => {
-                tracing::warn!(
-                    method = "compaction.ride",
-                    "compaction provider returned an unknown or malformed ride answer"
-                );
-                None
-            }
-            Err(_) => None,
+            Err(CallError::Refused(_)) => RideReply::NoView,
+            Err(CallError::Unavailable) => RideReply::Unanswered,
         }
     }
 }
@@ -823,6 +833,16 @@ async fn call<Q: Serialize, A: DeserializeOwned>(
     request: &Q,
     deadline: Duration,
 ) -> Result<A, CallError> {
+    let value = call_raw(plane, method, request, deadline).await?;
+    serde_json::from_str(value.get()).map_err(|_| CallError::Unavailable)
+}
+
+async fn call_raw<Q: Serialize>(
+    plane: &dyn Plane,
+    method: &str,
+    request: &Q,
+    deadline: Duration,
+) -> Result<Box<RawValue>, CallError> {
     let params = serde_json::to_value(request).map_err(|_| CallError::Unavailable)?;
     let until = tokio::time::Instant::now() + deadline;
     let value = tokio::time::timeout_at(until, plane.call(method, params))
@@ -831,7 +851,7 @@ async fn call<Q: Serialize, A: DeserializeOwned>(
     if tokio::time::Instant::now() >= until {
         return Err(CallError::Unavailable);
     }
-    serde_json::from_str(value.get()).map_err(|_| CallError::Unavailable)
+    Ok(value)
 }
 
 /// The ride causes broca can detect. `cache_expired` is listed only when the session's requests

@@ -2485,7 +2485,9 @@ where
                 &mut kept_prompt,
                 &rendered,
                 entering.as_ref().map(|entering| &*entering.accepted_under),
-                entering.as_ref().and_then(|entering| entering.overflow),
+                entering
+                    .as_ref()
+                    .and_then(|entering| entering.overflow.as_deref()),
                 &mut media_step,
                 durable_media_step == Some(step_id) || account_limit_replay.is_some(),
             )
@@ -2498,6 +2500,10 @@ where
                 }
                 crate::compaction::Send::Unavailable(message) => {
                     return compaction_unavailable(writer, seams, admission, &message).await;
+                }
+                crate::compaction::Send::OverflowRideUnanswered => {
+                    return close_out::overflow_ride_unanswered(writer, admission, seams, entering)
+                        .await;
                 }
                 crate::compaction::Send::Ceiling(detail) => {
                     // Written with the run's end, which is durable.
@@ -2841,8 +2847,8 @@ where
                 }
                 // Only the provider establishes a token-window refusal, which asks for a
                 // smaller view: the step is entered again, rides `over_limit` with the
-                // provider's own count, and is sent once more on the view it gets. A second
-                // refusal of the same step ends the run at the context ceiling, with the
+                // provider's own count. Silence ends the run with the original error; otherwise
+                // the step is sent once more. A second refusal ends at the context ceiling with the
                 // provider's numbers. Without a compaction provider the refusal ends the run as
                 // any error does.
                 let round_step = route.client.is_some() && route.fallback_target().is_some();
@@ -2852,7 +2858,6 @@ where
                     use broca_core::compaction::view::{
                         reported_limit_tokens, reported_prompt_tokens,
                     };
-                    let request_tokens = reported_prompt_tokens(&error.message);
                     if round_step
                         || entering
                             .as_ref()
@@ -2873,15 +2878,14 @@ where
                             retries,
                             first_attempt,
                             accepted_under,
-                            overflow: (!round_step).then_some(
-                                broca_core::compaction_v2::request::Overflow { request_tokens },
-                            ),
+                            overflow: (!round_step).then_some(error),
                             media: media_step,
                             release_baseline: step_guard.release_baseline(),
                         });
                         round_overflowed = round_step;
                         continue;
                     }
+                    let request_tokens = reported_prompt_tokens(&error.message);
                     let window = reported_limit_tokens(&error.message).or(admission.context_limit);
                     let detail = window
                         .zip(request_tokens)
@@ -3154,21 +3158,16 @@ where
                         | None => {}
                     }
                 }
-                let now = (seams.now_ms)();
-                let mut record = run_end(writer, &admission.run_id, RunFinishReason::Error, now);
-                if let Record::RunEnd(end) = &mut record {
-                    let error = crate::compaction::media::terminal_error_json(
-                        error.as_ref(),
-                        terminal_media.as_ref(),
-                        &terminal_provider,
-                    )
-                    .map_err(|e| LoopError::Parts(e.to_string()))?;
-                    end.error = Some(error.into());
-                    // The failed step wrote no end of its own, so its retries count here.
-                    end.retries_used = end.retries_used.saturating_add(retries);
-                }
-                append_end(writer, &admission.run_id, vec![record]).await?;
-                return Ok(finished(writer, RunFinishReason::Error));
+                return close_out::finish_step_error(
+                    writer,
+                    &admission.run_id,
+                    (seams.now_ms)(),
+                    &error,
+                    terminal_media.as_ref(),
+                    &terminal_provider,
+                    retries,
+                )
+                .await;
             }
         };
         // The post-assistant hooks edit the answer's text before anything decides on it, so

@@ -211,14 +211,16 @@ impl Compactor {
         runtime.observe(&entries);
         assert!(runtime.setup(&plane, &setup).await);
         restarted.drop_at_next_ride(ordinal);
-        let answer = runtime
+        let runtime::RideReply::View(answer) = runtime
             .ride(
                 &plane,
                 &setup,
                 &ride::RideRequest::new(vec![ride::RideCause::ModelChange], 1_000, conditions),
             )
             .await
-            .unwrap();
+        else {
+            panic!("the restarted provider did not return a view");
+        };
         assert_eq!(
             restarted.methods.lock().unwrap().as_slice(),
             ["compaction.setup", "compaction.ride"],

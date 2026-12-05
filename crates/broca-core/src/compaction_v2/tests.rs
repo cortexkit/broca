@@ -615,14 +615,14 @@ async fn media_setup_notice_and_rides_follow_the_contract_samples() {
         &Deliveries::new(),
         true,
     ));
-    assert!(runtime
-        .ride(&capable, &setup_request, &changed)
-        .await
-        .is_none());
-    assert!(runtime
-        .ride(&capable, &setup_request, &exceeded)
-        .await
-        .is_none());
+    assert!(matches!(
+        runtime.ride(&capable, &setup_request, &changed).await,
+        runtime::RideReply::NoView
+    ));
+    assert!(matches!(
+        runtime.ride(&capable, &setup_request, &exceeded).await,
+        runtime::RideReply::NoView
+    ));
     let calls = capable.calls.lock().unwrap();
     assert_eq!(
         calls[0],
@@ -662,14 +662,16 @@ async fn undeclared_media_keeps_setup_bytes_and_sends_no_media_ride() {
         .push_back(json!({"answer":"ready"}));
     let runtime = runtime::Runtime::default();
     assert!(runtime.setup(&plane, &setup).await);
-    assert!(runtime
-        .ride(
-            &plane,
-            &setup,
-            &RideRequest::new(vec![RideCause::MediaOverLimit], 1500, conditions())
-        )
-        .await
-        .is_none());
+    assert!(matches!(
+        runtime
+            .ride(
+                &plane,
+                &setup,
+                &RideRequest::new(vec![RideCause::MediaOverLimit], 1500, conditions())
+            )
+            .await,
+        runtime::RideReply::NoView
+    ));
     let calls = plane.calls.lock().unwrap();
     assert_eq!(calls.len(), 1);
     assert_eq!(

@@ -357,6 +357,8 @@ pub enum Send {
     /// ends at the context ceiling without sending it. Carries the protocol's
     /// `ContextCeilingDetail`, as `run.status` reports it.
     Ceiling(serde_json::Value),
+    /// Compaction did not answer the ride after a model length refusal.
+    OverflowRideUnanswered,
 }
 
 /// The error a run ends with when its compaction provider can't serve it: permanent, with code
@@ -1338,7 +1340,7 @@ pub(crate) async fn prepare<W: Writer, P: broca_core::provider::Provider, T>(
     kept: &mut prompt::KeptPrompt,
     rendered: &v2::render::RenderCache,
     moved_from: Option<&Admission>,
-    overflow: Option<v2::request::Overflow>,
+    overflow: Option<&broca_protocol::ProviderError>,
     media_step: &mut media::Step,
     media_replay: bool,
 ) -> Result<Send, LoopError> {
@@ -1430,7 +1432,11 @@ pub(crate) async fn prepare<W: Writer, P: broca_core::provider::Provider, T>(
             now,
             next_mid: NEXT_MID,
             render: Some(rendered),
-            overflow,
+            overflow: overflow.map(|error| v2::request::Overflow {
+                request_tokens: broca_core::compaction::view::reported_prompt_tokens(
+                    &error.message,
+                ),
+            }),
             media_over: media_step.pending.as_deref(),
             // Routing may still choose a scheduled fallback after plan notes are projected.
             // Don't use source geometry for a request that may be sent to a different model.
@@ -1478,6 +1484,7 @@ pub(crate) async fn prepare<W: Writer, P: broca_core::provider::Provider, T>(
         v2::request::Prepared::CompactionUnavailable => Ok(Send::Unavailable(
             "compaction provider Setup is unavailable".into(),
         )),
+        v2::request::Prepared::OverflowRideUnanswered => Ok(Send::OverflowRideUnanswered),
         v2::request::Prepared::ContextCeiling {
             request_tokens,
             usable_window,

@@ -12,7 +12,7 @@ use cortexkit_role_compaction::{
 use super::{
     conditions::{self, SendContext},
     render,
-    runtime::{Plane, Runtime, CALL_DEADLINE, COLD_RIDE_DEADLINE},
+    runtime::{Plane, RideReply, Runtime, CALL_DEADLINE, COLD_RIDE_DEADLINE},
     state::{Boundary, Journal, State},
     views,
 };
@@ -84,6 +84,7 @@ pub enum Prepared {
         media_ride: Option<MediaRide>,
     },
     CompactionUnavailable,
+    OverflowRideUnanswered,
     ContextCeiling {
         request_tokens: u64,
         usable_window: u64,
@@ -273,7 +274,7 @@ pub async fn prepare_reading_back(
     let usable = conditions::usable_window(at.conditions);
     let mut rode_over_limit = causes.contains(&RideCause::OverLimit);
     if !causes.is_empty() {
-        let applied = ride(
+        let outcome = ride(
             state,
             runtime,
             journal,
@@ -283,6 +284,11 @@ pub async fn prepare_reading_back(
             (causes, ride_tokens, media_over.as_deref()),
         )
         .await?;
+        // A request already refused for length must not be sent again on silence.
+        if at.overflow.is_some() && outcome == RideOutcome::Unanswered {
+            return Ok(Prepared::OverflowRideUnanswered);
+        }
+        let applied = outcome == RideOutcome::Applied;
         media_ride = media_over.map(|checked| MediaRide { checked, applied });
         view = state.lock().await.shared_view_for_step(at.step);
         (prompt, releasable) =
@@ -339,6 +345,13 @@ pub async fn prepare_reading_back(
     })
 }
 
+#[derive(PartialEq, Eq)]
+enum RideOutcome {
+    Applied,
+    NoView,
+    Unanswered,
+}
+
 async fn ride(
     state: &tokio::sync::Mutex<State>,
     runtime: &Runtime,
@@ -347,7 +360,7 @@ async fn ride(
     setup: &mut cortexkit_role_compaction::setup::SetupRequest,
     at: &At<'_>,
     opportunity: (Vec<RideCause>, Option<u64>, Option<&[MediaOver]>),
-) -> Result<bool, String> {
+) -> Result<RideOutcome, String> {
     let (causes, tokens, media_over) = opportunity;
     let deadline = if causes.contains(&RideCause::CacheExpired) {
         COLD_RIDE_DEADLINE
@@ -362,8 +375,10 @@ async fn ride(
     request.media_over = media_over
         .filter(|over| !over.is_empty())
         .map(<[MediaOver]>::to_vec);
-    let Some(received) = runtime.ride(plane, setup, &request).await else {
-        return Ok(false);
+    let received = match runtime.ride(plane, setup, &request).await {
+        RideReply::View(received) => received,
+        RideReply::NoView => return Ok(RideOutcome::NoView),
+        RideReply::Unanswered => return Ok(RideOutcome::Unanswered),
     };
     let version = received.view().version;
     let identity = received.view().applied();
@@ -393,10 +408,10 @@ async fn ride(
         Err(refusal) => {
             journal.view_refused(&publication, &super::diagnostics::refusal_code(&refusal));
             runtime.event(Event::ViewRefused { version, refusal });
-            return Ok(false);
+            return Ok(RideOutcome::NoView);
         }
     }
-    Ok(true)
+    Ok(RideOutcome::Applied)
 }
 
 /// Apply the view a ride answered with at this step's boundary.

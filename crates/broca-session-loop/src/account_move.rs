@@ -27,7 +27,7 @@
 //! the auth pause; a typed in-memory outcome tells the run loop when that pause may ask again.
 
 use broca_core::account_limit_pause::FailedAccountLimitAttempt;
-use broca_protocol::error::AccountContinueAnswer;
+use broca_protocol::error::{AccountContinueAnswer, ProviderError};
 use broca_session_store::record::{AuthRefrozen, ConfigRefrozen, Record};
 use serde_json::Value;
 
@@ -184,10 +184,8 @@ pub(crate) struct Reentry {
     /// accepted was sent under it, so the compaction provider compares the new account with
     /// its account.
     pub accepted_under: Box<Admission>,
-    /// Set when the provider refused the step's request as too long: the request is prepared
-    /// again after an `over_limit` ride, and a second such refusal ends the run at the context
-    /// ceiling.
-    pub overflow: Option<broca_core::compaction_v2::request::Overflow>,
+    /// The model's original length refusal, kept in case the `over_limit` ride goes unanswered.
+    pub overflow: Option<Box<ProviderError>>,
     /// Media rides and the one resend are independent of account and context-limit reentry.
     pub media: crate::compaction::media::Step,
     /// The held-release steer baseline the step's start took, which the step keeps when it is

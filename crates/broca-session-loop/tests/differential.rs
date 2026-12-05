@@ -1878,6 +1878,8 @@ enum Ride {
     CutAndTrim(u64, u64),
     /// No view: the ride is answered `nothing`, as an empty script answers every ride.
     Nothing,
+    /// The caller's ride deadline elapses without any answer.
+    Silent,
 }
 
 /// A compaction provider that answers from a script and records every call, so both loops must
@@ -2153,11 +2155,18 @@ impl broca_core::CompactionPlane for CompactionSpy {
                     .expect("an answer serializes"),
             );
         }
+        // Release the script lock before waiting on a silent ride.
+        let ride = if method == "compaction.ride" {
+            self.rides.lock().unwrap().pop_front()
+        } else {
+            None
+        };
         let answer = match method {
             "compaction.setup" => json!({"answer": "ready"}),
             "compaction.notice" => json!({"answer": "received"}),
-            "compaction.ride" => match self.rides.lock().unwrap().pop_front() {
+            "compaction.ride" => match ride {
                 None | Some(Ride::Nothing) => json!({"answer": "nothing"}),
+                Some(Ride::Silent) => return std::future::pending().await,
                 Some(ride) => {
                     use cortexkit_role_compaction::view::{Edit, EditOp, View};
                     let mid = |ordinal: u64| self.mids.lock().unwrap()[&ordinal].clone();
@@ -2188,7 +2197,7 @@ impl broca_core::CompactionPlane for CompactionSpy {
                         Ride::CutAndTrim(cut, tool) => {
                             vec![EditOp::Cut { through: mid(cut) }, trim(tool)]
                         }
-                        Ride::Nothing => unreachable!("answered above"),
+                        Ride::Nothing | Ride::Silent => unreachable!("handled above"),
                     };
                     let view = View::seal(
                         version,
@@ -12709,6 +12718,9 @@ async fn a_converted_sessions_reading_names_the_view_today_rendered_it_under() {
 
 #[path = "differential/media_limits.rs"]
 mod media_limits;
+
+#[path = "differential/overflow_ride.rs"]
+mod overflow_ride;
 
 #[path = "differential/client_fallback.rs"]
 mod client_fallback;

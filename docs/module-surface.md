@@ -3102,8 +3102,10 @@ Application occurs only at a step boundary and is recorded separately, including
 used for that same request. Notices, applied-view reads and `generated_under` name the applied
 view. Notices are serialized, coalesced in memory, and flushed completely before every ride;
 they create neither records nor bus outbox work. broca does not use a length estimate to stop a
-request: a provider's context-length refusal asks for a fold (a ride with cause `over_limit`)
-and resends once, and a second refusal ends the run `context_ceiling`.
+request: a provider's context-length refusal asks for a fold (a ride with cause `over_limit`).
+If the ride goes unanswered, the run ends `error` with `provider_code: context_overflow` and
+the original provider message, including any counts it reported. Otherwise broca resends once,
+and a second refusal ends the run `context_ceiling`.
 
 ### Negotiated media limits
 

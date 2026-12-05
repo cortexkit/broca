@@ -69,6 +69,49 @@ pub(super) fn run_end<W: Writer>(
     })
 }
 
+pub(super) async fn overflow_ride_unanswered<W: Writer, P, T>(
+    writer: &mut W,
+    admission: &Admission,
+    seams: &Seams<'_, P, T>,
+    entering: Option<crate::account_move::Reentry>,
+) -> Result<Finished, LoopError> {
+    let entry = entering.expect("an overflow ride reenters the refused step");
+    let mut error = entry.overflow.expect("the model's original length refusal");
+    error.provider_code =
+        Some(cortexkit_role_llm_runner::errors::provider_codes::CONTEXT_OVERFLOW.into());
+    finish_step_error(
+        writer,
+        &admission.run_id,
+        (seams.now_ms)(),
+        &error,
+        None,
+        &admission.model.provider_module_id,
+        entry.retries,
+    )
+    .await
+}
+
+pub(super) async fn finish_step_error<W: Writer>(
+    writer: &mut W,
+    run_id: &str,
+    now: u64,
+    error: &ProviderError,
+    media: Option<&broca_protocol::media_limits::MediaRefusal>,
+    provider: &str,
+    retries: u32,
+) -> Result<Finished, LoopError> {
+    let mut record = run_end(writer, run_id, RunFinishReason::Error, now);
+    if let Record::RunEnd(end) = &mut record {
+        let error = crate::compaction::media::terminal_error_json(error, media, provider)
+            .map_err(|error| LoopError::Parts(error.to_string()))?;
+        end.error = Some(error.into());
+        // The failed step wrote no end of its own, so its retries count here.
+        end.retries_used = end.retries_used.saturating_add(retries);
+    }
+    append_end(writer, run_id, vec![record]).await?;
+    Ok(finished(writer, RunFinishReason::Error))
+}
+
 /// How the run ended, as its end record states it.
 pub(super) fn finished<W: Writer>(writer: &W, reason: RunFinishReason) -> Finished {
     let run = run_state(writer);
