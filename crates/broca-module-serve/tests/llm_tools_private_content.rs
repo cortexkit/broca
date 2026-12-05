@@ -1067,14 +1067,24 @@ async fn unreachable_cerebellum_counts_as_marked_and_asks_again_on_every_call() 
         return;
     };
     let route = rig.open("run", false).await;
-    let error = refused_without_writes(&rig, &route, "unlisted").await;
+    // Before the stub cerebellum serves its providers, a call is refused the same way without
+    // asking it. Keep calling until one has really asked, so the count below means something.
+    let error = broca_test_support::wait_until("a call that asked cerebellum", || async {
+        let error = refused_without_writes(&rig, &route, "unlisted").await;
+        if rig.cerebellum_queries() == 0 {
+            return Err(format!("cerebellum was not asked yet: {error}"));
+        }
+        Ok(error)
+    })
+    .await;
     assert_eq!(error["code"], "not_started");
     assert_eq!(error["detail"]["consent"], "private_content_unreachable");
+    let asked = rig.cerebellum_queries();
     let error = refused_without_writes(&rig, &route, "unlisted-again").await;
     assert_eq!(error["detail"]["consent"], "private_content_unreachable");
     assert_eq!(
         rig.cerebellum_queries(),
-        2,
+        asked + 1,
         "a failed answer is never cached, so the next call asks again"
     );
     assert_eq!(rig.calls(), 0, "no provider may be called");
