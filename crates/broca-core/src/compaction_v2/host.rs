@@ -41,7 +41,7 @@ impl<'a> Frozen<'a> {
     }
 }
 
-pub fn context_of(config: &Frozen<'_>, manifest: Option<&PlanManifest>) -> SendContext {
+fn model_ref(config: &Frozen<'_>) -> ModelRef {
     let mut model = ModelRef::new(&config.model.provider_module_id, &config.model.model_id);
     model.variant = config.variant.map(str::to_owned);
     model.service_tier = Some(
@@ -53,6 +53,11 @@ pub fn context_of(config: &Frozen<'_>, manifest: Option<&PlanManifest>) -> SendC
             )
             .to_owned(),
     );
+    model
+}
+
+pub fn context_of(config: &Frozen<'_>, manifest: Option<&PlanManifest>) -> SendContext {
+    let model = model_ref(config);
     let surface = serde_json::to_string(&serde_json::json!({
         "tools": config.tools,
         "system": manifest.map(|manifest| manifest.system_text.as_str()),
@@ -150,9 +155,8 @@ pub fn conditions_of(
     let window = config
         .context_limit
         .ok_or("compaction requires a frozen context_limit")?;
-    // What the model may still write. A run that froze no `max_output_tokens` of its own (the
-    // ChatGPT route never sends one, since that backend refuses the field) still writes up to
-    // the model's output cap, which the frozen render config holds.
+    // A run without a frozen `max_output_tokens` still reserves the model's output cap from
+    // the frozen render config.
     let reserve = config
         .max_output_tokens
         .or_else(|| {
@@ -168,7 +172,7 @@ pub fn conditions_of(
         );
     }
     let mut conditions = conditions::conditions_with_fact(
-        context_of(config, None).model,
+        model_ref(config),
         window,
         reserve,
         chained,
@@ -253,4 +257,62 @@ fn decoded(
     let reference = crate::media_validation::validate_media(&bytes, &image.media_type)
         .map_err(|reason| format!("compaction image refused: {reason:?}"))?;
     Ok((reference, bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use broca_protocol::request::{ModelHandle, ServiceTier, Tool};
+    use serde_json::json;
+
+    #[test]
+    fn conditions_serialize_like_the_send_context_model_path() {
+        let model = ModelHandle::new("chatgpt", "gpt-6.2");
+        let render = json!({"service_tier": "ultrafast", "max_output_tokens": 8192});
+        let tools = [Tool {
+            name: "read".into(),
+            description: "Read a file".into(),
+            input_schema: json!({"type": "object", "properties": {"path": {"type": "string"}}})
+                .into(),
+            module: None,
+            execution_mode: Default::default(),
+            reply: None,
+        }];
+
+        for (tools, variant, service_tier, expected_tier) in [
+            (
+                tools.as_slice(),
+                Some("high"),
+                Some(ServiceTier::Priority),
+                "priority",
+            ),
+            (&[][..], None, None, "ultrafast"),
+        ] {
+            let config = Frozen {
+                model: &model,
+                variant,
+                service_tier,
+                frozen_render_config: &render,
+                tools,
+                global_system: None,
+                auth_selection: None,
+                context_limit: Some(200_000),
+                max_output_tokens: None,
+            };
+            let legacy_model = context_of(&config, None).model;
+            assert_eq!(legacy_model.provider, "chatgpt");
+            assert_eq!(legacy_model.model, "gpt-6.2");
+            assert_eq!(legacy_model.variant.as_deref(), variant);
+            assert_eq!(legacy_model.service_tier.as_deref(), Some(expected_tier));
+
+            let expected =
+                conditions::conditions_with_fact(legacy_model, 200_000, 8192, false, None);
+            let actual = conditions_of(&config, &[], false, None, None, &|_| None, None).unwrap();
+            assert_eq!(
+                serde_json::to_vec(&actual).unwrap(),
+                serde_json::to_vec(&expected).unwrap(),
+                "variant {variant:?}, tier {service_tier:?}"
+            );
+        }
+    }
 }
