@@ -253,10 +253,12 @@ impl Driver {
         }
         let backend = LocalBackend::for_state_root(class.store_root(&self.root), &self.root);
         let addr = SessionAddr(broca_core::session_addr(session));
-        let (_, current) = backend
+        let (stored, current) = backend
             .read_stored_head(&addr)
             .map_err(|e| unavailable(format!("{e:?}")))?
             .ok_or_else(|| unavailable("store head missing"))?;
+        #[cfg(test)]
+        tests::remove_head_after_read();
         let freeze: Option<broca_records::move_fence::Freeze> =
             broca_records::move_fence::read_json(
                 &self
@@ -271,11 +273,6 @@ impl Driver {
             .and_then(|freeze| freeze.store_head_version)
             .unwrap_or(current);
         if freeze.is_none() {
-            let stored = backend
-                .read_stored_head(&addr)
-                .map_err(|e| unavailable(format!("{e:?}")))?
-                .unwrap()
-                .0;
             let (head, _) = broca_session_store::head::open(&stored, runtime.deployment())
                 .map_err(|e| unavailable(format!("{e:?}")))?;
             if matches!(
@@ -292,7 +289,9 @@ impl Driver {
                     let bytes = backend
                         .read_head_version(&addr, kept)
                         .map_err(|e| unavailable(format!("{e:?}")))?
-                        .unwrap();
+                        .ok_or_else(|| {
+                            unavailable(format!("kept store head version {kept} missing"))
+                        })?;
                     let (head, _) = broca_session_store::head::open(&bytes, runtime.deployment())
                         .map_err(|e| unavailable(format!("{e:?}")))?;
                     if matches!(
@@ -547,3 +546,6 @@ async fn exported_next_seq(
         .map_err(|e| unavailable(format!("{e:?}")))?;
     Ok(view.next_seq())
 }
+
+#[cfg(test)]
+mod tests;
