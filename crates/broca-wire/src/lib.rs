@@ -11,6 +11,8 @@ pub mod memory_report;
 pub use memory_report::*;
 pub mod plan_view;
 pub mod request_dump;
+mod result_frame;
+pub use result_frame::*;
 pub mod role;
 pub mod session_delete;
 pub use role::*;
@@ -23,30 +25,11 @@ use broca_protocol::request::{GenerationConfig, StopCondition, Tool, ToolChoice}
 use broca_protocol::{BudgetConfig, DisplayEvent, FinishReason, ToolCallId, Usage};
 use serde::{Deserialize, Serialize};
 
-/// The complete encoded subc frame limit, including its fixed 21-byte header.
-pub const SUBC_MAX_FRAME_BYTES: u64 = 4_194_304;
-
-/// The subc frame header is always 21 bytes. Include it with the JSON body when checking the
-/// transport limit; otherwise a body can fit the limit before framing and exceed it afterward.
-/// This matches `subc_protocol::HEADER_LEN`, defined in `subc-protocol/src/lib.rs:417`.
-pub const SUBC_FRAME_HEADER_BYTES: u64 = 21;
-
 fn discard_legacy_lineage<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<String>, D::Error> {
     let _ = Option::<String>::deserialize(deserializer)?;
     Ok(None)
-}
-
-#[derive(Serialize)]
-struct ResultEnvelope<'a, T: Serialize> {
-    result: &'a T,
-}
-
-/// Count a unary JSON reply as the full encoded frame, including its result envelope and header.
-pub fn serialized_result_frame_bytes(result: &impl Serialize) -> u64 {
-    broca_protocol::serialized_json_bytes(&ResultEnvelope { result })
-        .saturating_add(SUBC_FRAME_HEADER_BYTES)
 }
 
 /// A route request: the method name plus its operation-specific params.

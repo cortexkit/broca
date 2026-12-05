@@ -88,10 +88,6 @@ fn cursor_bytes<T: Serialize>(name: &str, cursor: &Option<T>) -> u64 {
         .map_or(0, |value| name.len() as u64 + 4 + json_bytes(value))
 }
 
-/// Budget the completed wire reply, including attribution, tools, approval metadata and cursors.
-/// Ranges keep their oldest messages; tails keep their newest. Late entries share the same
-/// budget, not a second budget of their own. Keep at least one message and one late entry when
-/// present: atomic oversized items or the fixed metadata can still exceed the budget.
 pub(crate) fn reply_frame_limit_refusal(
     bytes: u64,
     subject: Option<ReplyTooLargeSubject>,
@@ -108,13 +104,18 @@ pub(crate) fn reply_frame_limit_refusal(
     })
 }
 
-pub(crate) fn cap_page_bytes(
+/// Budget the completed wire reply, including attribution, tools, approval metadata and cursors.
+/// Ranges keep their oldest messages; tails keep their newest. Late entries share the same
+/// budget, not a second budget of their own. Keep at least one message and one late entry when
+/// present: atomic oversized items or the fixed metadata can still exceed the budget.
+fn trim_and_count_page_body_bytes(
     page: &mut SessionReadResponse,
     cap: u64,
     tail: bool,
-    session: &str,
-) -> Result<(), ServeError> {
+) -> Option<u64> {
     let mut total = json_bytes(page);
+    // Keep the failure flag separately: subtracting trimmed items can hide the sentinel.
+    let recount = total == u64::MAX;
     let mut start = 0;
     let mut end = page.messages.len();
     while total >= cap && end - start > 1 {
@@ -145,7 +146,23 @@ pub(crate) fn cap_page_bytes(
             total = total.saturating_add(cursor_bytes("next_late_after", &page.next_late_after));
         }
     }
-    let frame_bytes = broca_wire::serialized_result_frame_bytes(page);
+    (!recount).then_some(total)
+}
+
+pub(crate) fn cap_page_bytes(
+    page: &mut SessionReadResponse,
+    cap: u64,
+    tail: bool,
+    session: &str,
+) -> Result<(), ServeError> {
+    let frame_bytes = if let Some(total) = trim_and_count_page_body_bytes(page, cap, tail) {
+        let frame_bytes = broca_wire::result_frame_bytes_from_body_bytes(total);
+        debug_assert_eq!(frame_bytes, broca_wire::serialized_result_frame_bytes(page));
+        frame_bytes
+    } else {
+        // A trimmed page can serialize even if an item removed from it could not.
+        broca_wire::serialized_result_frame_bytes(page)
+    };
     let subject = page
         .messages
         .first()

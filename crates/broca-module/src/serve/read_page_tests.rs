@@ -165,3 +165,105 @@ fn oversized_atomic_items_and_fixed_metadata_are_not_truncated() {
     cap_page_bytes(&mut capped, 1, false, "test-session").unwrap();
     assert_eq!(capped, original, "unpaged tools and metadata stay whole");
 }
+
+fn reply_bytes(page: &SessionReadResponse) -> Vec<u8> {
+    #[derive(Serialize)]
+    struct Reply<'a> {
+        result: &'a SessionReadResponse,
+    }
+    serde_json::to_vec(&Reply { result: page }).unwrap()
+}
+
+fn assert_frame_parity(
+    case: &str,
+    mut page: SessionReadResponse,
+    cap: u64,
+    tail: bool,
+    expected: &SessionReadResponse,
+) -> Result<(), ServeError> {
+    let mut counted = page.clone();
+    let body_bytes = trim_and_count_page_body_bytes(&mut counted, cap, tail).unwrap();
+    assert_eq!(
+        broca_wire::result_frame_bytes_from_body_bytes(body_bytes),
+        broca_wire::serialized_result_frame_bytes(&counted),
+        "tracked frame size for {case}"
+    );
+
+    let result = cap_page_bytes(&mut page, cap, tail, "test-session");
+    assert!(
+        reply_bytes(&page) == reply_bytes(expected),
+        "reply bytes for {case}"
+    );
+    result
+}
+
+#[test]
+fn tracked_page_frame_matches_serialized_reply_bytes() {
+    let mut original = page(vec![message(9, 128), message(10, 128)]);
+    original.next_from_ordinal = Some(100);
+    original.late_approvals = Some(vec![late("l:\"é", 128), late("l:10", 128)]);
+    original.next_late_after = Some("l:100".into());
+    let default = broca_wire::READ_DEFAULT_MAX_BYTES;
+    assert_frame_parity("untrimmed", original.clone(), default, false, &original).unwrap();
+
+    for (case, tail) in [("range", false), ("tail", true)] {
+        let mut expected = original.clone();
+        if tail {
+            expected.messages.remove(0);
+        } else {
+            expected.messages.truncate(1);
+            expected.next_from_ordinal = Some(10);
+        }
+        expected.late_approvals.as_mut().unwrap().truncate(1);
+        expected.next_late_after = Some("l:\"é".into());
+        let cap = serde_json::to_vec(&expected).unwrap().len() as u64 + 1;
+        assert_frame_parity(case, original.clone(), cap, tail, &expected).unwrap();
+    }
+
+    let empty = page(Vec::new());
+    assert_frame_parity("empty", empty.clone(), 1, true, &empty).unwrap();
+
+    let limit = broca_wire::SUBC_MAX_FRAME_BYTES;
+    let shell = page(vec![message(9, 0)]);
+    let room = (limit - broca_wire::serialized_result_frame_bytes(&shell)) as usize;
+    let exact = page(vec![message(9, room)]);
+    assert_eq!(broca_wire::serialized_result_frame_bytes(&exact), limit);
+    assert_frame_parity("frame equality", exact.clone(), default, false, &exact).unwrap();
+
+    let overflow = page(vec![message(9, room + 1)]);
+    assert_eq!(
+        broca_wire::serialized_result_frame_bytes(&overflow),
+        limit + 1
+    );
+    let error = assert_frame_parity(
+        "frame overflow",
+        overflow.clone(),
+        default,
+        false,
+        &overflow,
+    )
+    .unwrap_err();
+    let ServeError::ReplyTooLarge(detail) = error else {
+        panic!("expected a typed reply-too-large refusal, got {error:?}");
+    };
+    assert_eq!(
+        serde_json::to_value(detail).unwrap(),
+        serde_json::json!({
+            "bytes": limit + 1,
+            "limit": limit,
+            "subject": {"kind": "message", "session": "test-session", "ordinal": 9}
+        })
+    );
+
+    let mut metadata = empty;
+    metadata.incarnation = "x".repeat(limit as usize);
+    assert!(broca_wire::serialized_result_frame_bytes(&metadata) > limit);
+    assert_frame_parity(
+        "metadata overflow",
+        metadata.clone(),
+        default,
+        false,
+        &metadata,
+    )
+    .unwrap();
+}
