@@ -512,11 +512,15 @@ fn insert_attempt(
         return Ok(CollisionKind::Identical);
     }
     let json = serde_json::to_string(fact).map_err(storage)?;
-    tx.execute(
-        "INSERT OR IGNORE INTO export_facts (fact_id, run_id, segment_json) VALUES (?1, ?2, ?3)",
-        rusqlite::params![fact.fact_id, fact.run_id.0, json],
-    )
-    .map_err(storage)?;
+    let inserted = tx
+        .execute(
+            "INSERT OR IGNORE INTO export_facts (fact_id, run_id, segment_json) VALUES (?1, ?2, ?3)",
+            rusqlite::params![fact.fact_id, fact.run_id.0, json],
+        )
+        .map_err(storage)?;
+    if inserted == 1 {
+        return Ok(CollisionKind::Identical);
+    }
     let stored: String = tx
         .query_row(
             "SELECT segment_json FROM export_facts WHERE fact_id=?1",
@@ -1104,6 +1108,65 @@ pub(crate) mod tests {
                 fields: vec!["response_bytes".into()]
             }
         );
+    }
+
+    fn attempt_fact(store: &SqliteStore) -> broca_core::billing::attempt::AttemptFact {
+        let run = RunId("fresh-attempt".into());
+        let (frames, attempts) = records_with_attempts(&run.0);
+        broca_core::billing::attempt::compute_attempt_facts(
+            &frames,
+            &run,
+            &attempts,
+            store.source_instance_id(),
+            &ResolverRef(&resolver),
+        )
+        .attempts
+        .remove(0)
+    }
+
+    #[test]
+    fn a_fresh_attempt_insert_is_identical_and_stores_the_exact_json() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let fact = attempt_fact(&store);
+        let expected = serde_json::to_vec(&fact).unwrap();
+        let mut conn = store.conn.lock().unwrap();
+        let tx = conn.transaction().unwrap();
+        assert_eq!(
+            insert_attempt(&tx, &fact).unwrap(),
+            CollisionKind::Identical
+        );
+        tx.commit().unwrap();
+
+        let rows = export_fact_rows(&conn);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1, fact.fact_id);
+        assert_eq!(rows[0].3, expected);
+    }
+
+    #[test]
+    fn a_changed_attempt_replay_keeps_the_freshly_inserted_bytes() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let original = attempt_fact(&store);
+        let mut conn = store.conn.lock().unwrap();
+        let tx = conn.transaction().unwrap();
+        assert_eq!(
+            insert_attempt(&tx, &original).unwrap(),
+            CollisionKind::Identical
+        );
+        tx.commit().unwrap();
+        let original_rows = export_fact_rows(&conn);
+
+        let mut changed = original;
+        changed.response_bytes += 1;
+        let tx = conn.transaction().unwrap();
+        assert_eq!(
+            insert_attempt(&tx, &changed).unwrap(),
+            CollisionKind::ValueDisagreement {
+                fields: vec!["response_bytes".into()]
+            }
+        );
+        tx.commit().unwrap();
+        assert_eq!(export_fact_rows(&conn), original_rows);
     }
 
     fn records(run_id: &str, segments: usize) -> Vec<BillingRecord> {
