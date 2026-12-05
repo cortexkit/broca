@@ -2126,6 +2126,12 @@ pub struct CatalogCache {
     /// occurred and recovered", which is a different fact from "this has never occurred" and
     /// the one that decides whether to go looking at the producer's poll history.
     total_refusals: RwLock<u64>,
+    poll_warmup: RwLock<Option<PollWarmup>>,
+}
+
+struct PollWarmup {
+    until: Instant,
+    last_outcome: Option<String>,
 }
 
 impl CatalogCache {
@@ -2153,6 +2159,7 @@ impl CatalogCache {
             lkg_load_error,
             consecutive_refusals: RwLock::new((0, None)),
             total_refusals: RwLock::new(0),
+            poll_warmup: RwLock::new(None),
         }
     }
 
@@ -2166,6 +2173,7 @@ impl CatalogCache {
             lkg_load_error: None,
             consecutive_refusals: RwLock::new((0, None)),
             total_refusals: RwLock::new(0),
+            poll_warmup: RwLock::new(None),
         }
     }
 
@@ -2304,6 +2312,49 @@ impl CatalogCache {
             .read()
             .expect("catalog refusal lock poisoned")
             .clone()
+    }
+
+    /// Begin the health grace period when the background poller starts without a catalog.
+    pub fn start_poll_warmup(&self, until: Instant) {
+        *self
+            .poll_warmup
+            .write()
+            .expect("catalog warm-up lock poisoned") = Some(PollWarmup {
+            until,
+            last_outcome: None,
+        });
+    }
+
+    /// Describe a startup outcome, or end the health grace period on a real fault (`None`).
+    /// A later retry cannot restart the grace period.
+    pub fn update_poll_warmup(&self, outcome: Option<String>) {
+        let mut warmup = self
+            .poll_warmup
+            .write()
+            .expect("catalog warm-up lock poisoned");
+        if let Some(outcome) = outcome {
+            if let Some(warmup) = warmup.as_mut() {
+                warmup.last_outcome = Some(outcome);
+            }
+        } else {
+            *warmup = None;
+        }
+    }
+
+    /// An informational detail for a health probe that found no installed catalog.
+    pub fn poll_warmup_detail(&self, now: Instant) -> Option<String> {
+        let warmup = self
+            .poll_warmup
+            .read()
+            .expect("catalog warm-up lock poisoned");
+        let warmup = warmup.as_ref().filter(|warmup| now < warmup.until)?;
+        let outcome = warmup
+            .last_outcome
+            .as_deref()
+            .unwrap_or("no poll reply yet");
+        Some(format!(
+            "waiting for the model catalog's first release; last poll: {outcome}"
+        ))
     }
 
     fn refresh_inner(

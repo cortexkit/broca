@@ -365,6 +365,28 @@ fn health_status(details: &[String]) -> subc_protocol::session::HealthStatus {
     }
 }
 
+pub(crate) fn note_catalog_absence(
+    cache: &broca_catalog::CatalogCache,
+    error: &broca_catalog::CatalogUnavailable,
+    faults: &mut Vec<String>,
+) -> Option<String> {
+    let info = cache.poll_warmup_detail(tokio::time::Instant::now().into_std());
+    if info.is_none() {
+        faults.push(error.to_string());
+    }
+    info
+}
+
+pub(crate) fn health_status_and_detail(
+    mut faults: Vec<String>,
+    info: Option<String>,
+) -> (subc_protocol::session::HealthStatus, Option<String>) {
+    let status = health_status(&faults);
+    faults.extend(info);
+    let detail = (!faults.is_empty()).then(|| faults.join("; "));
+    (status, detail)
+}
+
 fn held_withdrawal_health_detail(withdrawals: &serde_json::Value) -> Option<String> {
     (withdrawals["failed"].as_u64().unwrap_or(0) > 0 || withdrawals.get("error").is_some())
         .then(|| "provider-held tool.withdraw failures need attention".into())
@@ -1768,10 +1790,14 @@ async fn handle_control_request(
                 }
                 _ => "disconnected",
             };
-            let catalog_health = catalog_cache.map(|cache| cache.health(now_ms));
-            if let Some(Err(error)) = &catalog_health {
-                details.push(error.to_string());
-            }
+            let mut catalog_info = None;
+            let catalog_health = catalog_cache.map(|cache| {
+                let health = cache.health(now_ms);
+                if let Err(error) = &health {
+                    catalog_info = note_catalog_absence(cache, error, &mut details);
+                }
+                health
+            });
             // Repeated refusals degrade, where ordinary staleness does not.
             //
             // A single missed poll is routine and the served LKG is a complete catalog, so
@@ -1843,8 +1869,7 @@ async fn handle_control_request(
             if bus_connector.is_some_and(NatsConnector::bus_unreachable) {
                 details.push("bus_unreachable".into());
             }
-            let status = health_status(&details);
-            let detail = (!details.is_empty()).then(|| details.join("; "));
+            let (status, detail) = health_status_and_detail(details, catalog_info);
             let (stale_epoch_drops, unmatched_terminal_drops) = broca_subc::FRAME_DROPS.counts();
             // EVERY FIGURE BELOW IS THIS PROCESS DESCRIBING ITSELF: in-memory counters and
             // gauges this same process wrote. That is what makes the probe cheap, and it bounds

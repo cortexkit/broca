@@ -14,6 +14,7 @@ use serde::Deserialize;
 pub const FUSIFORM_MODULE_ID: &str = "fusiform";
 pub const FUSIFORM_CATALOG_TOOL: &str = "catalog.get";
 pub const CATALOG_POLL_INTERVAL: Duration = Duration::from_secs(30 * 60);
+const CATALOG_WARMUP: Duration = Duration::from_secs(10 * 60);
 const MAX_CATALOG_PAGES: usize = 256;
 const MAX_CATALOG_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CATALOG_RESTARTS: usize = 2;
@@ -21,17 +22,23 @@ const MAX_CATALOG_RESTARTS: usize = 2;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PollError {
     Transport(String),
+    RouteProtocol(String),
     Protocol(String),
-    Refused(String),
+    Refused {
+        code: Option<String>,
+        reason: String,
+    },
     Cache(String),
 }
 
 impl std::fmt::Display for PollError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Transport(error) => write!(f, "fusiform transport: {error}"),
+            Self::Transport(error) | Self::RouteProtocol(error) => {
+                write!(f, "fusiform transport: {error}")
+            }
             Self::Protocol(error) => write!(f, "fusiform protocol: {error}"),
-            Self::Refused(error) => write!(f, "fusiform refused: {error}"),
+            Self::Refused { reason, .. } => write!(f, "fusiform refused: {reason}"),
             Self::Cache(error) => write!(f, "catalog cache: {error}"),
         }
     }
@@ -151,9 +158,9 @@ impl CatalogPoller {
         let result = self.poll_inner().await;
         if let Err(error) = &result {
             let code = match error {
-                PollError::Transport(_) => "catalog_transport",
+                PollError::Transport(_) | PollError::RouteProtocol(_) => "catalog_transport",
                 PollError::Protocol(_) => "catalog_protocol",
-                PollError::Refused(_) => "catalog_refused",
+                PollError::Refused { .. } => "catalog_refused",
                 PollError::Cache(_) => "catalog_cache_refused",
             };
             broca_module::diagnostics::CATALOG_REFUSALS.record(broca_module::diagnostics::Event {
@@ -242,9 +249,10 @@ impl CatalogPoller {
                             .map_err(|error| PollError::Protocol(error.to_string()))?
                             .len();
                         if bytes > max_bytes {
-                            return Err(PollError::Refused(
-                                "catalog.get byte limit exceeded".into(),
-                            ));
+                            return Err(PollError::Refused {
+                                code: None,
+                                reason: "catalog.get byte limit exceeded".into(),
+                            });
                         }
                         decode_tool_response(value)
                     }
@@ -266,9 +274,12 @@ impl CatalogPoller {
                     Ok(page) => page,
                     Err(ReadError::Changed(reason)) => {
                         if restart == MAX_CATALOG_RESTARTS {
-                            return Err(PollError::Refused(format!(
-                                "catalog.get snapshot restart limit exceeded: {reason}"
-                            )));
+                            return Err(PollError::Refused {
+                                code: None,
+                                reason: format!(
+                                    "catalog.get snapshot restart limit exceeded: {reason}"
+                                ),
+                            });
                         }
                         break;
                     }
@@ -321,7 +332,11 @@ impl CatalogPoller {
         // needless retry is one round trip.
         let response = loop {
             if *pages == max_pages {
-                return Err(PollError::Refused("catalog.get page limit exceeded".into()).into());
+                return Err(PollError::Refused {
+                    code: None,
+                    reason: "catalog.get page limit exceeded".into(),
+                }
+                .into());
             }
             *pages += 1;
             match self
@@ -333,11 +348,16 @@ impl CatalogPoller {
                 Err(error) => {
                     if let ConnError::Rejected(message) = &error {
                         *self.handle.lock().unwrap() = Some(handle.clone());
+                        // Keep restarting reads on legacy text-only stale-snapshot refusals.
                         let (code, reason) = message.split_once(" — ").unwrap_or(("", message));
                         if code == "catalog_changed" {
                             return Err(ReadError::Changed(reason.into()));
                         }
-                        return Err(PollError::Refused(format!("catalog.get: {message}")).into());
+                        return Err(PollError::Refused {
+                            code: (!message.code().is_empty()).then(|| message.code().to_owned()),
+                            reason: format!("catalog.get: {message}"),
+                        }
+                        .into());
                     }
                     self.handle.lock().unwrap().take();
                     if *transport_retried {
@@ -375,7 +395,10 @@ impl CatalogPoller {
 /// read; the bug it replaced was four lines of my own, shipped the same evening.
 fn counts_at_the_loop(error: &PollError) -> bool {
     match error {
-        PollError::Transport(_) | PollError::Protocol(_) | PollError::Refused(_) => true,
+        PollError::Transport(_)
+        | PollError::RouteProtocol(_)
+        | PollError::Protocol(_)
+        | PollError::Refused { .. } => true,
         PollError::Cache(_) => false,
     }
 }
@@ -405,6 +428,11 @@ fn next_poll_delay(consecutive_failures: u32) -> Duration {
 /// (see [`next_poll_delay`]). The first poll runs in the detached task, after startup has
 /// finished wiring the cache; no fusiform route is opened by this function itself.
 pub fn spawn_catalog_poll(poller: Arc<CatalogPoller>) -> tokio::task::JoinHandle<()> {
+    let warmup_until = poller.cache.snapshot().is_err().then(|| {
+        let until = tokio::time::Instant::now() + CATALOG_WARMUP;
+        poller.cache.start_poll_warmup(until.into_std());
+        until
+    });
     tokio::spawn(async move {
         // Make startup observably side-effect free toward fusiform. The first poll runs after
         // this first sleep; constructing the poller and spawning this loop never opens the route.
@@ -415,12 +443,26 @@ pub fn spawn_catalog_poll(poller: Arc<CatalogPoller>) -> tokio::task::JoinHandle
                 Ok(()) => consecutive_failures = 0,
                 Err(error) => {
                     consecutive_failures = consecutive_failures.saturating_add(1);
+                    let warming_up = warmup_until
+                        .is_some_and(|until| tokio::time::Instant::now() < until)
+                        && poller.cache.snapshot().is_err();
+                    let unavailable = warming_up
+                        && matches!(&error, PollError::Refused { code: Some(code), .. } if code == "unavailable");
+                    if warming_up {
+                        // A transport failure can be routine before Model Catalog starts, but it
+                        // still counts. Only the explicit warm-up refusal is exempt.
+                        let informational =
+                            unavailable || matches!(&error, PollError::Transport(_));
+                        poller
+                            .cache
+                            .update_poll_warmup(informational.then(|| error.to_string()));
+                    }
                     // Count it where the health probe can see it. A transport failure never
                     // reaches `cache.refresh`, so without this the probe would read ZERO
                     // refusals through a total refresh outage. Which
                     // failures count here, and why a Cache error must not, is the rule at
                     // `counts_at_the_loop`.
-                    if counts_at_the_loop(&error) {
+                    if !unavailable && counts_at_the_loop(&error) {
                         poller.cache.note_poll_failure(error.to_string());
                     }
                     tracing::warn!(
@@ -493,7 +535,11 @@ fn decode_tool_response(mut value: serde_json::Value) -> Result<CatalogPage, Rea
         if code == "catalog_changed" {
             return Err(ReadError::Changed(message.into()));
         }
-        return Err(PollError::Refused(format!("catalog.get {code}: {message}")).into());
+        return Err(PollError::Refused {
+            code: Some(code.into()),
+            reason: format!("catalog.get {code}: {message}"),
+        }
+        .into());
     }
     if is_error {
         return Err(PollError::Protocol("catalog.get returned an application error".into()).into());
@@ -555,7 +601,12 @@ fn merge_page(
 }
 
 fn conn_error(error: ConnError) -> PollError {
-    PollError::Transport(error.to_string())
+    // Distinguish a malformed route reply from startup unreachability without changing the
+    // transport diagnostic code or message.
+    match error {
+        ConnError::Protocol(_) => PollError::RouteProtocol(error.to_string()),
+        _ => PollError::Transport(error.to_string()),
+    }
 }
 
 #[cfg(test)]
@@ -565,6 +616,7 @@ mod tests {
     use std::collections::{BTreeMap, VecDeque};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
+    use subc_protocol::session::HealthStatus;
 
     #[derive(Default)]
     struct FakeRoute {
@@ -704,6 +756,158 @@ mod tests {
             "a failing poll must be retried within a minute, not after the refresh interval \
              ({polls} polls in 60s)"
         );
+    }
+
+    fn wrapped_refusal(code: &str) -> serde_json::Value {
+        tool_reply(
+            serde_json::json!({"code": code, "message": "try again later"}),
+            true,
+        )
+    }
+
+    fn start_test_poller(
+        route: Arc<FakeRoute>,
+        cache: &Arc<CatalogCache>,
+    ) -> tokio::task::JoinHandle<()> {
+        spawn_catalog_poll(Arc::new(CatalogPoller::with_route(
+            route,
+            identity(),
+            cache.clone(),
+        )))
+    }
+
+    fn startup_health(cache: &CatalogCache) -> (HealthStatus, Option<String>) {
+        let mut faults = Vec::new();
+        let info = cache
+            .health(0)
+            .err()
+            .and_then(|error| crate::serve::note_catalog_absence(cache, &error, &mut faults));
+        crate::serve::health_status_and_detail(faults, info)
+    }
+
+    fn assert_waiting(reading: (HealthStatus, Option<String>), outcome: &str) {
+        let (status, detail) = reading;
+        assert_eq!(status, HealthStatus::Ok, "{detail:?}");
+        let detail = detail.expect("an informational warm-up detail");
+        assert!(
+            detail.contains("waiting for the model catalog's first release"),
+            "{detail}"
+        );
+        assert!(detail.contains(outcome), "{detail}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn catalog_warmup_before_any_reply_is_informational() {
+        let cache = Arc::new(CatalogCache::empty());
+        let route = Arc::new(FakeRoute::default());
+        let task = start_test_poller(route.clone(), &cache);
+        assert_eq!(route.opens.load(Ordering::Relaxed), 0);
+        assert_waiting(startup_health(&cache), "no poll reply yet");
+        assert_eq!(cache.consecutive_refusals(), (0, None));
+        task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn catalog_warmup_unavailable_does_not_count_or_degrade() {
+        let cache = Arc::new(CatalogCache::empty());
+        let route = scripted_route(vec![
+            Ok(wrapped_refusal("unavailable")),
+            Ok(serde_json::json!({"code": "unavailable", "message": "try again later"})),
+            Err(ConnError::Rejected(
+                broca_subc::connection::RejectedMessage::from_error_frame_body_for_test(
+                    br#"{"code":"unavailable","message":"try again later"}"#,
+                ),
+            )),
+        ]);
+        let task = start_test_poller(route.clone(), &cache);
+        tokio::time::sleep(Duration::from_secs(16)).await;
+        assert_eq!(route.arguments.lock().unwrap().len(), 3);
+        assert_waiting(startup_health(&cache), "unavailable");
+        assert_eq!(cache.consecutive_refusals(), (0, None));
+        assert_eq!(cache.total_refusals(), 0);
+        task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn catalog_warmup_transport_failures_count_but_do_not_degrade() {
+        let cache = Arc::new(CatalogCache::empty());
+        let route = Arc::new(FakeRoute::default());
+        let task = start_test_poller(route.clone(), &cache);
+        tokio::time::sleep(Duration::from_secs(16)).await;
+        assert_eq!(route.arguments.lock().unwrap().len(), 6);
+        assert_eq!(cache.consecutive_refusals().0, 3);
+        assert_eq!(cache.total_refusals(), 3);
+        assert_waiting(
+            startup_health(&cache),
+            "subc transport: fusiform unreachable",
+        );
+        route.responses.lock().unwrap().extend([
+            Err(ConnError::Protocol("malformed route reply".into())),
+            Err(ConnError::Protocol("malformed route reply".into())),
+        ]);
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        assert_eq!(cache.consecutive_refusals().0, 4);
+        assert_eq!(startup_health(&cache).0, HealthStatus::Degraded);
+        task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn catalog_warmup_ends_when_a_catalog_is_accepted() {
+        let cache = Arc::new(CatalogCache::empty());
+        let route = scripted_route(vec![
+            Ok(wrapped_refusal("unavailable")),
+            Ok(wrapped_refusal("unavailable")),
+        ]);
+        let task = start_test_poller(route.clone(), &cache);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let initial_streak = cache.consecutive_refusals().0;
+        cache.refresh(response(1)).unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(route.arguments.lock().unwrap().len(), 2);
+        assert_eq!(cache.snapshot().unwrap().resolved_at_ms(), 1);
+        assert_eq!(startup_health(&cache), (HealthStatus::Ok, None));
+        assert_eq!(cache.consecutive_refusals().0, 1);
+        assert_eq!(initial_streak, 0, "only the post-acceptance refusal counts");
+        assert_eq!(cache.total_refusals(), 1);
+        task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn catalog_warmup_expires_at_ten_minutes_without_a_catalog() {
+        let cache = Arc::new(CatalogCache::empty());
+        let route = scripted_route((0..8).map(|_| Ok(wrapped_refusal("unavailable"))).collect());
+        let task = start_test_poller(route.clone(), &cache);
+        tokio::time::sleep(Duration::from_secs(599)).await;
+        assert_waiting(startup_health(&cache), "unavailable");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(startup_health(&cache).0, HealthStatus::Degraded);
+        assert_eq!(cache.consecutive_refusals().0, 0, "no new poll at expiry");
+        tokio::time::sleep(Duration::from_secs(16)).await;
+        assert_eq!(route.arguments.lock().unwrap().len(), 8);
+        assert_eq!(cache.consecutive_refusals().0, 1);
+        assert_eq!(cache.total_refusals(), 1);
+        task.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn catalog_warmup_other_refusal_counts_and_latches_degraded_health() {
+        let cache = Arc::new(CatalogCache::empty());
+        let route = scripted_route(vec![
+            Ok(wrapped_refusal("unavailable")),
+            Ok(wrapped_refusal("temporarily_unavailable")),
+            Ok(wrapped_refusal("unavailable")),
+        ]);
+        let task = start_test_poller(route, &cache);
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert_eq!(startup_health(&cache).0, HealthStatus::Degraded);
+        let (streak, reason) = cache.consecutive_refusals();
+        assert_eq!(streak, 1, "only the different code counts");
+        assert!(reason.unwrap().contains("temporarily_unavailable"));
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert_eq!(startup_health(&cache).0, HealthStatus::Degraded);
+        assert_eq!(cache.consecutive_refusals().0, 1);
+        assert_eq!(cache.total_refusals(), 1);
+        task.abort();
     }
 
     fn identity() -> BindIdentity {
@@ -1040,7 +1244,7 @@ mod tests {
         let poller = CatalogPoller::with_route(route.clone(), identity(), cache);
         let error = poller.poll().await.unwrap_err();
         assert!(
-            matches!(error, PollError::Refused(ref message) if message.contains("page limit")),
+            matches!(error, PollError::Refused { code: None, ref reason } if reason.contains("page limit")),
             "{error}"
         );
         assert_eq!(route.arguments.lock().unwrap().len(), MAX_CATALOG_PAGES);
@@ -1052,7 +1256,7 @@ mod tests {
         let poller = CatalogPoller::with_route(route, identity(), Arc::new(CatalogCache::empty()));
         let error = poller.read_catalog(MAX_CATALOG_PAGES, 1).await.unwrap_err();
         assert!(
-            matches!(error, PollError::Refused(ref message) if message.contains("byte limit")),
+            matches!(error, PollError::Refused { code: None, ref reason } if reason.contains("byte limit")),
             "{error}"
         );
     }
@@ -1069,7 +1273,7 @@ mod tests {
             CatalogPoller::with_route(route.clone(), identity(), Arc::new(CatalogCache::empty()));
         assert!(
             matches!(poller.read_catalog(MAX_CATALOG_PAGES, max_single_page).await,
-            Err(PollError::Refused(message)) if message.contains("byte limit"))
+            Err(PollError::Refused { code: None, reason }) if reason.contains("byte limit"))
         );
         assert_eq!(route.arguments.lock().unwrap().len(), 2);
 
@@ -1080,7 +1284,7 @@ mod tests {
         let poller =
             CatalogPoller::with_route(route.clone(), identity(), Arc::new(CatalogCache::empty()));
         assert!(matches!(poller.read_catalog(3, MAX_CATALOG_BYTES).await,
-            Err(PollError::Refused(message)) if message.contains("page limit")));
+            Err(PollError::Refused { code: None, reason }) if reason.contains("page limit")));
         assert_eq!(route.arguments.lock().unwrap().len(), 3);
 
         let route = scripted_route(vec![
@@ -1090,7 +1294,7 @@ mod tests {
         let poller =
             CatalogPoller::with_route(route.clone(), identity(), Arc::new(CatalogCache::empty()));
         assert!(matches!(poller.read_catalog(1, MAX_CATALOG_BYTES).await,
-            Err(PollError::Refused(message)) if message.contains("page limit")));
+            Err(PollError::Refused { code: None, reason }) if reason.contains("page limit")));
         assert_eq!(route.arguments.lock().unwrap().len(), 1);
     }
 
@@ -1113,7 +1317,7 @@ mod tests {
         let poller = CatalogPoller::with_route(route.clone(), identity(), cache.clone());
         let error = poller.poll().await.unwrap_err();
         assert!(
-            matches!(error, PollError::Refused(ref message) if message.contains("snapshot restart limit")),
+            matches!(error, PollError::Refused { code: None, ref reason } if reason.contains("snapshot restart limit")),
             "{error}"
         );
         assert!(counts_at_the_loop(&error));
@@ -1176,7 +1380,10 @@ mod tests {
         ))]);
         let poller =
             CatalogPoller::with_route(route.clone(), identity(), Arc::new(CatalogCache::empty()));
-        assert!(matches!(poller.poll().await, Err(PollError::Refused(_))));
+        assert!(matches!(
+            poller.poll().await,
+            Err(PollError::Refused { .. })
+        ));
         assert_eq!(route.arguments.lock().unwrap().len(), 1);
     }
 
@@ -1199,7 +1406,7 @@ mod tests {
                 let poller = CatalogPoller::with_route(route.clone(), identity(), cache.clone());
                 let error = poller.poll().await.unwrap_err();
                 assert!(
-                    matches!(error, PollError::Refused(ref reason) if reason.contains(code)),
+                    matches!(error, PollError::Refused { ref reason, .. } if reason.contains(code)),
                     "{error}"
                 );
                 let arguments = route.arguments.lock().unwrap();
@@ -1235,7 +1442,7 @@ mod tests {
                 let poller = CatalogPoller::with_route(route.clone(), identity(), cache.clone());
                 let error = poller.poll().await.unwrap_err();
                 assert!(
-                    matches!(error, PollError::Refused(ref reason) if reason.contains(message)),
+                    matches!(error, PollError::Refused { ref reason, .. } if reason.contains(message)),
                     "{error}"
                 );
                 let arguments = route.arguments.lock().unwrap();
