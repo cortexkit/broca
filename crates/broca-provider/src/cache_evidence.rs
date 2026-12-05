@@ -345,7 +345,9 @@ fn scan(
             ("instructions", "tools", "input", "content", false)
         }
     };
-    // Collect in JSON key order, then emit in cache-prefix order.
+    // One pass over the body finds the three regions in whatever order its keys appear. They
+    // are emitted tools, then system, then messages: the order providers build the cached
+    // prefix in.
     let (mut tools_raw, mut system_raw, mut messages_raw) = (None, None, None);
     object(body, |key, value| {
         if key == tools {
