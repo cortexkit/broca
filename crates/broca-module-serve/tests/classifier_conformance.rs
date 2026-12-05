@@ -9,10 +9,11 @@
 //! Cloudflare Workers AI's `/client/v4/accounts/{account}/ai/run/@cf/cloudflare/{model}`,
 //! answered in Cloudflare's `{result, success, errors, messages}` envelope. It counts and
 //! scripts calls by the JCS of the item `state` it receives, as the suite's `ClassifierSubject`
-//! requires, and can hold a call until the suite releases it. The catalog is broca's
-//! last-known-good fusiform answer seeded into its state root: Jev, Clef, Clef-flash and OpenAI
-//! Decisions as priced decision models (which of them depends on the test), a chat row, and a row
-//! that states no kind. The OpenAI row is used to check `role.describe`, not to dispatch calls.
+//! requires, and can hold a call until the suite releases it. The model catalog is seeded into
+//! broca's state root as the saved copy broca keeps of the catalog module's last good answer
+//! (`catalog/`), so broca starts with it without asking the catalog module. It holds Jev, Clef,
+//! Clef-flash and OpenAI Decisions as priced decision models (which of them depends on the
+//! test), a chat row, and a row that states no kind. The OpenAI row is used to check `role.describe`, not to dispatch calls.
 //!
 //! Needs the daemon binary (`SUBC_CORE_BIN`, or `.test-rigs/ck-subc`). Without it the test
 //! skips, loudly; `BROCA_REQUIRE_SUBC=1` turns that into a failure.
