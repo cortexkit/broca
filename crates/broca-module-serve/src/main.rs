@@ -44,12 +44,6 @@ const SYSTEM_ONE_RELEASE_WAIT: Duration = Duration::from_secs(5);
 /// sends read the session store before it lists every session's head.
 const LEASE_SWEEP_DELAY: Duration = Duration::from_secs(300);
 
-/// Whether System One serves OpenAI's Decisions model (`openai/gpt-6-luna-decisions`). Off
-/// until a live request has confirmed OpenAI's answer shapes: the adapter is tested only
-/// against a stand-in server, and while it's off the model is neither advertised nor served,
-/// even though its catalog row exists.
-const OPENAI_DECISIONS_SERVED: bool = false;
-
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     broca_provider::tls::install_crypto_provider();
     let startup_at = Instant::now();
@@ -903,18 +897,15 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
             Arc::new(broca_module_serve::system_one::LiveCatalog),
             {
                 let typesafe = Arc::new(typesafe);
-                let mut pins = vec![
+                vec![
                     broca_module_serve::system_one::ModelPin::jev(typesafe.clone()),
                     broca_module_serve::system_one::ModelPin::jev_1_14(typesafe),
                     broca_module_serve::system_one::ModelPin::clef(clef),
                     broca_module_serve::system_one::ModelPin::clef_flash(clef_flash),
-                ];
-                if OPENAI_DECISIONS_SERVED {
-                    pins.push(broca_module_serve::system_one::ModelPin::openai_decisions(
-                        Arc::new(openai_decisions),
-                    ));
-                }
-                pins
+                    broca_module_serve::system_one::ModelPin::openai_decisions(Arc::new(
+                        openai_decisions,
+                    )),
+                ]
             },
             config,
             registry.batches_in_flight_gauge(),

@@ -560,6 +560,7 @@ fn routed_rig_with_store(store: Arc<SystemOneStore>, router: Arc<Router>) -> Rou
     };
     let mut rows = catalog().0.clone();
     rows.get_mut(CLEF).unwrap().attachment = true;
+    rows.insert(UNSERVED_DECISION.into(), row(Some("decision")));
     let catalog = Arc::new(FrozenCatalog {
         rows: Rows(rows),
         forbidden: AtomicBool::new(false),
@@ -613,6 +614,7 @@ async fn wait_for(label: &'static str, ready: impl Fn() -> bool) {
 }
 
 const CLEF: &str = "cloudflare-workers-ai/@cf/cloudflare/clef";
+const UNSERVED_DECISION: &str = "openai/unserved-decision";
 
 #[tokio::test]
 async fn audit_paid_answer_is_committed_before_observation_crash() {
@@ -1725,8 +1727,8 @@ async fn routed_acknowledged_validation_cleanup_recovers_before_id_reuse() {
 }
 
 #[tokio::test]
-async fn routed_unknown_adapter_and_gated_openai_are_refused_and_reported() {
-    for model in ["elsewhere/unknown", OPENAI_DECISIONS] {
+async fn routed_unknown_and_unserved_decision_models_are_refused_and_reported() {
+    for model in ["elsewhere/unknown", UNSERVED_DECISION] {
         let rig = routed_rig(true, true);
         *rig.router.models.lock().unwrap() = vec![model.into()];
         assert!(!rig

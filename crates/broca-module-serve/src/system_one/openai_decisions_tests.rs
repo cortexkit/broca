@@ -615,12 +615,21 @@ fn openai_uses_boot_url_and_row_based_vault_addressing() {
     let default = OpenAiDecisions::new(None, Arc::new(Token), Duration::from_secs(1)).unwrap();
     assert_eq!(default.egress_host(), "api.openai.com");
     let cache = Arc::new(crate::account_routing::ListingCache::default());
-    cache.store(crate::auth_routing::row_listing());
+    let mut listing = crate::auth_routing::row_listing();
+    let mut labeled = listing
+        .credentials
+        .iter()
+        .find(|row| row.id == "apikey:openai")
+        .unwrap()
+        .clone();
+    labeled.id = "apikey:openai:ualtinokgmail".into();
+    listing.credentials.push(labeled);
+    cache.store(listing);
     let addressing = crate::VaultAddressing::new(cache);
     let key = crate::CredentialId::parse(CREDENTIAL_ID).unwrap();
     assert_eq!(
         addressing.vault_id_for(&key).unwrap().as_deref(),
-        Some("apikey:openai")
+        Some("apikey:openai:ualtinokgmail")
     );
 }
 

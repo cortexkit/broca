@@ -15,7 +15,7 @@ use super::{ClassifierProvider, ProviderReply, ReportedErrorUsage};
 
 pub const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
 pub const PROVIDER_ID: &str = "openai";
-pub const CREDENTIAL_ID: &str = "apikey:openai";
+pub const CREDENTIAL_ID: &str = "apikey:openai:ualtinokgmail";
 pub const MODEL: &str = "gpt-6-luna";
 pub const MAX_QUESTIONS: u64 = 400;
 // A module safety bound, not an assertion about OpenAI's image capacity. The catalog may

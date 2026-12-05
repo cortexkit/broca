@@ -178,6 +178,7 @@ impl BatchCatalog for Catalog {
             input_rate_nanos: Some(match model {
                 CLEF => 240_000_000,
                 CLEF_FLASH => 38_000_000,
+                OPENAI_DECISIONS => 100_000_000,
                 _ => 42_000_000,
             }),
             output_rate_nanos: Some(0),
@@ -210,6 +211,7 @@ fn rig(enabled: bool) -> Rig {
             ModelPin::jev(provider.clone()),
             ModelPin::clef(provider.clone()),
             ModelPin::clef_flash(provider.clone()),
+            ModelPin::openai_decisions(provider.clone()),
         ],
         Config::default(),
         Arc::new(AtomicUsize::new(0)),

@@ -10,9 +10,9 @@
 //! answered in Cloudflare's `{result, success, errors, messages}` envelope. It counts and
 //! scripts calls by the JCS of the item `state` it receives, as the suite's `ClassifierSubject`
 //! requires, and can hold a call until the suite releases it. The catalog is broca's
-//! last-known-good fusiform answer seeded into its state root: Jev, Clef and Clef-flash as
-//! priced decision models (which of them depends on the test), a chat row, and a row that
-//! states no kind.
+//! last-known-good fusiform answer seeded into its state root: Jev, Clef, Clef-flash and OpenAI
+//! Decisions as priced decision models (which of them depends on the test), a chat row, and a row
+//! that states no kind. The OpenAI row is used to check `role.describe`, not to dispatch calls.
 //!
 //! Needs the daemon binary (`SUBC_CORE_BIN`, or `.test-rigs/ck-subc`). Without it the test
 //! skips, loudly; `BROCA_REQUIRE_SUBC=1` turns that into a failure.
@@ -24,6 +24,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine};
+use broca_module_serve::system_one::OPENAI_DECISIONS;
 use broca_subc::{RouteHandle, RouteOpenRetry, SubcConnection};
 use cortexkit_role_classifier_conformance::{
     run_suite, state_key, CheckOutcome, ClassifierRoute, ClassifierSubject, Reply, RouteFailure,
@@ -193,7 +194,7 @@ enum Served {
     Jev,
     /// Cloudflare Workers AI's Clef and Clef-flash only.
     WorkersAi,
-    /// All three: what a catalog listing every routed model gives `role.describe`.
+    /// The Jev and Workers AI rows plus OpenAI Decisions, for `role.describe`.
     All,
 }
 
@@ -245,6 +246,15 @@ fn seed_catalog(state_root: &Path, served: Served) {
                 "rate.output": {"state": "stated_zero"},
             });
         }
+    }
+    if matches!(served, Served::All) {
+        models[OPENAI_DECISIONS] = json!({
+            "existence": "present",
+            "model.kind": "decision",
+            "capability.attachment": true,
+            "rate.input": priced(100_000_000),
+            "rate.output": {"state": "stated_zero"},
+        });
     }
     let lkg = json!({
         "catalog_version": 1,
@@ -332,6 +342,7 @@ async fn start_rig_with_references(
                 "llm_tools":{"image_references":surface.is_some()},"providers": {
                 "typesafe": {"base_url": format!("{stand_in}/v1")},
                 "cloudflare-workers-ai": {"base_url": format!("{stand_in}/client/v4")},
+                "openai": {"base_url": format!("{stand_in}/v1")},
             }}),
         )
         .unwrap(),
@@ -623,7 +634,10 @@ impl ClassifierSubject for Subject<'_> {
         match self.rig.served {
             Served::Jev => vec![jev()],
             Served::WorkersAi => workers_ai().into(),
-            Served::All => std::iter::once(jev()).chain(workers_ai()).collect(),
+            Served::All => std::iter::once(jev())
+                .chain(workers_ai())
+                .chain([model(OPENAI_DECISIONS, Some(4), None)])
+                .collect(),
         }
     }
 
@@ -930,7 +944,7 @@ async fn classifier_role_describe_matches_its_golden_through_the_real_serve_path
     let listed: Vec<&str> = describe.models.iter().map(|m| m.model.as_str()).collect();
     assert_eq!(
         listed,
-        [JEV, CLEF, CLEF_FLASH],
+        [JEV, CLEF, CLEF_FLASH, OPENAI_DECISIONS],
         "exactly the models broca can serve now"
     );
 }

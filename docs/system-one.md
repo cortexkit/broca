@@ -16,7 +16,6 @@ code, reason and the caller's pin. A timed refusal includes `detail.retry_after_
 the retry timestamp minus the current Unix time in milliseconds, saturating at zero.
 An untimed refusal omits that delay. A refused selection writes no batch and sends
 no report.
-OpenAI Decisions still requires its independent adapter serving gate.
 
 ## Selection and storage
 

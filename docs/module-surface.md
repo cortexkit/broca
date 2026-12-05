@@ -1480,8 +1480,7 @@ The manifest lists `classifier/v1` in `capabilities.provides`.
   actually used and its `decision_id`, including on replay. Routing failures never
   fall back to a fixed credential. See [System One routing](system-one.md) for
   retry, admission and report recovery rules.
-  The OpenAI Decisions adapter still has its own serving gate. Unlike
-  `classify.run`, `llm_classify` requires a model pin to identify the provider
+  Unlike `classify.run`, `llm_classify` requires a model pin to identify the provider
   before checking consent to send content or spend money.
 - **Providers.** Jev is called at `POST https://api.typesafe.ai/v1/systemone` with
   the vault credential `apikey:typesafe`. Clef and Clef-flash are called at `POST
@@ -1489,7 +1488,7 @@ The manifest lists `classifier/v1` in `capabilities.provides`.
   with `apikey:cloudflare-workers-ai`, whose vault record carries the account id
   beside the token; their answers are read from the `result` member of Cloudflare's
   reply envelope. OpenAI Decisions uses `POST https://api.openai.com/v1/decisions`
-  with `gpt-6-luna` and the vault credential `apikey:openai`, resolved through
+  with `gpt-6-luna` and the vault credential `apikey:openai:ualtinokgmail`, resolved through
   row-based credential lookup like the other System One credentials.
   `providers.<id>.base_url` (`typesafe`, `cloudflare-workers-ai`, `openai`)
   replaces the corresponding base. The OpenAI override also applies to chat calls

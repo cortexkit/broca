@@ -119,6 +119,11 @@ fn plan() -> Vec<(&'static str, String)> {
 /// The token, held for the client and checked against every printed line.
 struct Token(String);
 
+/// The host the token may go to. A handle read (`credential.get`) never returns the record's
+/// host list; only broca's grant reads do. So this check names the host the OpenAI API-key
+/// record lists for itself, rather than leaving the local-only default that refuses OpenAI.
+const OPENAI_API_HOST: &str = "api.openai.com";
+
 #[async_trait]
 impl CredentialSource for Token {
     fn credential_id(&self) -> Option<String> {
@@ -128,6 +133,23 @@ impl CredentialSource for Token {
         &self,
     ) -> Result<Option<String>, broca_module_serve::system_one::credential::CredentialError> {
         Ok(Some(self.0.clone()))
+    }
+    async fn secret(
+        &self,
+    ) -> Result<
+        Option<broca_module_serve::system_one::credential::ProviderSecret>,
+        broca_module_serve::system_one::credential::CredentialError,
+    > {
+        Ok(Some(
+            broca_module_serve::system_one::credential::ProviderSecret {
+                token: self.0.clone(),
+                account_id: None,
+                auth_selection: self.credential_id(),
+                hosts: broca_provider::credential_hosts::CredentialHosts::from_record(Some(&[
+                    OPENAI_API_HOST.to_owned(),
+                ])),
+            },
+        ))
     }
 }
 
