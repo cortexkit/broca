@@ -1184,9 +1184,8 @@ impl From<ConversationKeySource> for String {
 pub const ACCOUNT_DECISION_ROUTED: &str = "routed";
 /// Routing answered that account selection is switched off; the static pick was used.
 pub const ACCOUNT_DECISION_DISABLED: &str = "disabled";
-/// Routing gave no answer in time (route refused, timeout, malformed reply); the static pick
-/// was used. Written only by builds that admitted such a send: a send routing cannot answer
-/// is now refused before anything is written. Kept so those older runs still read and resume.
+/// Routing gave no answer; the run used the session's previous account and holds no routing
+/// admission. Older builds used this path when they used a static pick instead.
 pub const ACCOUNT_DECISION_UNREACHABLE: &str = "unreachable";
 /// Routing does not select accounts for this provider; the static pick was used.
 pub const ACCOUNT_DECISION_UNSUPPORTED: &str = "unsupported";

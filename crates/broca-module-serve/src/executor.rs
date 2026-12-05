@@ -952,6 +952,8 @@ struct EpisodeJob<'a> {
 struct EpisodeHistory<'a> {
     /// The session's latest run, unless the job appends a new episode.
     prior_run: Option<PriorRunView>,
+    /// The latest run's original account decision and terminal, without any log read.
+    prior_folded_run: Option<&'a broca_session_store::fold::operations::Run>,
     /// The latest run's config, for an appended episode too.
     last_config: Option<&'a broca_records::record::RunConfig>,
     /// The session's durable head: 0 when it holds nothing yet.
@@ -1692,6 +1694,7 @@ impl broca_session_loop::account_move::AccountContinue<Box<dyn broca_core::provi
             service_tier_chosen: None,
         };
         let history = EpisodeHistory {
+            prior_folded_run: None,
             prior_run: Some(PriorRunView {
                 run_id: self.req.run_id.clone(),
                 config: config.clone(),
@@ -2277,6 +2280,10 @@ struct EpisodeAccountPreference<'a> {
     pin: (Option<AuthMethod>, Option<&'a str>),
     pool: Option<&'a str>,
     credential_id: Option<&'a str>,
+    reuse: Option<(
+        &'a broca_session_store::fold::operations::Run,
+        Option<&'a broca_core::Clock>,
+    )>,
     /// On a moved session's first run here, the credential its last run used (see
     /// `RunControl::moved_here`).
     warm_credential: Option<&'a str>,
@@ -2590,6 +2597,10 @@ impl LiveLoopExecutor {
                             .auth
                             .as_ref()
                             .and_then(|auth| auth.credential_id.as_deref()),
+                        reuse: history
+                            .prior_folded_run
+                            .filter(|_| fresh_episode)
+                            .map(|previous| (previous, job.clock)),
                         // A moved session's first run here names the credential it last ran on.
                         // A resume keeps its run's account, so only a fresh episode sends it.
                         warm_credential: (job.moved_here && fresh_episode)
@@ -3424,6 +3435,7 @@ impl LiveLoopExecutor {
         }
         let history = EpisodeHistory {
             prior_run: stored.prior_run,
+            prior_folded_run: writer.operations().run.as_ref(),
             last_config: last_config.as_ref(),
             head_seq: stored.head_seq,
             persona: stored.persona,
@@ -3734,7 +3746,7 @@ impl LiveLoopExecutor {
                 .as_ref()
                 .is_some_and(|catalog| catalog.serves_provider(id))
         };
-        broca_module_serve::account_routing::choose_account(
+        broca_module_serve::account_routing::choose_account_with_reuse(
             routing,
             broca_module_serve::account_routing::ChoiceInputs {
                 catalog_serves: &catalog_serves,
@@ -3758,6 +3770,14 @@ impl LiveLoopExecutor {
             },
             async { Some(listing) },
             deadline,
+            preference.reuse.map(|(previous, clock)| {
+                broca_module_serve::account_routing::AccountReuse {
+                    previous,
+                    caller_method: pinned_method,
+                    clock,
+                    listing: &vault.listing,
+                }
+            }),
         )
         .await
         .map_err(RunError::from)
@@ -3960,7 +3980,7 @@ impl LiveLoopExecutor {
         let vault = self.vault.as_ref().ok_or_else(|| {
             RunError::Config("credential vault is required for real provider calls".into())
         })?;
-        // Routed and already-frozen vault ids are read verbatim. Fresh keys and older
+        // Routed, reused and already-frozen vault ids are read verbatim. Fresh keys and older
         // frozen keys use the same row resolver, with no file aliases or guessed ids.
         let routed = match account {
             AccountChoice::Routed {
@@ -3971,6 +3991,10 @@ impl LiveLoopExecutor {
                 view_digest,
                 ..
             } => Some((credential_id, account_id, decision, view_digest, *method)),
+            _ => None,
+        };
+        let reused = match account {
+            AccountChoice::Reused(selection, method) => Some((selection, *method)),
             _ => None,
         };
         let frozen_method = match (frozen_credential_id, frozen_auth_method) {
@@ -3986,17 +4010,27 @@ impl LiveLoopExecutor {
             _ => None,
         };
         let (credential_key, vault_id, credential_method, freezes_method) =
-            match (&routed, frozen_method) {
-                (Some((vault_id, _, _, _, method)), _) => {
+            match (&routed, reused, frozen_method) {
+                (Some((vault_id, _, _, _, method)), _, _) => {
                     ((*vault_id).clone(), (*vault_id).clone(), *method, true)
                 }
-                (None, Some((vault_id, method))) => (
+                (None, Some((prior, method)), _) => (
+                    prior.credential_id.clone(),
+                    prior
+                        .resolved_credential_id
+                        .as_ref()
+                        .unwrap_or(&prior.credential_id)
+                        .clone(),
+                    method,
+                    prior.auth_method.is_some(),
+                ),
+                (None, None, Some((vault_id, method))) => (
                     vault_id.to_string(),
                     frozen_resolved_id.unwrap_or(vault_id).to_string(),
                     method,
                     true,
                 ),
-                (None, None) => {
+                (None, None, None) => {
                     if frozen_resolved_id.is_none() {
                         latest_listing(Arc::clone(vault))
                             .await
@@ -4076,6 +4110,11 @@ impl LiveLoopExecutor {
                 vault.gauge.stamp_ok();
                 validate_routed_account(token, routed_vault_id, routed_account, credential_method)?;
             }
+            if let (Some((prior, _)), Ok(token)) = (reused, &got.result) {
+                if let Some(account) = prior.account_ref.as_deref() {
+                    validate_routed_account(token, &vault_id, account, credential_method)?;
+                }
+            }
             let outcome = resolve_vault_outcome(
                 &vault.cache,
                 vault.gauge.as_ref(),
@@ -4129,11 +4168,19 @@ impl LiveLoopExecutor {
                 _ => {}
             }
         }
+        if let (Some((prior, _)), Ok(token)) = (reused, &outcome) {
+            if let Some(account) = prior.account_ref.as_deref() {
+                validate_routed_account(token, &vault_id, account, credential_method)?;
+            }
+        }
         // The Antigravity cloud project travels alongside the token (Some only for an
         // antigravity credential); capture it before the outcome is consumed so it can be
         // frozen as a body render input.
         let project_id = outcome.as_ref().ok().and_then(|t| t.project_id.clone());
-        let account_id = outcome.as_ref().ok().and_then(|t| t.account_id.clone());
+        let account_id = match reused {
+            Some((prior, _)) => prior.account_ref.clone(),
+            None => outcome.as_ref().ok().and_then(|t| t.account_id.clone()),
+        };
         let record_version = outcome.as_ref().ok().map(|t| t.record_version);
         let expires_at_ms = outcome.as_ref().ok().and_then(|t| t.expires_at_ms);
         // Freeze the resolved id on a fresh run (the loop writes it only on a fresh
@@ -4212,6 +4259,7 @@ impl LiveLoopExecutor {
             Err(VaultError::NotFound)
                 if probe_sign_in
                     && routed.is_none()
+                    && reused.is_none()
                     && vault_login_is_missing(vault, &vault_id).await =>
             {
                 vault_outcome_to_decision(Err(VaultError::NeedsReauth))

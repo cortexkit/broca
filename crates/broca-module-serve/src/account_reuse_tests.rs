@@ -1,0 +1,464 @@
+use super::*;
+use broca_core::RoutingUnavailableReason;
+use broca_module::executor::{StoreRunEnd, StoreRunError, StoreRunMode};
+use broca_module_serve::account_routing::{
+    ListingCache, RoutingClient, RoutingReply, RoutingTransport,
+};
+use broca_session_store::record::{Record, RunEnd};
+use serde_json::{json, Value};
+
+const PREVIOUS: &str = "opaque-work-credential";
+const PREVIOUS_ACCOUNT: &str = "account-work";
+const OTHER: &str = "oauth:deepseek:personal";
+const AFFINITY: &str = "fixture-account-affinity";
+
+#[derive(Clone, Copy)]
+enum RoutingAnswer {
+    Choose,
+    Silent,
+    Unreachable,
+    Malformed,
+    Refuse,
+}
+
+struct ReuseRouter {
+    answer: Mutex<RoutingAnswer>,
+    requests: Mutex<Vec<Value>>,
+}
+
+impl ReuseRouter {
+    fn answer(&self, answer: RoutingAnswer) {
+        *self.answer.lock().unwrap() = answer;
+    }
+}
+
+#[async_trait::async_trait]
+impl RoutingTransport for ReuseRouter {
+    async fn request(&self, body: Vec<u8>) -> RoutingReply {
+        let request: Value = serde_json::from_slice(&body).unwrap();
+        let admission = request["method"] == "route.account_for";
+        self.requests.lock().unwrap().push(request);
+        if !admission {
+            return Ok(Ok(br#"{"result":{}}"#.to_vec()));
+        }
+        let answer = *self.answer.lock().unwrap();
+        match answer {
+            RoutingAnswer::Choose => Ok(Ok(json!({"result": {
+                "account": {"account_id": PREVIOUS_ACCOUNT, "credential_id": PREVIOUS},
+                "reason": {"decision_id": "chosen-by-routing"}
+            }})
+            .to_string()
+            .into_bytes())),
+            RoutingAnswer::Silent => {
+                // Let the real admission timer expire without wall time. Resume the clock when
+                // the timeout drops this request, before the executor next uses the vault socket.
+                struct ResumeTime;
+                impl Drop for ResumeTime {
+                    fn drop(&mut self) {
+                        tokio::time::resume();
+                    }
+                }
+                tokio::time::pause();
+                let _resume_time = ResumeTime;
+                std::future::pending().await
+            }
+            RoutingAnswer::Unreachable => Err("fixture could not open the routing route".into()),
+            RoutingAnswer::Malformed => Ok(Ok(b"not a routing reply".to_vec())),
+            RoutingAnswer::Refuse => Ok(Err(br#"{"code":"account_pool_exhausted"}"#.to_vec())),
+        }
+    }
+}
+
+struct ReuseRig {
+    _catalog: TestCatalog,
+    root: std::path::PathBuf,
+    vault: CapturingVaultDaemon,
+    provider: ResumeHttpFixture,
+    router: Arc<ReuseRouter>,
+    routing: Arc<RoutingClient>,
+    listing: Arc<ListingCache>,
+    executor: LiveLoopExecutor,
+    session:
+        broca_session_store::session::Session<&'static broca_session_store::backend::MemoryBackend>,
+    parts: broca_session_loop::parts::SharedParts,
+}
+
+impl ReuseRig {
+    async fn new(label: &str, include_other: bool) -> Self {
+        let catalog = install_alias_catalog();
+        let root = fresh_vault_root(label);
+        let vault = CapturingVaultDaemon::start_expiring(
+            &root,
+            ExpiryScript {
+                account_id: Some(PREVIOUS_ACCOUNT),
+                ..Default::default()
+            },
+        )
+        .await;
+        let provider = resume_http_fixture().await;
+        let listing = Arc::new(ListingCache::default());
+        Self::list(&listing, Some("active"), include_other);
+        let router = Arc::new(ReuseRouter {
+            answer: Mutex::new(RoutingAnswer::Choose),
+            requests: Mutex::new(Vec::new()),
+        });
+        let routing = Arc::new(RoutingClient::new(router.clone(), Default::default()));
+        let executor = executor_with_vault_addressing(
+            &root,
+            &vault,
+            Duration::from_secs(2),
+            listing.clone(),
+            supervised_broca_identity(),
+        )
+        .await
+        .with_routing(routing.clone())
+        .with_provider_overrides(runtime_overrides(&provider.url));
+        Self {
+            _catalog: catalog,
+            root,
+            vault,
+            provider,
+            router,
+            routing,
+            listing,
+            executor,
+            session: store_session().await,
+            parts: broca_session_loop::parts::SharedParts::new(Box::new(
+                broca_session_loop::parts::MemoryParts::default(),
+            )),
+        }
+    }
+
+    fn list(listing: &ListingCache, previous_state: Option<&str>, include_other: bool) {
+        let row = |id, account, state, provider| {
+            serde_json::from_value(json!({
+                "id": id, "account_id": account, "state": state, "provider_ids": [provider],
+                "type": "oauth", "auth_method": "oauth", "serves": ["deepseek"],
+                "categories": ["llm-provider"], "operations": ["read"], "record_version": 1,
+            }))
+            .unwrap()
+        };
+        // The second model handle borrows DeepSeek's catalog rows but is a different provider.
+        let mut credentials = vec![row(
+            "other-provider-credential",
+            "other-account",
+            "active",
+            "other-provider",
+        )];
+        if let Some(state) = previous_state {
+            credentials.push(row(PREVIOUS, PREVIOUS_ACCOUNT, state, "deepseek"));
+        }
+        if include_other {
+            credentials.push(row(OTHER, "personal-account", "active", "deepseek"));
+        }
+        listing.store(broca_subc::vault::ScopedList {
+            credentials,
+            grants: 1,
+            grant_tuples: Vec::new(),
+            view: "fixture".into(),
+        });
+    }
+
+    async fn send(
+        &mut self,
+        run: &str,
+        provider: &str,
+        queued: bool,
+        pin: Option<&str>,
+    ) -> StoreRunEnd {
+        let mut req = drift_request(&self.root);
+        req.model = broca_protocol::request::ModelHandle::new(provider, "alias-model");
+        req.run_id = broca_protocol::RunId(run.into());
+        req.input = vec![broca_protocol::Message::new(
+            broca_protocol::Role::User,
+            vec![broca_protocol::ContentBlock::Text { text: run.into() }],
+        )];
+        let mut control = broca_core::run::RunControl::default();
+        if run == "routed" {
+            control.conversation_key = Some(AFFINITY.into());
+        }
+        if queued {
+            req.send_id = Some("fixture-queued-send".into());
+            req.submission_id = Some(broca_protocol::SubmissionId("fixture-submission".into()));
+        }
+        let auth = broca_protocol::AuthRequest {
+            method: "oauth".into(),
+            account: pin.map(str::to_owned),
+            pool: None,
+            credential_id: None,
+        };
+        serve_store_run_with_control(
+            &self.executor,
+            &mut self.session,
+            &self.parts,
+            req,
+            StoreRunMode::Fresh,
+            control,
+            Some(auth),
+        )
+        .await
+    }
+
+    fn frozen(&self) -> broca_core::AuthSelection {
+        let start = self
+            .session
+            .operations
+            .run
+            .as_ref()
+            .unwrap()
+            .start
+            .as_ref()
+            .unwrap();
+        serde_json::from_value(start.auth_selection.clone().unwrap()).unwrap()
+    }
+
+    async fn first_run(&mut self) {
+        let run = self
+            .send("routed", "deepseek", false, None)
+            .await
+            .result
+            .unwrap();
+        assert_eq!(run.reason, RunFinishReason::Completed);
+        let frozen = self.frozen();
+        assert_eq!(frozen.credential_id, PREVIOUS);
+        assert_eq!(frozen.account_decision.unwrap().path, "routed");
+    }
+
+    async fn reused(&mut self, run: &str, queued: bool) {
+        let result = self.send(run, "deepseek", queued, None).await.result;
+        let finished = result.unwrap_or_else(|error| {
+            panic!("expected {run} admitted on the previous account, got {error:?}")
+        });
+        assert_eq!(finished.reason, RunFinishReason::Completed);
+        let frozen = self.frozen();
+        assert_eq!(frozen.credential_id, PREVIOUS);
+        assert_eq!(frozen.resolved_credential_id.as_deref(), Some(PREVIOUS));
+        assert_eq!(frozen.account_ref.as_deref(), Some(PREVIOUS_ACCOUNT));
+        assert_eq!(frozen.auth_method.as_deref(), Some("oauth"));
+        let decision = frozen.account_decision.unwrap();
+        assert_eq!(decision.path, "unreachable");
+        assert_eq!(decision.conversation_key.as_deref(), Some(AFFINITY));
+        assert_eq!(decision.admission_id, None);
+        assert_eq!(decision.decision_id, None);
+        assert!(
+            broca_module_serve::account_routing::RunReporter::start_for_decision(
+                self.routing.clone(),
+                &decision,
+                run.into(),
+                None,
+                Arc::new(AtomicU64::new(u64::MAX)),
+                None,
+            )
+            .is_none()
+        );
+    }
+}
+
+impl Drop for ReuseRig {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+#[tokio::test]
+async fn routing_silence_reuses_the_previous_routed_account() {
+    let mut rig = ReuseRig::new("reuse-silent-routing", true).await;
+    rig.first_run().await;
+    rig.router.answer(RoutingAnswer::Silent);
+    rig.reused("reused", false).await;
+    assert_eq!(rig.routing.counters().get("no_decision_within_budget"), 1);
+    assert_eq!(rig.provider.requests.lock().unwrap().len(), 2);
+    let requests = rig.router.requests.lock().unwrap();
+    let reused_id = broca_module_serve::account_routing::admission_id("reused");
+    let routed_id = broca_module_serve::account_routing::admission_id("routed");
+    assert!(requests.iter().any(|request| {
+        request["method"] == "route.account_for"
+            && request["params"]["admission_id"] == reused_id
+            && request["params"]["conversation_key"] == AFFINITY
+    }));
+    assert!(
+        requests.iter().all(|request| {
+            request["method"] == "route.account_for"
+                || request["params"]["admission_id"] == routed_id
+        }),
+        "a reused run must not send route.report or route.account_observe: {requests:?}"
+    );
+    rig.vault.assert_healthy();
+}
+
+#[tokio::test]
+async fn routing_silence_reuses_again_after_a_queued_send() {
+    let mut rig = ReuseRig::new("reuse-twice", true).await;
+    rig.first_run().await;
+    rig.router.answer(RoutingAnswer::Silent);
+    rig.reused("queued", true).await;
+    rig.reused("after-queued", false).await;
+    assert_eq!(rig.routing.counters().get("no_decision_within_budget"), 2);
+    assert_eq!(rig.provider.requests.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn routing_silence_reuses_the_only_listed_account() {
+    let mut rig = ReuseRig::new("reuse-only-candidate", false).await;
+    rig.first_run().await;
+    rig.router.answer(RoutingAnswer::Silent);
+    rig.reused("only-candidate", false).await;
+    let requests = rig.router.requests.lock().unwrap();
+    let account_for: Vec<_> = requests
+        .iter()
+        .filter(|request| request["method"] == "route.account_for")
+        .collect();
+    assert_eq!(account_for.len(), 2);
+    for request in account_for {
+        assert_eq!(
+            request["params"]["candidates"]["accounts"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn routing_silence_refuses_without_a_usable_previous_account() {
+    for case in [
+        "no-prior",
+        "other-provider",
+        "missing",
+        "needs-reauth",
+        "account-wall",
+        "credential-refusal",
+    ] {
+        let mut rig = ReuseRig::new(case, true).await;
+        if case != "no-prior" {
+            rig.first_run().await;
+        }
+        match case {
+            "missing" => ReuseRig::list(&rig.listing, None, true),
+            "needs-reauth" => ReuseRig::list(&rig.listing, Some("needs_reauth"), true),
+            "account-wall" | "credential-refusal" => {
+                // Fold a previous run with the routed selection and a provider error at its end.
+                let mut start = rig
+                    .session
+                    .operations
+                    .run
+                    .as_ref()
+                    .unwrap()
+                    .start
+                    .clone()
+                    .unwrap();
+                start.run_id = "failed-routed-run".into();
+                let error = if case == "account-wall" {
+                    json!({"class":"transient", "message":"quota reached", "provider_code":"account_limit_exhausted",
+                        "resets_at_ms":u64::MAX, "account_ref":PREVIOUS_ACCOUNT, "credential_id":PREVIOUS})
+                } else {
+                    json!({"class":"permanent", "message":"organization policy refused the credential",
+                        "provider_code":"oauth_not_allowed_for_organization", "credential_id":PREVIOUS})
+                };
+                let end = RunEnd {
+                    run_id: start.run_id.clone(),
+                    reason: RunFinishReason::Error,
+                    usage: None,
+                    ts_ms: None,
+                    retries_used: 0,
+                    interrupt_reason: None,
+                    error: Some(broca_protocol::json::Json::from_value(&error)),
+                };
+                rig.session
+                    .append(
+                        &[Record::RunStart(Box::new(start)), Record::RunEnd(end)],
+                        true,
+                    )
+                    .await
+                    .unwrap();
+            }
+            _ => {}
+        }
+        rig.router.answer(RoutingAnswer::Silent);
+        let provider = if case == "other-provider" {
+            case
+        } else {
+            "deepseek"
+        };
+        let result = rig.send("must-refuse", provider, false, None).await.result;
+        assert_unavailable(result, case);
+        assert!(
+            rig.session
+                .operations
+                .run
+                .as_ref()
+                .is_none_or(|run| run.run_id != "must-refuse"),
+            "{case}"
+        );
+        assert_eq!(
+            rig.provider.requests.lock().unwrap().len(),
+            usize::from(case != "no-prior"),
+            "{case}"
+        );
+    }
+}
+
+fn assert_unavailable(result: Result<broca_session_loop::Finished, StoreRunError>, case: &str) {
+    match result {
+        Err(StoreRunError::Admission(RunError::RoutingUnavailable(error))) => {
+            assert_eq!(
+                error.reason,
+                RoutingUnavailableReason::NoDecisionWithinBudget,
+                "{case}"
+            );
+        }
+        other => panic!("expected {case} refused routing_unavailable, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn routing_silence_does_not_replace_a_pinned_account() {
+    let mut rig = ReuseRig::new("reuse-keeps-pin", true).await;
+    rig.first_run().await;
+    rig.router.answer(RoutingAnswer::Silent);
+    assert_unavailable(
+        rig.send("pinned", "deepseek", false, Some("personal"))
+            .await
+            .result,
+        "pin",
+    );
+    let requests = rig.router.requests.lock().unwrap();
+    let pinned_id = broca_module_serve::account_routing::admission_id("pinned");
+    let pinned = requests
+        .iter()
+        .find(|request| request["params"]["admission_id"] == pinned_id)
+        .unwrap();
+    assert_eq!(
+        pinned["params"]["candidates"]["accounts"],
+        json!([
+            {"account_id": "personal-account", "credential_id": OTHER}
+        ])
+    );
+}
+
+#[tokio::test]
+async fn routing_refusal_is_not_overridden_by_the_previous_account() {
+    let mut rig = ReuseRig::new("reuse-real-refusal", true).await;
+    rig.first_run().await;
+    rig.router.answer(RoutingAnswer::Refuse);
+    let result = rig.send("refused", "deepseek", false, None).await.result;
+    match result {
+        Err(StoreRunError::Admission(RunError::AccountSelectionRefused(error))) => {
+            assert_eq!(error.routing_code, "account_pool_exhausted");
+        }
+        other => panic!("expected routing's refusal, got {other:?}"),
+    }
+    assert_eq!(rig.routing.counters().get("no_decision_within_budget"), 0);
+    assert_eq!(rig.provider.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn unreachable_or_malformed_routing_reuses_the_previous_account() {
+    let mut rig = ReuseRig::new("reuse-no-usable-reply", true).await;
+    rig.first_run().await;
+    rig.router.answer(RoutingAnswer::Unreachable);
+    rig.reused("unreachable", false).await;
+    rig.router.answer(RoutingAnswer::Malformed);
+    rig.reused("malformed", false).await;
+}

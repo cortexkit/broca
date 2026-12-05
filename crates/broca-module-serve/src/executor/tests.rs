@@ -35,6 +35,8 @@ include!("../provider_override_tests.rs");
 include!("../recorded_resume_tests.rs");
 include!("../workers_ai_chat_tests.rs");
 include!("../store_run_tests.rs");
+#[path = "../account_reuse_tests.rs"]
+mod account_reuse;
 include!("../store_cache_evidence_tests.rs");
 include!("../store_run_cancel_tests.rs");
 include!("../tool_name_alias_tests.rs");

@@ -733,6 +733,7 @@ async fn admit_chatgpt_resume(
     }))
     .unwrap();
     let history = EpisodeHistory {
+        prior_folded_run: None,
         prior_run: Some(PriorRunView {
             run_id: req.run_id.clone(),
             config: config.clone(),
@@ -1247,6 +1248,7 @@ async fn a_fresh_run_after_chatgpt_a(label: &str, moved_here: bool) -> serde_jso
     }))
     .unwrap();
     let history = EpisodeHistory {
+        prior_folded_run: None,
         prior_run: Some(PriorRunView {
             run_id: broca_protocol::RunId("earlier-run".into()),
             config: config.clone(),

@@ -14,9 +14,9 @@
 //! [`broca_records::record::AccountDecision`], so a resume never asks again. What happens on each answer:
 //!
 //! * an account: the run reads and uses exactly that credential;
-//! * no usable answer (routing unreachable, no decision within [`ADMISSION_BUDGET`], or a pick
-//!   of a credential broca did not offer): the send is refused `routing_unavailable`, class
-//!   transient, and nothing is written. broca never picks an account on routing's behalf;
+//! * no answer (including no decision within [`ADMISSION_BUDGET`]): the run uses the session's
+//!   previous account if it is still usable, otherwise the send is refused `routing_unavailable`;
+//! * a pick of a credential broca did not offer: the send is refused `routing_unavailable`;
 //! * `auth_required`: the run admits on the static pick and pauses for a fresh login, the same
 //!   path a credential the vault reports as needing re-login takes;
 //! * any other refusal: the send is refused with routing's code and detail. Account limits use
@@ -31,7 +31,7 @@
 //!
 //! # Reports
 //!
-//! Every run that has an admission id (every decision path broca writes) is reported
+//! Every run that holds a routing admission is reported
 //! through `route.account_observe`: `admission_started` once `RunStarted` is durable, one report
 //! per provider attempt once its record is durable, and `run_finished` once the terminal is.
 //! An attempt the provider served carries `attempt_outcome: {status: "served"}` with the
@@ -49,9 +49,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use broca_core::{AccountDecision, AccountSelectionRefusal, RoutingUnavailable};
-use broca_protocol::{AttemptOutcome, BindIdentity, ErrorClass, ModelAttempt, RunFinishReason};
+use broca_core::{AccountDecision, AccountSelectionRefusal, AuthSelection, RoutingUnavailable};
+use broca_protocol::{
+    AttemptOutcome, BindIdentity, ErrorClass, ModelAttempt, PauseReason, ProviderError,
+    RunFinishReason,
+};
 use broca_provider::transport::OAUTH_NOT_ALLOWED_FOR_ORGANIZATION;
+use broca_records::record::{ACCOUNT_DECISION_ROUTED, ACCOUNT_DECISION_UNREACHABLE};
+use broca_session_store::fold::operations::Run;
 use broca_subc::vault::{ScopedCredential, ScopedList};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -74,8 +79,8 @@ pub const ACCOUNT_NOT_AUTHORIZED: &str = "account_not_authorized";
 ///
 /// Routing's `route.account_for` is one local store transaction around a pure allocator, so a
 /// healthy answer takes milliseconds and this budget only matters when routing is slow or gone.
-/// A send routing does not answer within it is refused `routing_unavailable` (transient), so
-/// the caller retries rather than run on an account routing never chose. The bound it has to
+/// If routing does not answer within it, a send can use the session's previous account if
+/// still usable; otherwise it is refused `routing_unavailable` (transient). The bound it has to
 /// fit is the caller's: a `session.send` reply waits for the admission barrier, callers give
 /// that reply 10 s, and the vault read the admission makes next may itself take up to its 5 s
 /// readiness budget. 1.5 s keeps the worst case under the caller's deadline with 3.5 s to
@@ -1921,6 +1926,8 @@ pub enum AccountChoice {
         view_digest: String,
         service_tier_chosen: Option<String>,
     },
+    /// Routing gave no answer; read the previous run's credential, with no routing admission.
+    Reused(Box<AuthSelection>, AuthMethod),
     /// Admit on the static pick and pause for a fresh login; record `decision`.
     AuthRequired(AccountDecision),
 }
@@ -1929,10 +1936,146 @@ impl AccountChoice {
     pub fn decision(&self) -> Option<&AccountDecision> {
         match self {
             AccountChoice::NotApplicable => None,
+            AccountChoice::Reused(selection, _) => selection.account_decision.as_ref(),
             AccountChoice::Static(decision)
             | AccountChoice::AuthRequired(decision)
             | AccountChoice::Routed { decision, .. } => Some(decision),
         }
+    }
+}
+
+/// A fresh run may reuse only the immediately preceding run, as held by the session fold.
+pub struct AccountReuse<'a> {
+    pub previous: &'a Run,
+    pub caller_method: Option<AuthMethod>,
+    pub clock: Option<&'a broca_core::Clock>,
+    pub listing: &'a ListingCache,
+}
+
+fn same_chosen_account(method: AuthMethod, left: &str, right: &str) -> bool {
+    left == right
+        || (method == AuthMethod::Oauth
+            && broca_records::account_identity::same_account(left, right))
+}
+
+impl AccountReuse<'_> {
+    fn selection(&self, inputs: &ChoiceInputs<'_>) -> Option<(AuthSelection, AuthMethod)> {
+        let start = self.previous.start.as_ref()?;
+        let provider = inputs.static_credential.provider.as_str();
+        let previous_provider = start.model.provider_module_id.as_str();
+        let previous_routing_provider = start
+            .run_choices
+            .as_ref()
+            .and_then(|choices| choices.pointer("/config/account_route/provider"))
+            .and_then(Value::as_str)
+            .unwrap_or(previous_provider);
+        let routing_provider = inputs
+            .account_route
+            .map_or(provider, |route| route.provider.as_str());
+        // A pool or decision can restrict which account is allowed. The previous run alone
+        // is not evidence that these constraints are met.
+        if previous_provider != provider
+            || previous_routing_provider != routing_provider
+            || inputs.pool.is_some()
+            || inputs.decision_id.is_some()
+        {
+            return None;
+        }
+        let selection = AuthSelection::deserialize(start.auth_selection.as_ref()?).ok()?;
+        let path = selection.account_decision.as_ref()?.path.as_str();
+        if !matches!(path, ACCOUNT_DECISION_ROUTED | ACCOUNT_DECISION_UNREACHABLE) {
+            return None;
+        }
+        let method = match selection.auth_method.as_deref() {
+            Some(method) => AuthMethod::from_token(method)?,
+            // Older unreachable records froze a static Broca key, not an opaque vault id.
+            None => CredentialId::parse(&selection.credential_id)?.method,
+        };
+        let vault_id = selection
+            .resolved_credential_id
+            .as_deref()
+            .unwrap_or(&selection.credential_id);
+        // A refresh may have finished while routing was silent. Use the rows broca now holds
+        // without waiting for any work at the vault.
+        let (listing, _) = self.listing.get()?;
+        let row = listing.credentials.iter().find(|row| {
+            row.id == vault_id
+                && row.state == "active"
+                && row.operations.iter().any(|op| op == "read")
+        })?;
+        // A subscription pin is offered by its exact vault id. Do not replace it with a
+        // different credential, even if they authenticate the same account.
+        let matches_account_pin = || {
+            vault_id == inputs.static_credential.to_id_string()
+                && selection
+                    .account_ref
+                    .as_deref()
+                    .zip(row.account_id.as_deref())
+                    .is_some_and(|(previous, listed)| same_chosen_account(method, previous, listed))
+        };
+        if self.caller_method.is_some_and(|pin| pin != method)
+            || inputs.credential_id.is_some_and(|pin| pin != vault_id)
+            || (inputs.caller_named_account && !matches_account_pin())
+            || self.on_account_wall(&selection, method)
+        {
+            return None;
+        }
+        Some((selection, method))
+    }
+
+    fn on_account_wall(&self, selection: &AuthSelection, method: AuthMethod) -> bool {
+        if self.previous.paused.is_none() && self.previous.finished.is_none() {
+            return false;
+        }
+        let now = self.clock.map_or_else(
+            || broca_core::clock::epoch_millis().unwrap_or_default(),
+            broca_core::Clock::now_ms,
+        );
+        let same_account = |account: Option<&str>, credential: Option<&str>| match account {
+            Some(account) => selection
+                .account_ref
+                .as_deref()
+                .is_some_and(|chosen| same_chosen_account(method, account, chosen)),
+            None => credential.is_none_or(|id| id == selection.credential_id),
+        };
+        // The fold keeps the final pause and error, not errors recovered by a later attempt.
+        if self.previous.paused == Some(PauseReason::AccountLimit)
+            && self
+                .previous
+                .account_limit_pause
+                .as_ref()
+                .is_some_and(|pause| {
+                    same_account(
+                        pause["account_ref"].as_str(),
+                        pause["credential_id"].as_str(),
+                    ) && pause["resets_at_ms"]
+                        .as_u64()
+                        .or_else(|| pause["resume_not_before_ms"].as_u64())
+                        .is_some_and(|reset| reset > now)
+                })
+        {
+            return true;
+        }
+        self.previous
+            .end_error
+            .as_ref()
+            .and_then(|error| ProviderError::deserialize(error).ok())
+            .is_some_and(|error| {
+                if error.is_account_limit_exhausted() {
+                    error.resets_at_ms.is_some_and(|reset| reset > now)
+                        && same_account(
+                            error.account_ref.as_deref(),
+                            error.credential_id.as_deref(),
+                        )
+                } else {
+                    (is_credential_refusal(&error, Some(method.as_token()))
+                        || error.provider_code.as_deref() == Some("credential_refused"))
+                        && error
+                            .credential_id
+                            .as_deref()
+                            .is_none_or(|id| id == selection.credential_id)
+                }
+            })
     }
 }
 
@@ -2054,13 +2197,27 @@ fn warm_credential<'a>(
 /// Decide how a fresh run's account is chosen, asking routing when there is a choice to make.
 /// `listing` yields broca's latest vault listing; it is awaited under the same `deadline` as
 /// routing's answer. `Err` refuses the send and nothing is written: routing's refusal is
-/// answered as `account_selection_refused`, and no usable answer from routing (unreachable, no
-/// decision by `deadline`, or a pick broca did not offer) as `routing_unavailable`.
+/// answered as `account_selection_refused`, and no usable answer as `routing_unavailable`.
 pub async fn choose_account<L>(
     client: &RoutingClient,
     inputs: ChoiceInputs<'_>,
     listing: L,
     deadline: tokio::time::Instant,
+) -> Result<AccountChoice, ChoiceRefusal>
+where
+    L: std::future::Future<Output = Option<Arc<ScopedList>>>,
+{
+    choose_account_with_reuse(client, inputs, listing, deadline, None).await
+}
+
+/// Like [`choose_account`], but a fresh run may reuse its preceding run's usable selection
+/// if routing never answers. An answered refusal or invalid pick still refuses the send.
+pub async fn choose_account_with_reuse<L>(
+    client: &RoutingClient,
+    inputs: ChoiceInputs<'_>,
+    listing: L,
+    deadline: tokio::time::Instant,
+    reuse: Option<AccountReuse<'_>>,
 ) -> Result<AccountChoice, ChoiceRefusal>
 where
     L: std::future::Future<Output = Option<Arc<ScopedList>>>,
@@ -2126,8 +2283,8 @@ where
     }
     // Every other run asks routing, whatever its method and however many accounts serve it,
     // so routing's account blocks, the quota it keeps free on each account and its concurrency
-    // caps apply to every run it admits. There is no static fallback: no listing within the budget is a transient refusal, and routing's
-    // own refusal is a wait, never a cue to use an account anyway.
+    // caps apply to every run it admits. Without a listing we cannot verify the previous
+    // credential is usable; routing's own refusal never lets us use an account anyway.
     let Ok(Some(listing)) = tokio::time::timeout_at(deadline, listing).await else {
         return Err(ChoiceRefusal::Unavailable(RoutingUnavailable::unreachable()));
     };
@@ -2172,6 +2329,19 @@ where
     // admission, so the request broca sent is the only record of what was refused. It carries
     // routing identifiers and sizes, never a credential.
     let sent = params.to_string();
+    let reuse = |reason: &str| {
+        let (mut selection, method) = reuse.as_ref()?.selection(&inputs)?;
+        tracing::info!(
+            target: "accounts",
+            session = %broca_core::session_addr(inputs.session),
+            run_id = %inputs.run_id,
+            credential_id = %selection.credential_id,
+            %reason,
+            "routing gave no account; reusing the session's previous account"
+        );
+        selection.account_decision = Some(decision(ACCOUNT_DECISION_UNREACHABLE, None, None));
+        Some(AccountChoice::Reused(Box::new(selection), method))
+    };
     match client.account_for(params, deadline).await {
         AccountForOutcome::Chosen {
             account_id,
@@ -2216,8 +2386,11 @@ where
             })
         }
         AccountForOutcome::Unreachable(cause) => {
-            record_diagnostic_refusal(provider, "routing_unavailable");
             client.counters.bump("unreachable");
+            if let Some(reused) = reuse(&cause) {
+                return Ok(reused);
+            }
+            record_diagnostic_refusal(provider, "routing_unavailable");
             tracing::warn!(
                 target: "accounts",
                 "routing gave no account for run {} ({cause}); the send is refused \
@@ -2227,8 +2400,11 @@ where
             Err(ChoiceRefusal::Unavailable(RoutingUnavailable::unreachable()))
         }
         AccountForOutcome::NoDecisionWithinBudget => {
-            record_diagnostic_refusal(provider, "routing_unavailable");
             client.counters.bump("no_decision_within_budget");
+            if let Some(reused) = reuse("no_decision_within_budget") {
+                return Ok(reused);
+            }
+            record_diagnostic_refusal(provider, "routing_unavailable");
             let budget_ms = ADMISSION_BUDGET.as_millis() as u64;
             tracing::warn!(
                 target: "routing",
@@ -2904,19 +3080,7 @@ impl RunReporter {
         auth_method: Option<&str>,
         credential_id: Option<&str>,
     ) {
-        let refused = matches!(
-            error.provider_code.as_deref(),
-            Some(
-                "billing_exhausted"
-                    | "credit_insufficient"
-                    | "account_not_entitled"
-                    | "usage_not_included"
-                    | OAUTH_NOT_ALLOWED_FOR_ORGANIZATION
-            )
-        ) || (auth_method == Some("apikey")
-            && error.class == ErrorClass::Auth
-            && matches!(error.status, Some(401 | 403)));
-        if refused {
+        if is_credential_refusal(error, auth_method) {
             let _ = self.tx.send(ReportEvent::CredentialRefused {
                 wal_seq,
                 credential_id: credential_id
@@ -2926,6 +3090,21 @@ impl RunReporter {
             });
         }
     }
+}
+
+fn is_credential_refusal(error: &ProviderError, auth_method: Option<&str>) -> bool {
+    matches!(
+        error.provider_code.as_deref(),
+        Some(
+            "billing_exhausted"
+                | "credit_insufficient"
+                | "account_not_entitled"
+                | "usage_not_included"
+                | OAUTH_NOT_ALLOWED_FOR_ORGANIZATION
+        )
+    ) || (auth_method == Some("apikey")
+        && error.class == ErrorClass::Auth
+        && matches!(error.status, Some(401 | 403)))
 }
 
 impl broca_core::AccountReporter for RunReporter {

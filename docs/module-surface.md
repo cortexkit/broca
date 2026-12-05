@@ -250,9 +250,15 @@ with `unknown_module`, `target_unavailable` or `module_removed` clears the id an
 the catalog once; another disappearance refusal ends that open. A warming provider retains
 bounded backoff without another catalog read. A stale route handle alone reopens the cached
 provider, and requests are retried only when the stale handle proves non-delivery.
-No verified provider gives the existing transient `routing_unavailable` admission refusal.
-Multiple verified providers also refuse without opening either, with the distinct logged
-diagnostic `routing_provider_ambiguous` and the same transient `routing_unavailable` refusal.
+No verified provider counts as no routing answer. Multiple verified providers also count as
+no answer, without opening either, and log the distinct diagnostic `routing_provider_ambiguous`.
+If routing gives no answer at admission, including a timeout or malformed reply, broca can reuse
+the account frozen by the session's immediately preceding `routed` or `unreachable` run. The
+provider must match, the credential must still be listed and usable without sign-in, and that
+run must not have ended on a credential refusal or an account limit whose reset is still ahead.
+The new run records `unreachable` with no routing admission or reports. Without a usable previous
+account the send is refused with transient `routing_unavailable`. Routing's own refusal is never
+overridden.
 
 #### What broca advertises to routing
 
