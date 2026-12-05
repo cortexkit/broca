@@ -2572,10 +2572,12 @@ async fn vault_dependency_is_resolved_after_registering() {
         .as_deref()
         .expect("degraded health has detail");
     assert!(detail.contains("vault: credentials module not catalog-live"));
+    // The rig runs no model catalog module, so broca's first catalog polls find none. Within its
+    // first minutes that reads as startup warm-up, not a catalog fault; the vault keeps the
+    // status degraded.
     assert!(
-        detail.contains("no in-memory fusiform catalog")
-            && detail.contains("no last-known-good catalog"),
-        "a rig with neither fusiform nor an LKG reports both missing catalog sources: {detail}"
+        detail.contains("waiting for the model catalog's first release"),
+        "a rig with no catalog module reports catalog warm-up beside the vault: {detail}"
     );
     assert_eq!(
         health.metrics.unwrap()["vault"],
