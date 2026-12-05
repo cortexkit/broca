@@ -39,6 +39,71 @@ async fn warm(actor: &mut StoreActor<LocalBackend>) -> crate::actor::WarmOutcome
     result.await.unwrap()
 }
 
+#[cfg(feature = "test-clock")]
+const HOURS_WARM_DUE_MS: u64 = 1_893_488_399_000; // 2030-01-01 08:59:59 UTC
+
+#[cfg(feature = "test-clock")]
+async fn dispatch_hours_warm_at(now_ms: u64) -> (crate::actor::WarmOutcome, usize, bool) {
+    let sent_at_ms = HOURS_WARM_DUE_MS - 3_570_000;
+    let mut history = converted_at("finished-head", sent_at_ms - 1_000);
+    for record in &mut history.records {
+        if let Record::RunStart(start) = record {
+            start.keep_warm = Some(json!({"hours": {"from": "08:00", "to": "09:00", "tz": "UTC"}}));
+        }
+    }
+    let attempt = history
+        .records
+        .iter_mut()
+        .rev()
+        .find_map(|record| match record {
+            Record::Attempt(attempt) if attempt.reached_cache == Some(true) => Some(attempt),
+            _ => None,
+        })
+        .unwrap();
+    attempt.sent_at_ms = Some(sent_at_ms);
+    attempt.ts_ms = sent_at_ms;
+
+    let cipher = Cipher::None;
+    let side = super::super::side(cipher).await;
+    let clock = Arc::new(AtomicU64::new(sent_at_ms));
+    let executor = Arc::new(Warming {
+        clock: Some(clock.clone()),
+        ..Default::default()
+    });
+    let mut actor = head(&side, cipher, executor.clone(), history, clock.clone()).await;
+    actor.arm_idle_warm().await;
+    let registry = side.registry.handle();
+    assert_eq!(registry.idle_warm_due_ms(&bind()), Some(HOURS_WARM_DUE_MS));
+
+    // Deliver the timer's actor command at a controlled wall time, without waiting for a timer.
+    clock.store(now_ms, Ordering::SeqCst);
+    let outcome = warm(&mut actor).await;
+    assert_eq!(executor.quota_configs.lock().unwrap().len(), 1);
+    let sends = executor.sent.lock().unwrap().len();
+    let armed = registry.has_idle_warm(&bind());
+    side.registry.stop_and_seal().await;
+    (outcome, sends, armed)
+}
+
+#[cfg(feature = "test-clock")]
+#[tokio::test]
+async fn idle_hours_warm_dispatched_after_window_does_not_send() {
+    let (outcome, sends, armed) = dispatch_hours_warm_at(HOURS_WARM_DUE_MS + 2_000).await;
+    assert_eq!(sends, 0, "an idle warm must not send at 09:00:01 UTC");
+    assert!(
+        matches!(outcome, crate::actor::WarmOutcome::Error(reason) if reason == "outside_hours")
+    );
+    assert!(!armed, "the hours timer stopped");
+}
+
+#[cfg(feature = "test-clock")]
+#[tokio::test]
+async fn idle_hours_warm_dispatched_on_time_sends() {
+    let (outcome, sends, _) = dispatch_hours_warm_at(HOURS_WARM_DUE_MS).await;
+    assert_eq!(sends, 1, "an idle warm still sends at 08:59:59 UTC");
+    assert!(matches!(outcome, crate::actor::WarmOutcome::Warmed(_)));
+}
+
 async fn idle_head_uses_hour_lifetime_and_stops_at_durable_cap(cipher: Cipher) {
     let side = super::super::side(cipher).await;
     let history = converted("finished-head");

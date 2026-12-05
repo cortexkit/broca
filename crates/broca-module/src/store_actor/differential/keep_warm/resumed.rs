@@ -183,6 +183,10 @@ struct Converted {
 /// Times are moved forward by the age of the fixture, so its last request is as recent as when
 /// it was written and a cache it warmed is still alive.
 fn converted(name: &str) -> Converted {
+    converted_at(name, crate::actor::epoch_ms())
+}
+
+fn converted_at(name: &str, now_ms: u64) -> Converted {
     let text = match name {
         "open-tool-wait" => include_str!("resumed/fixtures/open-tool-wait.json"),
         "closed-tool-wait" => include_str!("resumed/fixtures/closed-tool-wait.json"),
@@ -204,7 +208,7 @@ fn converted(name: &str) -> Converted {
             .map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap())
             .collect()
     };
-    let age = crate::actor::epoch_ms() - fixture["generated_at_ms"].as_u64().unwrap();
+    let age = now_ms - fixture["generated_at_ms"].as_u64().unwrap();
     let records = fixture["records"]
         .as_array()
         .unwrap()

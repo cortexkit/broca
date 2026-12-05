@@ -100,6 +100,15 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> St
                 return;
             }
         };
+        // A timer can come due inside the window but be handled after it closes.
+        if idle_auto && self.idle_warm_outside_hours() {
+            let reason = broca_core::keep_warm::STOP_OUTSIDE_HOURS;
+            if let Some(registry) = &self.registry {
+                registry.stop_idle_warm(&self.key, reason);
+            }
+            let _ = reply.send(WarmOutcome::Error(reason.into()));
+            return;
+        }
         let executor = Arc::clone(&self.executor);
         let job = prepared.job;
         let task = tokio::spawn(async move {

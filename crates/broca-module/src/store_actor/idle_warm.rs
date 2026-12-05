@@ -4,8 +4,17 @@
 //! warms only inside its window.
 
 use broca_core::keep_warm_wait::WarmTiming;
+use broca_protocol::request::KeepWarm;
 use broca_session_loop::writer::Writer as _;
-use broca_session_store::record::Record;
+use broca_session_store::record::{Record, RunStart};
+
+fn frozen_keep_warm(start: &RunStart) -> KeepWarm {
+    start
+        .keep_warm
+        .clone()
+        .and_then(|keep_warm| serde_json::from_value(keep_warm).ok())
+        .unwrap_or_default()
+}
 
 impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> super::StoreActor<B> {
     /// Newest first, no farther back than the last real model attempt.
@@ -75,11 +84,7 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> su
         {
             return Err("unfinished_or_one_shot".into());
         }
-        let keep_warm: broca_protocol::request::KeepWarm = start
-            .keep_warm
-            .clone()
-            .and_then(|keep_warm| serde_json::from_value(keep_warm).ok())
-            .unwrap_or_default();
+        let keep_warm = frozen_keep_warm(start);
         if !keep_warm.warms() {
             return Err("keep_warm_off".into());
         }
@@ -106,7 +111,7 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> su
         )
         .map_err(|_| "cache_expired")?;
         // Only `auto` is priced; the other modes warm without a rate.
-        let auto = keep_warm == broca_protocol::request::KeepWarm::Auto;
+        let auto = keep_warm == KeepWarm::Auto;
         let costs = if auto {
             let prefix = run
                 .last_step_usage
@@ -144,6 +149,17 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> su
         broca_core::keep_warm::allows_warm(&keep_warm, costs, spent, warms, due)
             .map_err(|(reason, _)| reason.to_owned())?;
         Ok(due)
+    }
+
+    pub(super) fn idle_warm_outside_hours(&self) -> bool {
+        let keep_warm = self
+            .session
+            .operations()
+            .run
+            .as_ref()
+            .and_then(|run| run.start.as_ref())
+            .map(frozen_keep_warm);
+        matches!(keep_warm, Some(KeepWarm::Hours(hours)) if !hours.contains((self.now_ms)()))
     }
 
     pub(super) async fn arm_idle_warm(&self) {
