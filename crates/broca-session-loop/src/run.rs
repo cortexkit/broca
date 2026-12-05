@@ -2297,13 +2297,13 @@ where
                         // the last steered, else the conversation's last) and, on a route that
                         // needs it last, with no user message to follow it in this request. Any
                         // later send that may steer counts as a user message following it.
-                        let mut preceding: Option<Message> = run
+                        let mut preceding = run
                             .pending_steers
                             .iter()
                             .rev()
                             .find_map(|pending| pending.messages.last())
                             .or(conversation.newest().map(|message| &**message))
-                            .cloned();
+                            .map(std::borrow::Cow::Borrowed);
                         let last_user = queued.iter().rposition(|(_, send)| {
                             !send.order.expired_at(now)
                                 && send.order.modes.contains(&DeliveryMode::Steer)
@@ -2321,7 +2321,7 @@ where
                             let boundary = Boundary {
                                 turn_system: seams
                                     .provider
-                                    .turn_system_possible(preceding.as_ref(), followed_by_user),
+                                    .turn_system_possible(preceding.as_deref(), followed_by_user),
                                 ..Boundary::STEP
                             };
                             let (mode, placement, input) =
@@ -2354,7 +2354,7 @@ where
                                 })
                             }));
                             if let Some(last) = input.last() {
-                                preceding = Some(last.clone());
+                                preceding = Some(std::borrow::Cow::Owned(last.clone()));
                             }
                             batch.push(Record::Delivery(Delivery {
                                 submission_id: pending.submission_id.clone(),
