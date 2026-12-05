@@ -17,14 +17,17 @@
 #[path = "../../broca-wire/tests/support/run_usage.rs"]
 mod usage_compat;
 
+#[path = "common/broca_catalog_readiness.rs"]
+mod broca_catalog_readiness;
 #[path = "common/stored_log.rs"]
 mod stored_log;
 use broca_session_store::record::Record;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use broca_subc::{RouteOpenRetry, SubcConnection};
-use subc_control::ConsumerIdentity;
+use subc_control::{CatalogEntry, ConsumerIdentity};
 use subc_protocol::scope::ScopeSelector;
 use subc_protocol::Principal;
 use tokio::process::{Child, Command};
@@ -469,6 +472,79 @@ async fn project_identity_open(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BrocaChild {
+    pid: u32,
+    start_time: u64,
+}
+
+async fn project_identity_reopen<T, Observed>(
+    stopped: BrocaChild,
+    mut observe: impl FnMut() -> Observed,
+    open: impl std::future::Future<Output = T>,
+) -> T
+where
+    Observed: std::future::Future<Output = Result<(BrocaChild, Arc<Vec<CatalogEntry>>), String>>,
+{
+    // The catalog has no process identity. Wait for a different child before accepting its
+    // entry: the daemon releases the old registration before respawning. A new roster entry
+    // alone is too early, because it is written before the replacement sends HELLO.
+    broca_test_support::wait_until("replacement broca's ready registration", || {
+        let observed = observe();
+        async move {
+            let (child, catalog) = observed.await?;
+            if child == stopped {
+                return Err(format!(
+                    "the roster still names the killed broca: {stopped:?}"
+                ));
+            }
+            broca_catalog_readiness::registered_for_bind(&catalog, "broca")
+        }
+    })
+    .await;
+    open.await
+}
+
+#[tokio::test]
+async fn project_identity_reopen_waits_for_replacement_registration() {
+    let stopped = BrocaChild {
+        pid: 10,
+        start_time: 100,
+    };
+    let replacement = BrocaChild {
+        pid: 11,
+        start_time: 110,
+    };
+    let ready = CatalogEntry::new("broca", vec![], vec!["route.bind".into()]);
+    let mut warming = ready.clone();
+    warming.ready = false;
+    let mut snapshots = [
+        (stopped, vec![ready.clone()]),
+        (replacement, vec![]),
+        (replacement, vec![warming]),
+        (replacement, vec![ready]),
+    ]
+    .into_iter();
+    let observations = std::cell::Cell::new(0);
+
+    project_identity_reopen(
+        stopped,
+        || {
+            let (child, catalog) = snapshots.next().expect("only four observations are needed");
+            observations.set(observations.get() + 1);
+            std::future::ready(Ok((child, Arc::new(catalog))))
+        },
+        async {
+            assert_eq!(
+                observations.get(),
+                4,
+                "route.open ran before the replacement's ready registration"
+            );
+        },
+    )
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn project_identity_existing_unscoped_and_scoped_resume_on_legacy_addresses() {
     for (scoped, old_folder) in [
@@ -514,24 +590,11 @@ async fn project_identity_existing_unscoped_and_scoped_resume_on_legacy_addresse
         let run_id = first["result"]["run_id"].as_str().unwrap().to_owned();
         let prefix = rig.debug_records(&legacy).await;
         owner.route_close(&route).await.unwrap();
-        let roster: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(
-                rig.dir
-                    .join("runtime/data-home/cortexkit/run/live-children.json"),
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        let child = roster["children"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|child| child["module_id"] == "broca")
-            .unwrap();
-        let pid = u32::try_from(child["pid"].as_u64().unwrap()).unwrap();
-        let birth = child["start_time"]
-            .as_u64()
-            .expect("roster child start time");
+        let stopped = rig.broca_child().expect("the rig has a supervised broca");
+        let BrocaChild {
+            pid,
+            start_time: birth,
+        } = stopped;
         let process = subc_os::Process::open(pid).unwrap().unwrap();
         assert_eq!(
             subc_os::parent_pid(pid),
@@ -555,7 +618,19 @@ async fn project_identity_existing_unscoped_and_scoped_resume_on_legacy_addresse
         std::fs::create_dir_all(&other_root).unwrap();
         let mut rebound = legacy.clone();
         rebound.project_root = other_root.canonicalize().unwrap();
-        let reopened = project_identity_open(&owner, &rebound, scoped).await;
+        let reopened = project_identity_reopen(
+            stopped,
+            || async {
+                let child = rig.broca_child()?;
+                let catalog = owner
+                    .catalog_list()
+                    .await
+                    .map_err(|error| error.to_string())?;
+                Ok((child, catalog))
+            },
+            project_identity_open(&owner, &rebound, scoped),
+        )
+        .await;
         let second = send(&owner, &reopened, "first-consult-round")
             .await
             .unwrap();
@@ -1018,6 +1093,28 @@ impl Rig {
             .route_close(&route)
             .await
             .expect("close readiness route");
+    }
+
+    fn broca_child(&self) -> Result<BrocaChild, String> {
+        let bytes = std::fs::read(
+            self.dir
+                .join("runtime/data-home/cortexkit/run/live-children.json"),
+        )
+        .map_err(|error| error.to_string())?;
+        let roster: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
+        let child = roster["children"]
+            .as_array()
+            .and_then(|children| children.iter().find(|child| child["module_id"] == "broca"))
+            .ok_or("broca is absent from the daemon's live-child roster")?;
+        let pid = child["pid"]
+            .as_u64()
+            .and_then(|pid| u32::try_from(pid).ok())
+            .ok_or("broca's roster entry has no valid PID")?;
+        let start_time = child["start_time"]
+            .as_u64()
+            .ok_or("broca's roster entry has no start time")?;
+        Ok(BrocaChild { pid, start_time })
     }
 
     async fn wait_for_file(&self, path: &Path) -> String {
