@@ -543,6 +543,8 @@ struct Walk<'a> {
     indeterminate: broca_core::projection::IndeterminateToolCalls,
     /// Send ids by the sequence of the steer receipt that the placed copies name.
     pending_steers: BTreeMap<u64, String>,
+    /// Receipt seqs of steers whose copies were placed since the last step start.
+    placed_steers: Vec<u64>,
     found: Option<ReconciledRunState>,
     admission_error_detail: Option<Box<Value>>,
     auth_selection: Option<broca_records::record::AuthSelection>,
@@ -582,6 +584,7 @@ impl<'a> Walk<'a> {
             last_step_finish_reason: None,
             indeterminate: Default::default(),
             pending_steers: BTreeMap::new(),
+            placed_steers: Vec::new(),
             found: None,
             admission_error_detail: None,
             auth_selection: None,
@@ -708,6 +711,12 @@ impl<'a> Walk<'a> {
             }
             Record::StepStart(_) => {
                 self.active_zero_step_seed = false;
+                // Steers placed just ahead of this start reach the model with it. A step resent
+                // after a timed account-limit pause starts with no placements, so steers that
+                // arrived during its refused attempt stay undelivered until a later step.
+                for seq in std::mem::take(&mut self.placed_steers) {
+                    self.pending_steers.remove(&seq);
+                }
                 if self.usage_active {
                     self.steps.boundary();
                 }
@@ -738,8 +747,15 @@ impl<'a> Walk<'a> {
             Record::Input(input)
                 if input.run_id == self.run_id && input.placement == Placement::Steer =>
             {
-                if let Some(receipt_seq) = input.receipt_seq {
-                    self.pending_steers.remove(&receipt_seq);
+                // A copy placed with a step start was delivered; one placed with the run's end
+                // (a cancel or the last step) never reached the model and stays undelivered.
+                match input.receipt_seq {
+                    Some(receipt_seq) => self.placed_steers.push(receipt_seq),
+                    // A copy without a receipt seq comes from a boundary that placed every
+                    // waiting steer.
+                    None => self
+                        .placed_steers
+                        .extend(self.pending_steers.keys().copied()),
                 }
             }
             Record::EntryFacts(facts) if facts.run_id.as_deref() == Some(self.run_id) => {
@@ -846,6 +862,7 @@ impl<'a> Walk<'a> {
         self.budget_detail = None;
         self.context_ceiling = None;
         self.pending_steers.clear();
+        self.placed_steers.clear();
         self.active_zero_step_seed = start.seeded == Some(true);
         self.has_completed_step = false;
         self.total_usage = Default::default();

@@ -1078,7 +1078,7 @@ async fn account_limit_timer_replays_before_placing_pending_input() {
 }
 
 #[tokio::test]
-async fn account_limit_terminal_status_counts_only_unplaced_steers() {
+async fn account_limit_terminal_status_lists_steers_no_step_delivered() {
     use broca_protocol::{Delivery, RunFinishReason};
     use broca_session_store::{
         backend::{LocalBackend, SessionAddr},
@@ -1105,8 +1105,10 @@ async fn account_limit_terminal_status_counts_only_unplaced_steers() {
                     .unwrap(),
                 crate::actor::CancelOutcome::Ack
             );
+            // Cancelling places the steer's copy with the run's end, so no step showed it to
+            // the model: it is still undelivered.
             let cancelled = side.wait_state("r1", "cancelled").await;
-            assert_eq!(cancelled["undelivered_steers"], json!([]));
+            assert_eq!(cancelled["undelivered_steers"], json!(["steer"]));
             side.stop().await;
         } else {
             // Normal cancellation writes the steer copy with the end. Write an end without any
