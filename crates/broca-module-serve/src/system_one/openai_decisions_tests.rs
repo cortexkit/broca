@@ -19,7 +19,7 @@ use super::*;
 const PREDICATE: &str =
     r#"{"model":"gpt-6-luna","answers":[{"name":"q","type":"predicate","probability":0.10}]}"#;
 #[derive(Default)]
-struct Stub {
+pub(super) struct Stub {
     responses: Mutex<VecDeque<(u16, String, Option<String>)>>,
     received: Mutex<Vec<(String, String)>>,
 }
@@ -37,7 +37,9 @@ impl CredentialSource for Token {
     }
 }
 
-async fn start(responses: Vec<(u16, String, Option<String>)>) -> (Arc<Stub>, Arc<OpenAiDecisions>) {
+pub(super) async fn start(
+    responses: Vec<(u16, String, Option<String>)>,
+) -> (Arc<Stub>, Arc<OpenAiDecisions>) {
     let stub = Arc::new(Stub {
         responses: Mutex::new(responses.into()),
         ..Stub::default()

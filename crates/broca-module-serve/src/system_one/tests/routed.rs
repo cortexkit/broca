@@ -2967,6 +2967,9 @@ async fn routed_restart_after_account_failure_before_cascade_cannot_dispatch_aga
     }
 }
 
+#[path = "routed/billing.rs"]
+mod billing;
+
 #[path = "routed/exits.rs"]
 mod exits;
 

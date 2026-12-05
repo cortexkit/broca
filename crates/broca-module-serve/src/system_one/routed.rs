@@ -7,7 +7,10 @@ use async_trait::async_trait;
 use broca_store::system_one::{
     BatchClaim, BatchScope, Claimed, Outcome, RoutingRecord, StoredBatch, StoredOutcome,
 };
-use cortexkit_model_batch::estimate::{cost_nanos, nanos_to_usd, usd_to_nanos, Estimate, Rounding};
+use cortexkit_model_batch::{
+    estimate::{cost_nanos, nanos_to_usd, usd_to_nanos, Estimate, Rounding},
+    status::openai::{CREDIT_BALANCE_EXHAUSTED, INSUFFICIENT_QUOTA},
+};
 use cortexkit_role_classifier::{
     errors::{self, ItemError, Refusal, RoutingRefusal},
     identity::BatchIdentity,
@@ -2864,6 +2867,17 @@ async fn provider_call(
                         .account
                         .credential_id
                 );
+                // A missing entitlement does not by itself establish depleted credit.
+                if error.code == errors::ACCOUNT_NOT_ENTITLED
+                    && pin.catalog_id == super::OPENAI_DECISIONS
+                    && matches!(
+                        &reply,
+                        super::ProviderReply::ClassifiedError { provider_code: Some(code), .. }
+                            if matches!(code.as_str(), CREDIT_BALANCE_EXHAUSTED | INSUFFICIENT_QUOTA)
+                    )
+                {
+                    observation["provider_code"] = json!(broca_protocol::error::BILLING_EXHAUSTED);
+                }
             }
             if matches!(
                 reply,
