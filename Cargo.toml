@@ -83,9 +83,9 @@ subc-os = { version = "=0.1.61", features = ["tokio"] }
 cortexkit-lease = "=0.1.9"
 cortexkit-log = "=0.3.7"
 cortexkit-role-harness = "=0.1.0"
-cortexkit-role-tool-provider = "=0.15.26"
+cortexkit-role-tool-provider = "=0.15.27"
 cortexkit-llm-tools = "=0.4.0"
-cortexkit-role-tool-provider-conformance = "=0.15.30"
+cortexkit-role-tool-provider-conformance = "=0.15.31"
 cortexkit-role-llm-runner = "=0.10.12"
 # Recorded v1 requests must keep the exact tag-rendering bytes of their original contract.
 cortexkit-role-llm-runner-v1 = { package = "cortexkit-role-llm-runner", version = "=0.7.48" }
