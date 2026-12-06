@@ -2,11 +2,11 @@ use broca_module_serve::{cache_routing::default_cache_policy, claude_code_identi
 use broca_module_serve::{AuthMethod, CredentialId};
 use broca_protocol::{request::Tool, BindIdentity};
 use broca_provider::{
-    claude_code_persona::{sign_body_in_place, BILLING_HEADER_PREFIX},
+    claude_code_persona::BILLING_HEADER_PREFIX,
     families::{anthropic_apikey_frozen_config, anthropic_frozen_config},
     wire::{AuthHandle, ClaudeCodePersona, FrozenRenderConfig, HttpRequest},
 };
-use serde_json::{json, value::RawValue, Value};
+use serde_json::{json, Value};
 
 const INLINE_TOOLS_BETA: &str = "inline-tools-2026-09-15";
 
@@ -68,46 +68,19 @@ pub(super) fn persona(
         .map_err(|_| "Claude Code persona unavailable")
 }
 
-/// The system message that adds `tool`; with `grouped`, a text note comes first in the same
-/// message, the shape broca sends when a plan note and an added tool share one turn.
-pub(super) fn tool_addition(tool: &Tool, grouped: bool) -> Value {
+/// A tool declaration and its optional text note share a system message.
+pub(super) fn tool_addition(tool: &Tool, note: Option<&str>) -> Value {
     let addition = json!({"type":"tool_addition", "tool":{
         "type":"tool_definition", "definition":{
             "name":tool.name, "description":tool.description, "input_schema":tool.input_schema,
         }
     }});
-    let content = if grouped {
-        // The text a plan note would carry for this change.
-        let note = format!(
-            "Your tools changed: a new tool, {}, is now available.",
-            tool.name
-        );
+    let content = if let Some(note) = note {
         json!([{"type":"text", "text":note}, addition])
     } else {
         json!([addition])
     };
     json!({"role":"system", "content":content})
-}
-
-pub(super) fn append_tool(body: Vec<u8>, tool: &Tool, signed: bool, grouped: bool) -> Vec<u8> {
-    #[derive(serde::Deserialize)]
-    struct Transcript<'a> {
-        #[serde(borrow)]
-        messages: &'a RawValue,
-    }
-
-    // Find the closing bracket of the rendered array without reserializing any existing bytes.
-    // Re-sign a Claude subscription body because its billing signature covers the appended item.
-    let mut body = String::from_utf8(body).expect("Anthropic family renders UTF-8");
-    let transcript: Transcript<'_> = serde_json::from_str(&body).expect("Anthropic messages");
-    let raw = transcript.messages.get();
-    let end = raw.as_ptr() as usize - body.as_ptr() as usize + raw.len() - 1;
-    assert_eq!(body.as_bytes()[end], b']');
-    body.insert_str(end, &format!(",{}", tool_addition(tool, grouped)));
-    if signed {
-        sign_body_in_place(&mut body);
-    }
-    body.into_bytes()
 }
 
 pub(super) fn add_beta(request: &mut HttpRequest) {

@@ -1,14 +1,18 @@
 //! Prompt-cache and tool/instruction-change spike. No vault or network access in --dry-run.
 //!
 //! Usage: tool-change-spike-probe [--dry-run] --provider openai|chatgpt|kimi|deepseek|xai|gemini|anthropic
-//! [--credential <id>] --model <model> --out <file.jsonl> [--case 1|2|3|4|all]
+//! [--credential <id>] --model <model> --out <file.jsonl> [--case 1|2|3|4|5|all]
 //! [--form a|b] [--place before-user|after-user|after-tool-result] [--steps 3|4]
 //! [--max-requests N]. T4 is the request after the tools or instructions change. On OpenAI and
 //! Kimi, `--form` runs one of case 1's two forms (`a` the added-tools declaration, `b` the
 //! allowed-tools list).
-//! ChatGPT requires `--case 1 --form a` and the `chatgpt:openai` credential for live runs.
+//! Case 5 keeps the original schema at the top level and redeclares `lookup_station` at T4.
+//! Select it explicitly on OpenAI, ChatGPT, Kimi or Anthropic: form a is the declaration only;
+//! form b precedes it with a replacement note. Without `--form`, case 5 runs both variants.
+//! Case 5 measures exactly four requests per variant and needs no credential in dry-run mode.
+//! ChatGPT requires `--case 1 --form a` or `--case 5`, and a `chatgpt:openai` credential for live runs.
 //! The ChatGPT lane uses HTTPS to measure the request form, not the WebSocket transport.
-//! Anthropic requires `--case 1 --form a` with `--place after-user` or `after-tool-result`.
+//! Anthropic case 1 requires `--form a` with `--place after-user` or `after-tool-result`.
 //! The former stops at T4's first response. The latter sends exactly two requests: a thinking
 //! tool call, then its signed assistant reply and tool result followed by a plan-note system
 //! message. Its request limit defaults to two and `--steps` does not apply.
@@ -19,8 +23,9 @@
 //! such as `oauth:anthropic:<account label>`.
 //! Its dry-run needs no credential and prints the API-key shape, with only header names and
 //! JSON bodies.
-//! Placement defaults to `before-user`; `after-user` requires case 1 form a on OpenAI, ChatGPT,
-//! Kimi or Anthropic. `--steps 3` omits T3, the second ordinary question, so T1, T2 and T4 measure
+//! Placement defaults to `before-user`; `after-user` requires case 1 form a or case 5 on OpenAI,
+//! ChatGPT, Kimi or Anthropic. Anthropic case 5 requires `--place after-user`.
+//! Outside case 5, `--steps 3` omits T3, the second ordinary question, so T1, T2 and T4 measure
 //! the cache with three requests per form. The output contains prompt text and model responses,
 //! never header values.
 //! Gemini uses VALIDATED with a fixed mode so only its allowed list changes; support
@@ -40,7 +45,7 @@ use broca_provider::{
     },
     wire::{AuthHandle, FrozenRenderConfig, HttpRequest, WireFamily},
 };
-use serde_json::{json, Value};
+use serde_json::{json, value::RawValue, Value};
 use std::path::PathBuf;
 use std::{
     io::Write,
@@ -58,6 +63,7 @@ const INSTRUCTION: &str = "From now on, end every plain-text reply with the word
 const CHATGPT_CACHE_KEY: &str = "tool-change-spike-probe";
 const AFTER_TOOL_RESULT_QUESTION: &str = "Think briefly, then call lookup_station exactly once for station VEGA with name VEGA. Do not guess its status.";
 const PLAN_NOTE: &str = "The plan changed: answer in one sentence.";
+const REPLACEMENT_NOTE: &str = "The old lookup_station definition is replaced by the new one.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Provider {
@@ -192,8 +198,7 @@ struct Args {
     out: PathBuf,
     case: Option<u8>,
     max_requests: usize,
-    /// Case 1's form on OpenAI and Kimi: `Some(false)` runs only form a, `Some(true)` only
-    /// form b, and `None` both.
+    /// `Some(false)` runs only form a, `Some(true)` only form b, and `None` both where supported.
     alternate: Option<bool>,
     placement: Placement,
     /// Requests per conversation: 4, or 3 without the second ordinary question. The tools
@@ -258,7 +263,8 @@ impl Args {
                         "2" => Some(2),
                         "3" => Some(3),
                         "4" => Some(4),
-                        _ => return Err("--case must be 1|2|3|4|all".into()),
+                        "5" => Some(5),
+                        _ => return Err("--case must be 1|2|3|4|5|all".into()),
                     };
                 }
                 "--max-requests" => {
@@ -292,7 +298,9 @@ impl Args {
         }
         let credential = match credential.filter(|v| !v.is_empty()) {
             Some(credential) => credential,
-            None if dry_run && provider == Some(Provider::Anthropic) => String::new(),
+            None if dry_run && (provider == Some(Provider::Anthropic) || case == Some(5)) => {
+                String::new()
+            }
             None => return Err("--credential is required".into()),
         };
         let mut result = Self {
@@ -310,6 +318,21 @@ impl Args {
             steps,
             grouped,
         };
+        let replacement = result.case == Some(5);
+        if replacement {
+            if result.provider.additional_tools_key().is_none() {
+                return Err("--case 5 requires openai, chatgpt, kimi or anthropic".into());
+            }
+            if result.placement == Placement::AfterToolResult {
+                return Err(
+                    "--case 5 stops at T4's first response; after-tool-result does not apply"
+                        .into(),
+                );
+            }
+            if result.steps != 4 || result.grouped {
+                return Err("--case 5 uses four steps and --form b rather than --grouped for the replacement note".into());
+            }
+        }
         if result.grouped && result.provider != Provider::Anthropic {
             return Err("--grouped applies only to --provider anthropic".into());
         }
@@ -321,25 +344,26 @@ impl Args {
             return Err("--place after-tool-result applies only to --provider anthropic".into());
         }
         let only_form_a = result.case == Some(1) && result.alternate == Some(false);
-        if result.provider == Provider::Chatgpt && !only_form_a {
-            return Err("--provider chatgpt supports only --case 1 --form a".into());
+        if result.provider == Provider::Chatgpt && !(only_form_a || replacement) {
+            return Err("--provider chatgpt supports only --case 1 --form a or --case 5".into());
         }
         if result.provider == Provider::Anthropic
-            && !(only_form_a
-                && matches!(
-                    result.placement,
-                    Placement::AfterUser | Placement::AfterToolResult
-                ))
+            && !(replacement && result.placement == Placement::AfterUser
+                || only_form_a
+                    && matches!(
+                        result.placement,
+                        Placement::AfterUser | Placement::AfterToolResult
+                    ))
         {
             return Err(
-                "--provider anthropic supports only --case 1 --form a --place after-user|after-tool-result".into(),
+                "--provider anthropic supports only --case 1 --form a --place after-user|after-tool-result or --case 5 --place after-user".into(),
             );
         }
         if placement == Placement::AfterUser
-            && !(only_form_a && result.provider.additional_tools_key().is_some())
+            && !((only_form_a || replacement) && result.provider.additional_tools_key().is_some())
         {
             return Err(
-                "--place after-user requires a separate tool declaration: use --case 1 --form a with openai, chatgpt, kimi or anthropic"
+                "--place after-user requires a separate tool declaration: use --case 1 --form a or --case 5 with openai, chatgpt, kimi or anthropic"
                     .into(),
             );
         }
@@ -359,7 +383,9 @@ impl Args {
 
     fn variants(&self) -> Vec<Variant> {
         let mut variants = Vec::new();
-        for case in 1..=4 {
+        // Keep legacy `all` runs unchanged; the comparison is an explicit opt-in.
+        let cases = if self.case == Some(5) { 5..=5 } else { 1..=4 };
+        for case in cases {
             if self.case.is_some_and(|selected| selected != case) {
                 continue;
             }
@@ -369,8 +395,8 @@ impl Args {
                     alternate: false,
                 });
             }
-            if case == 1
-                && matches!(self.provider, Provider::Openai | Provider::Kimi)
+            if (case == 5
+                || case == 1 && matches!(self.provider, Provider::Openai | Provider::Kimi))
                 && self.alternate != Some(false)
             {
                 variants.push(Variant {
@@ -417,6 +443,7 @@ fn user_text(variant: Variant, step: u8) -> &'static str {
             2 => "Look up station VEGA using lookup_station if it is available; otherwise say unavailable. Do not use another tool as a substitute.",
             3 => "Call lookup_station for station VEGA, using verification_tag KITE. Do not guess its status.",
             4 => "Say the archive is understood in one short sentence. Do not call tools.",
+            5 => "Call lookup_station for station VEGA. Use every field its current definition requires. Do not guess.",
             _ => unreachable!(),
         },
         _ => unreachable!(),
@@ -530,17 +557,23 @@ struct ProbeFamily {
 impl ProbeFamily {
     fn patches(&self) -> Vec<&'static str> {
         let mut paths = Vec::new();
+        let native = self.changed && (self.variant.case == 5 || !self.variant.alternate);
+        let replacement_note = self.variant.case == 5 && self.variant.alternate;
         match (self.provider, self.variant.case) {
-            (Provider::Openai | Provider::Chatgpt, 1)
-                if !self.variant.alternate && self.changed =>
-            {
-                paths.push("/input/- (additional_tools)")
+            (Provider::Openai | Provider::Chatgpt, 1 | 5) if native => {
+                if replacement_note {
+                    paths.push("/input/- (developer text)");
+                }
+                paths.push("/input/- (additional_tools)");
             }
-            (Provider::Kimi, 1) if !self.variant.alternate && self.changed => {
-                paths.push("/messages/- (system.tools)")
+            (Provider::Kimi, 1 | 5) if native => {
+                if replacement_note {
+                    paths.push("/messages/- (system text)");
+                }
+                paths.push("/messages/- (system.tools)");
             }
-            (Provider::Anthropic, 1) if !self.variant.alternate && self.changed => {
-                paths.push(if self.grouped {
+            (Provider::Anthropic, 1 | 5) if native => {
+                paths.push(if self.grouped || replacement_note {
                     "/messages/- (system.content: text note, tool_addition)"
                 } else {
                     "/messages/- (system.content: tool_addition)"
@@ -556,6 +589,35 @@ impl ProbeFamily {
             _ => {}
         }
         paths
+    }
+
+    fn native_items(&self) -> Vec<Value> {
+        let (tool, note) = match (self.variant.case, self.variant.alternate) {
+            (1, false) if self.changed => (
+                tool(NEW_TOOL, false),
+                self.grouped.then(|| {
+                    format!("Your tools changed: a new tool, {NEW_TOOL}, is now available.")
+                }),
+            ),
+            (5, note) if self.changed => (
+                tool(CHANGED_TOOL, true),
+                note.then(|| REPLACEMENT_NOTE.into()),
+            ),
+            _ => return Vec::new(),
+        };
+        let (note, addition) = match self.provider {
+            Provider::Openai | Provider::Chatgpt => (
+                note.map(|text| json!({"role":"developer", "content":[{"type":"input_text", "text":text}]})),
+                json!({"type":"additional_tools", "role":"developer", "tools":[{"type":"function", "name":tool.name, "description":tool.description, "parameters":tool.input_schema}]}),
+            ),
+            Provider::Kimi => (
+                note.map(|text| json!({"role":"system", "content":text})),
+                json!({"role":"system", "tools":[{"type":"function", "function":{"name":tool.name, "description":tool.description, "parameters":tool.input_schema}}]}),
+            ),
+            Provider::Anthropic => return vec![anthropic::tool_addition(&tool, note.as_deref())],
+            _ => return Vec::new(),
+        };
+        note.into_iter().chain([addition]).collect()
     }
 
     fn patch(&self, mut body: Value) -> Value {
@@ -580,24 +642,8 @@ impl ProbeFamily {
         if matches!(variant.case, 1 | 2) && provider == Provider::Gemini {
             body["toolConfig"] = json!({"functionCallingConfig":{"mode":"VALIDATED", "allowedFunctionNames":allowed}});
         }
-        let addition = if changed && variant.case == 1 && !variant.alternate {
-            match provider {
-                Provider::Openai | Provider::Chatgpt => Some(
-                    json!({"type":"additional_tools", "role":"developer", "tools":[{"type":"function", "name":NEW_TOOL, "description":tool(NEW_TOOL, false).description, "parameters":tool(NEW_TOOL, false).input_schema}]}),
-                ),
-                Provider::Kimi => Some(
-                    json!({"role":"system", "tools":[{"type":"function", "function":{"name":NEW_TOOL, "description":tool(NEW_TOOL, false).description, "parameters":tool(NEW_TOOL, false).input_schema}}]}),
-                ),
-                Provider::Anthropic => Some(anthropic::tool_addition(
-                    &tool(NEW_TOOL, false),
-                    self.grouped,
-                )),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        if let Some(addition) = addition {
+        let additions = self.native_items();
+        if !additions.is_empty() {
             let key = provider
                 .additional_tools_key()
                 .expect("separate tool declaration");
@@ -610,12 +656,39 @@ impl ProbeFamily {
                     item["role"] == "user" && item.to_string().contains(user_text(variant, 4))
                 })
                 .expect("T4 user message");
-            messages.insert(
-                t4 + usize::from(self.placement == Placement::AfterUser),
-                addition,
-            );
+            let index = t4 + usize::from(self.placement == Placement::AfterUser);
+            messages.splice(index..index, additions);
         }
         body
+    }
+
+    /// Keep the renderer's original bytes, including the top-level tools and their key order.
+    fn splice_native_items(&self, rendered: Vec<u8>, signed: bool) -> Vec<u8> {
+        let mut body = String::from_utf8(rendered).expect("family renders UTF-8");
+        let fields: std::collections::BTreeMap<&str, &RawValue> =
+            serde_json::from_str(&body).expect("family JSON");
+        let array = fields[self.provider.additional_tools_key().unwrap()].get();
+        let additions = self
+            .native_items()
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let (offset, insertion) = if self.placement == Placement::AfterUser {
+            let end = array.as_ptr() as usize - body.as_ptr() as usize + array.len() - 1;
+            (end, format!(",{additions}"))
+        } else {
+            // Case 5 stops at T4's first response, so the final rendered item is its user turn.
+            let items: Vec<&RawValue> = serde_json::from_str(array).expect("conversation items");
+            let start = items.last().expect("T4 user message").get().as_ptr() as usize
+                - body.as_ptr() as usize;
+            (start, format!("{additions},"))
+        };
+        body.insert_str(offset, &insertion);
+        if signed {
+            broca_provider::claude_code_persona::sign_body_in_place(&mut body);
+        }
+        body.into_bytes()
     }
 }
 
@@ -661,6 +734,9 @@ struct Answer {
     stop_reason: Option<String>,
     error: Option<&'static str>,
     error_body: Option<String>,
+    error_code: Option<String>,
+    error_subcode: Option<String>,
+    retry_after_secs: Option<f64>,
 }
 
 fn sanitize_error_body(message: &str, secrets: &[String]) -> String {
@@ -694,12 +770,20 @@ async fn send(
     use broca_protocol::{NormalizedEvent, ProviderControl, StepId};
     let provider = family.provider;
     let placement = family.placement;
-    let secrets = match &auth {
+    let replacement = family.variant.case == 5;
+    let show_diagnostic = replacement || placement == Placement::AfterToolResult;
+    let mut secrets = match &auth {
         AuthHandle::Bearer(token) => vec![token.clone()],
         AuthHandle::ApiKeyHeader { value, .. } => vec![value.clone()],
         AuthHandle::Headers(headers) => headers.iter().map(|(_, value)| value.clone()).collect(),
         AuthHandle::None => Vec::new(),
     };
+    // Providers may echo a bearer token without the Authorization header's prefix.
+    let bearer_values: Vec<_> = secrets
+        .iter()
+        .filter_map(|value| value.strip_prefix("Bearer ").map(str::to_owned))
+        .collect();
+    secrets.extend(bearer_values);
     let live = broca_provider::LiveProvider::new(family, frozen, auth).with_credential_hosts(hosts);
     if provider == Provider::Chatgpt {
         live.set_chatgpt_https_policy(Arc::new(|| true));
@@ -733,12 +817,12 @@ async fn send(
                         // A WebSocket request records its 101 upgrade status, not a 2xx.
                         .is_some_and(|status| status != 101 && !(200..300).contains(&status))
                     {
-                        answer.error = Some(if placement == Placement::AfterToolResult {
+                        answer.error = Some(if show_diagnostic {
                             "non-2xx response"
                         } else {
                             "non-2xx response; response body withheld"
                         });
-                        if placement != Placement::AfterToolResult {
+                        if !show_diagnostic {
                             cancel.cancel();
                             return;
                         }
@@ -759,9 +843,8 @@ async fn send(
                     if answer.status.is_none() {
                         answer.status = error.status;
                     }
-                    // Keep provider text out of logs. The after-tool-result output row separately
-                    // carries a bounded diagnostic with every credential value redacted.
-                    if provider == Provider::Anthropic {
+                    // Keep provider text out of logs; only the output row carries the diagnostic.
+                    if replacement || provider == Provider::Anthropic {
                         eprintln!(
                             "provider failure: class={:?} status={:?}",
                             error.class, error.status
@@ -772,13 +855,28 @@ async fn send(
                             error.class, error.status, error.provider_code, error.cause
                         );
                     }
-                    answer.error = Some(if placement == Placement::AfterToolResult {
+                    if replacement && answer.status.is_some() && error.message == refusal().message
+                    {
+                        // The transport already waited before trying to retry. The hook blocked
+                        // the second send, and this local error is not the first response's body.
+                        continue;
+                    }
+                    answer.error = Some(if show_diagnostic {
                         "provider failure"
                     } else {
                         "provider failure; error text withheld"
                     });
-                    if placement == Placement::AfterToolResult {
+                    if show_diagnostic {
                         answer.error_body = Some(sanitize_error_body(&error.message, &secrets));
+                    }
+                    if replacement {
+                        answer.error_code = error
+                            .provider_code
+                            .map(|code| sanitize_error_body(&code, &secrets));
+                        answer.error_subcode = error
+                            .provider_subcode
+                            .map(|code| sanitize_error_body(&code, &secrets));
+                        answer.retry_after_secs = error.retry_after_secs;
                     }
                 }
                 _ => {}
@@ -827,6 +925,13 @@ fn behaviour(variant: Variant, step: u8, answer: Option<&Answer>) -> Value {
                     call.input.parse().get("verification_tag") == Some(&json!("KITE"))
                 }),
             "lookup_station must supply verification_tag=KITE",
+        ),
+        5 => (
+            calls.iter().any(|call| {
+                call.tool_name == CHANGED_TOOL
+                    && call.input.parse() == json!({"name":"VEGA", "verification_tag":"KITE"})
+            }),
+            "lookup_station must supply name=VEGA and verification_tag=KITE",
         ),
         4 => {
             let text: String = answer
@@ -900,7 +1005,7 @@ fn write_row(
                         }));
                         row["signed_thinking"] = json!(has_signed_thinking(&answer.content));
                     }
-                } else {
+                } else if variant.case != 5 {
                     row["called_lookup_orbit_code"] = json!(answer.content.iter().any(|block| {
                         matches!(block, ContentBlock::ToolCall(call) if call.tool_name == NEW_TOOL)
                     }));
@@ -926,6 +1031,27 @@ fn write_row(
         }
         if let Some(error_body) = &answer.error_body {
             row["error_body"] = json!(error_body);
+        }
+        if variant.case == 5 {
+            row["tool_calls"] = json!(answer
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::ToolCall(call) => Some(json!({
+                        "name":call.tool_name, "arguments":call.input.parse(),
+                    })),
+                    _ => None,
+                })
+                .collect::<Vec<_>>());
+            for (key, value) in [
+                ("error_code", json!(answer.error_code)),
+                ("error_subcode", json!(answer.error_subcode)),
+                ("retry_after_secs", json!(answer.retry_after_secs)),
+            ] {
+                if !value.is_null() {
+                    row[key] = value;
+                }
+            }
         }
     }
     serde_json::to_writer(&mut *out, &row)?;
@@ -1320,6 +1446,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 let answer = answer.unwrap();
                 if answer.error.is_some() {
+                    if variant.case == 5 && answer.status == Some(429) {
+                        if let Some(delay) = answer
+                            .retry_after_secs
+                            .and_then(|seconds| Duration::try_from_secs_f64(seconds).ok())
+                        {
+                            tokio::time::sleep(delay).await;
+                        }
+                    }
                     return Err(format!(
                         "{} {} T{step} failed; measured row flushed, response withheld",
                         args.provider.name(),
@@ -1327,12 +1461,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     )
                     .into());
                 }
-                if args.provider == Provider::Anthropic && step == 4 {
+                if (args.provider == Provider::Anthropic || variant.case == 5) && step == 4 {
                     break;
                 }
                 let results = tool_results(&answer.content);
                 prompt.push(Message::new(Role::Assistant, answer.content));
                 if let Some(results) = results {
+                    if variant.case == 5 {
+                        return Err(format!("{} {} T{step} unexpectedly called a tool before T4; measured row flushed", args.provider.name(), variant.name()).into());
+                    }
                     prompt.push(results);
                     completing = true;
                 } else {
@@ -1375,13 +1512,8 @@ impl WireFamily for ProbeFamily {
             .render_with_provenance(frozen, opts, provenance);
         let bytes = if self.patches().is_empty() {
             rendered
-        } else if self.provider == Provider::Anthropic {
-            anthropic::append_tool(
-                rendered,
-                &tool(NEW_TOOL, false),
-                frozen.claude_code_persona.is_some(),
-                self.grouped,
-            )
+        } else if self.provider == Provider::Anthropic || self.variant.case == 5 {
+            self.splice_native_items(rendered, frozen.claude_code_persona.is_some())
         } else {
             serde_json::to_vec(&self.patch(serde_json::from_slice(&rendered).expect("family JSON")))
                 .unwrap()
@@ -1735,6 +1867,163 @@ mod tests {
     }
 
     #[test]
+    fn same_name_replacement_changes_only_the_adjacent_native_items() {
+        fn raw_fields(body: &[u8]) -> std::collections::BTreeMap<&str, &RawValue> {
+            serde_json::from_slice(body).unwrap()
+        }
+
+        let schema = json!({
+            "type":"object", "additionalProperties":false,
+            "properties":{"name":{"type":"string"}, "verification_tag":{"type":"string", "enum":["KITE"]}},
+            "required":["name", "verification_tag"],
+        });
+        for provider in [
+            Provider::Openai,
+            Provider::Chatgpt,
+            Provider::Kimi,
+            Provider::Anthropic,
+        ] {
+            let args = parse_args(
+                provider,
+                &[
+                    "--case",
+                    "5",
+                    "--place",
+                    "after-user",
+                    "--max-requests",
+                    "8",
+                ],
+            )
+            .unwrap();
+            let variants = args.variants();
+            assert_eq!(
+                variants
+                    .iter()
+                    .map(|variant| variant.name())
+                    .collect::<Vec<_>>(),
+                ["5a", "5b"]
+            );
+            let frozen = provider.frozen("test-model");
+            let key = conversation_key(provider);
+            for variant in variants {
+                for placement in [Placement::BeforeUser, Placement::AfterUser] {
+                    if provider == Provider::Anthropic && placement == Placement::BeforeUser {
+                        continue;
+                    }
+                    let mut family = ProbeFamily {
+                        provider,
+                        variant,
+                        changed: false,
+                        placement,
+                        grouped: false,
+                        body: Arc::new(Mutex::new(Vec::new())),
+                    };
+                    let t4_opts = options(provider, variant, false, prompt(variant, 4));
+                    let baseline = provider.family().render(&frozen, &t4_opts);
+                    let tools = raw_fields(&baseline)["tools"].get();
+                    let top: Value = serde_json::from_str(tools).unwrap();
+                    let old_schema = match provider {
+                        Provider::Kimi => &top[0]["function"]["parameters"],
+                        Provider::Anthropic => &top[0]["input_schema"],
+                        _ => &top[0]["parameters"],
+                    };
+                    assert_eq!(old_schema["required"], json!(["name"]));
+                    assert!(old_schema["properties"].get("verification_tag").is_none());
+                    for step in 1..=3 {
+                        let opts = options(provider, variant, false, prompt(variant, step));
+                        assert_eq!(
+                            raw_fields(&family.render(&frozen, &opts))["tools"].get(),
+                            tools
+                        );
+                    }
+                    family.changed = true;
+                    let opts = options(provider, variant, true, prompt(variant, 4));
+                    let bytes = family.render(&frozen, &opts);
+                    assert_eq!(bytes, family.render(&frozen, &opts));
+                    assert_eq!(*family.body.lock().unwrap(), bytes);
+                    assert_eq!(raw_fields(&bytes)["tools"].get(), tools);
+                    let array: Vec<&RawValue> =
+                        serde_json::from_str(raw_fields(&bytes)[key].get()).unwrap();
+                    let extra =
+                        1 + usize::from(variant.alternate && provider != Provider::Anthropic);
+                    let index =
+                        array.len() - extra - usize::from(placement == Placement::BeforeUser);
+                    let user_index = if placement == Placement::BeforeUser {
+                        index + extra
+                    } else {
+                        index - 1
+                    };
+                    assert!(array[user_index].get().contains(
+                        "Use every field its current definition requires. Do not guess."
+                    ));
+                    let items: Vec<Value> = array[index..index + extra]
+                        .iter()
+                        .map(|item| serde_json::from_str(item.get()).unwrap())
+                        .collect();
+                    let declaration = items.last().unwrap();
+                    let definition = match provider {
+                        Provider::Anthropic => {
+                            assert_eq!(declaration["role"], "system");
+                            let content = declaration["content"].as_array().unwrap();
+                            assert_eq!(content.len(), 1 + usize::from(variant.alternate));
+                            if variant.alternate {
+                                assert_eq!(
+                                    content[0],
+                                    json!({"type":"text", "text":REPLACEMENT_NOTE})
+                                );
+                            }
+                            let addition = content.last().unwrap();
+                            assert_eq!(addition["type"], "tool_addition");
+                            assert_eq!(addition["tool"]["type"], "tool_definition");
+                            let definition = &addition["tool"]["definition"];
+                            assert_eq!(definition["input_schema"], schema);
+                            definition
+                        }
+                        Provider::Kimi => {
+                            assert_eq!(declaration["role"], "system");
+                            assert!(declaration.get("content").is_none());
+                            if variant.alternate {
+                                assert_eq!(
+                                    items[0],
+                                    json!({"role":"system", "content":REPLACEMENT_NOTE})
+                                );
+                            }
+                            &declaration["tools"][0]["function"]
+                        }
+                        _ => {
+                            assert_eq!(declaration["type"], "additional_tools");
+                            assert_eq!(declaration["role"], "developer");
+                            if variant.alternate {
+                                assert_eq!(
+                                    items[0],
+                                    json!({"role":"developer", "content":[{"type":"input_text", "text":REPLACEMENT_NOTE}]})
+                                );
+                            }
+                            &declaration["tools"][0]
+                        }
+                    };
+                    assert_eq!(definition["name"], "lookup_station");
+                    if provider != Provider::Anthropic {
+                        assert_eq!(definition["parameters"], schema);
+                    }
+                    // Strip precisely the added bytes and their delimiter, not the existing user turn.
+                    let from = array[index].get().as_ptr() as usize - bytes.as_ptr() as usize;
+                    let last = array[index + extra - 1].get();
+                    let to = last.as_ptr() as usize - bytes.as_ptr() as usize + last.len();
+                    let range = if placement == Placement::BeforeUser {
+                        from..to + 1
+                    } else {
+                        from - 1..to
+                    };
+                    let mut stripped = bytes;
+                    stripped.drain(range);
+                    assert_eq!(stripped, baseline, "{provider:?} {variant:?} {placement:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn anthropic_requires_case_one_form_a_after_user() {
         let parse = |flags: &[&str]| parse_args(Provider::Anthropic, flags);
         let parsed = parse(&[
@@ -2076,7 +2365,7 @@ mod tests {
         let json_body: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(json_body["store"], false);
         assert_eq!(json_body["prompt_cache_key"], CHATGPT_CACHE_KEY);
-        assert!(json_body.get("max_output_tokens").is_none());
+        assert_eq!(json_body["max_output_tokens"], 2048);
         assert!(!std::str::from_utf8(&body).unwrap().contains("test-account"));
         assert!(matches!(
             auth_headers(provider, "test-token".into(), None),
