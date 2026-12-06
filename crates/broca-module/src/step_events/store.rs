@@ -312,13 +312,20 @@ impl Observer {
                 }
             }
             Record::EntryFacts(facts) if facts.native => {
-                self.views.insert(
-                    facts.mid.clone(),
-                    facts
-                        .generated_under
-                        .as_ref()
-                        .map_or(0, |view| view.version),
-                );
+                let version = facts
+                    .generated_under
+                    .as_ref()
+                    .map_or(0, |view| view.version);
+                // Assistant entry facts can follow StepEnd in the same append, while the
+                // completed event is still waiting for the durability barrier.
+                if let Some(event) = self.unsynced.iter_mut().rev().find(|event| {
+                    event.message_id.as_deref() == Some(facts.mid.as_str())
+                        && event.view_version.is_none()
+                }) {
+                    event.view_version = Some(version);
+                } else {
+                    self.views.insert(facts.mid.clone(), version);
+                }
             }
             Record::Attempt(attempt) => {
                 let Some(id) = &attempt.attempt_id else {
@@ -818,19 +825,19 @@ mod tests {
                 attempt(1, "complete", Some(10), 20),
                 "tools-content",
             )),
-            facts("m-7", Some(3)),
             Record::StepEnd(step_end(None, None)),
+            facts("m-7", Some(3)),
             Record::AuthRefrozen(AuthRefrozen {
                 run_id: "run".into(),
                 ts_ms: None,
                 auth_selection: routed("account-b"),
             }),
             Record::Attempt(second),
-            facts("m-8", None),
             Record::StepEnd(StepEnd {
                 step_id: 8,
                 ..step_end(None, None)
             }),
+            facts("m-8", None),
         ]);
         let [first, second] = sent.as_slice() else {
             panic!("one event per completed step: {sent:?}");

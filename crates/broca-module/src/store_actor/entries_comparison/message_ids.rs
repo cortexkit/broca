@@ -82,10 +82,7 @@ async fn send_planned(side: &Side, run: &str, first: bool) {
         .send_request(
             run,
             untooled("synthetic question"),
-            Some(planned(
-                "synthetic-plan",
-                first.then(|| compacting_manifest(false)),
-            )),
+            Some(planned("plan-1", first.then(|| compacting_manifest(false)))),
         )
         .await;
     assert!(matches!(outcome, SendOutcome::Active { .. }), "{outcome:?}");
@@ -137,6 +134,65 @@ async fn message_ids_join_two_tool_separated_steps_to_read_and_entries() {
     sample("with-message-id.json", &body);
     assert!(side.registry.stop_and_seal().await);
     assert!(inbox.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn step_events_publish_the_applied_view_for_tool_and_text_steps() {
+    use broca_core::compaction_v2::protocol::view::{Edit, EditOp, View};
+
+    let (side, mut inbox) = event_side(vec![
+        measured(text_step("provider-before", "synthetic before")),
+        measured(tool_step("provider-tool")),
+        measured(text_step("provider-after", "synthetic after")),
+    ])
+    .await;
+    send_planned(&side, "synthetic-before-view", true).await;
+    let (before, _) = publication(&mut inbox).await;
+    assert_served_ids(
+        &side,
+        "synthetic-before-view",
+        std::slice::from_ref(&before),
+    )
+    .await;
+
+    let view = View::seal_with_policy(
+        1,
+        vec![Edit::new(
+            1,
+            EditOp::Drop {
+                mid: entry_mids(&side).await[&1].clone(),
+                part: None,
+            },
+        )],
+        before.message_id.clone(),
+        Some("strip".into()),
+    );
+    assert_eq!(
+        side.compaction(Some("ck-mc"), "session.apply_view", json!({"view": view}))
+            .await,
+        Ok(json!({"answer": "accepted"}))
+    );
+
+    send_planned(&side, "synthetic-under-view", false).await;
+    let (tool, _) = publication(&mut inbox).await;
+    let (text, _) = publication(&mut inbox).await;
+    let after = [tool, text];
+    assert_served_ids(&side, "synthetic-under-view", &after).await;
+    let applied = side
+        .compaction(Some("ck-mc"), "session.applied_view", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(applied["view"]["version"], view.version);
+    assert_eq!(
+        (
+            before.view_version,
+            after[0].view_version,
+            after[1].view_version
+        ),
+        (Some(0), Some(view.version), Some(view.version)),
+        "view versions for the pre-view, tool-call, and final text steps"
+    );
+    assert!(side.registry.stop_and_seal().await);
 }
 
 #[tokio::test]
