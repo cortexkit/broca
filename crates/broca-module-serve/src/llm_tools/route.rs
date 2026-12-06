@@ -125,6 +125,7 @@ enum Pricing {
 
 pub struct LlmTools {
     system: Arc<crate::system_one::SystemOne>,
+    listing: Option<Arc<crate::account_routing::ListingCache>>,
     config: crate::config::LlmToolsConfig,
     private_content: PrivateContent,
     flights: Mutex<HashMap<String, Flight>>,
@@ -172,6 +173,7 @@ impl LlmTools {
         let private_content = PrivateContent::new(config.clone(), asks);
         Self {
             system,
+            listing: None,
             config,
             private_content,
             flights: Mutex::new(HashMap::new()),
@@ -194,6 +196,12 @@ impl LlmTools {
 
     pub fn with_held(mut self, held: Arc<super::held::HeldCalls>) -> Self {
         self.held = held;
+        self
+    }
+
+    /// Use the runner's shared vault listing for catalog discovery, without consulting routing.
+    pub fn with_listing(mut self, listing: Arc<crate::account_routing::ListingCache>) -> Self {
+        self.listing = Some(listing);
         self
     }
 
@@ -676,21 +684,28 @@ impl LlmTools {
                 "model tools supply no system text".into(),
             ));
         }
-        let schema = self.input_schema();
-        let mut tool = json!({
-            "name":CLASSIFY_TOOL_NAME, "schema_digest": cortexkit_role_tool_provider::catalog::schema_digest(&schema).expect("contract schema has a digest"),
-            "semantics":1, "capabilities":[], "description":"Classify one item with a decision model.",
-            "input_schema":schema,
-            "modes":cortexkit_llm_tools::MODES,
-            "result_format":result_format.unwrap_or(CONTENT_V1),
-        });
-        if self.config.advertise_tags {
-            tool["capabilities"] = json!([classify::TAG]);
+        // An unloaded listing tells us nothing about the person's logins. Keep the tool listed
+        // so startup does not remove it only to add it back as soon as the vault answers.
+        let include_classify = self
+            .listing
+            .as_ref()
+            .and_then(|cache| cache.get())
+            .is_none_or(|(listing, _)| self.system.has_classifier_login(&listing));
+        let mut tools = Vec::new();
+        if include_classify {
+            let schema = self.input_schema();
+            let mut tool = json!({
+                "name":CLASSIFY_TOOL_NAME, "schema_digest": cortexkit_role_tool_provider::catalog::schema_digest(&schema).expect("contract schema has a digest"),
+                "semantics":1, "capabilities":[], "description":"Classify one item with a decision model.",
+                "input_schema":schema,
+                "modes":cortexkit_llm_tools::MODES,
+                "result_format":result_format.unwrap_or(CONTENT_V1),
+            });
+            if self.config.advertise_tags {
+                tool["capabilities"] = json!([classify::TAG]);
+            }
+            tools.push(tool);
         }
-        // The generation of a catalog listing only classify stays what it was, so a consumer's
-        // pinned generation doesn't change until completion is listed.
-        let generation = hash(&tool);
-        let mut tools = vec![tool];
         if self.complete.is_some() {
             let schema = super::complete::Complete::input_schema();
             let mut complete = json!({
@@ -719,10 +734,10 @@ impl LlmTools {
             }
             tools.push(tool);
         }
-        let generation = if tools.len() > 1 {
-            hash(&json!(tools))
-        } else {
-            generation
+        // Preserve the original single-classify generation for consumers that pinned it.
+        let generation = match tools.as_slice() {
+            [classify] if include_classify => hash(classify),
+            _ => hash(&json!(tools)),
         };
         let mut answer =
             json!({"generation":generation,"tools":tools,"capabilities":{"late_results":true}});

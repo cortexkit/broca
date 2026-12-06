@@ -983,6 +983,10 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
             llm_tools_config,
             llm_tools_asks,
         );
+        let tools = match &store_key_listing {
+            Some(listing) => tools.with_listing(listing.clone()),
+            None => tools,
+        };
         match complete_routing {
             Some(routing) => {
                 tools.with_complete(Arc::new(system_one.complete(routing, registry.clone())))

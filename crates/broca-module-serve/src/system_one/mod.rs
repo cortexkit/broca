@@ -874,16 +874,29 @@ impl SystemOne {
         entry
     }
 
+    fn classifier_models(&self) -> impl Iterator<Item = (&ModelPin, ModelBatchRow)> {
+        self.pins.iter().filter_map(|pin| {
+            let row = self.catalog.row(&pin.catalog_id)?;
+            classify::is_classifier_row(&row).then_some((pin, row))
+        })
+    }
+
+    pub(crate) fn has_classifier_login(&self, listing: &broca_subc::vault::ScopedList) -> bool {
+        self.classifier_models().any(|(pin, _)| {
+            catalog_key_parts(&pin.catalog_id).is_some_and(|(provider, _)| {
+                !routed::classifier_candidates(listing, provider)
+                    .accounts
+                    .is_empty()
+            })
+        })
+    }
+
     /// The `classifier/v1` `role.describe` answer: every pinned model the live catalog lists
     /// as a classifier, with the catalog's facts and this build's limits.
     pub fn describe(&self) -> RoleDescribe {
         let models = self
-            .pins
-            .iter()
-            .filter_map(|pin| {
-                let row = self.catalog.row(&pin.catalog_id)?;
-                classify::is_classifier_row(&row).then(|| self.model_entry(pin, &row))
-            })
+            .classifier_models()
+            .map(|(pin, row)| self.model_entry(pin, &row))
             .collect();
         let describe = RoleDescribe::new(
             Limits::new(self.config.max_items, self.config.max_request_bytes),

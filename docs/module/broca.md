@@ -283,6 +283,8 @@ a place in its approved version. Up to 16 provider ids.
 
 The one-off model tools the Model Runner offers to programs and flows: `llm_classify`,
 `llm_complete` and `llm_extract`.
+Once the vault listing has loaded, `tool.catalog` includes `llm_classify` only if the listing has
+an active, readable login for a decision model the Model Runner serves.
 
 ### `/llm_tools/advertise_tags`
 

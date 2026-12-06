@@ -236,3 +236,105 @@ async fn shared_execution_publishes_spend_before_waking_waiters() {
     .await
     .expect("leader cancellation must not strand the shared execution");
 }
+
+fn catalog_rig() -> (LlmTools, Arc<crate::account_routing::ListingCache>) {
+    let (entered, _) = mpsc::unbounded_channel();
+    let system = SystemOne::new(
+        Arc::new(broca_store::SystemOneStore::open_in_memory().unwrap()),
+        "catalog",
+        Arc::new(Catalog),
+        vec![ModelPin::jev(Arc::new(Provider {
+            calls: AtomicUsize::new(0),
+            entered,
+            release: Semaphore::new(0),
+        }))],
+        Config::default(),
+        Arc::default(),
+    )
+    .with_store_role(crate::system_one::LLM_CLASSIFY_STORE_ROLE);
+    let listing = Arc::new(crate::account_routing::ListingCache::default());
+    let tools = LlmTools::new(
+        Arc::new(system),
+        crate::config::LlmToolsConfig {
+            advertise_tags: false,
+            image_references: false,
+            private_content_providers: vec![],
+        },
+        Arc::new(NoPrivateContent),
+    )
+    .with_listing(listing.clone());
+    (tools, listing)
+}
+
+fn credential(provider: &str, state: &str, operations: &[&str]) -> Value {
+    json!({
+        "id":"test-key", "state":state, "record_version":1, "categories":[], "type":"apikey",
+        "serves":[], "operations":operations, "auth_method":"apikey", "provider_ids":[provider],
+    })
+}
+
+fn listing(credentials: Vec<Value>) -> broca_subc::vault::ScopedList {
+    serde_json::from_value(json!({
+        "view":"vault-view", "grants":0, "grant_tuples":[], "credentials":credentials,
+    }))
+    .unwrap()
+}
+
+fn catalog_answer(tools: &LlmTools, digest_only: bool) -> Value {
+    let answer = tools
+        .catalog(&json!({"digest_only": digest_only}), None)
+        .unwrap();
+    serde_json::from_str(answer.get()).unwrap()
+}
+
+#[test]
+fn classify_catalog_omits_tool_without_a_decision_model_login() {
+    let (tools, cache) = catalog_rig();
+    cache.store(listing(vec![credential("anthropic", "active", &["read"])]));
+    assert_eq!(catalog_answer(&tools, false)["tools"], json!([]));
+}
+
+#[test]
+fn classify_catalog_omits_tool_with_an_unusable_decision_model_login() {
+    let (tools, cache) = catalog_rig();
+    for (state, operations) in [("needs_reauth", &["read"][..]), ("active", &[][..])] {
+        cache.store(listing(vec![credential("typesafe", state, operations)]));
+        assert_eq!(catalog_answer(&tools, false)["tools"], json!([]), "{state}");
+    }
+}
+
+#[test]
+fn classify_catalog_keeps_legacy_bytes_until_first_listing_and_with_a_usable_login() {
+    let (tools, cache) = catalog_rig();
+    let legacy =
+        include_str!("../../tests/fixtures/llm-tools/catalog-before-image-references.json")
+            .trim_end();
+    assert_eq!(tools.catalog(&json!({}), None).unwrap().get(), legacy);
+    cache.store(listing(vec![credential("typesafe", "active", &["read"])]));
+    assert_eq!(tools.catalog(&json!({}), None).unwrap().get(), legacy);
+    cache.store(listing(vec![]));
+    assert_eq!(catalog_answer(&tools, false)["tools"], json!([]));
+}
+
+#[test]
+fn classify_catalog_changes_consumer_fingerprint_when_a_login_appears_or_disappears() {
+    let (tools, cache) = catalog_rig();
+    cache.store(listing(vec![]));
+    let without_login = catalog_answer(&tools, false);
+    cache.store(listing(vec![credential("typesafe", "active", &["read"])]));
+    let with_login = catalog_answer(&tools, false);
+    for key in ["catalog_digest", "generation"] {
+        assert_ne!(without_login[key], with_login[key], "unchanged {key}");
+    }
+    assert_eq!(without_login["tools"], json!([]));
+    assert_eq!(with_login["tools"][0]["name"], CLASSIFY_TOOL_NAME);
+    assert_eq!(
+        catalog_answer(&tools, true),
+        json!({
+            "catalog_digest": with_login["catalog_digest"],
+            "generation": with_login["generation"],
+        }),
+    );
+    cache.store(listing(vec![]));
+    assert_eq!(catalog_answer(&tools, false), without_login);
+}
