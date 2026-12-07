@@ -96,6 +96,59 @@ fn events_get_answers_a_kept_event_and_refuses_everything_else() {
     }
 }
 
+#[test]
+fn findings_event_bodies_match_the_declared_schema() {
+    let manifest = crate::manifest::manifest("broca");
+    let event = manifest
+        .events
+        .as_deref()
+        .unwrap()
+        .iter()
+        .find(|event| event.name == FINDINGS_EVENT && event.version == FINDINGS_VERSION)
+        .expect("the manifest declares the findings event");
+    let schema = event
+        .body_schema
+        .as_ref()
+        .expect("the event describes its body");
+    let size = serde_json::to_vec(schema).unwrap().len();
+    assert!(
+        size <= 8_192,
+        "event body schema is {size} compact JSON bytes"
+    );
+    let validator = jsonschema::options()
+        .should_validate_formats(true)
+        .build(schema)
+        .expect("the event body schema is valid JSON Schema");
+
+    for (findings, expected) in [
+        (vec![finding("run_errors", "k1", Severity::Warn, 3)], "warn"),
+        (
+            vec![finding("run_errors", "k1", Severity::Error, 3)],
+            "error",
+        ),
+        (vec![], "ok"),
+    ] {
+        let (digest, worst) = findings_digest(&reply(findings));
+        let key = store()
+            .record_findings(&digest, worst, 1_700_000_000_000)
+            .unwrap()
+            .expect("the findings changed");
+        let response = events_get(json!({
+            "event_key": key, "event_name": FINDINGS_EVENT, "version": FINDINGS_VERSION,
+        }))
+        .unwrap();
+        let mut body: Value = serde_json::from_str(response["body"].as_str().unwrap()).unwrap();
+        assert_eq!(body["event_id"], key);
+        assert_eq!(body["worst_severity"], expected);
+        validator.validate(&body).unwrap();
+
+        body["future_member"] = json!(true);
+        validator.validate(&body).unwrap();
+        body["event_id"] = json!("not a UUID");
+        assert!(!validator.is_valid(&body));
+    }
+}
+
 /// Writes reader samples, as synapse's `findings-changed-v1` samples are laid out, when
 /// `BROCA_FINDINGS_SAMPLES_DIR` names a folder: the notice the drain hands the bus (with the two
 /// headers the bus client adds, message id and digest) and `events_get` replies.

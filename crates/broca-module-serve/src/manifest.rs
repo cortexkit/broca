@@ -525,6 +525,27 @@ const BROCA_HARNESS_CAPABILITIES: [HarnessCapability; 6] = [
     HarnessCapability::OutputCap,
 ];
 
+fn findings_changed_event() -> subc_protocol::manifest::EventDeclaration {
+    use broca_store::findings_events::{EVENT_KEY_HEADER, FINDINGS_EVENT, FINDINGS_VERSION};
+
+    let mut event =
+        subc_protocol::manifest::EventDeclaration::new(FINDINGS_EVENT, FINDINGS_VERSION)
+            .with_headers(vec![EVENT_KEY_HEADER.into()]);
+    event.body_schema = Some(serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "description": "A change in Model Runner's diagnostic findings. Later releases may add members; readers must ignore members they do not recognize.",
+        "properties": {
+            "event_id": { "type": "string", "format": "uuid", "description": "The event key carried by the notice." },
+            "generation": { "type": "integer", "minimum": 1, "description": "The sequence of findings changes, starting at one." },
+            "worst_severity": { "type": "string", "enum": ["ok", "warn", "error"], "description": "The worst severity of the current findings, or ok if there are none." },
+        },
+        "required": ["event_id", "generation", "worst_severity"],
+        "additionalProperties": true,
+    }));
+    event
+}
+
 /// The manifest for a fully configured process: the resolved consumer routes shape `consumes`.
 pub fn manifest_configured(module_id: &str, consumer_routes: &ConsumerRoutes) -> ModuleManifest {
     // BUILT THROUGH THE BUILDER, because `ModuleManifest` is `#[non_exhaustive]` upstream.
@@ -671,11 +692,7 @@ pub fn manifest_configured(module_id: &str, consumer_routes: &ConsumerRoutes) ->
     .flow_operations(Some(crate::management_admission::flow_operations()))
     // A flow triggers on a declared event only. Broca's run events and compaction notices stay
     // undeclared (see the test below); `findings_changed` wakes the self-diagnosis flow.
-    .events(Some(vec![subc_protocol::manifest::EventDeclaration::new(
-        broca_store::findings_events::FINDINGS_EVENT,
-        broca_store::findings_events::FINDINGS_VERSION,
-    )
-    .with_headers(vec![broca_store::findings_events::EVENT_KEY_HEADER.into()])]))
+    .events(Some(vec![findings_changed_event()]))
     .provides(vec![ProviderRole::ManagementSurface {
             // Concurrent ACROSS sessions, FIFO WITHIN one: the registry fans requests out to
             // per-session lineage actors, and each actor processes its own commands in order
@@ -994,7 +1011,23 @@ mod provenance_tests {
         assert_eq!(declared, ["findings_changed"]);
         assert_eq!(
             encoded["events"][0],
-            serde_json::json!({"name": "findings_changed", "version": 1, "headers": ["event_key"]})
+            serde_json::json!({
+                "name": "findings_changed",
+                "version": 1,
+                "headers": ["event_key"],
+                "body_schema": {
+                    "$schema": "https://json-schema.org/draft/2020-12/schema",
+                    "type": "object",
+                    "description": "A change in Model Runner's diagnostic findings. Later releases may add members; readers must ignore members they do not recognize.",
+                    "properties": {
+                        "event_id": { "type": "string", "format": "uuid", "description": "The event key carried by the notice." },
+                        "generation": { "type": "integer", "minimum": 1, "description": "The sequence of findings changes, starting at one." },
+                        "worst_severity": { "type": "string", "enum": ["ok", "warn", "error"], "description": "The worst severity of the current findings, or ok if there are none." },
+                    },
+                    "required": ["event_id", "generation", "worst_severity"],
+                    "additionalProperties": true,
+                },
+            })
         );
         let hello = |manifest: &serde_json::Value| serde_json::json!({ "manifest": manifest });
         subc_protocol::manifest::validate_hello_event_declarations(&hello(&encoded))
