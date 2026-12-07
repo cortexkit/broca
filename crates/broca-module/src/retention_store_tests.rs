@@ -546,6 +546,210 @@ fn fail_head_metadata_probe(head: PathBuf, code: i32, cut: impl FnOnce() + 'stat
 }
 
 #[cfg(feature = "test-clock")]
+async fn swept_retention_seconds_session(name: &str) -> (Rig, BindIdentity, PathBuf) {
+    let rig = Rig::new(name, Duration::from_secs(600)).await;
+    let key = rig.key("expired");
+    rig.seed(
+        &key,
+        &[
+            store_start("r1", Some(SECONDS), STARTED_MS),
+            store_end("r1", ENDED_MS),
+            store_billed("r1"),
+        ],
+        false,
+    )
+    .await;
+    assert_eq!(
+        rig.registry.sweep_once(DEADLINE_MS + 1_000).await.unwrap(),
+        1
+    );
+    assert_eq!(rig.runtime.class_of(&key).unwrap(), None);
+    let head = broca_records::session_storage::session_storage_head(
+        &rig.root,
+        StorageClass::Ephemeral,
+        &addr(&key).0,
+    );
+    (rig, key, head)
+}
+
+#[cfg(feature = "test-clock")]
+fn fail_windows_head_lookup(head: PathBuf, code: i32) {
+    crate::store_open::next_head_probe_for_test(head, move || {
+        Err(std::io::Error::from_raw_os_error(code))
+    });
+}
+
+#[cfg(feature = "test-clock")]
+#[tokio::test]
+async fn session_read_after_proven_seconds_deletion_answers_expired() {
+    use crate::serve::{ServeError, ServeHandler, SessionReadRequest};
+    let (rig, key, head) = swept_retention_seconds_session("read-expired-head-error").await;
+
+    // Windows can return ERROR_ACCESS_DENIED or ERROR_DELETE_PENDING probing the head.
+    // Start both the preflight and the transcript read at that failure, after the sweep.
+    for code in [5, 303] {
+        fail_windows_head_lookup(head.clone(), code);
+        let preflight = rig.registry.check_migration(&key, false).await;
+        fail_windows_head_lookup(head.clone(), code);
+        let read = rig
+            .registry
+            .read(SessionReadRequest::new(key.clone(), None, None))
+            .await;
+        assert!(
+            preflight.is_ok()
+                && matches!(
+                    read,
+                    Err(ServeError::Expired {
+                        expired_at_ms: DEADLINE_MS
+                    })
+                ),
+            "{code}: preflight={preflight:?}, read={read:?}"
+        );
+    }
+}
+
+#[cfg(feature = "test-clock")]
+fn seconds_read_access(
+    principal: broca_protocol::BindPrincipal,
+) -> crate::reader_admission::ReadAccess {
+    crate::reader_admission::ReadAccess {
+        principal: Some(principal),
+        op: "session.read".into(),
+        send: None,
+    }
+}
+
+#[cfg(feature = "test-clock")]
+fn flow_only_principal() -> broca_protocol::BindPrincipal {
+    broca_protocol::BindPrincipal::Reserved {
+        module_id: broca_core::scope_admission::FLOW_ONLY_MODULE.into(),
+    }
+}
+
+#[cfg(feature = "test-clock")]
+#[tokio::test]
+async fn session_read_admission_matches_clean_expiry_after_a_head_lookup_error() {
+    use crate::serve::{ServeError, ServeHandler, SessionReadRequest};
+    let (rig, key, head) = swept_retention_seconds_session("read-expired-admission").await;
+    for principal in [broca_protocol::BindPrincipal::Direct, flow_only_principal()] {
+        let access = seconds_read_access(principal);
+        // Follow the same order as the wire handler, starting at reader admission.
+        let read = || async {
+            rig.registry.authorize_session_read(&key, &access).await?;
+            rig.registry.check_migration(&key, false).await?;
+            rig.registry
+                .read(SessionReadRequest::new(key.clone(), None, None))
+                .await
+        };
+        let normal = read().await.unwrap_err();
+        assert!(matches!(
+            normal,
+            ServeError::Expired {
+                expired_at_ms: DEADLINE_MS
+            }
+        ));
+
+        // Refuse the initial metadata lookup and the second lookup used by the deletion proof.
+        // The proof can still list the parent directory and confirm the address is absent.
+        fail_head_metadata_probe(head.clone(), 303, || {});
+        let injected = read().await.unwrap_err();
+        assert!(
+            matches!(
+                (&normal, &injected),
+                (
+                    ServeError::Expired { expired_at_ms: clean },
+                    ServeError::Expired { expired_at_ms: after_error },
+                ) if clean == after_error
+            ),
+            "{access:?}: normal={normal:?}, injected={injected:?}"
+        );
+    }
+}
+
+#[cfg(feature = "test-clock")]
+async fn assert_seconds_head_error_stays_open_failed(
+    rig: &Rig,
+    key: &BindIdentity,
+    inject: impl Fn(),
+) {
+    use crate::serve::{ServeError, ServeHandler, SessionReadRequest};
+    let unchanged = |error| {
+        assert!(
+            matches!(&error, ServeError::Open(reason, None) if reason == "broca could not locate this session. Try again."),
+            "{error:?}"
+        );
+    };
+    let access = seconds_read_access(flow_only_principal());
+    inject();
+    unchanged(
+        rig.registry
+            .authorize_session_read(key, &access)
+            .await
+            .unwrap_err(),
+    );
+    inject();
+    unchanged(rig.registry.check_migration(key, false).await.unwrap_err());
+    inject();
+    unchanged(
+        rig.registry
+            .read(SessionReadRequest::new(key.clone(), None, None))
+            .await
+            .unwrap_err(),
+    );
+}
+
+#[cfg(feature = "test-clock")]
+#[tokio::test]
+async fn session_read_with_seconds_marker_and_live_head_in_another_root_keeps_open_failed() {
+    use crate::serve::{ServeError, ServeHandler};
+    use broca_core::scope_admission::ScopeRefusal;
+    use broca_protocol::BindPrincipal;
+
+    let (rig, key, head) = swept_retention_seconds_session("read-expired-live-head").await;
+    let Record::RunStart(mut start) = store_start("r2", None, DEADLINE_MS + 2_000) else {
+        unreachable!("store_start builds a run start");
+    };
+    start.principal = Some(serde_json::to_value(BindPrincipal::Direct).unwrap());
+    rig.seed_in(
+        StorageClass::Durable,
+        &key,
+        &[
+            Record::RunStart(start),
+            store_end("r2", DEADLINE_MS + 3_000),
+        ],
+        false,
+    )
+    .await;
+    let access = seconds_read_access(flow_only_principal());
+    let admitted = rig.registry.authorize_session_read(&key, &access).await;
+    assert!(
+        matches!(
+            admitted,
+            Err(ServeError::ScopeRefused(ScopeRefusal::SenderNotOwner))
+        ),
+        "{admitted:?}"
+    );
+    assert_seconds_head_error_stays_open_failed(&rig, &key, || {
+        fail_windows_head_lookup(head.clone(), 5);
+    })
+    .await;
+}
+
+#[cfg(feature = "test-clock")]
+#[tokio::test]
+async fn session_read_with_seconds_marker_and_inconclusive_head_probe_keeps_open_failed() {
+    let (rig, key, head) = swept_retention_seconds_session("read-expired-uncheckable-head").await;
+    // Neither directory listing can prove absence when the heads path cannot be listed.
+    let heads = head.parent().unwrap().parent().unwrap();
+    std::fs::remove_dir(heads).unwrap();
+    std::fs::write(heads, b"not a directory").unwrap();
+    assert_seconds_head_error_stays_open_failed(&rig, &key, || {
+        fail_head_metadata_probe(head.clone(), 303, || {});
+    })
+    .await;
+}
+
+#[cfg(feature = "test-clock")]
 #[tokio::test]
 async fn session_head_rechecks_ambiguous_windows_metadata_errors() {
     use crate::serve::{ServeError, ServeHandler};

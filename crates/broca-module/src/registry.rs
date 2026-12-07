@@ -2611,6 +2611,10 @@ impl LineageRegistry {
             .is_some_and(|store| store.policy_deleted_without_head(key))
     }
 
+    pub(crate) fn retention_refusal_without_head(&self, key: &LineageKey) -> Option<OpenError> {
+        self.store_runtime()?.retention_refusal_without_head(key)
+    }
+
     /// Preserve the original storage refusal unless retention has already removed the session.
     pub(crate) fn read_error_after_retention(
         &self,

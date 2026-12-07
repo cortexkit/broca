@@ -18,16 +18,43 @@ impl StoreRuntime {
     /// the session it names, so also check that no root has a live head. An inconclusive check
     /// does not prove deletion.
     pub(crate) fn policy_deleted_without_head(&self, key: &BindIdentity) -> bool {
-        self.expiry_markers(key)
-            .is_ok_and(|markers| policy_deletion(&markers).is_some())
-            && matches!(
-                broca_records::session_storage::session_storage_class_by(
-                    &self.state_root,
-                    &broca_core::session_addr(key),
-                    head_present_after_delete,
-                ),
-                Ok(None)
-            )
+        self.deletion_marker_without_head(key, |marker| marker.policy_deleted == Some(true))
+            .is_some()
+    }
+
+    /// Once no root has a live head, a failed session read can use the newest marker to give the
+    /// same refusal as a read that found the address empty in the first place.
+    pub(crate) fn retention_refusal_without_head(&self, key: &BindIdentity) -> Option<OpenError> {
+        let marker = self.deletion_marker_without_head(key, |_| true)?;
+        Some(if marker.policy_deleted == Some(true) {
+            OpenError::UnknownSession
+        } else {
+            OpenError::Expired {
+                expired_at_ms: marker.expired_at_ms,
+            }
+        })
+    }
+
+    fn deletion_marker_without_head(
+        &self,
+        key: &BindIdentity,
+        accept: impl FnOnce(&Marker) -> bool,
+    ) -> Option<Marker> {
+        let marker = self
+            .expiry_markers(key)
+            .ok()?
+            .into_iter()
+            .max_by_key(|marker| marker.seq)
+            .filter(accept)?;
+        matches!(
+            broca_records::session_storage::session_storage_class_by(
+                &self.state_root,
+                &broca_core::session_addr(key),
+                head_present_after_delete,
+            ),
+            Ok(None)
+        )
+        .then_some(marker)
     }
 
     /// Gets the identity needed to lease a possibly deleted session at boot. The caller must

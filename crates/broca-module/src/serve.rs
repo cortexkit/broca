@@ -2668,28 +2668,44 @@ impl ServeHandler for crate::LineageRegistry {
         access: &crate::reader_admission::ReadAccess,
     ) -> Result<(), ServeError> {
         use crate::store_reads::{StoreReadReply, StoreReadRequest};
-        if let Some(store) = self.read_store_holding(session)? {
-            return match store
-                .read(
-                    self,
-                    session,
-                    StoreReadRequest::AuthorizationRead(access.clone()),
-                )
+        let admission = async {
+            if let Some(store) = self.read_store_holding(session)? {
+                match store
+                    .read(
+                        self,
+                        session,
+                        StoreReadRequest::AuthorizationRead(access.clone()),
+                    )
+                    .await
+                    .map_err(|error| self.read_error_after_retention(session, error))?
+                {
+                    Some(StoreReadReply::AuthorizationRead(result)) => {
+                        return result
+                            .map_err(|error| self.read_error_after_retention(session, error));
+                    }
+                    Some(_) => return Err(crate::store_reads::mismatched()),
+                    None => {}
+                }
+            }
+            self.authorize_session(session, access.principal.as_ref())
                 .await
-                .map_err(|error| self.read_error_after_retention(session, error))?
-            {
-                Some(StoreReadReply::AuthorizationRead(result)) => {
-                    result.map_err(|error| self.read_error_after_retention(session, error))
-                }
-                None => {
-                    self.authorize_session(session, access.principal.as_ref())
-                        .await
-                }
-                Some(_) => Err(crate::store_reads::mismatched()),
-            };
         }
-        self.authorize_session(session, access.principal.as_ref())
-            .await
+        .await;
+        if access.op != "session.read" || !matches!(admission, Err(ServeError::Open(..))) {
+            return admission;
+        }
+        let Some(expired @ OpenError::Expired { .. }) =
+            self.retention_refusal_without_head(session)
+        else {
+            return admission;
+        };
+        // The deletion proof supplies the same missing-sender fact as ordinary authorization of
+        // an absent address, without another head lookup. Honor moves and archives before
+        // returning expiry, just as a read that found the address empty would.
+        broca_core::scope_admission::decide_sender_access(access.principal.as_ref(), None)
+            .map_err(ServeError::ScopeRefused)?;
+        self.check_migration(session, false).await?;
+        Err(expired.into())
     }
 
     async fn fork_prepare(
@@ -2756,7 +2772,7 @@ impl ServeHandler for crate::LineageRegistry {
         let result = self.check_move(session, write).map_err(ServeError::from);
         if !write
             && matches!(&result, Err(ServeError::Open(..)))
-            && self.policy_deleted_without_head(session)
+            && self.retention_refusal_without_head(session).is_some()
         {
             // There is no head to check for a move. Let the read answer for an absent session:
             // for example, a media read refuses unknown_media rather than unknown_session.
@@ -3630,7 +3646,14 @@ impl ServeHandler for crate::LineageRegistry {
                 .and_then(|()| crate::store_read::serve_unwritten(&req)),
             Err(error) => Err(error.into()),
         };
-        reply.map_err(|error| self.read_error_after_retention(&req.session, error))
+        reply.map_err(|error| {
+            if matches!(error, ServeError::Open(..)) {
+                self.retention_refusal_without_head(&req.session)
+                    .map_or(error, ServeError::from)
+            } else {
+                error
+            }
+        })
     }
 
     async fn store_history_head(
