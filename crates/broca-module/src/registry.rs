@@ -2118,7 +2118,9 @@ impl LineageRegistry {
             // A mark the open didn't take, because the session was already open, must not
             // decide a later open.
             self.inner.store_eligible.lock().unwrap().remove(key);
-            let handle = handle?;
+            // Only the sender is needed here; don't carry the handle's other snapshots in the
+            // send future while it waits on the actor.
+            let tx = handle?.tx;
             let (reply, rx) = tokio::sync::oneshot::channel();
             let cmd = LineageCmd::Send {
                 session_class: session_class.clone(),
@@ -2136,12 +2138,16 @@ impl LineageRegistry {
                 order: order.clone().map(Box::new),
                 reply,
             };
-            if handle.send(cmd).await.is_err() {
+            let sent = tokio::time::Instant::now();
+            if tx.send(cmd).await.is_err() {
                 continue;
             }
             match rx.await {
                 Ok(SendOutcome::Reopen) => continue,
-                Ok(other) => return Ok(other),
+                Ok(other) => {
+                    crate::store_timing::reply_wait(key, "session.send", sent);
+                    return Ok(other);
+                }
                 Err(_) => continue,
             }
         }
@@ -2219,12 +2225,17 @@ impl LineageRegistry {
                 command: command.clone(),
                 reply,
             };
+            let sent = tokio::time::Instant::now();
             if handle.send(cmd).await.is_err() {
                 continue;
             }
             match rx.await {
                 Ok(StoreOutcome::Reopen) | Err(_) => continue,
-                Ok(other) => return Ok(other),
+                Ok(other) => {
+                    let operation = crate::store_timing::store_operation(&command);
+                    crate::store_timing::reply_wait(key, operation, sent);
+                    return Ok(other);
+                }
             }
         }
     }

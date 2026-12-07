@@ -193,10 +193,7 @@ pub struct StoreActor<B: SessionBackend> {
     compaction_session: Arc<broca_core::compaction_v2::session::Session>,
     /// `session.apply_view` commands waiting for the compaction state, which a run holds while
     /// it writes through this actor (see `apply_view`).
-    pending_views: Vec<(
-        crate::store_import::ApplyViewCommand,
-        oneshot::Sender<crate::store_import::StoreOutcome>,
-    )>,
+    pending_views: Vec<apply_view::PendingView>,
     /// The module's stop, once the actor serves in a module: work a send waits on, such as its
     /// input transforms, gives up when it fires.
     seal: CancellationToken,
@@ -1057,6 +1054,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 },
             };
             let worked = !matches!(event, Event::IdleDeadline | Event::Collect);
+            let hold = event
+                .hold_kind()
+                .map(|kind| (kind, tokio::time::Instant::now()));
             match event {
                 Event::IdleDeadline => {
                     if let Some(exit) = self.at_idle_deadline(idle_since.elapsed()).await {
@@ -1099,6 +1099,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                             && slot.is_some()
                         {
                             if self.session.sync().await.is_ok() {
+                                self.report_hold(hold, commands);
                                 return Exit::Cut(reply);
                             }
                             busy = Some("unknown");
@@ -1121,25 +1122,34 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         {
                             let _ = released.await;
                         }
+                        self.report_hold(hold, commands);
                         idle_since = tokio::time::Instant::now();
                         continue;
                     }
                     if self.handle(command).await {
+                        self.report_hold(hold, commands);
                         return Exit::Idle;
                     }
                 }
             }
+            self.report_hold(hold, commands);
             // Sends that waited for a sign-in probe's decision are handled once it has made it,
             // oldest first.
             if !self.awaiting_probe.is_empty() && !self.sign_in_probing() {
                 for command in std::mem::take(&mut self.awaiting_probe) {
-                    if self.handle(command).await {
+                    let hold = Some((
+                        crate::store_timing::command_kind(&command),
+                        tokio::time::Instant::now(),
+                    ));
+                    let closes = self.handle(command).await;
+                    self.report_hold(hold, commands);
+                    if closes {
                         return Exit::Idle;
                     }
                 }
             }
             self.release_held_after_steer().await;
-            self.retry_views().await;
+            self.retry_views(commands).await;
             if worked {
                 idle_since = tokio::time::Instant::now();
             }
@@ -4852,6 +4862,7 @@ mod scopes;
 mod service_tier;
 mod shutdown;
 mod steer;
+mod timing;
 mod warm;
 pub(crate) use warm::run_config as warm_run_config;
 
@@ -4912,6 +4923,8 @@ mod subscribe_tests;
 mod subscribed_heads_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod timing_tests;
 #[cfg(test)]
 mod tool_calls_tests;
 #[cfg(test)]

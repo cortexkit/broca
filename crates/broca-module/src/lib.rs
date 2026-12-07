@@ -80,6 +80,7 @@ pub mod store_send_states;
 pub mod store_status;
 pub mod store_tag_map;
 pub mod store_tag_read;
+mod store_timing;
 pub mod store_tool_calls;
 mod uploads;
 

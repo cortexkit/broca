@@ -1225,10 +1225,23 @@ impl StoreRuntime {
                 request: Box::new(request.clone()),
                 reply,
             };
+            let wait = crate::store_timing::read_operation(request)
+                .map(|operation| (operation, tokio::time::Instant::now()));
             let outcome = match handle.send(command).await {
                 Ok(()) => answer.await.ok(),
                 Err(_) => None,
             };
+            if let (
+                Some(
+                    StoreReadOutcome::Served(_)
+                    | StoreReadOutcome::Stored { .. }
+                    | StoreReadOutcome::Refused(_),
+                ),
+                Some((operation, sent)),
+            ) = (&outcome, wait)
+            {
+                crate::store_timing::reply_wait(key, operation, sent);
+            }
             match outcome {
                 Some(StoreReadOutcome::Served(reply)) => return ByActor::Answered(Ok(reply)),
                 Some(StoreReadOutcome::Refused(error)) => return ByActor::Answered(Err(error)),

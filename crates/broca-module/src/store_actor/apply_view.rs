@@ -14,6 +14,9 @@
 //! serving the run while the command waits; waiting on the state there would stop that
 //! service.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
 use broca_core::compaction_v2::{
     self as v2,
     protocol::view::{ApplyViewAnswer, View as ProviderView},
@@ -24,9 +27,66 @@ use broca_session_store::backend::SessionBackend;
 use broca_session_store::record::Record;
 use broca_session_store::session::Session;
 use tokio::sync::oneshot;
+use tokio::time::Instant;
 
-use super::StoreActor;
+use super::{Commands, StoreActor};
 use crate::store_import::{ApplyViewCommand, ImportRefusal, StoreOutcome};
+use crate::store_timing::{millis, SLOW_HOLD};
+
+pub(super) struct PendingView {
+    command: ApplyViewCommand,
+    reply: oneshot::Sender<StoreOutcome>,
+    timing: ViewTiming,
+}
+
+/// A provider's apply can span several actor turns. Keep one timer with the command, separating
+/// parked time from validation. The journal write is part of `accept`, not additional to it.
+struct ViewTiming {
+    started: Instant,
+    pending_since: Option<Instant>,
+    pending: Duration,
+    restore: Duration,
+    parse: Duration,
+    config: Duration,
+    prepare: Duration,
+    accept: Duration,
+    journal_ms: u64,
+}
+
+impl ViewTiming {
+    fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            pending_since: None,
+            pending: Duration::ZERO,
+            restore: Duration::ZERO,
+            parse: Duration::ZERO,
+            config: Duration::ZERO,
+            prepare: Duration::ZERO,
+            accept: Duration::ZERO,
+            journal_ms: 0,
+        }
+    }
+
+    fn resume(&mut self) {
+        if let Some(since) = self.pending_since.take() {
+            self.pending += since.elapsed();
+        }
+    }
+
+    fn report(self, address: &str) {
+        let total = self.started.elapsed();
+        if total > SLOW_HOLD {
+            tracing::warn!(target: "broca.store_actor", session_address = address,
+                operation = "session.apply_view", total_ms = millis(total),
+                pending_ms = millis(self.pending), restore_live_ms = millis(self.restore),
+                parse_ms = millis(self.parse), load_config_ms = millis(self.config),
+                prepare_entries_ms = millis(self.prepare),
+                accept_ms = millis(self.accept), journal_write_ms = self.journal_ms,
+                "slow apply_view phases");
+        }
+    }
+}
 
 /// Writes an accepted view through the actor's own session, keeping what it appended so a
 /// running run's copy of the session catches up with it. The view records the provider that
@@ -35,6 +95,7 @@ struct ActorJournal<'s, B: SessionBackend> {
     session: tokio::sync::Mutex<&'s mut Session<B>>,
     applied_by: Option<&'s str>,
     appended: std::sync::Mutex<Vec<(u64, Record)>>,
+    write_ms: AtomicU64,
 }
 
 impl<B: SessionBackend> Journal for ActorJournal<'_, B> {
@@ -43,15 +104,23 @@ impl<B: SessionBackend> Journal for ActorJournal<'_, B> {
         previous: Option<&ReceivedView>,
         received: &ReceivedView,
     ) -> Result<(), String> {
-        let record =
-            broca_session_loop::compaction::view_record(previous, received, self.applied_by)?;
-        let seq = self
-            .session
-            .lock()
-            .await
-            .append(std::slice::from_ref(&record), true)
-            .await
-            .map_err(|error| format!("the view could not be written: {error:?}"))?;
+        let started = Instant::now();
+        let written = async {
+            let record =
+                broca_session_loop::compaction::view_record(previous, received, self.applied_by)?;
+            let seq = self
+                .session
+                .lock()
+                .await
+                .append(std::slice::from_ref(&record), true)
+                .await
+                .map_err(|error| format!("the view could not be written: {error:?}"))?;
+            Ok::<_, String>((seq, record))
+        }
+        .await;
+        self.write_ms
+            .store(millis(started.elapsed()), Ordering::Relaxed);
+        let (seq, record) = written?;
         self.appended
             .lock()
             .map_err(|_| "the journal's record of its appends is poisoned".to_owned())?
@@ -84,39 +153,67 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         command: ApplyViewCommand,
         reply: oneshot::Sender<StoreOutcome>,
     ) {
-        match self.try_apply_view(&command).await {
+        self.serve_view(PendingView {
+            command,
+            reply,
+            timing: ViewTiming::new(),
+        })
+        .await;
+    }
+
+    async fn serve_view(&mut self, mut view: PendingView) {
+        match self.try_apply_view(&view.command, &mut view.timing).await {
             Some(outcome) => {
-                let _ = reply.send(outcome);
+                view.timing.resume();
+                let _ = view.reply.send(outcome);
+                view.timing.report(&self.session.address().0);
             }
-            None => self.pending_views.push((command, reply)),
+            None => {
+                view.timing.pending_since.get_or_insert_with(Instant::now);
+                self.pending_views.push(view);
+            }
         }
     }
 
     /// Serves the commands kept while a run held the compaction state, in the order they came.
-    pub(super) async fn retry_views(&mut self) {
+    pub(super) async fn retry_views(&mut self, commands: &Commands) {
         if self.pending_views.is_empty() {
             return;
         }
-        for (command, reply) in std::mem::take(&mut self.pending_views) {
-            self.apply_view_or_wait(command, reply).await;
+        for view in std::mem::take(&mut self.pending_views) {
+            let started = Instant::now();
+            self.serve_view(view).await;
+            self.report_hold(Some(("Store::ApplyView", started)), commands);
         }
     }
 
     /// `None` while a run holds the compaction state.
-    async fn try_apply_view(&mut self, command: &ApplyViewCommand) -> Option<StoreOutcome> {
+    async fn try_apply_view(
+        &mut self,
+        command: &ApplyViewCommand,
+        timing: &mut ViewTiming,
+    ) -> Option<StoreOutcome> {
         let compaction = std::sync::Arc::clone(&self.compaction_session);
         if !compaction.is_initialized() {
             // No run of this actor read the state from the session yet; read it as a run would.
-            let restored = broca_session_loop::compaction::restore_live(&self.session, &self.key)
-                .await
-                .map_err(|error| format!("{error:?}"));
+            let started = Instant::now();
+            let restored = async {
+                let state = broca_session_loop::compaction::restore_live(&self.session, &self.key)
+                    .await
+                    .map_err(|error| format!("{error:?}"))?;
+                compaction.restore(state).await;
+                Ok::<_, String>(())
+            }
+            .await;
+            timing.restore += started.elapsed();
             match restored {
-                Ok(state) => compaction.restore(state).await,
+                Ok(()) => {}
                 Err(error) => return Some(internal(error)),
             }
         }
         let mut state = compaction.state.try_lock().ok()?;
-        Some(match self.accept_view(&mut state, command).await {
+        timing.resume();
+        Some(match self.accept_view(&mut state, command, timing).await {
             Ok(answer) => StoreOutcome::ViewApplied(answer),
             Err(error) => internal(error),
         })
@@ -128,8 +225,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         &mut self,
         state: &mut State,
         command: &ApplyViewCommand,
+        timing: &mut ViewTiming,
     ) -> Result<String, String> {
-        let received = ReceivedView::parse(&command.view).map_err(|error| error.to_string())?;
+        let started = Instant::now();
+        let parsed = ReceivedView::parse(&command.view).map_err(|error| error.to_string());
+        timing.parse = started.elapsed();
+        let received = parsed?;
+        let started = Instant::now();
         let start = self
             .session
             .operations
@@ -138,36 +240,49 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .and_then(|run| run.start.as_ref())
             .ok_or("compaction session has no frozen configuration")?;
         let config = broca_session_loop::run::run_config_of_start(start, &self.parts)
-            .map_err(|error| format!("{error:?}"))?;
-        let entries = self.entries_to_check(received.view()).await?;
-        let floor = broca_session_loop::run::signed_floor(
-            &self.session,
-            &self.parts,
-            &mut Default::default(),
-        )
-        .await
-        .map_err(|error| format!("{error:?}"))?;
-        let floor = broca_session_loop::compaction::floor_through(&self.session, &entries, floor)
+            .map_err(|error| format!("{error:?}"));
+        timing.config = started.elapsed();
+        let config = config?;
+        let plan_version = v2::conditions::ViewPlanVersion::of_run(start.compaction_plan_version);
+        let started = Instant::now();
+        let prepared = async {
+            let entries = self.entries_to_check(received.view()).await?;
+            let floor = broca_session_loop::run::signed_floor(
+                &self.session,
+                &self.parts,
+                &mut Default::default(),
+            )
             .await
             .map_err(|error| format!("{error:?}"))?;
-        let conditions = v2::host::conditions(&config, &entries, false, None, floor.as_deref())?;
-        let plan_version = v2::conditions::ViewPlanVersion::of_run(start.compaction_plan_version);
-        #[cfg(test)]
-        self.check_alike_against_every_entry(
-            &entries,
-            state.latest(),
-            received.view(),
-            &config,
-            floor.as_deref(),
-            plan_version,
-        )
-        .await?;
+            let floor =
+                broca_session_loop::compaction::floor_through(&self.session, &entries, floor)
+                    .await
+                    .map_err(|error| format!("{error:?}"))?;
+            let conditions =
+                v2::host::conditions(&config, &entries, false, None, floor.as_deref())?;
+            #[cfg(test)]
+            self.check_alike_against_every_entry(
+                &entries,
+                state.latest(),
+                received.view(),
+                &config,
+                floor.as_deref(),
+                plan_version,
+            )
+            .await?;
+            Ok::<_, String>((entries, conditions))
+        }
+        .await;
+        timing.prepare = started.elapsed();
+        let (entries, conditions) = prepared?;
         let journal = ActorJournal {
             session: tokio::sync::Mutex::new(&mut self.session),
             applied_by: command.caller.as_deref(),
             appended: Default::default(),
+            write_ms: AtomicU64::new(0),
         };
-        let answer = match state
+        let started = Instant::now();
+        let accepted = state
             .accept(
                 &journal,
                 &entries,
@@ -176,8 +291,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 v2::host::view_floor(&conditions),
                 plan_version,
             )
-            .await?
-        {
+            .await;
+        timing.accept = started.elapsed();
+        timing.journal_ms = journal.write_ms.load(Ordering::Relaxed);
+        let answer = match accepted? {
             Ok(()) => {
                 // The state names the provider too, so the step that applies the view and a seal
                 // carrying it keep who handed it over.
