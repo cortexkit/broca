@@ -25,6 +25,13 @@ fn bootstrap_path(name: &str) -> PathBuf {
     root.join("system-one.db")
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn system_one_sqlite_writer_uses_full_flush() {
+    let store = SystemOneStore::open(bootstrap_path("system-one-full-flush")).unwrap();
+    crate::assert_sqlite_full_flush(&store.conn.lock().unwrap());
+}
+
 #[test]
 fn classifier_cold_bootstrap_matches_legacy_schema() {
     let path = bootstrap_path("classifier-bootstrap-schema");

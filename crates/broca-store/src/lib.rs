@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use broca_protocol::BindIdentity;
-use rusqlite::{config::DbConfig, Connection};
+use rusqlite::{config::DbConfig, Connection, OpenFlags};
 
 const STORE_SCHEMA_VERSION: i64 = 1;
 /// The size run-index.db's WAL file is cut back to after a checkpoint resets it.
@@ -32,6 +32,8 @@ pub mod session_inventory;
 mod state_marker;
 pub use session_inventory::SessionInventory;
 pub mod session_refs;
+mod sqlite_writer;
+pub use sqlite_writer::open_sqlite_writer;
 pub mod system_one;
 pub use state_marker::{refuse_marked_state_root, MarkedStateRoot, STATE_FORMAT_MARKER};
 
@@ -326,7 +328,7 @@ impl SqliteStore {
         })?;
         restrict_to_owner(path);
         sqlite_open_observed();
-        let mut conn = Connection::open(path)?;
+        let mut conn = open_sqlite_writer(path, OpenFlags::default())?;
         let (source_instance_id, source_epoch, high_water) = Self::init(&mut conn)?;
         let conn = Arc::new(Mutex::new(conn));
         Ok(Self {
@@ -396,8 +398,38 @@ impl broca_core::RunEventBodies for SqliteStore {
     }
 }
 
+#[cfg(all(test, target_os = "macos"))]
+fn assert_sqlite_full_flush(conn: &Connection) {
+    for pragma in ["fullfsync", "checkpoint_fullfsync"] {
+        let value: i64 = conn
+            .pragma_query_value(None, pragma, |row| row.get(0))
+            .unwrap();
+        assert_eq!(value, 1, "PRAGMA {pragma}");
+    }
+}
+
+#[cfg(test)]
+mod sqlite_writer_sites_tests;
+
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn run_index_sqlite_writer_uses_full_flush() {
+        let path = broca_test_support::scratch_root().join("full-flush-run-index.db");
+        let store = super::SqliteStore::open(path).unwrap();
+        super::assert_sqlite_full_flush(&store.conn.lock().unwrap());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn inventory_sqlite_writer_uses_full_flush() {
+        let path = broca_test_support::scratch_root().join("full-flush-inventory.db");
+        let _store = super::SqliteStore::open(&path).unwrap();
+        let inventory = super::SessionInventory::open(path).unwrap();
+        super::assert_sqlite_full_flush(&inventory.conn.lock().unwrap());
+    }
+
     #[test]
     fn run_index_sqlite_includes_wal_reset_fix() {
         let path = broca_test_support::scratch_root().join("sqlite-version-run-index.db");

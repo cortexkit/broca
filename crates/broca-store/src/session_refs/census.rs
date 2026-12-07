@@ -292,7 +292,7 @@ pub fn migrate(
     } else {
         None
     };
-    let mut conn = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let mut conn = crate::open_sqlite_writer(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     crate::busy::configure_writer_connection(&mut conn)?;
     conn.pragma_update(None, "wal_autocheckpoint", 0)?;
     let mut writes = MigrationWriteStats::default();

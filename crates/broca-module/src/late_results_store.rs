@@ -241,7 +241,8 @@ impl LateResultsStore {
         let prepared_at = std::time::Instant::now();
         #[cfg(test)]
         boot_io::record(|counts| counts.opens += 1);
-        let mut connection = Connection::open(&path).map_err(|error| error.to_string())?;
+        let mut connection = broca_store::open_sqlite_writer(&path, rusqlite::OpenFlags::default())
+            .map_err(|error| error.to_string())?;
         let schema_at = std::time::Instant::now();
         tracing::debug!(target: "lifecycle",
             prepare_ms = prepared_at.duration_since(opened_at).as_millis() as u64,
@@ -991,6 +992,21 @@ mod tests {
 
     fn scratch(name: &str) -> PathBuf {
         broca_test_support::scratch_root().join(name)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn late_results_sqlite_writer_uses_full_flush() {
+        let root = scratch("late-results-full-flush");
+        broca_owner_only::create_dir_all(&root).unwrap();
+        let store = LateResultsStore::open(&root.join("late-results.db")).unwrap();
+        let conn = store.lock().unwrap();
+        for pragma in ["fullfsync", "checkpoint_fullfsync"] {
+            let value: i64 = conn
+                .pragma_query_value(None, pragma, |row| row.get(0))
+                .unwrap();
+            assert_eq!(value, 1, "PRAGMA {pragma}");
+        }
     }
 
     #[test]

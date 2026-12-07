@@ -234,7 +234,7 @@ impl SystemOneStore {
         }
         let prepared_at = std::time::Instant::now();
         super::sqlite_open_observed();
-        let conn = Connection::open(path)?;
+        let conn = crate::open_sqlite_writer(path, rusqlite::OpenFlags::default())?;
         let canonical = path
             .canonicalize()
             .map_err(|error| SystemOneStoreError(error.to_string()))?;

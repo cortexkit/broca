@@ -207,7 +207,10 @@ impl GrantsStore {
         let path = path.as_ref();
         super::create_private_sqlite(path).map_err(|e| GrantsError(e.to_string()))?;
         super::sqlite_open_observed();
-        Self::from_connection(Connection::open(path)?)
+        Self::from_connection(crate::open_sqlite_writer(
+            path,
+            rusqlite::OpenFlags::default(),
+        )?)
     }
 
     pub fn open_in_memory() -> Result<Self> {
@@ -1036,6 +1039,13 @@ mod bootstrap_tests {
         let root = broca_test_support::scratch_root().join(name);
         broca_owner_only::create_dir_all(&root).unwrap();
         root.join("grants.db")
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn grants_sqlite_writer_uses_full_flush() {
+        let store = GrantsStore::open(path("grants-full-flush")).unwrap();
+        crate::assert_sqlite_full_flush(&store.conn.lock().unwrap());
     }
 
     #[test]
