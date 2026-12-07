@@ -448,6 +448,10 @@ impl<W: Writer> Writer for Placed<'_, W> {
         self.inner.message_ids()
     }
 
+    fn attempt_requests(&self) -> Option<&crate::writer::AttemptRequests> {
+        self.inner.attempt_requests()
+    }
+
     async fn open_log_records(&self) -> Result<Vec<(u64, Record)>, SessionError> {
         self.inner.open_log_records().await
     }

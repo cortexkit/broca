@@ -63,19 +63,9 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
     let runtime = StepRuntime {
         cancel: seams.cancel.clone(),
         deadline: None,
-        seal: send_seal.clone().map(|seal| {
-            if seams.keep_warm.is_none() {
-                return seal;
-            }
-            use broca_core::cache_warm::{RequestContentDigests, SentRequestFacts};
-            seal.with_request_facts(SentRequestFacts {
-                content: RequestContentDigests {
-                    tools: context.request.tools_digest.clone(),
-                    system: context.request.system_digest.clone(),
-                },
-                view_version: opts.applied_view_version,
-            })
-        }),
+        seal: send_seal
+            .clone()
+            .map(|seal| seal.with_request_facts(Arc::clone(&context.request.sent))),
         progress: seams.step_progress.clone(),
         first_attempt,
         attempt_hook: None,

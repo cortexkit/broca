@@ -1,8 +1,9 @@
 //! Best-effort, content-free `step.finished.v1` hints, separate from durable billing.
 //!
 //! Each session's append observer (`store`) builds a step's hint from the session's own
-//! records and hands it over once those records are durable. A hint is never retried or
-//! queued on disk: a crash or a full queue loses the hint, never the billing evidence.
+//! records and live request facts, and hands it over once those records are durable. A hint is
+//! never retried or queued on disk: a crash or a full queue loses the hint, never the billing
+//! evidence.
 
 use async_trait::async_trait;
 use cortexkit_role_llm_runner::step_events::{StepFinished, StepRef};

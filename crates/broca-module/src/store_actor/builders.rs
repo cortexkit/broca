@@ -163,7 +163,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// Install a content-free observer independent of transcript subscription demand.
     pub fn with_step_events(mut self, events: &crate::step_events::StepEvents) -> Self {
         let message_ids = broca_session_loop::entries::MessageIds::default();
+        let attempt_requests = broca_session_loop::writer::AttemptRequests::default();
         self.step_message_ids = Some(message_ids.clone());
+        self.step_attempt_requests = Some(attempt_requests.clone());
         let mut observer = events
             .store_observer(
                 self.key.clone(),
@@ -173,6 +175,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 self.step_event_warm_stops.clone(),
             )
             .with_message_ids(message_ids)
+            .with_attempt_requests(attempt_requests)
             .with_warm_requests(self.step_event_warm_requests.clone());
         if let Some(run) = self.session.operations().run.as_ref() {
             if let Some(start) = run.start.as_ref() {

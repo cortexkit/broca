@@ -5,12 +5,44 @@
 //! the writer to append, and reads fold state back from it. A record is in the folds only once
 //! appended, so the loop and the actor always see one state.
 
+use std::sync::{Arc, Mutex};
+
+use broca_core::cache_warm::SentRequestFacts;
 use broca_session_store::backend::SessionBackend;
 use broca_session_store::fold::conversation::Conversation;
 use broca_session_store::fold::operations::Operations;
 use broca_session_store::idindex::IdKind;
 use broca_session_store::record::Record;
 use broca_session_store::session::{MediaError, NewInputMedia, Session, SessionError};
+
+/// A run appends one model attempt at a time. Its live observer takes the matching request
+/// facts during the append, without writing them to the session log.
+#[derive(Clone, Default)]
+pub struct AttemptRequests(Arc<Mutex<Option<PendingRequest>>>);
+
+struct PendingRequest {
+    attempt_id: String,
+    facts: Arc<SentRequestFacts>,
+}
+
+impl AttemptRequests {
+    pub(crate) fn stage(&self, id: &str, request: &Arc<SentRequestFacts>) {
+        if let Ok(mut pending) = self.0.lock() {
+            *pending = Some(PendingRequest {
+                attempt_id: id.into(),
+                facts: Arc::clone(request),
+            });
+        }
+    }
+
+    pub fn take(&self, id: &str) -> Option<Arc<SentRequestFacts>> {
+        self.0
+            .lock()
+            .ok()?
+            .take_if(|pending| pending.attempt_id == id)
+            .map(|pending| pending.facts)
+    }
+}
 
 /// Declared with native async methods, so whether a run's future is `Send` follows from the
 /// concrete writer: a run over [`crate::shared::ActorWriter`] can be spawned on a multi-threaded
@@ -94,6 +126,11 @@ pub trait Writer {
 
     /// Optional live-event handoff for the final ids assigned by entry placement.
     fn message_ids(&self) -> Option<crate::entries::MessageIds> {
+        None
+    }
+
+    /// Optional live-event handoff for a sent model attempt's request facts.
+    fn attempt_requests(&self) -> Option<&AttemptRequests> {
         None
     }
 

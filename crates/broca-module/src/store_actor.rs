@@ -236,6 +236,7 @@ pub struct StoreActor<B: SessionBackend> {
     step_event_warm_stops: crate::step_events::WarmStops,
     step_event_warm_requests: crate::step_events::WarmRequests,
     step_message_ids: Option<broca_session_loop::entries::MessageIds>,
+    step_attempt_requests: Option<broca_session_loop::writer::AttemptRequests>,
     /// Whether each queued ordered send names `idle_start`, as `ordered::order_starts_runs`
     /// read it from its records.
     ordered_starts: std::sync::Mutex<std::collections::HashMap<String, bool>>,
@@ -587,6 +588,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             step_event_warm_stops: Default::default(),
             step_event_warm_requests: Default::default(),
             step_message_ids: None,
+            step_attempt_requests: None,
             ordered_starts: Default::default(),
             created: None,
             collect_due: false,
@@ -2349,7 +2351,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         );
         let writer = writer
             .sharing_window(Arc::clone(&window))
-            .with_message_ids(self.step_message_ids.clone());
+            .with_message_ids(self.step_message_ids.clone())
+            .with_attempt_requests(self.step_attempt_requests.clone());
         let parts: Box<dyn Parts> = Box::new(self.parts.clone());
         let executor = Arc::clone(&self.executor);
         let (out, mut events) = mpsc::channel(256);

@@ -177,6 +177,7 @@ pub(crate) struct Observer {
     warm_stops: super::WarmStops,
     warm_requests: WarmRequests,
     message_ids: broca_session_loop::entries::MessageIds,
+    attempt_requests: broca_session_loop::writer::AttemptRequests,
     /// The compaction view each assistant message a step placed was written under, by message
     /// id, until its step's end reports it: the view the step's request carried (0 for none).
     views: BTreeMap<String, u64>,
@@ -206,12 +207,21 @@ impl Observer {
             warm_stops,
             warm_requests: Default::default(),
             message_ids: Default::default(),
+            attempt_requests: Default::default(),
             views: BTreeMap::new(),
         }
     }
 
     pub(crate) fn with_message_ids(mut self, ids: broca_session_loop::entries::MessageIds) -> Self {
         self.message_ids = ids;
+        self
+    }
+
+    pub(crate) fn with_attempt_requests(
+        mut self,
+        requests: broca_session_loop::writer::AttemptRequests,
+    ) -> Self {
+        self.attempt_requests = requests;
         self
     }
 
@@ -347,11 +357,13 @@ impl Observer {
                     .map_or(0, |view| view.version);
                 // Assistant entry facts can follow StepEnd in the same append, while the
                 // completed event is still waiting for the durability barrier.
-                if let Some(event) = self.unsynced.iter_mut().rev().find(|event| {
-                    event.message_id.as_deref() == Some(facts.mid.as_str())
-                        && event.view_version.is_none()
-                }) {
-                    event.view_version = Some(version);
+                if let Some(event) = self
+                    .unsynced
+                    .iter_mut()
+                    .rev()
+                    .find(|event| event.message_id.as_deref() == Some(facts.mid.as_str()))
+                {
+                    event.view_version.get_or_insert(version);
                 } else {
                     self.views.insert(facts.mid.clone(), version);
                 }
@@ -413,13 +425,15 @@ impl Observer {
                 event.warm_up = Some(false);
                 event.signed_floor.clone_from(&attempt.signed_floor);
                 // Joined with the step's provider and model when the event is sent (`synced`).
-                let rendered = |content: &Option<String>| {
-                    content
-                        .as_deref()
-                        .map(|content| rendered_with(content, &run.frozen_render_config))
-                };
-                event.tools_digest = rendered(&attempt.tools_digest);
-                event.system_digest = rendered(&attempt.system_digest);
+                let rendered = |content: &str| rendered_with(content, &run.frozen_render_config);
+                if let Some(request) = self.attempt_requests.take(id) {
+                    event.tools_digest = Some(rendered(request.content.tools.as_str()));
+                    event.system_digest = Some(rendered(request.content.system.as_str()));
+                    event.view_version = Some(request.view_version);
+                } else {
+                    event.tools_digest = attempt.tools_digest.as_deref().map(rendered);
+                    event.system_digest = attempt.system_digest.as_deref().map(rendered);
+                }
                 event.cache = self.cache(&event);
                 (
                     event.sent_to_last_content_ms,
@@ -447,8 +461,9 @@ impl Observer {
                         // Only the final completed attempt supplied the reply placed by this step.
                         if index == last {
                             event.message_id.clone_from(&message_id);
-                            event.view_version =
+                            let entry_view =
                                 message_id.as_ref().and_then(|mid| self.views.remove(mid));
+                            event.view_version = event.view_version.or(entry_view);
                             if event.message_id.is_none() {
                                 tracing::warn!(target: "broca.step_events",
                                     session_addr = %broca_core::session_addr(&self.bind),

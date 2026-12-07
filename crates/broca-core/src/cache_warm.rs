@@ -28,7 +28,7 @@ pub const EXPIRY_BASIS_ESTIMATED: &str = "estimated";
 pub const SOURCE_KEEP_WARM_TRIGGER: &str = "source_keep_warm";
 
 /// Content-only digests shared by real-step and keep-warm event reporting.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RequestContentDigests {
     pub tools: String,
     pub system: String,
@@ -56,7 +56,7 @@ impl RequestContentDigests {
 }
 
 /// The request diagnostics attached to a transport send, not to the current step or view.
-#[derive(Debug)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct SentRequestFacts {
     pub content: RequestContentDigests,
     pub view_version: u64,

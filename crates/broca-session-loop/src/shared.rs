@@ -30,7 +30,7 @@ use broca_session_store::record::{Record, RunStart};
 use broca_session_store::session::{Carry, SessionError, StoredEntry};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::writer::Writer;
+use crate::writer::{AttemptRequests, Writer};
 
 /// Records the actor appended on its own, with their seqs, oldest first: what a run's copy of
 /// the folds hasn't folded yet.
@@ -174,6 +174,7 @@ pub enum Request {
 /// The run's writer: a client of the actor that owns the session.
 pub struct ActorWriter {
     message_ids: Option<crate::entries::MessageIds>,
+    attempt_requests: Option<AttemptRequests>,
     requests: mpsc::Sender<Request>,
     conversation: Conversation,
     operations: Operations,
@@ -234,6 +235,11 @@ impl ActorWriter {
         self
     }
 
+    pub fn with_attempt_requests(mut self, requests: Option<AttemptRequests>) -> Self {
+        self.attempt_requests = requests;
+        self
+    }
+
     /// A writer for a run, starting from the session's folds as they stand, and the actor's end
     /// of it. `media` is where a tool result's media is captured while its call runs; the actor
     /// stores those bytes when it appends the result's record.
@@ -243,6 +249,7 @@ impl ActorWriter {
         (
             Self {
                 message_ids: None,
+                attempt_requests: None,
                 requests: sender,
                 conversation: session.conversation().clone(),
                 operations: session.operations().clone(),
@@ -487,6 +494,10 @@ impl Writer for ActorWriter {
 
     fn message_ids(&self) -> Option<crate::entries::MessageIds> {
         self.message_ids.clone()
+    }
+
+    fn attempt_requests(&self) -> Option<&AttemptRequests> {
+        self.attempt_requests.as_ref()
     }
 
     async fn open_log_records(&self) -> Result<Vec<(u64, Record)>, SessionError> {

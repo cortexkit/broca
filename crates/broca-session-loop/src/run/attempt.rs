@@ -1,12 +1,14 @@
 //! The record a model attempt leaves: the provider's evidence, typed where billing and the
 //! session's folded state read it.
 
-use serde_json::{json, Value};
+use std::sync::Arc;
 
+use broca_core::cache_warm::{RequestContentDigests, SentRequestFacts};
 use broca_core::provider::Provider;
 use broca_protocol::{ModelAttempt, RunId, StepId};
 use broca_session_store::codec::Digest;
 use broca_session_store::record::{Attempt, Record};
+use serde_json::{json, Value};
 
 use crate::responses_reasoning::ResponsesReasoningRemovals;
 use crate::writer::Writer;
@@ -48,12 +50,9 @@ pub(super) async fn record_attempt<W: Writer, P: Provider, T>(
     let durable = attempt.outcome != broca_protocol::AttemptOutcome::Complete;
     // The seq the record took, which a writer shared with the session actor knows only once it
     // is appended.
-    let seq = writer
-        .append(
-            &[attempt_record(run_id, step_id, attempt.clone(), context)?],
-            durable,
-        )
-        .await?;
+    let record = attempt_record(run_id, step_id, attempt.clone(), context)?;
+    stage_request(writer, &record, &context.request.sent);
+    let seq = writer.append(&[record], durable).await?;
     seams
         .provider
         .cache_attempt_recorded(Some(event_id(writer, seq)));
@@ -161,18 +160,35 @@ pub(super) fn attempt_record(
         telemetry: telemetry.map(Into::into),
         reached_cache: reached.then_some(true),
         requested_cache_ttl_ms: requested_ttl_ms.filter(|_| reached),
-        tools_digest: Some(request.tools_digest.clone()),
-        system_digest: Some(request.system_digest.clone()),
+        tools_digest: Some(request.sent.content.tools.clone()),
+        system_digest: Some(request.sent.content.system.clone()),
         signed_floor: request.signed_floor.clone(),
         removed_reasoning: request.removed_reasoning.clone(),
     }))
 }
 
+/// Stage the facts before appending, since the live observer runs during the append.
+pub(super) fn stage_request(
+    writer: &impl Writer,
+    record: &Record,
+    request: &Arc<SentRequestFacts>,
+) {
+    let Record::Attempt(attempt) = record else {
+        return;
+    };
+    if let (Some(_), Some(id), Some(pending)) = (
+        attempt.sent_at_ms,
+        attempt.attempt_id.as_deref(),
+        writer.attempt_requests(),
+    ) {
+        pending.stage(id, request);
+    }
+}
+
 /// The record of the attempt a graceful stop cut, from the record its transport handed over
-/// (outcome `sealed_in_flight`). The transport knows the request it sent and how far the
-/// response got, not the step's tool or system digests or its signed floor, so those stay
-/// absent rather than made up. No usage is recorded: a provider reports usage only at the end
-/// of a stream, and billing reads the attempt's usage as unknown, never zero.
+/// (outcome `sealed_in_flight`). The request diagnostics in the handover are for the live hint
+/// only, so the record still omits the tool and system digests and signed floor. A provider
+/// reports usage only at the end of a stream, so billing reads it as unknown, never zero.
 pub(super) fn cut_attempt_record(
     run_id: &str,
     cut: broca_core::SealedAttempt,
@@ -233,8 +249,7 @@ pub(super) struct AttemptContext {
 /// config that turned it into bytes (`step_events::store` in broca-module).
 #[derive(Debug, Clone, Default)]
 pub(super) struct RequestFacts {
-    pub tools_digest: String,
-    pub system_digest: String,
+    pub sent: Arc<SentRequestFacts>,
     pub signed_floor: Option<String>,
     /// The fallback reasoning the request left out (see `crate::refusal::return_path`).
     pub removed_reasoning: Vec<broca_session_store::record::RemovedReasoning>,
@@ -249,10 +264,11 @@ impl RequestFacts {
         opts: &broca_protocol::request::CallOptions,
         signed_floor: Option<String>,
     ) -> Self {
-        let content = broca_core::cache_warm::RequestContentDigests::of(opts);
         Self {
-            tools_digest: content.tools,
-            system_digest: content.system,
+            sent: Arc::new(SentRequestFacts {
+                content: RequestContentDigests::of(opts),
+                view_version: opts.applied_view_version,
+            }),
             signed_floor,
             removed_reasoning: Vec::new(),
         }
@@ -298,7 +314,7 @@ mod tests {
         ]);
         let facts = RequestFacts::of(&base, Some("m-1".into()));
         assert_eq!(facts.signed_floor.as_deref(), Some("m-1"));
-        assert_eq!(facts.system_digest.len(), 64);
+        assert_eq!(facts.sent.content.system.len(), 64);
         let mut later = base.clone();
         later.prompt[0].cache_prefix_blocks = Some(1);
         let mut reminder = text(Role::System, "a reminder");
@@ -306,13 +322,12 @@ mod tests {
         later.prompt.push(reminder);
         later.prompt.push(text(Role::User, "more"));
         let same = RequestFacts::of(&later, None);
-        assert_eq!(same.system_digest, facts.system_digest);
-        assert_eq!(same.tools_digest, facts.tools_digest);
+        assert_eq!(same.sent.content, facts.sent.content);
         let mut other = base.clone();
         other.prompt[0] = text(Role::System, "be thorough");
         assert_ne!(
-            RequestFacts::of(&other, None).system_digest,
-            facts.system_digest
+            RequestFacts::of(&other, None).sent.content.system,
+            facts.sent.content.system
         );
         let mut tooled = base;
         tooled.tools = std::sync::Arc::new(vec![serde_json::from_value(json!({
@@ -320,8 +335,8 @@ mod tests {
         }))
         .unwrap()]);
         assert_ne!(
-            RequestFacts::of(&tooled, None).tools_digest,
-            facts.tools_digest
+            RequestFacts::of(&tooled, None).sent.content.tools,
+            facts.sent.content.tools
         );
     }
 

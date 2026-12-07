@@ -77,7 +77,7 @@ fn sample(name: &str, body: &[u8]) {
     }
 }
 
-async fn send_planned(side: &Side, run: &str, first: bool) {
+async fn start_planned(side: &Side, run: &str, first: bool) {
     let outcome = side
         .send_request(
             run,
@@ -86,6 +86,10 @@ async fn send_planned(side: &Side, run: &str, first: bool) {
         )
         .await;
     assert!(matches!(outcome, SendOutcome::Active { .. }), "{outcome:?}");
+}
+
+async fn send_planned(side: &Side, run: &str, first: bool) {
+    start_planned(side, run, first).await;
     side.settled(run).await;
     side.assert_completed(run).await;
 }
@@ -138,8 +142,6 @@ async fn message_ids_join_two_tool_separated_steps_to_read_and_entries() {
 
 #[tokio::test]
 async fn step_events_publish_the_applied_view_for_tool_and_text_steps() {
-    use broca_core::compaction_v2::protocol::view::{Edit, EditOp, View};
-
     let (side, mut inbox) = event_side(vec![
         measured(text_step("provider-before", "synthetic before")),
         measured(tool_step("provider-tool")),
@@ -155,23 +157,7 @@ async fn step_events_publish_the_applied_view_for_tool_and_text_steps() {
     )
     .await;
 
-    let view = View::seal_with_policy(
-        1,
-        vec![Edit::new(
-            1,
-            EditOp::Drop {
-                mid: entry_mids(&side).await[&1].clone(),
-                part: None,
-            },
-        )],
-        before.message_id.clone(),
-        Some("strip".into()),
-    );
-    assert_eq!(
-        side.compaction(Some("ck-mc"), "session.apply_view", json!({"view": view}))
-            .await,
-        Ok(json!({"answer": "accepted"}))
-    );
+    let version = install_view(&side, &before).await;
 
     send_planned(&side, "synthetic-under-view", false).await;
     let (tool, _) = publication(&mut inbox).await;
@@ -182,17 +168,86 @@ async fn step_events_publish_the_applied_view_for_tool_and_text_steps() {
         .compaction(Some("ck-mc"), "session.applied_view", json!({}))
         .await
         .unwrap();
-    assert_eq!(applied["view"]["version"], view.version);
+    assert_eq!(applied["view"]["version"], version);
     assert_eq!(
         (
             before.view_version,
             after[0].view_version,
             after[1].view_version
         ),
-        (Some(0), Some(view.version), Some(view.version)),
+        (Some(0), Some(version), Some(version)),
         "view versions for the pre-view, tool-call, and final text steps"
     );
     assert!(side.registry.stop_and_seal().await);
+}
+
+async fn install_view(side: &Side, preceding: &StepFinished) -> u64 {
+    use broca_core::compaction_v2::protocol::view::{Edit, EditOp, View};
+
+    let view = View::seal_with_policy(
+        1,
+        vec![Edit::new(
+            1,
+            EditOp::Drop {
+                mid: entry_mids(side).await[&1].clone(),
+                part: None,
+            },
+        )],
+        preceding.message_id.clone(),
+        Some("strip".into()),
+    );
+    assert_eq!(
+        side.compaction(Some("ck-mc"), "session.apply_view", json!({"view": view}))
+            .await,
+        Ok(json!({"answer": "accepted"}))
+    );
+    view.version
+}
+
+fn unfinished_sample(name: &str, event: &StepFinished) {
+    // The test uses invented content and identities. Normalize the randomly assigned identifiers
+    // so the same scripted request can be compared before and after a projection change.
+    let mut event = event.clone();
+    event.session_ref = broca_core::agent_session_ref(&BindIdentity::new(
+        "/synthetic",
+        &event.harness,
+        &event.session,
+    ));
+    event.log_incarnation = "11".repeat(16);
+    event.attempt_id = Some("0123456789abcdef0123456789abcdef".into());
+    event.check().unwrap();
+    sample(name, &serde_json::to_vec_pretty(&event).unwrap());
+}
+
+#[tokio::test]
+async fn refused_step_event_carries_the_sent_view() {
+    let NormalizedEvent::Control(ProviderControl::AttemptFinished { mut attempt }) =
+        attempt(0, "http_error")
+    else {
+        unreachable!()
+    };
+    attempt.http_status = Some(400);
+    let mut refused = vec![NormalizedEvent::Control(ProviderControl::AttemptFinished {
+        attempt,
+    })];
+    refused.extend(failing_step());
+    let (side, mut inbox) = event_side(vec![
+        measured(text_step("provider-before", "synthetic before")),
+        refused,
+    ])
+    .await;
+    send_planned(&side, "synthetic-before-view", true).await;
+    let (before, _) = publication(&mut inbox).await;
+    let version = install_view(&side, &before).await;
+    start_planned(&side, "synthetic-refused", false).await;
+    side.settled("synthetic-refused").await;
+    let (event, _) = publication(&mut inbox).await;
+    assert_eq!(event.run_id, "synthetic-refused");
+    assert_eq!(event.terminal_status, "failed");
+    assert!(event.tools_digest.is_some() && event.system_digest.is_some());
+    unfinished_sample("refused.json", &event);
+    assert!(side.registry.stop_and_seal().await);
+    assert_eq!(event.view_version, Some(version));
 }
 
 #[tokio::test]
@@ -221,6 +276,11 @@ async fn message_ids_only_the_successful_retry_places_a_message() {
     assert_served_ids(&side, "synthetic-retry", &[completed]).await;
     sample("failed-attempt.json", &body);
     assert!(side.registry.stop_and_seal().await);
+    assert_eq!(
+        failed.view_version,
+        Some(0),
+        "no view applied to the failed try"
+    );
 }
 
 #[tokio::test]
@@ -403,10 +463,14 @@ async fn message_ids_use_served_facts_after_compaction_enrolment() {
     assert!(side.registry.stop_and_seal().await);
 }
 
-struct Cancels;
+struct StreamingCut {
+    first: std::sync::atomic::AtomicBool,
+    prefix: broca_core::provider::StubProvider,
+    shutdown: Option<Arc<Notify>>,
+}
 
 #[async_trait]
-impl broca_core::provider::Provider for Cancels {
+impl broca_core::provider::Provider for StreamingCut {
     fn reports_attempt_evidence(&self) -> bool {
         true
     }
@@ -416,34 +480,79 @@ impl broca_core::provider::Provider for Cancels {
         _: broca_protocol::StepId,
         _: &broca_protocol::request::CallOptions,
     ) -> mpsc::Receiver<NormalizedEvent> {
-        panic!("cancellation fixture requires the run's cancellation token")
+        panic!("streaming fixture requires the run's step runtime")
     }
 
-    async fn step_with_cancel(
+    async fn step_with_runtime(
         &self,
-        _: broca_protocol::StepId,
-        _: &broca_protocol::request::CallOptions,
-        cancel: tokio_util::sync::CancellationToken,
-        _: Option<tokio::time::Instant>,
+        step_id: broca_protocol::StepId,
+        opts: Arc<broca_protocol::request::CallOptions>,
+        runtime: broca_core::provider::StepRuntime,
     ) -> mpsc::Receiver<NormalizedEvent> {
+        if self.first.swap(false, std::sync::atomic::Ordering::Relaxed) {
+            return broca_core::provider::Provider::step(&self.prefix, step_id, &opts).await;
+        }
         let (tx, rx) = mpsc::channel(1);
-        // Cancel at the scripted send boundary, then let the loop drain the terminal evidence.
-        cancel.cancel();
-        tx.send(attempt(0, "cancelled")).await.unwrap();
+        let shutdown = self.shutdown.clone();
+        tokio::spawn(async move {
+            for delta in ["synthetic", "partial"] {
+                tx.send(NormalizedEvent::Display(
+                    broca_protocol::DisplayEvent::TextDelta {
+                        mid: None,
+                        part: None,
+                        message_id: MessageId("synthetic-partial".into()),
+                        tool_call_id: None,
+                        delta: delta.into(),
+                    },
+                ))
+                .await
+                .unwrap();
+            }
+            // With a one-slot channel the run has consumed the first chunk before this cut.
+            if let Some(streaming) = shutdown {
+                let seal = runtime.seal.unwrap();
+                assert!(seal.begin_attempt());
+                streaming.notify_one();
+                seal.tripped().await;
+                let NormalizedEvent::Control(ProviderControl::AttemptFinished { attempt }) =
+                    attempt(runtime.first_attempt, "sealed_in_flight")
+                else {
+                    unreachable!()
+                };
+                seal.hand_over(step_id, attempt);
+                tx.closed().await;
+            } else {
+                runtime.cancel.cancel();
+                tx.send(attempt(runtime.first_attempt, "cancelled"))
+                    .await
+                    .unwrap();
+            }
+        });
         rx
     }
 }
 
-#[tokio::test]
-async fn message_ids_cancelled_step_omits_the_member() {
+async fn streaming_side(shutdown: Option<Arc<Notify>>) -> (Side, Inbox, u64) {
     let (tx, mut inbox) = mpsc::unbounded_channel();
     let events = Arc::new(StepEvents::start_on_bus(Arc::new(Capture(tx))));
+    let label = if shutdown.is_some() {
+        "shutdown"
+    } else {
+        "cancel"
+    };
     let dir = broca_test_support::scratch_root()
-        .join(format!("synthetic-step-cancel-{}", std::process::id()));
+        .join(format!("synthetic-step-{label}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let provider = broca_core::provider::StubProvider::new(Vec::new());
     let executor: Arc<dyn RunExecutor> = Arc::new(Loops {
-        store: Cancels,
+        store: StreamingCut {
+            first: std::sync::atomic::AtomicBool::new(true),
+            prefix: broca_core::provider::StubProvider::new(vec![measured(text_step(
+                "provider-before",
+                "synthetic before",
+            ))]),
+            shutdown,
+        },
         compaction: Some(Arc::new(ReadyProvider)),
         hooks: None,
     });
@@ -465,7 +574,7 @@ async fn message_ids_cancelled_step_omits_the_member() {
         key: BindIdentity::new(
             dir.join("synthetic-project"),
             "synthetic-harness",
-            "synthetic-cancel",
+            format!("synthetic-{label}"),
         ),
         dir,
         registry: LineageRegistry::new(Arc::new(opener)),
@@ -473,11 +582,16 @@ async fn message_ids_cancelled_step_omits_the_member() {
         provider,
         caller: Default::default(),
     };
-    assert!(matches!(
-        side.send("synthetic-cancelled-run", "synthetic input")
-            .await,
-        SendOutcome::Active { .. }
-    ));
+    send_planned(&side, "synthetic-before-view", true).await;
+    let (before, _) = publication(&mut inbox).await;
+    let version = install_view(&side, &before).await;
+    (side, inbox, version)
+}
+
+#[tokio::test]
+async fn cancelled_stream_step_event_carries_the_sent_view_without_a_message_id() {
+    let (side, mut inbox, version) = streaming_side(None).await;
+    start_planned(&side, "synthetic-cancelled-run", false).await;
     side.settled("synthetic-cancelled-run").await;
     let read = side
         .registry
@@ -489,10 +603,12 @@ async fn message_ids_cancelled_step_omits_the_member() {
         .await
         .unwrap();
     assert_eq!(read.lineage_state.state, "cancelled");
-    assert!(!read
-        .messages
-        .iter()
-        .any(|message| message.message.role == broca_protocol::content::Role::Assistant));
+    assert!(!read.messages.iter().any(|message| message.message.role
+        == broca_protocol::content::Role::Assistant
+        && message
+            .run
+            .as_ref()
+            .is_some_and(|at| at.run_id == "synthetic-cancelled-run")));
     let (event, body) = publication(&mut inbox).await;
     assert_eq!(event.terminal_status, "cancelled");
     assert_eq!(event.message_id, None);
@@ -501,4 +617,29 @@ async fn message_ids_cancelled_step_omits_the_member() {
         .get("message_id")
         .is_none());
     assert!(side.registry.stop_and_seal().await);
+    assert_eq!(event.view_version, Some(version));
+}
+
+#[tokio::test]
+async fn shutdown_cut_step_event_carries_the_sent_view_and_digests() {
+    let streaming = Arc::new(Notify::new());
+    let (side, mut inbox, version) = streaming_side(Some(streaming.clone())).await;
+    start_planned(&side, "synthetic-shutdown-run", false).await;
+    broca_test_support::wait_for(
+        "scripted model stream in flight",
+        streaming.notified(),
+        || "synthetic shutdown step".into(),
+    )
+    .await;
+    assert!(
+        side.registry
+            .stop_and_seal_with_budget(Duration::ZERO, Duration::from_secs(20))
+            .await
+    );
+    let (event, _) = publication(&mut inbox).await;
+    assert_eq!(event.run_id, "synthetic-shutdown-run");
+    assert_eq!(event.terminal_status, "interrupted");
+    unfinished_sample("shutdown.json", &event);
+    assert_eq!(event.view_version, Some(version));
+    assert!(event.tools_digest.is_some() && event.system_digest.is_some());
 }

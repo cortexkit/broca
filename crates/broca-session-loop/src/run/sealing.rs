@@ -126,13 +126,18 @@ where
     // The attempt the graceful stop cut, when its transport handed it over in time. Only the
     // run's current step can have one in flight.
     let step_id = run_state(writer).completed_steps + 1;
-    if let Some(cut) = seams
+    if let Some(mut cut) = seams
         .shutdown_seal
         .as_ref()
         .and_then(broca_core::ShutdownSeal::take_handed_over)
         .filter(|cut| cut.step_id.0 == step_id)
     {
-        records.push(attempt::cut_attempt_record(&run_id, cut)?);
+        let request = cut.request_facts.take();
+        let record = attempt::cut_attempt_record(&run_id, cut)?;
+        if let Some(request) = request {
+            attempt::stage_request(writer, &record, &request);
+        }
+        records.push(record);
     }
     let resend_limit = if continues {
         let cuts = restart_cuts(writer, &run_id).await?;

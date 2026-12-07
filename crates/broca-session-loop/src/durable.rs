@@ -199,6 +199,10 @@ impl<W: Writer, S: PartStore> Writer for Durable<'_, W, S> {
         self.writer.message_ids()
     }
 
+    fn attempt_requests(&self) -> Option<&crate::writer::AttemptRequests> {
+        self.writer.attempt_requests()
+    }
+
     async fn open_log_records(&self) -> Result<Vec<(u64, Record)>, SessionError> {
         self.writer.open_log_records().await
     }

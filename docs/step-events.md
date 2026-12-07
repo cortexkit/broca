@@ -39,6 +39,11 @@ field is omitted rather than filled with canonical uncompressed bytes. An attemp
 without a recorded send time cannot satisfy the event schema's required start
 time and produces no hint; its durable record remains available to billing.
 
+For live session-store model attempts, `view_version` names the compaction view applied to the
+sent request, or is `0` when the request used no view. It describes the same request as
+`tools_digest` and `system_digest`, including when the attempt was refused, failed, cancelled,
+or cut by a graceful stop.
+
 Publication is best-effort. Queues are bounded and never wait on a session writer.
 Account discovery and publication have a two-second deadline on the independent
 publisher task; a failure drops the hint and logs at most once per minute.

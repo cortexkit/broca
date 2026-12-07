@@ -86,6 +86,8 @@ pub struct SealedAttempt {
     pub attempt: ModelAttempt,
     /// The catalog handle the transport rendered against, if it went to a fallback.
     pub routed_model: Option<ModelHandle>,
+    /// Live diagnostics from this transport's call, not part of the attempt record.
+    pub request_facts: Option<Arc<SentRequestFacts>>,
 }
 
 impl ShutdownSeal {
@@ -110,8 +112,8 @@ impl ShutdownSeal {
 
     /// Label the per-call transport handle, so staging or sending its bytes keeps the facts of
     /// that call even if another step later changes the request or the applied view.
-    pub fn with_request_facts(mut self, facts: SentRequestFacts) -> Self {
-        self.request_facts = Some(Arc::new(facts));
+    pub fn with_request_facts(mut self, facts: Arc<SentRequestFacts>) -> Self {
+        self.request_facts = Some(facts);
         self
     }
 
@@ -227,6 +229,7 @@ impl ShutdownSeal {
                 step_id,
                 attempt,
                 routed_model: self.routed_model.clone(),
+                request_facts: self.request_facts.clone(),
             });
         }
         drop(state);
