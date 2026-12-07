@@ -15,6 +15,7 @@
           "title": "Flush the drive's cache on every sync",
           "description": "Flush the drive's own cache on every sync, for a machine that can lose power.",
           "default": false,
+          "x-ck-platforms": ["macos"],
           "x-ck-apply": "module_restart",
           "x-ck-layers": [
             "user"
@@ -54,6 +55,7 @@
       "title": "Publish run events on the bus",
       "description": "Publish run starts and ends on the message bus.",
       "default": false,
+      "x-ck-requires": ["message-bus/v1"],
       "x-ck-apply": "module_restart",
       "x-ck-layers": [
         "user"
@@ -76,6 +78,7 @@
       "default": [
         "head"
       ],
+      "x-ck-requires": ["backup/v1"],
       "x-ck-apply": "module_restart",
       "x-ck-layers": [
         "user"
@@ -151,6 +154,7 @@
           "title": "Storage key id",
           "description": "Vault key for new encrypted sessions, or the lowest key broca can read when unset.",
           "x-ck-required": false,
+          "x-ck-shown-when": {"setting": "/session_storage/encryption", "equals": "on"},
           "x-ck-apply": "module_restart",
           "x-ck-layers": [
             "user"

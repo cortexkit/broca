@@ -188,6 +188,67 @@ fn every_new_shape_takes_each_of_its_forms() {
 }
 
 #[test]
+fn dependency_hints_name_what_each_setting_needs() {
+    let document = super::schema_document().clone();
+    // Building the schema runs subc-config's hint checks: `shown-when` must point at
+    // another visible leaf, `requires` must name `capability/vN` strings, and `platforms`
+    // must name a subset of the supported platforms.
+    let schema =
+        Schema::new(document.clone()).expect("the settings schema's dependency hints are valid");
+    // The hints change what the apps show, never what the daemon accepts: a user layer
+    // setting every hinted node still validates.
+    schema
+        .validate_layer(
+            Layer::User,
+            &json!({
+                "storage_sync": {"full_flush": true},
+                "bus_run_events_enabled": true,
+                "backup_classes": ["head"],
+                "session_storage": {"deployment_key_id": 1, "encryption": "on"},
+            }),
+            &context(),
+        )
+        .unwrap();
+    let hint = |setting: &str, key: &str| {
+        let node = setting
+            .split('/')
+            .skip(1)
+            .fold(&document, |node, segment| &node["properties"][segment])
+            .clone();
+        node.get(key)
+            .unwrap_or_else(|| panic!("{setting} carries {key}"))
+            .clone()
+    };
+    assert_eq!(
+        hint("/storage_sync/full_flush", "x-ck-platforms"),
+        json!(["macos"])
+    );
+    assert_eq!(
+        hint("/bus_run_events_enabled", "x-ck-requires"),
+        json!(["message-bus/v1"])
+    );
+    assert_eq!(
+        hint("/backup_classes", "x-ck-requires"),
+        json!(["backup/v1"])
+    );
+    assert_eq!(
+        hint("/session_storage/deployment_key_id", "x-ck-shown-when"),
+        json!({"setting": "/session_storage/encryption", "equals": "on"})
+    );
+}
+
+#[test]
+fn a_shown_when_hint_must_point_at_a_real_leaf() {
+    let mut broken = super::schema_document().clone();
+    broken["properties"]["session_storage"]["properties"]["deployment_key_id"]["x-ck-shown-when"] =
+        json!({"setting": "/no_such_setting", "equals": "on"});
+    assert!(
+        Schema::new(broken).is_err(),
+        "a shown-when pointer must name a real leaf"
+    );
+}
+
+#[test]
 fn only_the_user_layer_may_set_broca() {
     let file = json!({"bus_run_events_enabled": true});
     for layer in [Layer::Workspace, Layer::Project] {
