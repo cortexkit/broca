@@ -757,6 +757,13 @@ crate::message! {
     }
 }
 
+impl Pending {
+    /// An expired ordered send can no longer be delivered, even before a drain ends it.
+    pub fn expired_at(&self, now_ms: u64) -> bool {
+        self.ordered && self.expires_at_ms.is_some_and(|expires| expires <= now_ms)
+    }
+}
+
 state! {
     /// The operational state rebuilt so far.
     #[derive(Debug, Clone, Default)]

@@ -683,7 +683,7 @@ async fn busy_without_cut_id_and_unknown_abort_follow_the_contract() {
 async fn busy_names_the_running_run_without_changing_other_replies() {
     let rig = Rig::new("busy-replies", Arc::new(FakeDoor::default())).await;
     let queued = rig.session("queued-send");
-    seed_queued_send(&rig, &queued).await;
+    seed_queued_send(&rig, &queued, None).await;
     let idle = rig.session("idle-session");
     rig.seed(&idle, true).await;
     let running = rig.session("running-turn");
@@ -1724,9 +1724,18 @@ async fn two_ref_import_replays_and_activation_installs_both_sessions() {
     }
 }
 
-async fn seed_queued_send(rig: &Rig, session: &BindIdentity) {
-    use broca_session_store::record::{QueuedSend, Record};
+async fn seed_queued_send(rig: &Rig, session: &BindIdentity, order: Option<Value>) {
+    use broca_session_store::record::{DeliveryOrdered, QueuedSend, Record};
     let mut seeded = seed_history(true);
+    if let Some(order) = order {
+        seeded
+            .records
+            .push(Record::DeliveryOrdered(DeliveryOrdered {
+                submission_id: "pending".into(),
+                order,
+                sent_by: None,
+            }));
+    }
     seeded.records.push(Record::QueuedSend(QueuedSend {
         submission_id: "pending".into(),
         send_id: None,
@@ -1761,9 +1770,27 @@ async fn seed_queued_send(rig: &Rig, session: &BindIdentity) {
 /// send behind.
 #[tokio::test]
 async fn closed_session_with_a_queued_send_is_busy_before_prepare() {
+    assert_queued_send_blocks_prepare(None).await;
+}
+
+#[tokio::test]
+async fn closed_session_with_an_unexpired_ordered_send_is_busy_before_prepare() {
+    assert_queued_send_blocks_prepare(Some(json!({
+        "modes": ["tool_result"], "expires_at_ms": u64::MAX
+    })))
+    .await;
+}
+
+#[tokio::test]
+async fn closed_session_with_an_ordered_send_without_expiry_is_busy_before_prepare() {
+    assert_queued_send_blocks_prepare(Some(json!({"modes": ["tool_result"]}))).await;
+}
+
+async fn assert_queued_send_blocks_prepare(order: Option<Value>) {
     let rig = Rig::new("queued-send", Arc::new(FakeDoor::default())).await;
     let session = rig.session("queued");
-    seed_queued_send(&rig, &session).await;
+    seed_queued_send(&rig, &session, order).await;
+    assert_eq!(rig.registry.slot_state(&session), None);
     let params = rig.params(CUT, std::slice::from_ref(&session));
     let before = rig.stored(&session);
     let mut wire = Wire::new(&rig, entorhinal(), true).await;
@@ -1772,10 +1799,68 @@ async fn closed_session_with_a_queued_send_is_busy_before_prepare() {
         .await
         .unwrap();
     assert_eq!(reply["refs"][0]["reason_code"], "send_queued");
-    assert_code(wire.call("prepare", params).await, "busy");
+    let error = assert_code(wire.call("prepare", params).await, "busy");
+    assert_eq!(error["detail"]["refs"][0]["reason_code"], "send_queued");
     assert_eq!(rig.stored(&session), before);
     assert!(!rig.fence(&session).with_extension("moving").exists());
     assert_eq!(rig.door.calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn closed_session_with_an_expired_ordered_send_can_prepare() {
+    use broca_records::session_storage::StorageClass;
+    use broca_session_store::{
+        backend::{LocalBackend, SessionAddr},
+        record::Record,
+        session::Session,
+    };
+
+    let door = Arc::new(FakeDoor::default());
+    let source = Rig::new("expired-send-source", door.clone()).await;
+    let session = source.session("expired");
+    seed_queued_send(
+        &source,
+        &session,
+        Some(json!({"modes": ["tool_result"], "expires_at_ms": 0})),
+    )
+    .await;
+    assert_eq!(source.registry.slot_state(&session), None);
+    let params = source.params(CUT, std::slice::from_ref(&session));
+    let mut from = Wire::new(&source, entorhinal(), true).await;
+    from.call("prepare", params.clone()).await.unwrap();
+    from.call("export", params.clone()).await.unwrap();
+    door.seal(CUT);
+
+    let receiver = Rig::new("expired-send-receiver", door).await;
+    let mut to = Wire::new(&receiver, entorhinal(), true).await;
+    to.call("import", params.clone()).await.unwrap();
+    to.call("activate", params).await.unwrap();
+
+    // The move leaves the queue in the exported log; the receiver ends the send on open.
+    let backend = LocalBackend::new(StorageClass::Durable.store_root(&receiver.root));
+    let addr = SessionAddr(broca_core::session_addr(&session));
+    let triple = triple(&session);
+    let runtime = receiver.registry.store_runtime().unwrap();
+    let read = || Session::view(&backend, addr.clone(), &triple, runtime.deployment());
+    let received = read().await.unwrap();
+    assert_eq!(received.operations.queue.len(), 1);
+    assert_eq!(received.operations.queue[0].submission_id, "pending");
+    receiver.registry.actor_for(&session).await.unwrap();
+    // Opening the actor runs its recovery drain, which ends the expired send, before the actor
+    // answers the move's request to lock the session.
+    let lock = receiver
+        .registry
+        .lock_move_sessions(std::slice::from_ref(&session), false)
+        .await
+        .unwrap();
+    assert_eq!(lock.busy[0].1, None);
+    let opened = read().await.unwrap();
+    assert!(opened.operations.queue.is_empty());
+    let records = opened.open_log_records().await.unwrap();
+    assert!(records.iter().any(|(_, record)| matches!(record,
+        Record::SendEnded(end) if end.submission_id == "pending"
+            && end.reason.as_ref() == Some(&json!({"kind": "expired"}))
+    )));
 }
 
 #[derive(Clone)]
