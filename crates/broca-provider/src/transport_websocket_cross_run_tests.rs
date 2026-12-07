@@ -426,6 +426,32 @@ async fn codex_cross_run_full_bind_and_exclusive_borrow_fence_connections() {
 }
 
 #[tokio::test]
+async fn codex_cross_run_does_not_reuse_a_socket_silent_in_the_pool() {
+    let mock = Mock::start(vec![text_events(); 2], false, false).await;
+    let client = build_provider_http_client();
+    let bind = bind("silent-in-pool");
+    let first = run_provider(&mock, &client, "one");
+    first.bind_run_transport(&bind);
+    let events = step(&first, 1, &opts()).await;
+    first.complete_run_transport();
+
+    // The test peer stays open but sends nothing between requests. The checkout must
+    // reject it well before the pool's separate ten-minute retention limit.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(121)).await;
+    tokio::time::resume();
+    let second = run_provider(&mock, &client, "two");
+    second.bind_run_transport(&bind);
+    let events = step(&second, 1, &follow_up(opts(), &events, "Next")).await;
+    assert_eq!(mock.observed.lock().unwrap().handshakes, 2);
+    assert_eq!(attempts(&events).len(), 1);
+    assert_eq!(attempts(&events)[0].outcome, AttemptOutcome::Complete);
+    let trace = codex_trace(&events, 0);
+    assert!(!trace.continuation);
+    assert_eq!(trace.full_input_reason.as_deref(), Some("new_connection_idle"));
+}
+
+#[tokio::test]
 async fn codex_cross_run_idle_timer_closes_without_another_run() {
     let mock = Mock::start(vec![text_events(); 2], false, false).await;
     let client = build_provider_http_client();
@@ -527,6 +553,8 @@ async fn codex_cross_run_return_near_age_limit_uses_remaining_lifetime() {
             }))
             .await;
             tokio::time::resume();
+            // Confirm the retained socket is still alive before checking its absolute age.
+            mock.ping_only_socket().await;
         }
         let provider = run_provider(&mock, &client, &index.to_string());
         provider.bind_run_transport(&bind("session"));

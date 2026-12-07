@@ -24,6 +24,11 @@ pub use pool::Connections;
 pub(super) use pool::Lease;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+// A live ChatGPT socket usually receives a server ping every 20–23 seconds, idle or
+// not, even while the model reasons silently. A few successful attempts in production
+// saw only one ping in about 140 seconds, so a socket counts as dead only after
+// 120 seconds with no frame at all: still well short of the 300-second stream rule.
+const SOCKET_SILENCE_TIMEOUT: Duration = Duration::from_secs(120);
 // Codex's default stream budget is five retries after the initial request. Retain its
 // six-failure threshold across this run, including upgrades that fell back before sending.
 const FAILURE_LIMIT: usize = 6;
@@ -71,6 +76,7 @@ struct FrameCounts {
     pings_received: AtomicU64,
     pongs_received: AtomicU64,
     closes_received: AtomicU64,
+    last_received_at: Mutex<Option<Instant>>,
 }
 
 impl FrameCounts {
@@ -85,6 +91,24 @@ impl FrameCounts {
             &self.closes_received,
         ]
         .map(|count| count.load(Ordering::Relaxed))
+    }
+
+    fn last_received_at(&self) -> Option<Instant> {
+        *self.last_received_at.lock().unwrap()
+    }
+
+    async fn wait_for_silence(&self, sent_at: Instant) {
+        let mut deadline = sent_at + SOCKET_SILENCE_TIMEOUT;
+        loop {
+            tokio::time::sleep_until(deadline).await;
+            // Read the pump's timestamp, not the normalizer's progress: frames may
+            // have arrived while the attempt was busy processing earlier ones.
+            let last = self.last_received_at().unwrap_or(sent_at).max(sent_at);
+            deadline = last + SOCKET_SILENCE_TIMEOUT;
+            if Instant::now() >= deadline {
+                return;
+            }
+        }
     }
 }
 
@@ -250,6 +274,7 @@ pub(super) struct ObservationGuard<'a> {
     observation: Arc<Mutex<AttemptObservation>>,
     started: Instant,
     failed: bool,
+    outcome: Option<AttemptOutcome>,
 }
 
 impl<'a> ObservationGuard<'a> {
@@ -261,6 +286,7 @@ impl<'a> ObservationGuard<'a> {
             observation,
             started: Instant::now(),
             failed: true,
+            outcome: None,
         }
     }
 }
@@ -285,6 +311,7 @@ impl Drop for ObservationGuard<'_> {
             ($($log:ident)::+ ! ($($prefix:tt)*)) => {
                 $($log)::+!($($prefix)*
                     transport = "websocket", failed = self.failed, elapsed_ms = elapsed.as_millis() as u64,
+                    outcome = self.outcome.as_ref().map(tracing::field::debug),
                     max_content_gap_ms = gaps.max_content_gap_ms, first_content_ms = gaps.first_content_ms,
                     tail_gap_ms = gaps.tail_gap_ms,
                     max_gap_after_event = if self.trace.ephemeral_session { "private" } else { gaps.max_gap_after_event },
@@ -551,22 +578,28 @@ impl Session {
             let mut state = self.state.lock().unwrap();
             if let Some(socket) = &state.socket {
                 let age = now.saturating_duration_since(socket.established_at);
-                if !socket.closed.load(Ordering::Acquire)
-                    && connection_identity_matches(socket, request)
-                    && age < MAX_SOCKET_AGE
-                {
+                let open =
+                    !socket.closed.load(Ordering::Acquire) && !socket.shutdown.is_cancelled();
+                let auth_changed = !connection_identity_matches(socket, request);
+                let silent = socket
+                    .frames
+                    .last_received_at()
+                    .is_some_and(|last| last.elapsed() > SOCKET_SILENCE_TIMEOUT);
+                if open && !auth_changed && age < MAX_SOCKET_AGE && !silent {
                     return Ok((Arc::clone(socket), true));
                 }
                 if age >= MAX_SOCKET_AGE {
                     tracing::info!(target: "provider", transport = "websocket", socket_generation = socket.generation, socket_age_ms = age.as_millis() as u64, "Retiring Responses websocket before its connection lifetime limit");
                 }
-                let open =
-                    !socket.closed.load(Ordering::Acquire) && !socket.shutdown.is_cancelled();
-                let auth_changed = !connection_identity_matches(socket, request);
                 let receipt_reason = if open && credential_identity_changed(socket, request) {
                     Some(MissingReceipt::AuthChanged)
                 } else {
-                    age_retirement(socket, now)
+                    age_retirement(socket, now).or_else(|| {
+                        (open && silent).then(|| {
+                            tracing::info!(target: "provider", transport = "websocket", reason = "socket_silent", socket_generation = socket.generation, "Retiring silent Responses websocket before reuse");
+                            MissingReceipt::Idle
+                        })
+                    })
                 };
                 socket.shutdown.cancel();
                 state.socket = None;
@@ -669,7 +702,7 @@ struct SendCommand {
     quota_observer: Option<Arc<dyn crate::quota::QuotaObserver>>,
     text: String,
     response_create: bool,
-    result: oneshot::Sender<Result<(), std::io::Error>>,
+    result: oneshot::Sender<Result<Instant, std::io::Error>>,
 }
 
 struct Socket {
@@ -931,6 +964,7 @@ where
                     command = commands.recv() => {
                         let Some(command) = command else { break };
                         let result = stream.send(Message::Text(command.text.into())).await
+                            .map(|()| Instant::now())
                             .map_err(|_| std::io::Error::other("Responses socket send failed"));
                         let failed = result.is_err();
                          if !failed {
@@ -948,6 +982,10 @@ where
                     }
                     message = stream.next() => message,
                 };
+                // Idle keepalives are dropped below, but still prove the socket is live.
+                if message.as_ref().is_some_and(Result::is_ok) {
+                    *frames.last_received_at.lock().unwrap() = Some(Instant::now());
+                }
                 let record = match message {
                     Some(Ok(Message::Text(text))) => {
                         if let Some(observer) = &quota_observer {
@@ -1057,6 +1095,7 @@ pub(super) async fn drive(
     let result = apply_chatgpt_response_deadline(result, request, trace);
     observation.failed =
         result.is_err() || observation.observation.lock().unwrap().frames.is_none();
+    observation.outcome = result.as_ref().err().map(|failure| failure.outcome.clone());
     result.map_err(|mut failure| {
         if trace.transport.as_deref() != Some("websocket") {
             return failure;
@@ -1364,12 +1403,12 @@ async fn drive_socket(
         }
         receive.await.map_err(|_| ())?.map_err(|_| ())
     });
-    if !matches!(sent, Some(Ok(()))) {
+    let Some(Ok(sent_at)) = sent else {
         return Err(AttemptFailure::transport(
             transport_error("Responses socket send failed"),
             AttemptOutcome::ChunkError,
         ));
-    }
+    };
     trace.note_reached_server();
     trace.cache_work.start(request);
     let completed_id = Mutex::new(None);
@@ -1407,7 +1446,15 @@ async fn drive_socket(
     normalizer.private_error_diagnostics();
     // The existing body driver supplies all semantic idle, size, completion and rate bounds.
     // Reframing is confined to its input adapter; the response digest counts raw socket text.
-    let result = drive_live_body(stream, normalizer, tx, MAX_STREAM_BYTES, trace, deadlines).await;
+    let result = tokio::select! {
+        biased;
+        result = drive_live_body(stream, normalizer, tx, MAX_STREAM_BYTES, trace, deadlines) => result,
+        _ = socket.frames.wait_for_silence(sent_at) => {
+            let mut error = transport_error("Responses socket stopped receiving frames");
+            error.class = ErrorClass::Transient;
+            Err(AttemptFailure::transport(error, AttemptOutcome::SocketSilent))
+        }
+    };
     if result
         .as_ref()
         .is_ok_and(|completion| tool_args_cut(completion))

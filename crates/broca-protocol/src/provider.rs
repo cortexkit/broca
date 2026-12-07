@@ -615,6 +615,8 @@ pub enum AttemptOutcome {
     ChunkError,
     /// No complete event arrived within the idle deadline while streaming a 2xx body.
     IdleTimeout,
+    /// No frame arrived on a Responses WebSocket within its transport liveness deadline.
+    SocketSilent,
     /// Complete keepalive records kept arriving on a 2xx body, but no content did, for the
     /// whole content deadline: the peer was alive and never produced anything.
     ContentTimeout,
@@ -654,6 +656,7 @@ impl AttemptOutcome {
             AttemptOutcome::EofBeforeCompletion => "eof_before_completion",
             AttemptOutcome::ChunkError => "chunk_error",
             AttemptOutcome::IdleTimeout => "idle_timeout",
+            AttemptOutcome::SocketSilent => "socket_silent",
             AttemptOutcome::ContentTimeout => "content_timeout",
             AttemptOutcome::ByteLimit => "byte_limit",
             AttemptOutcome::DecodeError => "decode_error",
@@ -685,6 +688,7 @@ impl<'de> Deserialize<'de> for AttemptOutcome {
             "eof_before_completion" => AttemptOutcome::EofBeforeCompletion,
             "chunk_error" => AttemptOutcome::ChunkError,
             "idle_timeout" => AttemptOutcome::IdleTimeout,
+            "socket_silent" => AttemptOutcome::SocketSilent,
             "content_timeout" => AttemptOutcome::ContentTimeout,
             "byte_limit" => AttemptOutcome::ByteLimit,
             "decode_error" => AttemptOutcome::DecodeError,

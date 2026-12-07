@@ -707,11 +707,11 @@ impl AttemptTrace {
         billing_outcome: Option<BillingAttemptOutcome>,
     ) -> Result<(), ProviderError> {
         if let (Some(hook), Some(id)) = (&self.attempt_hook, self.attempt_id.take()) {
-            let billing_outcome = billing_outcome.unwrap_or_else(|| {
-                // The forensic vocabulary is open; an unfamiliar transport outcome remains
-                // unknown billing evidence rather than being guessed as a successful call.
-                serde_json::from_value(serde_json::to_value(&outcome).expect("outcome serializes"))
-                    .unwrap_or_default()
+            let billing_outcome = billing_outcome.unwrap_or_else(|| match outcome {
+                AttemptOutcome::SocketSilent => BillingAttemptOutcome::IdleTimeout,
+                // Unfamiliar attempt outcomes remain unknown for billing.
+                _ => serde_json::from_value(serde_json::Value::String(outcome.as_str().into()))
+                    .unwrap_or_default(),
             });
             hook.finished(
                 id,

@@ -2948,6 +2948,7 @@ impl RunReporter {
                             AttemptOutcome::EofBeforeCompletion
                                 | AttemptOutcome::ChunkError
                                 | AttemptOutcome::IdleTimeout
+                                | AttemptOutcome::SocketSilent
                                 | AttemptOutcome::ContentTimeout
                                 | AttemptOutcome::ByteLimit
                                 | AttemptOutcome::DecodeError

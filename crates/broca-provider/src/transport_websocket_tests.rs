@@ -49,6 +49,7 @@ struct Observed {
     http_headers: Vec<String>,
     closes: usize,
     held_cuts: usize,
+    pongs: usize,
 }
 
 struct CaptureUpgrade<S> {
@@ -98,6 +99,7 @@ struct Mock {
     observed: Arc<Mutex<Observed>>,
     shutdown: CancellationToken,
     changed: Arc<tokio::sync::Notify>,
+    ping_idle_socket: Arc<tokio::sync::Notify>,
     cut_gates: Arc<tokio::sync::Semaphore>,
     /// When set, every upgrade is refused with this status, headers and body.
     upgrade_refusal: Arc<Mutex<Option<UpgradeRefusal>>>,
@@ -138,6 +140,8 @@ impl Mock {
         let seen = Arc::clone(&observed);
         let changed = Arc::new(tokio::sync::Notify::new());
         let notify = Arc::clone(&changed);
+        let ping_idle_socket = Arc::new(tokio::sync::Notify::new());
+        let ping = Arc::clone(&ping_idle_socket);
         let rejected = Arc::new(AtomicBool::new(false));
         let cut_gates = Arc::new(tokio::sync::Semaphore::new(0));
         let gates = Arc::clone(&cut_gates);
@@ -154,6 +158,7 @@ impl Mock {
                         let seen = Arc::clone(&seen);
                         let queue = Arc::clone(&queue);
                         let notify = Arc::clone(&notify);
+                        let ping = Arc::clone(&ping);
                         let rejected = Arc::clone(&rejected);
                         let gates = Arc::clone(&gates);
                         let refusal = refusals.lock().unwrap().clone();
@@ -207,9 +212,17 @@ impl Mock {
                                 Ok(response)
                              }, Some(config)).await;
                              seen.lock().unwrap().upgrade_bytes.push(raw.lock().unwrap().clone());
-                            let Ok(mut socket) = upgrade else { return; };
-                            while let Some(Ok(message)) = socket.next().await {
-                                match message {
+                             let Ok(mut socket) = upgrade else { return; };
+                             loop {
+                                 let message = tokio::select! {
+                                     _ = ping.notified() => {
+                                         if socket.send(WsMessage::Ping(Default::default())).await.is_err() { return; }
+                                         continue;
+                                     }
+                                     next = socket.next() => next,
+                                 };
+                                 let Some(Ok(message)) = message else { break; };
+                                 match message {
                                     WsMessage::Text(text) => {
                                         {
                                             let mut seen = seen.lock().unwrap();
@@ -234,10 +247,14 @@ impl Mock {
                                     WsMessage::Close(_) => {
                                         seen.lock().unwrap().closes += 1;
                                         notify.notify_one();
-                                        let _ = socket.flush().await;
-                                        return;
-                                    }
-                                    _ => {}
+                                         let _ = socket.flush().await;
+                                         return;
+                                     }
+                                     WsMessage::Pong(_) => {
+                                         seen.lock().unwrap().pongs += 1;
+                                         notify.notify_one();
+                                     }
+                                     _ => {}
                                 }
                             }
                         });
@@ -251,10 +268,26 @@ impl Mock {
             observed,
             shutdown,
             changed,
+            ping_idle_socket,
             cut_gates,
             upgrade_refusal,
             http_error,
         }
+    }
+    async fn ping_only_socket(&self) {
+        let previous = self.observed.lock().unwrap().pongs;
+        self.ping_idle_socket.notify_one();
+        tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, async {
+            loop {
+                let changed = self.changed.notified();
+                if self.observed.lock().unwrap().pongs > previous {
+                    return;
+                }
+                changed.await;
+            }
+        })
+        .await
+        .expect("the only connected socket answers the idle ping");
     }
     async fn wait_closes(&self, n: usize) {
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -297,8 +330,12 @@ impl Mock {
     }
 }
 fn provider(mock: &Mock) -> LiveProvider<OpenAiResponsesChatgpt> {
+    provider_at_url(mock.url.clone())
+}
+
+fn provider_at_url(url: String) -> LiveProvider<OpenAiResponsesChatgpt> {
     let mut frozen = openai_responses_chatgpt_frozen_config("m");
-    frozen.base_url = Some(mock.url.clone());
+    frozen.base_url = Some(url);
     LiveProvider::new(
         OpenAiResponsesChatgpt,
         frozen,
@@ -2262,6 +2299,153 @@ async fn websocket_idle_and_keepalive_only_bounds() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn websocket_socket_silent_retries_on_a_fresh_socket() {
+    let mock = Mock::start(vec![vec![], text_events()], false, false).await;
+    let mut provider = provider(&mock);
+    let waits = Arc::new(Mutex::new(Vec::new()));
+    provider.retry_clock.virtual_waits = Some(waits.clone());
+    let hook = Arc::new(super::tests::TestAttemptHook::new(Default::default()));
+    let mut rx = provider
+        .step_with_runtime(
+            StepId(1),
+            Arc::new(opts()),
+            broca_core::provider::StepRuntime {
+                cancel: CancellationToken::new(),
+                deadline: None,
+                seal: None,
+                progress: None,
+                first_attempt: 0,
+                attempt_hook: Some(hook.clone()),
+            },
+        )
+        .await;
+    // Let the real handshake and request finish before advancing the response clock.
+    mock.wait_request().await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(119)).await;
+    assert!(matches!(
+        rx.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let event = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        .await
+        .expect("a socket that sent no frames must fail after 120 seconds, not 300")
+        .expect("the failed attempt is reported");
+    tokio::time::resume();
+    let mut events = vec![event];
+    tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, async {
+        while let Some(event) = rx.recv().await {
+            events.push(event);
+        }
+    })
+    .await
+    .expect("the reply on the new socket finishes the step");
+    let attempts = attempts(&events);
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0].outcome.as_str(), "socket_silent");
+    assert_eq!(attempts[1].outcome, AttemptOutcome::Complete);
+    assert!(attempts
+        .iter()
+        .all(|attempt| attempt.transport.as_deref() == Some("websocket")));
+    assert_eq!(waits.lock().unwrap().len(), 1, "one ordinary retry wait");
+    let settled = hook.finished.lock().unwrap();
+    assert_eq!(settled.len(), 2);
+    assert_eq!(settled[0].1.outcome.as_str(), "socket_silent");
+    assert_eq!(settled[0].2, BillingAttemptOutcome::IdleTimeout);
+    let seen = mock.observed.lock().unwrap();
+    assert_eq!(seen.handshakes, 2);
+    assert_eq!(seen.requests.len(), 2);
+    assert!(seen.http_bodies.is_empty());
+}
+
+#[tokio::test]
+async fn websocket_pings_keep_silent_model_alive_until_answer() {
+    // The old 300-second timeout also allows this answer. With a 120-second socket
+    // watchdog, success past that point requires counting the pings as received frames.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let provider = provider_at_url(format!("http://{}", listener.local_addr().unwrap()));
+    let mut rx = provider.step(StepId(1), &opts()).await;
+    let mut socket = tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, async {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let mut config = tungstenite::protocol::WebSocketConfig::default();
+        config.extensions.permessage_deflate =
+            Some(tungstenite::extensions::compression::deflate::DeflateConfig::default());
+        let mut socket = tokio_tungstenite::accept_async_with_config(tcp, Some(config))
+            .await
+            .unwrap();
+        assert!(matches!(socket.next().await, Some(Ok(WsMessage::Text(_)))));
+        socket
+    })
+    .await
+    .expect("fake server receives response.create");
+    for sequence in 1..=12 {
+        // Only advance time between pings. With the clock running for loopback IO,
+        // Tokio can't auto-advance the watchdog while a Pong is on its way.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(20)).await;
+        tokio::time::resume();
+        tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, async {
+            let payload = vec![sequence].into();
+            socket.send(WsMessage::Ping(payload)).await.unwrap();
+            assert_eq!(
+                socket.next().await.unwrap().unwrap(),
+                WsMessage::Pong(vec![sequence].into()),
+            );
+        })
+        .await
+        .expect("client answers each server ping");
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
+    let events = tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, async {
+        for event in text_events() {
+            socket
+                .send(WsMessage::Text(event.to_string().into()))
+                .await
+                .unwrap();
+        }
+        let mut events = Vec::new();
+        while let Some(event) = rx.recv().await {
+            events.push(event);
+        }
+        events
+    })
+    .await
+    .expect("client uses the answer after four minutes without content");
+    let attempts = attempts(&events);
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].outcome, AttemptOutcome::Complete);
+    assert!(events.iter().any(|event| matches!(
+        event,
+        NormalizedEvent::Display(DisplayEvent::TextDelta { delta, .. }) if delta.as_str() == "done"
+    )));
+}
+
+#[tokio::test]
+async fn websocket_does_not_reuse_a_socket_silent_between_steps() {
+    let mock = Mock::start(vec![text_events(); 2], false, false).await;
+    let provider = provider(&mock);
+    let first = step(&provider, 1, &opts()).await;
+    assert_eq!(attempts(&first)[0].outcome, AttemptOutcome::Complete);
+
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(121)).await;
+    tokio::time::resume();
+    let events = step(&provider, 2, &opts()).await;
+    assert_eq!(attempts(&events).len(), 1);
+    assert_eq!(attempts(&events)[0].outcome, AttemptOutcome::Complete);
+    let seen = mock.observed.lock().unwrap();
+    assert_eq!(seen.requests.len(), 2);
+    assert_eq!(
+        seen.handshakes, 2,
+        "the second step sends on a fresh socket"
+    );
 }
 
 #[tokio::test]
