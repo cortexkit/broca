@@ -30,11 +30,11 @@ use crate::idindex::{self, IdKind, IndexPages, IndexRoot};
 use crate::record::Record;
 use crate::segment::SegmentLayout;
 
-use super::{Session, SessionError};
+use super::{EnrollmentOverlay, Session, SessionError};
 
 mod range;
 mod visit;
-use range::SealedRange;
+use range::{FactsLookup, SealedRange};
 
 /// One message as `session.entries` reads it. A window entry shares its message and facts with
 /// the conversation, so serving it copies no content.
@@ -62,6 +62,15 @@ pub(super) fn minted_seq(mid: &str) -> Option<u64> {
     mid.strip_prefix('g')?
         .split_once('.')
         .and_then(|(_, seq)| canonical_u64(seq))
+}
+
+/// A candidate's facts must carry the exact id. Only converted `m<position>` ids may name an
+/// entry without facts, using the position the id already supplied to the lookup.
+fn entry_matches_mid(entry: &StoredEntry, mid: &str) -> bool {
+    match &entry.state.facts {
+        Some(facts) => facts.mid == mid,
+        None => mid.strip_prefix('m').and_then(canonical_u64).is_some(),
+    }
 }
 
 /// How many `EntryFacts` records after a step's or a batch's start a lookup of the message it
@@ -449,32 +458,46 @@ impl<B: SessionBackend> Session<B> {
     /// same entries at every step keeps what it derives from them (see `keep_sealed_derived`).
     /// Entries are served as compaction reads them ([`Session::compaction_entries`]).
     pub async fn entries_by_mid(&self, mids: &[String]) -> Result<Vec<StoredEntry>, SessionError> {
-        let mut ordinals = Vec::with_capacity(mids.len());
-        for mid in mids {
-            if let Some(ordinal) = self.find_message(mid).await? {
-                ordinals.push(ordinal);
+        // Resolve candidates without folding one entry per id. The grouped entry reads below
+        // verify every candidate against the actual id on this branch before serving it.
+        let mut candidates: BTreeMap<u64, Vec<&str>> = BTreeMap::new();
+        let mut mids: Vec<_> = mids
+            .iter()
+            .map(|mid| (minted_seq(mid), mid.as_str()))
+            .collect();
+        mids.sort_unstable();
+        mids.dedup();
+        let mut lookup = FactsLookup::with_pages(self.take_pages());
+        let latest = self.conversation.placed + u64::from(self.conversation.open_entry().is_some());
+        for (_, mid) in mids {
+            if let Some(ordinal) = self.message_candidate(mid, &mut lookup).await? {
+                if (1..=latest).contains(&ordinal) {
+                    candidates.entry(ordinal).or_default().push(mid);
+                }
             }
         }
-        ordinals.sort_unstable();
-        ordinals.dedup();
+        self.keep_pages(lookup.pages);
         let mut runs: Vec<(u64, u64)> = Vec::new();
-        for ordinal in ordinals.iter().copied() {
+        for ordinal in candidates.keys().copied() {
             match runs.last_mut() {
                 Some((_, end)) if ordinal - *end <= READ_TOGETHER => *end = ordinal,
                 _ => runs.push((ordinal, ordinal)),
             }
         }
-        let mut out = Vec::with_capacity(ordinals.len());
+        let mut out = Vec::with_capacity(candidates.len());
         for (start, end) in runs {
-            let read = self
-                .compaction_entries(start, (end - start + 1) as usize)
-                .await?;
-            out.extend(
-                read.into_iter()
-                    .filter(|entry| ordinals.binary_search(&entry.ordinal).is_ok()),
-            );
+            let read = self.entries(start, (end - start + 1) as usize).await?;
+            out.extend(read.into_iter().filter(|entry| {
+                candidates
+                    .get(&entry.ordinal)
+                    .is_some_and(|mids| mids.iter().any(|mid| entry_matches_mid(entry, mid)))
+            }));
         }
-        Ok(out)
+        if out.is_empty() {
+            return Ok(out);
+        }
+        let overlay = self.enrollment().await?;
+        Ok(EnrollmentOverlay::serve(overlay.as_ref(), out))
     }
 
     /// The value a reader asked the session to keep with [`Session::keep_sealed_derived`], unless
@@ -790,50 +813,39 @@ impl<B: SessionBackend> Session<B> {
     /// entry facts have none, and their `m<position>` ids resolve by position alone: no message
     /// written since lacks facts, so nothing else can sit at a converted message's ordinal.
     pub async fn find_message(&self, mid: &str) -> Result<Option<u64>, SessionError> {
-        let candidate = if mid.starts_with('g') {
+        let Some(ordinal) = self
+            .message_candidate(mid, &mut FactsLookup::default())
+            .await?
+        else {
+            return Ok(None);
+        };
+        let Some(entry) = self.entries(ordinal, 1).await?.into_iter().next() else {
+            return Ok(None);
+        };
+        Ok((entry.ordinal == ordinal && entry_matches_mid(&entry, mid)).then_some(ordinal))
+    }
+
+    /// Where an id could be, before checking the entry itself. Native ids can name the facts
+    /// record or the start of the step or batch that announced it.
+    async fn message_candidate(
+        &self,
+        mid: &str,
+        lookup: &mut FactsLookup,
+    ) -> Result<Option<u64>, SessionError> {
+        if mid.starts_with('g') {
             let Some(seq) = minted_seq(mid) else {
-                return self.imported_ordinal_checked(mid).await;
+                return self.imported_ordinal(mid).await;
             };
-            self.facts_ordinal(seq, mid).await?
+            self.facts_ordinal(seq, mid, lookup).await
         } else if let Some(rest) = mid.strip_prefix('m') {
             let digits = rest.split_once('.').map_or(rest, |(_, digits)| digits);
             match canonical_u64(digits) {
-                Some(position) => position.checked_add(1),
-                None => return self.imported_ordinal_checked(mid).await,
+                Some(position) => Ok(position.checked_add(1)),
+                None => self.imported_ordinal(mid).await,
             }
         } else {
-            return self.imported_ordinal_checked(mid).await;
-        };
-        let Some(ordinal) = candidate else {
-            return Ok(None);
-        };
-        let Some(entry) = self.entries(ordinal, 1).await?.into_iter().next() else {
-            return Ok(None);
-        };
-        let matches = match &entry.state.facts {
-            Some(facts) => facts.mid == mid,
-            None => mid
-                .strip_prefix('m')
-                .is_some_and(|rest| !rest.contains('.')),
-        };
-        Ok((entry.ordinal == ordinal && matches).then_some(ordinal))
-    }
-
-    /// The ordinal of an imported message with source id `mid`, by the import's id map, checked
-    /// as `find_message` checks a broca id: the entry there must carry exactly that id.
-    async fn imported_ordinal_checked(&self, mid: &str) -> Result<Option<u64>, SessionError> {
-        let Some(ordinal) = self.imported_ordinal(mid).await? else {
-            return Ok(None);
-        };
-        let Some(entry) = self.entries(ordinal, 1).await?.into_iter().next() else {
-            return Ok(None);
-        };
-        let matches = entry
-            .state
-            .facts
-            .as_ref()
-            .is_some_and(|facts| facts.mid == mid);
-        Ok((entry.ordinal == ordinal && matches).then_some(ordinal))
+            self.imported_ordinal(mid).await
+        }
     }
 
     /// The ordinal of the message with id `mid`, whose id names seq `seq`: the `EntryFacts`
@@ -843,11 +855,18 @@ impl<B: SessionBackend> Session<B> {
     /// The sealed read goes to the backend even while reads come from memory only (see
     /// [`Session::in_memory`]): it starts at the block holding `seq` and stops after
     /// [`ANNOUNCED_FACTS_READ`] facts, a few small reads of sealed objects that never change.
-    async fn facts_ordinal(&self, seq: u64, mid: &str) -> Result<Option<u64>, SessionError> {
+    async fn facts_ordinal(
+        &self,
+        seq: u64,
+        mid: &str,
+        lookup: &mut FactsLookup,
+    ) -> Result<Option<u64>, SessionError> {
         if let Some(ordinal) = self.window.facts.get(&seq) {
             return Ok(Some(*ordinal));
         }
-        SealedRange::folded(self).facts_ordinal(seq, mid).await
+        SealedRange::folded(self)
+            .facts_ordinal(seq, mid, lookup)
+            .await
     }
 
     /// The message with `ordinal` (counting from 1 over the whole conversation), or `None` when

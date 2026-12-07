@@ -727,6 +727,30 @@ fn message_ids_resolve_in_the_window_and_sealed_history(cipher: Cipher) {
             let (mid, _) = &minted[0];
             let other = format!("gffffffffffffffff{}", &mid[17..]);
             assert_eq!(session.find_message(&other).await.unwrap(), None);
+
+            // Mix an abandoned generation, a mismatched positional id and an unknown id with
+            // duplicate and unordered valid ids. A candidate ordinal alone isn't an id match.
+            let batch = session
+                .entries_by_mid(&[
+                    minted[1].0.clone(),
+                    other.clone(),
+                    "mdeadbeef.0".into(),
+                    "mfeedface.0".into(),
+                    "mfeedface.2".into(),
+                    "x1".into(),
+                    minted[1].0.clone(),
+                ])
+                .await
+                .unwrap();
+            assert_eq!(
+                batch.iter().map(|entry| entry.ordinal).collect::<Vec<_>>(),
+                [1, minted[1].1]
+            );
+            assert!(session
+                .entries_by_mid(&[other, "mdeadbeef.0".into()])
+                .await
+                .unwrap()
+                .is_empty());
         }
         check(&session, &minted).await;
         session.seal(Some(cut), 0).await.unwrap();
@@ -806,6 +830,17 @@ fn an_id_a_steps_start_announced_resolves_in_the_window_and_sealed_history(ciphe
                 Some(ordinal)
             );
             assert_eq!(session.find_message(unused).await.unwrap(), None);
+            let entries = session
+                .entries_by_mid(&[unused.into(), announced.into()])
+                .await
+                .unwrap();
+            assert_eq!(
+                entries
+                    .iter()
+                    .map(|entry| entry.ordinal)
+                    .collect::<Vec<_>>(),
+                [ordinal]
+            );
         }
         check(&session, &announced, ordinal, &unused).await;
         session.seal(Some(cut), 0).await.unwrap();

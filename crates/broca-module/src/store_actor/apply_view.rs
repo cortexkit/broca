@@ -233,7 +233,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// The window's entries, after the earlier entries among `named`, in ordinal order: a
     /// session sealed behind a cut keeps only these in the transcript its next step reads
     /// (`broca_session_loop::compaction::transcript`), when `named` are the messages its views
-    /// name. Each is read alone, so the sealed history isn't decoded whole.
+    /// name. Nearby named entries share sealed reads without decoding the whole history.
     pub(super) async fn window_and_named(
         &self,
         named: Vec<String>,

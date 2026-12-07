@@ -203,6 +203,28 @@ fn a_range_walk_reads_only_the_pages_that_overlap_it(cipher: Cipher) {
             backend.object_reads() - before > 20,
             "the walk to the tip reads every page"
         );
+
+        let before = backend.object_reads();
+        let mut memo = super::PageMemo::default();
+        for (seq, expected) in [
+            (0, Some(entry(1))),
+            (15, Some(entry(1))),
+            (25, Some(entry(2))),
+            (410, None),
+        ] {
+            assert_eq!(
+                pages
+                    .first_at_or_after_in(Some(&root), seq, &mut memo)
+                    .await
+                    .unwrap(),
+                expected
+            );
+        }
+        assert_eq!(
+            backend.object_reads() - before,
+            4,
+            "nearby seeks share one directory path"
+        );
     });
 }
 

@@ -631,6 +631,33 @@ impl<B: SessionBackend> Pages<'_, B> {
         }
     }
 
+    /// The first segment whose last seq reaches `seq`, including when `seq` is in a gap.
+    /// A bounded forward search can follow segments without reading all later directory pages.
+    pub(crate) async fn first_at_or_after_in(
+        &self,
+        root: Option<&PageRef>,
+        seq: u64,
+        memo: &mut PageMemo,
+    ) -> Result<Option<DirEntry>, DirectoryError> {
+        let Some(root) = root.filter(|root| root.last_seq >= seq) else {
+            return Ok(None);
+        };
+        let mut page = memo.read(self, root).await?;
+        loop {
+            if page.level == 0 {
+                return Ok(page
+                    .entries
+                    .iter()
+                    .find(|entry| entry.last_seq >= seq)
+                    .cloned());
+            }
+            let Some(child) = page.children.iter().find(|child| child.last_seq >= seq) else {
+                return Ok(None);
+            };
+            page = memo.read(self, child).await?;
+        }
+    }
+
     /// The newest segment starting at or before `seq`, including across gaps between segments.
     pub(crate) async fn last_at_or_before(
         &self,

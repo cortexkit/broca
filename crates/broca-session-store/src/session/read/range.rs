@@ -2,8 +2,29 @@
 
 use super::*;
 use crate::directory::PageMemo;
+use crate::record::EntryFacts;
 use crate::session::stored::{read_block, read_layout, Place};
 use crate::session::StoredLedger;
+
+type BlockFacts = Arc<[(u64, Arc<EntryFacts>)]>;
+
+/// A batch seeks announcing seqs in order. Keep the facts from a few adjacent blocks so that
+/// candidates in the same block (including announcements just before it) share the decode.
+/// Other records can be dropped as soon as the block is decoded.
+#[derive(Default)]
+pub(super) struct FactsLookup {
+    pub(super) pages: PageMemo,
+    recent: std::collections::VecDeque<(String, usize, BlockFacts)>,
+}
+
+impl FactsLookup {
+    pub(super) fn with_pages(pages: PageMemo) -> Self {
+        Self {
+            pages,
+            recent: Default::default(),
+        }
+    }
+}
 
 pub(super) struct SealedRange<'a, B: SessionBackend> {
     place: Place<'a, B>,
@@ -132,6 +153,7 @@ impl<'a, B: SessionBackend> SealedRange<'a, B> {
         &self,
         seq: u64,
         mid: &str,
+        lookup: &mut FactsLookup,
     ) -> Result<Option<u64>, SessionError> {
         let key = self.place.key.frame_key();
         let pages = Pages {
@@ -142,8 +164,13 @@ impl<'a, B: SessionBackend> SealedRange<'a, B> {
             fanout: crate::directory::FANOUT,
         };
         let mut read = 0;
-        for entry in pages
-            .entries_from(self.place.head.transcript_dir.as_ref(), seq)
+        let mut seek = seq;
+        while let Some(entry) = pages
+            .first_at_or_after_in(
+                self.place.head.transcript_dir.as_ref(),
+                seek,
+                &mut lookup.pages,
+            )
             .await
             .map_err(SessionError::Directory)?
         {
@@ -153,23 +180,15 @@ impl<'a, B: SessionBackend> SealedRange<'a, B> {
             // Blocks before the one holding `seq` hold nothing at or after it.
             let start = segment.block_for_seq(seq).unwrap_or(0);
             for position in start..segment.index.blocks.len() {
-                for (at, record) in read_block(
-                    self.place.backend,
-                    self.place.addr,
-                    &entry.object,
-                    &segment,
-                    position,
-                    &key,
-                )
-                .await?
-                {
-                    let Record::EntryFacts(facts) = record else {
-                        continue;
-                    };
-                    if at < seq || !entry.keeps(at) {
+                let facts = self
+                    .block_facts(&entry.object, &segment, position, &key, lookup)
+                    .await?;
+                let from = facts.partition_point(|(at, _)| *at < seq);
+                for (at, facts) in &facts[from..] {
+                    if !entry.keeps(*at) {
                         continue;
                     }
-                    if at == seq || facts.mid == mid {
+                    if *at == seq || facts.mid == mid {
                         return Ok(Some(facts.ordinal));
                     }
                     read += 1;
@@ -178,8 +197,51 @@ impl<'a, B: SessionBackend> SealedRange<'a, B> {
                     }
                 }
             }
+            let Some(next) = entry.last_seq.checked_add(1) else {
+                break;
+            };
+            seek = next;
         }
         Ok(None)
+    }
+
+    async fn block_facts(
+        &self,
+        object: &str,
+        layout: &SegmentLayout,
+        position: usize,
+        key: &crate::frame::FrameKey,
+        lookup: &mut FactsLookup,
+    ) -> Result<BlockFacts, SessionError> {
+        if let Some((_, _, facts)) = lookup
+            .recent
+            .iter()
+            .find(|(name, block, _)| name == object && *block == position)
+        {
+            return Ok(Arc::clone(facts));
+        }
+        let facts: BlockFacts = read_block(
+            self.place.backend,
+            self.place.addr,
+            object,
+            layout,
+            position,
+            key,
+        )
+        .await?
+        .into_iter()
+        .filter_map(|(seq, record)| match record {
+            Record::EntryFacts(facts) => Some((seq, facts)),
+            _ => None,
+        })
+        .collect();
+        if lookup.recent.len() == 4 {
+            lookup.recent.pop_front();
+        }
+        lookup
+            .recent
+            .push_back((object.into(), position, Arc::clone(&facts)));
+        Ok(facts)
     }
     /// Imported tool results can live outside their assistant's block. Keep the joined turn even
     /// when its results are beyond the selected range.
@@ -268,7 +330,9 @@ impl<B: SessionBackend> StoredLedger<B> {
     ) -> Result<Option<u64>, SessionError> {
         let range = SealedRange::stored(self, rules, window);
         let ordinal = if let Some(seq) = minted_seq(mid) {
-            range.facts_ordinal(seq, mid).await?
+            range
+                .facts_ordinal(seq, mid, &mut FactsLookup::default())
+                .await?
         } else if let Some(rest) = mid.strip_prefix('m') {
             canonical_u64(rest.split_once('.').map_or(rest, |(_, digits)| digits))
                 .and_then(|position| position.checked_add(1))

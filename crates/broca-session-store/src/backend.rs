@@ -352,6 +352,7 @@ pub struct MemoryBackend {
     /// How many objects were fetched (`get_object`, or a range by `get_object_range`), found or
     /// not. Tests only.
     object_reads: std::sync::atomic::AtomicUsize,
+    object_read_trace: Mutex<Option<Vec<ObjectRead>>>,
     /// How many object bytes those fetches returned. Tests only.
     object_bytes_read: std::sync::atomic::AtomicUsize,
     /// How many log reads (`read_log`) were served, but for those of only a log's checkpoint
@@ -362,6 +363,12 @@ pub struct MemoryBackend {
     checkpoint_frame_reads: std::sync::atomic::AtomicUsize,
     /// How many log bytes the log reads so far returned, checkpoint frames included. Tests only.
     log_bytes_read: std::sync::atomic::AtomicUsize,
+}
+
+/// An object fetch by the memory backend, whole or by byte range.
+pub struct ObjectRead {
+    pub name: String,
+    pub range: Option<Range<u64>>,
 }
 
 #[derive(Default, Clone)]
@@ -449,6 +456,27 @@ impl MemoryBackend {
     /// How many objects have been fetched from this backend so far, found or not. Tests only.
     pub fn object_reads(&self) -> usize {
         self.object_reads.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Begin recording which objects and byte ranges are fetched.
+    pub fn trace_object_reads(&self) {
+        *self.object_read_trace.lock().unwrap() = Some(Vec::new());
+    }
+
+    /// End the trace and return the recorded fetches.
+    pub fn take_object_read_trace(&self) -> Vec<ObjectRead> {
+        self.object_read_trace.lock().unwrap().take().unwrap()
+    }
+
+    fn note_object_read(&self, name: &str, range: Option<Range<u64>>) {
+        self.object_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(trace) = self.object_read_trace.lock().unwrap().as_mut() {
+            trace.push(ObjectRead {
+                name: name.into(),
+                range,
+            });
+        }
     }
 
     /// How many object bytes the fetches so far returned. Tests only.
@@ -696,8 +724,7 @@ impl SessionBackend for MemoryBackend {
         s: &SessionAddr,
         name: &str,
     ) -> Result<Option<Vec<u8>>, BackendError> {
-        self.object_reads
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.note_object_read(name, None);
         let sessions = self.sessions.lock().unwrap();
         let bytes = sessions
             .get(s)
@@ -723,8 +750,7 @@ impl SessionBackend for MemoryBackend {
         name: &str,
         range: Range<u64>,
     ) -> Result<Option<Vec<u8>>, BackendError> {
-        self.object_reads
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.note_object_read(name, Some(range.clone()));
         let sessions = self.sessions.lock().unwrap();
         let Some(bytes) = sessions
             .get(s)

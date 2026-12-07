@@ -3170,5 +3170,7 @@ mod message_ids;
 #[path = "entries_comparison/model_fallback.rs"]
 mod model_fallback;
 
+#[path = "entries_comparison/apply_view_reads.rs"]
+mod apply_view_reads;
 #[path = "entries_comparison/compaction_reads.rs"]
 mod compaction_reads;
