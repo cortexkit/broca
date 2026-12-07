@@ -322,6 +322,7 @@ impl broca_core::provider::Provider for Gated {
                     body: Arc::new(body),
                     sent_at_ms: crate::actor::epoch_ms(),
                     route: broca_core::refusal_fallback::StepRoute::Source,
+                    facts: None,
                 },
                 None,
             );

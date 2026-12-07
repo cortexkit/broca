@@ -172,7 +172,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 self.parts.clone(),
                 self.step_event_warm_stops.clone(),
             )
-            .with_message_ids(message_ids);
+            .with_message_ids(message_ids)
+            .with_warm_requests(self.step_event_warm_requests.clone());
         if let Some(run) = self.session.operations().run.as_ref() {
             if let Some(start) = run.start.as_ref() {
                 observer.seed_run(

@@ -234,6 +234,7 @@ pub struct StoreActor<B: SessionBackend> {
     /// The warm the executor is sending, if any.
     warm: Option<warm::PendingStoreWarm>,
     step_event_warm_stops: crate::step_events::WarmStops,
+    step_event_warm_requests: crate::step_events::WarmRequests,
     step_message_ids: Option<broca_session_loop::entries::MessageIds>,
     /// Whether each queued ordered send names `idle_start`, as `ordered::order_starts_runs`
     /// read it from its records.
@@ -584,6 +585,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             registry: None,
             warm: None,
             step_event_warm_stops: Default::default(),
+            step_event_warm_requests: Default::default(),
             step_message_ids: None,
             ordered_starts: Default::default(),
             created: None,

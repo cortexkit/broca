@@ -33,6 +33,7 @@ pub(super) struct PendingStoreWarm {
     ttl_ms: u64,
     /// The cache lifetime the session's requests ask for, which the warm's record keeps.
     requested_ttl_ms: Option<u64>,
+    request_facts: crate::step_events::WarmRequestFacts,
     pub(super) task: tokio::task::JoinHandle<Result<broca_core::WarmSent, WarmError>>,
 }
 
@@ -111,6 +112,11 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> St
         }
         let executor = Arc::clone(&self.executor);
         let job = prepared.job;
+        let request_facts = if idle_auto {
+            job.request_facts()
+        } else {
+            Default::default()
+        };
         let task = tokio::spawn(async move {
             // A panicking executor still ends the warm, so the session can be warmed again.
             futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(executor.warm(job)))
@@ -129,6 +135,7 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> St
             request_body_sha256: prepared.request_body_sha256,
             ttl_ms: prepared.ttl_ms,
             requested_ttl_ms: prepared.requested_ttl_ms,
+            request_facts,
             task,
         });
     }
@@ -364,6 +371,7 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> St
                 record,
                 finished_at_ms: (self.now_ms)(),
                 request_body_bytes: sent.request_body_bytes,
+                request_facts: pending.request_facts,
                 durable,
             })
             .await;

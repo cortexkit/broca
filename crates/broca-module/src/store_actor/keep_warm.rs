@@ -32,6 +32,7 @@ pub(super) struct WarmRecord {
     pub(super) record: Record,
     pub(super) finished_at_ms: u64,
     pub(super) request_body_bytes: Option<u64>,
+    pub(super) request_facts: crate::step_events::WarmRequestFacts,
     pub(super) durable: oneshot::Sender<Result<(), String>>,
 }
 
@@ -349,6 +350,7 @@ impl StoreWarmer {
             base,
             attempt_hook: None,
         };
+        let request_facts = job.request_facts();
         let sent = match self.executor.warm(job).await {
             Ok(sent) => sent,
             Err(crate::executor::WarmError::Provider(error))
@@ -392,6 +394,7 @@ impl StoreWarmer {
                 record: Record::Warmed(record),
                 finished_at_ms,
                 request_body_bytes: sent.request_body_bytes,
+                request_facts,
                 durable,
             })
             .is_err()
@@ -532,7 +535,8 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> su
             if let Record::Warmed(warmed) = &mut kept.record {
                 let id = broca_core::attempt_id::mint_attempt_id()
                     .map_err(|e| format!("warm attempt identity: {e}"))?;
-                warmed.attempt_id = Some(id.as_str().to_owned());
+                let id = id.as_str().to_owned();
+                warmed.attempt_id = Some(id.clone());
                 let mut facts = serde_json::Map::new();
                 facts.insert(
                     "finished_at_ms".into(),
@@ -542,10 +546,17 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> su
                     facts.insert("request_body_bytes".into(), serde_json::json!(bytes));
                 }
                 warmed.billing = Some(serde_json::Value::Object(facts).into());
+                if let Ok(mut pending) = self.step_event_warm_requests.lock() {
+                    *pending = Some((id, kept.request_facts));
+                }
             }
             self.append_own(kept.record).await
         }
         .await;
+        // A failed append or a session without an observer leaves the facts unconsumed.
+        if let Ok(mut pending) = self.step_event_warm_requests.lock() {
+            pending.take();
+        }
         if let Err(error) = &result {
             // The provider answered (and billed) the warm; only its record failed.
             tracing::warn!(
@@ -740,6 +751,7 @@ mod tests {
                 sha256: sha256.clone(),
                 sent_at_ms: crate::actor::epoch_ms(),
                 route: broca_core::refusal_fallback::StepRoute::Source,
+                facts: None,
             },
             None,
         );
@@ -794,6 +806,7 @@ mod tests {
                 sha256: broca_core::render::request_digest_hex(&body),
                 sent_at_ms: crate::actor::epoch_ms(),
                 route: broca_core::refusal_fallback::StepRoute::Source,
+                facts: None,
             },
             None,
         );

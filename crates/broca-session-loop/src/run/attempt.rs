@@ -249,24 +249,10 @@ impl RequestFacts {
         opts: &broca_protocol::request::CallOptions,
         signed_floor: Option<String>,
     ) -> Self {
-        use sha2::{Digest as _, Sha256};
-        let digest = |value: serde_json::Value| {
-            Sha256::digest(value.to_string().as_bytes())
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>()
-        };
-        let system: Vec<_> = opts
-            .prompt
-            .iter()
-            .take_while(|message| {
-                message.role == broca_protocol::content::Role::System && !message.turn_system
-            })
-            .map(|message| &message.content)
-            .collect();
+        let content = broca_core::cache_warm::RequestContentDigests::of(opts);
         Self {
-            tools_digest: digest(json!(opts.tools.as_slice())),
-            system_digest: digest(json!(system)),
+            tools_digest: content.tools,
+            system_digest: content.system,
             signed_floor,
             removed_reasoning: Vec::new(),
         }

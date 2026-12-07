@@ -50,6 +50,28 @@ fn served_by(rendered: &str, provider: &str, model: &str) -> String {
     joined(&[rendered, provider, model])
 }
 
+impl WarmRequestFacts {
+    pub(crate) fn new(
+        view_version: u64,
+        content: Option<&broca_core::cache_warm::RequestContentDigests>,
+        config: &broca_records::record::RunConfig,
+    ) -> Self {
+        let provider = config
+            .served_provider
+            .as_deref()
+            .unwrap_or(config.model.provider_module_id.as_str());
+        let digest = |content: &str| {
+            let rendered = rendered_with(content, &config.frozen_render_config);
+            served_by(&rendered, provider, &config.model.model_id)
+        };
+        Self {
+            tools_digest: content.map(|content| digest(&content.tools)),
+            system_digest: content.map(|content| digest(&content.system)),
+            view_version: Some(view_version),
+        }
+    }
+}
+
 /// The routing reference an auth selection carries (`AccountDecision::routed_ref`).
 fn routed_ref(selection: Option<&serde_json::Value>) -> Option<String> {
     selection?
@@ -153,6 +175,7 @@ pub(crate) struct Observer {
     dropped: Arc<AtomicU64>,
     parts: broca_session_loop::parts::SharedParts,
     warm_stops: super::WarmStops,
+    warm_requests: WarmRequests,
     message_ids: broca_session_loop::entries::MessageIds,
     /// The compaction view each assistant message a step placed was written under, by message
     /// id, until its step's end reports it: the view the step's request carried (0 for none).
@@ -181,6 +204,7 @@ impl Observer {
             dropped,
             parts,
             warm_stops,
+            warm_requests: Default::default(),
             message_ids: Default::default(),
             views: BTreeMap::new(),
         }
@@ -188,6 +212,11 @@ impl Observer {
 
     pub(crate) fn with_message_ids(mut self, ids: broca_session_loop::entries::MessageIds) -> Self {
         self.message_ids = ids;
+        self
+    }
+
+    pub(crate) fn with_warm_requests(mut self, requests: WarmRequests) -> Self {
+        self.warm_requests = requests;
         self
     }
 
@@ -481,6 +510,16 @@ impl Observer {
                 event.route_decision_id.clone_from(&run.route_decision_id);
                 event.account_ref.clone_from(&run.account_ref);
                 event.warm_up = Some(true);
+                if let Some((_, request)) = self
+                    .warm_requests
+                    .lock()
+                    .ok()
+                    .and_then(|mut pending| pending.take_if(|(attempt, _)| attempt == id))
+                {
+                    event.tools_digest = request.tools_digest;
+                    event.system_digest = request.system_digest;
+                    event.view_version = request.view_version;
+                }
                 event.cache = self.cache(&event);
                 let measured = Measured {
                     usage: Some(warmed.usage),
@@ -513,9 +552,13 @@ impl Observer {
 
     fn synced(&mut self, position: broca_session_store::session::AppendPosition) {
         for mut event in self.unsynced.drain(..) {
-            for digest in [&mut event.tools_digest, &mut event.system_digest] {
-                if let Some(rendered) = digest.as_deref() {
-                    *digest = Some(served_by(rendered, &event.provider, &event.model));
+            // A warm's digests were already joined with the route that sent it, not the route
+            // of the step whose wait it counts under.
+            if event.warm_up != Some(true) {
+                for digest in [&mut event.tools_digest, &mut event.system_digest] {
+                    if let Some(rendered) = digest.as_deref() {
+                        *digest = Some(served_by(rendered, &event.provider, &event.model));
+                    }
                 }
             }
             let Some(id) = event.attempt_id.as_ref() else {

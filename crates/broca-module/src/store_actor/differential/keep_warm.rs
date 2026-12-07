@@ -189,10 +189,11 @@ async fn side_with(
     ));
     let _ = std::fs::remove_dir_all(&dir);
     let steps = || {
-        vec![
-            crate::store_actor::tests::read_step("a1"),
-            crate::store_actor::tests::text_step("a2", "done"),
-        ]
+        let mut tool = crate::store_actor::tests::read_step("a1");
+        if events.is_some() {
+            tool.insert(0, successful_attempt(crate::actor::epoch_ms()));
+        }
+        vec![tool, crate::store_actor::tests::text_step("a2", "done")]
     };
     let render_config = Some(serde_json::to_value(warmable()).unwrap());
     let tool = (Arc::new(Notify::new()), Arc::new(Notify::new()));
@@ -242,6 +243,36 @@ async fn side_with(
         quote_after_send,
         tool,
     }
+}
+
+fn successful_attempt(sent_at_ms: u64) -> broca_protocol::NormalizedEvent {
+    let attempt = serde_json::from_value(serde_json::json!({
+        "attempt": 0, "request_body_len": 10, "request_body_sha256": "0".repeat(64),
+        "http_status": 200, "response_body_len": 20, "response_body_sha256": "1".repeat(64),
+        "outcome": "complete", "ts_ms": sent_at_ms, "sent_at_ms": sent_at_ms,
+    }))
+    .unwrap();
+    broca_protocol::NormalizedEvent::Control(broca_protocol::ProviderControl::AttemptFinished {
+        attempt,
+    })
+}
+
+fn assert_same_warm_request(
+    real: &cortexkit_role_llm_runner::step_events::StepFinished,
+    warm: &cortexkit_role_llm_runner::step_events::StepFinished,
+) {
+    assert_eq!((real.warm_up, warm.warm_up), (Some(false), Some(true)));
+    assert_eq!(
+        real.view_version,
+        Some(0),
+        "no view was applied to the request"
+    );
+    assert!(real.tools_digest.is_some() && real.system_digest.is_some());
+    assert_eq!(
+        (&warm.tools_digest, &warm.system_digest, warm.view_version),
+        (&real.tools_digest, &real.system_digest, real.view_version),
+        "the warm repeated the real request under the same view",
+    );
 }
 
 /// What a warm's record says, the same on either storage: its trigger, run, step, the digests of
@@ -376,6 +407,7 @@ async fn a_keep_warm_resends_the_last_request_and_records_it_alike(cipher: Ciphe
 async fn keep_warm_step_events_match(cipher: Cipher) {
     use super::step_events::{normalized, sample, Capture};
     use crate::step_events::StepEvents;
+    use cortexkit_role_llm_runner::step_events::decode_step_finished;
     let mut bodies = Vec::new();
     for new_storage in [true] {
         let (calls, mut inbox) = mpsc::unbounded_channel();
@@ -386,6 +418,12 @@ async fn keep_warm_step_events_match(cipher: Cipher) {
         let side = side_events(cipher, Some(events)).await;
         side.keep_warm_once().await;
         assert!(side.registry.stop_and_seal().await);
+        let (subject, body) = broca_test_support::wait_for("real step event", inbox.recv(), || {
+            format!("new={new_storage}")
+        })
+        .await
+        .unwrap();
+        let real_step = decode_step_finished(&subject, &body).unwrap();
         let (subject, body) =
             broca_test_support::wait_for("durable keep-warm event", inbox.recv(), || {
                 format!("new={new_storage}")
@@ -393,8 +431,8 @@ async fn keep_warm_step_events_match(cipher: Cipher) {
             .await
             .unwrap();
         assert_eq!(subject, "ck.fixture.live.broca.step.finished.v1");
-        let event =
-            cortexkit_role_llm_runner::step_events::decode_step_finished(&subject, &body).unwrap();
+        let event = decode_step_finished(&subject, &body).unwrap();
+        assert_same_warm_request(&real_step, &event);
         assert_eq!(event.runner, "broca");
         assert_eq!(event.message_id, None);
         assert!(serde_json::from_slice::<serde_json::Value>(&body)

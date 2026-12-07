@@ -26,6 +26,7 @@ impl SentNote {
                 sha256: self.sha256.clone(),
                 sent_at_ms,
                 route: self.route,
+                facts: None,
             },
             self.cache_ttl_ms,
             self.staged,

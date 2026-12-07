@@ -27,6 +27,41 @@ pub const EXPIRY_BASIS_ESTIMATED: &str = "estimated";
 /// values, including absence, retain the historical projection for the same log bytes.
 pub const SOURCE_KEEP_WARM_TRIGGER: &str = "source_keep_warm";
 
+/// Content-only digests shared by real-step and keep-warm event reporting.
+#[derive(Debug, Clone)]
+pub struct RequestContentDigests {
+    pub tools: String,
+    pub system: String,
+}
+
+impl RequestContentDigests {
+    pub fn of(opts: &broca_protocol::request::CallOptions) -> Self {
+        use sha2::{Digest as _, Sha256};
+        let digest = |value: serde_json::Value| format!("{:x}", Sha256::digest(value.to_string()));
+        // A turn-scoped system message is conversation, not part of the system prefix.
+        // Cache markers are also excluded: only the messages' content is hashed.
+        let system: Vec<_> = opts
+            .prompt
+            .iter()
+            .take_while(|message| {
+                message.role == broca_protocol::content::Role::System && !message.turn_system
+            })
+            .map(|message| &message.content)
+            .collect();
+        Self {
+            tools: digest(serde_json::json!(opts.tools.as_slice())),
+            system: digest(serde_json::json!(system)),
+        }
+    }
+}
+
+/// The request diagnostics attached to a transport send, not to the current step or view.
+#[derive(Debug)]
+pub struct SentRequestFacts {
+    pub content: RequestContentDigests,
+    pub view_version: u64,
+}
+
 /// The exact bytes of one rendered model request, as the transport sent them.
 #[derive(Clone)]
 pub struct SentRequest {
@@ -42,6 +77,8 @@ pub struct SentRequest {
     /// model while a refusal round routes steps there. A warm of these bytes must be shaped and
     /// addressed for the same model, or it would refresh a cache the run is not using.
     pub route: crate::refusal_fallback::StepRoute,
+    /// Attached by the run when it supplies diagnostics to the transport's seal.
+    pub facts: Option<Arc<SentRequestFacts>>,
 }
 
 impl SentRequest {

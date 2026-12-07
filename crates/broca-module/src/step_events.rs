@@ -15,6 +15,17 @@ const QUEUE_CAPACITY: usize = 128;
 
 pub(crate) type WarmStops = Arc<std::sync::Mutex<std::collections::BTreeMap<String, String>>>;
 
+/// A session actor appends only one warm at a time. The observer consumes these live-only facts
+/// by attempt ID during that append; they never become part of the warm's durable record.
+pub(crate) type WarmRequests = Arc<std::sync::Mutex<Option<(String, WarmRequestFacts)>>>;
+
+#[derive(Default)]
+pub(crate) struct WarmRequestFacts {
+    pub(crate) tools_digest: Option<String>,
+    pub(crate) system_digest: Option<String>,
+    pub(crate) view_version: Option<u64>,
+}
+
 /// A plain live publish, never a stream, durable outbox or billing acknowledgement.
 #[async_trait]
 pub trait StepEventPublisher: Send + Sync + 'static {

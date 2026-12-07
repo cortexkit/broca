@@ -26,7 +26,7 @@ use std::time::Duration;
 
 use broca_protocol::{ModelAttempt, ModelHandle, StepId};
 
-use crate::cache_warm::{CacheClock, SentRequest};
+use crate::cache_warm::{CacheClock, SentRequest, SentRequestFacts};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
@@ -41,6 +41,7 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 pub struct ShutdownSeal {
     inner: Arc<Inner>,
     routed_model: Option<ModelHandle>,
+    request_facts: Option<Arc<SentRequestFacts>>,
 }
 
 #[derive(Default)]
@@ -96,6 +97,7 @@ impl ShutdownSeal {
                 ..Inner::default()
             }),
             routed_model: None,
+            request_facts: None,
         }
     }
 
@@ -106,9 +108,17 @@ impl ShutdownSeal {
         self
     }
 
+    /// Label the per-call transport handle, so staging or sending its bytes keeps the facts of
+    /// that call even if another step later changes the request or the applied view.
+    pub fn with_request_facts(mut self, facts: SentRequestFacts) -> Self {
+        self.request_facts = Some(Arc::new(facts));
+        self
+    }
+
     /// Transport side: an attempt started sending `request`. A provider whose cache lives
     /// `cache_ttl_ms` restarts that lifetime now.
-    pub fn note_sent(&self, request: SentRequest, cache_ttl_ms: Option<u64>) {
+    pub fn note_sent(&self, mut request: SentRequest, cache_ttl_ms: Option<u64>) {
+        request.facts.clone_from(&self.request_facts);
         if let Some(clock) = &self.inner.cache_clock {
             clock.note_sent(request.sent_at_ms, cache_ttl_ms);
         }
@@ -124,7 +134,7 @@ impl ShutdownSeal {
     /// clock moves at once either way, since the send reached the cache.
     pub fn note_or_stage_sent(
         &self,
-        request: SentRequest,
+        mut request: SentRequest,
         cache_ttl_ms: Option<u64>,
         staged: bool,
     ) {
@@ -134,6 +144,7 @@ impl ShutdownSeal {
         if let Some(clock) = &self.inner.cache_clock {
             clock.note_sent(request.sent_at_ms, cache_ttl_ms);
         }
+        request.facts.clone_from(&self.request_facts);
         *lock(&self.inner.staged) = Some(request);
     }
 
@@ -351,6 +362,7 @@ mod staging_tests {
             sha256: String::new(),
             sent_at_ms: step,
             route: StepRoute::Source,
+            facts: None,
         }
     }
 

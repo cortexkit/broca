@@ -887,7 +887,9 @@ pub(crate) async fn offline_prompt_with_view<W: Writer>(
         .as_deref()
         .map(v2::host::inserted_media)
         .unwrap_or_default();
-    finish(&opts, prompt, media, admission).map_err(LoopError::Parts)
+    let mut request = finish(&opts, prompt, media, admission).map_err(LoopError::Parts)?;
+    request.applied_view_version = view.as_ref().map_or(0, |view| view.version);
+    Ok(request)
 }
 
 /// The ride envelopes a request of `admission`'s run renders with: the window's own, or, for a
@@ -1474,6 +1476,7 @@ pub(crate) async fn prepare<W: Writer, P: broca_core::provider::Provider, T>(
             media_step.prepared(media_frozen, media_ride);
             let mut request =
                 Box::new(finish(&opts, prompt, media, admission).map_err(LoopError::Parts)?);
+            request.applied_view_version = applied.as_ref().map_or(0, |view| view.version);
             request.media_fit = media_step.fit(media_managed);
             release_unread(writer, kept, &restored, &releasable, window_start).await?;
             seams

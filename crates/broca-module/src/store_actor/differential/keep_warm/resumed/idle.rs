@@ -323,6 +323,83 @@ async fn idle_real_run_cancels_timer_and_end_rearms(cipher: Cipher) {
     side.registry.stop_and_seal().await;
 }
 
+#[tokio::test]
+async fn idle_warm_step_event_describes_the_rebuilt_request() {
+    use super::super::super::step_events::{sample, Capture};
+    use crate::step_events::StepEvents;
+    use broca_core::Provider as _;
+    use cortexkit_role_llm_runner::step_events::decode_step_finished;
+
+    let cipher = Cipher::None;
+    let side = super::super::side(cipher).await;
+    let now = crate::actor::epoch_ms();
+    let clock = Arc::new(AtomicU64::new(now));
+    let mut step = crate::store_actor::tests::text_step("next", "done");
+    step.insert(0, super::super::successful_attempt(now));
+    let mut store = super::super::super::executor(vec![step], None);
+    store.provider.render_config = Some(serde_json::to_value(warmable()).unwrap());
+    store.provider.attempt_digest = Some(Arc::new(|opts| {
+        let provider = broca_provider::LiveProvider::new(
+            broca_provider::families::AnthropicMessages,
+            warmable(),
+            broca_provider::wire::AuthHandle::None,
+        );
+        broca_core::render::request_digest_hex(&provider.render_request(opts))
+    }));
+    let executor = Arc::new(Warming {
+        store: Some(store),
+        clock: Some(clock.clone()),
+        ..Default::default()
+    });
+    let (calls, mut inbox) = mpsc::unbounded_channel();
+    let events = StepEvents::start_on_bus(Arc::new(Capture { calls, fail: false }));
+    let mut actor = head(
+        &side,
+        cipher,
+        executor,
+        converted("finished-head"),
+        clock.clone(),
+    )
+    .await
+    .with_step_events(&events);
+    let mut start = actor
+        .recovery_start(actor.session.operations().run.as_ref().unwrap())
+        .unwrap();
+    start.run_id = RunId("r2".into());
+    start.request = super::super::super::request("again");
+    start.request.model = broca_protocol::ModelHandle::new("anthropic", "claude-opus-4-8");
+    start.request.cache = Some(serde_json::from_value(json!({"keep_warm": "always"})).unwrap());
+    actor
+        .start_run(start, None, None, StoreRunMode::Fresh)
+        .await;
+    actor.run_current_to_end().await;
+    let due = actor.idle_warm_due().await.unwrap();
+    clock.store(due, Ordering::SeqCst);
+    let outcome = warm(&mut actor).await;
+    assert!(
+        matches!(outcome, crate::actor::WarmOutcome::Warmed(_)),
+        "{outcome:?}"
+    );
+
+    let (subject, real_body) =
+        broca_test_support::wait_for("live real step event", inbox.recv(), || {
+            "the run ended".into()
+        })
+        .await
+        .unwrap();
+    let real = decode_step_finished(&subject, &real_body).unwrap();
+    let (subject, warm_body) =
+        broca_test_support::wait_for("idle warm event", inbox.recv(), || {
+            "the actor recorded the idle warm".into()
+        })
+        .await
+        .unwrap();
+    let warmed = decode_step_finished(&subject, &warm_body).unwrap();
+    sample("idle-real-step.json", &real_body);
+    sample("idle-warm.json", &warm_body);
+    super::super::assert_same_warm_request(&real, &warmed);
+}
+
 async fn idle_warm_failure_and_no_cache_read_stop(cipher: Cipher) {
     for no_cache in [false, true] {
         let side = super::super::side(cipher).await;

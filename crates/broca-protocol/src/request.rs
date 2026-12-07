@@ -413,6 +413,10 @@ pub struct CallOptions {
     /// Renderer-only metadata: canonical request bytes and their hash domain stay unchanged.
     #[serde(skip)]
     pub declared_markers: Vec<DeclaredMessageMarker>,
+    /// The compaction view actually used to build this prompt, or zero when none was used.
+    /// Diagnostic only; it is not part of the provider request or its canonical serialization.
+    #[serde(skip)]
+    pub applied_view_version: u64,
     /// The bytes of the images the applied compaction view inserted into `prompt`, which name
     /// them by reference only. A render input like the fields above, never request content.
     #[serde(skip)]
@@ -489,6 +493,7 @@ impl CallOptions {
             marker_order_version: None,
             render_episodes: Arc::default(),
             declared_markers: Vec::new(),
+            applied_view_version: 0,
             view_media: Arc::default(),
             media_fit: Default::default(),
         }
@@ -508,6 +513,7 @@ impl CallOptions {
             provider_options: Arc::clone(&self.provider_options),
             step_context: self.step_context.clone(),
             target_model: self.target_model.clone(),
+            applied_view_version: self.applied_view_version,
             marker_order_version: self.marker_order_version,
             render_episodes: Arc::clone(&self.render_episodes),
             declared_markers: self.declared_markers.clone(),

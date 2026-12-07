@@ -68,6 +68,7 @@ async fn late_warm(actor: &mut StoreActor<LocalBackend>, run: &str) {
             record: Record::Warmed(record),
             finished_at_ms: sent.sent_at_ms,
             request_body_bytes: sent.request_body_bytes,
+            request_facts: Default::default(),
             durable,
         })
         .await;

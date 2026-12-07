@@ -501,6 +501,7 @@ mod warm_tests {
             body: body.clone(),
             sent_at_ms: 0,
             route: StepRoute::Fallback,
+            facts: None,
         };
         let probe = WarmProbe(body);
         assert!(matches!(
@@ -556,6 +557,36 @@ pub struct WarmJob {
     pub base: WarmBase,
     /// Present only on overhaul roots; the transport must obtain permission before each send.
     pub attempt_hook: Option<Arc<dyn broca_core::run::AttemptHook>>,
+}
+
+impl WarmJob {
+    pub(crate) fn request_facts(&self) -> crate::step_events::WarmRequestFacts {
+        use crate::step_events::WarmRequestFacts;
+        use broca_core::cache_warm::RequestContentDigests;
+
+        // A warm selects the frozen fallback route but does not report which fallback model
+        // actually served it. Do not join content digests with the source model in that case.
+        let known_route = !self.base.uses_refusal_fallback();
+        match &self.base {
+            WarmBase::InFlight(sent) => {
+                sent.facts.as_ref().map_or_else(Default::default, |facts| {
+                    WarmRequestFacts::new(
+                        facts.view_version,
+                        known_route.then_some(&facts.content),
+                        &self.config,
+                    )
+                })
+            }
+            WarmBase::Recorded(request) | WarmBase::RecordedMedia { request, .. } => {
+                let content = known_route.then(|| RequestContentDigests::of(&request.opts));
+                WarmRequestFacts::new(
+                    request.opts.applied_view_version,
+                    content.as_ref(),
+                    &self.config,
+                )
+            }
+        }
+    }
 }
 
 /// Why an executor did not warm.
