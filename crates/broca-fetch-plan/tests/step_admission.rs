@@ -232,6 +232,84 @@ impl Fetcher for Catalog {
 }
 
 #[tokio::test]
+async fn capability_guides_are_admitted_without_changing_the_frozen_tool_projection() {
+    use broca_records::record::FetchOutcome;
+
+    struct WireCatalog(Value);
+    #[async_trait]
+    impl Fetcher for WireCatalog {
+        async fn catalog(&self, provider: &str, _: &CatalogRequest) -> Result<Value, FetchError> {
+            assert_eq!(provider, "aft");
+            Ok(self.0.clone())
+        }
+
+        async fn declare(&self, _: &str, _: &DeclareRequest) -> Result<Value, FetchError> {
+            panic!("no transform items")
+        }
+
+        async fn describe_compaction(&self, _: &str) -> Result<DescribeAnswer, FetchError> {
+            panic!("no compaction item")
+        }
+    }
+
+    let tags = json!(["aft:long/v1", "aft:sections/v1", "aft:titled/v1"]);
+    let mut raw = plan(json!([]), true);
+    raw["composition"]["providers"][0]["tools"][0]["capabilities"] = tags.clone();
+    raw["composition_digest"] = json!(composition_digest(&raw["composition"]).unwrap());
+    let parsed = parse_plan(&raw, broca_fetch_plan::CompactionSupport::Unsupported).unwrap();
+    let schema = json!({"type":"object"});
+    let answer = json!({
+        "generation":"1", "composition_digest": raw["composition_digest"],
+        "tools":[{"name":"edit", "capabilities":tags, "input_schema":schema,
+            "schema_digest":schema_digest(&schema).unwrap(), "semantics":1}],
+    });
+    let mut guided = answer.clone();
+    guided["capability_guides"] = json!({
+        "aft:long/v1": {"title":"Edit guide", "summary":"How to edit.", "guide":"é".repeat(8192)},
+        "aft:titled/v1": {"title":"Editing", "summary":"Edit a document."},
+        "aft:sections/v1": {"title":"Edit options", "summary":"Options for editing.", "sections":[
+            {"text":"Start with a draft."},
+            {"requires":["aft:titled/v1"], "text":"Review the draft before editing."},
+        ]},
+    });
+
+    let mut manifests = Vec::new();
+    for mut answer in [answer, guided] {
+        let digest = schema_digest(&answer).unwrap();
+        answer["catalog_digest"] = json!(digest);
+        let mut manifest = admit(
+            &parsed,
+            &WireCatalog(answer),
+            &session(),
+            ADMISSION_DEADLINE,
+        )
+        .await
+        .expect("the provider's catalog must be admitted")
+        .manifest;
+        assert_eq!(manifest.fetches.len(), 1);
+        assert_eq!(manifest.fetches[0].provider, "aft");
+        let FetchOutcome::Answered {
+            catalog_digest,
+            tools,
+            declarations_frozen,
+            ..
+        } = &mut manifest.fetches[0].outcome
+        else {
+            panic!("provider catalog was not frozen")
+        };
+        assert_eq!(catalog_digest, &digest);
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "edit");
+        assert!(declarations_frozen.is_some());
+        // The digest covers the guides, but the rest of the frozen catalog does not.
+        catalog_digest.clear();
+        manifests.push(manifest);
+    }
+    assert_eq!(manifests[0].fetches, manifests[1].fetches);
+    assert_eq!(manifests[0].tools, manifests[1].tools);
+}
+
+#[tokio::test]
 async fn catalog_result_ops_freeze_the_explicit_list_or_resolved_default() {
     let parsed = parse_plan(
         &plan(json!([]), true),
