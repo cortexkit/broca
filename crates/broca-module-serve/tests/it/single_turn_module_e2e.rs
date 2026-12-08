@@ -621,6 +621,18 @@ impl Drop for Daemon {
 }
 
 impl Daemon {
+    async fn health_metrics(&self) -> Result<serde_json::Value, String> {
+        let connection = SubcConnection::connect(&self.connection_file)
+            .await
+            .map_err(|error| format!("connect for health probe: {error}"))?;
+        connection
+            .supervisor_health_probe("broca")
+            .await
+            .map_err(|error| format!("health probe: {error}"))?
+            .metrics
+            .ok_or_else(|| "health probe omitted metrics".to_owned())
+    }
+
     /// Print session creation timings to test stderr even when the test succeeds.
     fn print_session_open_timings(&self) {
         use std::io::BufRead;
@@ -2680,17 +2692,7 @@ async fn a_lone_dead_api_key_is_refused_before_any_run() {
     let records = records_after_actor_close(
         &daemon.broca_state_root(),
         &client_identity("dead-cred"),
-        || async {
-            let connection = SubcConnection::connect(&daemon.connection_file)
-                .await
-                .map_err(|error| format!("connect for health probe: {error}"))?;
-            connection
-                .supervisor_health_probe("broca")
-                .await
-                .map_err(|error| format!("health probe: {error}"))?
-                .metrics
-                .ok_or_else(|| "health probe omitted metrics".to_owned())
-        },
+        || daemon.health_metrics(),
     )
     .await;
     assert!(
@@ -2707,12 +2709,20 @@ async fn a_lone_dead_api_key_is_refused_before_any_run() {
 async fn records_after_actor_close<F>(
     state_root: &Path,
     identity: &BindIdentity,
-    mut health: impl FnMut() -> F,
+    health: impl FnMut() -> F,
 ) -> Vec<Record>
 where
     F: std::future::Future<Output = Result<serde_json::Value, String>>,
 {
-    broca_test_support::wait_until("broca to finish closing the refused send's session", || {
+    wait_until_actors_closed(health).await;
+    super::stored_log::stored_records(state_root, identity).await
+}
+
+async fn wait_until_actors_closed<F>(mut health: impl FnMut() -> F)
+where
+    F: std::future::Future<Output = Result<serde_json::Value, String>>,
+{
+    broca_test_support::wait_until("broca's actors to finish closing", || {
         let probe = health();
         async {
             let metrics = probe.await?;
@@ -2725,7 +2735,6 @@ where
         }
     })
     .await;
-    super::stored_log::stored_records(state_root, identity).await
 }
 
 #[tokio::test]
@@ -3172,7 +3181,15 @@ async fn context_management_is_chosen_per_session_and_frozen_at_first_admission(
     let Some(aimock) = AiMock::start("context-management", NO_TOOL_FIXTURES).await else {
         return;
     };
-    let Some(daemon) = Daemon::start("context-management", &aimock.base_url).await else {
+    // Let the two successful sessions close promptly too, so the daemon's actor counts
+    // can confirm the refused sessions have been discarded before we read the store.
+    let Some(daemon) = Daemon::start_with_broca_env(
+        "context-management",
+        &aimock.base_url,
+        &[("BROCA_IDLE_TTL_MS", "1000")],
+    )
+    .await
+    else {
         return;
     };
     let project_root = daemon.dir.join("context-management-project");
@@ -3268,6 +3285,7 @@ async fn context_management_is_chosen_per_session_and_frozen_at_first_admission(
 
     // Durable proof: the none session froze "none" on BOTH admitted runs (the inherited one
     // included) and the refused send stored nothing; the refused sessions stored no run.
+    wait_until_actors_closed(|| daemon.health_metrics()).await;
     assert_eq!(
         frozen_context_management(&daemon, "cm-none").await,
         vec![json!("none"), json!("none")],

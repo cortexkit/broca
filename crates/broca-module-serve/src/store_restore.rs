@@ -208,6 +208,9 @@ impl StoreRestorer for StoreRestore {
         };
         let deployment = runtime.deployment();
         let mut sessions = Vec::new();
+        if !all {
+            self.registry.wait_for_session_close(key).await;
+        }
         for (class, addr) in self.targets(key, all)? {
             sessions.push(self.restore_one(deployment, class, &addr).await);
         }

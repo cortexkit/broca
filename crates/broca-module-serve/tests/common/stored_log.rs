@@ -6,21 +6,59 @@
 
 #![allow(dead_code)]
 
-use std::path::Path;
+use std::{future::Future, io, path::Path, time::Duration};
 
 use broca_protocol::BindIdentity;
+use broca_records::session_storage::{session_storage_class, StorageClass};
 use broca_session_store::{
-    backend::{LocalBackend, SessionAddr},
+    backend::{BackendError, LocalBackend, SessionAddr},
     head::SessionTriple,
     keys::DeploymentKey,
     record::Record,
-    session::{Session, SessionView},
+    session::{Session, SessionError, SessionView},
 };
 
 /// The settings a real-daemon test merges into broca's config so the sessions it creates are
 /// readable here.
 pub fn plain_storage() -> serde_json::Value {
     serde_json::json!({"session_storage": {"encryption": "off"}})
+}
+
+// These disk readers have no daemon connection, and some callers deliberately read live
+// sessions. On Windows a refused creating send can still be removing its address directory:
+// access denied or delete pending can mean the head is about to disappear, not that it is absent.
+async fn read_during_discard<T, E, F: Future<Output = Result<T, E>>>(
+    mut read: impl FnMut() -> F,
+    io_error: impl Fn(&E) -> Option<&io::Error>,
+) -> Result<T, E> {
+    let mut result = read().await;
+    if cfg!(windows) {
+        use tokio::time::{sleep_until, Instant};
+
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while result
+            .as_ref()
+            .err()
+            .and_then(&io_error)
+            .is_some_and(|error| matches!(error.raw_os_error(), Some(5 | 303)))
+        {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            sleep_until(deadline.min(now + Duration::from_millis(10))).await;
+            result = read().await;
+        }
+    }
+    result
+}
+
+async fn stored_class(state_root: &Path, address: &str) -> io::Result<Option<StorageClass>> {
+    read_during_discard(
+        || std::future::ready(session_storage_class(state_root, address)),
+        |error| Some(error),
+    )
+    .await
 }
 
 /// Every record of `identity`'s open log in the state root `state_root`, in log order. Empty
@@ -52,14 +90,28 @@ pub async fn stored_view(
     identity: &BindIdentity,
 ) -> Result<Option<SessionView<LocalBackend>>, String> {
     let address = broca_core::session_addr(identity);
-    let Some(class) = broca_records::session_storage::session_storage_class(state_root, &address)
-        .map_err(|error| error.to_string())?
-    else {
+    read_during_discard(
+        || open_stored_view(state_root, identity, &address),
+        |error| match error {
+            SessionError::Backend(BackendError::Io(error)) => Some(error),
+            _ => None,
+        },
+    )
+    .await
+    .map_err(|error| format!("{error:?}"))
+}
+
+async fn open_stored_view(
+    state_root: &Path,
+    identity: &BindIdentity,
+    address: &str,
+) -> Result<Option<SessionView<LocalBackend>>, SessionError> {
+    let Some(class) = session_storage_class(state_root, address).map_err(BackendError::Io)? else {
         return Ok(None);
     };
     match Session::view(
         LocalBackend::new(class.store_root(state_root)),
-        SessionAddr(address),
+        SessionAddr(address.to_owned()),
         &SessionTriple {
             project_root: identity.project_root.display().to_string(),
             harness: identity.harness.clone(),
@@ -72,8 +124,8 @@ pub async fn stored_view(
         Ok(view) => Ok(Some(view)),
         // A refused creating send removes the session it made. Its storage class is found until
         // the removal finishes, so a read in between finds no head: the session doesn't exist.
-        Err(broca_session_store::session::SessionError::Missing) => Ok(None),
-        Err(error) => Err(format!("{error:?}")),
+        Err(SessionError::Missing) => Ok(None),
+        Err(error) => Err(error),
     }
 }
 
@@ -84,9 +136,7 @@ pub async fn stored_run_configs(
     identity: &BindIdentity,
 ) -> Vec<broca_records::record::RunConfig> {
     let address = broca_core::session_addr(identity);
-    let Some(class) =
-        broca_records::session_storage::session_storage_class(state_root, &address).unwrap()
-    else {
+    let Some(class) = stored_class(state_root, &address).await.unwrap() else {
         return Vec::new();
     };
     let backend = LocalBackend::new(class.store_root(state_root));
@@ -164,9 +214,7 @@ pub async fn stored_admissions(
     identity: &BindIdentity,
 ) -> Vec<broca_session_loop::run::Admission> {
     let address = broca_core::session_addr(identity);
-    let Some(class) =
-        broca_records::session_storage::session_storage_class(state_root, &address).unwrap()
-    else {
+    let Some(class) = stored_class(state_root, &address).await.unwrap() else {
         return Vec::new();
     };
     let backend = LocalBackend::new(class.store_root(state_root));

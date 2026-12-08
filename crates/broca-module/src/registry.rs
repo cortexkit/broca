@@ -1855,6 +1855,9 @@ impl LineageRegistry {
         session_class: Option<String>,
         status: bool,
     ) -> Result<ActorHandle, OpenError> {
+        // A refused creating send may still be removing its head. Wait before probing the
+        // store, not after a Windows delete-pending error has been returned as an open error.
+        self.wait_for_session_close(key).await;
         self.check_move(key, true)?;
         let mut close_retries = 0;
         loop {
@@ -1870,8 +1873,12 @@ impl LineageRegistry {
                 Have(ActorHandle),
             }
             let cut_gate = self.cut_gate(key).lock_owned().await;
-            self.check_move(key, true)?;
-            let action = {
+            let action = if let Some(done) = self.closing_session(key) {
+                // The actor may have started closing while we acquired the gate. Subscribe
+                // now, but drop the gate before awaiting the close, as for any other close.
+                Action::WaitClose(done)
+            } else {
+                self.check_move(key, true)?;
                 let mut slots = self.inner.slots.lock().unwrap();
                 match slots.get(key) {
                     None => {
@@ -2943,16 +2950,18 @@ impl LineageRegistry {
         }
     }
 
-    /// Waits until the actor now closing for `key` has finished, by which point it has stored
-    /// the session head it kept at close. A `session.head` read can then answer from that kept
-    /// head instead of opening a new actor or loading the whole session. Returns at once when no
-    /// actor for `key` is closing.
-    pub(crate) async fn wait_for_session_close(&self, key: &LineageKey) {
-        let done = match self.inner.slots.lock().unwrap().get(key) {
+    fn closing_session(&self, key: &LineageKey) -> Option<broadcast::Receiver<()>> {
+        match self.inner.slots.lock().unwrap().get(key) {
             Some(Entry::Closing { done, .. }) => Some(done.subscribe()),
             _ => None,
-        };
-        if let Some(mut done) = done {
+        }
+    }
+
+    /// Waits for the actor now closing for `key` to finish teardown, including any attempt to
+    /// discard a session left by a refused creating send. Returns at once when no actor for
+    /// `key` is closing.
+    pub async fn wait_for_session_close(&self, key: &LineageKey) {
+        if let Some(mut done) = self.closing_session(key) {
             let _ = done.recv().await;
         }
     }

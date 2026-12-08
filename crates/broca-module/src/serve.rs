@@ -1924,6 +1924,16 @@ pub trait ServeHandler: Send + Sync {
         Ok(())
     }
 
+    /// Authorize `session.send` before dispatch. A handler can settle a closing session
+    /// before the authorization and migration checks read its head.
+    async fn authorize_session_send(
+        &self,
+        session: &LineageKey,
+        principal: Option<&broca_protocol::BindPrincipal>,
+    ) -> Result<(), ServeError> {
+        self.authorize_session(session, principal).await
+    }
+
     /// Check read policy before dispatch; handlers without stored plans keep their existing rule.
     async fn authorize_session_read(
         &self,
@@ -2921,6 +2931,15 @@ impl ServeHandler for crate::LineageRegistry {
             sender.as_ref().map(Option::as_ref),
         )
         .map_err(ServeError::ScopeRefused)
+    }
+
+    async fn authorize_session_send(
+        &self,
+        session: &LineageKey,
+        principal: Option<&broca_protocol::BindPrincipal>,
+    ) -> Result<(), ServeError> {
+        self.wait_for_session_close(session).await;
+        self.authorize_session(session, principal).await
     }
 
     async fn authorize_session_owner(

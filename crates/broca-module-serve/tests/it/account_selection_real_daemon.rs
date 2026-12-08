@@ -1907,15 +1907,6 @@ impl Rig {
             "runner",
             name,
         );
-        if broca_records::session_storage::session_storage_class(
-            &self.state_root,
-            &broca_core::session_addr(&identity),
-        )
-        .unwrap()
-        .is_none()
-        {
-            return Vec::new();
-        }
         super::stored_log::stored_log_records(&self.state_root, &identity)
             .await
             .into_iter()

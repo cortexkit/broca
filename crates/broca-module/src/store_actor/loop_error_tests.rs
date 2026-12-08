@@ -62,10 +62,17 @@ struct FailingExecutor {
     /// When set, the next fresh run's admission is refused because routing couldn't be reached,
     /// before anything of the run is written.
     routing_unreachable_next: AtomicBool,
+    close_gate: Option<Notify>,
 }
 
 #[async_trait]
 impl RunExecutor for FailingExecutor {
+    async fn on_session_close(&self, _: &BindIdentity) {
+        if let Some(gate) = &self.close_gate {
+            gate.notified().await;
+        }
+    }
+
     async fn execute_on_store(
         &self,
         job: StoreRunJob,
@@ -237,6 +244,17 @@ impl Side {
     }
 
     async fn send_keyed(&self, run_id: &str, text: &str, key: SendKey) -> SendOutcome {
+        self.try_send_keyed(run_id, text, key)
+            .await
+            .expect("the session opens")
+    }
+
+    async fn try_send_keyed(
+        &self,
+        run_id: &str,
+        text: &str,
+        key: SendKey,
+    ) -> Result<SendOutcome, crate::registry::OpenError> {
         let request = self.caller.shape(run_id, &key, request(text));
         self.registry
             .route_submission_with_order(
@@ -256,7 +274,6 @@ impl Side {
                 None,
             )
             .await
-            .expect("the session opens")
     }
 
     async fn run_status(&self, run_id: &str) -> Value {
@@ -298,6 +315,7 @@ async fn a_run_whose_loop_fails_after_its_start_ends_with_the_error_and_the_sess
         fail: Notify::new(),
         temporarily_refuse_resume: AtomicBool::new(false),
         routing_unreachable_next: AtomicBool::new(false),
+        close_gate: None,
     });
     let side = Side::new(Arc::clone(&executor)).await;
     let sent = side.send("r1", "first").await;
@@ -340,6 +358,7 @@ async fn a_refused_creating_send_leaves_no_session() {
         fail: Notify::new(),
         temporarily_refuse_resume: AtomicBool::new(false),
         routing_unreachable_next: AtomicBool::new(true),
+        close_gate: None,
     });
     let side = Side::new(Arc::clone(&executor)).await;
     let sent = side.send("r1", "first").await;
@@ -370,6 +389,62 @@ async fn a_refused_creating_send_leaves_no_session() {
     );
 }
 
+#[cfg(feature = "test-clock")]
+#[tokio::test]
+async fn send_waits_for_a_refused_creating_send_to_discard_its_session() {
+    use broca_records::session_storage::{session_storage_head, StorageClass};
+    use std::task::Poll;
+
+    let executor = Arc::new(FailingExecutor {
+        script: Arc::new(StubProvider::new(vec![text_step("a1", "fresh answer")])),
+        fails_next: AtomicBool::new(false),
+        fail: Notify::new(),
+        temporarily_refuse_resume: AtomicBool::new(false),
+        routing_unreachable_next: AtomicBool::new(true),
+        close_gate: Some(Notify::new()),
+    });
+    let side = Side::new(Arc::clone(&executor)).await;
+    let refused = side.send("r1", "refuse before writing a run").await;
+    assert!(
+        matches!(refused, SendOutcome::RoutingUnavailable(_)),
+        "{refused:?}"
+    );
+    broca_test_support::wait_until("the refused send's actor is closing", || async {
+        let slot = side.registry.slot_state(&side.key);
+        (slot == Some("closing"))
+            .then_some(())
+            .ok_or_else(|| format!("slot: {slot:?}"))
+    })
+    .await;
+
+    let head = session_storage_head(
+        &side.dir,
+        StorageClass::Ordinary,
+        &broca_core::session_addr(&side.key),
+    );
+    let registry = side.registry.clone();
+    let key = side.key.clone();
+    // Windows can deny a metadata lookup while the old actor removes the address directory.
+    crate::store_open::next_head_probe_for_test(head.clone(), move || {
+        if registry.slot_state(&key) == Some("closing") {
+            Err(std::io::Error::from_raw_os_error(5))
+        } else {
+            head.try_exists()
+        }
+    });
+    let mut second = Box::pin(side.try_send_keyed("r2", "start fresh", SendKey::Minted));
+    let first_poll = futures::poll!(&mut second);
+    let waited = first_poll.is_pending();
+    executor.close_gate.as_ref().unwrap().notify_one();
+    let sent = match first_poll {
+        Poll::Ready(reply) => reply,
+        Poll::Pending => second.await,
+    };
+    assert!(matches!(sent, Ok(SendOutcome::Active { .. })), "{sent:?}");
+    assert!(waited, "the send did not wait for cleanup");
+    side.until_state("r2", "completed").await;
+}
+
 /// A send ordered to start a run when the session is idle (`idle_start`) is answered `pending`,
 /// and its run starts in the background. When routing can't be reached for that run's account,
 /// the run ends with the refusal at once: `run.status` reads a transient `routing_unavailable`
@@ -383,6 +458,7 @@ async fn an_idle_start_send_routing_cant_admit_reads_as_an_error_on_both_status_
         fail: Notify::new(),
         temporarily_refuse_resume: AtomicBool::new(false),
         routing_unreachable_next: AtomicBool::new(true),
+        close_gate: None,
     });
     let side = Side::new(Arc::clone(&executor)).await;
     let key = SendKey::SendId("refused".into());
@@ -450,6 +526,7 @@ async fn a_failed_admission_of_an_existing_auth_pause_records_an_error() {
         fail: Notify::new(),
         temporarily_refuse_resume: AtomicBool::new(false),
         routing_unreachable_next: AtomicBool::new(false),
+        close_gate: None,
     });
     let side = Side::new(executor.clone()).await;
     let key = || SendKey::SendId("synthetic-send".into());
@@ -484,6 +561,7 @@ async fn a_temporary_admission_failure_keeps_the_pause_for_a_later_resume() {
         temporarily_refuse_resume: AtomicBool::new(false),
         fail: Notify::new(),
         routing_unreachable_next: AtomicBool::new(false),
+        close_gate: None,
     });
     let side = Side::new(executor.clone()).await;
     let key = || SendKey::SendId("temporary-admission-send".into());
@@ -598,6 +676,7 @@ async fn a_refused_resume_of_a_started_run_ends_it_before_the_next_run(temporary
         temporarily_refuse_resume: AtomicBool::new(false),
         fail: Notify::new(),
         routing_unreachable_next: AtomicBool::new(false),
+        close_gate: None,
     });
     let mut side = Side::new(Arc::clone(&original)).await;
     let sent = side.send("r1", "first").await;
@@ -643,6 +722,7 @@ async fn a_refused_resume_of_a_started_run_ends_it_before_the_next_run(temporary
         temporarily_refuse_resume: AtomicBool::new(temporary),
         fail: Notify::new(),
         routing_unreachable_next: AtomicBool::new(false),
+        close_gate: None,
     });
     let mut restarted = Side::at(stopped, side.key.clone(), Arc::clone(&resumed)).await;
     // The same caller sends on: its later sends leave out the tools its first send froze into

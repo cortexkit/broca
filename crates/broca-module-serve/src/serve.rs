@@ -2737,7 +2737,11 @@ async fn authorize_route_request<H: ServeHandler>(
     method: &str,
     params: &serde_json::Value,
 ) -> Result<(), ServeError> {
-    if broca_module::reader_admission::governs(method) {
+    if method == OP_SEND {
+        handler
+            .authorize_session_send(session, bind.principal.as_ref())
+            .await
+    } else if broca_module::reader_admission::governs(method) {
         handler
             .authorize_session_read(session, &read_access(session, bind, method, params))
             .await

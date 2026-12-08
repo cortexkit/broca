@@ -54,6 +54,7 @@ struct Refusing {
     /// When set, a run this executor admits waits for it before answering its first step (on
     /// today's storage, before its end), so a later send queues behind a running run.
     hold: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    close_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
 }
 
 impl Refusing {
@@ -64,6 +65,13 @@ impl Refusing {
 
 #[async_trait]
 impl RunExecutor for Refusing {
+    async fn on_session_close(&self, _: &broca_protocol::BindIdentity) {
+        let gate = self.close_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.notified().await;
+        }
+    }
+
     async fn execute_on_store(
         &self,
         job: StoreRunJob,
@@ -208,6 +216,7 @@ impl Rig {
         let executor = Arc::new(Refusing {
             error: Mutex::new(None),
             hold: Mutex::new(None),
+            close_gate: Mutex::new(None),
         });
         let runtime = broca_module::store_open::StoreRuntime::open(
             &dir,
@@ -392,6 +401,79 @@ fn scope_stamp() -> subc_protocol::scope::ScopeStamp {
     ScopeStamp::new(core(), "head-1", 1, ScopeKind::Head)
         .with_attributes(ScopeAttributes::new())
         .with_owner_authorized(true)
+}
+
+#[cfg(feature = "test-clock")]
+#[tokio::test]
+async fn wire_send_waits_for_a_refused_creating_send_to_discard_its_session() {
+    use broca_module::store_open::next_head_probe_for_test;
+    use broca_records::session_storage::{session_storage_head, StorageClass};
+
+    let mut rig = Rig::start("send-during-discard").await;
+    let channel = rig.bind("closing").await;
+    let key = rig
+        .registry
+        .resolve_session_address(
+            &broca_protocol::BindIdentity::new("", "runner", "closing"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let release = Arc::new(tokio::sync::Notify::new());
+    *rig.executor.close_gate.lock().unwrap() = Some(release.clone());
+    *rig.executor.error.lock().unwrap() = Some(RunError::Config("refuse before RunStart".into()));
+    let refused = rig.send(channel, "turn-1", false).await;
+    assert_eq!(refused.header.ty, FrameType::Error, "{refused:?}");
+    assert!(String::from_utf8_lossy(&refused.body).contains("refuse before RunStart"));
+    *rig.executor.error.lock().unwrap() = None;
+    broca_test_support::wait_until("the refused send's actor is closing", || async {
+        let slot = rig.registry.slot_state(&key);
+        (slot == Some("closing"))
+            .then_some(())
+            .ok_or_else(|| format!("slot: {slot:?}"))
+    })
+    .await;
+
+    let head = session_storage_head(
+        &rig.dir,
+        StorageClass::Ordinary,
+        &broca_core::session_addr(&key),
+    );
+    assert!(head.is_file(), "the close hook holds up the discard");
+    let registry = rig.registry.clone();
+    // Windows can deny a metadata lookup while the old actor removes the address directory.
+    next_head_probe_for_test(head.clone(), move || {
+        if registry.slot_state(&key) == Some("closing") {
+            Err(std::io::Error::from_raw_os_error(5))
+        } else {
+            assert!(!head.try_exists()?);
+            Ok(false)
+        }
+    });
+    // Let the framed request reach the server with the close still held. The paused clock
+    // only advances once both sides are waiting, so a premature refusal arrives first.
+    tokio::time::pause();
+    let mut resend = Box::pin(rig.send(channel, "turn-2", false));
+    let early = tokio::time::timeout(Duration::from_millis(1), &mut resend).await;
+    tokio::time::resume();
+    release.notify_one();
+    let waited = early.is_err();
+    let reply = match early {
+        Ok(reply) => reply,
+        Err(_) => resend.as_mut().await,
+    };
+    drop(resend);
+    assert_eq!(
+        reply.header.ty,
+        FrameType::Response,
+        "{}",
+        String::from_utf8_lossy(&reply.body)
+    );
+    assert!(waited, "the wire reply did not wait for cleanup");
+    let body: Value = serde_json::from_slice(&reply.body).unwrap();
+    assert_eq!(body["result"]["state"], "active", "{body}");
+    assert!(rig.registry.stop_and_seal().await);
 }
 
 /// A resolution refusal and the exact body every way of sending it must be answered with.
