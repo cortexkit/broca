@@ -452,12 +452,14 @@ pub(crate) fn view_waiting(operations: &broca_session_store::fold::operations::O
 
 /// The plan a new run of a session that already ran freezes (`StoreActor::run_plan`): its
 /// manifest, the pending change it applies, whether it starts at a prefix rebuild or applies
-/// that change, and the plan notes it delivers about a change that keeps waiting.
+/// that change, the plan notes it delivers about a change that keeps waiting, and the applied
+/// plan generation to log when the request already rewrites the history prefix.
 pub(crate) type RunPlan = (
     Option<Arc<PlanManifest>>,
     Option<broca_protocol::session_change::AppliedChange>,
     bool,
     Option<broca_protocol::session_change::NotesDelivery>,
+    Option<u64>,
 );
 
 /// The pending change, when it applies at a run start on `model`: `rebuild` and `flushed` say

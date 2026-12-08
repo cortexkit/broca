@@ -353,6 +353,7 @@ struct ActiveRun {
     admitting: Option<oneshot::Sender<SendOutcome>>,
     /// Whether the run's start is in the session yet. Until it is, commands wait.
     started: bool,
+    history_reconcile: Option<u64>,
     /// The queued send the run started from, when it drained from the queue.
     submission: Option<broca_protocol::SubmissionId>,
     done: JoinHandle<StoreRunEnd>,
@@ -426,6 +427,7 @@ struct Prepared {
     plan_notes: Option<broca_protocol::session_change::NotesDelivery>,
     /// Whether the run starts at a prefix rebuild or applies a pending change.
     rebuild_point: bool,
+    history_reconcile: Option<u64>,
 }
 
 /// What a run drained from the queue starts from.
@@ -2425,6 +2427,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             cancel,
             admitting: reply,
             started: resume,
+            history_reconcile: prepared.history_reconcile,
             submission: drained.map(|drained| drained.submission),
             done,
             step,
@@ -3013,6 +3016,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         } else {
             None
         };
+        let mut history_reconcile = None;
         let notes = if let Some(pending) = pending
             .as_ref()
             .filter(|pending| pending.policy == broca_core::plan_notes::NOTES_UNTIL_REBUILD)
@@ -3026,6 +3030,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     .as_deref()
                     .is_some_and(|last| last != model_key(model))
                 || crate::plan_change::prefix_rebuilt(false, adds_compaction, last_cache, now_ms);
+            let rewrites_history =
+                !cache_lost && Box::pin(self.rewrites_first_history(latest.as_ref())).await;
+            history_reconcile = rewrites_history.then_some(pending.generation);
+            let cache_lost = cache_lost || rewrites_history;
             let mut noted_system = if cache_lost {
                 None
             } else {
@@ -3157,7 +3165,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 operations.last_cache_send.as_ref(),
                 (self.now_ms)(),
             );
-        Ok((manifest, applies, rebuild_point, delivery))
+        Ok((
+            manifest,
+            applies,
+            rebuild_point,
+            delivery,
+            history_reconcile,
+        ))
     }
 
     fn late_note_apply(&self) -> broca_core::run::NoteRouteApply {
@@ -3181,7 +3195,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         start.prepared.tools_were_omitted = tools_were_omitted;
         let first_run = self.session.operations().owner.needs_admission();
         if !first_run {
-            let (manifest, applies, rebuild_point, plan_notes) = self
+            let (manifest, applies, rebuild_point, plan_notes, history_reconcile) = self
                 .run_plan(
                     &start.request.model,
                     start.request.variant.as_deref(),
@@ -3192,6 +3206,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             start.prepared.applies_refresh = applies;
             start.prepared.rebuild_point = rebuild_point;
             start.prepared.plan_notes = plan_notes;
+            start.prepared.history_reconcile = history_reconcile;
         }
         crate::plan_episode::require_confining_scope(
             start.manifest.as_deref(),
@@ -3505,6 +3520,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 .is_some_and(|start| start.run_id == active.run_id.0);
         if started {
             active.started = true;
+            plan_prefix::report_reconcile(&self.key, active.history_reconcile.take());
             // The hints are kept only while they can still be read: a one-shot run while it is
             // the latest run, which is the only one resumed or warmed, and a one-shot send while
             // it is still queued. Anything older, retracted or ended goes now, so the sets stay
@@ -4860,6 +4876,7 @@ mod moved_here;
 mod ordered;
 mod park;
 mod pauses;
+mod plan_prefix;
 mod queued;
 pub(crate) mod recorded_warm;
 mod restart;

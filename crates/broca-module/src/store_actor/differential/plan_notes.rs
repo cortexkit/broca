@@ -87,8 +87,33 @@ async fn module_with_form(executor: LoopExecutor, form: Arc<Form>) -> (Module, A
     ));
     let _ = std::fs::remove_dir_all(&dir);
     let executor = Arc::new(executor);
+    let module = open_module(dir, executor.clone(), form).await;
+    (module, executor)
+}
+
+async fn open_module(
+    dir: std::path::PathBuf,
+    executor: Arc<LoopExecutor>,
+    form: Arc<Form>,
+) -> Module {
+    let registry = open_registry(&dir, executor, form, "leases").await;
+    let key = BindIdentity::new(dir.join("project"), "store-actor", "s1");
+    Module {
+        dir,
+        registry,
+        key,
+        caller: Default::default(),
+    }
+}
+
+async fn open_registry(
+    dir: &std::path::Path,
+    executor: Arc<LoopExecutor>,
+    form: Arc<Form>,
+    lease_dir: &str,
+) -> LineageRegistry {
     let runtime = crate::store_open::StoreRuntime::open(
-        &dir,
+        dir,
         broca_session_store::keys::DeploymentKey::new(1, &[7; 32]),
         Arc::clone(&executor) as Arc<dyn RunExecutor>,
         IDLE,
@@ -97,21 +122,14 @@ async fn module_with_form(executor: LoopExecutor, form: Arc<Form>) -> (Module, A
     .unwrap();
     let registry = LineageRegistry::new(Arc::new(
         crate::opener::DefaultOpener::new(
-            Arc::new(FileLeaseStore::new(dir.join("leases"))),
+            Arc::new(FileLeaseStore::new(dir.join(lease_dir))),
             Arc::clone(&executor) as Arc<dyn RunExecutor>,
             Arc::new(crate::store_open::StoreSlot::loaded(Arc::new(runtime))),
         )
         .with_idle_ttl(IDLE),
     ));
     registry.set_cache_declarer(form);
-    let key = BindIdentity::new(dir.join("project"), "store-actor", "s1");
-    let module = Module {
-        dir,
-        registry,
-        key,
-        caller: Default::default(),
-    };
-    (module, executor)
+    registry
 }
 
 async fn send(module: &Module, run_id: &str, first: Option<&broca_records::record::PlanManifest>) {

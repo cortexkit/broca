@@ -160,6 +160,7 @@ struct Folds {
     /// index's through-seq as the load reads them, so an open reads no record twice.
     media: media_index::Loading,
     reply_fallbacks: model_fallback::ReplyFallbacks,
+    request_history: request_history::RequestHistoryIndex,
 }
 
 impl Folds {
@@ -179,6 +180,7 @@ impl Folds {
             open_ids: OpenIds::new(hash_key),
             kept: kept::KeptRecords::loading(per_run),
             interner: Default::default(),
+            request_history: Default::default(),
         })
     }
 
@@ -200,6 +202,10 @@ impl Folds {
                 from_memory = self.open_ids.file(seq, &record, place);
             }
             apply(&mut self.conversation, &mut self.operations, seq, &record)?;
+        }
+        if seq > self.covers_through || matches!(record, Record::View(_) | Record::ViewApplied(_)) {
+            self.request_history
+                .note(seq, &record, &self.conversation, &self.operations);
         }
         // A run start drops the kept records of the run before it; the id index takes over those
         // it reads from memory.
@@ -438,6 +444,7 @@ pub struct Session<B: SessionBackend> {
     observer: Option<PositionedAppendObserver>,
     /// The open log's records kept in memory (see `kept`).
     kept: kept::KeptRecords,
+    request_history: request_history::RequestHistoryIndex,
     /// The media fold, and the media index the open log's checkpoint names (see `media_index`).
     media: media_index::MediaState,
     /// Set while reads come from memory only (see [`Session::in_memory`]).
@@ -672,6 +679,7 @@ impl<B: SessionBackend> Session<B> {
             sealed_entries: Default::default(),
             observer: None,
             kept: kept::KeptRecords::from_next(head_next_seq, true),
+            request_history: Default::default(),
             media: Default::default(),
             memory_only: Default::default(),
             memory_refused: Default::default(),
@@ -874,6 +882,7 @@ impl<B: SessionBackend> Session<B> {
             open_ids,
             window,
             mut kept,
+            request_history,
             interner,
             media,
             reply_fallbacks,
@@ -902,6 +911,7 @@ impl<B: SessionBackend> Session<B> {
             sealed_entries: Default::default(),
             observer: None,
             kept,
+            request_history,
             media: media.finish(),
             memory_only: Default::default(),
             memory_refused: Default::default(),
@@ -1068,6 +1078,12 @@ impl<B: SessionBackend> Session<B> {
                 record,
             )
             .map_err(SessionError::Fold)?;
+            self.request_history.note(
+                first + position as u64,
+                record,
+                &self.conversation,
+                &self.operations,
+            );
         }
         self.media.fold.flush(&mut media);
         self.backend
@@ -1344,6 +1360,28 @@ impl SessionHeld {
 }
 
 impl<B: SessionBackend> Session<B> {
+    /// What the latest model request used. Loading a session only remembers attempts read from
+    /// the writable tail, not older attempts already sealed into immutable segments. Sends that
+    /// only keep the provider cache warm resend the same bytes and do not replace these facts.
+    pub fn last_request_history(&self) -> Option<RequestHistory> {
+        self.request_history.previous
+    }
+
+    /// Where the current applied and accepted view records live. Check these hints against the
+    /// view versions held in `self.operations` before using the records.
+    pub fn request_view_records(&self) -> (Option<RequestView>, Option<RequestView>) {
+        (
+            self.request_history.applied(),
+            self.request_history.latest(),
+        )
+    }
+
+    /// Whether the conversation has stayed unchanged since the last view was accepted.
+    /// An unfinished tool turn cannot prove the conversation stayed unchanged.
+    pub fn request_view_still_matches_transcript(&self) -> bool {
+        self.request_history.accepted_on(&self.conversation)
+    }
+
     /// What this session holds in memory, by holder (see [`SessionHeld`]). The backend handle
     /// counts by its inline size only.
     pub fn held_bytes(&self) -> SessionHeld {
@@ -1388,6 +1426,8 @@ impl<B: SessionBackend> Session<B> {
 
 mod kept;
 mod model_fallback;
+mod request_history;
+pub use request_history::{RequestHistory, RequestView};
 mod release;
 pub use model_fallback::ReplyModelFallback;
 pub mod moves;

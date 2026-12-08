@@ -3,7 +3,17 @@ use broca_provider::{families::AnthropicMessages, wire::WireFamily};
 
 fn compacted(text: &str, tools: &[&str], id: &str) -> broca_records::record::PlanManifest {
     let mut value = plan(text, tools, None, None);
-    value["compaction_item"] = serde_json::json!({"provider":"compactor", "preset":"default"});
+    value["compaction_item"] =
+        serde_json::json!({"provider":"z-compactor", "preset":"default", "params":{}});
+    value["composition"]["compaction"] = serde_json::json!({"provider":"z-compactor"});
+    value["composition"]["providers"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"provider":"z-compactor", "tools":[]}));
+    value["composition_digest"] =
+        cortexkit_role_tool_provider::catalog::composition_digest(&value["composition"])
+            .unwrap()
+            .into();
     manifest(&value, id)
 }
 
@@ -18,6 +28,188 @@ fn note(body: &serde_json::Value) -> (usize, Vec<u8>) {
         })
         .expect("a native declaration stays a separate conversation message");
     (at, serde_json::to_vec(message).unwrap())
+}
+
+#[tokio::test]
+async fn a_first_history_edit_applies_the_pending_plan() {
+    history_edit_at_run_start(Some("r1"), false).await;
+}
+
+#[tokio::test]
+async fn a_first_history_edit_applies_the_pending_plan_after_restart() {
+    history_edit_at_run_start(Some("r1"), true).await;
+}
+
+#[tokio::test]
+async fn a_later_history_edit_keeps_the_pending_plan_waiting() {
+    history_edit_at_run_start(Some("r2"), false).await;
+}
+
+#[tokio::test]
+async fn unchanged_history_keeps_the_pending_plan_waiting() {
+    history_edit_at_run_start(None, false).await;
+}
+
+async fn history_edit_at_run_start(drop_turn: Option<&str>, restart: bool) {
+    use broca_core::compaction_v2::{
+        protocol::view::{Edit, EditOp, View},
+        received::ReceivedView,
+    };
+    use broca_session_store::record::ViewApplied;
+
+    let first = compacted("before", &["read"], "plan-1");
+    let pending = compacted("after", &["read"], "plan-2");
+    let mut exec = claude(vec![
+        confirmed(text_step("a1", "first reply")),
+        confirmed(text_step("a2", "second reply")),
+        confirmed(text_step("a3", "done")),
+    ]);
+    exec.planes.compaction = Some(Arc::new(Compactor));
+    let form = Arc::new(Form(true, false.into()));
+    let (mut module, executor) = module_with_form(exec, form.clone()).await;
+    send_limited(&module, "r1", Some(&first)).await;
+    send_limited(&module, "r2", None).await;
+    refresh(&module, 1, pending, Some(NOTE)).await;
+
+    let mut session = module.load().await;
+    let before = session.last_request_history().unwrap();
+    if let Some(turn) = drop_turn {
+        let entry = session
+            .entries(1, 4)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|entry| {
+                entry.message.role == Role::User
+                    && entry.message.content.iter().any(|block| {
+                        matches!(block, broca_protocol::ContentBlock::Text { text } if text.as_ref() == turn)
+                    })
+            })
+            .expect("the edited turn is in the request history");
+        let mid = entry.state.facts.unwrap().mid.clone();
+        let edit = Edit::new(1, EditOp::Drop { mid, part: None });
+        let view = ReceivedView::from(View::seal(1, vec![edit]));
+        let applied = Record::ViewApplied(ViewApplied {
+            step_id: 1,
+            version: view.view().version,
+            checksum: view.view().checksum.to_string(),
+            head_kept: Some(turn != "r1"),
+        });
+        session
+            .append(
+                &[
+                    broca_session_loop::compaction::view_record(None, &view, None).unwrap(),
+                    applied,
+                ],
+                true,
+            )
+            .await
+            .unwrap();
+    }
+    if restart {
+        drop(session);
+        assert_eq!(module.load().await.last_request_history(), Some(before));
+        module.registry =
+            open_registry(&module.dir, executor.clone(), form, "restart-leases").await;
+        send_limited(&module, "r3", None).await;
+    } else {
+        start_with_writer(&module, executor.clone(), session).await;
+    }
+
+    let calls = executor.provider.inner.calls();
+    assert_eq!(calls.len(), 3);
+    let previous = shown(&calls[1]);
+    let candidate = shown(&calls[2]);
+    for turn in ["r1", "r2"] {
+        assert!(
+            previous.iter().any(|(_, _, text)| text.ends_with(turn)),
+            "{previous:?}"
+        );
+        assert_eq!(
+            candidate.iter().any(|(_, _, text)| text.ends_with(turn)),
+            drop_turn != Some(turn),
+            "the view's treatment of {turn}"
+        );
+    }
+    let applied = records(&module)
+        .await
+        .into_iter()
+        .find_map(|record| match record {
+            Record::RefreshApplied(applied) => {
+                Some((applied.generation, applied.applied_by, applied.reason))
+            }
+            _ => None,
+        });
+    let should_apply = drop_turn == Some("r1");
+    assert_eq!(applied, should_apply.then(|| (1, "fold".into(), None)));
+    assert!(candidate.iter().any(|(role, turn, text)| {
+        *role == Role::System && !*turn && text == if should_apply { "after" } else { "before" }
+    }));
+    assert_eq!(
+        candidate.iter().any(|(_, _, text)| text == NOTE),
+        !should_apply
+    );
+}
+
+async fn start_with_writer(
+    module: &Module,
+    executor: Arc<LoopExecutor>,
+    session: broca_session_store::session::Session<broca_session_store::backend::LocalBackend>,
+) {
+    use crate::actor::{LineageCmd, SendKey};
+    use broca_records::session_storage::StorageClass;
+
+    let storage = StorageClass::Ordinary;
+    let cipher = session.head().cipher();
+    let runtime = module.registry.store_runtime().unwrap();
+    let mut actor = crate::store_actor::StoreActor::new(
+        module.key.clone(),
+        session,
+        executor,
+        Box::new(runtime.parts_for(storage, cipher).clone()),
+    )
+    .with_deployment_storage(
+        runtime.backend(storage),
+        runtime.deployment_shared(),
+        cipher,
+    );
+    actor.registry = Some(module.registry.handle());
+
+    let mut req = request("r3");
+    req.model = ModelHandle::new("anthropic", "claude-opus-5-5");
+    req.context_limit = Some(200_000);
+    req.principal = Some(core());
+    req.tools = None;
+    req.policy_allowed = Default::default();
+    let (reply, answer) = tokio::sync::oneshot::channel();
+    let command = LineageCmd::Send {
+        session_class: None,
+        retention: None,
+        stop_sequences_named: false,
+        conversation_key: None,
+        title: None,
+        run_id: broca_protocol::RunId("r3".into()),
+        request: Box::new(req),
+        kind: crate::RunKind::FreshOrResume,
+        key: SendKey::Minted,
+        skip_materialization: false,
+        delivery: broca_protocol::Delivery::Queue,
+        plan: Some(Box::new(SendPlan {
+            identity: "plan-1".into(),
+            manifest: None,
+            model_check: None,
+        })),
+        order: None,
+        reply,
+    };
+    assert!(!actor.handle(command).await);
+    let (outcome, _) = tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, async {
+        tokio::join!(answer, actor.run_to_end())
+    })
+    .await
+    .expect("the actor answers the send");
+    let outcome = outcome.unwrap();
+    assert!(matches!(outcome, SendOutcome::Active { .. }), "{outcome:?}");
 }
 
 #[tokio::test]
@@ -161,6 +353,11 @@ async fn preview_after_seal(read_fails: bool) {
         .unwrap()
         .expect("earlier messages leave the window");
     assert_eq!(session.conversation.window_start(), old.anchor);
+    // The last attempt is in sealed history now. A reopened writer cannot prove the previous
+    // request's prefix, so the pending change still needs to decide whether to repeat its note.
+    drop(session);
+    let mut session = module.load().await;
+    assert!(session.last_request_history().is_none());
     session.release(&[(old.anchor, vec![0])]);
     assert_eq!(session.conversation.released_ordinals(), [old.anchor]);
 
