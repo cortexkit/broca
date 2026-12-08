@@ -1,4 +1,4 @@
-//! Map upstream wire packages and API shapes to Broca's implemented renderers.
+//! Map upstream wire facts to Broca's implemented renderers.
 //!
 //! Runtime admission requires a row's routing facts, except for credential-owned client
 //! personas. The provider-id resolver is compatibility metadata for old documents that
@@ -84,6 +84,20 @@ pub fn wire_family(npm: &str, shape: Option<&str>) -> Option<WireFamilyId> {
         .iter()
         .find(|(package, api_shape, _)| *package == npm && *api_shape == shape)
         .map(|(_, _, family)| *family)
+}
+
+/// Translate the catalog's verified protocol token, which is not an SDK package name.
+pub(crate) fn catalog_wire_family(token: &str) -> Option<WireFamilyId> {
+    Some(match token {
+        "anthropic.messages" => WireFamilyId::AnthropicMessages,
+        "aws.bedrock_converse" => WireFamilyId::BedrockConverse,
+        "google.code_assist" => WireFamilyId::GoogleCodeAssist,
+        "google.generate_content" => WireFamilyId::Gemini,
+        "openai.chat_completions" => WireFamilyId::OpenAiChat,
+        "openai.chatgpt_responses" => WireFamilyId::OpenAiResponsesChatgpt,
+        "openai.responses" => WireFamilyId::OpenAiResponses,
+        _ => return None,
+    })
 }
 
 /// Compatibility metadata for legacy documents with no package field. Published packages

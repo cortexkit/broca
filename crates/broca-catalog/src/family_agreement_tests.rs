@@ -1,6 +1,6 @@
 //! Compare the independent, pinned producer facts with the renderer selection Broca runs.
 
-use super::{credential_persona_route, wire_family};
+use super::{catalog_wire_family, credential_persona_route, wire_family};
 use broca_provider::spec::WireFamilyId;
 use serde::Deserialize;
 use serde_json::Value;
@@ -27,6 +27,16 @@ const UNSERVED_TOKENS: [&str; 3] = [
     "google.interactions",
     "openai.images",
 ];
+
+#[test]
+fn catalog_wire_family_matches_pinned_token_vocabulary() {
+    for (token, family) in TOKENS {
+        assert_eq!(catalog_wire_family(token), Some(family), "{token}");
+    }
+    for token in UNSERVED_TOKENS {
+        assert_eq!(catalog_wire_family(token), None, "{token}");
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

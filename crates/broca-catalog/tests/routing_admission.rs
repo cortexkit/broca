@@ -35,6 +35,7 @@ fn resolve(
 
 #[test]
 fn facts_drive_admission_and_recorded_bytes_survive_refresh() {
+    assert!(broca_catalog::FUSIFORM_FACT_PREFIXES.contains(&"wire.family"));
     let mut response: FusiformCatalogResponse = serde_json::from_str(include_str!(
         "fixtures/routing-parity/fusiform-served-with-wire-facts.json"
     ))
@@ -42,6 +43,16 @@ fn facts_drive_admission_and_recorded_bytes_survive_refresh() {
     let withheld: FusiformCatalogResponse =
         serde_json::from_str(include_str!("fixtures/fusiform_withheld_opencode_go.json")).unwrap();
     response.models.extend(withheld.models);
+    response.models.insert(
+        "meta/muse-ember-1.1".into(),
+        serde_json::from_value(json!({
+            "existence": "present",
+            "model.kind": "chat",
+            "wire.api": {"value": "https://api.meta.ai/v1", "from": "curated"},
+            "wire.family": "openai.responses"
+        }))
+        .unwrap(),
+    );
     response
         .models
         .get_mut("deepseek/deepseek-flash")
@@ -63,6 +74,22 @@ fn facts_drive_admission_and_recorded_bytes_survive_refresh() {
     let cache = Arc::new(CatalogCache::empty());
     cache.refresh(response.clone()).unwrap();
     broca_catalog::install_global_catalog_cache(cache.clone());
+
+    let listed = cache
+        .snapshot()
+        .unwrap()
+        .catalog_route("meta", "muse-ember-1.1")
+        .expect("the curated row has a catalog route");
+    let opened = resolve("meta/muse-ember-1.1", &ResolveOptions::default(), None)
+        .unwrap_or_else(|e| panic!("the curated row opens without a credential persona: {e}"));
+    assert_eq!((opened.family_id, opened.base_url), listed);
+    assert_eq!(
+        listed,
+        (
+            WireFamilyId::OpenAiResponses,
+            "https://api.meta.ai/v1".into()
+        )
+    );
 
     let error = resolve("opencode-go/minimax-m2.7", &ResolveOptions::default(), None)
         .err()

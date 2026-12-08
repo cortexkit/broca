@@ -47,6 +47,8 @@ pub struct RoutingFacts {
     pub npm: Option<WireFact>,
     pub api: Option<WireFact>,
     pub shape: Option<WireFact>,
+    // A malformed token matters only when the row relies on wire.family to choose a protocol.
+    family: Option<Result<String, String>>,
     pub reasoning_wire_ids: Option<BTreeMap<String, String>>,
     pub reasoning_default: Option<String>,
     /// Whether the runtime accepts a request that asks it to hand a refusal to another model
@@ -75,6 +77,7 @@ impl RoutingFacts {
                 npm: read(facts, "wire.npm")?,
                 api: read(facts, "wire.api")?,
                 shape: read(facts, "wire.shape")?,
+                family: read(facts, "wire.family").transpose(),
                 reasoning_wire_ids: read(facts, "route.reasoning_wire_ids")?,
                 reasoning_default: read(facts, "route.reasoning_default")?,
                 server_side_fallback: optional_flag(facts, SERVER_SIDE_FALLBACK_FACT),
@@ -99,17 +102,27 @@ impl RoutingFacts {
             .as_ref()
             .filter(|api| !api.value.trim().is_empty())
             .ok_or("missing wire.api")?;
-        let npm = self.npm.as_ref().ok_or("missing wire.npm")?;
-        let family =
-            crate::family::wire_family(&npm.value, self.shape.as_ref().map(|s| s.value.as_str()))
-                .ok_or_else(|| {
-                format!(
-                    "unsupported wire.npm '{}' / wire.shape {:?}",
-                    npm.value,
-                    self.shape.as_ref().map(|s| &s.value)
-                )
-            })?;
+        let family = self.wire_family()?;
         Ok((family, renderer_base_url(family, &api.value)))
+    }
+
+    pub(crate) fn wire_family(&self) -> Result<WireFamilyId, String> {
+        if let Some(npm) = &self.npm {
+            let shape = self.shape.as_ref().map(|fact| fact.value.as_str());
+            return crate::family::wire_family(&npm.value, shape).ok_or_else(|| {
+                format!(
+                    "unsupported wire.npm '{}' / wire.shape {shape:?}",
+                    npm.value
+                )
+            });
+        }
+        let token = match &self.family {
+            Some(Ok(token)) => token,
+            Some(Err(error)) => return Err(error.clone()),
+            None => return Err("missing wire.npm and wire.family".into()),
+        };
+        crate::family::catalog_wire_family(token)
+            .ok_or_else(|| format!("unsupported wire.family '{token}'"))
     }
 
     pub fn tier(&self, requested: Option<&str>) -> Result<String, String> {
@@ -150,6 +163,70 @@ mod tests {
     /// per row, so a test picks its row by catalog id.
     fn named_row(vector: &str) -> crate::FusiformCatalogResponse {
         serde_json::from_value(vectors()[vector]["response"].clone()).unwrap()
+    }
+
+    fn curated_route_facts(family: &str) -> BTreeMap<String, Value> {
+        BTreeMap::from([
+            (
+                "wire.api".into(),
+                serde_json::json!({"value": "https://api.meta.ai/v1", "from": "curated"}),
+            ),
+            ("wire.family".into(), serde_json::json!(family)),
+        ])
+    }
+
+    #[test]
+    fn curated_family_routes_without_npm() {
+        let facts = RoutingFacts::decode(&curated_route_facts("openai.responses"));
+
+        assert_eq!(
+            facts.route(),
+            Ok((
+                WireFamilyId::OpenAiResponses,
+                "https://api.meta.ai/v1".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn curated_family_does_not_override_npm_and_shape() {
+        let mut row = curated_route_facts("openai.responses");
+        row.insert(
+            "wire.npm".into(),
+            serde_json::json!({"value": "@ai-sdk/openai", "from": "provider"}),
+        );
+        row.insert(
+            "wire.shape".into(),
+            serde_json::json!({"value": "completions", "from": "model"}),
+        );
+
+        for token in [serde_json::json!("openai.responses"), serde_json::json!(1)] {
+            row.insert("wire.family".into(), token);
+            assert_eq!(
+                RoutingFacts::decode(&row).route(),
+                Ok((WireFamilyId::OpenAiChat, "https://api.meta.ai/v1".into()))
+            );
+        }
+
+        row.insert("wire.family".into(), serde_json::json!("openai.responses"));
+        row.insert(
+            "wire.npm".into(),
+            serde_json::json!({"value": "@unknown/sdk", "from": "provider"}),
+        );
+        assert_eq!(
+            RoutingFacts::decode(&row).route(),
+            Err("unsupported wire.npm '@unknown/sdk' / wire.shape Some(\"completions\")".into())
+        );
+    }
+
+    #[test]
+    fn curated_family_refusal_names_unknown_token() {
+        let facts = RoutingFacts::decode(&curated_route_facts("future.protocol"));
+
+        assert_eq!(
+            facts.route(),
+            Err("unsupported wire.family 'future.protocol'".into())
+        );
     }
 
     /// The server-side fallback fact is a per-row claim, stated as a bare boolean, whose
@@ -313,7 +390,10 @@ mod tests {
             .contains("unsupported wire.npm"));
         routing.shape = None;
         routing.npm = None;
-        assert_eq!(routing.route().unwrap_err(), "missing wire.npm");
+        assert_eq!(
+            routing.route().unwrap_err(),
+            "missing wire.npm and wire.family"
+        );
     }
 
     #[test]

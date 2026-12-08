@@ -88,6 +88,7 @@ pub const FUSIFORM_FACT_PREFIXES: &[&str] = &[
     "wire.npm",
     "wire.api",
     "wire.shape",
+    "wire.family",
     "route.reasoning_wire_ids",
     "route.reasoning_default",
     "route.mode_wire_ids",
@@ -1015,12 +1016,7 @@ impl ServingCatalog {
                                 FamilyResolution::Pending { .. } => None,
                             };
                         let family = route
-                            .and_then(|route| {
-                                crate::family::wire_family(
-                                    &route.npm.as_ref()?.value,
-                                    route.shape.as_ref().map(|shape| shape.value.as_str()),
-                                )
-                            })
+                            .and_then(|route| route.wire_family().ok())
                             .or_else(|| {
                                 crate::family::credential_persona_route(&provider_id, "oauth")
                                     .map(|route| route.0)
