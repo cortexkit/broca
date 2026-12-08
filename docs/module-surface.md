@@ -178,9 +178,11 @@ protocol errors. A failed poll retains the previous memory snapshot and LKG and
 counts once toward catalog health, just as an unpaged failure does.
 
 Routing is resolved from each model row's `wire.npm`, `wire.api` and optional
-`wire.shape`; provenance (`from`) is an open string. An unstated endpoint or
-unsupported package/shape refuses a new send with the model and missing fact
-named. Native defaults are now published as curated facts, not local endpoint pins.
+`wire.shape`; provenance (`from`) is an open string. A row without `wire.npm`
+(Model Catalog's hand-kept rows) is routed by its `wire.family` token instead,
+such as `openai.responses`. An unstated endpoint, or an unsupported
+package, shape or family token, refuses a new send with the model and the
+missing fact named. Native defaults are now published as curated facts, not local endpoint pins.
 Code Assist and Meta subscription credentials permanently select their own required
 client protocol and endpoint. Go rows that Pi does not route have no published
 `wire.api`; they refuse because that fact is missing, with the model and missing fact
