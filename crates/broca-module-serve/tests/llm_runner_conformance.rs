@@ -272,13 +272,16 @@ fn message_marks_kit_session(session: &str) -> bool {
         })
 }
 
-/// A session the kit's media_refs_* and media_descriptors_* cases open: `cf-media-<counter>`.
+/// Both media session families need the Messages stream to preserve scripted block boundaries.
 fn media_fixture_session(session: &str) -> bool {
-    session.strip_prefix("cf-media-").is_some_and(|counter| {
-        counter
-            .parse::<u64>()
-            .is_ok_and(|number| number > 0 && number.to_string() == counter)
-    })
+    ["cf-media-", "cf-descriptor-largest-first-"]
+        .into_iter()
+        .filter_map(|prefix| session.strip_prefix(prefix))
+        .any(|counter| {
+            counter
+                .parse::<u64>()
+                .is_ok_and(|number| number > 0 && number.to_string() == counter)
+        })
 }
 
 fn message_marks_route_stamp(session: &str, stamp: &RouteStamp) -> RouteStamp {
@@ -337,6 +340,8 @@ mod tool_routes;
 
 #[path = "llm_runner_conformance/boundary_cancel.rs"]
 mod boundary_cancel;
+#[path = "llm_runner_conformance/descriptors.rs"]
+mod descriptors;
 #[path = "llm_runner_conformance/evidence.rs"]
 mod evidence;
 #[path = "llm_runner_conformance/fork_answer.rs"]
