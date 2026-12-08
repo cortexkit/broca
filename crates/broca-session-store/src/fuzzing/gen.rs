@@ -1090,6 +1090,7 @@ mod records {
         composition_digest,
         absent_items,
         reason,
+        at_step,
     });
     crate::fuzzing::gen::fields!(CompactionEnrolled {
         through_ordinal,

@@ -863,6 +863,14 @@ impl<B: SessionBackend> RunAppends<'_, B> {
 }
 
 impl<B: SessionBackend> broca_session_loop::Writer for RunAppends<'_, B> {
+    async fn mid_run_applies(
+        &self,
+        run_id: &str,
+        through_step: u64,
+    ) -> Result<Vec<broca_session_loop::writer::StepPlanApply>, SessionError> {
+        self.session.mid_run_applies(run_id, through_step).await
+    }
+
     async fn run_has_attempt(&self, run_id: &str) -> Result<bool, SessionError> {
         broca_session_loop::writer::Writer::run_has_attempt(&*self.session, run_id).await
     }

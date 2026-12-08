@@ -203,6 +203,7 @@ fn records_name_their_ids() {
         composition_digest: None,
         absent_items: Vec::new(),
         reason: None,
+        at_step: None,
     });
     assert_eq!(
         ids(&applied),

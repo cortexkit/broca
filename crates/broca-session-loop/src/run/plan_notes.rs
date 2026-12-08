@@ -92,6 +92,7 @@ pub(crate) fn refresh_applied(
         composition_digest: applied.composition_digest.clone(),
         absent_items: applied.absent_items.clone(),
         reason: applied.reason.clone(),
+        at_step: None,
     }
 }
 

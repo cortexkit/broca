@@ -353,6 +353,14 @@ fn written_under(operations: &Operations) -> Option<ViewRef> {
 }
 
 impl<W: Writer> Writer for Placed<'_, W> {
+    async fn mid_run_applies(
+        &self,
+        run_id: &str,
+        through_step: u64,
+    ) -> Result<Vec<crate::writer::StepPlanApply>, SessionError> {
+        self.inner.mid_run_applies(run_id, through_step).await
+    }
+
     async fn run_has_attempt(&self, run_id: &str) -> Result<bool, SessionError> {
         crate::writer::Writer::run_has_attempt(&*self.inner, run_id).await
     }

@@ -81,7 +81,7 @@ fn broca_describe_names_its_agent_owned_wal_store() {
             r#""stores":[{"name":"broca/session-wals","sync_class":"agent"}],"#,
             r#""external":false,"archive":true,"#,
             r#""formats":{"writes":{"broca-session":"broca/record-fields-v3"},"#,
-            r#""reads":["broca/record-fields-v1","broca/record-fields-v2","broca/record-fields-v3","broca/record-fields-v4"]}}"#
+            r#""reads":["broca/record-fields-v1","broca/record-fields-v2","broca/record-fields-v3","broca/record-fields-v4","broca/record-fields-v5"]}}"#
         )
     );
 }

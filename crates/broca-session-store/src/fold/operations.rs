@@ -1271,9 +1271,8 @@ impl Plan {
         self.last_model = transitions.last_model;
     }
 
-    /// Folds one ledger record's effect on the session's plan changes. A run start that applied
-    /// the pending change is followed in its batch by a `RefreshApplied` naming it, which
-    /// applies it after the start's own transitions.
+    /// Folds one ledger record's effect on the session's plan changes. A run-start apply follows
+    /// its input in the start batch; a mid-run apply changes the manifest at a step boundary.
     fn apply(plan: &mut Option<Plan>, record: &Record) {
         let changes_plan = match record {
             Record::Event(event) => event.name == FIRST_PROTOCOL_VIEW_APPLIED,
@@ -1330,7 +1329,11 @@ impl Plan {
                         "append"
                     },
                 };
-                if change.applied(applying).is_some() {
+                if let Some(pending) = change.applied(applying) {
+                    // A run-start apply already froze its current manifest in RunStart.
+                    if applied.at_step.is_some() {
+                        change.current = Some(pending.manifest);
+                    }
                     // Applied in full: the notes about it stop rendering.
                     state.pending_since_ms = None;
                     state.pending_note = None;

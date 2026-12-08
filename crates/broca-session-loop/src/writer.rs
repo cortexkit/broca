@@ -176,6 +176,15 @@ pub trait Writer {
         Err(SessionError::NotInMemory)
     }
 
+    /// The plan changes applied within a run, in order, and the inputs each one froze.
+    async fn mid_run_applies(
+        &self,
+        _run_id: &str,
+        _through_step: u64,
+    ) -> Result<Vec<StepPlanApply>, SessionError> {
+        Ok(Vec::new())
+    }
+
     /// The exact attempt a historical request is rebuilt from, even if its run start is sealed.
     fn replay_attempt(&self) -> Option<&broca_session_store::record::Attempt> {
         None
@@ -352,6 +361,62 @@ pub trait Writer {
 }
 
 impl<B: SessionBackend> Writer for Session<B> {
+    async fn mid_run_applies(
+        &self,
+        run_id: &str,
+        through_step: u64,
+    ) -> Result<Vec<StepPlanApply>, SessionError> {
+        let ledger = self
+            .ledger_tail_until(
+                |record| matches!(record, Record::RunStart(start) if start.run_id == run_id),
+            )
+            .await?;
+        let Some((first, Record::RunStart(start))) = ledger.last() else {
+            return Err(SessionError::Missing);
+        };
+        if start.run_id != run_id {
+            return Err(SessionError::Missing);
+        }
+        let applies = step_applies(ledger.iter().rev(), run_id, through_step)?;
+        let Some(last) = applies.iter().map(|apply| apply.seq).max() else {
+            return Ok(Vec::new());
+        };
+        // Only a mid-run apply needs transcript evidence, and only the entries placed within
+        // this run before its last apply can be a boundary. The message bodies are not used.
+        let entries = self.records_between_released(*first, last).await?;
+        let mut plans = Vec::with_capacity(applies.len());
+        for ApplyAt {
+            seq,
+            step,
+            generation,
+        } in applies
+        {
+            let accepted = self
+                .find_id(IdKind::RefreshGeneration, &generation.to_string())
+                .await?;
+            let manifest = accepted
+                .iter()
+                .rev()
+                .find_map(|(at, record)| match record {
+                    Record::SessionRefresh(refresh)
+                        if *at < seq && refresh.generation == generation =>
+                    {
+                        Some(
+                            broca_session_store::fold::operations::ManifestRef::of_refresh(refresh),
+                        )
+                    }
+                    _ => None,
+                })
+                .ok_or(SessionError::Missing)?;
+            plans.push(StepPlanApply {
+                step,
+                manifest,
+                boundary: step_boundary(&entries, seq)?,
+            });
+        }
+        Ok(plans)
+    }
+
     async fn apply_may_erase_notes(&self, generation: u64) -> Result<bool, SessionError> {
         let (seq, _) = self.find_id(IdKind::AppliedGeneration, &generation.to_string()).await?
             .into_iter().find(|(_, record)| matches!(record, Record::RefreshApplied(apply) if apply.generation == generation))
@@ -703,6 +768,76 @@ pub fn ends_run(records: &[Record]) -> bool {
 pub struct SigningConfig {
     pub start: Box<broca_session_store::record::RunStart>,
     pub refrozen: Option<broca_session_store::record::ConfigRefrozen>,
+}
+
+pub struct StepPlanApply {
+    pub(crate) step: u64,
+    pub(crate) manifest: broca_session_store::fold::operations::ManifestRef,
+    pub(crate) boundary: StepBoundary,
+}
+
+/// A reasoning cutoff through the last entry placed before a step began.
+#[derive(Debug, Clone)]
+pub(crate) struct StepBoundary {
+    pub(crate) ordinal: u64,
+    pub(crate) mid: String,
+}
+
+struct ApplyAt {
+    seq: u64,
+    step: u64,
+    generation: u64,
+}
+
+fn step_applies<'a>(
+    records: impl Iterator<Item = &'a (u64, Record)>,
+    run_id: &str,
+    through_step: u64,
+) -> Result<Vec<ApplyAt>, SessionError> {
+    let mut applies = Vec::new();
+    let mut steps = std::collections::BTreeMap::new();
+    for (seq, record) in records {
+        match record {
+            Record::RunStart(start) if start.run_id != run_id => break,
+            Record::StepStart(start) if start.run_id == run_id => {
+                // Account-limit replay may write another start for the same step. The first
+                // start places its input and is the boundary that applied the change.
+                steps.entry(start.step_id).or_insert(*seq);
+            }
+            Record::RefreshApplied(apply) => {
+                if let Some(step) = apply.at_step.filter(|step| *step <= through_step) {
+                    applies.push((step, apply.generation));
+                }
+            }
+            _ => {}
+        }
+    }
+    applies
+        .into_iter()
+        .map(|(step, generation)| {
+            let seq = steps.get(&step).copied().ok_or(SessionError::Missing)?;
+            Ok(ApplyAt {
+                seq,
+                step,
+                generation,
+            })
+        })
+        .collect()
+}
+
+fn step_boundary(records: &[(u64, Record)], step_seq: u64) -> Result<StepBoundary, SessionError> {
+    let before = records.partition_point(|(seq, _)| *seq < step_seq);
+    records[..before]
+        .iter()
+        .rev()
+        .find_map(|(_, record)| match record {
+            Record::EntryFacts(facts) => Some(StepBoundary {
+                ordinal: facts.ordinal,
+                mid: facts.mid.clone(),
+            }),
+            _ => None,
+        })
+        .ok_or(SessionError::Missing)
 }
 
 /// A recorded model attempt, excluding reservations for cache warming.

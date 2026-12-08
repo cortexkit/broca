@@ -1309,12 +1309,12 @@ message! {
 }
 
 message! {
-    /// The run whose start shares this record's batch applied the pending refresh `generation`:
+    /// The run applied the pending refresh `generation`:
     /// `applied_by` is `fold` when a prefix rebuild applied it and `append` when the run applied
     /// it with the prefix intact. It carries the facts the session's baseline reports for the
     /// applied change, decided with it: the whole manifest's digest, its composition digest when
-    /// it has one, and the plan items its fetch left absent. Written after the run's input
-    /// records, so the run's start is still followed directly by its input.
+    /// it has one, and the plan items its fetch left absent. At run start, it follows the run's
+    /// input records in the same batch. Mid-run, it shares the batch of the affected step's start.
     #[derive(Debug, Clone, PartialEq, Serialize)]
     pub struct RefreshApplied {
         1 req generation: u64,
@@ -1329,6 +1329,9 @@ message! {
         /// has no system-role turn a note could use. Absent otherwise. A reader without it would
         /// report the apply as an ordinary one, so it is must-understand.
         6 opt [must] reason: String,
+        /// The first step whose request renders this plan; absent for a run-start apply.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        7 opt [must] at_step: u64,
     }
 }
 

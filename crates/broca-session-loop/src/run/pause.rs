@@ -44,7 +44,7 @@ pub(super) async fn sign_in_at_start<W: Writer, P: Provider, T: ToolPlane>(
         Some(crate::account_move::AtWall::Moved(moved)) => {
             crate::account_move::record_move(writer, seams, admission, &moved).await?;
             seams.provider.close_run_transport();
-            let admission = frozen_admission(run_state(writer), parts)?;
+            let admission = resumed_admission(run_state(writer), parts, &admission.mid_run.replay)?;
             let moved_seams = seams.moved_to(&moved.provider, moved.selection.clone());
             let mut transport = crate::transport::Guard::bind(&moved.provider, &seams.bind);
             let moved_compaction = if compaction.is_none() {

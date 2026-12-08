@@ -113,6 +113,7 @@ pub fn admission<P: Provider>(
         plan_notes: control.plan_notes.clone(),
         rebuild_point: control.rebuild_point,
         head_turn: req.head_turn,
+        mid_run: Default::default(),
     })
 }
 

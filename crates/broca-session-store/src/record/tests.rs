@@ -340,6 +340,7 @@ fn one_of_each() -> Vec<Record> {
             composition_digest: Some("c".into()),
             absent_items: vec![serde_json::json!({"provider": "p", "kind": "tool"})],
             reason: Some("no_note_form".into()),
+            at_step: None,
         }),
         Record::StructuredResult(StructuredResult {
             run_id: "run-1".into(),
@@ -571,8 +572,21 @@ fn a_system_note_and_an_apply_reason_are_must_understand() {
                 composition_digest: None,
                 absent_items: vec![],
                 reason: Some("no_note_form".into()),
+                at_step: None,
             }),
             6,
+        ),
+        (
+            Record::RefreshApplied(RefreshApplied {
+                generation: 2,
+                applied_by: "fold".into(),
+                manifest_digest: "m".into(),
+                composition_digest: None,
+                absent_items: vec![],
+                reason: None,
+                at_step: Some(2),
+            }),
+            7,
         ),
     ] {
         let body = record.encode_body();

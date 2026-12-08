@@ -890,6 +890,7 @@ fn enrollment_refresh_and_billing_hand_nothing_over() {
             composition_digest: None,
             absent_items: Vec::new(),
             reason: None,
+            at_step: None,
         }),
         Record::CompactionEnrolled(CompactionEnrolled {
             through_ordinal: 3,

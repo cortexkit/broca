@@ -86,9 +86,11 @@ mod dispatch_records;
 use dispatch_records::{terminal, terminal_with_reason};
 mod client_fallback;
 mod live_step;
+mod mid_run;
 mod model_step;
 pub(crate) use dispatch::Known;
 use dispatch::{dispatch_all, entry_guard, known_calls, tool_open_guard, DispatchPlan, Dispatched};
+use mid_run::{frozen_admission, resumed_admission};
 use model_step::{incomplete_stream, model_step};
 mod pause;
 mod refused;
@@ -238,6 +240,7 @@ pub struct Admission {
     /// at a usage wall or sign-in loss tells routing. Not frozen: a run read back from its
     /// start reads false.
     pub head_turn: bool,
+    pub(crate) mid_run: mid_run::State,
 }
 
 /// The seams a run calls. None of them is owned by the run.
@@ -703,14 +706,20 @@ where
         .run
         .as_ref()
         .is_some_and(|run| run.finished.is_none());
-    let finished = resume_run(writer, parts, seams).await?;
+    let replay = match writer.operations().run.as_ref() {
+        Some(run) if run.finished.is_none() => {
+            mid_run::read(writer, parts, &run.run_id, run.completed_steps + 1).await?
+        }
+        _ => Default::default(),
+    };
+    let finished = resume_run(writer, parts, seams, &replay).await?;
     // A resume that wrote the run's end is followed by a notice of the session's changes.
     if unfinished && finished.paused.is_none() {
         if let Some(Ok(admission)) = writer
             .operations()
             .run
             .as_ref()
-            .map(|run| frozen_admission(run, parts))
+            .map(|run| resumed_admission(run, parts, &replay))
         {
             tell_run_end(writer, parts, &admission, seams, None).await;
         }
@@ -724,6 +733,7 @@ async fn resume_run<W, P, T>(
     writer: &mut W,
     parts: &dyn Parts,
     seams: &Seams<'_, P, T>,
+    replay: &mid_run::Replay,
 ) -> Result<Finished, LoopError>
 where
     W: Writer,
@@ -736,7 +746,7 @@ where
         .run
         .as_ref()
         .ok_or(LoopError::Unsupported("a session with no run to resume"))?;
-    let admission = frozen_admission(run, parts)?;
+    let admission = resumed_admission(run, parts, replay)?;
     refuse_unbuilt(&admission)?;
     if let Some(reason) = run.finished {
         return Ok(finished(writer, reason));
@@ -1071,7 +1081,7 @@ where
     }
     // The run continues under what this resume refroze.
     let admission = match writer.operations().run.as_ref() {
-        Some(run) if barrier => frozen_admission(run, parts)?,
+        Some(run) if barrier => resumed_admission(run, parts, replay)?,
         _ => admission,
     };
     if cancelling_held {
@@ -1420,41 +1430,6 @@ fn manifest_system(
     }
 }
 
-/// A run's admission as its start record froze it, read back from the fold and the setup
-/// store. Its input is already in the conversation, so it is left empty.
-fn frozen_admission(
-    run: &broca_session_store::fold::operations::Run,
-    parts: &dyn Parts,
-) -> Result<Admission, LoopError> {
-    let start = run.start.as_ref().ok_or(LoopError::Unsupported(
-        "a run whose start isn't in the fold",
-    ))?;
-    // An unfinished run on the current compaction contract renders exactly as it started, so it
-    // resumes only under the plan version it froze.
-    if let (Some(version), None) = (start.compaction_plan_version, run.finished) {
-        broca_core::compaction_v2::conditions::check_plan_version(version)
-            .map_err(LoopError::Parts)?;
-    }
-    let mut admission = admission_of_start(start, parts)?;
-    // A resume that refroze the run's render config (before any provider call) or its account
-    // (onto the one routing gave it) renders and bills under what it refroze.
-    if let Some(refrozen) = &run.refrozen_render {
-        // Read from the run's own record, not a setup part, so it is the run's alone.
-        admission.render_config = Arc::new(refrozen["render_config"].clone());
-        admission.renderer_version = decode::<u32>(Some(refrozen["renderer_version"].clone()))?
-            .unwrap_or(admission.renderer_version);
-    }
-    if let Some(selection) = &run.refrozen_auth {
-        admission.auth_selection = decode(Some(selection.clone()))?;
-    }
-    // A run whose strict schema was downgraded renders downgraded from then on; its provider is
-    // rebuilt from the downgraded config.
-    if run.structured_downgraded {
-        downgrade_render_config(&mut admission.render_config);
-    }
-    Ok(admission)
-}
-
 /// Downgrades a run's strict schema in its render config
 /// (`FrozenStructuredOutput::downgrade_render_config`). The config may be shared, so `make_mut`
 /// gives the run a value of its own first: a copy while another holder keeps the shared one,
@@ -1580,6 +1555,7 @@ pub fn admission_of_start(
         plan_notes: None,
         rebuild_point: false,
         head_turn: false,
+        mid_run: Default::default(),
     })
 }
 
@@ -1841,7 +1817,7 @@ where
         let run = run_state(writer);
         let structured_downgraded = run.structured_downgraded;
         // The run goes on under what the move refroze, as a resume reads it back.
-        let mut admission = frozen_admission(run, parts)?;
+        let mut admission = resumed_admission(run, parts, &admission.mid_run.replay)?;
         admission.head_turn = head_turn;
         let crate::account_move::Moving { moved, reentry } = next;
         // A strict schema the run already downgraded stays downgraded on the new provider, which
@@ -1948,7 +1924,14 @@ where
     // tools set. A run adds no episode once its input is placed, so these hold until a seal
     // inside the run moves runs out of the window, which replaces them (see below). Each request
     // shares the list.
-    let mut episodes = match render_history(writer, parts, tool_sets).await {
+    let mut episodes = match render_history(
+        writer,
+        parts,
+        tool_sets,
+        admission.mid_run.signed_floor.as_ref(),
+    )
+    .await
+    {
         Ok(history) => Arc::new(history),
         Err(error) => return signed_floor::finish_error(writer, seams, admission, error).await,
     };
@@ -2533,7 +2516,14 @@ where
                     // bounded list rather than every run the history held when this run started.
                     // Every renderer gives the same bytes for both lists
                     // (`openai_responses_chatgpt::reduce_episodes`).
-                    episodes = match render_history(writer, parts, tool_sets).await {
+                    episodes = match render_history(
+                        writer,
+                        parts,
+                        tool_sets,
+                        admission.mid_run.signed_floor.as_ref(),
+                    )
+                    .await
+                    {
                         Ok(history) => Arc::new(history),
                         Err(error) => {
                             return signed_floor::finish_error(writer, seams, admission, error)
@@ -3676,8 +3666,9 @@ async fn render_history<W: Writer>(
     writer: &W,
     parts: &dyn Parts,
     floors: &mut ToolSetCache,
+    mid_run: Option<&crate::writer::StepBoundary>,
 ) -> Result<RenderHistory, LoopError> {
-    Box::pin(signed_floor::render_history(writer, parts, floors)).await
+    Box::pin(signed_floor::render_history(writer, parts, floors, mid_run)).await
 }
 
 pub(crate) mod signed_floor;
@@ -4091,6 +4082,8 @@ where
                 .collect()
         })
         .unwrap_or_default();
+    let mut removed = removed_tools(writer.operations());
+    removed.extend(admission.mid_run.removed_tools.iter().cloned());
     let Some(plans) = plan_calls(
         &mut calls,
         known,
@@ -4099,7 +4092,7 @@ where
         seams.approval,
         hooks,
         step_id,
-        &removed_tools(writer.operations()),
+        &removed,
         &answered_first,
     )
     .await?

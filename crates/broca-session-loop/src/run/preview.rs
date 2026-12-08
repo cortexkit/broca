@@ -151,6 +151,9 @@ async fn base_request<W: Writer>(
         .as_ref()
         .ok_or(LoopError::Unsupported("a session with no run"))?;
     let mut admission = frozen_admission(run, parts)?;
+    mid_run::read(writer, parts, &run.run_id, step_id)
+        .await?
+        .overlay(&mut admission, step_id);
     if let Some(Some((model, config))) = prospective_run {
         admission.model = model.clone();
         admission.render_config = Arc::new(config.clone());
@@ -183,7 +186,15 @@ async fn base_request<W: Writer>(
                 .await?;
         Arc::new(history)
     } else {
-        Arc::new(render_history(writer, parts, &mut ToolSetCache::default()).await?)
+        Arc::new(
+            render_history(
+                writer,
+                parts,
+                &mut ToolSetCache::default(),
+                admission.mid_run.signed_floor.as_ref(),
+            )
+            .await?,
+        )
     };
     let run_rules = run_tag_rules(writer, &episodes, &mut TagRulesCache::default()).await?;
     let tools = Arc::clone(&admission.tools);

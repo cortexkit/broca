@@ -120,6 +120,11 @@ pub enum Request {
         run_id: String,
         reply: Reply<Option<RunStart>>,
     },
+    MidRunApplies {
+        run_id: String,
+        through_step: u64,
+        reply: Reply<Vec<crate::writer::StepPlanApply>>,
+    },
     ToolIntent {
         call_key: String,
         reply: Reply<Option<broca_session_store::record::ToolIntent>>,
@@ -354,6 +359,19 @@ impl ActorWriter {
 }
 
 impl Writer for ActorWriter {
+    async fn mid_run_applies(
+        &self,
+        run_id: &str,
+        through_step: u64,
+    ) -> Result<Vec<crate::writer::StepPlanApply>, SessionError> {
+        self.ask(|reply| Request::MidRunApplies {
+            run_id: run_id.into(),
+            through_step,
+            reply,
+        })
+        .await
+    }
+
     async fn cut_records(&self) -> Result<Vec<Record>, SessionError> {
         self.ask(|reply| Request::CutRecords { reply }).await
     }
@@ -725,6 +743,13 @@ impl RunLink {
             Request::ApplyMayEraseNotes { generation, reply } => {
                 let _ = reply
                     .send(crate::writer::Writer::apply_may_erase_notes(session, generation).await);
+            }
+            Request::MidRunApplies {
+                run_id,
+                through_step,
+                reply,
+            } => {
+                let _ = reply.send(session.mid_run_applies(&run_id, through_step).await);
             }
             Request::RunHasAttempt { run_id, reply } => {
                 let _ = reply.send(crate::writer::Writer::run_has_attempt(session, &run_id).await);

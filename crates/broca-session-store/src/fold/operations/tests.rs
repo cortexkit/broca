@@ -953,6 +953,7 @@ fn plan_notes_last_until_the_change_applies_and_survive_a_checkpoint() {
             composition_digest: None,
             absent_items: Vec::new(),
             reason: None,
+            at_step: None,
         }),
     ])
     .unwrap();
@@ -960,6 +961,50 @@ fn plan_notes_last_until_the_change_applies_and_survive_a_checkpoint() {
     assert!(plan.notes.is_empty(), "the apply ends the notes");
     assert_eq!(plan.pending_since_ms, None);
     assert_eq!(plan.pending_note, None);
+}
+
+#[test]
+fn a_mid_run_apply_makes_its_manifest_current_and_clears_the_pending_change() {
+    let mut second = step_start();
+    let Record::StepStart(step) = &mut second else {
+        unreachable!()
+    };
+    step.step_id = 2;
+    let operations = fold(&[
+        start(),
+        step_start(),
+        step_end(0, false),
+        refresh(2, "replacement", None),
+        Record::PlanNotes(crate::record::PlanNotes {
+            blocks: None,
+            generation: 2,
+            anchor: 1,
+            notes: Vec::new(),
+            refused_tools: vec!["read".into()],
+            model_key: "p:m".into(),
+        }),
+        second,
+        Record::RefreshApplied(crate::record::RefreshApplied {
+            generation: 2,
+            applied_by: "fold".into(),
+            manifest_digest: "replacement".into(),
+            composition_digest: None,
+            absent_items: Vec::new(),
+            reason: None,
+            at_step: Some(2),
+        }),
+    ])
+    .unwrap();
+    let plan = operations.plan.unwrap();
+    assert_eq!(plan.applied_generation, 2);
+    assert_eq!(
+        plan.current
+            .as_ref()
+            .and_then(|current| current.plan_identity()),
+        Some("replacement")
+    );
+    assert_eq!(plan.effective.unwrap().generation, 2);
+    assert!(plan.pending.is_none() && plan.notes.is_empty());
 }
 
 #[test]

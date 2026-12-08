@@ -67,7 +67,8 @@ pub async fn rebuild<W: Writer>(
     .map_err(|error| error.to_string())
 }
 
-/// Rebuild an attempt in the open log without scanning older, sealed segments.
+/// Rebuild an attempt using the provided records and checkpoint. A plan application can name
+/// a step boundary or acceptance still held in the run's sealed history.
 #[allow(clippy::too_many_arguments)]
 pub async fn rebuild_at<W: Writer>(
     writer: &W,
@@ -341,6 +342,16 @@ struct Before<'a, W> {
 }
 
 impl<W: Writer> Writer for Before<'_, W> {
+    async fn mid_run_applies(
+        &self,
+        run_id: &str,
+        through_step: u64,
+    ) -> Result<Vec<crate::writer::StepPlanApply>, SessionError> {
+        self.writer
+            .mid_run_applies(run_id, through_step.min(self.attempt.step_id))
+            .await
+    }
+
     async fn cut_ordinal(&self, mid: &str) -> Result<Option<u64>, SessionError> {
         if let Some(ordinal) = self
             .records

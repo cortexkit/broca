@@ -7,7 +7,8 @@ use crate::head::Head;
 use crate::record::{self, PartKind, Record};
 use broca_records::floor::{
     KNOWN_FEATURES, RECORD_FIELDS_FEATURE_V1 as V1, RECORD_FIELDS_FEATURE_V2 as V2,
-    RECORD_FIELDS_FEATURE_V3 as V3, RECORD_FIELDS_FEATURE_V4 as V4, TOOL_ROUTES_FEATURE,
+    RECORD_FIELDS_FEATURE_V3 as V3, RECORD_FIELDS_FEATURE_V4 as V4, RECORD_FIELDS_FEATURE_V5 as V5,
+    TOOL_ROUTES_FEATURE, WRITTEN_RECORD_FIELDS_FEATURES,
 };
 use std::any::TypeId;
 use std::collections::BTreeSet;
@@ -58,7 +59,7 @@ const MESSAGES: &[MessageCoverage] = &[
         (13, "kept_notice", V1),
     ]),
     message::<record::SessionRefresh>(&[(9, "system_note", V1)]),
-    message::<record::RefreshApplied>(&[(6, "reason", V1)]),
+    message::<record::RefreshApplied>(&[(6, "reason", V1), (7, "at_step", V5)]),
     message::<record::PlanNote>(&[(4, "tool", V1), (5, "tool_dispatch", V1)]),
     message::<record::PlanNotes>(&[(6, "blocks", V1)]),
     message::<record::Moved>(&[(3, "source_lineage", V1)]),
@@ -213,6 +214,12 @@ fn check_floor(floor: &str) {
         KNOWN_FEATURES.contains(&floor),
         "codec coverage names an unknown floor: {floor}",
     );
+}
+
+#[test]
+fn mid_run_refresh_floor_is_reader_only() {
+    check_floor(V5);
+    assert!(!WRITTEN_RECORD_FIELDS_FEATURES.contains(&V5));
 }
 
 #[test]

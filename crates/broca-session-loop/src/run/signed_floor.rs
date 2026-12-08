@@ -1,5 +1,5 @@
-//! One cutoff per run, from its own recorded attempt after sending, otherwise from the
-//! durable boundaries since the last request by the current Anthropic renderer.
+//! The cutoff for a run's signed reasoning, from its recorded attempts and the durable
+//! boundaries that change which reasoning can be sent again.
 use super::*;
 use crate::parts::PartReadError;
 
@@ -93,7 +93,31 @@ pub async fn signed_floor<W: Writer>(
     parts: &dyn Parts,
     floors: &mut ToolSetCache,
 ) -> Result<Option<u64>, LoopError> {
-    match render_history(writer, parts, floors).await {
+    let mid_run = if floors.current.is_none() {
+        if let Some(run) = &writer.operations().run {
+            let step = run.completed_steps + 1;
+            let replay = mid_run::read(writer, parts, &run.run_id, step).await?;
+            if replay.is_empty() {
+                None
+            } else {
+                resumed_admission(run, parts, &replay)?.mid_run.signed_floor
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    report_floor(writer, parts, floors, mid_run.as_ref()).await
+}
+
+pub(super) async fn report_floor<W: Writer>(
+    writer: &W,
+    parts: &dyn Parts,
+    floors: &mut ToolSetCache,
+    mid_run: Option<&crate::writer::StepBoundary>,
+) -> Result<Option<u64>, LoopError> {
+    match render_history(writer, parts, floors, mid_run).await {
         Err(LoopError::Unsupported(UNVERIFIABLE))
             if writer
                 .operations()
@@ -111,6 +135,7 @@ pub(super) async fn render_history<W: Writer>(
     writer: &W,
     parts: &dyn Parts,
     floors: &mut ToolSetCache,
+    mid_run: Option<&crate::writer::StepBoundary>,
 ) -> Result<RenderHistory, LoopError> {
     let current = writer.operations().run.as_ref();
     let from = current.and_then(|run| run.start.as_ref());
@@ -198,6 +223,21 @@ pub(super) async fn render_history<W: Writer>(
             .await?
         };
         floors.current = Some(cut);
+    }
+    if let Some(boundary) = mid_run.filter(|boundary| {
+        floors
+            .current
+            .as_ref()
+            .and_then(|cut| cut.ordinal)
+            .unwrap_or(0)
+            < boundary.ordinal
+    }) {
+        // A step can apply a plan after the last recorded attempt. That attempt's cutoff
+        // predates the apply and can still include signed thinking from this same tool loop.
+        floors.current = Some(Cut {
+            ordinal: Some(boundary.ordinal),
+            through: Some(boundary.mid.clone()),
+        });
     }
     history.signed_floor = floors.current.as_ref().and_then(|cut| cut.ordinal);
     Ok(history)
@@ -421,7 +461,22 @@ async fn derive<W: Writer>(
         &fetched
     };
     let mut owner = &anchor.start;
-    let mut prior_system = system_digest(owner);
+    // The last attempt can belong to a run that changed plan after its start. Compare the next
+    // run with the surface that attempt actually sent, not just the surface it started with.
+    let anchor_apply = if mid_run::has_applied_change(writer) {
+        writer
+            .mid_run_applies(&attempt.run_id, attempt.step_id)
+            .await
+            .map_err(FloorEvidence::session)?
+            .pop()
+    } else {
+        None
+    };
+    let mut owner_parts = anchor_apply
+        .as_ref()
+        .map(|apply| apply.manifest.parts.as_slice());
+    let mut owner_system = system_digest(owner_parts.unwrap_or(&owner.setup));
+    let mut prior_system = owner_system;
     let mut before = anchor.config(parts).map_err(|_| FloorEvidence::Damage)?;
     if !drops_reasoning(&before) {
         return Ok(start);
@@ -438,7 +493,8 @@ async fn derive<W: Writer>(
         Err(FloorEvidence::Damage) if reverted.is_some() => reverted.unwrap_or(0),
         Err(error) => return Err(error),
     };
-    let mut digest = tools_of_start(parts, owner, &before).map_err(|_| FloorEvidence::Damage)?;
+    let mut digest = tools_of_parts(parts, owner_parts.unwrap_or(&owner.setup), &before)
+        .map_err(|_| FloorEvidence::Damage)?;
     for record in later {
         match record {
             Record::RunStart(next) => {
@@ -452,7 +508,9 @@ async fn derive<W: Writer>(
                 }
                 let next_digest =
                     tools_of_start(parts, next, &config).map_err(|_| FloorEvidence::Damage)?;
+                let next_system = system_digest(&next.setup);
                 let changes_route = digest != next_digest
+                    || (owner_parts.is_some() && owner_system != next_system)
                     || route_changed(&owner.model, &before, &next.model, &config);
                 match run_start_ordinal(writer, &next.run_id) {
                     Some(at) if changes_route || changes_effort_at(history, at) => {
@@ -461,8 +519,10 @@ async fn derive<W: Writer>(
                     None if changes_route => return Err(FloorEvidence::Damage),
                     _ => {}
                 }
-                prior_system = system_digest(owner);
+                prior_system = owner_system;
                 owner = next;
+                owner_parts = None;
+                owner_system = next_system;
                 before = config;
                 digest = next_digest;
             }
@@ -473,8 +533,12 @@ async fn derive<W: Writer>(
                 ) {
                     return Ok(start);
                 }
-                let next_digest = tools_of_start(parts, owner, &refrozen.render_config)
-                    .map_err(|_| FloorEvidence::Damage)?;
+                let next_digest = tools_of_parts(
+                    parts,
+                    owner_parts.unwrap_or(&owner.setup),
+                    &refrozen.render_config,
+                )
+                .map_err(|_| FloorEvidence::Damage)?;
                 if owner.run_id != anchor.start.run_id
                     || digest != next_digest
                     || route_changed(&owner.model, &before, &owner.model, &refrozen.render_config)
@@ -486,12 +550,12 @@ async fn derive<W: Writer>(
                 before = refrozen.render_config.clone();
                 digest = next_digest;
             }
-            Record::RefreshApplied(applied) => {
+            Record::RefreshApplied(applied) if applied.at_step.is_none() => {
                 // Tool declarations were already compared as canonical sets at RunStart.
                 // The apply matters separately only if it changes system text or erases notes.
                 let boundary = run_start_ordinal(writer, &owner.run_id).unwrap_or(start);
                 if cut < boundary
-                    && (prior_system != system_digest(owner)
+                    && (prior_system != owner_system
                         || !matches!(
                             writer.apply_may_erase_notes(applied.generation).await,
                             Ok(false)
@@ -509,7 +573,9 @@ async fn derive<W: Writer>(
     if let Some((run, config)) = current {
         if owner.run_id != run.run_id
             || route_changed(&owner.model, &before, &run.model, config)
-            || digest != tools_of_start(parts, run, config).map_err(|_| FloorEvidence::Damage)?
+            || digest
+                != tools_of_parts(parts, owner_parts.unwrap_or(&run.setup), config)
+                    .map_err(|_| FloorEvidence::Damage)?
         {
             return Ok(start);
         }
@@ -517,9 +583,8 @@ async fn derive<W: Writer>(
     Ok(cut)
 }
 
-fn system_digest(start: &RunStart) -> Option<&broca_session_store::codec::Digest> {
-    start
-        .setup
+fn system_digest(setup: &[PartRef]) -> Option<&Digest> {
+    setup
         .iter()
         .find(|part| part.kind == PartKind::SystemText)
         .map(|part| &part.digest)
@@ -586,8 +651,15 @@ fn tools_of_start(
     start: &RunStart,
     config: &Value,
 ) -> Result<String, FloorEvidence> {
-    let tools: Vec<Tool> = start
-        .setup
+    tools_of_parts(parts, &start.setup, config)
+}
+
+fn tools_of_parts(
+    parts: &dyn Parts,
+    setup: &[PartRef],
+    config: &Value,
+) -> Result<String, FloorEvidence> {
+    let tools: Vec<Tool> = setup
         .iter()
         .find(|part| part.kind == PartKind::Tools)
         .map(|part| {

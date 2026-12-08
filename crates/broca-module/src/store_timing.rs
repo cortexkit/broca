@@ -174,6 +174,7 @@ pub(crate) fn run_request_kind(request: &broca_session_loop::shared::Request) ->
         AcceptedSend { .. } => "RunRequest::AcceptedSend",
         CachePredecessor { .. } => "RunRequest::CachePredecessor",
         RunStart { .. } => "RunRequest::RunStart",
+        MidRunApplies { .. } => "RunRequest::MidRunApplies",
         ToolIntent { .. } => "RunRequest::ToolIntent",
         EntryByMid { .. } => "RunRequest::EntryByMid",
         EntryAt { .. } => "RunRequest::EntryAt",

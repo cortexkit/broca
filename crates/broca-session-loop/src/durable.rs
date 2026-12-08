@@ -112,6 +112,14 @@ impl<W: Writer, S: PartStore> Writer for Durable<'_, W, S> {
     async fn cut_records(&self) -> Result<Vec<Record>, SessionError> {
         self.writer.cut_records().await
     }
+
+    async fn mid_run_applies(
+        &self,
+        run_id: &str,
+        through_step: u64,
+    ) -> Result<Vec<crate::writer::StepPlanApply>, SessionError> {
+        self.writer.mid_run_applies(run_id, through_step).await
+    }
     async fn responses_reasoning_removals(
         &self,
         run_id: &str,

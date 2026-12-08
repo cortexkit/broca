@@ -25,7 +25,14 @@ pub(super) async fn tell_run_end<W: Writer, P, T>(
     let Some(changes) = crate::compaction::Changes::of(admission, seams, None) else {
         return;
     };
-    let Ok(floor) = signed_floor(writer, parts, &mut ToolSetCache::default()).await else {
+    let Ok(floor) = signed_floor::report_floor(
+        writer,
+        parts,
+        &mut ToolSetCache::default(),
+        admission.mid_run.signed_floor.as_ref(),
+    )
+    .await
+    else {
         return;
     };
     changes

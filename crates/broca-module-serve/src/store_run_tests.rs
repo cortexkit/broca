@@ -145,6 +145,7 @@ fn request_kind(request: &broca_session_loop::shared::Request) -> &'static str {
         Request::ResponsesReasoningRemovals { .. } => "responses reasoning removals",
         Request::CachePredecessor { .. } => "cache predecessor",
         Request::RunStart { .. } => "run start",
+        Request::MidRunApplies { .. } => "mid-run applies",
         Request::WindowMessageWhole { .. } => "window message whole",
         Request::Release { .. } => "release",
         Request::ToolIntent { .. } => "tool intent",
