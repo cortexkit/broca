@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -65,17 +66,37 @@ class Fixture(unittest.TestCase):
         return [json.loads(line) for line in self.events.read_text().splitlines()] if self.events.exists() else []
 
 
-class DeployTests(Fixture):
+class DeployFixture(Fixture):
+    address = "a1b2c3d4e5f60718"
+    run_id = "run-before"
+    bind = ("private project root", "core", "private session name")
+
     def setUp(self):
         super().setUp()
         # A caller's shared build cache is not part of this isolated release fixture.
         self.env["CARGO_TARGET_DIR"] = str(self.root / "target/fixture output")
-        shutil.copy2(ROOT / "scripts/deploy.sh", self.scripts)
+        self.state_root = self.home / "model runner state"
+        self.state_root.mkdir()
+        self.env["BROCA_STATE_ROOT"] = str(self.state_root)
+        with sqlite3.connect(self.state_root / "run-index.db") as db:
+            db.execute("CREATE TABLE agent_data_session_ref "
+                       "(address TEXT, project_root TEXT, harness TEXT, session TEXT)")
+            db.execute("INSERT INTO agent_data_session_ref VALUES (?, ?, ?, ?)",
+                       (self.address, *self.bind))
+        self.env["RESUME_RUN"] = json.dumps({"session": self.address, "run_id": self.run_id})
+        self.env["RUN_STATUS_REPLY"] = json.dumps({"result": {"state": "active"}})
+        for script in ("deploy.sh", "deploy-resume.py", "live-runs.py"):
+            shutil.copy2(ROOT / "scripts" / script, self.scripts)
         stub = self.scripts / "stub.py"
         stub.write_text(r'''
-import json, os, pathlib, subprocess, sys
+import json, os, pathlib, subprocess, sys, time
 name, *args = sys.argv[1:]
 home = pathlib.Path(os.environ["HOME"])
+if name == "status":
+    with (home / "status-requests").open("a") as log:
+        log.write(json.dumps(args) + "\n")
+    print(os.environ["RUN_STATUS_REPLY"])
+    sys.exit(int(os.environ.get("RUN_STATUS_EXIT", "0")))
 with open(os.environ["EVENTS"], "a") as log:
     log.write(json.dumps([name, args]) + "\n")
 if name == "stage":
@@ -94,11 +115,14 @@ if name == "place" and "--report" in args:
     assert (home / "stage-finished").exists()
     backup = home / "rollback copy"
     backup.write_bytes(b"previous release")
+    run = json.loads(os.environ["RESUME_RUN"])
     pathlib.Path(args[args.index("--report")+1]).write_text(json.dumps({
-        "backup": str(backup), "pid": "4321", "sessions_at_restart": ["a1b2c3d4e5f60718"],
-        "active_runs_at_restart": [{"session": "a1b2c3d4e5f60718", "run_id": "run-before"}],
+        "backup": str(backup), "pid": "4321", "sessions_at_restart": [run["session"]],
+        "active_runs_at_restart": [run],
         "client_backups": {client: str(home / (client + ".rollback")) for client in ("broca-session",)},
-        "sessions_resumed": ["a1b2c3d4e5f60718"], "sessions_unconfirmed": [], "seal_error": ""}))
+        "restart_ready_at_ms": time.time_ns() // 1_000_000 - 70_000,
+        "runs_resumed": [run], "sessions_resumed": [run["session"]],
+        "sessions_unconfirmed": [], "seal_error": ""}))
 if name == "publish":
     pathlib.Path(os.environ["TAG_WHEN_GREEN_LOG"]).write_text("background CI\n")
 if name == "accept" and os.environ.get("WARMING_ACCEPTS"):
@@ -116,6 +140,8 @@ sys.exit(19 if os.environ.get("FAIL_STEP") == name else 0)
             'import runpy, sys\nsys.argv[1:] = ["worker-accept", *sys.argv[1:]]\n'
             'runpy.run_path(__file__.replace("acceptance-worker-turn.py", "stub.py"), run_name="__main__")\n')
         (self.scripts / "lib").mkdir()
+        for helper in ("seal_readback.py", "state_root.py"):
+            shutil.copy2(ROOT / "scripts/lib" / helper, self.scripts / "lib")
         (self.scripts / "lib/acceptance_scoped.py").write_text(
             'import runpy, sys\nsys.argv[1:] = ["scoped-accept", *sys.argv[1:]]\n'
             'runpy.run_path(__file__.replace("lib/acceptance_scoped.py", "stub.py"), run_name="__main__")\n')
@@ -125,6 +151,11 @@ sys.exit(19 if os.environ.get("FAIL_STEP") == name else 0)
             (self.scripts / file).write_text(
                 f'#!/bin/sh\nexec python3 "$(dirname "$0")/stub.py" {step} "$@"\n')
             (self.scripts / file).chmod(0o755)
+        client = self.home / ".local/share/cortexkit/bin/broca-session"
+        client.parent.mkdir(parents=True)
+        self.env["STATUS_STUB"] = str(stub)
+        client.write_text('#!/bin/sh\nexec python3 "$STATUS_STUB" status "$@"\n')
+        client.chmod(0o755)
         self.env["PATH"] = str(self.scripts) + os.pathsep + self.env["PATH"]
         # A stage build is ignored just as target/ is in the real repository.
         (self.root / ".gitignore").write_text("target/\n")
@@ -141,6 +172,8 @@ sys.exit(19 if os.environ.get("FAIL_STEP") == name else 0)
         self.assertEqual(steps[:1], ["stage"])
         self.assertEqual(steps[1:], following)
 
+
+class DeployTests(DeployFixture):
     def test_dirty_tree_refuses_before_tag_or_staging(self):
         (self.root / "uncommitted").write_text("dirty")
         result = self.deploy()

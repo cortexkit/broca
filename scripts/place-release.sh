@@ -201,6 +201,7 @@ write_report() {
 import json, pathlib, subprocess, sys, time
 (path, backup, pid, gate, scripts, active_runs_file, session_backup, drain_started_ms, gate_cmd,
  broca_session, resume_wait) = sys.argv[1:]
+restart_ready_at_ms = time.time_ns() // 1_000_000 if pid else None
 drain_started_ms = int(drain_started_ms) if drain_started_ms else None
 sys.path.insert(0, scripts)
 from lib import state_root
@@ -307,6 +308,7 @@ report = {"backup": backup, "pid": pid or None,
           "client_backups": {"broca-session": session_backup},
           "sessions_at_restart": sessions,
           "active_runs_at_restart": active_runs,
+          "restart_ready_at_ms": restart_ready_at_ms,
           "drain_started_ms": drain_started_ms,
           "seal_error": "; ".join(errors),
           "live_run_snapshot": snapshot}

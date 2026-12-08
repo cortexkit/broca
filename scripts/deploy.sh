@@ -94,15 +94,9 @@ if ! bash scripts/place-release.sh --staged "$staged" --restart --report "$repor
   rollback_command >&2
   exit 1
 fi
-# Record a conservative restart boundary after placement returns. A run admitted
-# before the restart (even if its result arrives later) cannot certify the new daemon.
-python3 - "$report" <<'PY'
-import json, pathlib, sys, time
-path = pathlib.Path(sys.argv[1])
-report = json.loads(path.read_text())
-report["restart_observed_at_ms"] = time.time_ns() // 1_000_000
-path.write_text(json.dumps(report))
-PY
+# A run picked up by the new daemon can still fail its resume checks. Read the
+# settled outcomes before acceptance so the report survives even if acceptance fails.
+python3 scripts/deploy-resume.py "$report" "$(dirname "$dest")/broca-session"
 expected_sha="$(shasum -a 256 "$staged" | awk '{print $1}')"
 if ! bash scripts/verify-deploy.sh --staged "$staged" --sha "$expected_sha" --marker "$MARKER" --control "$CONTROL" \
     2>&1 | tee "$logdir/verify.log"; then
@@ -189,11 +183,20 @@ report = json.load(open(sys.argv[1]))
 print("   pid        " + report["pid"])
 print("   runs live at restart: " + str(len(report["active_runs_at_restart"])))
 for status, label in (("resumed", "resumed after the restart"),
+                      ("finished_after_resume", "ended normally after resuming"),
                       ("sealed", "sealed interrupted"),
                       ("finished", "ended normally"),
                       ("paused", "paused, not running yet")):
     if report.get(f"sessions_{status}"):
         print(f"   {label}: " + ", ".join(report[f"sessions_{status}"]))
+if report["runs_failed_after_resume"]:
+    print("WARNING: runs ended interrupted or error after resuming:", file=sys.stderr)
+    for run in report["runs_failed_after_resume"]:
+        print(f"   run_id={run['run_id']} session={run['session']} class={run['class']} "
+              f"code={run['code']} message={json.dumps(run['message'])}", file=sys.stderr)
+for run in report["runs_unreadable_after_resume"]:
+    print(f"   could not tell after resuming: run_id={run['run_id']} session={run['session']} "
+          f"reason={run['reason']}")
 if report["sessions_unconfirmed"]:
     print("   WARNING seal not confirmed: " + ", ".join(report["sessions_unconfirmed"]))
 if report.get("sessions_cancelled"):

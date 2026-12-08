@@ -77,6 +77,7 @@ suites=(
     scripts/test-gated-commit.py
     scripts/tests/test_linux_quickcheck.py
     scripts/test-deploy.py
+    scripts/tests/test-deploy-resume.py
     scripts/tests/test-acceptance-turns.py
     scripts/test-turn-harnesses.py
     scripts/test-repro-vanished-bind-root.py

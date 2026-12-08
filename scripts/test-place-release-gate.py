@@ -775,6 +775,7 @@ pathlib.Path({str(self.tmp / "restarted")!r}).touch()
         self.assertIn("(pid 4243)", result.stdout)
         data = json.loads(report.read_text())
         self.assertEqual(data["pid"], "4243")
+        self.assertGreaterEqual(data["restart_ready_at_ms"], data["drain_started_ms"])
         self.assertEqual(data["sessions_at_restart"], ["a1", "a2", "a3", "a4"])
         self.assertEqual(data["active_runs_at_restart"],
                          [{"session": session, "run_id": run} for session, run in before])
