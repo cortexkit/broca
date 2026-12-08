@@ -3860,6 +3860,7 @@ impl LlmRunnerSubject for BrocaSubject {
             // role.describe declares cache_policy. Its cases drive ordinary sends with a
             // session's cache in its creating send or its plan.
             Capability::CachePolicy,
+            Capability::CacheToolWaits,
             // role.describe declares notice_keep. Its cases send marked notices from the owner
             // and a stranger stamp on ordinary routes.
             Capability::NoticeKeep,
@@ -5699,6 +5700,7 @@ fn expected_native_case_pins() -> Vec<(&'static str, CaseOutcome)> {
         .chain(include_str!("golden/llm_runner_0102.applicability.txt").lines())
         .chain(include_str!("golden/llm_runner_0109.applicability.txt").lines())
         .chain(include_str!("golden/llm_runner_01010.applicability.txt").lines())
+        .chain(include_str!("golden/llm_runner_01015.applicability.txt").lines())
         .map(|line| {
             let (status, row) = line.split_once(' ').unwrap();
             let (name, reason) = row.split_once(": ").unwrap_or((row, ""));

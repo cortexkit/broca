@@ -478,6 +478,7 @@ pub fn broca_role_describe_with_writers(
         // A session's cache lifetime and warming are its plan's `cache`, or a planless session's
         // creating send's, frozen per run whoever starts it.
         cortexkit_role_llm_runner::capabilities::CACHE_POLICY,
+        cortexkit_role_llm_runner::capabilities::CACHE_TOOL_WAITS,
         cortexkit_role_llm_runner::capabilities::SEND_IDS,
         cortexkit_role_llm_runner::capabilities::STEP_EVENTS,
     ]
@@ -1536,6 +1537,15 @@ mod pinned_reply_bytes {
     }
 
     #[test]
+    fn role_describe_declares_cache_tool_waits() {
+        use cortexkit_role_llm_runner::{capabilities, describe::check_describe};
+        let value = serde_json::to_value(broca_role_describe("test")).unwrap();
+        let describe = check_describe(&value).unwrap();
+        assert!(describe.declares(capabilities::CACHE_POLICY));
+        assert!(describe.declares(capabilities::CACHE_TOOL_WAITS));
+    }
+
+    #[test]
     fn temperature_describe_serializer_sample() {
         let Some(dir) = std::env::var_os("BROCA_TEMPERATURE_SAMPLES") else {
             return;
@@ -1594,7 +1604,7 @@ mod pinned_reply_bytes {
         assert_golden(
             broca_role_describe("0.0.0-reader-golden"),
             "role_describe_reader.json",
-            "d6f907974c4c265ec7201e3e98f623d2b5d95f19cbacaa3a808de5df03f19997",
+            "4ce621e560c8a9a2bd161abc9e0c21db0633b7eacdfd52e25d52feb90acdeeac",
         );
     }
 
@@ -1794,7 +1804,7 @@ mod pinned_reply_bytes {
     const SEND_REPLY_PENDING_SHA256: &str =
         "64757351eb175035f70b80cb349f0ecc17f83549bd912d17a739a5351f628772";
     const ROLE_DESCRIBE_SHA256: &str =
-        "8500a2dff49415c4af7a3bec73844bee1f1d5201ecfb4929be662725a13f819e";
+        "22a1f697877643291f6409469c2b65e2098ea93447c5c9e6be0d120d72835fdc";
     const RUN_TOOL_CALLS_PAGE_SHA256: &str =
         "6978763bd48c30edffbf61a4b4a0966d7efdfc146b94023f4a36cca4bda0881d";
     const DELIVERED_STEP_SHA256: &str =

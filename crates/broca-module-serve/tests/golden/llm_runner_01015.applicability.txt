@@ -1,0 +1,2 @@
+PASS cache_policy_plan_tool_waits
+PASS cache_policy_send_tool_waits

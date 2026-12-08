@@ -39,13 +39,14 @@ async fn history<'a>(
     store: &'a LocalBackend,
     deployment: &DeploymentKey,
 ) -> Session<&'a LocalBackend> {
-    history_with_setup(store, deployment, None).await
+    history_with_setup(store, deployment, None, None).await
 }
 
 async fn history_with_setup<'a>(
     store: &'a LocalBackend,
     deployment: &DeploymentKey,
     route_floor: Option<&Path>,
+    keep_warm: Option<serde_json::Value>,
 ) -> Session<&'a LocalBackend> {
     let setup_key = deployment.setup_key_for(deployment.new_sessions()).unwrap();
     let (mut setup, _) = SetupStore::new(store, &setup_key)
@@ -90,7 +91,7 @@ async fn history_with_setup<'a>(
         principal: None,
         scope: None,
         hooks: None,
-        keep_warm: None,
+        keep_warm,
         on_restart: None,
         seeded: None,
         refusal_schedule: None,
@@ -174,7 +175,7 @@ fn tool_routes_marked_head_rechecks_a_fresh_floor_on_append_without_rewriting_th
         let deployment = DeploymentKey::new(7, &[4; 32]).creating(Cipher::None);
         let store = LocalBackend::new(&source.0);
         let basename = broca_records::floor::FEATURE_FLOOR_FILENAME;
-        drop(history_with_setup(&store, &deployment, Some(&source.0.join(basename))).await);
+        drop(history_with_setup(&store, &deployment, Some(&source.0.join(basename)), None).await);
         std::fs::create_dir_all(&fresh.0).unwrap();
         let store = LocalBackend::for_state_root(&source.0, &fresh.0);
         let mut session = Session::load(&store, addr(), &triple(), &deployment)
@@ -295,7 +296,8 @@ fn tool_routes_floor_fences_deduplicated_append_checkpoint_and_move_activation()
         let deployment = DeploymentKey::new(7, &[4; 32]).creating(Cipher::None);
         let store = LocalBackend::new(&source.0);
         let basename = broca_records::floor::FEATURE_FLOOR_FILENAME;
-        let session = history_with_setup(&store, &deployment, Some(&source.0.join(basename))).await;
+        let session =
+            history_with_setup(&store, &deployment, Some(&source.0.join(basename)), None).await;
         drop(session);
         // Re-open the same stored log against a fresh placement floor. A checkpoint still
         // has to fence its publication even when the source head already listed the feature.
@@ -337,7 +339,7 @@ fn tool_routes_floor_fences_deduplicated_append_checkpoint_and_move_activation()
             .unwrap();
         assert_eq!(
             std::fs::read_to_string(&floor).unwrap(),
-            "record-fields/v1\nrecord-fields/v2\nrecord-fields/v3\ntool-routes/v1\n"
+            "record-fields/v1\nrecord-fields/v2\nrecord-fields/v3\nrecord-fields/v4\ntool-routes/v1\n"
         );
         assert!(receiver.read_head(&addr()).await.unwrap().is_some());
     });
@@ -353,7 +355,8 @@ fn record_fields_floor_fences_a_move_without_declared_features() {
         let destination = Root::new();
         let deployment = DeploymentKey::new(7, &[4; 32]).creating(Cipher::None);
         let store = LocalBackend::new(&source.0);
-        let session = history(&store, &deployment).await;
+        let keep_warm = serde_json::json!("tool_waits");
+        let session = history_with_setup(&store, &deployment, None, Some(keep_warm.clone())).await;
         assert!(session.head().features.is_empty());
         drop(session);
         let (_, version) = store.read_head(&addr()).await.unwrap().unwrap();
@@ -381,9 +384,20 @@ fn record_fields_floor_fences_a_move_without_declared_features() {
         activate().unwrap();
         assert_eq!(
             std::fs::read_to_string(&floor).unwrap(),
-            "record-fields/v1\nrecord-fields/v2\nrecord-fields/v3\n"
+            "record-fields/v1\nrecord-fields/v2\nrecord-fields/v3\nrecord-fields/v4\n"
         );
-        assert!(receiver.read_head(&addr()).await.unwrap().is_some());
+        let received = Session::load(&receiver, addr(), &triple(), &deployment)
+            .await
+            .unwrap();
+        let start = received
+            .operations
+            .run
+            .as_ref()
+            .unwrap()
+            .start
+            .as_ref()
+            .unwrap();
+        assert_eq!(start.keep_warm.as_ref(), Some(&keep_warm));
     });
 }
 

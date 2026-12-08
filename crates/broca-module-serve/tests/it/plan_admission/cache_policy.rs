@@ -146,32 +146,57 @@ async fn a_send_cache_is_refused_beside_a_plan_and_by_its_own_field() {
 }
 
 #[tokio::test]
-async fn tool_waits_has_the_same_refusal_bytes_as_an_unknown_mode() {
-    let (mut rig, admitter) = plan_rig("tool-waits-cache-refusals").await;
-    let mut replies = Vec::new();
-    for mode in ["unrecognized", "tool_waits"] {
-        let cache = json!({"keep_warm": mode});
-        let send = send_plan(
-            &mut rig,
-            7,
-            "send",
-            "hi",
-            None,
-            json!({"cache": cache.clone()}),
-        )
-        .await;
+async fn tool_waits_plan_vectors_are_admitted_and_frozen() {
+    check_tool_waits_vectors(true).await;
+}
+
+#[tokio::test]
+async fn tool_waits_send_vectors_are_admitted_and_frozen() {
+    check_tool_waits_vectors(false).await;
+}
+
+async fn send_with_cache(rig: &mut Rig, cache: &Value, on_plan: bool) -> subc_protocol::Frame {
+    if on_plan {
         let mut plan = vector("plans/broca-head-no-compaction.json");
-        plan["cache"] = cache;
-        let planned = send_plan(&mut rig, 7, "plan", "hi", Some(&plan), json!({})).await;
-        for (frame, field) in [(&send, "cache"), (&planned, "plan.cache")] {
-            let error = error_body(frame);
-            assert_eq!(error["code"], "invalid_params", "{mode}: {error}");
-            assert_eq!(error["detail"]["field"], field, "{mode}: {error}");
-        }
-        replies.push((send.body, planned.body));
+        plan["cache"] = cache.clone();
+        send_plan(rig, 7, "tool-waits", "hi", Some(&plan), json!({})).await
+    } else {
+        send_plan(rig, 7, "tool-waits", "hi", None, json!({"cache": cache})).await
     }
-    assert_eq!(replies[0], replies[1]);
-    assert!(rig.records().await.is_empty(), "nothing was written");
-    assert!(admitter.calls().is_empty(), "no plan was fetched");
-    rig.finish().await;
+}
+
+async fn check_tool_waits_vectors(on_plan: bool) {
+    let vectors: Value = serde_json::from_str(
+        cortexkit_role_llm_runner::vectors::file("cache-policy.json").unwrap(),
+    )
+    .unwrap();
+    let vectors = &vectors["tool_waits"];
+    for cache in vectors["valid"].as_array().unwrap() {
+        let (mut rig, _) = plan_rig("tool-waits-cache-admission").await;
+        rig.script.push(&[Step::Text("answer")]);
+        result(&send_with_cache(&mut rig, cache, on_plan).await);
+        rig.wait_for_finished(1).await;
+        assert_eq!(frozen_warming(&rig).await, [Some(json!("tool_waits"))]);
+        assert_eq!(
+            *rig.script.run_caches.lock().unwrap(),
+            [RunCache {
+                cache: Some(policy(cache.clone())),
+                keep_warm: Some(KeepWarm::ToolWaits),
+                inherit: false,
+            }]
+        );
+        rig.finish().await;
+    }
+    for invalid in vectors["invalid"].as_array().unwrap() {
+        let (mut rig, admitter) = plan_rig("tool-waits-cache-refusal").await;
+        let refused = send_with_cache(&mut rig, &invalid["cache"], on_plan).await;
+        let error = error_body(&refused);
+        let prefix = if on_plan { "plan.cache" } else { "cache" };
+        let field = invalid["field"].as_str().unwrap();
+        assert_eq!(error["code"], "invalid_params", "{error}");
+        assert_eq!(error["detail"]["field"], format!("{prefix}.{field}"));
+        assert!(rig.records().await.is_empty(), "nothing was written");
+        assert!(admitter.calls().is_empty(), "no plan was fetched");
+        rig.finish().await;
+    }
 }

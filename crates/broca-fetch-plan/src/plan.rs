@@ -727,7 +727,7 @@ fn read_plan_cache(
 }
 
 /// Allow the new value at admission only after the release that can read it has shipped.
-pub(crate) const ACCEPT_TOOL_WAITS: bool = false;
+pub(crate) const ACCEPT_TOOL_WAITS: bool = true;
 
 fn admit_cache_mode<T>(
     raw: Option<&Value>,

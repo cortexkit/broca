@@ -10,7 +10,7 @@
       "broca/record-fields-v5"
     ],
     "writes": {
-      "broca-session": "broca/record-fields-v3"
+      "broca-session": "broca/record-fields-v4"
     }
   },
   "ref_kinds": [

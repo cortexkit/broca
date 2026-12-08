@@ -68,9 +68,8 @@ the table lists it as skippable, it takes no floor name, and a reader that drops
 round going, as builds before it did.
 
 The names a build raises are `WRITTEN_RECORD_FIELDS_FEATURES` in `broca_records::floor`, a
-subset of the names it knows. This build reads `record-fields/v4`, which covers `tool_waits` in
-a run's recorded `keep_warm` or in its plan, but still raises only `record-fields/v1` to
-`record-fields/v3`.
+subset of the names it knows. This build raises `record-fields/v1` through `record-fields/v4`.
+The v4 floor covers `tool_waits` in a run's recorded `keep_warm` or in its plan.
 
 When broca starts on a state root whose floor already lists `session-storage/v1` or
 `record-fields/v1` (a root whose sessions arrived by move), it durably adds every record-fields
