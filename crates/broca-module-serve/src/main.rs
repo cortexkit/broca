@@ -763,6 +763,10 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
         import_roots: broca_module_serve::config::ImportConfig::from_settings(&settings)
             .map_err(ServeIoError)?
             .roots,
+        omp_agent_folders: broca_module::store_import::OmpAgentFolders::from_home(
+            std::env::var_os("HOME").as_deref().map(Path::new),
+            std::env::var_os("XDG_DATA_HOME").as_deref().map(Path::new),
+        ),
         // A run that ends on a session in the session store is billed into the usage export
         // under the charge-basis table.
         billing: run_index

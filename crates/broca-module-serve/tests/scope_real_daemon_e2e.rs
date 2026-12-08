@@ -802,6 +802,16 @@ impl Rig {
         model_url: Option<&str>,
         broca_config: Option<serde_json::Value>,
     ) -> Option<Self> {
+        Self::start_with_home_fixture(binary, state, model_url, broca_config, None).await
+    }
+
+    async fn start_with_home_fixture(
+        binary: Option<&Path>,
+        state: Option<&Path>,
+        model_url: Option<&str>,
+        broca_config: Option<serde_json::Value>,
+        stage_home: Option<fn(&Path, &Path)>,
+    ) -> Option<Self> {
         let subc_core = sibling_bin("ck-subc", "SUBC_CORE_BIN");
         let stub = sibling_bin("fake-aft-stub", "FAKE_AFT_STUB_BIN");
         for bin in [&subc_core, &stub] {
@@ -839,6 +849,9 @@ impl Rig {
         let config_path = config_home.join("cortexkit").join("subc.jsonc");
         std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
         std::fs::create_dir_all(&runtime_dir).unwrap();
+        if let Some(stage) = stage_home {
+            stage(&dir, &data_home);
+        }
 
         let sync_path = dir.join("owner-scopes.json");
         let owner_events = dir.join("owner-events.jsonl");
@@ -1320,6 +1333,63 @@ async fn send(
     }});
     conn.route_request(route, serde_json::to_vec(&body).unwrap())
         .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn omp_import_uses_agent_folders_from_the_daemon_fixture_home() {
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+
+    const JOURNAL: &str = "sessions/fixture/01-compaction.jsonl";
+    const IMAGE: &str = "blobs/5e3d382db4dd83d59aa5742793ad6b7903409e865c83bcbc54835049f043bc15";
+    let stage = |home: &Path, data_home: &Path| {
+        assert!(
+            data_home.starts_with(home),
+            "data home must be inside the test rig"
+        );
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../ck-session-import/tests/fixtures/omp-19.4.9");
+        for name in [JOURNAL, IMAGE] {
+            let dest = data_home.join("omp/profiles/synthetic").join(name);
+            std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            std::fs::copy(fixtures.join(name), dest).unwrap();
+        }
+    };
+    let Some(rig) = Rig::start_with_home_fixture(None, None, None, None, Some(stage)).await else {
+        return;
+    };
+    rig.sync_scope().await;
+    let owner = rig.connect_as(OWNER, &rig.owner_nonce).await;
+    let session = rig.session("omp-import");
+    let route = open_scoped(&owner, &session).await.unwrap();
+    let agent = rig.dir.join("runtime/data-home/omp/profiles/synthetic");
+    let path = agent.join(JOURNAL);
+    let bytes = std::fs::read(&path).unwrap();
+    let sha256 = format!("{:x}", Sha256::digest(&bytes));
+    let reply = owner_op(
+        &owner,
+        &route,
+        "session.import",
+        json!({
+            "import_id": "omp-import",
+            "source": {
+                "harness": "omp", "path": path, "sha256": sha256,
+                "session": "00000000-0000-4000-8000-000000000065",
+            },
+            "origin": {"kind": "import", "source_ref": "omp:fixture"},
+        }),
+    )
+    .await
+    .unwrap_or_else(|body| {
+        panic!(
+            "Oh My Pi import refused: {}",
+            String::from_utf8_lossy(&body)
+        )
+    });
+    assert_eq!(reply["result"]["imported_messages"], 4, "{reply}");
+    assert!(rig.exists(&session));
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
+    assert!(agent.join(IMAGE).is_file());
 }
 
 #[tokio::test(flavor = "multi_thread")]

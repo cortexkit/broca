@@ -6,9 +6,19 @@ use std::{
     path::Path,
 };
 
-use broca_core::compaction_v2::protocol::rules::ProviderRules;
-use broca_protocol::BindIdentity;
-use broca_session_store::{record::SealedMove, session::is_broca_id_form};
+use broca_core::compaction_v2::{
+    entries::{project, Deliveries, EntryFacts as ProjectedFacts},
+    metadata::{numbered_parts_of, NumberingKind},
+    protocol::{part::Seal, rules::ProviderRules},
+};
+use broca_protocol::{
+    content::{ContentBlock, Message},
+    BindIdentity,
+};
+use broca_session_store::{
+    record::{Record, SealedMove},
+    session::is_broca_id_form,
+};
 use broca_wire::head_import::{ImportNewest, MoveSourceMapFile, SealMoveList};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -36,6 +46,9 @@ struct SourceRow {
     source_mid: String,
     source_entry: u64,
     merged_into: Option<String>,
+    // Only the Oh My Pi reader can supply these indexes, never a caller's source map.
+    #[serde(skip_deserializing)]
+    source_parts: Option<Vec<u32>>,
 }
 
 fn bad_source_map(message: impl Into<String>) -> ImportRefusal {
@@ -96,6 +109,13 @@ pub(super) fn read_source_map(
 }
 
 impl SourceMap {
+    pub(super) fn with_omp_source_parts(mut self, mut parts: HashMap<String, Vec<u32>>) -> Self {
+        for row in &mut self.rows {
+            row.source_parts = parts.remove(&row.source_mid);
+        }
+        self
+    }
+
     pub(super) fn check_merge_targets(
         &self,
         history: &ck_session_import::head::HeadHistory,
@@ -169,6 +189,45 @@ struct Row {
     merged_into: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     added: bool,
+    /// Oh My Pi source indexes for top-level destination blocks, omitted when those indexes
+    /// are already 0, 1, 2, and so on in destination order.
+    /// Tool results have nested parts; rendered and summary rows have no direct block mapping.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_parts: Option<Vec<u32>>,
+    /// The number each numbered part of the destination message took, omitted when it has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    numbers: Option<Vec<PartNumber>>,
+    /// Every top-level part of the destination message, in order; absent when the row has no
+    /// destination message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parts: Option<Vec<DestinationPart>>,
+}
+
+/// A numbered part: its position in the destination message's content and its number.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct PartNumber {
+    part: u64,
+    number: u64,
+}
+
+/// One top-level part of a destination message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct DestinationPart {
+    /// The id `session.entries` serves for the part, which a view's `Drop` or `Replace` names.
+    /// Parts `session.entries` never serves (empty text and tool results) carry their position
+    /// in the content instead; no view can name them.
+    part: String,
+    /// `text`, `tool_call`, `reasoning`, `file`, `tool_result`, or the block's own type name.
+    kind: String,
+    /// A tool call's stored call id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    call_id: Option<String>,
+    /// Reasoning that keeps a provider signature.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    signed: bool,
+    /// Text with no characters, which takes no number.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    empty: bool,
 }
 
 /// Builds the request once, using the entry ids, ordinals and digest of the staged import. The
@@ -242,6 +301,12 @@ fn rows(source: &SourceMap, seed: &Seed, newest: &ImportNewest) -> Result<Vec<Ro
     let mut rows = Vec::with_capacity(source.rows.len());
     for row in &source.rows {
         let carry = moves.next_if(|next| row.id.as_deref() == Some(next.mid.as_str()));
+        let source_parts =
+            if source.source.harness == "omp" && carry.is_some_and(|row| row.ordinal.is_some()) {
+                row.source_parts.clone()
+            } else {
+                None
+            };
         rows.push(Row {
             mid: carry
                 .filter(|row| row.ordinal.is_some())
@@ -259,6 +324,9 @@ fn rows(source: &SourceMap, seed: &Seed, newest: &ImportNewest) -> Result<Vec<Ro
                 })
                 .transpose()?,
             added: false,
+            source_parts,
+            numbers: None,
+            parts: None,
         });
         if carry.is_some() {
             while let Some(added) = moves.next_if(|next| is_broca_id_form(&next.mid)) {
@@ -269,6 +337,9 @@ fn rows(source: &SourceMap, seed: &Seed, newest: &ImportNewest) -> Result<Vec<Ro
                     source_mid: None,
                     merged_into: None,
                     added: true,
+                    source_parts: None,
+                    numbers: None,
+                    parts: None,
                 });
             }
         }
@@ -290,7 +361,107 @@ fn rows(source: &SourceMap, seed: &Seed, newest: &ImportNewest) -> Result<Vec<Ro
             "the source map does not account for every imported entry",
         ));
     }
+    let placed = placed_messages(&seed.records);
+    for row in &mut rows {
+        let Some(entry) = row.entry else { continue };
+        let (message, facts) = placed.get(&entry).ok_or_else(|| {
+            ImportRefusal::new(
+                "import_source_unmapped",
+                format!("the import seed holds no message for entry {entry}"),
+            )
+        })?;
+        let (numbers, parts) = destination(message, facts);
+        row.numbers = (!numbers.is_empty()).then_some(numbers);
+        row.parts = Some(parts);
+    }
     Ok(rows)
+}
+
+/// Each imported message with the entry facts the seed records for it, by entry ordinal. A
+/// message's `Input` record comes before its `EntryFacts`, with only its own call and ride
+/// records between them.
+fn placed_messages(
+    records: &[Record],
+) -> HashMap<u64, (&Message, &broca_session_store::record::EntryFacts)> {
+    let mut placed = HashMap::new();
+    let mut message = None;
+    for record in records {
+        match record {
+            Record::Input(input) => message = Some(&*input.message),
+            Record::EntryFacts(facts) => {
+                if let Some(message) = message.take() {
+                    placed.insert(facts.ordinal, (message, &**facts));
+                }
+            }
+            _ => {}
+        }
+    }
+    placed
+}
+
+/// A destination message's numbered parts and its whole top-level content, as a sealed row
+/// carries them.
+///
+/// A part is numbered by the rule `session.entries` numbers it by (`NumberingKind` and
+/// `numbered_parts_of`): the entry's `tag_base` plus the part's rank among the message's
+/// numbered parts. Part ids and seals come from the projection `session.entries` serves. That
+/// projection leaves out empty text and tool results, which it never serves as parts; their id
+/// is still their position, the form it gives every part it serves.
+fn destination(
+    message: &Message,
+    facts: &broca_session_store::record::EntryFacts,
+) -> (Vec<PartNumber>, Vec<DestinationPart>) {
+    let projected = project(
+        std::slice::from_ref(message),
+        &[ProjectedFacts {
+            mid: facts.mid.clone(),
+            ordinal: facts.ordinal,
+            tag_base: Some(facts.tag_base),
+            ..ProjectedFacts::default()
+        }],
+        &Deliveries::new(),
+        true,
+    );
+    // The projection names each part by its block's position, so the position finds it again.
+    let served: HashMap<usize, _> = projected
+        .iter()
+        .flat_map(|entry| &entry.parts)
+        .filter_map(|part| Some((part.id.parse::<usize>().ok()?, part)))
+        .collect();
+    let mut number = facts.tag_base;
+    let mut numbers = Vec::new();
+    let mut parts = Vec::with_capacity(message.content.len());
+    for (index, block) in message.content.iter().enumerate() {
+        if numbered_parts_of(message.role, [NumberingKind::of(block)]) == 1 {
+            number += 1;
+            numbers.push(PartNumber {
+                part: index as u64,
+                number,
+            });
+        }
+        let served = served.get(&index);
+        let (kind, call_id, empty) = match block {
+            ContentBlock::Text { text } | ContentBlock::TextWithState { text, .. } => {
+                ("text", None, text.is_empty())
+            }
+            ContentBlock::ToolCall(call) => ("tool_call", Some(call.tool_call_id.0.clone()), false),
+            ContentBlock::Reasoning { .. } | ContentBlock::RedactedReasoning { .. } => {
+                ("reasoning", None, false)
+            }
+            ContentBlock::Media(_) => ("file", None, false),
+            ContentBlock::ToolResult(_) => ("tool_result", None, false),
+            ContentBlock::ProviderFallback { .. } => ("provider_fallback", None, false),
+        };
+        parts.push(DestinationPart {
+            part: served.map_or_else(|| index.to_string(), |part| part.id.clone()),
+            kind: kind.into(),
+            call_id,
+            signed: kind == "reasoning"
+                && served.is_some_and(|part| matches!(part.seal, Seal::Signed)),
+            empty,
+        });
+    }
+    (numbers, parts)
 }
 
 #[cfg(test)]
@@ -302,6 +473,13 @@ mod tests {
         let bytes = include_bytes!("move_list/thalamus-move-list-1203.json");
         let recording: serde_json::Value = serde_json::from_slice(bytes).unwrap();
         let request: MoveRequest = serde_json::from_slice(bytes).unwrap();
+        assert_eq!(
+            format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_vec(&request).unwrap())
+            ),
+            "3df9afb6b60d3dedd49598f484c7b0c03f81ae457f187d2f8176b2a2d123f828"
+        );
         assert_eq!(request.session.runner, "thalamus-harness");
         assert!(request.source_runner_entries);
         assert_eq!(request.messages.len(), 22);
@@ -322,5 +500,263 @@ mod tests {
         let through = request.messages.last().unwrap();
         assert_eq!(through.entry, Some(request.newest.ordinal));
         assert_eq!(through.mid, request.newest.mid);
+    }
+
+    fn head_message(
+        mid: Option<&str>,
+        role: broca_protocol::content::Role,
+        content: Vec<ContentBlock>,
+    ) -> ck_session_import::head::HeadMessage {
+        ck_session_import::head::HeadMessage {
+            mid: mid.map(str::to_owned),
+            message: Message::new(role, content),
+            written_at_ms: mid.map(|_| 1_000),
+            created_at_ms: mid.map(|_| 1_000),
+            usage: None,
+            media: Vec::new(),
+            calls: Vec::new(),
+            send: None,
+            rides: Vec::new(),
+        }
+    }
+
+    fn text(text: &str) -> ContentBlock {
+        ContentBlock::Text { text: text.into() }
+    }
+
+    /// Seeds a history whose messages hold every kind of top-level block, and seals its rows
+    /// against a source map naming each source message.
+    fn sealed_rows() -> (Seed, Vec<Row>) {
+        use broca_protocol::content::{EncryptedReasoningFormat, Role};
+        use ck_session_import::head::{CallIdentity, HeadHistory, SourceRow as HeadRow};
+        let call: ContentBlock = serde_json::from_value(serde_json::json!({
+            "type": "tool_call", "tool_call_id": "call-1", "tool_name": "read", "input": {}
+        }))
+        .unwrap();
+        let result: ContentBlock = serde_json::from_value(serde_json::json!({
+            "type": "tool_result", "tool_call_id": "call-1",
+            "output": {"kind": "text", "text": "ok"}, "is_error": false
+        }))
+        .unwrap();
+        let user = head_message(Some("u1"), Role::User, vec![text(""), text("Look.")]);
+        let mut assistant = head_message(
+            Some("a1"),
+            Role::Assistant,
+            vec![
+                ContentBlock::Reasoning {
+                    text: "Check it.".into(),
+                    signature: Some("provider-signature".into()),
+                },
+                text(""),
+                text("Reading."),
+                call,
+                ContentBlock::ProviderFallback {
+                    from_model: "source-model".into(),
+                    to_model: "target-model".into(),
+                    raw: None,
+                },
+            ],
+        );
+        assistant.calls = vec![CallIdentity {
+            tool_call_id: "call-1".into(),
+            source_tool_call_id: "call-1".into(),
+            call_key: "a1/call-1".into(),
+            carrier: "thalamus-harness".into(),
+            schema_pin: None,
+            started_at: None,
+            finished_at: None,
+            unanswered: None,
+        }];
+        // The tool results are a message broca adds after the assistant row.
+        let results = head_message(None, Role::Tool, vec![result]);
+        let last = head_message(
+            Some("a2"),
+            Role::Assistant,
+            vec![
+                ContentBlock::RedactedReasoning {
+                    data: "{}".into(),
+                    provider_format: Some(EncryptedReasoningFormat::OpenAiResponses),
+                },
+                text("Done."),
+            ],
+        );
+        let source_rows = [("u1", 0), ("a1", 1), ("a2", 3)].map(|(mid, message)| HeadRow {
+            mid: mid.into(),
+            message: Some(message),
+            finished_summary: false,
+        });
+        let history = HeadHistory {
+            messages: vec![user, assistant, results, last],
+            rows: source_rows.into(),
+            dropped_system_messages: 0,
+        };
+        let params: broca_wire::head_import::FileImportParams =
+            serde_json::from_value(serde_json::json!({
+                "import_id": "numbers",
+                "source": {"harness":"opencode2", "path":"", "session":"s", "sha256":""},
+                "origin": {"kind":"import", "source_ref":"numbers"},
+                "tag_floor": 40,
+            }))
+            .unwrap();
+        let seed = super::super::seed(
+            history,
+            &super::super::SeedFacts {
+                params: &params,
+                principal: &broca_protocol::BindPrincipal::Reserved {
+                    module_id: "prefrontal-core".into(),
+                },
+                scope: None,
+                now_ms: 0,
+                prefix: "gfeed",
+                first_seq: 0,
+            },
+        )
+        .unwrap();
+        let source: SourceMap = serde_json::from_value(serde_json::json!({
+            "source": {"harness":"opencode2", "session":"s"},
+            "rows": [
+                {"id":"u1", "source_mid":"old-u1", "source_entry":1},
+                {"id":"a1", "source_mid":"old-a1", "source_entry":2},
+                {"id":"a2", "source_mid":"old-a2", "source_entry":3},
+            ],
+        }))
+        .unwrap();
+        let newest = super::super::newest_of_records(&seed.records).unwrap();
+        let rows = rows(&source, &seed, &newest).unwrap();
+        (seed, rows)
+    }
+
+    #[test]
+    fn sealed_rows_name_every_destination_part_and_number_the_numbered_ones() {
+        let (_, rows) = sealed_rows();
+        let rows: Vec<_> = rows
+            .iter()
+            .map(|row| serde_json::to_value(row).unwrap())
+            .collect();
+        let described: Vec<_> = rows
+            .iter()
+            .map(|row| {
+                (
+                    row["entry"].clone(),
+                    row.get("numbers").cloned(),
+                    row["parts"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            described,
+            [
+                (
+                    serde_json::json!(1),
+                    Some(serde_json::json!([{"part":1, "number":41}])),
+                    serde_json::json!([
+                        {"part":"0", "kind":"text", "empty":true},
+                        {"part":"1", "kind":"text"},
+                    ]),
+                ),
+                (
+                    serde_json::json!(2),
+                    Some(serde_json::json!([{"part":2, "number":42}, {"part":3, "number":43}])),
+                    serde_json::json!([
+                        {"part":"0", "kind":"reasoning", "signed":true},
+                        {"part":"1", "kind":"text", "empty":true},
+                        {"part":"2", "kind":"text"},
+                        {"part":"3", "kind":"tool_call", "call_id":"call-1"},
+                        {"part":"4", "kind":"provider_fallback"},
+                    ]),
+                ),
+                // The results broca split off carry no numbers.
+                (
+                    serde_json::json!(3),
+                    None,
+                    serde_json::json!([{"part":"0", "kind":"tool_result"}]),
+                ),
+                // Encrypted reasoning isn't signed.
+                (
+                    serde_json::json!(4),
+                    Some(serde_json::json!([{"part":1, "number":44}])),
+                    serde_json::json!([
+                        {"part":"0", "kind":"reasoning"},
+                        {"part":"1", "kind":"text"},
+                    ]),
+                ),
+            ]
+        );
+        assert_eq!(rows[2]["added"], true);
+    }
+
+    /// Folds the seed the way the store folds an import and projects each entry with the
+    /// projector `session.entries` serves, so every part id, seal and number on the sealed
+    /// rows is the one a compaction provider reads after the import.
+    #[test]
+    fn sealed_parts_and_numbers_match_what_session_entries_serves() {
+        let (seed, rows) = sealed_rows();
+        let mut conversation = broca_session_store::fold::conversation::Conversation::new(true);
+        for record in seed
+            .records
+            .iter()
+            .filter(|record| record.stream() == broca_session_store::record::Stream::Transcript)
+        {
+            conversation.apply(record).unwrap();
+        }
+        let stored =
+            broca_session_store::session::window_entries(&conversation, 1, usize::MAX).unwrap();
+        assert_eq!(stored.len(), 4);
+        let mut checked = 0;
+        for entry in &stored {
+            let served = broca_session_loop::entries::project(entry).unwrap();
+            let row = rows
+                .iter()
+                .find(|row| row.entry == Some(entry.ordinal))
+                .unwrap();
+            let parts = row.parts.as_ref().unwrap();
+            let numbers = row.numbers.clone().unwrap_or_default();
+            for part in &served.parts {
+                let sealed = parts
+                    .iter()
+                    .find(|sealed| sealed.part == part.id)
+                    .unwrap_or_else(|| {
+                        panic!("entry {} part {} is not on the row", entry.ordinal, part.id)
+                    });
+                assert_eq!(
+                    sealed.signed,
+                    sealed.kind == "reasoning" && matches!(part.seal, Seal::Signed),
+                    "entry {} part {}",
+                    entry.ordinal,
+                    part.id
+                );
+                let number = numbers
+                    .iter()
+                    .find(|number| parts[number.part as usize].part == part.id)
+                    .map(|number| number.number);
+                assert_eq!(number, part.tag, "entry {} part {}", entry.ordinal, part.id);
+                checked += 1;
+            }
+            assert_eq!(
+                numbers.len(),
+                served
+                    .parts
+                    .iter()
+                    .filter(|part| part.tag.is_some())
+                    .count()
+            );
+        }
+        // Two texts, a reasoning, a call and a fallback, and a last reasoning and text.
+        assert_eq!(checked, 7);
+    }
+
+    #[test]
+    fn a_supplied_source_map_cannot_attest_source_parts() {
+        let row = serde_json::json!({"id":"m", "source_mid":"m", "source_entry":1});
+        assert!(serde_json::from_value::<SourceRow>(row.clone()).is_ok());
+        for supplied in [serde_json::json!([1]), serde_json::Value::Null] {
+            let mut row = row.clone();
+            row["source_parts"] = supplied;
+            let error = serde_json::from_value::<SourceRow>(row).unwrap_err();
+            assert!(
+                error.to_string().contains("unknown field `source_parts`"),
+                "{error}"
+            );
+        }
     }
 }

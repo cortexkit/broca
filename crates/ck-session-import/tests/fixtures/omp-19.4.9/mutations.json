@@ -1,0 +1,22 @@
+{
+  "01-compaction": "Add a future block and a missing blob ref to the abandoned answer; give it a later timestamp than the last physical row. The off-branch last row has a different runtime version.",
+  "02-compaction-then-clear": "Make the cut prefix's first entry a future type.",
+  "04a-snapcompact-text": "Add an unrecognized block inside the archive frames, where it is never imported as a content block.",
+  "05a-missing-kept": "Remove firstKeptEntryId after writing the compaction.",
+  "06-dangling-leaf": "Replace the last off-branch append's saved leaf with a dangling id.",
+  "09a-v1": "Remove the title slot and all entry ids and parents, set version 1, use firstKeptEntryIndex (logical index including the header), and rename custom to hookMessage.",
+  "09b-v2": "Set version 2 and rename custom to hookMessage, leaving the tree indexed.",
+  "09c-unindexed": "Leave version 3 and remove every entry id and parent; use firstKeptEntryIndex.",
+  "10-truncated": "Insert malformed non-final JSON after the first turn and append an incomplete final object.",
+  "refuse-block": "Replace the selected leaf's content with one future block.",
+  "refuse-entry": "Replace the selected leaf's type with a future type.",
+  "refuse-role": "Replace the selected leaf's role with a future role.",
+  "refuse-cycle": "Point the selected leaf's parent at itself.",
+  "refuse-header": "Replace the logical header with malformed JSON.",
+  "refuse-blob-missing": "Use a valid digest reference, then delete only that fixture's separately minted blob.",
+  "refuse-blob-malformed": "Append a user image with a malformed blob ref.",
+  "refuse-blob-outside": "Replace the image ref with an alias to ../outside.png outside the blob directory.",
+  "10-title": "Add a stale legacy header title under an empty title slot.",
+  "aliases": "Point one top-level symlink at the synthetic Task child and one at a journal outside sessions/.",
+  "all": "Before recording, assign unique row times in physical order, replace cwd and parent paths with fixed synthetic strings, and retain only runtime.version. These replace build and machine facts, not conversation or tree data."
+}

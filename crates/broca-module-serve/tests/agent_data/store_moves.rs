@@ -26,6 +26,7 @@ async fn rig_awaiting_key(
         executor: Arc::new(NoRuns),
         idle_ttl: std::time::Duration::from_secs(60),
         import_roots: None,
+        omp_agent_folders: Default::default(),
         billing: None,
         run_events: None,
         send_states: None,

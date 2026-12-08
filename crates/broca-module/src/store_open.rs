@@ -392,8 +392,14 @@ impl StoreRuntime {
             // cleared of what a crash left whenever the session store opens.
             .with_scratch(crate::store_import_stage::import_staging_root(
                 &self.state_root,
-            )),
+            ))
+            .with_omp_agent_folders(self.import_roots.omp_agent_folders().clone()),
         );
+        self
+    }
+
+    pub fn with_omp_agent_folders(mut self, folders: crate::store_import::OmpAgentFolders) -> Self {
+        self.import_roots = Arc::new((*self.import_roots).clone().with_omp_agent_folders(folders));
         self
     }
 
@@ -1589,6 +1595,8 @@ pub struct StoreRuntimeSetup {
     pub idle_ttl: Duration,
     /// `import.roots` from `broca.jsonc` (see [`StoreRuntime::with_import_roots`]).
     pub import_roots: Option<Vec<PathBuf>>,
+    /// The Oh My Pi agent folders found at daemon startup, independent of `import_roots`.
+    pub omp_agent_folders: crate::store_import::OmpAgentFolders,
     /// Where spend facts are written (see [`StoreRuntime::with_billing`]).
     pub billing: Option<crate::store_billing::StoreBilling>,
     /// Where run events go (see [`StoreRuntime::with_run_events`]).
@@ -1629,7 +1637,9 @@ impl StoreRuntimeSetup {
     }
 
     fn configured(&self, runtime: StoreRuntime) -> StoreRuntime {
-        let mut runtime = runtime.with_import_roots(self.import_roots.clone());
+        let mut runtime = runtime
+            .with_import_roots(self.import_roots.clone())
+            .with_omp_agent_folders(self.omp_agent_folders.clone());
         if let Some(billing) = &self.billing {
             runtime = runtime.with_billing(billing.clone());
         }

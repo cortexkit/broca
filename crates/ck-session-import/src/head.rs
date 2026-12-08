@@ -21,6 +21,7 @@ use std::fmt;
 use broca_protocol::{ContentBlock, MediaRef, Message, Role, ToolCallId};
 
 mod calls;
+pub mod omp;
 pub mod opencode1;
 pub mod opencode2;
 pub mod pi;

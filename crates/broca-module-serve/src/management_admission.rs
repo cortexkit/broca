@@ -17,6 +17,7 @@ pub enum Refusal {
     Classifier(cortexkit_role_classifier::errors::Refusal),
     Operator,
     Diagnostics(ErrorBody),
+    ImportListSources,
 }
 
 /// Compose the namespace's real scope/caller gate without granting resource access. Stateful
@@ -43,6 +44,12 @@ pub fn admit(
         && !crate::llm_tools::permissions::operator_admitted(principal)
     {
         return Err(Refusal::Operator);
+    } else if method == broca_wire::import_list_sources::OP
+        && !crate::llm_tools::permissions::operator_admitted(principal)
+        && !matches!(principal, Some(BindPrincipal::Reserved { module_id })
+            if matches!(module_id.as_str(), "magic-context" | "prefrontal"))
+    {
+        return Err(Refusal::ImportListSources);
     }
     Ok(
         if crate::manifest::registered_management_operation(method) {

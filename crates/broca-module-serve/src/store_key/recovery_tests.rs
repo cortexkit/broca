@@ -159,6 +159,7 @@ impl Rig {
                 executor: self.executor.clone(),
                 idle_ttl: Duration::from_secs(600),
                 import_roots: None,
+                omp_agent_folders: Default::default(),
                 billing: None,
                 run_events: None,
                 send_states: None,

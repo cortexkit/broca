@@ -24,9 +24,12 @@ pub enum ImportHarness {
     /// A Pi session journal.
     #[serde(rename = "pi")]
     Pi,
+    /// An Oh My Pi session journal.
+    #[serde(rename = "omp")]
+    Omp,
 }
 
-/// Where an import's history is: a file broca reads, under one of its configured import roots.
+/// Where an import's history is: a file under a configured import root or an Oh My Pi agent folder.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ImportSource {
@@ -54,7 +57,19 @@ pub struct SealMoveList {
     pub reader: String,
     pub preset: String,
     pub model: crate::ModelParams,
-    pub source_map: MoveSourceMapFile,
+    /// Required for OpenCode 2; Oh My Pi imports derive their own source coordinates.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "source_map"
+    )]
+    pub source_map: Option<MoveSourceMapFile>,
+}
+
+fn source_map<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<MoveSourceMapFile>, D::Error> {
+    MoveSourceMapFile::deserialize(deserializer).map(Some)
 }
 
 /// The attested coordinates of the old chat's exported messages.
@@ -264,6 +279,25 @@ mod tests {
             }))
             .is_err()
         );
+    }
+
+    #[test]
+    fn omp_seal_omits_its_source_map() {
+        let json = serde_json::json!({
+            "import_id": "imp-omp",
+            "source": {"harness": "omp", "path": "/x/head.jsonl", "session": "s", "sha256": "ab"},
+            "origin": {"kind": "import", "source_ref": "omp:s"},
+            "move_list": {"reader": "magic-context", "preset": "head",
+                          "model": {"provider": "stub", "model": "m"}}
+        });
+        let params: FileImportParams = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(params.source.harness, ImportHarness::Omp);
+        assert!(params.move_list.as_ref().unwrap().source_map.is_none());
+        assert_eq!(serde_json::to_value(params).unwrap(), json);
+
+        let mut with_null_map = json;
+        with_null_map["move_list"]["source_map"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<FileImportParams>(with_null_map).is_err());
     }
 
     #[test]

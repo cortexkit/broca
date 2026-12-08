@@ -227,6 +227,11 @@ pub(crate) fn management_operations() -> Vec<ManagementOperation> {
             ),
         },
         ManagementOperation {
+            name: broca_wire::import_list_sources::OP.into(),
+            kind: ManagementOperationKind::Query,
+            description: Some("Page Oh My Pi journals available for file import.".into()),
+        },
+        ManagementOperation {
             name: OP_RESTORE_FROM_BACKUP.to_string(),
             kind: ManagementOperationKind::Mutate,
             description: Some(

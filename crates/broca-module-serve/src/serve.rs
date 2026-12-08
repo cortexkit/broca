@@ -1532,6 +1532,47 @@ where
                     bind,
                 )
                 .await?;
+            } else if req.method == broca_wire::import_list_sources::OP {
+                if !bind.management {
+                    send_error(
+                        writer,
+                        ver,
+                        channel,
+                        epoch,
+                        corr,
+                        "unknown_method",
+                        "import.list_sources is a management-surface operation",
+                    )
+                    .await?;
+                    return Ok(true);
+                }
+                let writer = writer.clone();
+                let handler = handler.clone();
+                let slots = request_slots.clone();
+                request_tasks.spawn(reply_on_panic(
+                    writer.clone(),
+                    (ver, channel, epoch, corr),
+                    async move {
+                        let _permit = slots
+                            .acquire_owned()
+                            .await
+                            .map_err(|error| ServeIoError(error.to_string()))?;
+                        log_served_request(
+                            &req.method,
+                            &session,
+                            caller_module(&bind),
+                            "reply",
+                            route_request::list_import_sources(
+                                req.params,
+                                &writer,
+                                (ver, channel, epoch, corr),
+                                &bind,
+                                handler.as_ref(),
+                            ),
+                        )
+                        .await
+                    },
+                ));
             } else if req.method == OP_MEMORY_REPORT && bind.management {
                 spawn_memory_report_request(
                     req,

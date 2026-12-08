@@ -2,6 +2,89 @@
 
 use super::*;
 
+pub(super) async fn list_import_sources<H: ServeHandler>(
+    raw: serde_json::Value,
+    writer: &EgressSender<Frame>,
+    (ver, channel, epoch, corr): (u8, u16, u32, u64),
+    bind: &BindObservation,
+    handler: &H,
+) -> Result<(), ServeIoError> {
+    use broca_wire::head_import::ImportHarness;
+    use broca_wire::import_list_sources::{
+        ListSourcesParams, DEFAULT_LIMIT, MAX_LIMIT, OP, OP_NOT_ALLOWED,
+    };
+
+    count_management_operation(OP);
+    if crate::management_admission::admit(OP, bind.principal.as_ref(), &bind.scope).is_err() {
+        return send_error(
+            writer,
+            ver,
+            channel,
+            epoch,
+            corr,
+            OP_NOT_ALLOWED,
+            "the attested principal may not list Oh My Pi import sources",
+        )
+        .await;
+    }
+    let params: ListSourcesParams = match serde_json::from_value(raw.clone()) {
+        Ok(params) => params,
+        Err(error) => {
+            let field = broca_wire::failing_field::<ListSourcesParams>(&raw, &error);
+            return send_invalid_params(
+                writer,
+                ver,
+                channel,
+                epoch,
+                corr,
+                field,
+                &error.to_string(),
+            )
+            .await;
+        }
+    };
+    let limit = params.limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT);
+    if params.harness != ImportHarness::Omp || limit == 0 {
+        let (field, message) = if params.harness != ImportHarness::Omp {
+            ("harness", "import.list_sources requires harness omp")
+        } else {
+            ("limit", "import.list_sources requires a positive limit")
+        };
+        return send_invalid_params(
+            writer,
+            ver,
+            channel,
+            epoch,
+            corr,
+            Some(field.into()),
+            message,
+        )
+        .await;
+    }
+    let Some(roots) = handler.import_roots() else {
+        return send_serve_error(
+            writer,
+            ver,
+            channel,
+            epoch,
+            corr,
+            &ServeError::Transient("the session store hasn't opened yet; retry once it has".into()),
+        )
+        .await;
+    };
+    let reply = tokio::task::spawn_blocking(move || {
+        broca_module::import_list_sources::list_sources(
+            roots.omp_agent_folders(),
+            params.after.as_deref(),
+            limit as usize,
+            params.session.as_deref(),
+        )
+    })
+    .await
+    .map_err(|error| ServeIoError(error.to_string()))?;
+    send_json_response(writer, ver, channel, epoch, corr, &reply).await
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_route_request_inner<H>(
     req: RouteRequest,

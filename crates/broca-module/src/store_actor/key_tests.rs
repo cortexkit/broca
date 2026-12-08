@@ -87,6 +87,7 @@ async fn module_with(name: &str, billing: Option<StoreBilling>, new_sessions: Ci
         executor,
         idle_ttl: OPEN,
         import_roots: None,
+        omp_agent_folders: Default::default(),
         billing,
         run_events: None,
         send_states: None,

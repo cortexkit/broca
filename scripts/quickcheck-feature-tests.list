@@ -15,6 +15,8 @@ broca-provider|provider_http_client_tls|broca-provider/live|crates/broca-provide
 # weren't regenerated fails only in this target.
 broca-provider|it|broca-provider/live,broca-provider/test-harness|crates/broca-provider/tests/it/gemini_merged_text_regression.rs|pre_fix_merged_text_renders_byte_identically_for_codeassist|Pins each wire family's rendered request bytes against stored goldens without network or credentials.
 broca-module-serve|media_runtime|broca-module-serve/test-clock|crates/broca-module-serve/tests/media_runtime.rs|shipping_runtime_media_on|Pins runtime media on/off behavior through serve without native daemons or provider access.
+broca-module-serve|import_omp_serve|-|crates/broca-module-serve/tests/import_omp_serve.rs|omp_seals_fixture_one_including_its_compaction_entry_and_keeps_all_sources|Checks Oh My Pi import admission, row identity and source preservation through the scoped serve path without native daemons.
+broca-module-serve|move_numbers_serve|-|crates/broca-module-serve/tests/move_numbers_serve.rs|omp_numbers_count_only_placed_text_and_calls_and_skip_tool_rows|Checks sealed move-list numbers and parts against the install checkpoint through the scoped serve path without native daemons.
 # Runs the session loop's record pins when its package changes: a new field on any record the
 # loop writes changes them, and only this target notices.
 broca-session-loop|differential|-|crates/broca-session-loop/tests/differential.rs|pre_tool_hooks_mutate_deny_and_refuse_when_unavailable|Pins every record the new run loop writes; a record field added without re-recording fails here.

@@ -3,10 +3,10 @@
 //! This crate lets wire consumers share one contract type set with the server without pulling in
 //! the coordinator, provider, catalog, or subc transport trees.
 #![forbid(unsafe_code)]
-
 pub mod agent_data;
 pub mod diagnostics;
 pub mod head_import;
+pub mod import_list_sources;
 pub mod memory_report;
 pub use memory_report::*;
 pub mod plan_view;

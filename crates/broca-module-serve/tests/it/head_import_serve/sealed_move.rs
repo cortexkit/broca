@@ -248,15 +248,21 @@ async fn sealed_move_pages_require_reader_and_end_on_release() {
     assert!(sealed.get("project").is_none());
     assert_eq!(sealed["newest"], imported["result"]["newest"]);
     let added = &imported["result"]["moves"]["rows"][2]["mid"];
+    let text = json!([{"part":"0","kind":"text"}]);
     assert_eq!(
         sealed["messages"],
         json!([
-            {"mid":"msg_u1","entry":1,"source_mid":"old_msg_u1","source_entry":1},
-            {"mid":"msg_a1","entry":2,"source_mid":"old_msg_a1","source_entry":2},
-            {"mid":added,"entry":3,"source_entry":null,"added":true},
+            {"mid":"msg_u1","entry":1,"source_mid":"old_msg_u1","source_entry":1,
+             "numbers":[{"part":0,"number":41}],"parts":text},
+            {"mid":"msg_a1","entry":2,"source_mid":"old_msg_a1","source_entry":2,
+             "numbers":[{"part":0,"number":42},{"part":1,"number":43}],
+             "parts":[{"part":"0","kind":"text"},{"part":"1","kind":"tool_call","call_id":"call_1"}]},
+            {"mid":added,"entry":3,"source_entry":null,"added":true,
+             "parts":[{"part":"0","kind":"tool_result"}]},
             {"mid":"old_folded","entry":null,"source_mid":"old_folded","source_entry":3,"merged_into":2},
             {"mid":"old_msg_idle","entry":null,"source_mid":"old_msg_idle","source_entry":4},
-            {"mid":"msg_a2","entry":4,"source_mid":"old_msg_a2","source_entry":5}
+            {"mid":"msg_a2","entry":4,"source_mid":"old_msg_a2","source_entry":5,
+             "numbers":[{"part":0,"number":44}],"parts":text}
         ])
     );
     // The receipt grants the new reader just list access, not general transcript access.

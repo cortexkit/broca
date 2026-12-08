@@ -1467,6 +1467,7 @@ async fn record_fields_floor_raise_failure_keeps_the_store_unavailable() {
         executor: Arc::new(NoRuns),
         idle_ttl: Duration::from_secs(60),
         import_roots: None,
+        omp_agent_folders: Default::default(),
         billing: None,
         run_events: None,
         send_states: None,

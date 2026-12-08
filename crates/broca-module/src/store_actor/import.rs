@@ -308,9 +308,16 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 );
             }
         };
-        let move_setup = if let Some((request, source)) =
-            params.move_list.as_ref().zip(sources.move_source.as_ref())
-        {
+        let move_setup = if let Some(request) = params.move_list.as_ref() {
+            let Some(source) = sources.move_source.as_ref() else {
+                return (
+                    StoreOutcome::Refused(
+                        ImportRefusal::new("invalid_params", "move_list has no source coordinates")
+                            .with_detail(serde_json::json!({"field": "move_list"})),
+                    ),
+                    false,
+                );
+            };
             if request.reader.is_empty() || request.preset.is_empty() {
                 return (
                     StoreOutcome::Refused(ImportRefusal::new(

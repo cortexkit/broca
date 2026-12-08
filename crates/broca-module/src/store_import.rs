@@ -8,10 +8,11 @@
 //! nothing else writes beside it.
 //!
 //! The source is a file a caller names, which is a trust boundary: it is read only under a
-//! configured import root, resolved after symlinks, and only when its SHA-256 matches the one
-//! the caller gives. Once the session it fed is durable, the source is deleted, but only a file
-//! inside broca's own import folder, and never a Pi journal.
+//! configured import root or the harness's admitted agent folder, resolved after symlinks,
+//! and only when its SHA-256 matches the one the caller gives. Once the session it fed is durable,
+//! the source is deleted only inside broca's own import folder, and never a Pi or Oh My Pi journal.
 
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -26,7 +27,7 @@ use broca_wire::head_import::{
     FileImportParams, FileImportReply, ImportHarness, ImportNewest, InstallViewReply, MoveList,
     MoveListShape, MoveRow,
 };
-use ck_session_import::head::{HeadError, HeadHistory, HeadMessage};
+use ck_session_import::head::{omp, HeadError, HeadHistory, HeadMessage, SourceRow};
 use sha2::{Digest as _, Sha256};
 
 /// The folder under broca's state root that every configuration reads imports from by default,
@@ -41,10 +42,88 @@ pub fn default_import_folder(state_root: &Path) -> PathBuf {
     state_root.join(IMPORT_SOURCES_DIR)
 }
 
+/// Existing Oh My Pi agent folders, canonicalized and deduplicated at startup. Import and
+/// discovery share this snapshot, independently of the configured `import.roots`.
+#[derive(Debug, Clone, Default)]
+pub struct OmpAgentFolders(Arc<[PathBuf]>);
+
+impl OmpAgentFolders {
+    pub fn from_home(home: Option<&Path>, xdg_data_home: Option<&Path>) -> Self {
+        let mut candidates = Vec::new();
+        if let Some(home) = home.filter(|path| path.is_absolute()) {
+            candidates.push(home.join(".omp/agent"));
+            candidates.push(home.join(".local/share/omp"));
+        }
+        if let Some(xdg_data_home) = xdg_data_home.filter(|path| path.is_absolute()) {
+            candidates.push(xdg_data_home.join("omp"));
+        }
+        let mut folders = BTreeSet::new();
+        for candidate in candidates {
+            let Ok(agent) = candidate.canonicalize() else {
+                continue;
+            };
+            if !agent.is_dir() {
+                continue;
+            }
+            folders.insert(agent.clone());
+            if let Ok(profiles) = std::fs::read_dir(agent.join("profiles")) {
+                folders.extend(
+                    profiles
+                        .filter_map(Result::ok)
+                        .filter_map(|profile| profile.path().canonicalize().ok())
+                        .filter(|profile| profile.is_dir()),
+                );
+            }
+        }
+        Self(folders.into_iter().collect())
+    }
+
+    pub fn paths(&self) -> &[PathBuf] {
+        &self.0
+    }
+
+    /// Returns the canonical journal and its canonical agent folder. Only the exact top-level
+    /// journal shape is admitted, not Task children (even through an alias with the right name).
+    pub fn admit_session(&self, path: &Path) -> Result<(PathBuf, &Path), ImportRefusal> {
+        let refused = || {
+            ImportRefusal::at_field(
+                "import_path_refused",
+                "source.path",
+                "the journal must resolve to sessions/<bucket>/<name>.jsonl in an Oh My Pi agent folder",
+            )
+        };
+        if !path.is_absolute() {
+            return Err(refused());
+        }
+        let resolved = path.canonicalize().map_err(|_| refused())?;
+        let agent = self.paths().iter().find(|agent| {
+            let Ok(relative) = resolved.strip_prefix(agent) else {
+                return false;
+            };
+            let mut parts = relative.components();
+            parts
+                .next()
+                .is_some_and(|part| part.as_os_str() == "sessions")
+                && parts.next().is_some()
+                && parts.next().is_some_and(|part| {
+                    Path::new(part.as_os_str())
+                        .extension()
+                        .is_some_and(|ext| ext == "jsonl")
+                })
+                && parts.next().is_none()
+        });
+        match agent {
+            Some(agent) if resolved.is_file() => Ok((resolved, agent)),
+            _ => Err(refused()),
+        }
+    }
+}
+
 /// Where imports may read from, and the one folder whose files an import may delete.
 #[derive(Debug, Clone)]
 pub struct ImportRoots {
     roots: Vec<PathBuf>,
+    omp: OmpAgentFolders,
     /// Broca's own import folder: the only place a source file is ever deleted from.
     delete_folder: Option<PathBuf>,
     /// A private folder under the state root where an SQLite source is copied to be read (see
@@ -57,9 +136,19 @@ impl ImportRoots {
     pub fn new(roots: Vec<PathBuf>, delete_folder: Option<PathBuf>) -> Self {
         Self {
             roots,
+            omp: OmpAgentFolders::default(),
             delete_folder,
             scratch: None,
         }
+    }
+
+    pub fn with_omp_agent_folders(mut self, folders: OmpAgentFolders) -> Self {
+        self.omp = folders;
+        self
+    }
+
+    pub fn omp_agent_folders(&self) -> &OmpAgentFolders {
+        &self.omp
     }
 
     /// These roots, copying an SQLite source into `scratch` to read it. The folder must be
@@ -127,12 +216,16 @@ impl ImportRoots {
 }
 
 /// Deletes what fed an import once its session is durable: an OpenCode extract/export and its side
-/// files, or for Pi only the side files, never the journal, wherever it lies. Each only when
+/// files, or for Pi only the side files, never the journal, wherever it lies. Oh My Pi's sources
+/// are never deleted. Each other file is deleted only when
 /// [`ImportRoots::deletable`] allows it, and only while its path still names the file the import
 /// read: a producer may have written a newer export, or a side file, at the same path while the
 /// import was staging, and that file fed nothing. A failed delete is logged: the session is
 /// durable, so the import stands.
 pub fn delete_sources(roots: &ImportRoots, harness: ImportHarness, sources: &ImportSources) {
+    if harness == ImportHarness::Omp {
+        return;
+    }
     let mut doomed: Vec<&ReadFile> = sources.side_files.iter().collect();
     if harness != ImportHarness::Pi {
         doomed.push(&sources.source);
@@ -288,11 +381,25 @@ impl ImportRefusal {
         self.detail = Some(detail);
         self
     }
+
+    fn at_field(code: &'static str, field: &str, message: &'static str) -> Self {
+        Self::new(code, message).with_detail(serde_json::json!({"field": field}))
+    }
 }
 
 impl From<HeadError> for ImportRefusal {
     fn from(error: HeadError) -> Self {
         Self::new(error.code(), error.to_string())
+    }
+}
+
+impl From<omp::Refusal> for ImportRefusal {
+    fn from(error: omp::Refusal) -> Self {
+        let mut detail = serde_json::json!({"field": error.field(), "reason": error.detail});
+        if let Some(entry) = error.entry {
+            detail["entry"] = entry.into();
+        }
+        Self::new(error.code, error.detail).with_detail(detail)
     }
 }
 
@@ -436,11 +543,40 @@ pub fn read_source(
     params: &FileImportParams,
     roots: &ImportRoots,
 ) -> Result<(ImportSources, HeadHistory), ImportRefusal> {
-    if params.move_list.is_some() && params.source.harness != ImportHarness::OpenCode2 {
-        return Err(ImportRefusal::new(
-            "invalid_params",
-            "move_list requires an OpenCode 2 export",
-        ));
+    let supplied_map = match (&params.move_list, params.source.harness) {
+        (Some(request), ImportHarness::Omp) => {
+            if request.source_map.is_some() {
+                return Err(ImportRefusal::at_field(
+                    "invalid_params",
+                    "move_list.source_map",
+                    "an Oh My Pi import derives its move list and must omit source_map",
+                ));
+            }
+            None
+        }
+        (Some(request), ImportHarness::OpenCode2) => {
+            Some(request.source_map.as_ref().ok_or_else(|| {
+                ImportRefusal::at_field(
+                    "invalid_params",
+                    "move_list.source_map",
+                    "an OpenCode 2 move list requires source_map",
+                )
+            })?)
+        }
+        (Some(_), _) => {
+            return Err(ImportRefusal::new(
+                "invalid_params",
+                "move_list requires an OpenCode 2 export",
+            ));
+        }
+        (None, _) => None,
+    };
+    let mut check = |bytes: &[u8], mime: &str| {
+        broca_core::media_validation::validate_media(bytes, mime)
+            .map_err(|reason| format!("{reason:?}"))
+    };
+    if params.source.harness == ImportHarness::Omp {
+        return read_omp_source(params, roots.omp_agent_folders(), &mut check);
     }
     let path = roots.admit(Path::new(&params.source.path))?;
     let unreadable = |error| {
@@ -466,22 +602,12 @@ pub fn read_source(
         let digest = format!("{:x}", Sha256::digest(&bytes));
         (bytes, digest, None, source)
     };
-    if !digest.eq_ignore_ascii_case(&params.source.sha256) {
-        return Err(ImportRefusal::new(
-            "import_digest_mismatch",
-            "the source file's SHA-256 is not the one the import names",
-        ));
-    }
-    let mut check = |bytes: &[u8], mime: &str| {
-        broca_core::media_validation::validate_media(bytes, mime)
-            .map_err(|reason| format!("{reason:?}"))
-    };
+    check_source_digest(&digest, &params.source.sha256)?;
     let mut side_files = Vec::new();
     let mut move_source = None;
-    let mut history = match params.source.harness {
-        ImportHarness::OpenCode2 if params.move_list.is_some() => {
+    let mut history = match (params.source.harness, supplied_map) {
+        (ImportHarness::OpenCode2, Some(map)) => {
             let rows = ck_session_import::head::opencode2::export_rows(&bytes)?;
-            let map = &params.move_list.as_ref().expect("checked above").source_map;
             let (read, source) = move_list::read_source_map(map, roots, &rows)?;
             side_files.push(read);
             let history = ck_session_import::head::opencode2::read_rows(&rows, &mut check)?;
@@ -489,16 +615,19 @@ pub fn read_source(
             move_source = Some(source);
             history
         }
-        ImportHarness::OpenCode2 => ck_session_import::head::opencode2::read(&bytes, &mut check)?,
-        ImportHarness::Pi => {
+        (ImportHarness::OpenCode2, None) => {
+            ck_session_import::head::opencode2::read(&bytes, &mut check)?
+        }
+        (ImportHarness::Pi, _) => {
             ck_session_import::head::pi::read(&bytes, &params.source.session, &mut check)?
         }
-        ImportHarness::OpenCode1 => {
+        (ImportHarness::OpenCode1, _) => {
             let copy = copy
                 .as_ref()
                 .expect("an SQLite source is read from its copy");
             ck_session_import::head::opencode1::read(&copy.0, &params.source.session, &mut check)?
         }
+        (ImportHarness::Omp, _) => unreachable!("Oh My Pi is read without side files"),
     };
     drop(copy);
     let calls = ck_session_import::head::calls_path(&path);
@@ -535,6 +664,111 @@ pub fn read_source(
             move_source,
         },
         history,
+    ))
+}
+
+fn check_source_digest(actual: &str, expected: &str) -> Result<(), ImportRefusal> {
+    if !actual.eq_ignore_ascii_case(expected) {
+        return Err(ImportRefusal::new(
+            "import_digest_mismatch",
+            "the source file's SHA-256 is not the one the import names",
+        ));
+    }
+    Ok(())
+}
+
+fn read_omp_source(
+    params: &FileImportParams,
+    folders: &OmpAgentFolders,
+    check: &mut ck_session_import::head::MediaCheck<'_>,
+) -> Result<(ImportSources, HeadHistory), ImportRefusal> {
+    let (path, agent) = folders.admit_session(Path::new(&params.source.path))?;
+    // The stamp is not used for deletion: Oh My Pi imports are read-only.
+    let source = ReadFile::now(&path).map_err(|_| {
+        ImportRefusal::at_field(
+            "import_source_unreadable",
+            "source.path",
+            "the journal is no longer available",
+        )
+    })?;
+    let bytes = omp::read_journal(&path)?;
+    let digest = format!("{:x}", Sha256::digest(&bytes));
+    check_source_digest(&digest, &params.source.sha256)
+        .map_err(|error| error.with_detail(serde_json::json!({"field": "source.sha256"})))?;
+    let imported = omp::read_session(
+        &bytes,
+        &params.source.session,
+        &agent.join("blobs"),
+        broca_core::media_validation::store_max_bytes(broca_protocol::MediaKind::Image),
+        check,
+    )?;
+    drop(bytes);
+    if imported.malformed_lines != 0 {
+        tracing::info!(
+            target: "session.import",
+            malformed_lines = imported.malformed_lines,
+            "Oh My Pi import skipped malformed journal lines"
+        );
+    }
+    let mut messages = Vec::with_capacity(imported.rows.len());
+    let mut rows = Vec::with_capacity(imported.rows.len());
+    let mut coordinates = params
+        .move_list
+        .is_some()
+        .then(|| Vec::with_capacity(imported.rows.len()));
+    let mut source_parts = HashMap::new();
+    for row in imported.rows {
+        let mid = row.message.mid.as_ref().ok_or_else(|| {
+            ImportRefusal::new(
+                "import_source_unreadable",
+                "an Oh My Pi row has no entry id",
+            )
+        })?;
+        if let Some(coordinates) = &mut coordinates {
+            coordinates.push(serde_json::json!({
+                "id": mid, "source_mid": mid, "source_entry": row.source_entry,
+            }));
+            if let Some(parts) = row.source_parts.filter(|parts| {
+                !row.finished_summary && (0u32..).zip(parts).any(|(index, &part)| index != part)
+            }) {
+                source_parts.insert(mid.clone(), parts);
+            }
+        }
+        rows.push(SourceRow {
+            mid: mid.clone(),
+            message: Some(messages.len()),
+            finished_summary: row.finished_summary,
+        });
+        messages.push(row.message);
+    }
+    // The Oh My Pi reader has already selected a unique path. Its summary can be placed
+    // before earlier entries, so unlike a caller's source map, its ordinals need not increase.
+    let move_source = coordinates
+        .map(|rows| {
+            serde_json::from_value::<move_list::SourceMap>(serde_json::json!({
+                "source": {"harness": "omp", "session": imported.metadata.session},
+                "rows": rows,
+            }))
+            .map(|source| source.with_omp_source_parts(source_parts))
+        })
+        .transpose()
+        .map_err(|error| {
+            ImportRefusal::new(
+                "import_write_failed",
+                format!("cannot prepare the Oh My Pi move list: {error}"),
+            )
+        })?;
+    Ok((
+        ImportSources {
+            source,
+            side_files: Vec::new(),
+            move_source,
+        },
+        HeadHistory {
+            messages,
+            rows,
+            dropped_system_messages: imported.dropped_system_messages,
+        },
     ))
 }
 
@@ -1060,7 +1294,7 @@ fn seed_start(
 pub fn shape_of(harness: ImportHarness) -> MoveListShape {
     match harness {
         ImportHarness::OpenCode1 => MoveListShape::Plugin,
-        ImportHarness::OpenCode2 | ImportHarness::Pi => MoveListShape::Runner,
+        ImportHarness::OpenCode2 | ImportHarness::Pi | ImportHarness::Omp => MoveListShape::Runner,
     }
 }
 
