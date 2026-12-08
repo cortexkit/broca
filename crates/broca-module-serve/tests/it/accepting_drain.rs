@@ -1,6 +1,6 @@
 //! Drive both drain modes over the real module connection against a scripted model and tools.
 
-use broca_protocol::PauseReason;
+use broca_protocol::{content::ContentBlock, PauseReason};
 use broca_session_store::record::{CallOutcome, Record};
 use serde_json::{json, Value};
 use subc_protocol::{Frame, FrameType};
@@ -215,4 +215,145 @@ async fn accepting_drain_finishes_dispatched_tool_batch_before_ready() {
     rig.drain_frame(FrameType::Response, ready.header.corr, ready.body)
         .await;
     rig.finish().await;
+}
+
+async fn restart_paused_in_accepting_drain(tag: &str) -> (Rig, String, Frame) {
+    let mut rig = Rig::start(tag).await;
+    // The old process has already registered its dependencies, as in a live upgrade.
+    rig.registry().enable_restart_resumes();
+    rig.script.push(&[Step::Call("pause-boundary")]);
+    rig.script.hold_tool(true);
+    let active = rig.send("before-drain", "original prompt", None).await;
+    let run_id = result(&active)["run_id"].as_str().unwrap().to_owned();
+    rig.wait_entered().await;
+
+    rig.drain_push(true, now_ms() + 60_000).await;
+    health(&mut rig).await;
+    rig.script.hold_tool(false);
+    let ready = rig.drain_ready().await;
+    // Don't acknowledge readiness yet: the old process still accepts requests.
+    assert!(!rig.registry().stopping_signal().is_cancelled());
+    assert!(rig.records().await.iter().any(|record| matches!(record,
+        Record::Pause(pause) if pause.run_id == run_id && pause.reason == PauseReason::Restart
+    )));
+    (rig, run_id, ready)
+}
+
+async fn read_paused_transcript(rig: &mut Rig) {
+    assert_eq!(
+        rig.transcript().await,
+        [
+            ("user".into(), "original prompt".into()),
+            ("assistant".into(), "tool_call".into()),
+            ("tool".into(), "tool_result".into()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn accepting_drain_serves_session_read_for_restart_pause() {
+    let (mut rig, _, _) = restart_paused_in_accepting_drain("drain-read").await;
+    read_paused_transcript(&mut rig).await;
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn accepting_drain_serves_session_head_for_restart_pause() {
+    let (mut rig, run_id, _) = restart_paused_in_accepting_drain("drain-head").await;
+    let reply = rig
+        .request(7, json!({"method":"session.head", "params":{}}))
+        .await;
+    let state = &result(&reply)["last_run_state"];
+    assert_eq!(state["run_id"], run_id);
+    assert_eq!(state["state"], "paused");
+    assert_eq!(state["reason"], "restart");
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn accepting_drain_serves_run_status_for_restart_pause() {
+    let (mut rig, run_id, _) = restart_paused_in_accepting_drain("drain-status").await;
+    let reply = rig
+        .request(
+            7,
+            json!({"method":"run.status", "params":{"run_id":run_id}}),
+        )
+        .await;
+    let status = result(&reply);
+    assert_eq!(status["state"], "paused");
+    assert_eq!(status["pause_reason"], "restart");
+    rig.finish().await;
+}
+
+async fn steer_and_check_resume(mut rig: Rig, run_id: String, ready: Frame) {
+    let steer = rig
+        .send("drain-steer", "continue here", Some("steer"))
+        .await;
+    let reply = result(&steer);
+    assert_eq!(reply["state"], "paused");
+    assert_eq!(reply["pause_reason"], "restart");
+    assert_eq!(reply["run_id"], run_id);
+    let records = rig.records().await;
+    assert!(records.iter().any(|record| matches!(record,
+        Record::Steer(steer) if steer.receipt.as_ref().is_some_and(|receipt| {
+            receipt.parse()["send_id"] == "drain-steer"
+        })
+    )));
+    assert!(!records
+        .iter()
+        .any(|record| matches!(record, Record::Resumed(_))));
+    assert_eq!(rig.script.prompts.lock().unwrap().len(), 1);
+
+    rig.drain_frame(FrameType::Response, ready.header.corr, ready.body)
+        .await;
+    rig.drain_frame(FrameType::Goodbye, 0, Vec::new()).await;
+    assert!(rig.registry().stop_and_seal().await);
+    let rig = rig.restart().await;
+    rig.script.push(&[Step::Text("resumed")]);
+    rig.registry().enable_restart_resumes();
+    let sweep = rig.registry().recover_store_crash_orphans().await.unwrap();
+    assert_eq!((sweep.recovered, sweep.failed.len()), (1, 0), "{sweep:?}");
+    let records = rig.wait_for_finished(2).await;
+    assert_eq!(
+        records
+            .iter()
+            .filter(|record| matches!(record, Record::RunStart(_)))
+            .count(),
+        1,
+        "the steer joins the paused run rather than starting a new one"
+    );
+    assert!(records.iter().any(|record| matches!(record,
+        Record::RunEnd(end) if end.run_id == run_id && end.reason == broca_protocol::RunFinishReason::Completed
+    )));
+    {
+        let prompts = rig.script.prompts.lock().unwrap();
+        assert_eq!(prompts.len(), 1);
+        assert_eq!(
+            prompts[0]
+                .iter()
+                .flat_map(|message| &message.content)
+                .filter(|block| {
+                    matches!(block, ContentBlock::Text { text } if text.as_str() == "continue here")
+                })
+                .count(),
+            1,
+            "the resumed model call includes the steer exactly once"
+        );
+    }
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn accepting_drain_allows_read_then_steer_for_restart_pause() {
+    let (mut rig, run_id, ready) = restart_paused_in_accepting_drain("drain-read-steer").await;
+    read_paused_transcript(&mut rig).await;
+    steer_and_check_resume(rig, run_id, ready).await;
+}
+
+/// A direct steer passes even without the accepting-drain read exception: it needs no caller
+/// read. This control checks durable delivery to the same run after restart.
+#[tokio::test]
+async fn accepting_drain_keeps_direct_steer_for_restart_resume() {
+    let (rig, run_id, ready) = restart_paused_in_accepting_drain("drain-direct-steer").await;
+    steer_and_check_resume(rig, run_id, ready).await;
 }
