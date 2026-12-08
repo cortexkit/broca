@@ -1,6 +1,7 @@
 //! Deadline evidence for clients of a real daemon, collected before the rig is torn down.
 
 pub use broca_test_support::rig_log_diagnostics;
+use std::future::{ready, Future};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -22,6 +23,16 @@ pub async fn run_with_deadline(
     observe: impl Fn(&str),
     rig_diagnostics: impl Fn() -> String,
 ) -> Result<ClientRun, String> {
+    run_with_deadline_after(command, deadline, ready(()), observe, rig_diagnostics).await
+}
+
+pub async fn run_with_deadline_after(
+    command: &mut Command,
+    deadline: Duration,
+    start_deadline: impl Future<Output = ()>,
+    observe: impl Fn(&str),
+    rig_diagnostics: impl Fn() -> String,
+) -> Result<ClientRun, String> {
     let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -40,28 +51,36 @@ pub async fn run_with_deadline(
         }
     });
     let mut lines = Vec::new();
-    let completed = tokio::time::timeout(deadline, async {
-        let mut stdout_lines = BufReader::new(stdout).lines();
-        while let Ok(Some(line)) = stdout_lines.next_line().await {
-            observe(&line);
-            eprintln!("[broca-session] {line}");
-            lines.push(line);
+    let completed = {
+        let finish = async {
+            let mut stdout_lines = BufReader::new(stdout).lines();
+            while let Ok(Some(line)) = stdout_lines.next_line().await {
+                observe(&line);
+                eprintln!("[broca-session] {line}");
+                lines.push(line);
+            }
+            let status = child.wait().await.expect("wait for broca-session");
+            (&mut stderr_task).await.expect("read broca-session stderr");
+            status
+        };
+        tokio::pin!(finish);
+        // Drain client output while waiting for the event that starts the deadline.
+        tokio::select! {
+            biased;
+            status = &mut finish => Some(status),
+            () = start_deadline => tokio::time::timeout(deadline, finish).await.ok(),
         }
-        let status = child.wait().await.expect("wait for broca-session");
-        (&mut stderr_task).await.expect("read broca-session stderr");
-        status
-    })
-    .await;
+    };
 
     match completed {
-        Ok(status) => {
+        Some(status) => {
             lines.extend(captured_stderr.lock().unwrap().iter().cloned());
             Ok(ClientRun {
                 lines,
                 exit_code: status.code().unwrap_or(-1),
             })
         }
-        Err(_) => {
+        None => {
             let mut diagnostics =
                 format!("=== broca-session deadline diagnostics ({deadline:?}) ===\n");
             append_process_status(&mut diagnostics, "broca-session", &mut child);

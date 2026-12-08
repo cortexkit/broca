@@ -7,6 +7,7 @@
 use super::session_client::{self, ClientRun, CLIENT_DEADLINE};
 use broca_session_store::record::Record;
 use std::cell::RefCell;
+use std::future::{ready, Future};
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -16,6 +17,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, Instant};
 
@@ -39,6 +41,7 @@ const ANTHROPIC_TOOL_LOOP_CAPTURES: &[&str] = &[ANTHROPIC_TOOL_CAPTURE, ANTHROPI
 struct ReplayServer {
     base_url: String,
     requests: Arc<AtomicUsize>,
+    first_request: Arc<Notify>,
     request_bodies: Arc<Mutex<Vec<Vec<u8>>>>,
     task: JoinHandle<()>,
 }
@@ -65,6 +68,8 @@ impl ReplayServer {
         let addr = listener.local_addr().expect("read replay server address");
         let requests = Arc::new(AtomicUsize::new(0));
         let request_count = Arc::clone(&requests);
+        let first_request = Arc::new(Notify::new());
+        let request_received = Arc::clone(&first_request);
         let request_bodies = Arc::new(Mutex::new(Vec::new()));
         let captured_bodies = Arc::clone(&request_bodies);
         let captures = Arc::new(captures.to_vec());
@@ -75,6 +80,7 @@ impl ReplayServer {
                     break;
                 };
                 let request_count = Arc::clone(&request_count);
+                let request_received = Arc::clone(&request_received);
                 let captured_bodies = Arc::clone(&captured_bodies);
                 let response_captures = Arc::clone(&response_captures);
                 tokio::spawn(async move {
@@ -82,6 +88,7 @@ impl ReplayServer {
                         stream,
                         response_captures,
                         request_count,
+                        request_received,
                         captured_bodies,
                         hold_response,
                     )
@@ -95,9 +102,22 @@ impl ReplayServer {
         Self {
             base_url: format!("http://{addr}"),
             requests,
+            first_request,
             request_bodies,
             task,
         }
+    }
+
+    async fn wait_for_first_request(&self) {
+        let deadline = Duration::from_secs(60);
+        tokio::time::timeout(deadline, self.first_request.notified())
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "timed out after {deadline:?} waiting for the first capture request; capture server requests received: {}",
+                    self.requests.load(Ordering::SeqCst)
+                )
+            });
     }
 }
 
@@ -105,6 +125,7 @@ async fn serve_capture(
     stream: tokio::net::TcpStream,
     captures: Arc<Vec<&'static str>>,
     requests: Arc<AtomicUsize>,
+    first_request: Arc<Notify>,
     request_bodies: Arc<Mutex<Vec<Vec<u8>>>>,
     hold_response: bool,
 ) -> std::io::Result<()> {
@@ -162,6 +183,9 @@ async fn serve_capture(
     let mut stream = reader.into_inner();
     let request_number = requests.fetch_add(1, Ordering::SeqCst);
     request_bodies.lock().unwrap().push(body);
+    if request_number == 0 {
+        first_request.notify_one();
+    }
     if hold_response {
         let mut sink = tokio::io::sink();
         tokio::io::copy(&mut stream, &mut sink).await?;
@@ -413,7 +437,7 @@ async fn run_client(
     replay: &ReplayServer,
     request: ClientRequest<'_>,
 ) -> ClientRun {
-    run_client_with_deadline(daemon, replay, request, CLIENT_DEADLINE)
+    run_client_with_deadline(daemon, replay, request, CLIENT_DEADLINE, ready(()))
         .await
         .unwrap_or_else(|diagnostics| panic!("client deadline expired\n{diagnostics}"))
 }
@@ -423,6 +447,7 @@ async fn run_client_with_deadline(
     replay: &ReplayServer,
     request: ClientRequest<'_>,
     deadline: Duration,
+    start_deadline: impl Future<Output = ()>,
 ) -> Result<ClientRun, String> {
     let mut command = Command::new(env!("CARGO_BIN_EXE_broca-session"));
     command
@@ -447,9 +472,10 @@ async fn run_client_with_deadline(
                 .into_iter()
                 .flat_map(|budget| ["--budget-json", budget]),
         );
-    session_client::run_with_deadline(
+    session_client::run_with_deadline_after(
         &mut command,
         deadline,
+        start_deadline,
         |_| {},
         || {
             let mut diagnostics = session_client::daemon_diagnostics(
@@ -737,6 +763,7 @@ async fn client_deadline_dumps_rig_diagnostics_when_capture_server_holds_respons
     let project_root = daemon.dir.join("project");
     std::fs::create_dir_all(&project_root).expect("create project root");
 
+    // Session creation is not part of the deadline for the held provider response.
     let result = run_client_with_deadline(
         &daemon,
         &replay,
@@ -749,6 +776,7 @@ async fn client_deadline_dumps_rig_diagnostics_when_capture_server_holds_respons
             budget_json: None,
         },
         Duration::from_secs(3),
+        replay.wait_for_first_request(),
     )
     .await;
     let diagnostics = match result {
