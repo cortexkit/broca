@@ -1507,39 +1507,13 @@ pub(super) fn warn_failure_decision(
     decision: &str,
     reason: &str,
 ) {
-    if trace.ephemeral_session {
-        warn_private_failure(&failure.error, trace, "model websocket attempt failed");
-        return;
-    }
-    let cut = failure.output_ceiling.as_ref();
-    let gaps = trace.content_gaps.snapshot();
-    tracing::warn!(
-        target: "provider",
-        outcome = ?failure.outcome,
-        class = ?failure.error.class,
-        provider_code = failure.error.provider_code.as_deref().unwrap_or("none"),
-        elapsed_ms = %trace.elapsed_since_send().map(|elapsed| elapsed.as_millis().to_string()).unwrap_or_else(|| "unknown".into()),
-        response_bytes = trace.response_len,
-        max_content_gap_ms = gaps.max_content_gap_ms,
-        first_content_ms = gaps.first_content_ms,
-        tail_gap_ms = gaps.tail_gap_ms,
-        max_gap_after_event = gaps.max_gap_after_event,
-        transport = "websocket",
-        close_code = %trace.websocket_close_code.as_ref().map(|code| code.load(Ordering::Acquire)).filter(|code| *code != 0).map(|code| code.to_string()).unwrap_or_else(|| "none".into()),
-        provider_stop_reason = cut.map(|cut| cut.provider_stop_reason.as_str()),
-        max_output_tokens = %cut.and_then(|cut| cut.max_output_tokens).map(|cap| cap.to_string()).unwrap_or_else(|| "unknown".into()),
-        output_tokens = cut.and_then(|cut| cut.output_tokens),
-        tool_name = cut.map(|cut| cut.tool_name.as_str()),
-        argument_bytes = cut.map(|cut| cut.argument_bytes),
-        socket_generation = trace.socket_generation,
-        socket_reused = trace.socket_reused,
-        socket_age_ms = trace.socket_age_ms(),
-        socket_since_last_completed_ms = trace.socket_since_last_completed_ms(),
-        output_seen = trace.output_seen,
-        retry_decision = decision,
-        retry_reason = reason,
-        error_frame = trace.wrapped_error_frame.as_deref().map(|frame| frame.log_body.as_str()),
-        "model websocket attempt failed"
+    super::retry_warn::warn_stream_failure(
+        failure,
+        trace,
+        decision,
+        reason,
+        "websocket",
+        "model websocket attempt failed",
     );
 }
 
