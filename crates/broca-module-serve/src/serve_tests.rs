@@ -41,7 +41,7 @@ fn tool_bind_target_does_not_widen_management_or_internal_service_admission() {
 }
 use broca_module::serve::{
     CancelResponse, RetractResponse, RunStatusResponse, SendRequest, SendResponse,
-    SessionReadResponse, StatusResponse,
+    SessionImportRequest, SessionImportResponse, SessionReadResponse, StatusResponse,
 };
 
 #[derive(Clone)]
@@ -194,6 +194,289 @@ fn refused_session_send_names_the_refused_field_without_the_message() {
         assert_eq!(log.fields["field"], field);
         assert!(!format!("{:?}", log.fields).contains(message));
     }
+}
+
+/// A handler for the import refusal-log tests: inline imports succeed, everything else is
+/// unreachable on the refused paths (decode fails before the handler) or unneeded.
+struct ImportLogHandler;
+
+#[async_trait::async_trait]
+impl ServeHandler for ImportLogHandler {
+    async fn import(
+        &self,
+        _req: SessionImportRequest,
+    ) -> Result<SessionImportResponse, ServeError> {
+        Ok(SessionImportResponse {
+            run_id: "import-run".into(),
+            synthesized_tool_results: 0,
+            dropped_orphan_tool_results: 0,
+            dropped_system_messages: None,
+            already_imported: false,
+        })
+    }
+
+    async fn send(&self, _req: SendRequest) -> Result<SendResponse, ServeError> {
+        unimplemented!()
+    }
+    async fn retract(
+        &self,
+        _session: &BrocaBindIdentity,
+        _submission_id: broca_protocol::SubmissionId,
+    ) -> Result<RetractResponse, ServeError> {
+        unimplemented!()
+    }
+    async fn subscribe(
+        &self,
+        _session: &BrocaBindIdentity,
+        _from: SubscribeFrom,
+        _sink: mpsc::Sender<Delivery>,
+    ) -> Result<(), ServeError> {
+        unimplemented!()
+    }
+    async fn read(&self, _req: SessionReadRequest) -> Result<SessionReadResponse, ServeError> {
+        unimplemented!()
+    }
+    async fn cancel(
+        &self,
+        _session: &BrocaBindIdentity,
+        _run_id: broca_protocol::RunId,
+    ) -> Result<CancelResponse, ServeError> {
+        unimplemented!()
+    }
+    async fn status(&self, _session: &BrocaBindIdentity) -> Result<StatusResponse, ServeError> {
+        unimplemented!()
+    }
+    async fn run_status(
+        &self,
+        _session: &BrocaBindIdentity,
+        _run_id: broca_protocol::RunId,
+    ) -> Result<RunStatusResponse, ServeError> {
+        unimplemented!()
+    }
+
+    fn import_roots(&self) -> Option<std::sync::Arc<broca_module::store_import::ImportRoots>> {
+        Some(std::sync::Arc::new(
+            broca_module::store_import::ImportRoots::new(vec![std::env::temp_dir()], None),
+        ))
+    }
+
+    async fn store_command(
+        &self,
+        _session: &BrocaBindIdentity,
+        command: broca_module::store_import::StoreCommand,
+    ) -> Result<broca_module::store_import::StoreOutcome, ServeError> {
+        // The store actor's answer to an import on a route without a scope. The refusal
+        // itself is produced by the store; the log line for it is produced where it is
+        // answered.
+        assert!(matches!(
+            command,
+            broca_module::store_import::StoreCommand::Import(_)
+        ));
+        Ok(broca_module::store_import::StoreOutcome::Refused(
+            broca_module::store_import::ImportRefusal::new(
+                "scope_required",
+                "an import arrives on a scoped route",
+            ),
+        ))
+    }
+}
+
+fn import_log_bind() -> BindObservation {
+    BindObservation {
+        principal: Some(broca_protocol::BindPrincipal::Reserved {
+            module_id: "prefrontal-core".into(),
+        }),
+        ..Default::default()
+    }
+}
+
+/// Drives one route request under the log capture and returns its reply frame with the
+/// captured `session.import` log lines.
+async fn import_log_request(
+    method: &str,
+    params: serde_json::Value,
+    session: &BrocaBindIdentity,
+    bind: &BindObservation,
+) -> (Frame, Vec<CapturedRequestLog>) {
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::prelude::*;
+    let handler = Arc::new(ImportLogHandler);
+    let (writer, mut frames) = broca_diagnostics::channel(4, Arc::default());
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::registry()
+        .with(tracing_subscriber::EnvFilter::new(
+            "info,session.import=info",
+        ))
+        .with(RequestLogCapture(events.clone()));
+    execute_route_request(
+        RouteRequest {
+            method: method.into(),
+            params,
+        },
+        &writer,
+        PROTOCOL_VERSION,
+        1,
+        1,
+        1,
+        session,
+        bind,
+        &handler,
+        None,
+    )
+    .with_subscriber(subscriber)
+    .await
+    .unwrap();
+    let frame = frames.recv().await.unwrap();
+    let logs = events.lock().unwrap().clone();
+    (frame, logs)
+}
+
+/// The one refusal line a refused import or install_view logs: the operation, the wire code
+/// and the refused member, the session's address hash and the attested principal. The
+/// project root and any message content stay out of the log.
+fn assert_refused_import_log(
+    logs: &[CapturedRequestLog],
+    operation: &str,
+    refusal_code: &str,
+    field: &str,
+    session: &BrocaBindIdentity,
+) {
+    assert_eq!(logs.len(), 1, "{logs:?}");
+    let log = &logs[0];
+    assert_eq!(log.target, "session.import");
+    assert_eq!(log.level, tracing::Level::INFO);
+    assert_eq!(log.fields["operation"], operation);
+    assert_eq!(log.fields["refusal_code"], refusal_code);
+    assert_eq!(log.fields["field"], field);
+    assert_eq!(
+        log.fields["session_address"],
+        broca_core::session_addr(session)
+    );
+    assert_eq!(log.fields["principal"], "reserved:prefrontal-core");
+    assert_eq!(log.fields["message"], "session.import refused");
+    assert!(!format!("{logs:?}").contains("/private/project"));
+}
+
+/// A refused file-source import logs one INFO line with the operation, the wire code and the
+/// refused member, while the reply keeps the old code-only bytes.
+#[tokio::test]
+async fn refused_file_import_logs_code_and_field() {
+    let session = BrocaBindIdentity::new("/private/project", "runner", "import-log");
+    let bind = import_log_bind();
+    let params = serde_json::json!({
+        "import_id": "imp-1",
+        "source": {"harness": "opencode2", "path": "/tmp/head.json",
+                    "session": "ses_head", "sha256": "ab"},
+        "origin": {"kind": "import", "source_ref": "thalamus:ses_head"},
+        "messages": [],
+    });
+    let (frame, logs) = import_log_request(OP_IMPORT, params, &session, &bind).await;
+    assert_eq!(frame.header.ty, FrameType::Error);
+    let body: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(body["code"], "invalid_params");
+    assert!(
+        body.get("detail").is_none(),
+        "the refusal reply keeps its code-only bytes: {body}"
+    );
+    assert_refused_import_log(&logs, OP_IMPORT, "invalid_params", "messages", &session);
+}
+
+/// A refused install_view logs one INFO line with the operation, the wire code and the refused
+/// member, while the reply keeps the old code-only bytes.
+#[tokio::test]
+async fn refused_install_view_logs_code_and_field() {
+    let session = BrocaBindIdentity::new("/private/project", "runner", "import-log");
+    let bind = import_log_bind();
+    let params = serde_json::json!({"view": {"version": 1}, "unexpected": 1});
+    let (frame, logs) = import_log_request(OP_INSTALL_VIEW, params, &session, &bind).await;
+    assert_eq!(frame.header.ty, FrameType::Error);
+    let body: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(body["code"], "invalid_params");
+    assert!(
+        body.get("detail").is_none(),
+        "the refusal reply keeps its code-only bytes: {body}"
+    );
+    assert_refused_import_log(
+        &logs,
+        OP_INSTALL_VIEW,
+        "invalid_params",
+        "unexpected",
+        &session,
+    );
+}
+
+/// A refused inline import logs one INFO line with the operation, the wire code and the refused
+/// member, while the reply keeps the old code-only bytes.
+#[tokio::test]
+async fn refused_inline_import_logs_code_and_field() {
+    let session = BrocaBindIdentity::new("/private/project", "runner", "import-log");
+    let bind = import_log_bind();
+    let params = serde_json::json!({
+        "messages": [],
+        "origin": {"kind": "import", "source_ref": "thalamus:ses_head"},
+    });
+    let (frame, logs) = import_log_request(OP_IMPORT, params, &session, &bind).await;
+    assert_eq!(frame.header.ty, FrameType::Error);
+    let body: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(body["code"], "invalid_params");
+    assert!(
+        body.get("detail").is_none(),
+        "the refusal reply keeps its code-only bytes: {body}"
+    );
+    assert_refused_import_log(&logs, OP_IMPORT, "invalid_params", "import_id", &session);
+}
+
+/// An unscoped file import is refused `scope_required` and logs one INFO line with the
+/// operation, the code, the session's address hash and the attested principal. The store
+/// actor answers the refusal; the log line is written where it is answered.
+#[tokio::test]
+async fn an_unscoped_file_import_logs_scope_required() {
+    let session = BrocaBindIdentity::new("/private/project", "runner", "import-log");
+    let bind = BindObservation {
+        principal: Some(broca_protocol::BindPrincipal::Reserved {
+            module_id: "prefrontal-core".into(),
+        }),
+        scope: broca_protocol::SendScope::Unstamped,
+        ..Default::default()
+    };
+    let params = serde_json::json!({
+        "import_id": "imp-1",
+        "source": {"harness": "opencode2", "path": "/tmp/head.json",
+                    "session": "ses_head", "sha256": "ab"},
+        "origin": {"kind": "import", "source_ref": "thalamus:ses_head"},
+    });
+    let (frame, logs) = import_log_request(OP_IMPORT, params, &session, &bind).await;
+    assert_eq!(frame.header.ty, FrameType::Error);
+    let body: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(body["code"], "scope_required");
+    assert!(
+        body.get("detail").is_none(),
+        "the refusal reply keeps its code-only bytes: {body}"
+    );
+    assert_refused_import_log(&logs, OP_IMPORT, "scope_required", "", &session);
+}
+
+/// A successful import replies and logs no refusal line.
+#[tokio::test]
+async fn successful_import_produces_no_refusal_log() {
+    let session = BrocaBindIdentity::new(env!("CARGO_MANIFEST_DIR"), "runner", "import-ok");
+    let bind = import_log_bind();
+    let params = serde_json::json!({
+        "import_id": "imp-ok",
+        "messages": [],
+        "origin": {"kind": "import", "source_ref": "thalamus:ses_head"},
+    });
+    let (frame, logs) = import_log_request(OP_IMPORT, params, &session, &bind).await;
+    assert_eq!(
+        frame.header.ty,
+        FrameType::Response,
+        "{}",
+        String::from_utf8_lossy(&frame.body)
+    );
+    assert!(
+        logs.is_empty(),
+        "a successful import logs no refusal line: {logs:?}"
+    );
 }
 
 #[tokio::test(start_paused = true)]

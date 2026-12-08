@@ -725,9 +725,20 @@ where
             // created by the session store. An import carrying its messages inline is handled
             // by the inline import below.
             let params: broca_wire::head_import::FileImportParams =
-                match serde_json::from_value(req.params) {
+                match serde_json::from_value(req.params.clone()) {
                     Ok(params) => params,
                     Err(error) => {
+                        let field = broca_wire::failing_field::<
+                            broca_wire::head_import::FileImportParams,
+                        >(&req.params, &error)
+                        .unwrap_or_else(|| error.to_string());
+                        log_refused_import(
+                            OP_IMPORT,
+                            session,
+                            bind.principal.as_ref(),
+                            "invalid_params",
+                            &field,
+                        );
                         return send_error(
                             writer,
                             ver,
@@ -737,10 +748,17 @@ where
                             "invalid_params",
                             &error.to_string(),
                         )
-                        .await
+                        .await;
                     }
                 };
             let Some(principal) = bind.principal.clone() else {
+                log_refused_import(
+                    OP_IMPORT,
+                    session,
+                    bind.principal.as_ref(),
+                    "principal_required",
+                    "",
+                );
                 return send_error(
                     writer,
                     ver,
@@ -758,6 +776,7 @@ where
                 broca_module::retention::validate_retention(params.retention, None, false)
             {
                 let error = ServeError::RetentionInvalid(detail);
+                log_refused_import_error(OP_IMPORT, session, bind.principal.as_ref(), &error);
                 return send_serve_error(writer, ver, channel, epoch, corr, &error).await;
             }
             // The roots belong to the session store's runtime, which opens at the module's start
@@ -766,6 +785,7 @@ where
                 let error = ServeError::Transient(
                     "the session store hasn't opened yet; retry once it has".into(),
                 );
+                log_refused_import_error(OP_IMPORT, session, bind.principal.as_ref(), &error);
                 return send_serve_error(writer, ver, channel, epoch, corr, &error).await;
             };
             let command = broca_module::store_import::StoreCommand::Import(Box::new(
@@ -984,9 +1004,20 @@ where
         }
         OP_INSTALL_VIEW => {
             let params: broca_wire::head_import::InstallViewParams =
-                match serde_json::from_value(req.params) {
+                match serde_json::from_value(req.params.clone()) {
                     Ok(params) => params,
                     Err(error) => {
+                        let field = broca_wire::failing_field::<
+                            broca_wire::head_import::InstallViewParams,
+                        >(&req.params, &error)
+                        .unwrap_or_else(|| error.to_string());
+                        log_refused_import(
+                            OP_INSTALL_VIEW,
+                            session,
+                            bind.principal.as_ref(),
+                            "invalid_params",
+                            &field,
+                        );
                         return send_error(
                             writer,
                             ver,
@@ -996,10 +1027,17 @@ where
                             "invalid_params",
                             &error.to_string(),
                         )
-                        .await
+                        .await;
                     }
                 };
             let Some(principal) = bind.principal.clone() else {
+                log_refused_import(
+                    OP_INSTALL_VIEW,
+                    session,
+                    bind.principal.as_ref(),
+                    "principal_required",
+                    "",
+                );
                 return send_error(
                     writer,
                     ver,
@@ -1031,9 +1069,18 @@ where
             .await
         }
         OP_IMPORT => {
-            let params: ImportParams = match serde_json::from_value(req.params) {
+            let params: ImportParams = match serde_json::from_value(req.params.clone()) {
                 Ok(params) => params,
                 Err(error) => {
+                    let field = broca_wire::failing_field::<ImportParams>(&req.params, &error)
+                        .unwrap_or_else(|| error.to_string());
+                    log_refused_import(
+                        OP_IMPORT,
+                        session,
+                        bind.principal.as_ref(),
+                        "invalid_params",
+                        &field,
+                    );
                     return send_error(
                         writer,
                         ver,
@@ -1043,10 +1090,17 @@ where
                         "invalid_params",
                         &error.to_string(),
                     )
-                    .await
+                    .await;
                 }
             };
             if let Some(detail) = execute_class_root_refusal(session).await {
+                log_refused_import(
+                    OP_IMPORT,
+                    session,
+                    bind.principal.as_ref(),
+                    "invalid_project_root",
+                    "",
+                );
                 return send_error(
                     writer,
                     ver,
@@ -1073,7 +1127,10 @@ where
                     let result: ImportResult = response;
                     send_json_response(writer, ver, channel, epoch, corr, &result).await
                 }
-                Err(error) => send_serve_error(writer, ver, channel, epoch, corr, &error).await,
+                Err(error) => {
+                    log_refused_import_error(OP_IMPORT, session, bind.principal.as_ref(), &error);
+                    send_serve_error(writer, ver, channel, epoch, corr, &error).await
+                }
             }
         }
         OP_RETRACT => {

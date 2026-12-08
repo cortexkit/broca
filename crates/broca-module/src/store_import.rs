@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use broca_protocol::content::Role;
-use broca_protocol::{BindPrincipal, SessionScope};
+use broca_protocol::{BindIdentity, BindPrincipal, SessionScope};
 use broca_session_store::record::{
     CallFacts, EntryFacts, ImportReceipt, ImportedMove, Input, Notice, Placement, Record,
     ResultAppend, RunEnd, RunStart, StepUsage, TurnFacts,
@@ -351,6 +351,37 @@ pub enum StoreOutcome {
     Transient(String),
     /// The session closed under the command: route it again.
     Reopen,
+}
+
+/// One INFO line per refused `session.import` or `session.install_view`: the operation the
+/// caller sent, the wire refusal code, the refused member for a caller bug (empty otherwise),
+/// the session's 16-hex address and the attested principal when the route carried one. The
+/// reply keeps the refusal message; the log never carries it, since it can quote the import's
+/// content or name a host path. Successes stay silent: only refusals log.
+///
+/// Shared by the serve layer (which logs what it refuses before the store) and the store
+/// actor (which logs the refusals it answers with): one helper, one line shape, so the log
+/// alone tells the caller where to look.
+pub fn log_refused_import(
+    operation: &str,
+    session: &BindIdentity,
+    principal: Option<&BindPrincipal>,
+    refusal_code: &str,
+    field: &str,
+) {
+    let session_address = broca_core::session_addr(session);
+    let principal = principal
+        .map(BindPrincipal::as_owner_string)
+        .unwrap_or_default();
+    tracing::info!(
+        target: "session.import",
+        operation,
+        session_address = %session_address,
+        principal = %principal,
+        refusal_code = %refusal_code,
+        field,
+        "session.import refused"
+    );
 }
 
 /// The digest an import's retry is compared by: its key and every member of its payload. Which

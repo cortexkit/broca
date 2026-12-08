@@ -41,6 +41,7 @@ use broca_diagnostics::{Receiver as EgressReceiver, Sender as EgressSender};
 use broca_module::serve::{
     ServeError, ServeHandler, SessionImportRequest, SessionReadRequest, SubscribeFrom,
 };
+use broca_module::store_import::log_refused_import;
 use broca_module::{Delivery, LineageRegistry};
 use broca_protocol::BindIdentity as BrocaBindIdentity;
 use broca_wire::encode_live_subscribe_display;
@@ -3518,6 +3519,24 @@ fn log_refused_send(
     );
 }
 
+/// The same line for a refusal that arrives as a `ServeError`: the wire code and the refused
+/// member are derived as the send refusal log derives them, with `retention` for a refusal of
+/// the import's retention.
+fn log_refused_import_error(
+    operation: &str,
+    session: &BrocaBindIdentity,
+    principal: Option<&broca_protocol::BindPrincipal>,
+    error: &ServeError,
+) {
+    let refusal_code = refused_send_code(error);
+    let field = match error {
+        ServeError::InvalidParams { field, .. } => field.as_str(),
+        ServeError::RetentionInvalid(_) => "retention",
+        _ => "",
+    };
+    log_refused_import(operation, session, principal, &refusal_code, field);
+}
+
 fn upload_error_body(error: &broca_core::media_uploads::UploadError, for_send: bool) -> ErrorBody {
     let body = broca_module::serve::admission_refusal::upload_refusal(error, for_send);
     ErrorBody::new(body.code, body.message).with_detail(body.detail.expect("upload detail"))
@@ -3555,6 +3574,26 @@ async fn send_store_outcome<H: ServeHandler + ?Sized>(
     corr: u64,
 ) -> Result<(), ServeIoError> {
     use broca_module::store_import::StoreOutcome;
+    // `send_store_outcome` is the only way an import or install_view store refusal reaches
+    // a caller in shipping code (the registry's `store_command` adapter serves only this
+    // call site for those commands), so every store refusal logs once, here, with the
+    // operation, session and principal at hand. Paths that already `warn_refusal` keep
+    // their WARN; this INFO line says what the caller was refused, not why the store
+    // struggled. Successes stay silent.
+    let operation = match &command {
+        broca_module::store_import::StoreCommand::Import(_) => OP_IMPORT,
+        broca_module::store_import::StoreCommand::InstallView(_) => OP_INSTALL_VIEW,
+        broca_module::store_import::StoreCommand::ApplyView(_) => "session.apply_view",
+    };
+    let principal = match &command {
+        broca_module::store_import::StoreCommand::Import(command) => {
+            Some(command.principal.clone())
+        }
+        broca_module::store_import::StoreCommand::InstallView(command) => {
+            Some(command.principal.clone())
+        }
+        broca_module::store_import::StoreCommand::ApplyView(_) => None,
+    };
     match handler.store_command(session, command).await {
         Ok(StoreOutcome::Imported(reply)) => {
             send_json_response(writer, ver, channel, epoch, corr, &reply).await
@@ -3563,6 +3602,13 @@ async fn send_store_outcome<H: ServeHandler + ?Sized>(
             send_json_response(writer, ver, channel, epoch, corr, &reply).await
         }
         Ok(StoreOutcome::Refused(refusal)) => {
+            let field = refusal
+                .detail
+                .as_ref()
+                .and_then(|detail| detail.get("field"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            log_refused_import(operation, session, principal.as_ref(), refusal.code, field);
             if let Some(detail) = refusal.detail {
                 let error = ErrorBody::new(refusal.code, refusal.message).with_detail(detail);
                 send_error_body(writer, ver, channel, epoch, corr, error).await
@@ -3581,10 +3627,12 @@ async fn send_store_outcome<H: ServeHandler + ?Sized>(
         }
         Ok(StoreOutcome::ScopeRefused(refusal)) => {
             let error = ServeError::ScopeRefused(refusal);
+            log_refused_import_error(operation, session, principal.as_ref(), &error);
             send_serve_error(writer, ver, channel, epoch, corr, &error).await
         }
         Ok(StoreOutcome::Transient(message)) => {
             let error = ServeError::Transient(message);
+            log_refused_import_error(operation, session, principal.as_ref(), &error);
             send_serve_error(writer, ver, channel, epoch, corr, &error).await
         }
         // The registry routes a command again when its session closes under it, so it never
@@ -3595,7 +3643,10 @@ async fn send_store_outcome<H: ServeHandler + ?Sized>(
         Ok(StoreOutcome::ViewApplied(_)) => {
             unreachable!("session.apply_view isn't routed as a store command here")
         }
-        Err(error) => send_serve_error(writer, ver, channel, epoch, corr, &error).await,
+        Err(error) => {
+            log_refused_import_error(operation, session, principal.as_ref(), &error);
+            send_serve_error(writer, ver, channel, epoch, corr, &error).await
+        }
     }
 }
 
