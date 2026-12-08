@@ -357,7 +357,10 @@ pub enum StoreOutcome {
 /// caller sent, the wire refusal code, the refused member for a caller bug (empty otherwise),
 /// the session's 16-hex address and the attested principal when the route carried one. The
 /// reply keeps the refusal message; the log never carries it, since it can quote the import's
-/// content or name a host path. Successes stay silent: only refusals log.
+/// content or name a host path. When the refusal carries a detail, the log carries it too as
+/// compact JSON, capped at about 1 KiB: a detail is structured data Model Runner wrote itself
+/// (expected and sent checkpoints, a refused member's name), never message text, file bytes
+/// or secrets. Successes stay silent: only refusals log.
 ///
 /// Shared by the serve layer (which logs what it refuses before the store) and the store
 /// actor (which logs the refusals it answers with): one helper, one line shape, so the log
@@ -368,20 +371,45 @@ pub fn log_refused_import(
     principal: Option<&BindPrincipal>,
     refusal_code: &str,
     field: &str,
+    detail: Option<&serde_json::Value>,
 ) {
     let session_address = broca_core::session_addr(session);
     let principal = principal
         .map(BindPrincipal::as_owner_string)
         .unwrap_or_default();
-    tracing::info!(
-        target: "session.import",
-        operation,
-        session_address = %session_address,
-        principal = %principal,
-        refusal_code = %refusal_code,
-        field,
-        "session.import refused"
-    );
+    let detail = detail.map(|detail| {
+        let mut json = serde_json::to_string(detail).unwrap_or_default();
+        const MAX_DETAIL_BYTES: usize = 1024;
+        if json.len() > MAX_DETAIL_BYTES {
+            let mut end = MAX_DETAIL_BYTES;
+            while !json.is_char_boundary(end) {
+                end -= 1;
+            }
+            json.truncate(end);
+        }
+        json
+    });
+    match detail {
+        Some(detail) => tracing::info!(
+            target: "session.import",
+            operation,
+            session_address = %session_address,
+            principal = %principal,
+            refusal_code = %refusal_code,
+            field,
+            detail = %detail,
+            "session.import refused"
+        ),
+        None => tracing::info!(
+            target: "session.import",
+            operation,
+            session_address = %session_address,
+            principal = %principal,
+            refusal_code = %refusal_code,
+            field,
+            "session.import refused"
+        ),
+    }
 }
 
 /// The digest an import's retry is compared by: its key and every member of its payload. Which

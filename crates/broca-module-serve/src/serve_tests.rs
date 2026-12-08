@@ -265,19 +265,31 @@ impl ServeHandler for ImportLogHandler {
         _session: &BrocaBindIdentity,
         command: broca_module::store_import::StoreCommand,
     ) -> Result<broca_module::store_import::StoreOutcome, ServeError> {
-        // The store actor's answer to an import on a route without a scope. The refusal
-        // itself is produced by the store; the log line for it is produced where it is
-        // answered.
-        assert!(matches!(
-            command,
-            broca_module::store_import::StoreCommand::Import(_)
-        ));
-        Ok(broca_module::store_import::StoreOutcome::Refused(
-            broca_module::store_import::ImportRefusal::new(
-                "scope_required",
-                "an import arrives on a scoped route",
-            ),
-        ))
+        // The store actor's answer to an import on a route without a scope, and to an
+        // install_view whose checkpoint the store refuses. The refusal itself is produced
+        // by the store; the log line for it is produced where it is answered.
+        match command {
+            broca_module::store_import::StoreCommand::Import(_) => {
+                Ok(broca_module::store_import::StoreOutcome::Refused(
+                    broca_module::store_import::ImportRefusal::new(
+                        "scope_required",
+                        "an import arrives on a scoped route",
+                    ),
+                ))
+            }
+            broca_module::store_import::StoreCommand::InstallView(_) => {
+                Ok(broca_module::store_import::StoreOutcome::Refused(
+                    broca_module::store_import::ImportRefusal::new(
+                        "tag_checkpoint_mismatch",
+                        "tag_checkpoint differs from the imported history's highest part number",
+                    )
+                    .with_detail(serde_json::json!({"expected": 9, "sent": 7})),
+                ))
+            }
+            broca_module::store_import::StoreCommand::ApplyView(_) => {
+                unimplemented!("session.apply_view never routes as a store command here")
+            }
+        }
     }
 }
 
@@ -403,6 +415,40 @@ async fn refused_install_view_logs_code_and_field() {
         "unexpected",
         &session,
     );
+}
+
+/// A store refusal carrying a detail logs it as compact JSON: a `tag_checkpoint_mismatch`
+/// refusal logs the expected and sent checkpoints, while the reply keeps the detail bytes.
+#[tokio::test]
+async fn tag_checkpoint_mismatch_logs_expected_and_sent() {
+    let session = BrocaBindIdentity::new("/private/project", "runner", "import-log");
+    let bind = import_log_bind();
+    let params = serde_json::json!({"view": {}, "tag_checkpoint": 7});
+    let (frame, logs) = import_log_request(OP_INSTALL_VIEW, params, &session, &bind).await;
+    assert_eq!(frame.header.ty, FrameType::Error);
+    let body: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(body["code"], "tag_checkpoint_mismatch");
+    assert_eq!(
+        body["detail"],
+        serde_json::json!({"expected": 9, "sent": 7}),
+        "the refusal reply keeps its detail bytes: {body}"
+    );
+    assert_refused_import_log(
+        &logs,
+        OP_INSTALL_VIEW,
+        "tag_checkpoint_mismatch",
+        "",
+        &session,
+    );
+    let detail = logs[0]
+        .fields
+        .get("detail")
+        .expect("a refusal with a detail logs it");
+    assert!(
+        detail.contains("\"expected\":9") && detail.contains("\"sent\":7"),
+        "the log carries the expected and sent checkpoints: {detail}"
+    );
+    assert!(!format!("{logs:?}").contains("/private/project"));
 }
 
 /// A refused inline import logs one INFO line with the operation, the wire code and the refused

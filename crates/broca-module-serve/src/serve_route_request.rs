@@ -738,6 +738,7 @@ where
                             bind.principal.as_ref(),
                             "invalid_params",
                             &field,
+                            None,
                         );
                         return send_error(
                             writer,
@@ -758,6 +759,7 @@ where
                     bind.principal.as_ref(),
                     "principal_required",
                     "",
+                    None,
                 );
                 return send_error(
                     writer,
@@ -1017,6 +1019,7 @@ where
                             bind.principal.as_ref(),
                             "invalid_params",
                             &field,
+                            None,
                         );
                         return send_error(
                             writer,
@@ -1037,6 +1040,7 @@ where
                     bind.principal.as_ref(),
                     "principal_required",
                     "",
+                    None,
                 );
                 return send_error(
                     writer,
@@ -1080,6 +1084,7 @@ where
                         bind.principal.as_ref(),
                         "invalid_params",
                         &field,
+                        None,
                     );
                     return send_error(
                         writer,
@@ -1100,6 +1105,7 @@ where
                     bind.principal.as_ref(),
                     "invalid_project_root",
                     "",
+                    None,
                 );
                 return send_error(
                     writer,

@@ -3539,7 +3539,7 @@ fn log_refused_import_error(
         ServeError::RetentionInvalid(_) => "retention",
         _ => "",
     };
-    log_refused_import(operation, session, principal, &refusal_code, field);
+    log_refused_import(operation, session, principal, &refusal_code, field, None);
 }
 
 fn upload_error_body(error: &broca_core::media_uploads::UploadError, for_send: bool) -> ErrorBody {
@@ -3613,7 +3613,14 @@ async fn send_store_outcome<H: ServeHandler + ?Sized>(
                 .and_then(|detail| detail.get("field"))
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("");
-            log_refused_import(operation, session, principal.as_ref(), refusal.code, field);
+            log_refused_import(
+                operation,
+                session,
+                principal.as_ref(),
+                refusal.code,
+                field,
+                refusal.detail.as_ref(),
+            );
             if let Some(detail) = refusal.detail {
                 let error = ErrorBody::new(refusal.code, refusal.message).with_detail(detail);
                 send_error_body(writer, ver, channel, epoch, corr, error).await
