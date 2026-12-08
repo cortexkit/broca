@@ -106,7 +106,8 @@ pub struct RunRequest {
     /// The caller's requested service tier, already checked against what the model offers.
     /// A fresh or appended episode freezes it onto `RunStarted`; a resume keeps the frozen one.
     pub service_tier: Option<broca_protocol::request::ServiceTier>,
-    /// Termination predicates (OR'd). Empty → `[StepCount{DEFAULT_MAX_STEPS}]`.
+    /// Termination predicates (OR'd). Empty means no limit: the run goes on until the model
+    /// stops, and broca never caps a run's steps on its own.
     pub stop_when: Vec<StopCondition>,
     /// Context management for this episode. A fresh or appended episode freezes this value onto
     /// its `RunStarted`; a resume ignores it and keeps the frozen one. The module resolves the
