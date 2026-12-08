@@ -30,6 +30,16 @@
 //! `<model>-<name>.json` and measurements as `rows.jsonl`; existing files are never overwritten.
 //! Both live and dry deferred-tool runs freeze adaptive, summarized thinking with max effort
 //! directly from production family defaults, without consulting a mutable model catalog.
+//!
+//! `--tools-changed` asks what a mid-loop tool-list change accepts, in three requests that
+//! all freeze the deferred mode's adaptive, summarized, max-effort thinking: `seed` (the
+//! same tool-calling seed with tools `[A]`), `changed_stripped` (the tool result after the
+//! seed's assistant message with tools `[A, B]`, every thinking block removed from the
+//! history, the last assistant message's included) and `changed_kept` (the same history
+//! and tools `[A, B]` with the seed's thinking kept unchanged). The appended `B` reuses
+//! the deferred mode's new tool definition. This mode's dry run prints all three bodies
+//! and `--out <dir>` saves bytes and measurements like the deferred mode. No outcome is
+//! assumed; the probe exists to find out.
 
 use std::{io::Write, path::PathBuf, sync::Arc, time::Duration};
 
@@ -90,6 +100,16 @@ enum DeferredCase {
     ControlB,
 }
 
+/// The tool appended when a follow-up changes the tool list. Both the deferred mode's
+/// immediate control and the tools-changed follow-ups push this definition unchanged.
+fn appended_tool_definition() -> Value {
+    json!({
+        "name": "X",
+        "description": "Read an additional fixed sample.",
+        "input_schema": {"type": "object", "properties": {}, "additionalProperties": false}
+    })
+}
+
 impl DeferredCase {
     fn name(self) -> &'static str {
         match self {
@@ -112,11 +132,7 @@ impl DeferredCase {
             json!({"type": "tool_search_tool_regex_20251119", "name": "tool_search_tool_regex"}),
         );
         if matches!(self, Self::Probe | Self::ControlB) {
-            let mut tool = json!({
-                "name": "X",
-                "description": "Read an additional fixed sample.",
-                "input_schema": {"type": "object", "properties": {}, "additionalProperties": false}
-            });
+            let mut tool = appended_tool_definition();
             if self == Self::Probe {
                 tool["defer_loading"] = json!(true);
             }
@@ -157,6 +173,85 @@ impl DeferredCase {
 struct DeferredFamily(DeferredCase);
 
 impl WireFamily for DeferredFamily {
+    fn shape(&self, frozen: &FrozenRenderConfig, opts: &CallOptions) -> Value {
+        self.0.patch(AnthropicMessages.shape(frozen, opts))
+    }
+
+    fn render_with_provenance(
+        &self,
+        frozen: &FrozenRenderConfig,
+        opts: &CallOptions,
+        provenance: Option<&mut broca_protocol::render_provenance::RenderProvenance>,
+    ) -> Vec<u8> {
+        let body = self
+            .0
+            .patch(AnthropicMessages.shape_with_provenance(frozen, opts, provenance));
+        if matches!(
+            frozen.system_prompt,
+            SystemPromptPolicy::RequiredIdentityLead { .. }
+        ) && frozen.claude_code_persona.is_some()
+        {
+            // The billing signature covers the entire body, so sign after the experimental edits.
+            let serialized = broca_provider::claude_code_persona::to_persona_json(&body);
+            broca_provider::claude_code_persona::sign_body(&serialized).into_bytes()
+        } else {
+            broca_protocol::canonical_json_bytes(&body)
+        }
+    }
+
+    fn endpoint(
+        &self,
+        frozen: &FrozenRenderConfig,
+        auth: &AuthHandle,
+        body: Vec<u8>,
+    ) -> HttpRequest {
+        AnthropicMessages.endpoint(frozen, auth, body)
+    }
+
+    fn normalizer(
+        &self,
+        frozen: &FrozenRenderConfig,
+        step_id: broca_protocol::StepId,
+    ) -> Box<dyn broca_provider::wire::StreamNormalizer> {
+        AnthropicMessages.normalizer(frozen, step_id)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToolsChangedCase {
+    Seed,
+    ChangedStripped,
+    ChangedKept,
+}
+
+impl ToolsChangedCase {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Seed => "seed",
+            Self::ChangedStripped => "changed_stripped",
+            Self::ChangedKept => "changed_kept",
+        }
+    }
+
+    fn patch(self, mut body: Value) -> Value {
+        // The only experimental edit is the appended tool, which reuses the deferred
+        // mode's `X` definition. Thinking removal happens in the prompt
+        // (`tool_loop` filters the assistant message), so the two follow-ups share
+        // the same history and tools apart from their thinking blocks.
+        if matches!(self, Self::ChangedStripped | Self::ChangedKept) {
+            let tools = body["tools"].as_array_mut().expect("rendered tools");
+            // Append at the end of the tools array so existing cache markers stay in place.
+            tools.push(appended_tool_definition());
+        }
+        body
+    }
+}
+
+// Only the appended tool declaration bypasses production shaping; authentication,
+// endpoint selection, compression and response normalization stay production.
+struct ToolsChangedFamily(ToolsChangedCase);
+
+impl WireFamily for ToolsChangedFamily {
     fn shape(&self, frozen: &FrozenRenderConfig, opts: &CallOptions) -> Value {
         self.0.patch(AnthropicMessages.shape(frozen, opts))
     }
@@ -539,10 +634,10 @@ fn first_sentence(message: &str) -> &str {
     message
 }
 
-fn deferred_row(case: DeferredCase, body: &[u8], answer: Option<&Answer>) -> Value {
+fn measurement_row(name: &str, body: &[u8], answer: Option<&Answer>) -> Value {
     let usage = answer.filter(|answer| answer.has_usage);
     json!({
-        "request_name": case.name(),
+        "request_name": name,
         "model": model_id(),
         "http_status": answer.and_then(|answer| answer.status),
         "error_first_sentence": answer.and_then(|answer| answer.error.as_ref())
@@ -552,6 +647,10 @@ fn deferred_row(case: DeferredCase, body: &[u8], answer: Option<&Answer>) -> Val
         "input_tokens": usage.map(|answer| answer.input_tokens),
         "request_body_sha256": format!("{:x}", Sha256::digest(body)),
     })
+}
+
+fn deferred_row(case: DeferredCase, body: &[u8], answer: Option<&Answer>) -> Value {
+    measurement_row(case.name(), body, answer)
 }
 
 struct DeferredOutput {
@@ -593,13 +692,14 @@ impl DeferredOutput {
     }
 
     fn body(&self, case: DeferredCase, body: &[u8]) -> std::io::Result<()> {
+        self.body_named(case.name(), body)
+    }
+
+    fn body_named(&self, name: &str, body: &[u8]) -> std::io::Result<()> {
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(
-                self.directory
-                    .join(format!("{}-{}.json", model_id(), case.name())),
-            )?;
+            .open(self.directory.join(format!("{}-{}.json", model_id(), name)))?;
         file.write_all(body)
     }
 
@@ -621,10 +721,17 @@ async fn deferred_request(
 ) -> Result<Answer, Box<dyn std::error::Error>> {
     use broca_core::Provider as _;
 
+    // The probe always sends to Anthropic's own endpoint, so it names that host for the
+    // transport's credential-host check instead of reading the vault record's list.
     let provider = broca_provider::LiveProvider::new(
         DeferredFamily(case),
         frozen.clone(),
         AuthHandle::Bearer(token.to_owned()),
+    )
+    .with_credential_hosts(
+        broca_provider::credential_hosts::CredentialHosts::from_record(Some(&[
+            "api.anthropic.com".to_owned(),
+        ])),
     );
     let body = provider.render_request(opts);
     if let Some(output) = output {
@@ -705,6 +812,111 @@ async fn deferred_run(
     ))
 }
 
+async fn tools_changed_request(
+    case: ToolsChangedCase,
+    frozen: &FrozenRenderConfig,
+    token: &str,
+    opts: &CallOptions,
+    dry: bool,
+    output: &mut Option<DeferredOutput>,
+) -> Result<Answer, Box<dyn std::error::Error>> {
+    use broca_core::Provider as _;
+
+    // The probe always sends to Anthropic's own endpoint, so it names that host for the
+    // transport's credential-host check instead of reading the vault record's list.
+    let provider = broca_provider::LiveProvider::new(
+        ToolsChangedFamily(case),
+        frozen.clone(),
+        AuthHandle::Bearer(token.to_owned()),
+    )
+    .with_credential_hosts(
+        broca_provider::credential_hosts::CredentialHosts::from_record(Some(&[
+            "api.anthropic.com".to_owned(),
+        ])),
+    );
+    let body = provider.render_request(opts);
+    if let Some(output) = output {
+        output.body_named(case.name(), &body)?;
+    }
+    println!(
+        "{} {}: {}",
+        if dry { "dry-run" } else { "request" },
+        case.name(),
+        std::str::from_utf8(&body)?
+    );
+    let answer = if dry {
+        dry_seed()
+    } else {
+        let step = match case {
+            ToolsChangedCase::Seed => 1,
+            ToolsChangedCase::ChangedStripped => 2,
+            ToolsChangedCase::ChangedKept => 3,
+        };
+        let answer = send(step, &provider, token, opts).await?;
+        print_result(case.name(), &answer);
+        answer
+    };
+    let row = measurement_row(case.name(), &body, (!dry).then_some(&answer));
+    println!("{row}");
+    if let Some(output) = output {
+        output.row(&row)?;
+    }
+    Ok(answer)
+}
+
+async fn tools_changed_run(
+    frozen: &FrozenRenderConfig,
+    token: &str,
+    dry: bool,
+    mut output: Option<DeferredOutput>,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let seed = tools_changed_request(
+        ToolsChangedCase::Seed,
+        frozen,
+        token,
+        &with_tools(seed_prompt(), ToolChoice::Auto),
+        dry,
+        &mut output,
+    )
+    .await?;
+    if !dry
+        && (!accepted(&seed)
+            || signed_thinking_count(&seed.content) == 0
+            || tool_results(&seed.content).is_empty())
+    {
+        return Ok("INCONCLUSIVE: the seed did not return signed thinking with a tool_use; nothing else was sent.".into());
+    }
+    let stripped = tools_changed_request(
+        ToolsChangedCase::ChangedStripped,
+        frozen,
+        token,
+        &tool_loop(&seed, true),
+        dry,
+        &mut output,
+    )
+    .await?;
+    let kept = tools_changed_request(
+        ToolsChangedCase::ChangedKept,
+        frozen,
+        token,
+        &tool_loop(&seed, false),
+        dry,
+        &mut output,
+    )
+    .await?;
+    if dry {
+        return Ok("DRY RUN: nothing sent; seed and two tools-changed follow-ups printed.".into());
+    }
+    Ok(format!(
+        "model {}: tools changed ([A] -> [A, B]): stripped thinking accepted={} (HTTP {:?}); kept thinking accepted={} (HTTP {:?}).",
+        model_id(),
+        accepted(&stripped),
+        stripped.status,
+        accepted(&kept),
+        kept.status
+    ))
+}
+
 async fn load_auth() -> Result<(String, Option<String>), Box<dyn std::error::Error>> {
     let credential = CredentialId::parse(CREDENTIAL.get().map_or(CREDENTIAL_ID, String::as_str))
         .ok_or("--credential is not a credential id (method:provider[:account])")?;
@@ -732,15 +944,17 @@ async fn load_auth() -> Result<(String, Option<String>), Box<dyn std::error::Err
 }
 
 async fn run() -> Result<String, Box<dyn std::error::Error>> {
-    let usage = "usage: anthropic-thinking-strip-probe [--dry-run] [--model <id>] [--credential <dev-tools handle id>] [--tool-first] [--deferred-tool [--out <dir>]]";
+    let usage = "usage: anthropic-thinking-strip-probe [--dry-run] [--model <id>] [--credential <dev-tools handle id>] [--tool-first] [--deferred-tool [--out <dir>]] [--tools-changed [--out <dir>]]";
     let mut dry = false;
     let mut deferred_tool = false;
+    let mut tools_changed = false;
     let mut output = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--dry-run" if !dry => dry = true,
-            "--deferred-tool" if !deferred_tool => deferred_tool = true,
+            "--deferred-tool" if !deferred_tool && !tools_changed => deferred_tool = true,
+            "--tools-changed" if !tools_changed && !deferred_tool => tools_changed = true,
             "--out" if output.is_none() => output = Some(PathBuf::from(args.next().ok_or(usage)?)),
             "--tool-first" if TOOL_FIRST.get().is_none() => {
                 TOOL_FIRST.set(true).map_err(|_| usage)?;
@@ -756,8 +970,8 @@ async fn run() -> Result<String, Box<dyn std::error::Error>> {
             _ => return Err(usage.into()),
         }
     }
-    if output.is_some() && !deferred_tool {
-        return Err("--out requires --deferred-tool".into());
+    if output.is_some() && !deferred_tool && !tools_changed {
+        return Err("--out requires --deferred-tool or --tools-changed".into());
     }
     let output = output.map(DeferredOutput::open).transpose()?;
     let thinking_disabled = broca_provider::variant::FrozenVariant {
@@ -774,12 +988,13 @@ async fn run() -> Result<String, Box<dyn std::error::Error>> {
         "anthropic-thinking-strip-probe",
         format!("anthropic-thinking-strip-probe-{}", std::process::id()),
     );
-    // The deferred-tool dry run needs neither a catalog nor the person's state root.
-    let state_root = if dry && deferred_tool {
+    // The deferred-tool and tools-changed dry runs need neither a catalog nor the
+    // person's state root.
+    let state_root = if dry && (deferred_tool || tools_changed) {
         None
     } else {
         let root = broca_module_serve::state_root::resolve_state_root()?;
-        if !deferred_tool {
+        if !deferred_tool && !tools_changed {
             broca_catalog::install_global_catalog_cache(Arc::new(
                 broca_catalog::CatalogCache::open(root.join("catalog/fusiform-lkg.json")),
             ));
@@ -815,6 +1030,10 @@ async fn run() -> Result<String, Box<dyn std::error::Error>> {
     if deferred_tool {
         let frozen = deferred_config(Some(&persona), &session)?;
         return deferred_run(&frozen, &token, dry, output).await;
+    }
+    if tools_changed {
+        let frozen = deferred_config(Some(&persona), &session)?;
+        return tools_changed_run(&frozen, &token, dry, output).await;
     }
     let thinking_on =
         resolve_provider(&token, &persona, &session, Some(THINKING_ON_VARIANT), None)?;
@@ -1130,6 +1349,86 @@ mod tests {
             assert_eq!(broca_provider::claude_code_persona::sign_body(&body), body);
             assert_no_prefix_override(&parsed);
         }
+    }
+
+    fn rendered_changed(case: ToolsChangedCase, opts: &CallOptions) -> Value {
+        let family = ToolsChangedFamily(case);
+        let frozen = frozen();
+        let bytes = family.render(&frozen, opts);
+        assert_eq!(bytes, family.render(&frozen, opts), "deterministic body");
+        let request = family.endpoint(&frozen, &AuthHandle::None, bytes.clone());
+        assert_eq!(request.body, bytes, "endpoint must send the recorded bytes");
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[test]
+    fn tools_changed_followups_differ_only_in_tools_and_thinking() {
+        let seed = dry_seed();
+        let seed_body = rendered_changed(
+            ToolsChangedCase::Seed,
+            &with_tools(seed_prompt(), ToolChoice::Auto),
+        );
+        let stripped = rendered_changed(ToolsChangedCase::ChangedStripped, &tool_loop(&seed, true));
+        let kept = rendered_changed(ToolsChangedCase::ChangedKept, &tool_loop(&seed, false));
+        for body in [&seed_body, &stripped, &kept] {
+            assert_no_prefix_override(body);
+        }
+        // The seed carries only the file tool; both follow-ups append the deferred
+        // mode's new tool definition.
+        assert_eq!(seed_body["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(stripped["tools"].as_array().unwrap().len(), 2);
+        assert_eq!(kept["tools"], stripped["tools"]);
+        assert_eq!(stripped["tools"][0], seed_body["tools"][0]);
+        assert_eq!(stripped["tools"][1], appended_tool_definition());
+        assert_eq!(
+            stripped["tools"][1],
+            rendered(DeferredCase::ControlB, &tool_loop(&seed, false))["tools"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()
+                .clone()
+        );
+        // All three freeze the same adaptive thinking.
+        for body in [&seed_body, &stripped, &kept] {
+            assert_eq!(body["thinking"]["type"], "adaptive");
+        }
+        assert_eq!(stripped["thinking"], seed_body["thinking"]);
+        assert_eq!(kept["thinking"], seed_body["thinking"]);
+        assert_eq!(stripped["system"], seed_body["system"]);
+        assert_eq!(kept["system"], seed_body["system"]);
+        // The stripped follow-up drops every thinking block; the kept one preserves
+        // the seed's signed thinking. Nothing else in the history may differ.
+        let stripped_assistant = &stripped["messages"][1]["content"];
+        let kept_assistant = &kept["messages"][1]["content"];
+        assert!(kept_assistant
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|block| block["type"] == "thinking" && block["signature"] == "dry-run-signature"));
+        assert!(stripped_assistant
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|block| block["type"] != "thinking"));
+        let mut kept_without_thinking = kept.clone();
+        kept_without_thinking["messages"][1]["content"] = kept_assistant
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|block| block["type"] != "thinking")
+            .cloned()
+            .collect();
+        assert_eq!(
+            kept_without_thinking, stripped,
+            "follow-ups differ only in thinking blocks"
+        );
+        assert_eq!(stripped["messages"][2], kept["messages"][2]);
+        let seed_messages = seed_body["messages"].as_array().unwrap().len();
+        assert_eq!(
+            stripped["messages"].as_array().unwrap().len(),
+            seed_messages + 2
+        );
     }
 
     #[test]
