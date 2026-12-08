@@ -503,8 +503,15 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         };
         let now = (self.now_ms)();
         let held = self.executor.provider_held_lifecycle();
+        let facts = broca_session_loop::run::open_run_facts(&self.session, &self.parts)
+            .await
+            .inspect_err(|error| {
+                tracing::warn!(run_id = %run_id.0, ?error, "read the refused run's facts");
+            })
+            .ok();
         broca_session_loop::run::end_run_with_error_and_interrupt_reason(
             &mut self.durable(),
+            facts,
             &run_id.0,
             RunFinishReason::Interrupted,
             &error,

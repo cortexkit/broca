@@ -3846,8 +3846,15 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         // A call a provider still holds is closed with the run, and nobody will collect its late
         // result, so the provider is asked to withdraw it.
         let held = self.executor.provider_held_lifecycle();
+        let facts = broca_session_loop::run::open_run_facts(&self.session, &self.parts)
+            .await
+            .inspect_err(|error| {
+                tracing::warn!(run_id = %run_id.0, ?error, "read the failed run's facts");
+            })
+            .ok();
         if let Err(error) = broca_session_loop::run::end_run_with_error(
             &mut self.durable(),
+            facts,
             &run_id.0,
             broca_protocol::RunFinishReason::Error,
             &error,

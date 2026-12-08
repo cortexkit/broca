@@ -188,7 +188,17 @@ pub(super) async fn end_with_error<W: Writer, P, T>(
     reason: RunFinishReason,
     error: &ProviderError,
 ) -> Result<Finished, LoopError> {
-    end_run_with_error(writer, run_id, reason, error, (seams.now_ms)(), seams.held).await
+    // The loop's writer already adds entry facts.
+    end_with(
+        writer,
+        run_id,
+        reason,
+        error,
+        (seams.now_ms)(),
+        None,
+        seams.held,
+    )
+    .await
 }
 
 /// Tells the held calls' lifecycle that each of `closed` has its close result durably, so a
@@ -378,27 +388,108 @@ pub(super) fn held_close_result(
     (result, CallOutcome::Interrupted, code)
 }
 
+/// What a writer that ends the session's unfinished latest run outside its loop gives the
+/// messages the end places (a tool turn it closes, a steer it places): the facts of that run's
+/// frozen admission, read from the run's start and setup parts in `parts`. Every owner's end
+/// below takes them, so a session never holds a message without its entry facts, which
+/// `session.read` and `session.head` refuse.
+pub async fn open_run_facts<W: Writer>(
+    writer: &W,
+    parts: &dyn Parts,
+) -> Result<crate::entries::RunFacts, LoopError> {
+    let run = writer
+        .operations()
+        .run
+        .as_ref()
+        .ok_or(LoopError::Unsupported("a session with no run to end"))?;
+    let admission = frozen_admission(run, parts)?;
+    let runner = runner_of_start(writer, parts, &run.run_id).await?;
+    let contract = admission.compaction_plan_version.is_some();
+    Ok(crate::entries::RunFacts::of(&admission, contract, runner))
+}
+
 /// Ends the session's unfinished latest run `run_id` as `reason`, with `error` on its end and
 /// `now_ms` as its time: the end the loop writes for a run that can't go on, durable before it
 /// returns, with the messages steered or delivered since the run's last step boundary. For the
-/// session's owner, when a run's loop stopped without writing an end.
+/// session's owner, when a run's loop stopped without writing an end. The messages the end
+/// places get `facts` ([`open_run_facts`]). With `None`, when those couldn't be read, the end
+/// is still written, without them, and a warning says so.
 ///
 /// A tool turn the run left open closes first, as a seal closes it ([`end_closing_turn`]); each
 /// call a provider still holds is withdrawn through `held` once the end is durable.
 pub async fn end_run_with_error<W: Writer>(
     writer: &mut W,
+    facts: Option<crate::entries::RunFacts>,
     run_id: &str,
     reason: RunFinishReason,
     error: &ProviderError,
     now_ms: u64,
     held: Option<&dyn ProviderHeldLifecycle>,
 ) -> Result<Finished, LoopError> {
-    end_run_with_error_and_interrupt_reason(writer, run_id, reason, error, now_ms, None, held).await
+    end_run_with_error_and_interrupt_reason(
+        writer, facts, run_id, reason, error, now_ms, None, held,
+    )
+    .await
 }
 
 /// [`end_run_with_error`] with the recorded interruption reason the actor's seal selected, so
 /// callers read the same cause whether the loop or its actor wrote the interrupted end.
+#[allow(clippy::too_many_arguments)]
 pub async fn end_run_with_error_and_interrupt_reason<W: Writer>(
+    writer: &mut W,
+    facts: Option<crate::entries::RunFacts>,
+    run_id: &str,
+    reason: RunFinishReason,
+    error: &ProviderError,
+    now_ms: u64,
+    interrupt_reason: Option<String>,
+    held: Option<&dyn ProviderHeldLifecycle>,
+) -> Result<Finished, LoopError> {
+    match facts {
+        Some(facts) => {
+            let mut placed = facts.placed(writer);
+            Box::pin(end_with(
+                &mut placed,
+                run_id,
+                reason,
+                error,
+                now_ms,
+                interrupt_reason,
+                held,
+            ))
+            .await
+        }
+        None => {
+            without_facts(run_id);
+            Box::pin(end_with(
+                writer,
+                run_id,
+                reason,
+                error,
+                now_ms,
+                interrupt_reason,
+                held,
+            ))
+            .await
+        }
+    }
+}
+
+/// An owner's end given no facts: the run's facts couldn't be read (its setup parts may be
+/// unreadable when the end is needed most, for one), so the end is written through the plain
+/// writer rather than not at all. A run that can never end is worse than a closed turn without
+/// its facts, which reads of the session then refuse.
+fn without_facts(run_id: &str) {
+    tracing::warn!(
+        %run_id,
+        "the run's facts could not be read; its end is written without them, so the tool turn \
+         it closes may be written without facts"
+    );
+}
+
+/// The run end of [`end_run_with_error_and_interrupt_reason`], through `writer` as it is: a
+/// writer that already adds entry facts.
+async fn end_with<W: Writer>(
     writer: &mut W,
     run_id: &str,
     reason: RunFinishReason,
@@ -452,8 +543,47 @@ async fn end_closing_turn<W: Writer>(
 /// Records a refused restart continuation and its interrupted terminal without dispatching
 /// anything. Set `record_resume` when the attempt failed before recording a resume entry;
 /// owners that already recorded it keep the existing entry instead of appending a duplicate.
-/// A tool turn the run left open closes first, as [`end_run_with_error`] closes it.
+/// A tool turn the run left open closes first, as [`end_run_with_error`] closes it, its messages
+/// placed with `facts` ([`open_run_facts`]), or without them, with a warning, given `None`.
 pub async fn end_restart_resume_refused<W: Writer>(
+    writer: &mut W,
+    facts: Option<crate::entries::RunFacts>,
+    run_id: &str,
+    error: &ProviderError,
+    now_ms: u64,
+    record_resume: bool,
+    held: Option<&dyn ProviderHeldLifecycle>,
+) -> Result<Finished, LoopError> {
+    match facts {
+        Some(facts) => {
+            let mut placed = facts.placed(writer);
+            Box::pin(restart_refused(
+                &mut placed,
+                run_id,
+                error,
+                now_ms,
+                record_resume,
+                held,
+            ))
+            .await
+        }
+        None => {
+            without_facts(run_id);
+            Box::pin(restart_refused(
+                writer,
+                run_id,
+                error,
+                now_ms,
+                record_resume,
+                held,
+            ))
+            .await
+        }
+    }
+}
+
+/// The records of [`end_restart_resume_refused`], through `writer` as it is.
+async fn restart_refused<W: Writer>(
     writer: &mut W,
     run_id: &str,
     error: &ProviderError,

@@ -141,6 +141,12 @@ fn deployment() -> broca_session_store::keys::DeploymentKey {
 
 /// Runs the two-call step to its end, or to the crash, and returns the backend.
 async fn run_batch(crash: bool) -> &'static MemoryBackend {
+    run_batch_with_parts(crash).await.0
+}
+
+/// [`run_batch`], also returning the setup parts the run stored, which its frozen admission is
+/// read back from.
+async fn run_batch_with_parts(crash: bool) -> (&'static MemoryBackend, MemoryParts) {
     let backend: &'static MemoryBackend = Box::leak(Box::default());
     let bind = BindIdentity::new("/synthetic", "early", "s1");
     let mut session = Session::create(
@@ -218,9 +224,10 @@ async fn run_batch(crash: bool) -> &'static MemoryBackend {
         pause_for_auth_at_start: None,
         account_continue: None,
     };
-    let ended = crate::run::run(&mut session, &mut MemoryParts::default(), admission, &seams).await;
+    let mut parts = MemoryParts::default();
+    let ended = crate::run::run(&mut session, &mut parts, admission, &seams).await;
     assert_eq!(ended.is_err(), crash, "{ended:?}");
-    backend
+    (backend, parts)
 }
 
 async fn reload(backend: &'static MemoryBackend) -> Session<&'static MemoryBackend> {
@@ -349,11 +356,13 @@ fn loop_failed() -> broca_protocol::ProviderError {
 /// append.
 #[tokio::test]
 async fn ending_a_failed_run_closes_its_open_batch_before_placing_a_steer() {
-    let backend = run_batch(true).await;
+    let (backend, parts) = run_batch_with_parts(true).await;
     let mut session = reload(backend).await;
     session.append(&[steer()], true).await.unwrap();
+    let facts = crate::run::open_run_facts(&session, &parts).await.unwrap();
     let ended = crate::run::end_run_with_error(
         &mut session,
+        Some(facts),
         "early",
         broca_protocol::RunFinishReason::Error,
         &loop_failed(),
@@ -402,7 +411,7 @@ impl broca_core::tool_plane::ProviderHeldLifecycle for Withdrawals {
 /// result, and its provider is asked to withdraw it, since nobody will collect its late result.
 #[tokio::test]
 async fn ending_a_failed_run_withdraws_a_call_its_provider_holds() {
-    let backend = run_batch(true).await;
+    let (backend, parts) = run_batch_with_parts(true).await;
     let mut session = reload(backend).await;
     let batch = Writer::operations(&session)
         .run
@@ -429,8 +438,10 @@ async fn ending_a_failed_run_withdraws_a_call_its_provider_holds() {
         .await
         .unwrap();
     let withdrawals = Withdrawals::default();
+    let facts = crate::run::open_run_facts(&session, &parts).await.unwrap();
     let ended = crate::run::end_run_with_error(
         &mut session,
+        Some(facts),
         "early",
         broca_protocol::RunFinishReason::Error,
         &loop_failed(),
@@ -459,4 +470,153 @@ async fn ending_a_failed_run_withdraws_a_call_its_provider_holds() {
         });
     assert!(held_close, "bash-1 gets the held close result");
     assert_eq!(*withdrawals.0.lock().unwrap(), ["bash-1"]);
+}
+
+/// Each way the session's owner ends a run outside its loop, with the run's tool batch open: a
+/// failed loop's end, an end with the interruption reason the owner chose, and a refused
+/// restart resume. Each closes the turn and places its results message, which carries its entry
+/// facts like every other message, and the turn its calls' facts: `session.read` and
+/// `session.head` refuse a session holding a message without them.
+#[tokio::test]
+async fn every_owner_end_places_the_closed_turn_with_its_facts() {
+    // Every path is checked before the test fails, so a failure names each one missing facts.
+    let mut missing = Vec::new();
+    for path in ["failed", "interrupt_reason", "restart_refused"] {
+        let (backend, parts) = run_batch_with_parts(true).await;
+        let mut session = reload(backend).await;
+        assert!(
+            Writer::conversation(&session).open_tool_turn().is_some(),
+            "{path}: the run left its tool turn open"
+        );
+        let facts = crate::run::open_run_facts(&session, &parts).await.unwrap();
+        let now = 1_800_000_000_002;
+        let reason = broca_protocol::RunFinishReason::Interrupted;
+        let ended = match path {
+            "failed" => {
+                crate::run::end_run_with_error(
+                    &mut session,
+                    Some(facts),
+                    "early",
+                    reason,
+                    &loop_failed(),
+                    now,
+                    None,
+                )
+                .await
+            }
+            "interrupt_reason" => {
+                crate::run::end_run_with_error_and_interrupt_reason(
+                    &mut session,
+                    Some(facts),
+                    "early",
+                    reason,
+                    &loop_failed(),
+                    now,
+                    Some("runner_crash".into()),
+                    None,
+                )
+                .await
+            }
+            _ => {
+                crate::run::end_restart_resume_refused(
+                    &mut session,
+                    Some(facts),
+                    "early",
+                    &loop_failed(),
+                    now,
+                    true,
+                    None,
+                )
+                .await
+            }
+        };
+        assert!(ended.is_ok(), "{path}: {ended:?}");
+        let entries = session.entries(1, usize::MAX).await.unwrap();
+        assert!(
+            entries.iter().any(|entry| entry.message.role == Role::Tool),
+            "{path}: the end placed the turn's results"
+        );
+        for entry in &entries {
+            if entry.state.facts.is_none() {
+                missing.push(format!(
+                    "{path}: message {} has no entry facts",
+                    entry.ordinal
+                ));
+            }
+            let calls = entry
+                .message
+                .content
+                .iter()
+                .any(|block| matches!(block, ContentBlock::ToolCall(_)));
+            if calls && entry.state.turn.is_none() {
+                missing.push(format!(
+                    "{path}: tool turn {} has no turn facts",
+                    entry.ordinal
+                ));
+            }
+        }
+    }
+    assert!(missing.is_empty(), "{missing:#?}");
+}
+
+/// An owner's end given no facts, as when the run's setup parts can't be read, still ends the
+/// run, closing its open tool turn, through each of the three ways: a run that could never end
+/// would be worse than a closed turn without its facts.
+#[tokio::test]
+async fn every_owner_end_without_facts_still_ends_the_run() {
+    for path in ["failed", "interrupt_reason", "restart_refused"] {
+        let backend = run_batch(true).await;
+        let mut session = reload(backend).await;
+        let now = 1_800_000_000_002;
+        let ended = match path {
+            "failed" => {
+                crate::run::end_run_with_error(
+                    &mut session,
+                    None,
+                    "early",
+                    broca_protocol::RunFinishReason::Error,
+                    &loop_failed(),
+                    now,
+                    None,
+                )
+                .await
+            }
+            "interrupt_reason" => {
+                crate::run::end_run_with_error_and_interrupt_reason(
+                    &mut session,
+                    None,
+                    "early",
+                    broca_protocol::RunFinishReason::Interrupted,
+                    &loop_failed(),
+                    now,
+                    Some("runner_crash".into()),
+                    None,
+                )
+                .await
+            }
+            _ => {
+                crate::run::end_restart_resume_refused(
+                    &mut session,
+                    None,
+                    "early",
+                    &loop_failed(),
+                    now,
+                    true,
+                    None,
+                )
+                .await
+            }
+        };
+        assert!(ended.is_ok(), "{path}: {ended:?}");
+        let expected = match path {
+            "failed" => broca_protocol::RunFinishReason::Error,
+            _ => broca_protocol::RunFinishReason::Interrupted,
+        };
+        let run = Writer::operations(&session).run.clone().expect("a run");
+        assert_eq!(run.finished, Some(expected), "{path}: the run ended");
+        assert!(
+            Writer::conversation(&session).open_tool_turn().is_none(),
+            "{path}: the tool turn closes with the run"
+        );
+    }
 }

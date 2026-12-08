@@ -73,7 +73,7 @@ mod close_out;
 mod limits;
 pub use close_out::{
     end_restart_resume_refused, end_run_with_error, end_run_with_error_and_interrupt_reason,
-    SIGN_IN_WAIT_LIMIT_MS,
+    open_run_facts, SIGN_IN_WAIT_LIMIT_MS,
 };
 use close_out::{
     end_with_error, finished, held_close_result, missing_sign_in_end, never_dispatched_close_out,
@@ -562,22 +562,7 @@ where
         rules,
         checkpoint,
     });
-    let mut placed = Placed {
-        calls: Default::default(),
-        floor_mid: Default::default(),
-        runner,
-        rich_ui: admission
-            .manifest
-            .as_ref()
-            .and_then(|manifest| manifest.rich_ui.as_ref())
-            .and_then(crate::entries::rich_ui),
-        facts: Tags::for_session(
-            contract,
-            admission.manifest.as_deref(),
-            &admission.render_config,
-        ),
-        inner: writer,
-    };
+    let mut placed = Placed::for_run(writer, &admission, contract, runner);
     let start_seq = admit(
         &mut placed,
         &admission,
@@ -762,6 +747,15 @@ where
             .open_batch
             .as_ref()
             .is_some_and(|batch| batch.calls.iter().any(|call| call.held.is_some()));
+    // Every record this resume writes goes through a writer that adds entry facts, including
+    // the run ends written before anything is resumed below (a refused resume, a stale or
+    // missing sign-in, a changed account): such an end closes the tool turn the run left open,
+    // and the results message it places must carry its facts like any other, or reads of the
+    // session refuse it.
+    let runner = runner_of_start(writer, parts, &admission.run_id).await?;
+    let contract = admission.compaction_plan_version.is_some();
+    let mut placed = Placed::for_run(writer, &admission, contract, runner);
+    let writer = &mut placed;
     // A cancel tripped before a paused run resumes ends it `Cancelled` before anything else a
     // resume does: nothing is refrozen, no resume is recorded, an account limit isn't waited
     // on, and no model is called. An interrupt queued behind a paused run ends it this way.
@@ -787,7 +781,6 @@ where
             ..finished(writer, RunFinishReason::Interrupted)
         });
     }
-    let runner = runner_of_start(writer, parts, &admission.run_id).await?;
     let mut sign_in = None;
     let mut sign_in_error = seams.pause_for_auth_at_start.clone();
     let account_ready = resolution == Resolution::Paused(PauseReason::AccountLimit)
@@ -930,6 +923,13 @@ where
     // A resume that will call the provider again first confirms the provider still renders the
     // run's requests byte for byte. A changed renderer or render config would bust the prompt
     // cache or make the conversation invalid for the provider.
+    // A run whose strict schema was downgraded froze that downgrade with its config (see
+    // `frozen_admission`), but its provider is rebuilt from the config its start recorded,
+    // which still asks for the strict schema. Downgrade the provider first, as a move to
+    // another account does, so it renders, and is compared, as the run has rendered since.
+    if run_state(writer).structured_downgraded {
+        seams.provider.downgrade_structured_output();
+    }
     let provider_config = crate::repetition::provider_config(&admission.render_config);
     let drift = match resolution {
         _ if cancelling_held || seams.pause_for_auth_at_start.is_some() => None,
@@ -998,23 +998,6 @@ where
         }
     }
     let drift = drift.filter(|_| !matches!(resolution, Resolution::Paused(_)));
-    let mut placed = Placed {
-        calls: Default::default(),
-        floor_mid: Default::default(),
-        runner,
-        rich_ui: admission
-            .manifest
-            .as_ref()
-            .and_then(|manifest| manifest.rich_ui.as_ref())
-            .and_then(crate::entries::rich_ui),
-        facts: Tags::for_session(
-            admission.compaction_plan_version.is_some(),
-            admission.manifest.as_deref(),
-            &admission.render_config,
-        ),
-        inner: writer,
-    };
-    let writer = &mut placed;
     // A durable step that called `submit_result` may survive a crash before the barrier that
     // ends its run. Its calls are never sent on recovery: the run ends here exactly as the live
     // path would have ended it, and the resume redoes nothing.

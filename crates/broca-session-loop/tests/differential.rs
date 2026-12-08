@@ -3126,15 +3126,9 @@ async fn new_source_with_plane(
     };
     let spy = compaction()
         .map(|script| Arc::new(PROVIDER_READ.sync_scope(read, || CompactionSpy::new(&script))));
+    // A resumed run's provider is built from the config its start recorded, as production
+    // builds it: a strict schema the run downgraded since is the loop's to downgrade again.
     let provider = ScriptedProvider::new(steps);
-    if held
-        .iter()
-        .any(|record| matches!(record, Record::StructuredDowngraded(_)))
-    {
-        provider
-            .downgraded
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-    }
     if !held.is_empty() {
         provider.resuming();
     }
@@ -3532,13 +3526,23 @@ async fn ids_resolve(session: &Session<&MemoryBackend>) {
 /// Every tool turn the session placed carries the facts of its calls (`TurnFacts`), whichever
 /// way the turn closed: its results arriving, a crash's close-out, a cancel, or a batch that
 /// sent nothing. `session.read` serves each call's key and dispatch from them, and no two calls
-/// of a turn share a key.
+/// of a turn share a key. Under [`EVERY_ENTRY_HAS_FACTS`], every message also has its entry
+/// facts, checked first so a failure names the message `session.read` would refuse.
 async fn turns_have_facts(session: &Session<&MemoryBackend>) {
-    for entry in session
+    let entries = session
         .entries(1, usize::MAX)
         .await
-        .expect("the entries read")
-    {
+        .expect("the entries read");
+    if EVERY_ENTRY_HAS_FACTS.try_with(|_| ()).is_ok() {
+        for entry in &entries {
+            assert!(
+                entry.state.facts.is_some(),
+                "message {} has no entry facts",
+                entry.ordinal
+            );
+        }
+    }
+    for entry in entries {
         let calls = entry
             .message
             .content
@@ -4048,6 +4052,13 @@ tokio::task_local! {
     static RESUME_REQUESTS: Requests;
 }
 
+tokio::task_local! {
+    /// Set around a test whose sessions must give every message its entry facts, which
+    /// [`turns_have_facts`] then checks: `session.read` and `session.head` refuse a session that
+    /// holds a message without them.
+    static EVERY_ENTRY_HAS_FACTS: ();
+}
+
 /// At every cut of the new loop's log of `scenario` where the run was still running (no pause,
 /// no end), pins the records the loop's crash-orphan seal writes. Asserts some cut seals. A run
 /// the seal paused for the restart must then continue as the uninterrupted run did
@@ -4182,6 +4193,18 @@ async fn every_cut_of_an_unsent_call_seals_alike() {
 #[tokio::test]
 async fn every_cut_of_parallel_calls_seals_alike() {
     compare_seal_every_cut(tool_run()).await;
+}
+
+/// A run a restart paused with its tool batch open, whose resume is then refused (here because
+/// the provider renders with another config than the run froze), closes that batch as it ends
+/// the run. The results message the close places carries its entry facts, and the turn its
+/// calls' facts, as everywhere else the loop places a message: without them every read of the
+/// session would refuse it.
+#[tokio::test]
+async fn a_refused_resume_after_a_restart_pause_gives_the_closed_turn_its_facts() {
+    EVERY_ENTRY_HAS_FACTS
+        .scope((), compare_drifted(compare_seal_every_cut(tool_run())))
+        .await;
 }
 
 fn sequential_tool_run() -> Scenario {

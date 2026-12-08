@@ -284,6 +284,65 @@ impl<W: Writer> Placed<'_, W> {
     }
 }
 
+/// What a writer gives the messages of one run, read from the run's frozen admission: the facts
+/// its plan and frozen render config give them and the run's own part numbering. Built once, it
+/// wraps any writer of that run's session in a [`Placed`] ([`RunFacts::placed`]), so a writer
+/// that ends the run outside its loop places a closed tool turn with its facts too.
+#[derive(Debug, Clone)]
+pub struct RunFacts {
+    facts: Tags,
+    rich_ui: Option<RichUi>,
+    runner: Option<RunnerTags>,
+}
+
+impl RunFacts {
+    /// The facts of the run `admission` admitted, numbered under `runner`. `contract` is whether
+    /// the session is on the current compaction contract.
+    pub(crate) fn of(
+        admission: &crate::Admission,
+        contract: bool,
+        runner: Option<RunnerTags>,
+    ) -> Self {
+        Self {
+            facts: Tags::for_session(
+                contract,
+                admission.manifest.as_deref(),
+                &admission.render_config,
+            ),
+            rich_ui: admission
+                .manifest
+                .as_ref()
+                .and_then(|manifest| manifest.rich_ui.as_ref())
+                .and_then(rich_ui),
+            runner,
+        }
+    }
+
+    /// `inner`, adding these facts to every message a batch appended through it places.
+    pub fn placed<W>(self, inner: &mut W) -> Placed<'_, W> {
+        Placed {
+            inner,
+            facts: self.facts,
+            calls: Default::default(),
+            rich_ui: self.rich_ui,
+            runner: self.runner,
+            floor_mid: Default::default(),
+        }
+    }
+}
+
+impl<'w, W> Placed<'w, W> {
+    /// A writer for the run `admission` admitted (see [`RunFacts::of`]).
+    pub(crate) fn for_run(
+        inner: &'w mut W,
+        admission: &crate::Admission,
+        contract: bool,
+        runner: Option<RunnerTags>,
+    ) -> Self {
+        RunFacts::of(admission, contract, runner).placed(inner)
+    }
+}
+
 /// The view under which a model-written message was written: the newest view applied by the
 /// step that writes the message, whether that step applied or kept it.
 fn written_under(operations: &Operations) -> Option<ViewRef> {
