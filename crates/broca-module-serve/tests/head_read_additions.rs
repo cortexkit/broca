@@ -376,6 +376,104 @@ async fn store_head_run_error_carries_provider_code_from_status() {
     head_run_error_matches_status("store").await;
 }
 
+#[cfg(feature = "test-clock")]
+#[tokio::test]
+async fn repeated_session_release_survives_a_windows_head_lookup_error() {
+    use broca_module::store_open::next_head_probe_for_test;
+    use broca_records::session_storage::{session_storage_head, StorageClass};
+    use subc_protocol::FrameType;
+
+    let mut rig = Rig::start_with_retention("release-windows-head-error").await;
+    rig.script.push(&[Step::Text("ready")]);
+    let sent = rig
+        .send_with(
+            "kept",
+            "a session to release",
+            None,
+            json!({"retention_policy": {"keep":"none","archive_after_days":0,"backup":false,"request_dumps":false}}),
+        )
+        .await;
+    assert_eq!(sent.header.ty, FrameType::Response);
+    rig.wait_idle().await;
+    let head = session_storage_head(
+        &rig.dir,
+        StorageClass::Ephemeral,
+        &broca_core::session_addr(&rig.session),
+    );
+    let release = json!({"method":"session.release","params":{}});
+
+    // The same lookup error before any deletion must still be a wire refusal.
+    next_head_probe_for_test(head.clone(), || Err(std::io::Error::from_raw_os_error(5)));
+    let refused = rig.request(7, release.clone()).await;
+    assert_eq!(refused.header.ty, FrameType::Error);
+    let error: serde_json::Value = serde_json::from_slice(&refused.body).unwrap();
+    assert_eq!(error["code"], "open_failed", "{error}");
+    assert_eq!(
+        error["message"],
+        "open failed: broca could not locate this session. Try again."
+    );
+    assert!(error["detail"].is_null(), "{error}");
+
+    let first = rig.request(7, release.clone()).await;
+    assert_eq!(result(&first), json!({"state":"deleted"}));
+    for code in [5, 303] {
+        // A path through a directory pending deletion can fail both the migration preflight's
+        // lookup and the deletion proof's metadata recheck, even when its head is gone.
+        let retry = head.clone();
+        next_head_probe_for_test(head.clone(), move || {
+            next_head_probe_for_test(retry, move || Err(std::io::Error::from_raw_os_error(code)));
+            Err(std::io::Error::from_raw_os_error(code))
+        });
+        let again = rig.request(7, release.clone()).await;
+        assert_eq!(
+            again.header.ty,
+            FrameType::Response,
+            "{code}: {}",
+            String::from_utf8_lossy(&again.body)
+        );
+        assert_eq!(result(&again), json!({"state":"absent"}));
+    }
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn session_release_still_refuses_a_moved_session() {
+    use broca_records::move_fence::{atomic_json, Moved};
+
+    let mut rig = Rig::start_with_retention("release-moved").await;
+    rig.script.push(&[Step::Text("ready")]);
+    let sent = rig.send("plain", "a session to move", None).await;
+    assert_eq!(sent.header.ty, subc_protocol::FrameType::Response);
+    rig.wait_idle().await;
+    let fence = rig
+        .dir
+        .join("session-store-moves/fences")
+        .join(broca_core::session_addr(&rig.session))
+        .with_extension("moved");
+    atomic_json(
+        &rig.dir,
+        &fence,
+        &Moved {
+            cut_id: "cut".into(),
+            holder: "destination".into(),
+            lineage_id: "lineage".into(),
+        },
+    )
+    .unwrap();
+
+    let reply = rig
+        .request(7, json!({"method":"session.release","params":{}}))
+        .await;
+    assert_eq!(reply.header.ty, subc_protocol::FrameType::Error);
+    let error: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+    assert_eq!(
+        error["code"],
+        cortexkit_role_llm_runner::errors::SESSION_HELD_ELSEWHERE,
+        "{error}"
+    );
+    rig.finish().await;
+}
+
 /// A head serves the session's storage policy (llm-runner `session_retention`): the one broca
 /// assigns when the session's first send carried none, or the one that send carried. A policy
 /// asking for request dumps, which broca doesn't save, is flagged in `retention_state`. Its owner's release of an idle session deletes it at once, and the

@@ -580,6 +580,77 @@ fn fail_windows_head_lookup(head: PathBuf, code: i32) {
 }
 
 #[cfg(feature = "test-clock")]
+async fn released_retention_session(name: &str) -> (Rig, BindIdentity, PathBuf) {
+    use crate::serve::ServeHandler;
+    use cortexkit_role_llm_runner::session_retention::ReleaseState;
+
+    let rig = Rig::new(name, Duration::from_secs(600)).await;
+    let key = rig.key("released");
+    rig.seed_in(
+        StorageClass::Ordinary,
+        &key,
+        &[
+            store_start("r1", None, STARTED_MS),
+            store_end("r1", ENDED_MS),
+            store_billed("r1"),
+        ],
+        false,
+    )
+    .await;
+    let reply = rig.registry.session_release(&key, None).await.unwrap();
+    assert_eq!(reply.state, ReleaseState::deleted());
+    let clean_repeat = rig.registry.session_release(&key, None).await.unwrap();
+    assert_eq!(clean_repeat.state, ReleaseState::absent());
+    let head = broca_records::session_storage::session_storage_head(
+        &rig.root,
+        StorageClass::Ordinary,
+        &addr(&key).0,
+    );
+    (rig, key, head)
+}
+
+#[cfg(feature = "test-clock")]
+#[tokio::test]
+async fn repeated_session_release_after_proven_deletion_answers_absent() {
+    use crate::serve::ServeHandler;
+    use cortexkit_role_llm_runner::session_retention::ReleaseState;
+
+    let (rig, key, head) = released_retention_session("release-deleted-head-error").await;
+    // Fail both metadata probes with Win32 ERROR_ACCESS_DENIED or ERROR_DELETE_PENDING.
+    // The marker and directory listing still prove that there is no session to release.
+    for code in [5, 303] {
+        fail_head_metadata_probe(head.clone(), code, || {});
+        let reply = rig.registry.session_release(&key, None).await;
+        assert!(
+            matches!(&reply, Ok(reply) if reply.state == ReleaseState::absent()),
+            "{code}: {reply:?}"
+        );
+    }
+}
+
+#[cfg(feature = "test-clock")]
+#[tokio::test]
+async fn repeated_session_release_with_a_live_copy_preserves_open_failed() {
+    use crate::serve::{ServeHandler, SessionChangeError};
+
+    let (rig, key, head) = released_retention_session("release-live-head-error").await;
+    // A prior release's marker does not prove that a new session at the address is gone.
+    rig.seed_in(
+        StorageClass::Ephemeral,
+        &key,
+        &[store_start("r2", None, ENDED_MS + 1_000)],
+        false,
+    )
+    .await;
+    fail_windows_head_lookup(head, 5);
+    let reply = rig.registry.session_release(&key, None).await;
+    assert!(
+        matches!(&reply, Err(SessionChangeError::Transient(reason)) if reason == "open failed: broca could not locate this session. Try again."),
+        "{reply:?}"
+    );
+}
+
+#[cfg(feature = "test-clock")]
 #[tokio::test]
 async fn session_read_after_proven_seconds_deletion_answers_expired() {
     use crate::serve::{ServeError, ServeHandler, SessionReadRequest};

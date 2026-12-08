@@ -1921,7 +1921,7 @@ fn head_class(state_root: &Path, key: &BindIdentity) -> Result<Option<StorageCla
 }
 
 fn head_present(head: &Path) -> std::io::Result<bool> {
-    #[cfg(all(test, feature = "test-clock"))]
+    #[cfg(feature = "test-clock")]
     if let Some((_, probe)) = HEAD_PROBE.with(|pending| {
         let mut pending = pending.borrow_mut();
         if pending.as_ref().is_some_and(|(path, _)| path == head) {
@@ -1939,19 +1939,21 @@ fn head_present(head: &Path) -> std::io::Result<bool> {
     }
 }
 
-#[cfg(all(test, feature = "test-clock"))]
+#[cfg(feature = "test-clock")]
 type HeadProbe = (
     std::path::PathBuf,
     Box<dyn FnOnce() -> std::io::Result<bool>>,
 );
 
-#[cfg(all(test, feature = "test-clock"))]
+#[cfg(feature = "test-clock")]
 thread_local! {
     static HEAD_PROBE: std::cell::RefCell<Option<HeadProbe>> = const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(all(test, feature = "test-clock"))]
-pub(crate) fn next_head_probe_for_test(
+/// Overrides one head lookup on the current thread, including in an in-process wire test.
+#[cfg(feature = "test-clock")]
+#[doc(hidden)]
+pub fn next_head_probe_for_test(
     path: std::path::PathBuf,
     probe: impl FnOnce() -> std::io::Result<bool> + 'static,
 ) {

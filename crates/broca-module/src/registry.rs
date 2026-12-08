@@ -2568,10 +2568,15 @@ impl LineageRegistry {
         use crate::actor::{LineageCmd, ReleaseOutcome};
         use cortexkit_role_llm_runner::session_retention::ReleaseState;
         loop {
-            self.check_move(key, true)?;
+            // actor_for checks move fences before trying to open the session.
             let handle = match self.actor_for(key).await {
                 Err(OpenError::UnknownSession | OpenError::Expired { .. }) => {
                     return Ok(ReleaseOutcome::Released(ReleaseState::absent()))
+                }
+                // Deletion can win after preflight. A prior marker alone is not enough: a
+                // newly created session may hold the address.
+                Err(OpenError::Open(_)) if self.policy_deleted_without_head(key) => {
+                    return Ok(ReleaseOutcome::Released(ReleaseState::absent()));
                 }
                 handle => handle?,
             };

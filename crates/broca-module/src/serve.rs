@@ -1885,6 +1885,11 @@ pub trait ServeHandler: Send + Sync {
     async fn check_migration(&self, _session: &LineageKey, _write: bool) -> Result<(), ServeError> {
         Ok(())
     }
+    /// Honor move fences before release. A handler with a retention store can let a repeat
+    /// proceed when it proves the session was deleted rather than moved.
+    async fn check_release_migration(&self, session: &LineageKey) -> Result<(), ServeError> {
+        self.check_migration(session, true).await
+    }
     /// Whether the executor has installed the writer's compaction plane.
     fn compaction_supported(&self) -> bool {
         false
@@ -2779,6 +2784,14 @@ impl ServeHandler for crate::LineageRegistry {
             return Ok(());
         }
         result
+    }
+    async fn check_release_migration(&self, session: &LineageKey) -> Result<(), ServeError> {
+        match self.check_move(session, true) {
+            // A directory pending deletion can fail a head lookup instead of appearing absent.
+            // Let release answer only if retention can establish that no live head remains.
+            Err(OpenError::Open(_)) if self.policy_deleted_without_head(session) => Ok(()),
+            result => result.map_err(ServeError::from),
+        }
     }
     fn compaction_supported(&self) -> bool {
         crate::LineageRegistry::compaction_supported(self)

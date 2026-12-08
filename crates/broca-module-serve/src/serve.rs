@@ -2659,7 +2659,12 @@ where
         let session_read = matches!(method, OP_READ | OP_HEAD | OP_RUN_RESULT | OP_RUN_TOOL_CALLS | OP_RUN_EVENT_GET | OP_STATUS | OP_RUN_ADMISSION | OP_SUBSCRIBE | OP_BASELINE | OP_TAG_MAP | OP_REQUEST_DUMP | broca_wire::plan_view::OP_SESSION_PLAN_VIEW | "session.upload_status" | cortexkit_role_llm_runner::ops::SESSION_HISTORY | cortexkit_role_llm_runner::ops::SESSION_OUTPUT_REFS | cortexkit_role_llm_runner::ops::SESSION_OUTPUT_REF_READ)
             || method == cortexkit_role_llm_runner::ops::SESSION_MEDIA_READ;
         if write || session_read {
-            if let Err(error) = handler.check_migration(&session, write).await {
+            let migration = if method == OP_RELEASE {
+                handler.check_release_migration(&session).await
+            } else {
+                handler.check_migration(&session, write).await
+            };
+            if let Err(error) = migration {
                 return send_serve_error(&writer, ver, channel, epoch, corr, &error).await;
             }
         }
