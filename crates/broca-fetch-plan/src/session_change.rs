@@ -137,6 +137,7 @@ pub fn check_applying_model(
         crate::CompactionSupport::Supported,
         crate::OutputRefsSupport::Supported,
         true,
+        crate::plan::CacheSource::Stored,
     )?;
     crate::admit::check_plan_model(&plan, &model.provider_module_id, &model.model_id, variant)
         .map_err(|mismatch| crate::Refusal::PendingPlanModelMismatch {

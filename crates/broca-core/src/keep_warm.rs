@@ -49,8 +49,10 @@ impl WarmCosts {
 }
 
 /// Why a keep-warm sends no more warms, as the step report maps them (llm-runner `warming`):
-/// `auto` reached the cost of one cache rewrite (`cost-cap`).
+/// `auto` or `tool_waits` reached the cost of one cache rewrite (`cost-cap`).
 pub const STOP_BUDGET: &str = "budget";
+/// The run ended, and `tool_waits` doesn't warm a finished run (`run-ended`).
+pub const STOP_RUN_ENDED: &str = "run_ended";
 /// `always` or `hours` sent [`WARM_COUNT_CAP`] warms since the last real request (`count-cap`).
 pub const STOP_COUNT_CAP: &str = "count_cap";
 /// `hours`, and the warm fell due outside its window (`outside-hours`).
@@ -59,9 +61,9 @@ pub const STOP_OUTSIDE_HOURS: &str = "outside_hours";
 pub use broca_protocol::request::WARM_COUNT_CAP;
 
 /// Whether `keep_warm` lets one more warm go out at `now_ms`, after `warms` warms costing
-/// `spent` since the last real request. Only `auto` is priced: it buys reads while they stay
-/// below one cache rewrite (`costs`). `always` and `hours` stop at [`WARM_COUNT_CAP`], and `hours`
-/// sends only inside its window. Answers the stop reason, with a detail for the log, otherwise.
+/// `spent` since the last real request. `auto` and `tool_waits` buy reads while they stay below
+/// one cache rewrite (`costs`). `always` and `hours` stop at [`WARM_COUNT_CAP`], and `hours` sends
+/// only inside its window. Answers the stop reason, with a detail for the log, otherwise.
 pub fn allows_warm(
     keep_warm: &broca_protocol::request::KeepWarm,
     costs: Result<WarmCosts, String>,
@@ -71,7 +73,7 @@ pub fn allows_warm(
 ) -> Result<(), (&'static str, String)> {
     use broca_protocol::request::KeepWarm;
     match keep_warm {
-        KeepWarm::Auto => match costs {
+        KeepWarm::Auto | KeepWarm::ToolWaits => match costs {
             Ok(costs) if costs.allows_next(spent) => Ok(()),
             Ok(_) => Err((
                 STOP_BUDGET,

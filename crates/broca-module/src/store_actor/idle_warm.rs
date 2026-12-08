@@ -88,6 +88,9 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> su
         if !keep_warm.warms() {
             return Err("keep_warm_off".into());
         }
+        if !keep_warm.warms_when_idle() {
+            return Err(broca_core::keep_warm::STOP_RUN_ENDED.into());
+        }
         let config =
             super::warm::run_config(run, start, &self.parts).map_err(|e| format!("{e:?}"))?;
         let declaration = self

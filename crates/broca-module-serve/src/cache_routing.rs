@@ -340,9 +340,7 @@ pub fn send_cache_refusal(
             "a send carrying plan sets its cache policy as plan.cache",
         ));
     }
-    cortexkit_role_llm_runner::cache::check_send_value(cache)
-        .and_then(|cache| broca_fetch_plan::check_zone(&cache, "cache"))
-        .err()
+    broca_fetch_plan::plan::send_cache(cache).err()
 }
 
 /// The provider id of OpenAI's own API, the one hint provider whose endpoints accept a 24h

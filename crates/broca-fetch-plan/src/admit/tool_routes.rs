@@ -65,7 +65,9 @@ pub(super) fn freeze_marks(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plan::{parse_plan_supporting_routes, CompactionSupport, OutputRefsSupport};
+    use crate::plan::{
+        parse_plan_supporting_routes, CacheSource, CompactionSupport, OutputRefsSupport,
+    };
 
     struct Catalog(Value);
 
@@ -122,6 +124,7 @@ mod tests {
             CompactionSupport::Unsupported,
             OutputRefsSupport::Unsupported,
             declared,
+            CacheSource::Admission,
         )
     }
 

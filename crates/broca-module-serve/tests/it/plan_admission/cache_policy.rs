@@ -144,3 +144,34 @@ async fn a_send_cache_is_refused_beside_a_plan_and_by_its_own_field() {
     assert!(admitter.calls().is_empty(), "no plan was fetched");
     rig.finish().await;
 }
+
+#[tokio::test]
+async fn tool_waits_has_the_same_refusal_bytes_as_an_unknown_mode() {
+    let (mut rig, admitter) = plan_rig("tool-waits-cache-refusals").await;
+    let mut replies = Vec::new();
+    for mode in ["unrecognized", "tool_waits"] {
+        let cache = json!({"keep_warm": mode});
+        let send = send_plan(
+            &mut rig,
+            7,
+            "send",
+            "hi",
+            None,
+            json!({"cache": cache.clone()}),
+        )
+        .await;
+        let mut plan = vector("plans/broca-head-no-compaction.json");
+        plan["cache"] = cache;
+        let planned = send_plan(&mut rig, 7, "plan", "hi", Some(&plan), json!({})).await;
+        for (frame, field) in [(&send, "cache"), (&planned, "plan.cache")] {
+            let error = error_body(frame);
+            assert_eq!(error["code"], "invalid_params", "{mode}: {error}");
+            assert_eq!(error["detail"]["field"], field, "{mode}: {error}");
+        }
+        replies.push((send.body, planned.body));
+    }
+    assert_eq!(replies[0], replies[1]);
+    assert!(rig.records().await.is_empty(), "nothing was written");
+    assert!(admitter.calls().is_empty(), "no plan was fetched");
+    rig.finish().await;
+}

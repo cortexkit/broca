@@ -213,11 +213,13 @@ fn cache_report(
         Some(broca_protocol::request::KeepWarm::Off) => Some(Warming::new(false)),
         Some(
             broca_protocol::request::KeepWarm::Auto
+            | broca_protocol::request::KeepWarm::ToolWaits
             | broca_protocol::request::KeepWarm::Always
             | broca_protocol::request::KeepWarm::Hours(_),
         ) => match stop {
             None | Some("tools_done" | "cancelled") => Some(Warming::new(true)),
             Some("budget") => Some(Warming::stopped("cost-cap")),
+            Some(broca_core::keep_warm::STOP_RUN_ENDED) => Some(Warming::stopped("run-ended")),
             Some("count_cap") => Some(Warming::stopped("count-cap")),
             Some("outside_hours") => Some(Warming::stopped("outside-hours")),
             Some("unsupported" | "warm_missed" | "quota") => Some(Warming::stopped("unsupported")),
@@ -390,6 +392,25 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn tool_waits_report_maps_run_ended() {
+        use broca_protocol::request::KeepWarm;
+        use broca_provider::spec::WireFamilyId;
+        let implicit = json!({"family_id": WireFamilyId::OpenAiResponsesChatgpt, "cache": null});
+        let report = cache_report(
+            &implicit,
+            "openai",
+            Some(&KeepWarm::ToolWaits),
+            Some("run_ended"),
+        )
+        .unwrap();
+        report.check().unwrap();
+        assert_eq!(
+            serde_json::to_value(report.warming).unwrap(),
+            json!({"on": false, "stop_reason": "run-ended"})
+        );
     }
 
     struct Publisher {

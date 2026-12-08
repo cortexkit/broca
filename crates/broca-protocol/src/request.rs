@@ -569,14 +569,17 @@ pub enum BudgetKind {
 }
 
 /// How a run keeps the provider's prompt cache warm (llm-runner `keep_warm`), as its admission
-/// took it from the session's cache policy. A run's start records it: `"auto"`, `"always"` or
-/// `{"hours": {"from", "to", "tz"}}`; `off` records nothing. Never part of the rendered request.
+/// took it from the session's cache policy. A run's start records it: `"auto"`, `"tool_waits"`,
+/// `"always"` or `{"hours": {"from", "to", "tz"}}`; `off` records nothing. Never part of the
+/// rendered request.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KeepWarm {
     /// Warm between turns and during tool waits, until the warms since the last real request
     /// cost as much as one cache rewrite.
     Auto,
+    /// Warm only during tool waits, with the same cost cap as [`Self::Auto`].
+    ToolWaits,
     #[default]
     Off,
     /// Warm at any time, up to [`WARM_COUNT_CAP`] warms since the last real request.
@@ -596,6 +599,7 @@ impl KeepWarm {
         use cortexkit_role_llm_runner::cache::KeepWarm as Requested;
         match cache.keep_warm() {
             Requested::Auto => Some(Self::Auto),
+            Requested::ToolWaits => Some(Self::ToolWaits),
             Requested::Always => Some(Self::Always),
             // The request's shape was checked at admission, so a window is present; a request
             // that somehow lacks one warms nothing rather than warming at any hour.
@@ -610,9 +614,14 @@ impl KeepWarm {
         }
     }
 
-    /// Whether this mode warms at all.
+    /// Whether this mode warms during tool waits.
     pub fn warms(&self) -> bool {
         *self != Self::Off
+    }
+
+    /// Whether this mode can keep warming after the run ends.
+    pub fn warms_when_idle(&self) -> bool {
+        matches!(self, Self::Auto | Self::Always | Self::Hours(_))
     }
 }
 
@@ -1331,6 +1340,10 @@ mod keep_warm_tests {
     #[test]
     fn a_run_start_records_the_contract_spellings() {
         assert_eq!(serde_json::to_value(KeepWarm::Auto).unwrap(), "auto");
+        assert_eq!(
+            serde_json::to_value(KeepWarm::ToolWaits).unwrap(),
+            "tool_waits"
+        );
         assert_eq!(serde_json::to_value(KeepWarm::Always).unwrap(), "always");
         assert_eq!(
             serde_json::to_value(KeepWarm::Hours(hours("22:00", "06:00", "Etc/UTC"))).unwrap(),

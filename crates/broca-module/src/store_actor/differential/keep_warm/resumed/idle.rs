@@ -14,6 +14,8 @@ cipher_tests!(
     idle_warm_failure_and_no_cache_read_stop,
     idle_warm_follows_the_frozen_warming_not_the_class,
     idle_real_run_cancels_timer_and_end_rearms,
+    tool_waits_stops_at_run_end,
+    planless_run_inherits_recorded_tool_waits,
 );
 
 async fn head(
@@ -37,6 +39,52 @@ async fn warm(actor: &mut StoreActor<LocalBackend>) -> crate::actor::WarmOutcome
         actor.finish_warm(sent).await;
     }
     result.await.unwrap()
+}
+
+fn finished_tool_waits() -> Converted {
+    let mut history = converted("finished-head");
+    for record in &mut history.records {
+        if let Record::RunStart(start) = record {
+            start.keep_warm = Some(json!("tool_waits"));
+        }
+    }
+    history
+}
+
+async fn tool_waits_stops_at_run_end(cipher: Cipher) {
+    let side = super::super::side(cipher).await;
+    let executor = Arc::new(Warming::default());
+    let mut actor = reopened(&side, finished_tool_waits(), cipher, executor.clone()).await;
+    assert_eq!(actor.idle_warm_due().await.unwrap_err(), "run_ended");
+    assert!(!crate::store_open::recovery::needs_recovery(
+        actor.session.operations(),
+        false,
+        Some(&actor.parts)
+    ));
+    actor.arm_idle_warm().await;
+    assert!(!side.registry.handle().has_idle_warm(&bind()));
+    assert!(matches!(
+        warm(&mut actor).await,
+        crate::actor::WarmOutcome::Error(reason) if reason == "run_ended"
+    ));
+    assert!(executor.sent.lock().unwrap().is_empty());
+    side.registry.stop_and_seal().await;
+}
+
+async fn planless_run_inherits_recorded_tool_waits(cipher: Cipher) {
+    let side = super::super::side(cipher).await;
+    let mut history = finished_tool_waits();
+    for record in &mut history.records {
+        if let Record::RunStart(start) = record {
+            start.setup.retain(|part| !part.kind.is_plan());
+        }
+    }
+    let actor = reopened(&side, history, cipher, Arc::new(Warming::default())).await;
+    let next = actor.run_cache(None, None).unwrap();
+    assert!(next.inherit);
+    assert_eq!(next.cache, None);
+    assert_eq!(serde_json::to_value(next.keep_warm).unwrap(), "tool_waits");
+    side.registry.stop_and_seal().await;
 }
 
 #[cfg(feature = "test-clock")]

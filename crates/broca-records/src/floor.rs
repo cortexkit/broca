@@ -53,12 +53,17 @@ pub const RECORD_FIELDS_FEATURE_V2: &str = "record-fields/v2";
 /// as it does for the earlier names.
 pub const RECORD_FIELDS_FEATURE_V3: &str = "record-fields/v3";
 
+/// State roots that may hold `tool_waits` in a run's recorded `keep_warm` or in its plan.
+/// An older build cannot inherit the recorded warming or read the plan for the next run.
+pub const RECORD_FIELDS_FEATURE_V4: &str = "record-fields/v4";
+
 /// Every feature name this build knows, which `ck-broca --known-features` prints for release
 /// placement to check against the floor.
 pub const KNOWN_FEATURES: &[&str] = &[
     RECORD_FIELDS_FEATURE_V1,
     RECORD_FIELDS_FEATURE_V2,
     RECORD_FIELDS_FEATURE_V3,
+    RECORD_FIELDS_FEATURE_V4,
     SESSION_STORAGE_FEATURE,
     TOOL_ROUTES_FEATURE,
 ];

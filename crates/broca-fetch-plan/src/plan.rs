@@ -472,7 +472,13 @@ pub fn parse_plan_with(
         compaction,
         output_refs,
         broca_protocol::tool_routes_served(),
+        CacheSource::Admission,
     )
+}
+
+pub(crate) enum CacheSource {
+    Admission,
+    Stored,
 }
 
 pub(crate) fn parse_plan_supporting_routes(
@@ -480,6 +486,7 @@ pub(crate) fn parse_plan_supporting_routes(
     compaction: CompactionSupport,
     output_refs: OutputRefsSupport,
     tool_routes: bool,
+    cache_source: CacheSource,
 ) -> Result<Plan, Refusal> {
     if let Some(object) = plan.as_object() {
         cortexkit_role_llm_runner::sender_succession::check_plan(
@@ -646,7 +653,7 @@ pub(crate) fn parse_plan_supporting_routes(
     }
 
     let senders = plan_senders(object)?;
-    let cache = plan_cache(object)?;
+    let cache = read_plan_cache(object, cache_source)?;
 
     for (index, step) in step_items.iter().enumerate() {
         for (position, subscription) in step.subscriptions.iter().enumerate() {
@@ -696,10 +703,20 @@ pub(crate) fn parse_plan_supporting_routes(
 pub fn plan_cache(
     plan: &Map<String, Value>,
 ) -> Result<Option<cortexkit_role_llm_runner::cache::Cache>, Refusal> {
-    let cache = cortexkit_role_llm_runner::cache::check_plan(plan).map_err(|body| {
-        Refusal::InvalidParams {
-            detail: body.detail,
-        }
+    read_plan_cache(plan, CacheSource::Stored)
+}
+
+fn read_plan_cache(
+    plan: &Map<String, Value>,
+    source: CacheSource,
+) -> Result<Option<cortexkit_role_llm_runner::cache::Cache>, Refusal> {
+    let checked = cortexkit_role_llm_runner::cache::check_plan(plan);
+    let checked = match source {
+        CacheSource::Admission => admit_cache_mode(plan.get("cache"), "plan.cache", checked),
+        CacheSource::Stored => checked,
+    };
+    let cache = checked.map_err(|body| Refusal::InvalidParams {
+        detail: body.detail,
     })?;
     if let Some(cache) = &cache {
         check_zone(cache, "plan.cache").map_err(|body| Refusal::InvalidParams {
@@ -707,6 +724,40 @@ pub fn plan_cache(
         })?;
     }
     Ok(cache)
+}
+
+/// Allow the new value at admission only after the release that can read it has shipped.
+pub(crate) const ACCEPT_TOOL_WAITS: bool = false;
+
+fn admit_cache_mode<T>(
+    raw: Option<&Value>,
+    prefix: &str,
+    checked: Result<T, cortexkit_role_llm_runner::cache::ErrorBody>,
+) -> Result<T, cortexkit_role_llm_runner::cache::ErrorBody> {
+    if ACCEPT_TOOL_WAITS
+        || raw
+            .and_then(|cache| cache.get("keep_warm"))
+            .and_then(Value::as_str)
+            != Some("tool_waits")
+    {
+        return checked;
+    }
+    // The old decoder checked the raw key before decoding the mode. Keep that refusal first,
+    // and otherwise refuse the new mode as it refused any unknown value.
+    if matches!(&checked, Err(body) if body.detail["field"] == format!("{prefix}.key")) {
+        return checked;
+    }
+    Err(cortexkit_role_llm_runner::cache::ErrorBody::invalid_params(
+        prefix,
+        "expected a cache policy object",
+    ))
+}
+
+/// Check a creating send's raw cache policy before decoding the rest of the send.
+pub fn send_cache(value: &Value) -> Result<(), cortexkit_role_llm_runner::cache::ErrorBody> {
+    let checked = cortexkit_role_llm_runner::cache::check_send_value(value);
+    let cache = admit_cache_mode(Some(value), "cache", checked)?;
+    check_zone(&cache, "cache")
 }
 
 /// Refuses a `keep_warm: hours` window whose zone broca doesn't know, naming `<prefix>.hours.tz`.
@@ -745,6 +796,15 @@ mod cache_tests {
     #[test]
     fn a_plan_without_cache_has_no_policy() {
         assert_eq!(plan_cache(json!({}).as_object().unwrap()).unwrap(), None);
+    }
+
+    #[test]
+    fn a_stored_plan_can_freeze_tool_waits_again() {
+        let policy = cache(json!({"ttl": "long", "keep_warm": "tool_waits"}))
+            .unwrap()
+            .unwrap();
+        use broca_protocol::request::KeepWarm;
+        assert_eq!(KeepWarm::of(&policy), Some(KeepWarm::ToolWaits));
     }
 
     #[test]

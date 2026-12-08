@@ -68,17 +68,18 @@ the table lists it as skippable, it takes no floor name, and a reader that drops
 round going, as builds before it did.
 
 The names a build raises are `WRITTEN_RECORD_FIELDS_FEATURES` in `broca_records::floor`, a
-subset of the names it knows: today `record-fields/v1` to `record-fields/v3` (v3 covers the
-refusal-fallback facts).
+subset of the names it knows. This build reads `record-fields/v4`, which covers `tool_waits` in
+a run's recorded `keep_warm` or in its plan, but still raises only `record-fields/v1` to
+`record-fields/v3`.
 
 When broca starts on a state root whose floor already lists `session-storage/v1` or
 `record-fields/v1` (a root whose sessions arrived by move), it durably adds every record-fields
 name it writes before opening sessions. An empty root does not raise these names at startup.
 Creating the first session raises them and `session-storage/v1` before writing it.
-Installing a received session also raises every record-fields name, even if the transfer did not
-declare them: the sender may have recorded the requirement in its state root's floor instead of
-the session head. If a raise fails, the operation stops rather than opening, creating, or
-installing a session without the required floor.
+Installing a received session also raises every record-fields name this build writes, even if
+the transfer did not declare them: the sender may have recorded the requirement in its state
+root's floor instead of the session head. If a raise fails, the operation stops rather than
+opening, creating, or installing a session without the required floor.
 
 ## Encryption
 

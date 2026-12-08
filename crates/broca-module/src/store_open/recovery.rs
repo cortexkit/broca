@@ -51,7 +51,7 @@ fn warms_itself(operations: &broca_session_store::fold::operations::Operations) 
             .and_then(|keep_warm| {
                 serde_json::from_value::<broca_protocol::request::KeepWarm>(keep_warm).ok()
             })
-            .is_some_and(|keep_warm| keep_warm.warms())
+            .is_some_and(|keep_warm| keep_warm.warms_when_idle())
     })
 }
 

@@ -7,7 +7,7 @@ use crate::head::Head;
 use crate::record::{self, PartKind, Record};
 use broca_records::floor::{
     KNOWN_FEATURES, RECORD_FIELDS_FEATURE_V1 as V1, RECORD_FIELDS_FEATURE_V2 as V2,
-    RECORD_FIELDS_FEATURE_V3 as V3, TOOL_ROUTES_FEATURE,
+    RECORD_FIELDS_FEATURE_V3 as V3, RECORD_FIELDS_FEATURE_V4 as V4, TOOL_ROUTES_FEATURE,
 };
 use std::any::TypeId;
 use std::collections::BTreeSet;
@@ -164,6 +164,10 @@ const RENDER_CONFIG_MEMBERS: &[(&str, &str)] = &[
     ("refusal_fallback_plan", V3),
 ];
 
+// New values in the JSON stored in RunStart.keep_warm can make a later run refuse admission,
+// even though an older codec can still read the field itself.
+const KEEP_WARM_VALUES: &[(&str, &str)] = &[("tool_waits", V4)];
+
 // Members of the Claude refusal-fallback schedule (`RefusalFallbackSchedule`, stored as JSON in
 // a run start's `refusal_schedule`, a step end's `fallback` and a refusal's `schedule`) that
 // change where a resumed session sends its next step or what that request holds. JSON members
@@ -249,6 +253,13 @@ fn codec_floor_coverage() {
             "duplicate render config member {member}"
         );
         check_floor(floor);
+    }
+
+    for &(value, floor) in KEEP_WARM_VALUES {
+        check_floor(floor);
+        let mode = serde_json::from_value::<broca_protocol::request::KeepWarm>(value.into())
+            .expect("the reader understands the keep_warm value");
+        assert_eq!(serde_json::to_value(mode).unwrap(), value);
     }
 
     // Every listed schedule member is one the schedule writes when it is set, so a member

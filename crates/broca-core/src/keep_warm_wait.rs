@@ -264,7 +264,7 @@ pub async fn wait_tools_with_spend<F: Future, C: ?Sized + Sync>(
                 let costs = warm.driver.costs(warm.config);
                 match crate::keep_warm::allows_warm(warm.keep_warm, costs.clone(), spent, warms, now_ms()) {
                     Ok(()) => {
-                        // Only `auto` is gated on price, but every mode keeps its spend.
+                         // Every mode keeps its spend, even when it isn't gated on price.
                         tick_cost = costs.map_or(0.0, |costs| costs.warm);
                         tick = Some(warm.driver.warm(warm.config, warm.run_id));
                     }
@@ -297,6 +297,7 @@ mod tests {
     impl KeepWarmDriver for ChargedDriver {
         fn note_stop(&self, _: &RunId, reason: &str) {
             self.stops.lock().unwrap().push(reason.into());
+            self.next_decision.notify_one();
         }
         fn timing(&self, _: &RunConfig) -> Result<WarmTiming, String> {
             Ok(WarmTiming {
@@ -326,6 +327,21 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn live_budget_counts_failed_usage_before_a_successful_resend() {
+        charged_tool_wait(broca_protocol::request::KeepWarm::Auto, 0.0, 2).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tool_waits_warms_and_keeps_the_auto_cost_cap() {
+        let keep_warm = serde_json::from_value(serde_json::json!("tool_waits")).unwrap();
+        // Seven was spent in an earlier wait; the first warm costs fourteen, reaching the cap.
+        charged_tool_wait(keep_warm, 7.0, 1).await;
+    }
+
+    async fn charged_tool_wait(
+        keep_warm: broca_protocol::request::KeepWarm,
+        spent: f64,
+        expected_warms: usize,
+    ) {
         let driver = Arc::new(ChargedDriver {
             costs_called: AtomicUsize::new(0),
             warms: AtomicUsize::new(0),
@@ -355,10 +371,10 @@ mod tests {
                         cancel: None,
                         unsupported_logged: &unsupported,
                         warm_missed: &missed,
-                        keep_warm: &broca_protocol::request::KeepWarm::Auto,
+                        keep_warm: &keep_warm,
                         warms_before: 0,
                     }),
-                    0.0,
+                    spent,
                 )
                 .await;
             })
@@ -369,8 +385,8 @@ mod tests {
         assert_eq!(*driver.stops.lock().unwrap(), ["budget"]);
         assert_eq!(
             driver.warms.load(Ordering::SeqCst),
-            2,
-            "two warms at fourteen reach the rewrite's twenty-one; counted at ten, a third would go"
+            expected_warms,
+            "warms cost fourteen each and stop at one rewrite (twenty-one)"
         );
     }
 

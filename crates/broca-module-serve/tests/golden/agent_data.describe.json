@@ -5,7 +5,8 @@
     "reads": [
       "broca/record-fields-v1",
       "broca/record-fields-v2",
-      "broca/record-fields-v3"
+      "broca/record-fields-v3",
+      "broca/record-fields-v4"
     ],
     "writes": {
       "broca-session": "broca/record-fields-v3"
