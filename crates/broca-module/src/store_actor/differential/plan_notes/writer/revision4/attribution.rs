@@ -191,3 +191,138 @@ pub(super) async fn assert_compatible_source_marker(module: &Module) {
             .unwrap()
     );
 }
+
+#[tokio::test]
+async fn elapsed_ttl_does_not_prove_a_ride_inside_the_same_run() {
+    use broca_provider::wire::{CacheClass, CachePolicy, CacheTtl, MarkerSyntax};
+    let first = manifest(&plan("before", &["read"], None, None), "plan-1");
+    let pending = manifest(&plan("after", &["read"], None, None), "plan-2");
+    let model = ModelHandle::new("bedrock", "claude-opus-5-5");
+    let mut frozen = broca_provider::families::bedrock_frozen_config("claude-opus-5-5");
+    frozen.cache = Some(CachePolicy {
+        version: 1,
+        class: CacheClass::Markers {
+            syntax: MarkerSyntax::BedrockCachePoint,
+            ttl: CacheTtl::FiveMinutes,
+            max_breakpoints: 4,
+            lookback_blocks: 20,
+            tail: None,
+            omit_ttl: false,
+        },
+    });
+    let mut executor = executor(vec![confirmed(text_step("a1", "ready"))], None);
+    executor.provider.render_config = Some(serde_json::to_value(&frozen).unwrap());
+    let (module, executor) = module_with_executor(executor, false, false).await;
+    let mut req = request("r1");
+    req.model = model.clone();
+    send_request(&module, "r1", Some(&first), &mut req).await;
+    refresh(&module, 1, pending, Some(NOTE)).await;
+    let (mut session, parts, mut records) = snapshot(&module).await;
+    records.retain(|(_, record)| !matches!(record, Record::RunEnd(_) | Record::Billed(_)));
+    let start = records
+        .iter_mut()
+        .find_map(|(_, record)| match record {
+            Record::RunStart(start) => Some(start),
+            _ => None,
+        })
+        .unwrap();
+    start
+        .run_choices
+        .get_or_insert_with(|| serde_json::json!({"config":{}}))["config"]["mid_run_apply"] =
+        true.into();
+    assert!(start.declares_mid_run_apply());
+    append(&mut session, &records).await;
+    let actor =
+        crate::store_actor::StoreActor::new(module.key.clone(), session, executor, Box::new(parts))
+            .with_clock(Arc::new(|| 360_001));
+    let sent = actor.session.operations.last_cache_send.as_ref().unwrap();
+    assert!(
+        actor
+            .reported_cache_lapsed(Some(sent), &model, 360_001)
+            .await
+    );
+    let shape = |text| {
+        Arc::new(
+            broca_provider::cache_evidence::request_shape::from_body(
+                frozen.family_id,
+                &serde_json::to_vec(
+                    &serde_json::json!({"messages":[{"role":"user","content":[{"text":text}]}]}),
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+        )
+    };
+    actor
+        .request_shapes
+        .remember("00".repeat(32), shape("same history"));
+    let candidate = |text| broca_session_loop::writer::RidingCandidate {
+        run_id: "r1".into(),
+        step: 2,
+        model: model.clone(),
+        shape: shape(text),
+    };
+    assert!(
+        actor
+            .riding_refresh(candidate("same history"))
+            .await
+            .is_none(),
+        "the elapsed lifetime is not a mid-run riding point"
+    );
+    assert!(
+        actor
+            .riding_refresh(candidate("rewritten history"))
+            .await
+            .is_some(),
+        "a separately proven history ride can apply the pending change"
+    );
+}
+
+pub(super) async fn assert_mid_run_fallback_keeps_the_plan_waiting(
+    module: &Module,
+    executor: Arc<LoopExecutor>,
+    model: ModelHandle,
+    shape: broca_core::request_shape::RequestShape,
+    body: &[u8],
+) {
+    let (mut session, parts, mut records) = snapshot(module).await;
+    records.retain(|(_, record)| !matches!(record, Record::RunEnd(_) | Record::Billed(_)));
+    let start = records
+        .iter_mut()
+        .find_map(|(_, record)| match record {
+            Record::RunStart(start) => Some(start),
+            _ => None,
+        })
+        .unwrap();
+    let primary = start.model.clone();
+    start
+        .run_choices
+        .get_or_insert_with(|| serde_json::json!({"config":{}}))["config"]["mid_run_apply"] =
+        true.into();
+    append(&mut session, &records).await;
+    let actor =
+        crate::store_actor::StoreActor::new(module.key.clone(), session, executor, Box::new(parts));
+    let shape = Arc::new(shape);
+    actor.request_shapes.remember(
+        broca_core::render::request_digest_hex(body),
+        Arc::clone(&shape),
+    );
+    let candidate = |model| broca_session_loop::writer::RidingCandidate {
+        run_id: "r1".into(),
+        step: 2,
+        model,
+        shape: Arc::clone(&shape),
+    };
+    assert!(
+        actor
+            .riding_refresh(candidate(model.clone()))
+            .await
+            .is_none(),
+        "a second send on the same legacy fallback does not lose its cache"
+    );
+    assert_eq!(actor.last_send().await.unwrap().unwrap().model, model);
+    assert!(
+        actor.riding_refresh(candidate(primary)).await.is_some(),
+        "a genuine route change still applies"
+    );
+}

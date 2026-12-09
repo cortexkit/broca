@@ -24,6 +24,29 @@
 //! round a served retry starts becomes durable only with the step's end.
 
 use super::*;
+
+pub(super) fn routed_options<W: Writer, P: Provider, T>(
+    writer: &W,
+    seams: &Seams<'_, P, T>,
+    route: &mut crate::refusal::Route,
+    step: u64,
+    source: CallOptions,
+    fallback: &mut Option<CallOptions>,
+    (media, compaction): (&mut crate::compaction::media::Step, bool),
+) -> Arc<CallOptions> {
+    let target = route.fallback_target();
+    let mut opts = target
+        .as_ref()
+        .and_then(|_| fallback.take())
+        .unwrap_or(source);
+    media.use_fallback(target.is_some());
+    opts.media_fit = media.fit(compaction && opts.media_fit.managed());
+    Arc::new(route.prepare(
+        writer.conversation(),
+        reserve_for(writer, step, opts, target),
+        seams.provider.reasoning_is_prefix_bound(),
+    ))
+}
 use crate::refusal::client::{Clock, Refusal};
 use broca_protocol::content::ContentBlock;
 

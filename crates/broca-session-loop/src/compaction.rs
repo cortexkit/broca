@@ -1345,7 +1345,7 @@ pub(crate) async fn prepare<W: Writer, P: broca_core::provider::Provider, T>(
     overflow: Option<&broca_protocol::ProviderError>,
     media_step: &mut media::Step,
     media_replay: bool,
-    surface_change_after_apply: bool,
+    after_apply: v2::request::AfterApply,
 ) -> Result<Send, LoopError> {
     let transcript = transcript(writer, ctx).await?;
     // The stored prompt puts the sealed messages the transcript names in front of the window's.
@@ -1412,7 +1412,7 @@ pub(crate) async fn prepare<W: Writer, P: broca_core::provider::Provider, T>(
         &journal,
         &plane,
         v2::request::At {
-            surface_change_after_apply,
+            after_apply,
             step,
             preset: &ctx.preset,
             entries: &entries,

@@ -620,21 +620,16 @@ pub fn apply_display_facts(
     }
 }
 
-/// Stamps each assistant message of `response` with its producing run's Rich UI stamp, from
-/// `stamps` (by run id; a run it doesn't name has none).
+/// Stamps each assistant message with the Rich UI stamp recorded when it was written.
+/// A later step of the same run may have another stamp or none.
 pub fn apply_rich_ui(
     response: &mut SessionReadResponse,
-    stamps: &std::collections::BTreeMap<
-        String,
-        Option<cortexkit_role_llm_runner::rich_ui::RichUiStamp>,
-    >,
+    stamps: &std::collections::BTreeMap<u64, cortexkit_role_llm_runner::rich_ui::RichUiStamp>,
 ) {
     for entry in &mut response.messages {
-        if entry.message.role != broca_protocol::Role::Assistant {
-            continue;
+        if entry.message.role == broca_protocol::Role::Assistant && entry.run.is_some() {
+            entry.rich_ui = stamps.get(&entry.ordinal).cloned();
         }
-        let Some(run) = &entry.run else { continue };
-        entry.rich_ui = stamps.get(&run.run_id).cloned().flatten();
     }
 }
 

@@ -2203,12 +2203,19 @@ where
         } else {
             Default::default()
         };
-        let mut held_step_frames = if !ending
-            && entering.is_none()
-            && !replaying_account_limit
-            && tests_mid_run_refresh(writer.operations(), step_id)
+        let replayed_stamp = admission
+            .mid_run
+            .replayed_stamp(step_id, durable_media_step);
+        let next_boundary = entering.is_none() && !replaying_account_limit && !ending;
+        let reannounce = next_boundary && replayed_stamp.is_some();
+        let mut held_step_frames = if next_boundary
+            && (reannounce || tests_mid_run_refresh(writer.operations(), step_id))
         {
-            writer.hold_step_frames(&run_id, step_id).await?
+            Some(
+                writer
+                    .hold_step_frames(&run_id, step_id, replayed_stamp)
+                    .await?,
+            )
         } else {
             None
         };
@@ -2217,7 +2224,7 @@ where
             Vec::new()
         } else {
             writer
-                .append_with(
+                .append_with_frame_hold(
                     &mut |conversation, operations, first_seq| {
                         let run = operations.run.as_ref().expect("a run is active");
                         let stopping = stopping || seams.is_accepting_drain();
@@ -2342,7 +2349,8 @@ where
                         batch.push(start);
                         batch
                     },
-                    false,
+                    reannounce,
+                    reannounce.then(|| held_step_frames.take()).flatten(),
                 )
                 .await?
         };
@@ -2436,9 +2444,9 @@ where
         // rendered for the compaction contract shows numbers.
         let mut shown_tags = Vec::new();
         if let Some(ctx) = compaction.filter(|_| call_ready) {
-            let surface_ride_owed = !admission.mid_run.replay.is_empty()
-                && mid_run::ride_owed(writer, &run_id, step_id).await?;
-            match crate::compaction::prepare(
+            let cut = durable_media_step.filter(|_| entering.is_none() && !replaying_account_limit);
+            let after_apply = mid_run::recovery_ride(writer, admission, cut).await?;
+            let prepared = crate::compaction::prepare(
                 writer,
                 admission,
                 seams,
@@ -2453,42 +2461,21 @@ where
                     .and_then(|entering| entering.overflow.as_deref()),
                 &mut media_step,
                 durable_media_step == Some(step_id) || account_limit_replay.is_some(),
-                surface_ride_owed,
+                after_apply,
+            )
+            .await?;
+            let overflow = matches!(prepared, crate::compaction::Send::OverflowRideUnanswered)
+                .then(|| entering.take())
+                .flatten();
+            match compaction_setup::finish_preparation(
+                writer, seams, admission, step_id, prepared, overflow,
             )
             .await?
             {
-                crate::compaction::Send::Ready(ready) => {
-                    opts = *ready;
-                    shown_tags =
-                        broca_session_store::record::TagRange::of_sorted(&rendered.shown_tags());
-                }
-                crate::compaction::Send::Unavailable(message) => {
-                    return compaction_unavailable(writer, seams, admission, &message).await;
-                }
-                crate::compaction::Send::OverflowRideUnanswered => {
-                    return close_out::overflow_ride_unanswered(writer, admission, seams, entering)
-                        .await;
-                }
-                crate::compaction::Send::Ceiling(detail) => {
-                    // Written with the run's end, which is durable.
-                    writer
-                        .append(
-                            &[Record::CeilingDecided(CeilingDecided {
-                                step_id,
-                                detail: Some(detail),
-                            })],
-                            false,
-                        )
-                        .await?;
-                    return finish(
-                        writer,
-                        seams,
-                        &admission.run_id,
-                        RunFinishReason::ContextCeiling,
-                    )
-                    .await;
-                }
+                std::ops::ControlFlow::Continue(ready) => opts = *ready,
+                std::ops::ControlFlow::Break(closed) => return Ok(closed),
             }
+            shown_tags = broca_session_store::record::TagRange::of_sorted(&rendered.shown_tags());
             // The session's cut lies above the window's start: the history before its first kept
             // entry is sealed now, before the request goes out. The request is already built, so
             // this changes none of its bytes. The cut may be this step's, from a view the provider
@@ -2538,40 +2525,41 @@ where
         } else {
             opts
         };
-        // Client-side refusal fallback: the step goes to the run's refusal-fallback model while
-        // the session's schedule says so, or when it is a step already refused and re-sent.
-        let fallback_allowed = !std::mem::take(&mut round_overflowed)
-            && plan_notes::fallback_carries(writer, admission)
-            && crate::refusal::carries_notes(&admission.render_config, &opts)
-            && fallback_opts.as_ref().is_none_or(|fallback| {
-                crate::refusal::carries_notes(&admission.render_config, fallback)
-            });
-        let clock = || {
-            step_clock
-                .take()
-                .unwrap_or_else(|| client_fallback::clock(seams, admission))
-        };
-        let mut route = crate::refusal::Route::decide(
+        let overflowed = std::mem::take(&mut round_overflowed);
+        let fallback_allowed = plan_notes::fallback_allowed(
             writer,
-            seams.provider,
-            step_id,
-            fallback_allowed,
-            clock,
-        )?;
-        let target = route.fallback_target();
-        let mut opts = if target.is_some() {
-            fallback_opts.take().unwrap_or(opts)
-        } else {
-            opts
-        };
-        media_step.use_fallback(target.is_some());
-        opts.media_fit = media_step.fit(compaction.is_some() && opts.media_fit.managed());
-        let opts = route.prepare(
-            writer.conversation(),
-            reserve_for(writer, step_id, opts, target),
-            seams.provider.reasoning_is_prefix_bound(),
+            admission,
+            &opts,
+            fallback_opts.as_ref(),
+            overflowed,
         );
-        let mut opts = Arc::new(opts);
+        let mut route = mid_run::first_route(
+            writer,
+            parts,
+            &seams.bind,
+            seams.provider,
+            mid_run::FirstRoute {
+                cut_step: durable_media_step.filter(|_| next_boundary && call_ready),
+                step: step_id,
+                applied_eligibility: fallback_allowed,
+                admission,
+            },
+            || {
+                step_clock
+                    .take()
+                    .unwrap_or_else(|| client_fallback::clock(seams, admission))
+            },
+        )
+        .await?;
+        let mut opts = client_fallback::routed_options(
+            writer,
+            seams,
+            &mut route,
+            step_id,
+            opts,
+            &mut fallback_opts,
+            (&mut media_step, compaction.is_some()),
+        );
         if let Some(hold) = held_step_frames.take().filter(|_| call_ready) {
             if let Some(next) = Box::pin(mid_run::apply(
                 writer,
@@ -2580,20 +2568,10 @@ where
                 admission,
                 step_id,
                 &opts,
+                hold,
             ))
             .await?
             {
-                let new_stamp = next
-                    .manifest
-                    .as_ref()
-                    .and_then(|manifest| manifest.rich_ui.as_ref());
-                let old_stamp = admission
-                    .manifest
-                    .as_ref()
-                    .and_then(|manifest| manifest.rich_ui.as_ref());
-                let stamp_change = (old_stamp != new_stamp).then(|| new_stamp.cloned());
-                writer.set_step_rich_ui(new_stamp);
-                hold.release(stamp_change);
                 tools = Arc::clone(&next.tools);
                 manifest = plan_notes::dispatch_manifest(writer, &next)?;
                 episodes = Arc::new(
@@ -2613,27 +2591,28 @@ where
                     &mut media_step,
                 ))
                 .await?;
+                let rebuilt = match rebuilt {
+                    std::ops::ControlFlow::Continue(ready) => *ready,
+                    std::ops::ControlFlow::Break(closed) => return Ok(closed),
+                };
                 let rebuilt = with_plan_system(writer, &next, &durable_system, rebuilt);
-                let rebuilt = mid_run::finish_applied_step(
+                opts = mid_run::prepare_applied_step(
+                    writer,
+                    seams,
+                    &next,
                     &opts,
                     rebuilt,
-                    &mut fallback_opts,
-                    &mut shown_tags,
-                    |opts| plan_notes::for_fallback(writer, &next, seams.provider, opts),
-                    || broca_session_store::record::TagRange::of_sorted(&rendered.shown_tags()),
+                    mid_run::AppliedStepRoute {
+                        route: &mut route,
+                        step: step_id,
+                        overflowed,
+                        fallback: &mut fallback_opts,
+                        shown_tags: &mut shown_tags,
+                        rendered: &rendered,
+                        media: &mut media_step,
+                        compacted: compaction.is_some(),
+                    },
                 )?;
-                let target = route.fallback_target();
-                let mut rebuilt = match target.as_ref().and_then(|_| fallback_opts.take()) {
-                    Some(fallback) => fallback,
-                    None => plan_notes::project(writer, &next, rebuilt)?,
-                };
-                rebuilt.media_fit =
-                    media_step.fit(compaction.is_some() && rebuilt.media_fit.managed());
-                opts = Arc::new(route.prepare(
-                    writer.conversation(),
-                    reserve_for(writer, step_id, rebuilt, target),
-                    seams.provider.reasoning_is_prefix_bound(),
-                ));
                 changed_admission = Some(next);
             }
         }

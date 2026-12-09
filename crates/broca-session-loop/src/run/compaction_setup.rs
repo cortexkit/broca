@@ -1,4 +1,55 @@
 use super::*;
+use std::ops::ControlFlow;
+
+/// A terminal preparation closes the run the same way whether it was making a fresh request,
+/// recovering a step or rebuilding after a durable plan apply.
+pub(super) async fn finish_preparation<W: Writer, P, T>(
+    writer: &mut W,
+    seams: &Seams<'_, P, T>,
+    admission: &Admission,
+    step_id: u64,
+    prepared: crate::compaction::Send,
+    entering: Option<crate::account_move::Reentry>,
+) -> Result<ControlFlow<Finished, Box<CallOptions>>, LoopError> {
+    let closed = match prepared {
+        crate::compaction::Send::Ready(ready) => return Ok(ControlFlow::Continue(ready)),
+        crate::compaction::Send::Unavailable(message) => {
+            compaction_unavailable(writer, seams, admission, &message).await?
+        }
+        crate::compaction::Send::OverflowRideUnanswered if entering.is_some() => {
+            close_out::overflow_ride_unanswered(writer, admission, seams, entering).await?
+        }
+        crate::compaction::Send::OverflowRideUnanswered => {
+            compaction_unavailable(
+                writer,
+                seams,
+                admission,
+                "the compaction provider did not answer the over-limit ride",
+            )
+            .await?
+        }
+        crate::compaction::Send::Ceiling(detail) => {
+            // Written with the run's end, which is durable.
+            writer
+                .append(
+                    &[Record::CeilingDecided(CeilingDecided {
+                        step_id,
+                        detail: Some(detail),
+                    })],
+                    false,
+                )
+                .await?;
+            finish(
+                writer,
+                seams,
+                &admission.run_id,
+                RunFinishReason::ContextCeiling,
+            )
+            .await?
+        }
+    };
+    Ok(ControlFlow::Break(closed))
+}
 
 pub(super) async fn compaction_unavailable<W: Writer, P, T>(
     writer: &mut W,

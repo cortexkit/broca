@@ -1211,6 +1211,15 @@ fn compacted_manifest() -> broca_records::record::PlanManifest {
 struct Unsealed<'a>(&'a mut Session<&'static MemoryBackend>);
 
 impl Writer for Unsealed<'_> {
+    async fn hold_step_frames(
+        &self,
+        run_id: &str,
+        step: u64,
+        stamp: Option<Option<broca_protocol::RichUiStamp>>,
+    ) -> Result<broca_session_loop::writer::StepFrameHold, SessionError> {
+        self.0.hold_step_frames(run_id, step, stamp).await
+    }
+
     async fn append(&mut self, records: &[Record], barrier: bool) -> Result<u64, SessionError> {
         Writer::append(&mut *self.0, records, barrier).await
     }

@@ -2,7 +2,11 @@
 
 use super::*;
 use crate::writer::StepBoundary;
+use broca_core::compaction_v2::request::AfterApply;
+
+mod route_recovery;
 use broca_records::record::PlanManifest;
+pub(super) use route_recovery::{first_route, FirstRoute};
 use std::collections::BTreeSet;
 
 pub(super) fn declared(operations: &broca_session_store::fold::operations::Operations) -> bool {
@@ -60,6 +64,7 @@ pub(super) async fn apply<W: Writer, P: Provider>(
     admission: &Admission,
     step: u64,
     opts: &Arc<CallOptions>,
+    hold: crate::writer::StepFrameHold,
 ) -> Result<Option<Admission>, LoopError> {
     if !tests_mid_run_refresh(writer.operations(), step) {
         return Ok(None);
@@ -67,7 +72,7 @@ pub(super) async fn apply<W: Writer, P: Provider>(
     let Some(draft) = provider.draft_request_shape(opts).await else {
         return Ok(None);
     };
-    let Some(record) = writer
+    let Some(refresh) = writer
         .riding_refresh(crate::writer::RidingCandidate {
             run_id: admission.run_id.clone(),
             step,
@@ -80,32 +85,7 @@ pub(super) async fn apply<W: Writer, P: Provider>(
     else {
         return Ok(None);
     };
-    let Record::RefreshApplied(apply) = &record else {
-        return Err(LoopError::Unsupported(
-            "a riding decision that is not a refresh",
-        ));
-    };
-    let generation = apply.generation;
-    let mut record = Some(record);
-    let committed = writer
-        .append_with(
-            &mut |_, operations, _| {
-                operations
-                    .plan
-                    .as_ref()
-                    .and_then(|plan| plan.pending.as_ref())
-                    .filter(|pending| {
-                        pending.generation == generation
-                            && pending.policy == broca_core::plan_notes::NOTES_UNTIL_REBUILD
-                    })
-                    .and_then(|_| record.take())
-                    .into_iter()
-                    .collect()
-            },
-            true,
-        )
-        .await?;
-    if committed.is_empty() {
+    if writer.commit_riding_refresh(refresh, hold).await?.is_none() {
         return Ok(None);
     }
     let replay = read(writer, parts, &admission.run_id, step).await?;
@@ -117,37 +97,51 @@ pub(super) async fn apply<W: Writer, P: Provider>(
     state.apply(&mut next, applied);
     state.replay = replay;
     next.mid_run = state;
+    writer.set_step_rich_ui(
+        next.manifest
+            .as_ref()
+            .and_then(|manifest| manifest.rich_ui.as_ref()),
+    );
     Ok(Some(next))
 }
 
-pub(super) async fn ride_owed<W: Writer>(
+pub(super) async fn recovery_ride<W: Writer>(
     writer: &W,
-    run_id: &str,
-    step: u64,
-) -> Result<bool, LoopError> {
+    admission: &Admission,
+    cut_step: Option<u64>,
+) -> Result<AfterApply, LoopError> {
+    let step = run_state(writer).completed_steps + 1;
+    if cut_step != Some(step) || admission.mid_run.replay.is_empty() {
+        return Ok(AfterApply::None);
+    }
+    let run_id = &admission.run_id;
     let records = writer.open_run_tail(run_id, 0).await?;
-    Ok(ride_owed_in(&records, run_id, step))
+    Ok(recovery_ride_in(&records, run_id, step))
 }
 
-fn ride_owed_in(records: &[(u64, Record)], run_id: &str, step: u64) -> bool {
-    let mut owed = false;
+fn recovery_ride_in(records: &[(u64, Record)], run_id: &str, step: u64) -> AfterApply {
+    let mut owed = AfterApply::None;
     for (_, record) in records {
         match record {
-            Record::RefreshApplied(apply) if apply.at_step == Some(step) => owed = true,
-            Record::ViewApplied(view) if view.step_id == step => owed = false,
+            Record::RefreshApplied(apply) if apply.at_step == Some(step) => {
+                owed = AfterApply::SurfaceChange
+            }
+            Record::ViewApplied(view) if view.step_id == step && owed != AfterApply::None => {
+                owed = AfterApply::OverLimit
+            }
             Record::Attempt(attempt)
                 if attempt.step_id == step
                     && attempt.run_id == run_id
                     && attempt.sent_at_ms.is_some()
                     && crate::writer::is_cut_attempt(record) =>
             {
-                owed = false
+                return AfterApply::None;
             }
             _ => {}
         }
     }
-    // A no-view ride leaves nothing to replay, so only a later applied view or a sent request
-    // proves that recovery must not repeat the surface-change ride.
+    // A no-view ride leaves nothing to replay. Once a later view is durable, keep it and ask
+    // once more only if the unsent request still doesn't fit.
     owed
 }
 
@@ -163,25 +157,101 @@ pub(super) async fn rebuild_after_apply<W: Writer, P: Provider, T>(
     kept: &mut crate::compaction::prompt::KeptPrompt,
     rendered: &broca_core::compaction_v2::render::RenderCache,
     media_step: &mut crate::compaction::media::Step,
-) -> Result<CallOptions, LoopError> {
+) -> Result<std::ops::ControlFlow<Finished, Box<CallOptions>>, LoopError> {
     live.tools = Arc::clone(&admission.tools);
     Arc::make_mut(&mut live.render_episodes).signed_floor = signed_floor;
     let Some(ctx) = compaction else {
-        return Ok(live);
+        return Ok(std::ops::ControlFlow::Continue(Box::new(live)));
     };
-    match crate::compaction::prepare(
-        writer, admission, seams, ctx, step, live, kept, rendered, None, None, media_step, false,
-        true,
+    let prepared = crate::compaction::prepare(
+        writer,
+        admission,
+        seams,
+        ctx,
+        step,
+        live,
+        kept,
+        rendered,
+        None,
+        None,
+        media_step,
+        false,
+        AfterApply::SurfaceChange,
     )
-    .await?
-    {
-        crate::compaction::Send::Ready(ready) => Ok(*ready),
-        crate::compaction::Send::Unavailable(message) => Err(LoopError::Parts(message)),
-        _ => Err(LoopError::Parts(
-            "the surface-change ride could not prepare a request".into(),
-        )),
-    }
+    .await?;
+    finish_applied_preparation(writer, admission, seams, step, prepared).await
 }
+
+async fn finish_applied_preparation<W: Writer, P, T>(
+    writer: &mut W,
+    admission: &Admission,
+    seams: &Seams<'_, P, T>,
+    step: u64,
+    prepared: crate::compaction::Send,
+) -> Result<std::ops::ControlFlow<Finished, Box<CallOptions>>, LoopError> {
+    super::compaction_setup::finish_preparation(writer, seams, admission, step, prepared, None)
+        .await
+}
+
+#[cfg(test)]
+mod close_out_tests;
+
+pub(super) struct AppliedStepRoute<'a> {
+    pub route: &'a mut crate::refusal::Route,
+    pub step: u64,
+    pub overflowed: bool,
+    pub fallback: &'a mut Option<CallOptions>,
+    pub shown_tags: &'a mut Vec<broca_session_store::record::TagRange>,
+    pub rendered: &'a broca_core::compaction_v2::render::RenderCache,
+    pub media: &'a mut crate::compaction::media::Step,
+    pub compacted: bool,
+}
+
+pub(super) fn prepare_applied_step<W: Writer, P: Provider, T>(
+    writer: &W,
+    seams: &Seams<'_, P, T>,
+    admission: &Admission,
+    live: &CallOptions,
+    rebuilt: CallOptions,
+    at: AppliedStepRoute<'_>,
+) -> Result<Arc<CallOptions>, LoopError> {
+    let rebuilt = finish_applied_step(
+        live,
+        rebuilt,
+        at.fallback,
+        at.shown_tags,
+        |opts| plan_notes::for_fallback(writer, admission, seams.provider, opts),
+        || broca_session_store::record::TagRange::of_sorted(&at.rendered.shown_tags()),
+    )?;
+    let source = plan_notes::project(writer, admission, rebuilt)?;
+    let allowed = plan_notes::fallback_allowed(
+        writer,
+        admission,
+        &source,
+        at.fallback.as_ref(),
+        at.overflowed,
+    );
+    at.route
+        .refresh_legacy_resend(writer, seams.provider, allowed);
+    Ok(client_fallback::routed_options(
+        writer,
+        seams,
+        at.route,
+        at.step,
+        source,
+        at.fallback,
+        (at.media, at.compacted),
+    ))
+}
+
+#[cfg(test)]
+mod route_tests;
+
+#[cfg(test)]
+mod ride_recovery_tests;
+
+#[cfg(test)]
+mod stamp_tests;
 
 pub(super) fn finish_applied_step(
     live: &CallOptions,
@@ -242,6 +312,9 @@ pub(super) struct Replay(Arc<[Applied]>);
 #[derive(Debug)]
 struct Applied {
     step: u64,
+    apply_seq: u64,
+    was_sent: bool,
+    started_at_ms: Option<u64>,
     manifest: Arc<PlanManifest>,
     system: Option<Arc<Vec<Message>>>,
     boundary: StepBoundary,
@@ -249,6 +322,7 @@ struct Applied {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct State {
+    stamp_change: Option<(u64, Option<broca_protocol::RichUiStamp>)>,
     pub(super) replay: Replay,
     pub(super) removed_tools: BTreeSet<String>,
     pub(super) signed_floor: Option<StepBoundary>,
@@ -300,6 +374,9 @@ pub(super) async fn read_for_contract<W: Writer>(
             .transpose()?;
         applies.push(Applied {
             step: apply.step,
+            apply_seq: apply.apply_seq,
+            was_sent: apply.was_sent,
+            started_at_ms: apply.started_at_ms,
             manifest,
             system,
             boundary: apply.boundary,
@@ -328,6 +405,14 @@ impl Replay {
 
 impl State {
     fn apply(&mut self, admission: &mut Admission, apply: &Applied) {
+        let previous_stamp = admission
+            .manifest
+            .as_ref()
+            .and_then(|plan| plan.rich_ui.as_ref());
+        let next_stamp = apply.manifest.rich_ui.as_ref();
+        if previous_stamp != next_stamp {
+            self.stamp_change = Some((apply.step, next_stamp.cloned()));
+        }
         let system_changed = admission
             .manifest
             .as_ref()
@@ -355,6 +440,17 @@ impl State {
         if let Some(system) = &apply.system {
             admission.global_system = Arc::clone(system);
         }
+    }
+
+    pub(super) fn replayed_stamp(
+        &self,
+        step: u64,
+        cut: Option<u64>,
+    ) -> Option<Option<broca_protocol::RichUiStamp>> {
+        self.stamp_change
+            .as_ref()
+            .filter(|(at, _)| Some(*at) == cut && *at == step)
+            .map(|(_, stamp)| stamp.clone())
     }
 }
 
@@ -424,7 +520,7 @@ mod tests {
     }
 
     #[test]
-    fn recovery_owes_only_the_surface_ride_until_a_new_view_or_send() {
+    fn recovery_owes_the_surface_ride_before_any_post_refresh_view() {
         let view = || {
             Record::ViewApplied(ViewApplied {
                 step_id: 2,
@@ -443,10 +539,13 @@ mod tests {
             at_step: Some(2),
         });
         let mut records = vec![(1, view())];
-        assert!(!ride_owed_in(&records, "run", 2));
+        assert_eq!(recovery_ride_in(&records, "run", 2), AfterApply::None);
         records.push((2, apply));
-        assert!(ride_owed_in(&records, "run", 2));
+        assert_eq!(
+            recovery_ride_in(&records, "run", 2),
+            AfterApply::SurfaceChange
+        );
         records.push((3, view()));
-        assert!(!ride_owed_in(&records, "run", 2));
+        assert_eq!(recovery_ride_in(&records, "run", 2), AfterApply::OverLimit);
     }
 }

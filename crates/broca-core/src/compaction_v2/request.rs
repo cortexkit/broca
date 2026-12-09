@@ -17,9 +17,20 @@ use super::{
     views,
 };
 
+/// Work still allowed after a durable mid-run surface change.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum AfterApply {
+    #[default]
+    None,
+    /// There is no applied view after the refresh, so the surface-change ride is still owed.
+    SurfaceChange,
+    /// The post-refresh view is applied. An unsent request can get an over-limit opportunity
+    /// if rendering that view shows it is still too large.
+    OverLimit,
+}
+
 pub struct At<'a> {
-    /// A surface change was committed after this step's first compaction preparation.
-    pub surface_change_after_apply: bool,
+    pub after_apply: AfterApply,
     pub step: u64,
     pub preset: &'a str,
     pub entries: &'a [Entry],
@@ -221,10 +232,8 @@ pub async fn prepare_reading_back(
     {
         return Ok(Prepared::CompactionUnavailable);
     }
-    // A resumed step that already applied a view keeps exactly the bytes it may have sent, so
-    // it never rides. A resumed step with no view applied rides as a fresh step would: the ride
-    // it began before the crash left nothing durable, and only its answer can give the step the
-    // view the uninterrupted run sent with.
+    // Ordinarily, a resumed step with an applied view keeps exactly the bytes it may have sent.
+    // A durable surface change can authorize another opportunity when the step has not sent.
     let frozen = frozen && view.is_some();
     // Claimed only where the accepted Setup listed it.
     let cache_expired = at.cache_expired && runtime.detects_cache_expired().await;
@@ -243,7 +252,7 @@ pub async fn prepare_reading_back(
             at.conditions,
         )
     };
-    if at.surface_change_after_apply && !causes.contains(&RideCause::SurfaceChange) {
+    if at.after_apply == AfterApply::SurfaceChange && !causes.contains(&RideCause::SurfaceChange) {
         causes.push(RideCause::SurfaceChange);
     }
     // A request the model provider refused as too long rides for a smaller view even on a step
@@ -302,13 +311,7 @@ pub async fn prepare_reading_back(
     }
     // A cache-rewrite ride can return a larger view. It still owes an over-limit
     // opportunity before refusal, just as a request initially over the limit does.
-    if over_limit_ride_needed(
-        tokens,
-        usable,
-        rode_over_limit,
-        frozen,
-        at.surface_change_after_apply,
-    ) {
+    if over_limit_ride_needed(tokens, usable, rode_over_limit, frozen, at.after_apply) {
         ride(
             state,
             runtime,
@@ -361,10 +364,11 @@ fn over_limit_ride_needed(
     usable: u64,
     rode_over_limit: bool,
     frozen: bool,
-    surface_change_after_apply: bool,
+    after_apply: AfterApply,
 ) -> bool {
-    // A view frozen before the durable apply is not the final view for the new surface.
-    tokens > usable && !rode_over_limit && (!frozen || surface_change_after_apply)
+    // An unsent request can get an over-limit opportunity after a durable plan refresh,
+    // even if the step already has a frozen view.
+    tokens > usable && !rode_over_limit && (!frozen || after_apply != AfterApply::None)
 }
 
 #[derive(PartialEq, Eq)]
@@ -465,9 +469,58 @@ mod surface_change_tests {
 
     #[test]
     fn a_recovered_surface_change_with_only_a_pre_refresh_view_can_ride_over_limit() {
-        assert!(over_limit_ride_needed(101, 100, false, false, true));
-        assert!(over_limit_ride_needed(101, 100, false, true, true));
-        assert!(!over_limit_ride_needed(101, 100, false, true, false));
-        assert!(!over_limit_ride_needed(101, 100, true, true, true));
+        assert!(over_limit_ride_needed(
+            101,
+            100,
+            false,
+            false,
+            AfterApply::SurfaceChange
+        ));
+        assert!(over_limit_ride_needed(
+            101,
+            100,
+            false,
+            true,
+            AfterApply::SurfaceChange
+        ));
+        assert!(!over_limit_ride_needed(
+            101,
+            100,
+            false,
+            true,
+            AfterApply::None
+        ));
+        assert!(!over_limit_ride_needed(
+            101,
+            100,
+            true,
+            true,
+            AfterApply::SurfaceChange
+        ));
+    }
+
+    #[test]
+    fn a_recovered_post_refresh_view_gets_one_opportunity_if_its_request_is_too_large() {
+        assert!(!over_limit_ride_needed(
+            100,
+            100,
+            false,
+            true,
+            AfterApply::OverLimit
+        ));
+        assert!(over_limit_ride_needed(
+            101,
+            100,
+            false,
+            true,
+            AfterApply::OverLimit
+        ));
+        assert!(!over_limit_ride_needed(
+            101,
+            100,
+            true,
+            true,
+            AfterApply::OverLimit
+        ));
     }
 }

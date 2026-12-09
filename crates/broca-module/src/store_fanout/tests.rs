@@ -140,6 +140,9 @@ async fn before_step_two() -> (Vec<Record>, Record) {
     (records[..at].to_vec(), records[at].clone())
 }
 
+mod hold_failure;
+mod refresh_commit;
+
 #[tokio::test]
 async fn a_fork_or_program_with_a_pending_refresh_does_not_hold_frames() {
     use broca_session_store::fold::operations::{PendingChange, Plan};

@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex};
 
 mod step_frame_hold;
 pub use step_frame_hold::StepFrameHold;
+mod refresh_commit;
+pub use refresh_commit::RidingRefresh;
 
 use broca_core::cache_warm::SentRequestFacts;
 use broca_session_store::backend::SessionBackend;
@@ -115,6 +117,21 @@ pub trait Writer {
         barrier: bool,
     ) -> Result<Vec<Record>, SessionError>;
 
+    /// Appends a recovered step boundary before releasing the step's live subscription frames.
+    /// An owner-backed writer must hand the hold to the appender, so the run can stop waiting
+    /// without releasing the frames before the boundary is durable.
+    async fn append_with_frame_hold(
+        &mut self,
+        build: &mut (dyn for<'s> FnMut(&'s Conversation, &'s Operations, u64) -> Vec<Record>
+                  + Send),
+        barrier: bool,
+        hold: Option<StepFrameHold>,
+    ) -> Result<Vec<Record>, SessionError> {
+        let appended = self.append_with(build, barrier || hold.is_some()).await;
+        drop(hold);
+        appended
+    }
+
     /// The conversation as the folds hold it after every appended record.
     fn conversation(&self) -> &Conversation;
 
@@ -155,24 +172,44 @@ pub trait Writer {
 
     fn set_step_rich_ui(&mut self, _stamp: Option<&broca_protocol::RichUiStamp>) {}
 
+    /// Reserve the next model step's live subscription frames until its plan decision is made.
+    /// A writer that cannot make that reservation returns an error instead of skipping the
+    /// requested decision.
     async fn hold_step_frames(
         &self,
-        _run_id: &str,
-        _step: u64,
-    ) -> Result<Option<StepFrameHold>, SessionError> {
-        Ok(None)
-    }
+        run_id: &str,
+        step: u64,
+        replayed_stamp: Option<Option<broca_protocol::RichUiStamp>>,
+    ) -> Result<StepFrameHold, SessionError>;
 
     async fn riding_refresh(
         &self,
         _candidate: RidingCandidate,
-    ) -> Result<Option<Record>, SessionError> {
+    ) -> Result<Option<RidingRefresh>, SessionError> {
         Ok(None)
+    }
+
+    /// Append the refresh with a barrier. The writer that makes it durable owns the hold until
+    /// success or failure, even if the run that requested it stops waiting.
+    async fn commit_riding_refresh(
+        &mut self,
+        refresh: RidingRefresh,
+        hold: StepFrameHold,
+    ) -> Result<Option<u64>, SessionError> {
+        refresh.commit(self, hold).await
     }
 
     /// Every record of the open log after its checkpoint, with its seq: what a reader needs
     /// whole when the folds keep only a summary of it, such as the compaction views.
     async fn open_log_records(&self) -> Result<Vec<(u64, Record)>, SessionError>;
+
+    /// The checkpoint and records needed to fold the session as it stood just before `seq`.
+    async fn log_before(
+        &self,
+        _seq: u64,
+    ) -> Result<broca_session_store::session::LogFrom, SessionError> {
+        Err(SessionError::NotInMemory)
+    }
 
     /// Derive the session's Responses reasoning removals before `before_seq` (exclusive), or
     /// through the current head when it is absent. A live session also reads attempts that a seal
@@ -397,6 +434,17 @@ pub trait Writer {
 }
 
 impl<B: SessionBackend> Writer for Session<B> {
+    async fn hold_step_frames(
+        &self,
+        _run_id: &str,
+        _step: u64,
+        _replayed_stamp: Option<Option<broca_protocol::RichUiStamp>>,
+    ) -> Result<StepFrameHold, SessionError> {
+        Err(SessionError::StepFramesUnavailable(
+            "a storage session has no live subscription to hold",
+        ))
+    }
+
     async fn mid_run_applies(
         &self,
         run_id: &str,
@@ -414,19 +462,36 @@ impl<B: SessionBackend> Writer for Session<B> {
             return Err(SessionError::Missing);
         }
         let applies = step_applies(ledger.iter().rev(), run_id, through_step)?;
-        let Some(last) = applies.iter().map(|apply| apply.seq).max() else {
+        let Some(last) = applies.iter().map(|apply| apply.boundary_seq).max() else {
             return Ok(Vec::new());
         };
         // Only a mid-run apply needs transcript evidence, and only the entries placed within
         // this run before its last apply can be a boundary. The message bodies are not used.
         let entries = self.records_between_released(*first, last).await?;
+        let sent_steps: std::collections::BTreeSet<_> = ledger
+            .iter()
+            .filter_map(|(_, record)| match record {
+                Record::Attempt(attempt)
+                    if attempt.run_id == run_id
+                        && attempt.sent_at_ms.is_some()
+                        && is_cut_attempt(record) =>
+                {
+                    Some(attempt.step_id)
+                }
+                _ => None,
+            })
+            .collect();
         let mut plans = Vec::with_capacity(applies.len());
         for ApplyAt {
-            seq,
+            boundary_seq,
+            apply_seq,
             step,
             generation,
+            started_at_ms,
         } in applies
         {
+            // A refresh can arrive during step preparation. Look up its acceptance through
+            // the apply record, while keeping the signed floor at the StepStart boundary.
             let accepted = self
                 .find_id(IdKind::RefreshGeneration, &generation.to_string())
                 .await?;
@@ -435,7 +500,7 @@ impl<B: SessionBackend> Writer for Session<B> {
                 .rev()
                 .find_map(|(at, record)| match record {
                     Record::SessionRefresh(refresh)
-                        if *at < seq && refresh.generation == generation =>
+                        if *at < apply_seq && refresh.generation == generation =>
                     {
                         Some(
                             broca_session_store::fold::operations::ManifestRef::of_refresh(refresh),
@@ -446,8 +511,11 @@ impl<B: SessionBackend> Writer for Session<B> {
                 .ok_or(SessionError::Missing)?;
             plans.push(StepPlanApply {
                 step,
+                apply_seq,
+                was_sent: sent_steps.contains(&step),
+                started_at_ms,
                 manifest,
-                boundary: step_boundary(&entries, seq)?,
+                boundary: step_boundary(&entries, boundary_seq)?,
             });
         }
         Ok(plans)
@@ -659,6 +727,17 @@ impl<B: SessionBackend> Writer for Session<B> {
         Session::open_log_records(self).await
     }
 
+    async fn log_before(
+        &self,
+        seq: u64,
+    ) -> Result<broca_session_store::session::LogFrom, SessionError> {
+        // Select the checkpoint of the log holding `seq`; the caller needs the state just
+        // before that record, not the state after it.
+        let mut log = self.from_log_holding(seq, seq).await?;
+        log.records.retain(|(at, _)| *at < seq);
+        Ok(log)
+    }
+
     async fn open_run_tail(
         &self,
         run_id: &str,
@@ -808,6 +887,9 @@ pub struct SigningConfig {
 
 pub struct StepPlanApply {
     pub(crate) step: u64,
+    pub(crate) apply_seq: u64,
+    pub(crate) was_sent: bool,
+    pub(crate) started_at_ms: Option<u64>,
     pub(crate) manifest: broca_session_store::fold::operations::ManifestRef,
     pub(crate) boundary: StepBoundary,
 }
@@ -827,9 +909,11 @@ pub(crate) struct StepBoundary {
 }
 
 struct ApplyAt {
-    seq: u64,
+    boundary_seq: u64,
+    apply_seq: u64,
     step: u64,
     generation: u64,
+    started_at_ms: Option<u64>,
 }
 
 fn step_applies<'a>(
@@ -845,11 +929,13 @@ fn step_applies<'a>(
             Record::StepStart(start) if start.run_id == run_id => {
                 // Account-limit replay may write another start for the same step. The first
                 // start places its input and is the boundary that applied the change.
-                steps.entry(start.step_id).or_insert(*seq);
+                steps
+                    .entry(start.step_id)
+                    .or_insert((*seq, start.started_at_ms));
             }
             Record::RefreshApplied(apply) => {
                 if let Some(step) = apply.at_step.filter(|step| *step <= through_step) {
-                    applies.push((step, apply.generation));
+                    applies.push((*seq, step, apply.generation));
                 }
             }
             _ => {}
@@ -857,12 +943,15 @@ fn step_applies<'a>(
     }
     applies
         .into_iter()
-        .map(|(step, generation)| {
-            let seq = steps.get(&step).copied().ok_or(SessionError::Missing)?;
+        .map(|(apply_seq, step, generation)| {
+            let (boundary_seq, started_at_ms) =
+                steps.get(&step).copied().ok_or(SessionError::Missing)?;
             Ok(ApplyAt {
-                seq,
+                boundary_seq,
+                apply_seq,
                 step,
                 generation,
+                started_at_ms,
             })
         })
         .collect()

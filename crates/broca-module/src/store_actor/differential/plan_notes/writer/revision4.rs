@@ -69,20 +69,32 @@ async fn a_full_apply_strips_earlier_reasoning_when_a_sent_removal_note_disappea
 
 #[tokio::test]
 async fn request_dump_at_a_post_commit_cut_uses_the_sent_fallback_renderer() {
-    non_client_fallback(None).await;
+    non_client_fallback(FallbackCheck::Dump).await;
 }
 
 #[tokio::test]
 async fn a_run_on_the_last_sent_non_client_fallback_keeps_the_pending_plan_waiting() {
-    non_client_fallback(Some(false)).await;
+    non_client_fallback(FallbackCheck::NextRun).await;
 }
 
 #[tokio::test]
 async fn an_old_attempt_without_a_route_marker_cannot_prove_the_cache_is_lost() {
-    non_client_fallback(Some(true)).await;
+    non_client_fallback(FallbackCheck::Unmarked).await;
 }
 
-async fn non_client_fallback(check_next_run: Option<bool>) {
+#[tokio::test]
+async fn two_steps_on_the_same_non_client_fallback_do_not_prove_a_route_change() {
+    non_client_fallback(FallbackCheck::NextStep).await;
+}
+
+enum FallbackCheck {
+    Dump,
+    NextRun,
+    Unmarked,
+    NextStep,
+}
+
+async fn non_client_fallback(check: FallbackCheck) {
     use broca_provider::{
         families::{anthropic_apikey_frozen_config, AnthropicMessages},
         wire::{
@@ -96,7 +108,7 @@ async fn non_client_fallback(check_next_run: Option<bool>) {
         }
     }
     let mut fallback = anthropic_apikey_frozen_config("claude-opus-4-5");
-    if check_next_run.is_some() {
+    if !matches!(check, FallbackCheck::Dump) {
         fallback.cache = Some(CachePolicy {
             version: 1,
             class: CacheClass::Markers {
@@ -147,7 +159,7 @@ async fn non_client_fallback(check_next_run: Option<bool>) {
     let sent = executor.provider.inner.calls();
     assert_eq!(sent.len(), 2);
     assert_eq!(sent[1].target_model.as_ref(), Some(&model));
-    if let Some(old_format) = check_next_run {
+    if !matches!(check, FallbackCheck::Dump) {
         let body = render(&sent[1]);
         let shape =
             broca_provider::cache_evidence::request_shape::from_body(fallback.family_id, &body)
@@ -158,9 +170,16 @@ async fn non_client_fallback(check_next_run: Option<bool>) {
         );
         let pending = manifest(&plan("after", &[], None, None), "plan-2");
         refresh(&module, 1, pending, Some(NOTE)).await;
-        if old_format {
+        if matches!(check, FallbackCheck::Unmarked) {
             attribution::assert_unknown_route_keeps_the_plan_waiting(&module, &executor, &model)
                 .await;
+            return;
+        }
+        if matches!(check, FallbackCheck::NextStep) {
+            attribution::assert_mid_run_fallback_keeps_the_plan_waiting(
+                &module, executor, model, shape, &body,
+            )
+            .await;
             return;
         }
         *executor.next_render_config.lock().unwrap() =

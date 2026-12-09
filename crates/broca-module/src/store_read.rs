@@ -10,6 +10,9 @@
 
 use std::collections::BTreeMap;
 
+#[cfg(test)]
+mod step_stamps;
+
 use broca_core::{
     RunAttribution, SessionReadLineageState, SessionReadMessage, SessionReadPage,
     SessionReadReason, SessionReadStateKind,
@@ -183,9 +186,8 @@ pub struct StorePage {
     pub withheld: std::collections::BTreeSet<u64>,
     /// The reasoning summaries each message's entry facts recorded, by zero-based ordinal.
     pub summaries: crate::serve::RecordedSummaries,
-    /// The Rich UI stamp of each run whose assistant messages the page holds, as their entry
-    /// facts recorded it.
-    pub stamps: BTreeMap<String, Option<broca_protocol::RichUiStamp>>,
+    /// The Rich UI stamp each assistant message's entry facts recorded, by one-based ordinal.
+    pub stamps: BTreeMap<u64, broca_protocol::RichUiStamp>,
     /// For each message a run numbered under its computed part-number rules, by zero-based
     /// ordinal: that run's id and the number before the message's first part
     /// (`EntryFacts::runner_tag_base`).
@@ -281,7 +283,7 @@ async fn read_page_with_facts<B: SessionBackend>(
             if facts.clean_reply && entry.message.role == Role::Assistant {
                 clean_replies.insert(entry.ordinal - 1);
             }
-            if let (Some(run), Role::Assistant) = (&facts.run_id, entry.message.role) {
+            if facts.run_id.is_some() && entry.message.role == Role::Assistant {
                 let stamp = facts.rich_ui.as_ref().and_then(|stamp| {
                     serde_json::from_value(serde_json::json!({
                         "dialect": stamp.dialect,
@@ -289,7 +291,9 @@ async fn read_page_with_facts<B: SessionBackend>(
                     }))
                     .ok()
                 });
-                stamps.entry(run.to_string()).or_insert(stamp);
+                if let Some(stamp) = stamp {
+                    stamps.insert(entry.ordinal, stamp);
+                }
             }
             summaries.insert(
                 entry.ordinal - 1,

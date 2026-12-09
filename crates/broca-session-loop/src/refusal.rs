@@ -128,6 +128,24 @@ impl Route {
         })
     }
 
+    /// Applying a plan can clear notes the legacy fallback could not carry. That makes a
+    /// refusal resend possible, but must not move the request that was tested before the apply.
+    /// Client-mode retries select their targets when the refusal arrives.
+    pub fn refresh_legacy_resend<W: Writer, P: Provider>(
+        &mut self,
+        writer: &W,
+        provider: &P,
+        allowed: bool,
+    ) {
+        if self.client.is_none() && self.route == StepRoute::Source {
+            self.fallback = provider.refusal_fallback_model().filter(|_| allowed);
+            self.fits = fits_legacy_fallback(
+                writer.operations(),
+                provider.refusal_fallback_context_limit(),
+            );
+        }
+    }
+
     /// The fallback model to re-send this step to, when the run's own model just refused it:
     /// a content filter on a step without tool calls, sent to the run's model, not re-sent
     /// before, and small enough for the fallback's window. `None` otherwise, and the answer
@@ -291,8 +309,7 @@ fn decide_at(
         .run
         .as_ref()
         .is_some_and(|run| run.refused_step == Some(step_id));
-    let fill = previous_fill(operations);
-    let fits = limit.zip(fill).is_none_or(|(limit, fill)| fill < limit);
+    let fits = fits_legacy_fallback(operations, limit);
     let scheduled = resent
         || refusal_fallback::route(schedule_at(operations)?.as_ref(), true) == StepRoute::Fallback;
     let route = if available && scheduled && fits {
@@ -301,6 +318,15 @@ fn decide_at(
         StepRoute::Source
     };
     Ok((route, resent, fits))
+}
+
+fn fits_legacy_fallback(
+    operations: &broca_session_store::fold::operations::Operations,
+    limit: Option<u64>,
+) -> bool {
+    limit
+        .zip(previous_fill(operations))
+        .is_none_or(|(limit, fill)| fill < limit)
 }
 
 /// The route at a durable request cut, without changing a live provider's state.

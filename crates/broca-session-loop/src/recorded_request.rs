@@ -224,7 +224,8 @@ pub async fn rebuild_at<W: Writer>(
             .ok_or("the recorded step's reply is not placed in the conversation")?,
     };
     let before = Before {
-        attempt,
+        attempt: Some(attempt),
+        through_step: step,
         writer,
         conversation,
         operations,
@@ -334,8 +335,9 @@ fn conversation_as_of(
 /// How many messages below a step's cut [`conversation_as_of`] holds before sealing them.
 const AS_OF_SEAL_EVERY: usize = 4096;
 
-struct Before<'a, W> {
-    attempt: &'a broca_session_store::record::Attempt,
+pub(crate) struct Before<'a, W> {
+    attempt: Option<&'a broca_session_store::record::Attempt>,
+    through_step: u64,
     writer: &'a W,
     conversation: Conversation,
     operations: Operations,
@@ -346,14 +348,70 @@ struct Before<'a, W> {
     request_seq: u64,
 }
 
+impl<'a, W: Writer> Before<'a, W> {
+    pub(crate) fn apply_cut(
+        writer: &'a W,
+        log: &'a broca_session_store::session::LogFrom,
+        apply_seq: u64,
+        step: u64,
+    ) -> Result<Self, SessionError> {
+        let mut operations = log.checkpoint.operational.clone();
+        let ledger: Vec<_> = log
+            .records
+            .iter()
+            .filter(|(seq, record)| {
+                record.stream() == Stream::Ledger
+                    && *seq > log.checkpoint.covers_through
+                    && !matches!(record, Record::ChangeIntent(_) | Record::ChangeAborted(_))
+            })
+            .cloned()
+            .collect();
+        for (seq, record) in &ledger {
+            operations.apply_at(Some(*seq), record).map_err(|error| {
+                SessionError::Fold(format!("the run before the plan apply: {error:?}"))
+            })?;
+        }
+        let mut conversation = log.checkpoint.conversation.clone();
+        conversation.enrolled(operations.enrolled_through());
+        for (seq, record) in &log.records {
+            if record.stream() == Stream::Transcript {
+                conversation.apply_at(Some(*seq), record).map_err(|error| {
+                    SessionError::Fold(format!("the conversation before the plan apply: {error:?}"))
+                })?;
+            }
+        }
+        Ok(Self {
+            writer,
+            conversation,
+            operations,
+            ledger: Some(ledger),
+            records: &log.records,
+            attempt: None,
+            through_step: step.saturating_sub(1),
+            request_seq: apply_seq,
+        })
+    }
+}
+
 impl<W: Writer> Writer for Before<'_, W> {
+    async fn hold_step_frames(
+        &self,
+        _run_id: &str,
+        _step: u64,
+        _replayed_stamp: Option<Option<broca_protocol::RichUiStamp>>,
+    ) -> Result<crate::writer::StepFrameHold, SessionError> {
+        Err(SessionError::StepFramesUnavailable(
+            "a recorded request reader has no live subscription to hold",
+        ))
+    }
+
     async fn mid_run_applies(
         &self,
         run_id: &str,
         through_step: u64,
     ) -> Result<Vec<crate::writer::StepPlanApply>, SessionError> {
         self.writer
-            .mid_run_applies(run_id, through_step.min(self.attempt.step_id))
+            .mid_run_applies(run_id, through_step.min(self.through_step))
             .await
     }
 
@@ -372,7 +430,7 @@ impl<W: Writer> Writer for Before<'_, W> {
         self.writer.cut_ordinal(mid).await
     }
     fn replay_attempt(&self) -> Option<&broca_session_store::record::Attempt> {
-        Some(self.attempt)
+        self.attempt
     }
     async fn responses_reasoning_removals(
         &self,
@@ -439,6 +497,15 @@ impl<W: Writer> Writer for Before<'_, W> {
         &self,
         ordinal: u64,
     ) -> Result<std::sync::Arc<broca_protocol::Message>, SessionError> {
+        if self.attempt.is_none() {
+            if let Some(message) = self
+                .conversation
+                .window_message(ordinal)
+                .and_then(|message| message.held())
+            {
+                return Ok(std::sync::Arc::clone(message));
+            }
+        }
         self.writer.window_message_whole(ordinal).await
     }
 

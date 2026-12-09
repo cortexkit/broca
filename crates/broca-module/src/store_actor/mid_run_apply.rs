@@ -3,12 +3,12 @@
 
 use super::StoreActor;
 use broca_records::record::PlanManifest;
-use broca_session_loop::writer::RidingCandidate;
-use broca_session_store::{backend::SessionBackend, fold::operations::CacheSend, record::Record};
+use broca_session_loop::writer::{RidingCandidate, RidingRefresh};
+use broca_session_store::backend::SessionBackend;
 use serde_json::Value;
 
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
-    pub(super) async fn riding_refresh(&self, candidate: RidingCandidate) -> Option<Record> {
+    pub(super) async fn riding_refresh(&self, candidate: RidingCandidate) -> Option<RidingRefresh> {
         match Box::pin(self.riding_refresh_inner(candidate)).await {
             Ok(record) => record,
             Err(error) => {
@@ -21,7 +21,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     async fn riding_refresh_inner(
         &self,
         candidate: RidingCandidate,
-    ) -> Result<Option<Record>, String> {
+    ) -> Result<Option<RidingRefresh>, String> {
         let operations = &self.session.operations;
         let Some(start) = operations.run.as_ref().and_then(|run| run.start.as_ref()) else {
             return Ok(None);
@@ -74,10 +74,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 .as_ref()
                 .is_some_and(|run| run.refrozen_render.is_some()),
         );
-        let cache_expired = self
-            .mid_run_cache_expired(operations.last_cache_send.as_ref(), &candidate.model)
-            .await;
-        if !route_changed && !cache_expired {
+        // The elapsed lifetime is a run-start rule. Inside a run it cannot prove that the
+        // provider discarded its history cache.
+        if !route_changed {
             let digest: String = previous
                 .request_body_sha256
                 .0
@@ -102,8 +101,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             },
         )
         .applied_change();
-        Ok(Some(Record::RefreshApplied(
-            broca_session_store::record::RefreshApplied {
+        Ok(Some(RidingRefresh {
+            run_id: candidate.run_id,
+            applied: broca_session_store::record::RefreshApplied {
                 generation: effective.generation,
                 applied_by: effective.applied_by,
                 manifest_digest: effective.manifest_digest,
@@ -112,16 +112,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 reason: None,
                 at_step: Some(candidate.step),
             },
-        )))
-    }
-
-    async fn mid_run_cache_expired(
-        &self,
-        last: Option<&CacheSend>,
-        model: &broca_protocol::ModelHandle,
-    ) -> bool {
-        self.reported_cache_lapsed(last, model, (self.now_ms)())
-            .await
+            stamp_change: (current.rich_ui != next.rich_ui).then(|| next.rich_ui.clone()),
+        }))
     }
 }
 
@@ -170,10 +162,11 @@ mod tests {
     use serde_json::json;
 
     #[tokio::test]
-    async fn mid_run_expiry_requires_the_cache_sends_model_and_route() {
+    async fn a_reported_lapse_requires_the_cache_sends_model_and_route() {
         use crate::store_actor::tests::{bind, executor};
         use broca_session_store::{
             backend::{MemoryBackend, SessionAddr},
+            fold::operations::CacheSend,
             head::SessionTriple,
             keys::DeploymentKey,
             session::Session,
@@ -198,8 +191,7 @@ mod tests {
             session,
             Arc::new(executor(vec![], None)),
             Box::new(broca_session_loop::parts::MemoryParts::default()),
-        )
-        .with_clock(Arc::new(|| 10_000));
+        );
         let send = CacheSend {
             sent_at_ms: 10,
             requested_ttl_ms: Some(100),
@@ -207,9 +199,10 @@ mod tests {
         };
         assert!(
             !actor
-                .mid_run_cache_expired(
+                .reported_cache_lapsed(
                     Some(&send),
-                    &broca_protocol::ModelHandle::new("anthropic", "opus")
+                    &broca_protocol::ModelHandle::new("anthropic", "opus"),
+                    10_000,
                 )
                 .await
         );

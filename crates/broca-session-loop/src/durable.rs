@@ -94,6 +94,13 @@ pub struct Durable<'a, W, S> {
 }
 
 impl<W: Writer, S: PartStore> Writer for Durable<'_, W, S> {
+    async fn log_before(
+        &self,
+        seq: u64,
+    ) -> Result<broca_session_store::session::LogFrom, SessionError> {
+        self.writer.log_before(seq).await
+    }
+
     async fn run_has_attempt(&self, run_id: &str) -> Result<bool, SessionError> {
         crate::writer::Writer::run_has_attempt(&*self.writer, run_id).await
     }
@@ -172,11 +179,23 @@ impl<W: Writer, S: PartStore> Writer for Durable<'_, W, S> {
                   + Send),
         barrier: bool,
     ) -> Result<Vec<Record>, SessionError> {
+        self.append_with_frame_hold(build, barrier, None).await
+    }
+
+    async fn append_with_frame_hold(
+        &mut self,
+        build: &mut (dyn for<'s> FnMut(&'s Conversation, &'s Operations, u64) -> Vec<Record>
+                  + Send),
+        barrier: bool,
+        frame_hold: Option<crate::writer::StepFrameHold>,
+    ) -> Result<Vec<Record>, SessionError> {
         // `build` runs inside the inner append, after this store. A part it puts while building
         // would not be stored yet, so the batch it builds names only parts put before the call:
         // the loop puts a run's parts before it builds the batch naming them.
         store_unstored(self.parts, self.store).await?;
-        self.writer.append_with(build, barrier).await
+        self.writer
+            .append_with_frame_hold(build, barrier, frame_hold)
+            .await
     }
 
     fn conversation(&self) -> &Conversation {
@@ -227,15 +246,26 @@ impl<W: Writer, S: PartStore> Writer for Durable<'_, W, S> {
         &self,
         run_id: &str,
         step: u64,
-    ) -> Result<Option<crate::writer::StepFrameHold>, SessionError> {
-        self.writer.hold_step_frames(run_id, step).await
+        replayed_stamp: Option<Option<broca_protocol::RichUiStamp>>,
+    ) -> Result<crate::writer::StepFrameHold, SessionError> {
+        self.writer
+            .hold_step_frames(run_id, step, replayed_stamp)
+            .await
     }
 
     async fn riding_refresh(
         &self,
         candidate: crate::writer::RidingCandidate,
-    ) -> Result<Option<Record>, SessionError> {
+    ) -> Result<Option<crate::writer::RidingRefresh>, SessionError> {
         self.writer.riding_refresh(candidate).await
+    }
+
+    async fn commit_riding_refresh(
+        &mut self,
+        refresh: crate::writer::RidingRefresh,
+        hold: crate::writer::StepFrameHold,
+    ) -> Result<Option<u64>, SessionError> {
+        self.writer.commit_riding_refresh(refresh, hold).await
     }
 
     async fn open_log_records(&self) -> Result<Vec<(u64, Record)>, SessionError> {

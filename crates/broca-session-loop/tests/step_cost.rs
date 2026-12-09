@@ -117,6 +117,15 @@ struct Counting<'s, 'b> {
 }
 
 impl Writer for Counting<'_, '_> {
+    async fn hold_step_frames(
+        &self,
+        run_id: &str,
+        step: u64,
+        stamp: Option<Option<broca_protocol::RichUiStamp>>,
+    ) -> Result<broca_session_loop::writer::StepFrameHold, SessionError> {
+        self.session.hold_step_frames(run_id, step, stamp).await
+    }
+
     async fn append(&mut self, records: &[Record], barrier: bool) -> Result<u64, SessionError> {
         Writer::append(&mut *self.session, records, barrier).await
     }

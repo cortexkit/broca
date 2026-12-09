@@ -521,10 +521,19 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreFanout<B> {
         &self,
         run_id: String,
         step: u64,
-    ) -> Option<broca_session_loop::writer::StepFrameHold> {
-        let ticket = self.publisher.lock().ok()?.hold(run_id, step)?;
+    ) -> Result<broca_session_loop::writer::StepFrameHold, broca_session_store::session::SessionError>
+    {
+        use broca_session_store::session::SessionError::StepFramesUnavailable;
+        let ticket = self
+            .publisher
+            .lock()
+            .map_err(|_| StepFramesUnavailable("the subscription publisher is poisoned"))?
+            .hold(run_id, step)
+            .ok_or(StepFramesUnavailable(
+                "another step already holds the subscription frames",
+            ))?;
         let publisher = Arc::clone(&self.publisher);
-        Some(broca_session_loop::writer::StepFrameHold::new(
+        Ok(broca_session_loop::writer::StepFrameHold::new(
             move |changed| {
                 if let Ok(mut publisher) = publisher.lock() {
                     publisher.release(ticket, changed);

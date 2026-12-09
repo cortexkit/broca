@@ -172,6 +172,19 @@ pub(super) fn fallback_carries<W: Writer>(writer: &W, admission: &Admission) -> 
     })
 }
 
+pub(super) fn fallback_allowed<W: Writer>(
+    writer: &W,
+    admission: &Admission,
+    source: &CallOptions,
+    fallback: Option<&CallOptions>,
+    round_overflowed: bool,
+) -> bool {
+    !round_overflowed
+        && fallback_carries(writer, admission)
+        && crate::refusal::carries_notes(&admission.render_config, source)
+        && fallback.is_none_or(|opts| crate::refusal::carries_notes(&admission.render_config, opts))
+}
+
 pub(super) fn project_for<W: Writer>(
     writer: &W,
     admission: &Admission,

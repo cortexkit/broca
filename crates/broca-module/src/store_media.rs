@@ -863,6 +863,22 @@ impl<B: SessionBackend> RunAppends<'_, B> {
 }
 
 impl<B: SessionBackend> broca_session_loop::Writer for RunAppends<'_, B> {
+    async fn log_before(
+        &self,
+        seq: u64,
+    ) -> Result<broca_session_store::session::LogFrom, SessionError> {
+        self.session.log_before(seq).await
+    }
+
+    async fn hold_step_frames(
+        &self,
+        run_id: &str,
+        step: u64,
+        stamp: Option<Option<broca_protocol::RichUiStamp>>,
+    ) -> Result<broca_session_loop::writer::StepFrameHold, SessionError> {
+        self.session.hold_step_frames(run_id, step, stamp).await
+    }
+
     async fn mid_run_applies(
         &self,
         run_id: &str,

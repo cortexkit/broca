@@ -1,6 +1,7 @@
 use super::StoreActor;
 use broca_session_loop::shared::Request;
 use broca_session_store::backend::SessionBackend;
+use broca_session_store::session::SessionError;
 
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// Serves one request from the active run.
@@ -17,23 +18,36 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             Request::HoldStepFrames {
                 run_id,
                 step,
+                replayed_stamp,
                 reply,
             } => {
                 let operations = &self.session.operations;
-                let waiting = operations
+                let active = operations
                     .run
                     .as_ref()
-                    .is_some_and(|run| run.run_id == run_id && run.finished.is_none())
-                    && broca_session_loop::run::tests_mid_run_refresh(operations, step);
+                    .filter(|run| run.run_id == run_id && run.finished.is_none());
+                let waiting = active.is_some_and(|run| {
+                    (replayed_stamp.is_some()
+                        && step > 1
+                        && run.start.as_ref().is_some_and(
+                            broca_session_store::record::RunStart::declares_mid_run_apply,
+                        ))
+                        || broca_session_loop::run::tests_mid_run_refresh(operations, step)
+                });
                 let hold = if waiting {
                     match &self.fanout {
-                        Some(fanout) => fanout.hold_step_frames(run_id, step),
-                        None => Some(broca_session_loop::writer::StepFrameHold::new(|_| {})),
+                        Some(fanout) => fanout.hold_step_frames(run_id.clone(), step),
+                        None => Ok(broca_session_loop::writer::StepFrameHold::new(|_| {})),
                     }
                 } else {
-                    None
+                    Err(SessionError::StepFramesUnavailable(
+                        "the run is no longer waiting for this plan decision",
+                    ))
                 };
-                let _ = reply.send(Ok(hold));
+                if let Err(error) = &hold {
+                    tracing::warn!(session = %self.key.session, %run_id, step, ?error, "the step's live frame reservation failed; no plan change was applied");
+                }
+                let _ = reply.send(hold.map(|hold| hold.with_durable_stamp(replayed_stamp)));
                 return;
             }
             _ => {}
