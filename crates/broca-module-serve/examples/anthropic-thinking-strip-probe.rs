@@ -40,6 +40,18 @@
 //! the deferred mode's new tool definition. This mode's dry run prints all three bodies
 //! and `--out <dir>` saves bytes and measurements like the deferred mode. No outcome is
 //! assumed; the probe exists to find out.
+//!
+//! `--removed-tool-history` offers [A, B], asks Claude to call B, then replays its assistant
+//! turn and B's result with only [A] listed. `--removed-tool-reference` asks Claude to find B
+//! with Anthropic's tool search, then replays the same assistant turn with B removed, B no
+//! longer deferred, and the original tools unchanged. The two modes use adaptive thinking
+//! on Opus 5.5 and send at most six requests total (two for history and four for search).
+//! Opus 5.5 does not support disabling thinking. To compare thinking on and off on the same
+//! model, add `--include-thinking-off --model claude-opus-5` to a separate history run (up to
+//! four more requests). Requests are never retried; a refused or unusable seed has no follow-ups.
+//! `--out <dir>` is required live and writes `rows.jsonl`. `--dry-run` prints every body using
+//! synthetic seed replies, without credentials, and optionally writes the JSONL too.
+//! Tool search schema: <https://platform.claude.com/docs/en/agents-and-tools/tool-use/tool-search-tool>.
 
 use std::{io::Write, path::PathBuf, sync::Arc, time::Duration};
 
@@ -61,6 +73,9 @@ use broca_provider::{
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+
+#[path = "anthropic_thinking_strip_probe/removed_tool.rs"]
+mod removed_tool;
 
 const CREDENTIAL_ID: &str = "oauth:anthropic";
 const DEFAULT_MODEL_ID: &str = "claude-opus-5-5";
@@ -917,7 +932,7 @@ async fn tools_changed_run(
     ))
 }
 
-async fn load_auth() -> Result<(String, Option<String>), Box<dyn std::error::Error>> {
+async fn load_auth() -> Result<broca_subc::VaultToken, Box<dyn std::error::Error>> {
     let credential = CredentialId::parse(CREDENTIAL.get().map_or(CREDENTIAL_ID, String::as_str))
         .ok_or("--credential is not a credential id (method:provider[:account])")?;
     let handle = load_devtools_handle(&credential)?;
@@ -939,22 +954,37 @@ async fn load_auth() -> Result<(String, Option<String>), Box<dyn std::error::Err
         &identity,
         Duration::from_secs(15),
     );
-    let secret = vault.get(&handle, None, false).await.result?;
-    Ok((secret.token, secret.account_id))
+    Ok(vault.get(&handle, None, false).await.result?)
 }
 
 async fn run() -> Result<String, Box<dyn std::error::Error>> {
-    let usage = "usage: anthropic-thinking-strip-probe [--dry-run] [--model <id>] [--credential <dev-tools handle id>] [--tool-first] [--deferred-tool [--out <dir>]] [--tools-changed [--out <dir>]]";
+    let usage = "usage: anthropic-thinking-strip-probe [--dry-run] [--model <id>] [--credential <dev-tools handle id>] [--tool-first] [--deferred-tool | --tools-changed | --removed-tool-history [--include-thinking-off] | --removed-tool-reference] [--out <dir>]";
     let mut dry = false;
     let mut deferred_tool = false;
     let mut tools_changed = false;
+    let mut removal = None;
+    let mut include_thinking_off = false;
     let mut output = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--dry-run" if !dry => dry = true,
-            "--deferred-tool" if !deferred_tool && !tools_changed => deferred_tool = true,
-            "--tools-changed" if !tools_changed && !deferred_tool => tools_changed = true,
+            "--deferred-tool" if !deferred_tool && !tools_changed && removal.is_none() => {
+                deferred_tool = true
+            }
+            "--tools-changed" if !tools_changed && !deferred_tool && removal.is_none() => {
+                tools_changed = true
+            }
+            "--removed-tool-history" | "--removed-tool-reference"
+                if removal.is_none() && !deferred_tool && !tools_changed =>
+            {
+                removal = Some(if arg == "--removed-tool-history" {
+                    removed_tool::Case::History
+                } else {
+                    removed_tool::Case::Reference
+                });
+            }
+            "--include-thinking-off" if !include_thinking_off => include_thinking_off = true,
             "--out" if output.is_none() => output = Some(PathBuf::from(args.next().ok_or(usage)?)),
             "--tool-first" if TOOL_FIRST.get().is_none() => {
                 TOOL_FIRST.set(true).map_err(|_| usage)?;
@@ -970,8 +1000,27 @@ async fn run() -> Result<String, Box<dyn std::error::Error>> {
             _ => return Err(usage.into()),
         }
     }
-    if output.is_some() && !deferred_tool && !tools_changed {
-        return Err("--out requires --deferred-tool or --tools-changed".into());
+    removed_tool::validate_thinking_off(removal, model_id(), include_thinking_off)?;
+    if removal.is_some() {
+        if TOOL_FIRST.get().is_some() {
+            return Err("--tool-first does not apply to the removed-tool modes".into());
+        }
+        if !dry && output.is_none() {
+            return Err("live removed-tool runs require --out <dir>".into());
+        }
+        let credential =
+            CredentialId::parse(CREDENTIAL.get().map_or(CREDENTIAL_ID, String::as_str));
+        if !credential
+            .is_some_and(|id| id.method == AuthMethod::Oauth && id.provider == "anthropic")
+        {
+            return Err("removed-tool modes require an oauth:anthropic credential id".into());
+        }
+    }
+    let standalone = deferred_tool || tools_changed || removal.is_some();
+    if output.is_some() && !standalone {
+        return Err(
+            "--out requires --deferred-tool, --tools-changed or a removed-tool mode".into(),
+        );
     }
     let output = output.map(DeferredOutput::open).transpose()?;
     let thinking_disabled = broca_provider::variant::FrozenVariant {
@@ -988,13 +1037,12 @@ async fn run() -> Result<String, Box<dyn std::error::Error>> {
         "anthropic-thinking-strip-probe",
         format!("anthropic-thinking-strip-probe-{}", std::process::id()),
     );
-    // The deferred-tool and tools-changed dry runs need neither a catalog nor the
-    // person's state root.
-    let state_root = if dry && (deferred_tool || tools_changed) {
+    // The standalone modes don't use the catalog, and their dry runs don't need the state root.
+    let state_root = if dry && standalone {
         None
     } else {
         let root = broca_module_serve::state_root::resolve_state_root()?;
-        if !deferred_tool && !tools_changed {
+        if !standalone {
             broca_catalog::install_global_catalog_cache(Arc::new(
                 broca_catalog::CatalogCache::open(root.join("catalog/fusiform-lkg.json")),
             ));
@@ -1002,11 +1050,13 @@ async fn run() -> Result<String, Box<dyn std::error::Error>> {
         Some(root)
     };
 
-    let (token, account_id) = if dry {
-        ("dry-run-token-never-sent".to_owned(), None)
-    } else {
-        load_auth().await?
-    };
+    let secret = if dry { None } else { Some(load_auth().await?) };
+    let token = secret
+        .as_ref()
+        .map_or("dry-run-token-never-sent", |secret| secret.token.as_str());
+    let account_id = secret
+        .as_ref()
+        .and_then(|secret| secret.account_id.as_deref());
     let install_id = if dry {
         "0".repeat(64)
     } else {
@@ -1015,31 +1065,35 @@ async fn run() -> Result<String, Box<dyn std::error::Error>> {
         )?
     };
     let version = ClaudeCodePersona::CURRENT_VERSION;
+    let prompt = removal.map_or_else(seed_prompt, |case| vec![case.seed_message()]);
     let suffix = broca_provider::families::anthropic_messages::cc_version_suffix_for_transcript(
-        &seed_prompt(),
-        version,
+        &prompt, version,
     );
     let persona = claude_code_identity::fresh_persona(
         &install_id,
-        account_id.as_deref(),
+        account_id,
         CREDENTIAL_ID,
         &session,
         suffix,
         1,
     )?;
+    if let Some(case) = removal {
+        let mut frozen = broca_provider::families::anthropic_frozen_config(model_id());
+        frozen.claude_code_persona = Some(persona);
+        return removed_tool::run(case, &frozen, secret.as_ref(), output, include_thinking_off)
+            .await;
+    }
     if deferred_tool {
         let frozen = deferred_config(Some(&persona), &session)?;
-        return deferred_run(&frozen, &token, dry, output).await;
+        return deferred_run(&frozen, token, dry, output).await;
     }
     if tools_changed {
         let frozen = deferred_config(Some(&persona), &session)?;
-        return tools_changed_run(&frozen, &token, dry, output).await;
+        return tools_changed_run(&frozen, token, dry, output).await;
     }
-    let thinking_on =
-        resolve_provider(&token, &persona, &session, Some(THINKING_ON_VARIANT), None)?;
-    let thinking_off =
-        resolve_provider(&token, &persona, &session, None, Some(&thinking_disabled))?;
-    let thinking_budget = resolve_provider(&token, &persona, &session, None, None)?;
+    let thinking_on = resolve_provider(token, &persona, &session, Some(THINKING_ON_VARIANT), None)?;
+    let thinking_off = resolve_provider(token, &persona, &session, None, Some(&thinking_disabled))?;
+    let thinking_budget = resolve_provider(token, &persona, &session, None, None)?;
     println!(
         "budget-mode request thinking={}",
         rendered_thinking(
@@ -1084,7 +1138,7 @@ async fn run() -> Result<String, Box<dyn std::error::Error>> {
         ));
     }
 
-    let seed = send(1, thinking_on.provider.as_ref(), &token, &seed_opts).await?;
+    let seed = send(1, thinking_on.provider.as_ref(), token, &seed_opts).await?;
     print_result("seed", &seed);
     let has_tool_use = seed
         .content
@@ -1100,7 +1154,7 @@ async fn run() -> Result<String, Box<dyn std::error::Error>> {
     let control = send(
         2,
         thinking_on.provider.as_ref(),
-        &token,
+        token,
         &tool_loop(&seed, false),
     )
     .await?;
@@ -1108,7 +1162,7 @@ async fn run() -> Result<String, Box<dyn std::error::Error>> {
     let strip_on = send(
         3,
         thinking_on.provider.as_ref(),
-        &token,
+        token,
         &tool_loop(&seed, true),
     )
     .await?;
@@ -1116,7 +1170,7 @@ async fn run() -> Result<String, Box<dyn std::error::Error>> {
     let strip_off = send(
         4,
         thinking_off.provider.as_ref(),
-        &token,
+        token,
         &tool_loop(&seed, true),
     )
     .await?;
@@ -1124,7 +1178,7 @@ async fn run() -> Result<String, Box<dyn std::error::Error>> {
     let strip_budget = send(
         5,
         thinking_budget.provider.as_ref(),
-        &token,
+        token,
         &tool_loop(&seed, true),
     )
     .await?;
