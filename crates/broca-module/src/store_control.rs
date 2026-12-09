@@ -56,7 +56,7 @@ use cortexkit_role_llm_runner::live::LiveEvent;
 pub struct StoreUnit {
     pub seq: u64,
     pub sub_index: u32,
-    pub unit: ControlUnit,
+    pub unit: Option<ControlUnit>,
     pub event: Option<LiveEvent>,
     /// Whether a subscriber is sent it. Only a notice whose record names no send is hidden; a
     /// resume checks a cursor against every unit, hidden ones included.
@@ -71,10 +71,10 @@ struct Units<'a> {
 
 impl Units<'_> {
     fn push(&mut self, unit: ControlUnit, event: LiveEvent) {
-        self.push_visible(unit, Some(event), true);
+        self.push_visible(Some(unit), Some(event), true);
     }
 
-    fn push_visible(&mut self, unit: ControlUnit, event: Option<LiveEvent>, visible: bool) {
+    fn push_visible(&mut self, unit: Option<ControlUnit>, event: Option<LiveEvent>, visible: bool) {
         let sub_index = self.out.len() as u32;
         self.out.push(StoreUnit {
             seq: self.seq,
@@ -91,7 +91,7 @@ impl Units<'_> {
     /// follows are already stored. Words the run really abandons get their reset on the display
     /// lane, from the run loop.
     fn plain(&mut self, unit: ControlUnit) {
-        self.push_visible(unit, None, true);
+        self.push_visible(Some(unit), None, true);
     }
 
     fn boundary(&mut self, mid: &str, event: LiveEvent) {
@@ -338,6 +338,36 @@ impl StoreControl {
             .map(|run| RunId(run.run_id.clone()))
     }
 
+    fn mid_run_rich_ui_change(&self, generation: u64, units: &mut Units<'_>) -> Result<(), String> {
+        let declared = self
+            .operations
+            .run
+            .as_ref()
+            .and_then(|run| run.start.as_ref())
+            .is_some_and(broca_session_store::record::RunStart::declares_mid_run_apply);
+        let Some(plan) = self.operations.plan.as_ref().filter(|_| declared) else {
+            return Ok(());
+        };
+        let Some(pending) = plan.pending.as_ref().filter(|p| p.generation == generation) else {
+            return Ok(());
+        };
+        let stamp = |manifest: &broca_session_store::fold::operations::ManifestRef| {
+            manifest
+                .rest
+                .as_ref()
+                .and_then(|rest| rest.get("rich_ui"))
+                .map_or(Ok(None), |value| serde_json::from_value(value.clone()))
+                .map_err(|error| format!("a plan's rich UI stamp: {error}"))
+        };
+        let previous = plan.current.as_ref().map_or(Ok(None), stamp)?;
+        let applied = stamp(&pending.manifest)?;
+        if previous != applied {
+            let event = cortexkit_role_llm_runner::live::RichUiChanged::new(applied);
+            units.push_visible(None, Some(LiveEvent::RichUiChanged(event)), true);
+        }
+        Ok(())
+    }
+
     /// Projects the record at `seq`. `next` is the record after it, which a budget firing looks
     /// at to tell whether it placed a reminder.
     pub fn project(
@@ -400,7 +430,10 @@ impl StoreControl {
             .wait
             .snapshot(crate::store_awaits::now_ms(), None, None, None);
         for unit in &mut out {
-            match &mut unit.unit {
+            let Some(unit) = &mut unit.unit else {
+                continue;
+            };
+            match unit {
                 ControlUnit::Status { status, .. } => {
                     if matches!(status.state.as_str(), "active" | "paused") {
                         status.state = wait.state.into();
@@ -462,6 +495,9 @@ impl StoreControl {
                     },
                     message_lifecycle_event(start.mid.clone(), false),
                 );
+            }
+            Record::RefreshApplied(applied) if applied.at_step.is_some_and(|step| step > 1) => {
+                self.mid_run_rich_ui_change(applied.generation, units)?;
             }
             Record::Assistant(assistant) => {
                 self.step_message = Some(Arc::new(AssistantMessage {
@@ -845,9 +881,9 @@ impl StoreControl {
             _ => None,
         };
         units.push_visible(
-            ControlUnit::ToolResult {
+            Some(ControlUnit::ToolResult {
                 result: result.clone(),
-            },
+            }),
             event,
             true,
         );

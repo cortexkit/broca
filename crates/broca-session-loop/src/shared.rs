@@ -55,7 +55,6 @@ pub struct HoldReply {
 struct HeldBatch {
     records: Vec<Record>,
     barrier: bool,
-    frame_hold: Option<crate::writer::StepFrameHold>,
     reply: Reply<u64>,
 }
 
@@ -127,14 +126,7 @@ pub enum Request {
     },
     CommitRidingRefresh {
         refresh: crate::writer::RidingRefresh,
-        hold: crate::writer::StepFrameHold,
         reply: Reply<(Missed, Option<u64>)>,
-    },
-    HoldStepFrames {
-        run_id: String,
-        step: u64,
-        replayed_stamp: Option<Option<broca_protocol::RichUiStamp>>,
-        reply: Reply<Option<crate::writer::StepFrameHold>>,
     },
     RunStart {
         run_id: String,
@@ -500,26 +492,15 @@ impl Writer for ActorWriter {
                   + Send),
         barrier: bool,
     ) -> Result<Vec<Record>, SessionError> {
-        self.append_with_frame_hold(build, barrier, None).await
-    }
-
-    async fn append_with_frame_hold(
-        &mut self,
-        build: &mut (dyn for<'s> FnMut(&'s Conversation, &'s Operations, u64) -> Vec<Record>
-                  + Send),
-        barrier: bool,
-        frame_hold: Option<crate::writer::StepFrameHold>,
-    ) -> Result<Vec<Record>, SessionError> {
         let HoldReply { missed, batch } = self.ask(|reply| Request::Hold { reply }).await?;
         self.catch_up(missed)?;
         let records = build(&self.conversation, &self.operations, self.next_seq);
-        let barrier = barrier || frame_hold.is_some() || crate::writer::ends_run(&records);
+        let barrier = barrier || crate::writer::ends_run(&records);
         let (reply, receive) = oneshot::channel();
         batch
             .send(HeldBatch {
                 records: records.clone(),
                 barrier,
-                frame_hold,
                 reply,
             })
             .map_err(|_| SessionError::OwnerGone)?;
@@ -582,15 +563,10 @@ impl Writer for ActorWriter {
     async fn commit_riding_refresh(
         &mut self,
         refresh: crate::writer::RidingRefresh,
-        hold: crate::writer::StepFrameHold,
     ) -> Result<Option<u64>, SessionError> {
         let record = Record::RefreshApplied(refresh.applied.clone());
         let (missed, first) = self
-            .ask(|reply| Request::CommitRidingRefresh {
-                refresh,
-                hold,
-                reply,
-            })
+            .ask(|reply| Request::CommitRidingRefresh { refresh, reply })
             .await?;
         self.catch_up(missed)?;
         if let Some(first) = first {
@@ -598,21 +574,6 @@ impl Writer for ActorWriter {
             self.durable_through(first);
         }
         Ok(first)
-    }
-
-    async fn hold_step_frames(
-        &self,
-        run_id: &str,
-        step: u64,
-        replayed_stamp: Option<Option<broca_protocol::RichUiStamp>>,
-    ) -> Result<Option<crate::writer::StepFrameHold>, SessionError> {
-        self.ask(|reply| Request::HoldStepFrames {
-            run_id: run_id.to_owned(),
-            step,
-            replayed_stamp,
-            reply,
-        })
-        .await
     }
 
     async fn open_log_records(&self) -> Result<Vec<(u64, Record)>, SessionError> {
@@ -805,7 +766,6 @@ impl RunLink {
                 if let Ok(HeldBatch {
                     records,
                     barrier,
-                    frame_hold,
                     reply,
                 }) = receive.await
                 {
@@ -814,7 +774,6 @@ impl RunLink {
                     } else {
                         session.append(&records, barrier).await
                     };
-                    drop(frame_hold);
                     let _ = reply.send(result);
                 }
             }
@@ -888,18 +847,9 @@ impl RunLink {
             Request::RidingRefresh { reply, .. } => {
                 let _ = reply.send(Ok(None));
             }
-            Request::CommitRidingRefresh {
-                refresh,
-                hold,
-                reply,
-            } => {
-                let result = refresh.commit(session, hold).await;
+            Request::CommitRidingRefresh { refresh, reply } => {
+                let result = refresh.commit(session).await;
                 let _ = reply.send(result.map(|seq| (std::mem::take(&mut self.missed), seq)));
-            }
-            Request::HoldStepFrames { reply, .. } => {
-                let _ = reply.send(Err(SessionError::StepFramesUnavailable(
-                    "the owner does not host live subscriptions",
-                )));
             }
             Request::WindowMessageWhole { ordinal, reply } => {
                 let _ = reply.send(session.window_message_whole(ordinal).await);

@@ -83,8 +83,6 @@ pub enum SessionError {
     /// The session belongs to an actor that has stopped, so a run writing through it can't
     /// append or read anything more. Nothing of the request was appended.
     OwnerGone,
-    /// The writer cannot reserve the next step's live subscription frames.
-    StepFramesUnavailable(&'static str),
     /// The session names an import's id map that is missing or doesn't read: damage, never an
     /// id the session doesn't hold.
     ImportedIdsDamaged(String),

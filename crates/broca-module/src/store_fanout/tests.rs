@@ -38,9 +38,9 @@ fn fanout(session: &mut Session<&'static MemoryBackend>) -> StoreFanout<&'static
 fn unit(seq: u64) -> LiveItem {
     LiveItem::Unit(Arc::new((
         Cursor::new(seq, 0),
-        ControlUnit::StepStarted {
+        Some(ControlUnit::StepStarted {
             step_id: broca_protocol::StepId(seq),
-        },
+        }),
         None,
     )))
 }
@@ -72,51 +72,6 @@ fn seqs(deliveries: &[Delivery]) -> Vec<u64> {
         .collect()
 }
 
-#[tokio::test]
-async fn mid_run_apply_announces_the_stamp_before_releasing_step_cursors() {
-    let mut session = session().await;
-    let fanout = fanout(&mut session);
-    broca_test_support::wait_until("the subscription projector is seeded", || {
-        let seeded = fanout.head().is_some();
-        async move { seeded.then_some(()).ok_or_else(|| "not seeded".into()) }
-    })
-    .await;
-    let hold = fanout.hold_step_frames("run".into(), 2).unwrap();
-    let mut receiver = {
-        let mut publisher = fanout.publisher.lock().unwrap();
-        let Live::Seeded(projection) = &mut publisher.live else {
-            panic!("expected a seeded projector")
-        };
-        let LiveItem::Unit(first) = unit(8) else {
-            unreachable!()
-        };
-        let LiveItem::Unit(second) = unit(9) else {
-            unreachable!()
-        };
-        let ticket = projection.next_hold.take().unwrap().ticket;
-        projection.held_step = Some(HeldStep {
-            ticket,
-            last_published: Some(Cursor::new(7, 0)),
-            units: vec![first, second],
-        });
-        publisher.ring.subscribe()
-    };
-    hold.release(Some(None));
-    let LiveItem::Lifecycle(event) = receiver.try_recv().unwrap() else {
-        panic!("step cursor preceded the stamp")
-    };
-    assert_eq!(
-        serde_json::to_value(event.as_ref()).unwrap(),
-        serde_json::json!({"type":"rich_ui_changed","rich_ui":null})
-    );
-    for seq in [8, 9] {
-        let LiveItem::Unit(event) = receiver.try_recv().unwrap() else {
-            panic!("the step cursor was not released")
-        };
-        assert_eq!(event.0, Cursor::new(seq, 0));
-    }
-}
-
 async fn before_step_two() -> (Vec<Record>, Record) {
     let mut source = session().await;
     let shape = broca_session_store::synthetic::Shape {
@@ -140,11 +95,10 @@ async fn before_step_two() -> (Vec<Record>, Record) {
     (records[..at].to_vec(), records[at].clone())
 }
 
-mod hold_failure;
-mod refresh_commit;
+mod rich_ui_control;
 
 #[tokio::test]
-async fn a_fork_or_program_with_a_pending_refresh_does_not_hold_frames() {
+async fn a_fork_or_program_does_not_test_a_pending_refresh_mid_run() {
     use broca_session_store::fold::operations::{PendingChange, Plan};
     let (before, _) = before_step_two().await;
     let mut target = session().await;
@@ -164,99 +118,8 @@ async fn a_fork_or_program_with_a_pending_refresh_does_not_hold_frames() {
         });
         assert!(
             !broca_session_loop::run::tests_mid_run_refresh(&operations, 2),
-            "{kind} held its next step's frames"
+            "{kind} tested a refresh at its next step"
         );
-    }
-}
-
-#[tokio::test]
-async fn attaching_during_seeding_gets_the_stamp_before_the_queued_step() {
-    let (before, step) = before_step_two().await;
-    let mut target = session().await;
-    target.append(&before, true).await.unwrap();
-    let readers = *target.backend();
-    let gate = Arc::new(tokio::sync::Notify::new());
-    let mut fanout = StoreFanout::held(
-        &mut target,
-        Arc::new(move || readers),
-        Arc::clone(&gate),
-        Default::default(),
-    );
-    // Let the attach take its barrier while the seed is still blocked.
-    let (sink, mut subscriber) = mpsc::channel(64);
-    fanout.attach(&target, AttachFrom::Live, sink);
-    let Record::StepStart(start) = &step else {
-        unreachable!()
-    };
-    let hold = fanout
-        .hold_step_frames(start.run_id.clone(), start.step_id)
-        .unwrap();
-    target.append(&[step], true).await.unwrap();
-    hold.release(Some(None));
-    gate.notify_one();
-    tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, async {
-        let mut announced = false;
-        while let Some(delivery) = subscriber.recv().await {
-            match delivery {
-                Delivery::Live(event) if serde_json::to_value(event.as_ref()).unwrap()["type"] == "rich_ui_changed" => announced = true,
-                Delivery::Control(event) if matches!(event.1, ControlUnit::StepStarted { step_id } if step_id.0 == 2) => {
-                    assert!(announced, "the queued StepStart overtook the stamp change");
-                    return;
-                }
-                _ => {}
-            }
-        }
-        panic!("the seeded subscriber ended before step two");
-    }).await.expect("the seeded subscriber reaches the queued step");
-}
-
-#[tokio::test]
-async fn abandoned_step_preparations_release_the_seeded_subscribers_frames() {
-    let (before, step) = before_step_two().await;
-    let Record::StepStart(start) = &step else {
-        unreachable!()
-    };
-    for failure in [
-        "compaction unavailable",
-        "overflow ride unanswered",
-        "context ceiling",
-        "signed floor read failed",
-        "injected error",
-    ] {
-        let mut target = session().await;
-        target.append(&before, true).await.unwrap();
-        let fanout = fanout(&mut target);
-        broca_test_support::wait_until("the subscription projector is seeded", || {
-            let seeded = fanout.head().is_some();
-            async move { seeded.then_some(()).ok_or_else(|| "not seeded".into()) }
-        })
-        .await;
-        let mut ring = fanout.publisher.lock().unwrap().ring.subscribe();
-        let early_return = async {
-            let _hold = fanout
-                .hold_step_frames(start.run_id.clone(), start.step_id)
-                .unwrap();
-            target
-                .append(std::slice::from_ref(&step), true)
-                .await
-                .unwrap();
-            assert!(matches!(
-                ring.try_recv(),
-                Err(broadcast::error::TryRecvError::Empty)
-            ));
-            if failure == "injected error" {
-                Err(failure)?;
-            }
-            Err::<(), _>(failure)
-        };
-        assert_eq!(early_return.await, Err(failure));
-        let LiveItem::Unit(event) = ring
-            .try_recv()
-            .expect("ending preparation released StepStart")
-        else {
-            panic!("the abandoned step announced a new stamp")
-        };
-        assert!(matches!(event.1, ControlUnit::StepStarted { step_id } if step_id.0 == 2));
     }
 }
 
@@ -452,9 +315,9 @@ async fn live_attaches_between_steps_and_after_a_boundary_keep_no_previous_contr
     assert_eq!(first[0].0.wal_seq, session.next_seq() - 1);
     assert_eq!(
         first[0].1,
-        ControlUnit::StepStarted {
+        Some(ControlUnit::StepStarted {
             step_id: broca_protocol::StepId(1)
-        }
+        })
     );
 
     session
@@ -479,9 +342,9 @@ async fn live_attaches_between_steps_and_after_a_boundary_keep_no_previous_contr
     assert_eq!(next[0].0.wal_seq, session.next_seq() - 1);
     assert_eq!(
         next[0].1,
-        ControlUnit::StepStarted {
+        Some(ControlUnit::StepStarted {
             step_id: broca_protocol::StepId(2)
-        }
+        })
     );
     assert_ne!(next[0].0, first[0].0);
 }

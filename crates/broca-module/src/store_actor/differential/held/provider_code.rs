@@ -92,7 +92,8 @@ async fn capture(side: &Side, name: &str) -> Served {
             while let Some(delivery) = events.recv().await {
                 if let crate::fanout::Delivery::Control(event) = delivery {
                     seq += 1;
-                    let kind = match &event.1 {
+                    let Some(unit) = &event.1 else { continue };
+                    let kind = match unit {
                         broca_protocol::ControlUnit::Error { .. } => "error",
                         broca_protocol::ControlUnit::RunFinished { .. } => "run_finished",
                         broca_protocol::ControlUnit::Paused { .. } => "paused",
@@ -100,7 +101,7 @@ async fn capture(side: &Side, name: &str) -> Served {
                     };
                     let bytes = broca_wire::encode_live_subscribe_control_with_cursor(
                         event.0.into(),
-                        &event.1,
+                        unit,
                         seq,
                         event.2.as_ref(),
                     )

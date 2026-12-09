@@ -7,8 +7,6 @@
 
 use std::sync::{Arc, Mutex};
 
-mod step_frame_hold;
-pub use step_frame_hold::StepFrameHold;
 mod refresh_commit;
 pub use refresh_commit::RidingRefresh;
 
@@ -117,21 +115,6 @@ pub trait Writer {
         barrier: bool,
     ) -> Result<Vec<Record>, SessionError>;
 
-    /// Appends a recovered step boundary before releasing the step's live subscription frames.
-    /// An owner-backed writer must hand the hold to the appender, so the run can stop waiting
-    /// without releasing the frames before the boundary is durable.
-    async fn append_with_frame_hold(
-        &mut self,
-        build: &mut (dyn for<'s> FnMut(&'s Conversation, &'s Operations, u64) -> Vec<Record>
-                  + Send),
-        barrier: bool,
-        hold: Option<StepFrameHold>,
-    ) -> Result<Vec<Record>, SessionError> {
-        let appended = self.append_with(build, barrier || hold.is_some()).await;
-        drop(hold);
-        appended
-    }
-
     /// The conversation as the folds hold it after every appended record.
     fn conversation(&self) -> &Conversation;
 
@@ -172,16 +155,6 @@ pub trait Writer {
 
     fn set_step_rich_ui(&mut self, _stamp: Option<&broca_protocol::RichUiStamp>) {}
 
-    /// Reserve the next model step's live subscription frames until its plan decision is made.
-    /// Only the owner may return `None`, after checking that the step no longer needs a plan
-    /// decision. A writer that cannot make a needed reservation returns an error.
-    async fn hold_step_frames(
-        &self,
-        run_id: &str,
-        step: u64,
-        replayed_stamp: Option<Option<broca_protocol::RichUiStamp>>,
-    ) -> Result<Option<StepFrameHold>, SessionError>;
-
     async fn riding_refresh(
         &self,
         _candidate: RidingCandidate,
@@ -189,14 +162,12 @@ pub trait Writer {
         Ok(None)
     }
 
-    /// Append the refresh with a barrier. The writer that makes it durable owns the hold until
-    /// success or failure, even if the run that requested it stops waiting.
+    /// Append the refresh with a barrier so the step cannot send under an undurable plan.
     async fn commit_riding_refresh(
         &mut self,
         refresh: RidingRefresh,
-        hold: StepFrameHold,
     ) -> Result<Option<u64>, SessionError> {
-        refresh.commit(self, hold).await
+        refresh.commit(self).await
     }
 
     /// Every record of the open log after its checkpoint, with its seq: what a reader needs
@@ -434,17 +405,6 @@ pub trait Writer {
 }
 
 impl<B: SessionBackend> Writer for Session<B> {
-    async fn hold_step_frames(
-        &self,
-        _run_id: &str,
-        _step: u64,
-        _replayed_stamp: Option<Option<broca_protocol::RichUiStamp>>,
-    ) -> Result<Option<StepFrameHold>, SessionError> {
-        Err(SessionError::StepFramesUnavailable(
-            "a storage session has no live subscription to hold",
-        ))
-    }
-
     async fn mid_run_applies(
         &self,
         run_id: &str,

@@ -1433,7 +1433,7 @@ fn assistant_units(deliveries: &[crate::Delivery]) -> Vec<Value> {
             crate::Delivery::Control(event)
                 if matches!(
                     event.1,
-                    broca_protocol::caller::ControlUnit::AssistantMessage { .. }
+                    Some(broca_protocol::caller::ControlUnit::AssistantMessage { .. })
                 ) =>
             {
                 Some(json!({

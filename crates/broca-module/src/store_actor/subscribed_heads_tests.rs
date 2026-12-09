@@ -36,7 +36,7 @@ async fn finished(deliveries: &mut mpsc::Receiver<Delivery>, run: &str) {
                     Some(Delivery::Control(event)) => {
                         if matches!(
                             &event.1,
-                            ControlUnit::RunFinished { run_id: Some(id), .. } if id.0 == run
+                            Some(ControlUnit::RunFinished { run_id: Some(id), .. }) if id.0 == run
                         ) {
                             return;
                         }

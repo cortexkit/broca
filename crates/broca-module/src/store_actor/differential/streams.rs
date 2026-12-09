@@ -207,12 +207,12 @@ async fn live_attach_during_step(seed_held: bool) {
     // The attach replays what preceded its display snapshot: the step's start, and nothing else.
     broca_test_support::pin!("alike", new.len());
     assert_eq!(new.len(), 1);
-    broca_test_support::pin!("alike", new[0].1);
+    broca_test_support::pin!("alike", new[0].1.as_ref().expect("a step start unit"));
     assert_eq!(
         new[0].1,
-        broca_protocol::ControlUnit::StepStarted {
+        Some(broca_protocol::ControlUnit::StepStarted {
             step_id: broca_protocol::StepId(1)
-        }
+        })
     );
     pin(&normalized(&new));
     new_gate.notify_one();

@@ -394,17 +394,6 @@ impl<'a, W: Writer> Before<'a, W> {
 }
 
 impl<W: Writer> Writer for Before<'_, W> {
-    async fn hold_step_frames(
-        &self,
-        _run_id: &str,
-        _step: u64,
-        _replayed_stamp: Option<Option<broca_protocol::RichUiStamp>>,
-    ) -> Result<Option<crate::writer::StepFrameHold>, SessionError> {
-        Err(SessionError::StepFramesUnavailable(
-            "a recorded request reader has no live subscription to hold",
-        ))
-    }
-
     async fn mid_run_applies(
         &self,
         run_id: &str,

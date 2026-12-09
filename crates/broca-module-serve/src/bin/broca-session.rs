@@ -2011,6 +2011,7 @@ async fn run_turn(
             }) => {
                 emit_unknown_control_unit(json, cursor.wal_seq, cursor.sub_index, &unit_type);
             }
+            Ok(SubscribeEvent::EventOnlyControl { .. }) => {}
             Ok(SubscribeEvent::Display(_)) => {} // lossy display, not asserted on
             Err(e) => return Err(format!("decode subscribe event: {e}")),
         }
@@ -2122,7 +2123,7 @@ fn render_subscribe_frame(
     let mut frame: serde_json::Value = serde_json::from_slice(body).map_err(decode_error)?;
     // The shared unit decoder doesn't retain the sibling event. Keep it open by type name so
     // even an unfamiliar reliable event is visible; leave the display lane's payload alone.
-    let event = if frame["kind"] == "control" {
+    let event = if frame["kind"] == "control" && frame.get("unit").is_some() {
         frame
             .as_object_mut()
             .and_then(|frame| frame.remove("event"))
@@ -2157,6 +2158,10 @@ fn render_subscribe_frame(
                 &unit_type,
                 output,
             );
+            (cursor, false)
+        }
+        SubscribeEvent::EventOnlyControl { cursor, event } => {
+            emit_control_event_to(json, cursor.wal_seq, &event, output);
             (cursor, false)
         }
         SubscribeEvent::Display(event) => {

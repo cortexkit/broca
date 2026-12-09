@@ -2606,15 +2606,6 @@ impl Recording<'_, '_> {
 }
 
 impl Writer for Recording<'_, '_> {
-    async fn hold_step_frames(
-        &self,
-        run_id: &str,
-        step: u64,
-        stamp: Option<Option<broca_protocol::RichUiStamp>>,
-    ) -> Result<Option<broca_session_loop::writer::StepFrameHold>, SessionError> {
-        self.session.hold_step_frames(run_id, step, stamp).await
-    }
-
     async fn mid_run_applies(
         &self,
         run_id: &str,

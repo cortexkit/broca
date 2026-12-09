@@ -176,7 +176,6 @@ pub(crate) fn run_request_kind(request: &broca_session_loop::shared::Request) ->
         CachePredecessor { .. } => "RunRequest::CachePredecessor",
         RidingRefresh { .. } => "RunRequest::RidingRefresh",
         CommitRidingRefresh { .. } => "RunRequest::CommitRidingRefresh",
-        HoldStepFrames { .. } => "RunRequest::HoldStepFrames",
         RunStart { .. } => "RunRequest::RunStart",
         MidRunApplies { .. } => "RunRequest::MidRunApplies",
         ToolIntent { .. } => "RunRequest::ToolIntent",

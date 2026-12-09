@@ -60,7 +60,7 @@ async fn controls_through_run(
     loop {
         match receive(deliveries).await {
             Delivery::Control(event) => {
-                let finished = matches!(&event.1, ControlUnit::RunFinished { run_id: Some(id), .. } if id.0 == run);
+                let finished = matches!(&event.1, Some(ControlUnit::RunFinished { run_id: Some(id), .. }) if id.0 == run);
                 units.push(event);
                 if finished {
                     return units;

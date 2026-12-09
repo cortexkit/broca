@@ -146,7 +146,6 @@ fn request_kind(request: &broca_session_loop::shared::Request) -> &'static str {
         Request::ResponsesReasoningRemovals { .. } => "responses reasoning removals",
         Request::CachePredecessor { .. } => "cache predecessor",
         Request::RidingRefresh { .. } => "riding refresh",
-        Request::HoldStepFrames { .. } => "hold step frames",
         Request::CommitRidingRefresh { .. } => "commit riding refresh",
         Request::RunStart { .. } => "run start",
         Request::MidRunApplies { .. } => "mid-run applies",

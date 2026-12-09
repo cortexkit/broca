@@ -1128,7 +1128,7 @@ async fn an_oversized_subscribe_unit_ends_the_stream_with_a_typed_error() {
     };
     sink.send(Delivery::Control(Arc::new((
         broca_core::Cursor::new(42, 1),
-        unit,
+        Some(unit),
         Some(cortexkit_role_llm_runner::live::LiveEvent::DisplayReset),
     ))))
     .await
@@ -1811,9 +1811,9 @@ async fn headerless_control_deliveries_keep_streaming_without_a_resume_proof() {
     let session = BrocaBindIdentity::new("project", "runner", "headerless");
     let delivery = Delivery::Control(Arc::new((
         broca_core::Cursor::new(1, 0),
-        broca_protocol::caller::ControlUnit::StepStarted {
+        Some(broca_protocol::caller::ControlUnit::StepStarted {
             step_id: broca_protocol::StepId(1),
-        },
+        }),
         serde_json::from_value(serde_json::json!({"type":"message_started","mid":"m1"})).unwrap(),
     )));
     let cursor = control_cursor_for_delivery(&handler, &session, &delivery)
@@ -2326,9 +2326,9 @@ async fn subscribe_display_deltas_do_not_recheck_read_admission() {
     let boundary = |step| {
         Delivery::Control(Arc::new((
             broca_core::Cursor::new(step, 0),
-            broca_protocol::caller::ControlUnit::StepStarted {
+            Some(broca_protocol::caller::ControlUnit::StepStarted {
                 step_id: broca_protocol::StepId(step),
-            },
+            }),
             None,
         )))
     };

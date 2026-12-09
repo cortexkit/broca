@@ -568,15 +568,6 @@ impl Logging<'_, '_> {
 }
 
 impl Writer for Logging<'_, '_> {
-    async fn hold_step_frames(
-        &self,
-        run_id: &str,
-        step: u64,
-        stamp: Option<Option<broca_protocol::RichUiStamp>>,
-    ) -> Result<Option<broca_session_loop::writer::StepFrameHold>, SessionError> {
-        self.session.hold_step_frames(run_id, step, stamp).await
-    }
-
     async fn append(&mut self, records: &[Record], barrier: bool) -> Result<u64, SessionError> {
         if self.refuse_moves
             && records

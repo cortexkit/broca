@@ -1252,7 +1252,7 @@ async fn account_limit_refused_resume_seals_and_drains_alike() {
             let mut found = None;
             while let Ok(delivery) = deliveries.try_recv() {
                 if let crate::fanout::Delivery::Control(event) = delivery {
-                    if matches!(&event.1, broca_protocol::caller::ControlUnit::RunFinished { run_id: Some(id), .. } if id.0 == "r1") {
+                    if matches!(&event.1, Some(broca_protocol::caller::ControlUnit::RunFinished { run_id: Some(id), .. }) if id.0 == "r1") {
                         found = Some(without_error_message(serde_json::to_value(&event.1).unwrap()));
                         break;
                     }

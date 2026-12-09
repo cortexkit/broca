@@ -22,7 +22,7 @@ use tokio_util::sync::CancellationToken;
 /// clones a pointer, not the owned message/tool payload.
 pub type ControlEvent = (
     Cursor,
-    ControlUnit,
+    Option<ControlUnit>,
     Option<cortexkit_role_llm_runner::live::LiveEvent>,
 );
 
@@ -30,7 +30,7 @@ pub type ControlEvent = (
 /// `session.subscribe` carries BOTH the reliable+replayable control stream and the
 /// live+lossy display stream.
 ///
-/// `Control` is a cursor-tagged control unit (reliable; replayed on attach, deduped).
+/// `Control` is a cursor-tagged unit or event (reliable; replayed on attach, deduped).
 /// Both event variants share their owned payload so fan-out only clones an [`Arc`] per subscriber.
 /// `Display` is advisory current-step replay followed by live display (both lossy).
 /// `Detached` means the subscriber fell behind the bounded control broadcast channel and must
@@ -45,8 +45,6 @@ pub enum Delivery {
         expired_at_ms: u64,
     },
     Control(Arc<ControlEvent>),
-    /// Ordered with control frames, but not a durable cursor position.
-    Live(Arc<cortexkit_role_llm_runner::live::LiveEvent>),
     Display(Arc<broca_protocol::display::DisplayEvent>),
     /// The subscriber could not replay the durable prefix; the serve adapter emits a typed
     /// stream Error frame instead of misreporting a clean empty stream.
@@ -134,22 +132,32 @@ pub(crate) enum AttachFrom {
 /// Retains only the open step's replay state.
 pub(crate) struct StepReplay<T> {
     current: Option<Vec<T>>,
+    /// The stamp change still applies to another attempt of this same logical step.
+    stamp: Option<(u64, T)>,
 }
 
 impl<T> Default for StepReplay<T> {
     fn default() -> Self {
-        Self { current: None }
+        Self {
+            current: None,
+            stamp: None,
+        }
     }
 }
 
-impl<T> StepReplay<T> {
+impl<T: Clone> StepReplay<T> {
     pub(crate) fn observe(&mut self, record: &broca_session_store::record::Record) {
         use broca_session_store::record::Record as S;
         match record {
-            S::StepStart(_) => {
-                self.current = Some(Vec::new());
+            S::StepStart(start) => {
+                self.stamp.take_if(|(step, _)| *step != start.step_id);
+                self.current = Some(self.stamp.iter().map(|(_, value)| value.clone()).collect());
             }
-            S::RunStart(_) | S::BatchEnd(_) | S::RunEnd(_) | S::Pause(_) => {
+            S::RunStart(_) | S::RunEnd(_) => {
+                self.current = None;
+                self.stamp = None;
+            }
+            S::BatchEnd(_) | S::Pause(_) => {
                 self.current = None;
             }
             _ => {}
@@ -160,6 +168,12 @@ impl<T> StepReplay<T> {
         if let Some(current) = &mut self.current {
             current.push(value);
         }
+    }
+
+    pub(crate) fn apply_stamp(&mut self, step: u64, value: T) {
+        self.stamp = Some((step, value.clone()));
+        // A log can start from a checkpoint that already folded the StepStart.
+        self.current.get_or_insert_with(Vec::new).push(value);
     }
 
     pub(crate) fn units(&self) -> &[T] {
@@ -244,7 +258,7 @@ pub(crate) async fn deliver(
     //
     // Detached and Error carry no unit at all, so they never count either.
     let lane = match &item {
-        Delivery::Control(_) | Delivery::Live(_) => Some(&CONTROL_DELIVERIES),
+        Delivery::Control(_) => Some(&CONTROL_DELIVERIES),
         Delivery::Display(event) => match **event {
             // Not a delivery AND not nothing: a gap is the display lane's only loss signal,
             // so it gets its own counter rather than vanishing from both readings.

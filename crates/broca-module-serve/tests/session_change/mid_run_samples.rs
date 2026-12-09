@@ -1,6 +1,9 @@
 use super::*;
 use sha2::{Digest, Sha256};
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 const OLD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const NEW: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -43,17 +46,18 @@ fn stamped_plan(tools: &[&str], text: &str, digest: &str) -> Value {
     plan
 }
 
-fn set() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/samples/mid-run-rich-ui-v1")
+fn set(version: u32) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join(format!("tests/samples/mid-run-rich-ui-v{version}"))
 }
 
-fn checksums() -> String {
+fn checksums(dir: &Path) -> String {
     FILES
         .iter()
         .map(|name| {
             format!(
                 "{:x}  {name}\n",
-                Sha256::digest(fs::read(set().join(name)).unwrap())
+                Sha256::digest(fs::read(dir.join(name)).unwrap())
             )
         })
         .collect()
@@ -62,6 +66,15 @@ fn checksums() -> String {
 #[tokio::test]
 #[ignore = "captures real serve frames for the declared mid-run rich UI samples"]
 async fn record_mid_run_rich_ui() {
+    capture_mid_run_rich_ui(true).await;
+}
+
+#[tokio::test]
+async fn rich_ui_apply_is_a_durable_control_before_display() {
+    capture_mid_run_rich_ui(false).await;
+}
+
+async fn capture_mid_run_rich_ui(record_samples: bool) {
     let mut rig = Rig::start("mid-run-rich-ui-samples").await;
     let _diagnostics = rig.failure_diagnostics();
     fs::write(rig.dir.join("test-mid-run-apply"), b"enabled\n").unwrap();
@@ -145,12 +158,71 @@ async fn record_mid_run_rich_ui() {
     assert!(rig.records().await.iter().any(|record| matches!(record,
         Record::RefreshApplied(apply) if apply.at_step == Some(2) && apply.generation == 1)));
 
+    let captured: Vec<Value> = std::str::from_utf8(&frames)
+        .unwrap()
+        .lines()
+        .map(|body| serde_json::from_str(body).unwrap())
+        .collect();
+    let change = captured
+        .iter()
+        .find(|frame| frame["event"]["type"] == "rich_ui_changed")
+        .expect("the apply changed the run's rich UI stamp");
+    assert_eq!(change["kind"], "control", "{change}");
+    assert!(change["cursor"].is_object(), "{change}");
+    assert!(change.get("unit").is_none(), "{change}");
+    let step = captured
+        .iter()
+        .find(|frame| frame["unit"]["type"] == "step_started" && frame["unit"]["step_id"] == 2)
+        .unwrap();
+    assert!(
+        step["cursor"]["wal_seq"].as_u64().unwrap() < change["cursor"]["wal_seq"].as_u64().unwrap()
+    );
+    let first_word = captured
+        .iter()
+        .find(|frame| {
+            frame["event"]["type"] == "text_delta" && frame["event"]["mid"] == step["event"]["mid"]
+        })
+        .expect("step two has live words");
+    assert!(change["seq"].as_u64().unwrap() < first_word["seq"].as_u64().unwrap());
+    let replay = rig
+        .request_open(
+            8,
+            json!({"method":"session.subscribe", "params":{"from":step["cursor"]}}),
+        )
+        .await;
+    tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, async {
+        let mut changes = Vec::new();
+        loop {
+            let frame = rig.reply_to(replay).await;
+            assert_eq!(frame.header.ty, FrameType::StreamData, "{frame:?}");
+            let frame: Value = serde_json::from_slice(&frame.body).unwrap();
+            if frame["event"]["type"] == "rich_ui_changed" {
+                changes.push(frame);
+            } else if frame["unit"]["type"] == "run_finished" {
+                break;
+            }
+        }
+        let [replayed] = changes.as_slice() else {
+            panic!("expected one replayed change: {changes:?}");
+        };
+        assert_eq!(replayed["kind"], "control");
+        assert_eq!(replayed["cursor"], change["cursor"]);
+        assert_eq!(replayed["event"], change["event"]);
+        assert!(replayed.get("unit").is_none());
+    })
+    .await
+    .expect("replay reaches the durable run end");
+    if !record_samples {
+        rig.finish().await;
+        return;
+    }
+    let dir = set(2);
     fs::write(
-        set().join("session.subscribe.request.json"),
+        dir.join("session.subscribe.request.json"),
         serde_json::to_vec(&subscription).unwrap(),
     )
     .unwrap();
-    fs::write(set().join("session.subscribe.frames.jsonl"), frames).unwrap();
+    fs::write(dir.join("session.subscribe.frames.jsonl"), frames).unwrap();
     for (method, params) in [
         (
             "session.read",
@@ -166,20 +238,20 @@ async fn record_mid_run_rich_ui() {
         let frame = rig.request(7, request.clone()).await;
         assert_eq!(frame.header.ty, FrameType::Response, "{frame:?}");
         fs::write(
-            set().join(format!("{method}.request.json")),
+            dir.join(format!("{method}.request.json")),
             serde_json::to_vec(&request).unwrap(),
         )
         .unwrap();
-        fs::write(set().join(format!("{method}.reply.json")), &frame.body).unwrap();
+        fs::write(dir.join(format!("{method}.reply.json")), &frame.body).unwrap();
     }
-    fs::write(set().join("SHA256SUMS"), checksums()).unwrap();
-    mid_run_rich_ui_samples_pin_raw_frames_and_per_step_stamps();
+    fs::write(dir.join("SHA256SUMS"), checksums(&dir)).unwrap();
+    check_samples(2);
     rig.finish().await;
 }
 
-fn read_reply(method: &str) -> Value {
+fn read_reply(dir: &Path, method: &str) -> Value {
     let reply: Value =
-        serde_json::from_slice(&fs::read(set().join(format!("{method}.reply.json"))).unwrap())
+        serde_json::from_slice(&fs::read(dir.join(format!("{method}.reply.json"))).unwrap())
             .unwrap();
     reply
         .get("result")
@@ -189,11 +261,17 @@ fn read_reply(method: &str) -> Value {
 
 #[test]
 fn mid_run_rich_ui_samples_pin_raw_frames_and_per_step_stamps() {
+    check_samples(1);
+    check_samples(2);
+}
+
+fn check_samples(version: u32) {
+    let dir = set(version);
     assert_eq!(
-        fs::read_to_string(set().join("SHA256SUMS")).unwrap(),
-        checksums()
+        fs::read_to_string(dir.join("SHA256SUMS")).unwrap(),
+        checksums(&dir)
     );
-    let frames: Vec<Value> = fs::read_to_string(set().join("session.subscribe.frames.jsonl"))
+    let frames: Vec<Value> = fs::read_to_string(dir.join("session.subscribe.frames.jsonl"))
         .unwrap()
         .lines()
         .map(|body| serde_json::from_str(body).unwrap())
@@ -218,19 +296,36 @@ fn mid_run_rich_ui_samples_pin_raw_frames_and_per_step_stamps() {
     assert_eq!(changes.len(), 1);
     let (change, frame) = changes[0];
     let (first, second) = (step(1), step(2));
-    assert!(first < change && change < second);
-    assert!(frame.get("cursor").is_none());
+    if version == 1 {
+        assert!(first < change && change < second);
+        assert!(frame.get("cursor").is_none());
+    } else {
+        assert!(first < second && second < change);
+        assert_eq!(frame["kind"], "control");
+        assert!(frame["cursor"].is_object());
+        assert!(frame.get("unit").is_none());
+        let cursors: Vec<_> = frames
+            .iter()
+            .filter_map(|frame| {
+                Some((
+                    frame["cursor"]["wal_seq"].as_u64()?,
+                    frame["cursor"]["sub_index"].as_u64()?,
+                ))
+            })
+            .collect();
+        assert!(cursors.windows(2).all(|pair| pair[0] < pair[1]));
+    }
     assert_eq!(frame["event"]["rich_ui"]["catalog_digest"], NEW);
     let mids = [
         &frames[first]["event"]["mid"],
         &frames[second]["event"]["mid"],
     ];
-    assert!(frames[second + 1..]
+    assert!(frames[second.max(change) + 1..]
         .iter()
         .any(|frame| frame["event"]["type"] == "text_delta" && &frame["event"]["mid"] == mids[1]));
 
-    let read = read_reply("session.read");
-    let display = read_reply("session.history");
+    let read = read_reply(&dir, "session.read");
+    let display = read_reply(&dir, "session.history");
     for (messages, envelope) in [
         (&read["messages"], "message"),
         (&display["messages"], "row"),
@@ -253,7 +348,7 @@ fn mid_run_rich_ui_samples_pin_raw_frames_and_per_step_stamps() {
         }
     }
     assert_eq!(
-        read_reply("session.head")["last_run_rich_ui"]["catalog_digest"],
+        read_reply(&dir, "session.head")["last_run_rich_ui"]["catalog_digest"],
         NEW
     );
 }

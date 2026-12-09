@@ -1,18 +1,16 @@
-use super::*;
-use crate::store_actor::tests::{bind, executor};
-use broca_session_loop::{shared::ActorWriter, Writer};
+use crate::store_actor::tests::bind;
+use broca_session_loop::{shared::ActorWriter, writer::RidingRefresh, Writer};
 use broca_session_store::{
     backend::{MemoryBackend, SessionAddr},
     head::SessionTriple,
     keys::DeploymentKey,
-    record::{Record, SessionRefresh},
+    record::{Record, RefreshApplied, SessionRefresh},
     session::Session,
     synthetic::Shape,
 };
-use std::sync::Arc;
 
 #[tokio::test]
-async fn a_newer_ineligible_refresh_skips_the_hold_without_failing_the_step() {
+async fn a_newer_ineligible_refresh_prevents_the_earlier_refresh_from_committing() {
     let key = bind();
     let triple = SessionTriple {
         project_root: key.project_root.to_string_lossy().into_owned(),
@@ -78,29 +76,33 @@ async fn a_newer_ineligible_refresh_skips_the_hold_without_failing_the_step() {
     records.push(accept(1, broca_core::plan_notes::NOTES_UNTIL_REBUILD));
     let mut session = create().await.unwrap();
     session.append(&records, true).await.unwrap();
-    let (writer, mut link) = ActorWriter::new(&session, None);
+    let (mut writer, mut link) = ActorWriter::new(&session, None);
     assert!(broca_session_loop::run::tests_mid_run_refresh(
         writer.operations(),
         2
     ));
-    let mut actor = StoreActor::new(
-        key,
-        session,
-        Arc::new(executor(vec![], None)),
-        Box::new(broca_session_loop::parts::MemoryParts::default()),
-    );
-    let run_id = start.run_id.clone();
-    let run = tokio::spawn(async move { writer.hold_step_frames(&run_id, 2, None).await });
+    let refresh = RidingRefresh {
+        run_id: start.run_id.clone(),
+        applied: RefreshApplied {
+            generation: 1,
+            applied_by: "fold".into(),
+            manifest_digest: "next".into(),
+            composition_digest: None,
+            absent_items: Vec::new(),
+            reason: None,
+            at_step: Some(2),
+        },
+    };
+    let run = tokio::spawn(async move { writer.commit_riding_refresh(refresh).await });
     let request = tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, link.next())
         .await
         .unwrap()
         .unwrap();
-    actor
-        .session
+    session
         .append(&[accept(2, "on_prefix_rebuild")], true)
         .await
         .unwrap();
-    let operations = &actor.session.operations;
+    let operations = &session.operations;
     assert!(!broca_session_loop::run::tests_mid_run_refresh(
         operations, 2
     ));
@@ -115,10 +117,10 @@ async fn a_newer_ineligible_refresh_skips_the_hold_without_failing_the_step() {
             .generation,
         2
     );
-    actor.serve_request(request).await;
+    link.serve(&mut session, request).await;
     let decision = run.await.unwrap();
     assert!(
         matches!(decision, Ok(None)),
-        "a superseded pending change must not hold or fail the next model step"
+        "a superseded pending change must not commit or fail the next model step"
     );
 }

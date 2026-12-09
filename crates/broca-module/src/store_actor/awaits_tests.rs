@@ -92,7 +92,8 @@ pub(super) async fn prove(
             while let Some(event) = events.recv().await {
                 if let Delivery::Control(event) = event {
                     seq += 1;
-                    let matching = match &event.1 {
+                    let Some(unit) = &event.1 else { continue };
+                    let matching = match unit {
                         ControlUnit::Status { status, .. } => !status.held_calls().is_empty(),
                         ControlUnit::Paused { reason, .. } => {
                             body["reason"].as_str() == Some(reason.as_str())
@@ -107,14 +108,14 @@ pub(super) async fn prove(
                     }
                     let bytes = broca_wire::encode_live_subscribe_control_with_cursor(
                         event.0.into(),
-                        &event.1,
+                        unit,
                         seq,
                         event.2.as_ref(),
                     )
                     .unwrap();
                     assert!(broca_wire::decode_subscribe_event(&bytes).is_ok());
                     let frame: Value = serde_json::from_slice(&bytes).unwrap();
-                    let (kind, actual) = match &event.1 {
+                    let (kind, actual) = match unit {
                         ControlUnit::Status { .. } => ("status", &frame["awaits"]),
                         ControlUnit::Paused { .. } => ("paused", &frame["unit"]["awaits"]),
                         ControlUnit::Error { .. } => ("error", &frame["unit"]["awaits"]),

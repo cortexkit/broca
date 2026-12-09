@@ -32,7 +32,6 @@ impl FloorEvidence {
             | SessionError::SessionMoved { .. }
             | SessionError::SessionArchived { .. }
             | SessionError::OwnerGone
-            | SessionError::StepFramesUnavailable(_)
             | SessionError::Poisoned
             | SessionError::ChangeOpen
             | SessionError::NeedsRecovery => Self::Transient(format!("{error:?}")),

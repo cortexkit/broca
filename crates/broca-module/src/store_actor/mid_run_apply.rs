@@ -112,7 +112,6 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 reason: None,
                 at_step: Some(candidate.step),
             },
-            stamp_change: (current.rich_ui != next.rich_ui).then(|| next.rich_ui.clone()),
         }))
     }
 }

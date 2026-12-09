@@ -870,15 +870,6 @@ impl<B: SessionBackend> broca_session_loop::Writer for RunAppends<'_, B> {
         self.session.log_before(seq).await
     }
 
-    async fn hold_step_frames(
-        &self,
-        run_id: &str,
-        step: u64,
-        stamp: Option<Option<broca_protocol::RichUiStamp>>,
-    ) -> Result<Option<broca_session_loop::writer::StepFrameHold>, SessionError> {
-        self.session.hold_step_frames(run_id, step, stamp).await
-    }
-
     async fn mid_run_applies(
         &self,
         run_id: &str,

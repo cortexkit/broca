@@ -2203,26 +2203,19 @@ where
         } else {
             Default::default()
         };
-        let replayed_stamp = admission
-            .mid_run
-            .replayed_stamp(step_id, durable_media_step);
         let next_boundary = entering.is_none() && !replaying_account_limit && !ending;
-        let reannounce = next_boundary && replayed_stamp.is_some();
-        let mut held_step_frames = if next_boundary
-            && (reannounce || tests_mid_run_refresh(writer.operations(), step_id))
-        {
-            writer
-                .hold_step_frames(&run_id, step_id, replayed_stamp)
-                .await?
-        } else {
-            None
-        };
+        let replaying_apply = next_boundary
+            && durable_media_step == Some(step_id)
+            && admission.mid_run.replay.applied_at(step_id);
+        let test_mid_run = next_boundary
+            && !replaying_apply
+            && tests_mid_run_refresh(writer.operations(), step_id);
         // A live reentry still checks for a cancel or stop that came while routing ran.
         let boundary = if entering.is_some() && !ending && !seams.is_accepting_drain() {
             Vec::new()
         } else {
             writer
-                .append_with_frame_hold(
+                .append_with(
                     &mut |conversation, operations, first_seq| {
                         let run = operations.run.as_ref().expect("a run is active");
                         let stopping = stopping || seams.is_accepting_drain();
@@ -2347,8 +2340,7 @@ where
                         batch.push(start);
                         batch
                     },
-                    reannounce,
-                    reannounce.then(|| held_step_frames.take()).flatten(),
+                    replaying_apply,
                 )
                 .await?
         };
@@ -2436,7 +2428,7 @@ where
         let call_ready = readiness.is_ok();
         drop(media_timing);
         request_timing.resume();
-        let live_before_apply = held_step_frames.as_ref().map(|_| opts.clone());
+        let live_before_apply = test_mid_run.then(|| opts.clone());
         // The part numbers the step's request shows, recorded on each of its attempts so a
         // citation of a number in its answer can be resolved later (`tag_read`). Only a request
         // rendered for the compaction contract shows numbers.
@@ -2558,7 +2550,7 @@ where
             &mut fallback_opts,
             (&mut media_step, compaction.is_some()),
         );
-        if let Some(hold) = held_step_frames.take().filter(|_| call_ready) {
+        if test_mid_run && call_ready {
             if let Some(next) = Box::pin(mid_run::apply(
                 writer,
                 parts,
@@ -2566,7 +2558,6 @@ where
                 admission,
                 step_id,
                 &opts,
-                hold,
             ))
             .await?
             {
@@ -2579,7 +2570,7 @@ where
                 let rebuilt = Box::pin(mid_run::rebuild_after_apply(
                     writer,
                     &next,
-                    live_before_apply.expect("a held step keeps its live input"),
+                    live_before_apply.expect("a step testing a refresh keeps its live input"),
                     episodes.signed_floor,
                     seams,
                     compaction,

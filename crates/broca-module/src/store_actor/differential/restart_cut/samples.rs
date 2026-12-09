@@ -97,10 +97,12 @@ impl Rig {
 /// One subscribe delivery as the wire encodes it.
 fn frame(delivery: &Delivery) -> Option<Value> {
     let bytes = match delivery {
-        Delivery::Control(event) => {
-            broca_wire::encode_subscribe_control(event.0.wal_seq, event.0.sub_index, &event.1)
-                .unwrap()
-        }
+        Delivery::Control(event) => broca_wire::encode_subscribe_control(
+            event.0.wal_seq,
+            event.0.sub_index,
+            event.1.as_ref().expect("these frames have units"),
+        )
+        .unwrap(),
         Delivery::Display(event) => broca_wire::encode_subscribe_display(event).unwrap(),
         _ => return None,
     };

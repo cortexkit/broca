@@ -441,16 +441,6 @@ impl<W: Writer> Writer for Placed<'_, W> {
                   + Send),
         barrier: bool,
     ) -> Result<Vec<Record>, SessionError> {
-        self.append_with_frame_hold(build, barrier, None).await
-    }
-
-    async fn append_with_frame_hold(
-        &mut self,
-        build: &mut (dyn for<'s> FnMut(&'s Conversation, &'s Operations, u64) -> Vec<Record>
-                  + Send),
-        barrier: bool,
-        frame_hold: Option<crate::writer::StepFrameHold>,
-    ) -> Result<Vec<Record>, SessionError> {
         self.learn_open_calls().await?;
         let tags = self.facts;
         let prefix = self.inner.message_id_prefix();
@@ -463,7 +453,7 @@ impl<W: Writer> Writer for Placed<'_, W> {
         let runner = self.runner.as_ref();
         let records = self
             .inner
-            .append_with_frame_hold(
+            .append_with(
                 &mut |conversation, operations, first_seq| {
                     first = first_seq;
                     let batch = build(conversation, operations, first_seq);
@@ -493,7 +483,6 @@ impl<W: Writer> Writer for Placed<'_, W> {
                     }
                 },
                 barrier,
-                frame_hold,
             )
             .await?;
         match failure {
@@ -549,17 +538,6 @@ impl<W: Writer> Writer for Placed<'_, W> {
         self.rich_ui = stamp.and_then(rich_ui);
     }
 
-    async fn hold_step_frames(
-        &self,
-        run_id: &str,
-        step: u64,
-        replayed_stamp: Option<Option<broca_protocol::RichUiStamp>>,
-    ) -> Result<Option<crate::writer::StepFrameHold>, SessionError> {
-        self.inner
-            .hold_step_frames(run_id, step, replayed_stamp)
-            .await
-    }
-
     async fn riding_refresh(
         &self,
         candidate: crate::writer::RidingCandidate,
@@ -570,9 +548,8 @@ impl<W: Writer> Writer for Placed<'_, W> {
     async fn commit_riding_refresh(
         &mut self,
         refresh: crate::writer::RidingRefresh,
-        hold: crate::writer::StepFrameHold,
     ) -> Result<Option<u64>, SessionError> {
-        self.inner.commit_riding_refresh(refresh, hold).await
+        self.inner.commit_riding_refresh(refresh).await
     }
 
     async fn open_log_records(&self) -> Result<Vec<(u64, Record)>, SessionError> {

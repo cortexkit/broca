@@ -114,7 +114,7 @@ pub(super) async fn observe(
     observed.new_plan_stamp = Some(new);
     let initial = tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, async {
         let mut started = None;
-        let mut announced = false;
+        let mut step_two = None;
         loop {
             let bytes = stream
                 .next()
@@ -125,26 +125,29 @@ pub(super) async fn observe(
             match frame["event"]["type"].as_str() {
                 Some("run_started") => started = Some(decode_event(&frame)?),
                 Some("rich_ui_changed") => {
-                    if frame.get("cursor").is_some() {
-                        return Err(fail("rich_ui_changed was sent with a replay cursor"));
+                    if frame["kind"] != "control" || frame.get("unit").is_some() {
+                        return Err(fail("rich_ui_changed is not an event-only control"));
                     }
-                    announced = true;
+                    let at = frame["cursor"]["wal_seq"]
+                        .as_u64()
+                        .ok_or_else(|| fail("rich_ui_changed has no replay cursor"))?;
+                    if !step_two.is_some_and(|step| step < at) {
+                        return Err(fail("the apply cursor did not follow step two's start"));
+                    }
+                    let started = started
+                        .ok_or_else(|| fail("the live stream did not announce run_started"))?;
+                    return Ok((started, frame["cursor"].clone()));
                 }
                 _ => {}
             }
             if frame["unit"]["type"] == "step_started" && frame["unit"]["step_id"] == 2 {
-                if !announced {
-                    return Err(fail(
-                        "step two started before the rich UI change was announced",
-                    ));
-                }
-                return started.ok_or_else(|| fail("the live stream did not announce run_started"));
+                step_two = frame["cursor"]["wal_seq"].as_u64();
             }
         }
     })
     .await
-    .map_err(|_| fail("the live stream did not reach step two"))??;
-    observed.run_started_before_restart = Some(initial);
+    .map_err(|_| fail("the live stream did not announce the applied stamp"))??;
+    observed.run_started_before_restart = Some(initial.0);
     drop(stream);
 
     if !live.kill_all() {
@@ -173,6 +176,16 @@ pub(super) async fn observe(
             .find(|frame| frame["event"]["type"] == "run_started")
             .ok_or_else(|| fail("the replay did not contain run_started"))?;
         observed.run_started_after_restart = Some(decode_event(start)?);
+        let changes: Vec<_> = events
+            .iter()
+            .filter(|frame| frame["event"]["type"] == "rich_ui_changed")
+            .collect();
+        if !matches!(changes.as_slice(), [change] if change["kind"] == "control" && change["cursor"] == initial.1)
+        {
+            return Err(fail(
+                "replay did not serve the apply once at its original cursor",
+            ));
+        }
     }
     Ok(observed)
 }

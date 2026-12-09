@@ -109,9 +109,10 @@ async fn reopening_a_durable_apply_recovers_the_stamp_for_its_resumed_step_only(
     let mut after = baseline;
     replay.overlay(&mut after, 2);
     assert_eq!(
-        after.mid_run.replayed_stamp(2, Some(2)),
-        Some(replacement.rich_ui)
+        after.manifest.as_ref().unwrap().rich_ui,
+        replacement.rich_ui
     );
-    assert!(after.mid_run.replayed_stamp(2, None).is_none());
-    assert!(after.mid_run.replayed_stamp(3, Some(2)).is_none());
+    assert!(replay.applied_at(2));
+    assert!(!replay.applied_at(1));
+    assert!(!replay.applied_at(3));
 }

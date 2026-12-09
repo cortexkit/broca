@@ -2620,6 +2620,11 @@ pub enum SubscribeEvent {
         cursor: CursorWire,
         unit: broca_protocol::caller::ControlUnit,
     },
+    /// A durable lifecycle event without a transcript unit.
+    EventOnlyControl {
+        cursor: CursorWire,
+        event: serde_json::Value,
+    },
     Display(DisplayEvent),
     /// A `paused` or `run_finished` control unit whose reason is newer than this client.
     ///
@@ -2849,6 +2854,27 @@ pub fn encode_live_subscribe_control_with_cursor(
     })
 }
 
+/// A durable event that has its own cursor but no associated control unit.
+pub fn encode_event_only_control(
+    cursor: CursorWire,
+    seq: u64,
+    event: &cortexkit_role_llm_runner::live::LiveEvent,
+) -> serde_json::Result<Vec<u8>> {
+    #[derive(Serialize)]
+    struct Control<'a> {
+        kind: &'static str,
+        cursor: CursorWire,
+        seq: u64,
+        event: &'a cortexkit_role_llm_runner::live::LiveEvent,
+    }
+    serde_json::to_vec(&Control {
+        kind: "control",
+        cursor,
+        seq,
+        event,
+    })
+}
+
 /// Status changes use the shared envelope's held-call field, not a run-paused lifecycle.
 fn status_subscribe_event(
     cursor: &CursorWire,
@@ -3025,7 +3051,8 @@ enum SubscribeEventOwned {
         cursor: CursorWire,
         // Kept as a JSON value so a unit with a newer pause or finish reason can be read again
         // as an unrecognized run state after the closed control unit refuses it.
-        unit: serde_json::Value,
+        unit: Option<serde_json::Value>,
+        event: Option<serde_json::Value>,
         #[serde(default)]
         state: Option<String>,
         #[serde(default)]
@@ -3057,6 +3084,20 @@ impl Serialize for SubscribeEvent {
             Self::Control { cursor, unit } => {
                 SubscribeEventRef::Control { cursor, unit }.serialize(serializer)
             }
+            Self::EventOnlyControl { cursor, event } => {
+                #[derive(Serialize)]
+                struct Control<'a> {
+                    kind: &'static str,
+                    cursor: &'a CursorWire,
+                    event: &'a serde_json::Value,
+                }
+                Control {
+                    kind: "control",
+                    cursor,
+                    event,
+                }
+                .serialize(serializer)
+            }
             Self::Display(event) => SubscribeEventRef::Display { event }.serialize(serializer),
             Self::UnrecognizedRunState { cursor, state } => {
                 UnrecognizedSubscribeEventRef::Control {
@@ -3080,13 +3121,20 @@ impl<'de> Deserialize<'de> for SubscribeEvent {
         match SubscribeEventOwned::deserialize(deserializer)? {
             SubscribeEventOwned::Control {
                 cursor,
-                mut unit,
+                unit,
+                event,
                 state,
                 reason,
                 awaits,
                 held_calls,
                 status_fields,
             } => {
+                let Some(mut unit) = unit else {
+                    if let Some(event) = event.filter(|event| event["type"].is_string()) {
+                        return Ok(Self::EventOnlyControl { cursor, event });
+                    }
+                    return Err(serde::de::Error::missing_field("unit or event"));
+                };
                 if unit.get("type").and_then(serde_json::Value::as_str) == Some("status") {
                     if let Some(unit) = unit.as_object_mut() {
                         for (key, value) in status_fields {
@@ -5898,56 +5946,7 @@ pub enum RunEventGetResponse {
 }
 
 #[cfg(test)]
-mod live_subscribe_tests {
-    use super::*;
-    use broca_protocol::caller::ControlUnit;
-    use cortexkit_role_llm_runner::live::{LiveEvent, MessageEvent};
-
-    #[test]
-    fn unknown_control_units_keep_their_name_cursor_and_payload() {
-        let value = serde_json::json!({"kind":"control","cursor":{"wal_seq":7,"sub_index":9,"incarnation":"lineage","digest":"0123456789abcdef"},"unit":{"type":"future_message_boundary","mid":"m8","future":{"kept":true}}});
-        let event = decode_subscribe_event(&serde_json::to_vec(&value).unwrap()).unwrap();
-        assert!(
-            matches!(&event, SubscribeEvent::UnknownControlUnit { cursor, unit_type, unit } if cursor.wal_seq == 7 && cursor.sub_index == 9 && unit_type == "future_message_boundary" && unit == &value["unit"])
-        );
-        assert_eq!(serde_json::to_value(&event).unwrap(), value);
-    }
-
-    #[test]
-    fn a_known_reset_is_not_an_unknown_control_unit() {
-        let event = decode_subscribe_event(br#"{"kind":"control","cursor":{"wal_seq":1,"sub_index":0},"unit":{"type":"display_reset"}}"#).unwrap();
-        assert!(matches!(
-            event,
-            SubscribeEvent::Control {
-                unit: ControlUnit::DisplayReset,
-                ..
-            }
-        ));
-        assert!(decode_subscribe_event(br#"{"kind":"control","cursor":{"wal_seq":1,"sub_index":0},"unit":{"type":"step_started","step_id":"not a number"}}"#).is_err());
-    }
-
-    #[test]
-    fn live_members_follow_the_unchanged_borrowed_control_bytes() {
-        let unit = ControlUnit::MessageBoundary { mid: "m3".into() };
-        let old = encode_subscribe_control(4, 2, &unit).unwrap();
-        let event = LiveEvent::MessageFinished(MessageEvent::new("m3"));
-        let live = encode_live_subscribe_control(4, 2, &unit, 12, Some(&event)).unwrap();
-        let mut expected = old;
-        assert_eq!(expected.pop(), Some(b'}'));
-        expected.extend_from_slice(br#","seq":12,"event":{"type":"message_finished","mid":"m3"}}"#);
-        assert_eq!(live, expected);
-        let value: serde_json::Value = serde_json::from_slice(&live).unwrap();
-        assert_eq!(value["seq"], 12);
-        assert_eq!(LiveEvent::decode_strict(&value["event"]).unwrap(), event);
-        let display = DisplayEvent::DisplayReset;
-        let old = encode_subscribe_display(&display).unwrap();
-        let live = encode_live_subscribe_display(&display, 13).unwrap();
-        let mut expected = old;
-        expected.pop();
-        expected.extend_from_slice(br#","seq":13}"#);
-        assert_eq!(live, expected);
-    }
-}
+mod live_subscribe_tests;
 
 #[cfg(test)]
 mod subscribe_caller_text_tests {

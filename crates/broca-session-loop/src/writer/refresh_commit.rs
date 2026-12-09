@@ -1,17 +1,15 @@
 use super::*;
 
-/// A checked mid-run refresh and the UI transition it will make if it becomes durable.
+/// A checked mid-run refresh, still subject to the actor's current run and pending generation.
 pub struct RidingRefresh {
     pub run_id: String,
     pub applied: broca_session_store::record::RefreshApplied,
-    pub stamp_change: Option<Option<broca_protocol::RichUiStamp>>,
 }
 
 impl RidingRefresh {
     pub(crate) async fn commit<W: Writer + ?Sized>(
         self,
         writer: &mut W,
-        hold: StepFrameHold,
     ) -> Result<Option<u64>, SessionError> {
         let operations = writer.operations();
         let still_waiting = operations.run.as_ref().is_some_and(|run| {
@@ -32,7 +30,6 @@ impl RidingRefresh {
         let first = writer
             .append(&[Record::RefreshApplied(self.applied)], true)
             .await?;
-        hold.release(self.stamp_change);
         Ok(Some(first))
     }
 }

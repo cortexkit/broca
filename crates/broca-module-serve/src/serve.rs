@@ -2925,7 +2925,7 @@ where
                     // A policy change between the open check and fanout attachment may not
                     // reach this subscriber. Check before its first unit, then at control
                     // boundaries and on policy changes, not on every display delta.
-                     let check = matches!(delivery, Delivery::Control(_) | Delivery::Live(_) | Delivery::AdmissionChanged)
+                      let check = matches!(delivery, Delivery::Control(_) | Delivery::AdmissionChanged)
                         || first_delivery && matches!(delivery, Delivery::Display(_));
                     first_delivery = false;
                     let admission = if check {
@@ -3131,7 +3131,7 @@ fn delivery_has_mid(delivery: &Delivery) -> bool {
         Delivery::Control(event) => {
             matches!(
                 &event.1,
-                broca_protocol::caller::ControlUnit::MessageBoundary { .. }
+                Some(broca_protocol::caller::ControlUnit::MessageBoundary { .. })
             ) || matches!(
                 &event.2,
                 Some(
@@ -3175,7 +3175,7 @@ fn public_delivery_mids(
     match delivery {
         Delivery::Control(event) => {
             let (_, unit, live) = Arc::make_mut(event);
-            if let broca_protocol::caller::ControlUnit::MessageBoundary { mid } = unit {
+            if let Some(broca_protocol::caller::ControlUnit::MessageBoundary { mid }) = unit {
                 translate(mid)?;
             }
             match live {
@@ -3265,21 +3265,26 @@ fn encode_delivery(delivery: &Delivery, seq: u64) -> EncodedDelivery {
             let (cursor, unit, live_event) = event.as_ref();
             (
                 Priority::Interactive,
-                broca_wire::encode_live_subscribe_control_with_cursor(
-                    (*cursor).into(),
-                    unit,
-                    seq,
-                    live_event.as_ref(),
-                ),
+                match unit {
+                    Some(unit) => broca_wire::encode_live_subscribe_control_with_cursor(
+                        (*cursor).into(),
+                        unit,
+                        seq,
+                        live_event.as_ref(),
+                    ),
+                    None => broca_wire::encode_event_only_control(
+                        (*cursor).into(),
+                        seq,
+                        live_event
+                            .as_ref()
+                            .expect("an event-only control has an event"),
+                    ),
+                },
             )
         }
         Delivery::Display(event) => (
             Priority::Background,
             encode_live_subscribe_display(event.as_ref(), seq),
-        ),
-        Delivery::Live(event) => (
-            Priority::Interactive,
-            broca_wire::encode_live_subscribe_event(event.as_ref(), seq),
         ),
         Delivery::CursorExpired
         | Delivery::Expired { .. }

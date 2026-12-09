@@ -98,7 +98,7 @@ fn wires(events: &[Arc<ControlEvent>]) -> Vec<serde_json::Value> {
 fn finished_runs(events: &[Arc<ControlEvent>]) -> usize {
     events
         .iter()
-        .filter(|event| matches!(event.1, ControlUnit::RunFinished { .. }))
+        .filter(|event| matches!(event.1, Some(ControlUnit::RunFinished { .. })))
         .count()
 }
 
@@ -187,7 +187,7 @@ async fn a_tool_steps_call_and_end_carry_no_display_reset() {
     let (_commands, _served, _backend, _parts, live) = two_runs().await;
     let first_run_end = live
         .iter()
-        .position(|event| matches!(event.1, ControlUnit::RunFinished { .. }))
+        .position(|event| matches!(event.1, Some(ControlUnit::RunFinished { .. })))
         .expect("the first run finishes");
     if let Some(folder) = std::env::var_os("BROCA_CONTROL_FRAME_SAMPLES") {
         let folder = std::path::PathBuf::from(folder);
@@ -195,7 +195,7 @@ async fn a_tool_steps_call_and_end_carry_no_display_reset() {
         for (index, event) in live[..=first_run_end].iter().enumerate() {
             let bytes = broca_wire::encode_live_subscribe_control_with_cursor(
                 event.0.into(),
-                &event.1,
+                event.1.as_ref().expect("these frames have units"),
                 index as u64 + 1,
                 event.2.as_ref(),
             )
@@ -210,7 +210,7 @@ async fn a_tool_steps_call_and_end_carry_no_display_reset() {
     let of = |wanted: fn(&ControlUnit) -> bool| -> Vec<Option<LiveEvent>> {
         live[..first_run_end]
             .iter()
-            .filter(|event| wanted(&event.1))
+            .filter(|event| event.1.as_ref().is_some_and(wanted))
             .map(|event| event.2.clone())
             .collect()
     };

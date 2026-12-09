@@ -772,14 +772,6 @@ pub struct BaselineWire {
     pub session_capabilities: serde_json::Map<String, serde_json::Value>,
 }
 
-/// A live lifecycle notification with no stored unit or replay cursor.
-pub fn encode_live_subscribe_event(
-    event: &cortexkit_role_llm_runner::live::LiveEvent,
-    seq: u64,
-) -> serde_json::Result<Vec<u8>> {
-    serde_json::to_vec(&serde_json::json!({"kind": "display", "event": event, "seq": seq}))
-}
-
 /// The latest applied refresh, whose manifest can differ from the frozen prefix's manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EffectiveBaselineWire {

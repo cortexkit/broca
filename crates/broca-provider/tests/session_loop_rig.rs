@@ -143,7 +143,9 @@ impl RigSession {
                 .expect("the session's records project");
             if index >= before {
                 for unit in units.into_iter().filter(|unit| unit.visible) {
-                    let _ = out.send(OutputEvent::Control(unit.unit)).await;
+                    if let Some(unit) = unit.unit {
+                        let _ = out.send(OutputEvent::Control(unit)).await;
+                    }
                 }
             }
         }

@@ -35,7 +35,7 @@ async fn a_major_change_refusal_raises_tool_changed_on_its_calls_message() {
         let next = records.get(at + 1).map(|(_, record)| record);
         for unit in control.project(*seq, record, next).unwrap() {
             if let Some(LiveEvent::ToolChanged(event)) = unit.event {
-                changed.push((unit.unit, event));
+                changed.push((unit.unit.expect("tool_changed has a unit"), event));
             }
         }
     }
@@ -57,7 +57,7 @@ async fn through_run_finished(
         loop {
             match stream.recv().await.expect("subscription remains open") {
                 Delivery::Control(control) => {
-                    let finished = matches!(control.1, ControlUnit::RunFinished { .. });
+                    let finished = matches!(control.1, Some(ControlUnit::RunFinished { .. }));
                     controls.push(control);
                     if finished {
                         return controls;
@@ -119,14 +119,14 @@ async fn observe_major_change_refusal(
     let warnings = logs.events();
     let run_start = live_controls
         .iter()
-        .find(|control| matches!(control.1, ControlUnit::RunStarted { .. }))
+        .find(|control| matches!(control.1, Some(ControlUnit::RunStarted { .. })))
         .expect("live run start")
         .0;
     let mut replay = subscribe(&commands, resume(run_start), false).await;
     let replay_controls = through_run_finished(&mut replay).await;
     for controls in [&live_controls, &replay_controls] {
         assert!(controls.iter().any(|control| matches!(&control.1,
-            ControlUnit::ToolResult { result } if result.tool_call_id.0 == call_id && result.is_error
+            Some(ControlUnit::ToolResult { result }) if result.tool_call_id.0 == call_id && result.is_error
         )));
         let events: Vec<_> = controls
             .iter()

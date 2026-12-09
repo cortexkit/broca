@@ -159,7 +159,7 @@ async fn capture(name: &str, status_line: &str, reason: &str, delay_ms: u64) {
     .await;
     loop {
         if let Delivery::Control(event) = events.recv().await.unwrap() {
-            if matches!(event.1, ControlUnit::RunFinished { .. }) {
+            if matches!(event.1, Some(ControlUnit::RunFinished { .. })) {
                 break;
             }
         }

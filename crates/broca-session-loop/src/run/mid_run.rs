@@ -64,7 +64,6 @@ pub(super) async fn apply<W: Writer, P: Provider>(
     admission: &Admission,
     step: u64,
     opts: &Arc<CallOptions>,
-    hold: crate::writer::StepFrameHold,
 ) -> Result<Option<Admission>, LoopError> {
     if !tests_mid_run_refresh(writer.operations(), step) {
         return Ok(None);
@@ -85,7 +84,7 @@ pub(super) async fn apply<W: Writer, P: Provider>(
     else {
         return Ok(None);
     };
-    if writer.commit_riding_refresh(refresh, hold).await?.is_none() {
+    if writer.commit_riding_refresh(refresh).await?.is_none() {
         return Ok(None);
     }
     let replay = read(writer, parts, &admission.run_id, step).await?;
@@ -323,7 +322,6 @@ struct Applied {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct State {
-    stamp_change: Option<(u64, Option<broca_protocol::RichUiStamp>)>,
     pub(super) replay: Replay,
     pub(super) removed_tools: BTreeSet<String>,
     pub(super) signed_floor: Option<StepBoundary>,
@@ -392,6 +390,10 @@ impl Replay {
         self.0.is_empty()
     }
 
+    pub(super) fn applied_at(&self, step: u64) -> bool {
+        self.0.iter().any(|apply| apply.step == step)
+    }
+
     /// Apply only boundaries the requested step has reached, starting from the original start.
     pub(super) fn overlay(&self, admission: &mut Admission, step: u64) {
         let mut state = State {
@@ -407,14 +409,6 @@ impl Replay {
 
 impl State {
     fn apply(&mut self, admission: &mut Admission, apply: &Applied) {
-        let previous_stamp = admission
-            .manifest
-            .as_ref()
-            .and_then(|plan| plan.rich_ui.as_ref());
-        let next_stamp = apply.manifest.rich_ui.as_ref();
-        if previous_stamp != next_stamp {
-            self.stamp_change = Some((apply.step, next_stamp.cloned()));
-        }
         let system_changed = admission
             .manifest
             .as_ref()
@@ -442,17 +436,6 @@ impl State {
         if let Some(system) = &apply.system {
             admission.global_system = Arc::clone(system);
         }
-    }
-
-    pub(super) fn replayed_stamp(
-        &self,
-        step: u64,
-        cut: Option<u64>,
-    ) -> Option<Option<broca_protocol::RichUiStamp>> {
-        self.stamp_change
-            .as_ref()
-            .filter(|(at, _)| Some(*at) == cut && *at == step)
-            .map(|(_, stamp)| stamp.clone())
     }
 }
 

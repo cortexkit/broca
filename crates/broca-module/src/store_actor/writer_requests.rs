@@ -17,41 +17,6 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 let _ = reply.send(Ok(self.riding_refresh(candidate).await));
                 return;
             }
-            Request::HoldStepFrames {
-                run_id,
-                step,
-                replayed_stamp,
-                reply,
-            } => {
-                let operations = &self.session.operations;
-                let active = operations
-                    .run
-                    .as_ref()
-                    .filter(|run| run.run_id == run_id && run.finished.is_none());
-                let waiting = active.is_some_and(|run| {
-                    (replayed_stamp.is_some()
-                        && step > 1
-                        && run.start.as_ref().is_some_and(
-                            broca_session_store::record::RunStart::declares_mid_run_apply,
-                        ))
-                        || broca_session_loop::run::tests_mid_run_refresh(operations, step)
-                });
-                if !waiting {
-                    // A refresh accepted since the run last read its folds can leave nothing
-                    // to decide at this step. No frames have been held in that case.
-                    let _ = reply.send(Ok(None));
-                    return;
-                }
-                let hold = match &self.fanout {
-                    Some(fanout) => fanout.hold_step_frames(run_id.clone(), step),
-                    None => Ok(broca_session_loop::writer::StepFrameHold::new(|_| {})),
-                };
-                if let Err(error) = &hold {
-                    tracing::warn!(session = %self.key.session, %run_id, step, ?error, "the step's live frame reservation failed; no plan change was applied");
-                }
-                let _ = reply.send(hold.map(|hold| Some(hold.with_durable_stamp(replayed_stamp))));
-                return;
-            }
             _ => {}
         }
         // A seal's own deletions come due a grace period after it, but earlier ones may be due.
