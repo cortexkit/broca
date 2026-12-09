@@ -1,0 +1,70 @@
+use super::*;
+
+pub(super) async fn compaction_unavailable<W: Writer, P, T>(
+    writer: &mut W,
+    seams: &Seams<'_, P, T>,
+    admission: &Admission,
+    message: &str,
+) -> Result<Finished, LoopError> {
+    let mut record = run_end(
+        writer,
+        &admission.run_id,
+        RunFinishReason::Error,
+        (seams.now_ms)(),
+    );
+    if let Record::RunEnd(end) = &mut record {
+        end.error = Some(
+            serde_json::to_value(crate::compaction::unavailable_error(message))
+                .map_err(|error| LoopError::Parts(error.to_string()))?
+                .into(),
+        );
+    }
+    append_end(writer, &admission.run_id, vec![record]).await?;
+    Ok(finished(writer, RunFinishReason::Error))
+}
+
+/// Recover a run's compaction state when its admission names both a compaction contract version
+/// and a provider. The session keeps the state after the first read of its open log; a fresh
+/// run starts its step history again.
+pub(super) async fn compaction_ctx<W: Writer, P, T>(
+    writer: &W,
+    parts: &dyn Parts,
+    admission: &Admission,
+    seams: &Seams<'_, P, T>,
+    fresh: bool,
+) -> Result<Option<crate::compaction::Ctx>, LoopError> {
+    if admission.compaction_plan_version.is_none() {
+        return Ok(None);
+    }
+    let Some(manifest) = admission.manifest.as_deref() else {
+        return Ok(None);
+    };
+    let Some((provider, preset, _, _)) =
+        broca_core::compaction::item(manifest).map_err(LoopError::Parts)?
+    else {
+        return Ok(None);
+    };
+    let preset =
+        preset.ok_or_else(|| LoopError::Parts("a compaction preset must be a string".into()))?;
+    let session = seams.compaction_session.clone().unwrap_or_default();
+    if !session.is_initialized() {
+        let state = crate::compaction::restore_live(writer, &seams.bind).await?;
+        session.restore(state).await;
+    }
+    session.claim_serving_start();
+    if fresh {
+        session.state.lock().await.begin_run();
+    }
+    let has_view = session.state.lock().await.applied().is_some();
+    session.runtime.begin_send(has_view).await;
+    // The run keeps one transcript for its life; its owner gets a weak handle on it, once.
+    let window = crate::compaction::WindowTranscript::default();
+    writer.share_window(window.downgrade());
+    Ok(Some(crate::compaction::Ctx {
+        earlier: crate::compaction::earlier_context(writer, admission, parts).await?,
+        session,
+        provider,
+        preset,
+        window,
+    }))
+}

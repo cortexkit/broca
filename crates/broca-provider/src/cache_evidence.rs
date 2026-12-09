@@ -8,6 +8,10 @@ use sha2::{Digest, Sha256};
 
 use crate::spec::WireFamilyId;
 
+#[path = "request_shape.rs"]
+#[cfg(feature = "live")]
+pub mod request_shape;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Region {
@@ -316,6 +320,33 @@ where
     }
 }
 
+struct Layout {
+    system: &'static str,
+    tools: &'static str,
+    messages: &'static str,
+    content: &'static str,
+}
+
+fn layout(family: WireFamilyId) -> Layout {
+    let (system, tools, messages, content) = match family {
+        WireFamilyId::AnthropicMessages => ("system", "tools", "messages", "content"),
+        WireFamilyId::BedrockConverse => ("system", "toolConfig", "messages", "content"),
+        WireFamilyId::Gemini | WireFamilyId::GoogleCodeAssist => {
+            ("systemInstruction", "tools", "contents", "parts")
+        }
+        WireFamilyId::OpenAiChat => ("__system", "tools", "messages", "content"),
+        WireFamilyId::OpenAiResponses | WireFamilyId::OpenAiResponsesChatgpt => {
+            ("instructions", "tools", "input", "content")
+        }
+    };
+    Layout {
+        system,
+        tools,
+        messages,
+        content,
+    }
+}
+
 fn scan(
     family: WireFamilyId,
     body: &[u8],
@@ -334,17 +365,13 @@ fn scan(
         )?;
         body = get(body, "request")?.ok_or("missing Code Assist request")?;
     }
-    let (system, tools, messages, content, bedrock) = match family {
-        WireFamilyId::AnthropicMessages => ("system", "tools", "messages", "content", false),
-        WireFamilyId::BedrockConverse => ("system", "toolConfig", "messages", "content", true),
-        WireFamilyId::Gemini | WireFamilyId::GoogleCodeAssist => {
-            ("systemInstruction", "tools", "contents", "parts", false)
-        }
-        WireFamilyId::OpenAiChat => ("__system", "tools", "messages", "content", false),
-        WireFamilyId::OpenAiResponses | WireFamilyId::OpenAiResponsesChatgpt => {
-            ("instructions", "tools", "input", "content", false)
-        }
-    };
+    let Layout {
+        system,
+        tools,
+        messages,
+        content,
+    } = layout(family);
+    let bedrock = family == WireFamilyId::BedrockConverse;
     // One pass over the body finds the three regions in whatever order its keys appear. They
     // are emitted tools, then system, then messages: the order providers build the cached
     // prefix in.

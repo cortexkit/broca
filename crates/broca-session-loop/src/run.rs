@@ -87,6 +87,9 @@ use dispatch_records::{terminal, terminal_with_reason};
 mod client_fallback;
 mod live_step;
 mod mid_run;
+mod post_hooks;
+pub use mid_run::tests_mid_run_refresh;
+use post_hooks::{post_assistant, post_tool};
 mod model_step;
 pub(crate) use dispatch::Known;
 use dispatch::{dispatch_all, entry_guard, known_calls, tool_open_guard, DispatchPlan, Dispatched};
@@ -1732,31 +1735,6 @@ pub(crate) fn rides_after_results(admission: &Admission) -> bool {
             == Some(broca_provider::wire::RidePlacement::AfterResults)
 }
 
-/// The request the latest run's step `step_id` sends, built from the session's state exactly as
-/// the run loop builds it before sending, without any provider or tool plane: for checking
-/// requests rebuilt from stored sessions against the bytes that were sent. A run whose plan names
-/// a compaction provider renders from the view the session recorded as applied for that step.
-pub async fn offline_request<W: Writer>(
-    writer: &W,
-    parts: &dyn Parts,
-    bind: &broca_protocol::BindIdentity,
-    step_id: u64,
-) -> Result<CallOptions, LoopError> {
-    offline_request_for(writer, parts, bind, step_id, false).await
-}
-
-/// [`offline_request`] for a run whose provider renders media: each message holding media is
-/// left untagged, as the run loop leaves it for a media renderer that tags its own copy of the
-/// request after preparing the media.
-pub async fn offline_media_request<W: Writer>(
-    writer: &W,
-    parts: &dyn Parts,
-    bind: &broca_protocol::BindIdentity,
-    step_id: u64,
-) -> Result<CallOptions, LoopError> {
-    offline_request_for(writer, parts, bind, step_id, true).await
-}
-
 /// Read the scheduled or refused route from the records through this attempt, before any later
 /// reply can change the schedule used to rebuild the request.
 pub fn offline_step_route(
@@ -1768,9 +1746,13 @@ pub fn offline_step_route(
     crate::refusal::recorded_route(operations, config, step, opts)
 }
 
+mod compaction_setup;
 mod preview;
-use preview::offline_request_for;
-pub use preview::{next_note_anchors, next_note_anchors_for, offline_next_media_request};
+use compaction_setup::{compaction_ctx, compaction_unavailable};
+pub use preview::{
+    next_history_request, next_note_anchors, next_note_anchors_for, offline_media_request,
+    offline_next_media_request, offline_request,
+};
 
 /// Model steps and tool batches from the run's current state until a decision ends the run.
 ///
@@ -1817,7 +1799,7 @@ where
         let run = run_state(writer);
         let structured_downgraded = run.structured_downgraded;
         // The run goes on under what the move refroze, as a resume reads it back.
-        let mut admission = resumed_admission(run, parts, &admission.mid_run.replay)?;
+        let mut admission = mid_run::after_refreeze(writer, parts, admission).await?;
         admission.head_turn = head_turn;
         let crate::account_move::Moving { moved, reentry } = next;
         // A strict schema the run already downgraded stays downgraded on the new provider, which
@@ -1914,6 +1896,8 @@ where
     T: ToolPlane,
 {
     let warming = Warming::of(admission, seams);
+    let original_admission = admission;
+    let mut changed_admission = None;
     // The pause a timed same-account wait left, which the step it resumes must match. A step
     // entered again after a move resumes no pause.
     let mut account_limit_replay = match reentry {
@@ -1964,8 +1948,8 @@ where
     // what its renders rendered of each entry, which the next reuses where unchanged.
     let mut kept_prompt = crate::compaction::prompt::KeptPrompt::default();
     let rendered = broca_core::compaction_v2::render::RenderCache::default();
-    let tools = Arc::clone(&admission.tools);
-    let manifest = plan_notes::dispatch_manifest(writer, admission)?;
+    let mut tools = Arc::clone(&admission.tools);
+    let mut manifest = plan_notes::dispatch_manifest(writer, admission)?;
     // Once per run, the run asks whether the provider's media renderer tags its own copy of each
     // request. If it does, the provider takes the run's tag choice here, and the run leaves
     // media-holding messages untagged, since preparing their media needs the parts where the
@@ -2146,6 +2130,7 @@ where
         _ => (None, None),
     };
     loop {
+        let admission = changed_admission.as_ref().unwrap_or(original_admission);
         // A live reentry writes no start. A timed account-limit replay writes a start to end
         // the pause but takes no new input: its request must match the one the provider refused.
         let mut entering = reentry.take();
@@ -2217,6 +2202,15 @@ where
             Box::pin(ordered_sends(writer, &mut sends_read)).await?
         } else {
             Default::default()
+        };
+        let mut held_step_frames = if !ending
+            && entering.is_none()
+            && !replaying_account_limit
+            && tests_mid_run_refresh(writer.operations(), step_id)
+        {
+            writer.hold_step_frames(&run_id, step_id).await?
+        } else {
+            None
         };
         // A live reentry still checks for a cancel or stop that came while routing ran.
         let boundary = if entering.is_some() && !ending && !seams.is_accepting_drain() {
@@ -2436,11 +2430,14 @@ where
         let call_ready = readiness.is_ok();
         drop(media_timing);
         request_timing.resume();
+        let live_before_apply = held_step_frames.as_ref().map(|_| opts.clone());
         // The part numbers the step's request shows, recorded on each of its attempts so a
         // citation of a number in its answer can be resolved later (`tag_read`). Only a request
         // rendered for the compaction contract shows numbers.
         let mut shown_tags = Vec::new();
         if let Some(ctx) = compaction.filter(|_| call_ready) {
+            let surface_ride_owed = !admission.mid_run.replay.is_empty()
+                && mid_run::ride_owed(writer, &run_id, step_id).await?;
             match crate::compaction::prepare(
                 writer,
                 admission,
@@ -2456,6 +2453,7 @@ where
                     .and_then(|entering| entering.overflow.as_deref()),
                 &mut media_step,
                 durable_media_step == Some(step_id) || account_limit_replay.is_some(),
+                surface_ride_owed,
             )
             .await?
             {
@@ -2574,6 +2572,72 @@ where
             seams.provider.reasoning_is_prefix_bound(),
         );
         let mut opts = Arc::new(opts);
+        if let Some(hold) = held_step_frames.take().filter(|_| call_ready) {
+            if let Some(next) = Box::pin(mid_run::apply(
+                writer,
+                parts,
+                seams.provider,
+                admission,
+                step_id,
+                &opts,
+            ))
+            .await?
+            {
+                let new_stamp = next
+                    .manifest
+                    .as_ref()
+                    .and_then(|manifest| manifest.rich_ui.as_ref());
+                let old_stamp = admission
+                    .manifest
+                    .as_ref()
+                    .and_then(|manifest| manifest.rich_ui.as_ref());
+                let stamp_change = (old_stamp != new_stamp).then(|| new_stamp.cloned());
+                writer.set_step_rich_ui(new_stamp);
+                hold.release(stamp_change);
+                tools = Arc::clone(&next.tools);
+                manifest = plan_notes::dispatch_manifest(writer, &next)?;
+                episodes = Arc::new(
+                    render_history(writer, parts, tool_sets, next.mid_run.signed_floor.as_ref())
+                        .await?,
+                );
+                let rebuilt = Box::pin(mid_run::rebuild_after_apply(
+                    writer,
+                    &next,
+                    live_before_apply.expect("a held step keeps its live input"),
+                    episodes.signed_floor,
+                    seams,
+                    compaction,
+                    step_id,
+                    &mut kept_prompt,
+                    &rendered,
+                    &mut media_step,
+                ))
+                .await?;
+                let rebuilt = with_plan_system(writer, &next, &durable_system, rebuilt);
+                let rebuilt = mid_run::finish_applied_step(
+                    &opts,
+                    rebuilt,
+                    &mut fallback_opts,
+                    &mut shown_tags,
+                    |opts| plan_notes::for_fallback(writer, &next, seams.provider, opts),
+                    || broca_session_store::record::TagRange::of_sorted(&rendered.shown_tags()),
+                )?;
+                let target = route.fallback_target();
+                let mut rebuilt = match target.as_ref().and_then(|_| fallback_opts.take()) {
+                    Some(fallback) => fallback,
+                    None => plan_notes::project(writer, &next, rebuilt)?,
+                };
+                rebuilt.media_fit =
+                    media_step.fit(compaction.is_some() && rebuilt.media_fit.managed());
+                opts = Arc::new(route.prepare(
+                    writer.conversation(),
+                    reserve_for(writer, step_id, rebuilt, target),
+                    seams.provider.reasoning_is_prefix_bound(),
+                ));
+                changed_admission = Some(next);
+            }
+        }
+        let admission = changed_admission.as_ref().unwrap_or(original_admission);
         // A step resumed after a timed account pause is sent again only if it renders the request
         // the provider refused byte for byte; otherwise, the run ends interrupted rather than
         // sending a request the pause wasn't for.
@@ -3463,6 +3527,9 @@ async fn admit<W: Writer>(
         .map(|tool| tool.name.clone())
         .collect();
     let mut config = serde_json::Map::new();
+    if writer.admit_mid_run_apply() || mid_run::declared(writer.operations()) {
+        config.insert("mid_run_apply".into(), json!(true));
+    }
     config.insert("tool_choice".into(), json!(admission.tool_choice));
     config.insert("generation".into(), json!(admission.generation));
     if !admission.provider_options.is_null() {
@@ -4951,153 +5018,6 @@ fn checked(ctx: &BatchCtx, mut answer: DispatchResult) -> DispatchResult {
 /// A model answer's text through the post-assistant hooks: each accepted edit is applied to the
 /// answer's text parts in place. Returns what the hooks did, for the step's end record, or
 /// `None` when they did nothing. The trace records the answer as the provider gave it.
-async fn post_assistant(
-    runtime: &broca_core::hooks::HookRuntime<'_>,
-    step_id: u64,
-    message: &mut broca_protocol::content::AssistantMessage,
-) -> Option<Value> {
-    use broca_protocol::content::ContentBlock;
-    let original = serde_json::to_value(&*message).expect("an answer serializes");
-    let subject = broca_core::hooks::Subject::PostAssistant {
-        step_id: step_id.to_string(),
-        blocks: message
-            .content
-            .iter()
-            .filter_map(|part| match part {
-                ContentBlock::Text { text } | ContentBlock::TextWithState { text, .. } => {
-                    Some(text.to_string())
-                }
-                _ => None,
-            })
-            .collect(),
-    };
-    let output = runtime
-        .chain(subject, broca_core::hooks::Trace::default(), |_| true)
-        .await;
-    broca_core::hooks::apply_message_ops(&mut message.content, &output.operations)
-        .expect("checked ops");
-    output
-        .trace
-        .metadata(
-            original,
-            serde_json::to_value(&*message).expect("an answer serializes"),
-            false,
-        )
-        .map(|hooks| serde_json::to_value(hooks).expect("hook metadata serializes"))
-}
-
-/// A provider's result through the post-tool hooks subscribed for its tool: a JSON result stays
-/// hookless, and a hook may edit the text or, when it was required and unavailable, withhold the
-/// result.
-async fn post_tool(
-    hooks: Option<&broca_core::hooks::HookRuntime<'_>>,
-    step_id: u64,
-    call: &ToolCall,
-    call_key: &str,
-    result: ToolResult,
-) -> Resolved {
-    let subscribed = !matches!(result.output, ToolOutput::Json { .. })
-        && hooks.is_some_and(|runtime| runtime.plan.post_tool(&call.tool_name));
-    let Some(runtime) = hooks.filter(|_| subscribed) else {
-        return (result, CallOutcome::Completed).into();
-    };
-    let output = runtime
-        .chain(
-            broca_core::hooks::Subject::PostTool {
-                step_id: step_id.to_string(),
-                tool: call.tool_name.clone(),
-                tool_call_id: result.tool_call_id.0.clone(),
-                call_key: Some(call_key.to_owned()),
-                blocks: vec![broca_core::tool_results::post_tool_text(&result)],
-                is_error: result.is_error,
-            },
-            broca_core::hooks::Trace::default(),
-            |_| true,
-        )
-        .await;
-    let (result, reason, hooks) =
-        broca_core::tool_results::transformed_tool_result(&result, &output);
-    Resolved {
-        result,
-        outcome: CallOutcome::Completed,
-        reason,
-        scope_end: None,
-        detail: None,
-        hooks: hooks.map(|hooks| serde_json::to_value(hooks).expect("hook metadata serializes")),
-        yielded_by: None,
-    }
-}
-
-async fn compaction_unavailable<W: Writer, P, T>(
-    writer: &mut W,
-    seams: &Seams<'_, P, T>,
-    admission: &Admission,
-    message: &str,
-) -> Result<Finished, LoopError> {
-    let mut record = run_end(
-        writer,
-        &admission.run_id,
-        RunFinishReason::Error,
-        (seams.now_ms)(),
-    );
-    if let Record::RunEnd(end) = &mut record {
-        end.error = Some(
-            serde_json::to_value(crate::compaction::unavailable_error(message))
-                .map_err(|error| LoopError::Parts(error.to_string()))?
-                .into(),
-        );
-    }
-    append_end(writer, &admission.run_id, vec![record]).await?;
-    Ok(finished(writer, RunFinishReason::Error))
-}
-
-/// The compaction state and plane a run uses, when its session is on the current compaction
-/// contract and its plan names a compaction provider. The state is rebuilt from the open log
-/// the first time a session uses it, then kept by whoever owns the session; a fresh run starts
-/// its step history again.
-async fn compaction_ctx<W: Writer, P, T>(
-    writer: &W,
-    parts: &dyn Parts,
-    admission: &Admission,
-    seams: &Seams<'_, P, T>,
-    fresh: bool,
-) -> Result<Option<crate::compaction::Ctx>, LoopError> {
-    if admission.compaction_plan_version.is_none() {
-        return Ok(None);
-    }
-    let Some(manifest) = admission.manifest.as_deref() else {
-        return Ok(None);
-    };
-    let Some((provider, preset, _, _)) =
-        broca_core::compaction::item(manifest).map_err(LoopError::Parts)?
-    else {
-        return Ok(None);
-    };
-    let preset =
-        preset.ok_or_else(|| LoopError::Parts("a compaction preset must be a string".into()))?;
-    let session = seams.compaction_session.clone().unwrap_or_default();
-    if !session.is_initialized() {
-        let state = crate::compaction::restore_live(writer, &seams.bind).await?;
-        session.restore(state).await;
-    }
-    session.claim_serving_start();
-    if fresh {
-        session.state.lock().await.begin_run();
-    }
-    let has_view = session.state.lock().await.applied().is_some();
-    session.runtime.begin_send(has_view).await;
-    // The run keeps one transcript for its life; its owner gets a weak handle on it, once.
-    let window = crate::compaction::WindowTranscript::default();
-    writer.share_window(window.downgrade());
-    Ok(Some(crate::compaction::Ctx {
-        earlier: crate::compaction::earlier_context(writer, admission, parts).await?,
-        session,
-        provider,
-        preset,
-        window,
-    }))
-}
-
 /// A batch's last record apart from the entry facts after it: what a boundary batch decided,
 /// whether the run's end, a pause or the step's start.
 fn decision(records: &[Record]) -> Option<&Record> {

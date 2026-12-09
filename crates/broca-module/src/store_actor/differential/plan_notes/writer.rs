@@ -79,7 +79,10 @@ async fn late_incompatible_route(ordered: bool) {
     use crate::{actor::SendKey, RunKind};
     let first = manifest(&plan("before", &["read"], None, None), "plan-1");
     let pending = manifest(&plan("after", &["read", "search"], None, None), "plan-2");
-    let executor = responses(vec![text_step("a1", "ready"), text_step("a2", "done")]);
+    let executor = responses(vec![
+        confirmed(text_step("a1", "ready")),
+        text_step("a2", "done"),
+    ]);
     let (module, executor) = module_with_executor(executor, true, true).await;
     send_on_same_model(&module, "r1", Some(&first)).await;
     refresh(&module, 1, pending.clone(), Some(NOTE)).await;
@@ -265,7 +268,10 @@ async fn a_late_apply_cannot_refuse_the_send_when_pending_scope_is_not_held() {
     next["tool_items"][0]["preset"] = broca_fetch_plan::CONFINED_TOOL_PRESET.into();
     let pending = manifest(&next, "plan-2");
     let (module, executor) = module_with_executor(
-        responses(vec![text_step("a1", "ready"), text_step("a2", "done")]),
+        responses(vec![
+            confirmed(text_step("a1", "ready")),
+            text_step("a2", "done"),
+        ]),
         true,
         true,
     )

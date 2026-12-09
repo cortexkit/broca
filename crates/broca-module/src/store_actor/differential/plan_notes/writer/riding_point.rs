@@ -54,7 +54,10 @@ async fn a_new_logical_model_reconciles_the_pending_plan() {
     let first = manifest(&plan("before", &["read"], None, None), "plan-1");
     let pending = manifest(&plan("after", &[], None, None), "plan-2");
     let (module, executor) = module_with_executor(
-        claude(vec![text_step("a1", "ready"), text_step("a2", "done")]),
+        claude(vec![
+            confirmed(text_step("a1", "ready")),
+            text_step("a2", "done"),
+        ]),
         true,
         false,
     )
@@ -72,7 +75,7 @@ async fn a_changed_wire_model_reconciles_even_without_a_note_form() {
     let first = manifest(&plan("before", &["read"], None, None), "plan-1");
     let pending = manifest(&plan("after", &[], None, None), "plan-2");
     let mut exec = executor(
-        vec![text_step("a1", "ready"), text_step("a2", "done")],
+        vec![confirmed(text_step("a1", "ready")), text_step("a2", "done")],
         None,
     );
     let initial = openai_chat_frozen_config("gpt-4o");

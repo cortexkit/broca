@@ -746,8 +746,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             && self.unfinished_run().is_none()
             && !self.session.operations().owner.needs_admission()
         {
-            self.run_plan(&request.model, request.variant.as_deref(), scope.is_some())
-                .await?;
+            self.run_plan(
+                &request.model,
+                request.variant.as_deref(),
+                scope.is_some(),
+                &request.input,
+            )
+            .await?;
         }
         let expired = order.expired_at(now_ms());
         let staged = self.stage_ordered_media(&mut request, &order).await?;

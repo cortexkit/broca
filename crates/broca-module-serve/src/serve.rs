@@ -2925,7 +2925,7 @@ where
                     // A policy change between the open check and fanout attachment may not
                     // reach this subscriber. Check before its first unit, then at control
                     // boundaries and on policy changes, not on every display delta.
-                    let check = matches!(delivery, Delivery::Control(_) | Delivery::AdmissionChanged)
+                     let check = matches!(delivery, Delivery::Control(_) | Delivery::Live(_) | Delivery::AdmissionChanged)
                         || first_delivery && matches!(delivery, Delivery::Display(_));
                     first_delivery = false;
                     let admission = if check {
@@ -3276,6 +3276,10 @@ fn encode_delivery(delivery: &Delivery, seq: u64) -> EncodedDelivery {
         Delivery::Display(event) => (
             Priority::Background,
             encode_live_subscribe_display(event.as_ref(), seq),
+        ),
+        Delivery::Live(event) => (
+            Priority::Interactive,
+            broca_wire::encode_live_subscribe_event(event.as_ref(), seq),
         ),
         Delivery::CursorExpired
         | Delivery::Expired { .. }

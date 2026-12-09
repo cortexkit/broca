@@ -1481,6 +1481,10 @@ impl StoreRuntime {
         // A send's attachments are uploaded beside the session, under the state root, whichever
         // storage keeps it.
         .with_uploads(broca_core::media_uploads::Uploads::at(&self.state_root));
+        #[cfg(feature = "test-clock")]
+        if self.state_root.join("test-mid-run-apply").is_file() {
+            actor.enable_mid_run_apply_for_test();
+        }
         if let Some(events) = step_events {
             actor = actor.with_step_events(events);
         }

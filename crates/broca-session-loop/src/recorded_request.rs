@@ -237,8 +237,13 @@ pub async fn rebuild_at<W: Writer>(
         .run
         .as_ref()
         .ok_or("the recorded step has no run")?;
-    let config = crate::run::run_config_of_run(run, parts)
+    let mut config = crate::run::run_config_of_run(run, parts)
         .map_err(|error| format!("the recorded run's config: {error:?}"))?;
+    if run.structured_downgraded {
+        broca_protocol::structured_output::FrozenStructuredOutput::downgrade_render_config(
+            &mut config.frozen_render_config,
+        );
+    }
     let mut opts = crate::run::offline_media_request(&before, parts, bind, step)
         .await
         .map_err(|error| match error {

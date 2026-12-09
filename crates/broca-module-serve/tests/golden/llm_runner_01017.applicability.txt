@@ -1,1 +1,1 @@
-N/A plan_mid_run_apply_restart: adapter does not opt into plan mid-run apply restart
+PASS plan_mid_run_apply_restart

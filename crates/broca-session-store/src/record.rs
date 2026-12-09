@@ -718,6 +718,13 @@ impl std::fmt::Display for RenderConfigUnjoinable {
 }
 
 impl RunStart {
+    /// Once the session declares this capability, later starts carry it forward.
+    pub fn declares_mid_run_apply(&self) -> bool {
+        self.run_choices
+            .as_ref()
+            .is_some_and(|choices| choices["config"]["mid_run_apply"] == true)
+    }
+
     /// The run's whole frozen render config, from `part`, its decoded `RenderConfig` setup part:
     /// the part with the run's `render_identity` members put on top. Without `render_identity`
     /// the part is the whole config and comes back unchanged.
@@ -1314,7 +1321,8 @@ message! {
     /// it with the prefix intact. It carries the facts the session's baseline reports for the
     /// applied change, decided with it: the whole manifest's digest, its composition digest when
     /// it has one, and the plan items its fetch left absent. At run start, it follows the run's
-    /// input records in the same batch. Mid-run, it shares the batch of the affected step's start.
+    /// input records in the same batch. Mid-run, it follows the step's start batch in a separate
+    /// durable write before the request can send.
     #[derive(Debug, Clone, PartialEq, Serialize)]
     pub struct RefreshApplied {
         1 req generation: u64,

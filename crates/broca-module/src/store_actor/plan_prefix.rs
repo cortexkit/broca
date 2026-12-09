@@ -1,14 +1,11 @@
-//! Compare the rendered history head of two requests without replaying either request in full.
+//! Compare the next run's rendered history with the last verified provider request.
 
 use std::sync::Arc;
 
-use broca_core::compaction_v2::{
-    self as v2,
-    protocol::view::{EditOp, InsertAt, View},
-};
-use broca_protocol::{CallOptions, ContentBlock, ModelHandle, Role};
+use broca_core::request_shape::RequestShape;
+use broca_protocol::{CallOptions, Message, ModelHandle};
 use broca_provider::{
-    spec::WireFamilyId,
+    cache_evidence::request_shape,
     wire::{cache_lifetime, CacheLifetime, FrozenRenderConfig},
 };
 use broca_session_loop::Writer;
@@ -16,55 +13,275 @@ use broca_session_store::{
     backend::SessionBackend,
     fold::operations::CacheSend,
     record::{PartKind, Record},
-    session::{RequestView, Session},
 };
 use serde_json::Value;
 
-const HEAD_ENTRIES: usize = 8;
+pub(super) struct LastSend {
+    pub attempt: broca_session_store::record::Attempt,
+    pub model: ModelHandle,
+    variant: Option<String>,
+    ran_on_primary: bool,
+}
+
+impl LastSend {
+    pub(super) fn effort(&self) -> Option<(&ModelHandle, Option<&str>)> {
+        // RunStart's variant describes the primary, not a request rendered by the fallback.
+        self.ran_on_primary
+            .then_some((&self.model, self.variant.as_deref()))
+    }
+}
 
 pub(super) fn report_reconcile(key: &broca_protocol::BindIdentity, generation: Option<u64>) {
     if let Some(generation) = generation {
         tracing::info!(
             session = %key.session,
             generation,
-            "the run's first request rewrites from the first history message; the pending plan change applies with it"
+            "the run's first request loses its cached history; the pending plan change applies with it"
         );
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum Difference {
-    Unchanged,
-    BeforeHistory,
-    History(usize),
-    Unknown,
-}
-
-/// Only wire rows count, not transcript ordinals, view ids, or the edits that produced them.
-struct Rendering {
-    leading: Vec<Value>,
-    messages: Vec<Value>,
-}
-
-fn first_change(previous: &Rendering, candidate: &Rendering) -> Difference {
-    if previous.messages.is_empty() || candidate.messages.is_empty() {
-        return Difference::Unknown;
-    }
-    if previous.leading != candidate.leading {
-        return Difference::BeforeHistory;
-    }
-    if let Some(at) = previous
-        .messages
-        .iter()
-        .zip(&candidate.messages)
-        .position(|(a, b)| a != b)
-    {
-        return Difference::History(at);
-    }
-    Difference::Unchanged
-}
-
 impl<B: SessionBackend + Send + Sync + 'static> super::StoreActor<B> {
+    pub(super) async fn late_note_apply(&self) -> broca_core::run::NoteRouteApply {
+        let route = async {
+            let last = self.last_send().await.ok()??;
+            let digest: String = last
+                .attempt
+                .request_body_sha256
+                .0
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            let replay = self
+                .replay_shape_request(&last.attempt, &digest)
+                .await
+                .ok()?;
+            let target = replay.request.route.as_ref().map(|route| &route.model);
+            let frozen = render_config(&replay.request.config.frozen_render_config, target).ok()?;
+            Some(broca_core::run::NoteRouteApply {
+                family: serde_json::to_value(frozen.family_id)
+                    .ok()?
+                    .as_str()
+                    .map(str::to_owned),
+                wire_model_id: Some(frozen.wire_model_id),
+            })
+        }
+        .await;
+        // Even without route evidence the executor must still filter unsupported note forms.
+        route.unwrap_or(broca_core::run::NoteRouteApply {
+            family: None,
+            wire_model_id: None,
+        })
+    }
+
+    pub(super) async fn last_send(&self) -> Result<Option<LastSend>, String> {
+        let is_real = |record: &Record| {
+            matches!(record, Record::Attempt(attempt) if attempt.sent_at_ms.is_some())
+                && broca_session_loop::writer::is_cut_attempt(record)
+        };
+        let attempts = self
+            .session
+            .ledger_tail_until(is_real)
+            .await
+            .map_err(|error| format!("read last sent attempt: {error:?}"))?;
+        let Some((_, Record::Attempt(attempt))) =
+            attempts.into_iter().find(|(_, record)| is_real(record))
+        else {
+            return Ok(None);
+        };
+        let start = self
+            .session
+            .find_run_start(&attempt.run_id)
+            .await
+            .map_err(|error| format!("read start of last sending run: {error:?}"))?
+            .ok_or("the last sending run has no start")?;
+        let routed = routed_model(&attempt)?;
+        let ran_on_primary = routed.is_none();
+        let model = routed.unwrap_or(start.model);
+        let variant = start
+            .run_choices
+            .as_ref()
+            .and_then(|choices| choices["config"]["variant"].as_str())
+            .map(str::to_owned);
+        Ok(Some(LastSend {
+            attempt,
+            model,
+            variant,
+            ran_on_primary,
+        }))
+    }
+
+    pub(super) async fn history_rides(
+        &self,
+        attempt: &broca_session_store::record::Attempt,
+        input: &[Message],
+    ) -> bool {
+        match Box::pin(self.exact_history_ride(attempt, input)).await {
+            Ok(rides) => rides,
+            Err(error) => {
+                tracing::debug!(session = %self.key.session, %error, "the previous request could not be compared");
+                false
+            }
+        }
+    }
+
+    async fn exact_history_ride(
+        &self,
+        attempt: &broca_session_store::record::Attempt,
+        input: &[Message],
+    ) -> Result<bool, String> {
+        let current_freeze = self.session.operations().run.as_ref().is_some_and(|run| {
+            run.run_id == attempt.run_id
+                && run.refrozen_render.is_none()
+                && !run.structured_downgraded
+                && run
+                    .start
+                    .as_ref()
+                    .is_some_and(|start| !start.declares_mid_run_apply())
+        });
+        let target = routed_model(attempt)?;
+        let digest: String = attempt
+            .request_body_sha256
+            .0
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let held = self.request_shapes.get(&digest);
+        // A run can start without sending anything, or refreeze after a send. In either case
+        // the current freeze can differ from the one that built the last actual request.
+        let replay = if held.is_none() || !current_freeze {
+            Some(self.replay_shape_request(attempt, &digest).await?)
+        } else {
+            None
+        };
+        let previous = match (held, replay.as_ref()) {
+            (Some(shape), _) => shape,
+            (None, Some(replay)) => self.rebuild_shape(replay).await?,
+            (None, None) => unreachable!("a cache miss needs a replay"),
+        };
+        let previous_config = replay.as_ref().map(|replay| &replay.request);
+        let (mut opts, config, tags) = broca_session_loop::run::next_history_request(
+            &self.session,
+            &self.parts,
+            &self.key,
+            target.as_ref(),
+            previous_config,
+        )
+        .await
+        .map_err(|error| format!("render the next request's history: {error:?}"))?;
+        let frozen = render_config(&config, target.as_ref())?;
+        let body = self
+            .shape_body(
+                &frozen,
+                &opts,
+                tags,
+                self.session.next_seq().saturating_sub(1),
+            )
+            .await?;
+        let candidate = request_shape::from_body(frozen.family_id, &body)?;
+        run_start_rides(&previous, &candidate, input, async {
+            opts.prompt.extend_from_slice(input);
+            let body = self
+                .shape_body(
+                    &frozen,
+                    &opts,
+                    tags,
+                    self.session.next_seq().saturating_sub(1),
+                )
+                .await?;
+            Ok(request_shape::from_body(frozen.family_id, &body)?.endings)
+        })
+        .await
+    }
+
+    pub(super) async fn replay_shape_request(
+        &self,
+        attempt: &broca_session_store::record::Attempt,
+        digest: &str,
+    ) -> Result<super::recorded_warm::RequestReplay, String> {
+        let replay = super::recorded_warm::recorded_request(
+            &self.session,
+            self.readers.as_ref().map(|readers| readers()),
+            &self.parts,
+            &self.key,
+            &attempt.run_id,
+            Some(attempt.step_id),
+            super::recorded_warm::Through::Request,
+        )
+        .await?;
+        if replay.request.request_body_sha256 != digest {
+            return Err("the replay did not select the previous sent attempt".into());
+        }
+        Ok(replay)
+    }
+
+    pub(super) async fn rebuild_shape(
+        &self,
+        replay: &super::recorded_warm::RequestReplay,
+    ) -> Result<Arc<RequestShape>, String> {
+        let request = &replay.request;
+        let frozen = render_config(
+            &request.config.frozen_render_config,
+            request.route.as_ref().map(|route| &route.model),
+        )?;
+        let (tags, through) = replay.media.as_ref().map_or((false, 0), |media| {
+            (media.render_tags, media.before_attempt)
+        });
+        let body = self
+            .shape_body(&frozen, &request.opts, tags, through)
+            .await?;
+        let shape = request_shape::from_recorded_body(frozen.family_id, request, &body)?;
+        let shape = Arc::new(shape);
+        self.request_shapes
+            .remember(request.request_body_sha256.clone(), Arc::clone(&shape));
+        Ok(shape)
+    }
+
+    async fn shape_body(
+        &self,
+        frozen: &FrozenRenderConfig,
+        opts: &CallOptions,
+        render_tags: bool,
+        through: u64,
+    ) -> Result<Vec<u8>, String> {
+        let frozen = frozen.for_step(opts);
+        let config = serde_json::to_value(&*frozen).map_err(|error| error.to_string())?;
+        if opts
+            .prompt
+            .iter()
+            .all(|message| broca_session_store::session::message_media(message).is_empty())
+        {
+            // The installed store media renderer also handles text-only bodies, including
+            // the request-byte limits a plain wire render would not check.
+            return self
+                .media
+                .for_run()
+                .render(&config, opts, render_tags, None)
+                .map_err(|error| error.message);
+        }
+        let reader = self
+            .readers
+            .as_ref()
+            .ok_or("the request's stored media cannot be read")?;
+        let history = self
+            .session
+            .stored_records(reader())
+            .media_history(through)
+            .await
+            .map_err(|error| format!("read the request's media history: {error:?}"))?;
+        let index = crate::store_media::SessionIndex::from_history(
+            &self.session,
+            reader(),
+            history,
+            through,
+            &self.parts,
+        );
+        index
+            .for_run()
+            .render(&config, opts, render_tags, None)
+            .map_err(|error| error.message)
+    }
+
     pub(super) async fn reported_cache_lapsed(
         &self,
         send: Option<&CacheSend>,
@@ -102,381 +319,55 @@ impl<B: SessionBackend + Send + Sync + 'static> super::StoreActor<B> {
         .await;
         matches!(lifetime, Some(CacheLifetime::Explicit(ttl)) if now_ms.saturating_sub(send.sent_at_ms) > ttl)
     }
-
-    pub(super) async fn rewrites_first_history(
-        &self,
-        admission: Option<&broca_session_loop::run::Admission>,
-    ) -> bool {
-        let operations = self.session.operations();
-        let window_start = self.session.conversation().window_start();
-        if operations.view_accepted.is_none() && window_start <= 1 {
-            return false;
-        }
-        match Box::pin(self.history_difference(admission, window_start)).await {
-            Ok(Difference::BeforeHistory | Difference::History(0)) => true,
-            Ok(Difference::History(_) | Difference::Unchanged) => false,
-            Ok(Difference::Unknown) => {
-                tracing::debug!(session = %self.key.session, "the first history message could not be compared");
-                false
-            }
-            Err(error) => {
-                tracing::debug!(session = %self.key.session, %error, "the first history message could not be compared");
-                false
-            }
-        }
-    }
-
-    async fn history_difference(
-        &self,
-        admission: Option<&broca_session_loop::run::Admission>,
-        window_start: u64,
-    ) -> Result<Difference, String> {
-        let operations = self.session.operations();
-        let previous = self
-            .session
-            .last_request_history()
-            .ok_or("the last send is not in the open log")?;
-        if previous.history_version != operations.history_version {
-            return Err("the previous request was on a different transcript branch".into());
-        }
-        let applied = operations
-            .view_applied
-            .as_ref()
-            .map(|view| view.view.version);
-        let accepted = operations.view_accepted.as_ref().map(|view| view.version);
-        let (applied_record, accepted_record) = self.session.request_view_records();
-        let (version, record) = if accepted != applied {
-            // A new view checked against unchanged history can be selected before the new
-            // user input is placed. A view the last request did not take, or one checked before
-            // a tool call completed, cannot stand in for the next boundary's validation.
-            if accepted_record.is_none_or(|record| record.seq.get() <= previous.attempt_seq)
-                || !self.session.request_view_still_matches_transcript()
-                || (previous.view_version.is_some()
-                    && operations.plan.as_ref().is_some_and(|plan| {
-                        plan.notes.iter().any(|delivery| {
-                            delivery.blocks == Some(true) && !delivery.notes.is_empty()
-                        })
-                    }))
-            {
-                return Err("the accepted view has not passed the next request boundary".into());
-            }
-            (accepted, accepted_record)
-        } else {
-            (applied, applied_record)
-        };
-        if previous.view_version == version && previous.window_start == window_start {
-            return Ok(Difference::Unchanged);
-        }
-        let admission = admission.ok_or("the session has no previous render route")?;
-        let Some(Record::Attempt(attempt)) = self
-            .session
-            .ledger_record(previous.attempt_seq)
-            .await
-            .map_err(|error| format!("{error:?}"))?
-        else {
-            return Err("the previous attempt is unavailable".into());
-        };
-        if attempt.run_id != admission.run_id {
-            return Err("the latest run did not send the previous request".into());
-        }
-        let frozen: FrozenRenderConfig =
-            serde_json::from_value(admission.render_config.as_ref().clone())
-                .map_err(|error| error.to_string())?;
-        if attempt
-            .telemetry
-            .as_ref()
-            .is_some_and(|telemetry| telemetry.parse().get("routed_model").is_some())
-        {
-            return Err("the previous request used a refusal fallback route".into());
-        }
-        let (old_view, next_view) = {
-            let state = self.compaction_session.state.lock().await;
-            let held = |version| {
-                [state.applied_received(), state.latest_received()]
-                    .into_iter()
-                    .flatten()
-                    .find(|received| Some(received.view().version) == version)
-                    .map(|received| Arc::new(received.view().clone()))
-            };
-            (held(previous.view_version), held(version))
-        };
-        let old_view = match old_view {
-            Some(view) => Some(view),
-            None => read_view(&self.session, previous.view_version, previous.view).await?,
-        };
-        let next_view = match next_view {
-            Some(view) => Some(view),
-            None => read_view(&self.session, version, record).await?,
-        };
-        let old = Box::pin(render(
-            &self.session,
-            admission,
-            &frozen,
-            Window {
-                start: previous.window_start,
-                through: previous.through,
-                view: old_view.as_deref(),
-                extends: false,
-            },
-        ))
-        .await?;
-        let next = Box::pin(render(
-            &self.session,
-            admission,
-            &frozen,
-            Window {
-                start: window_start,
-                through: self.session.conversation().placed,
-                view: next_view.as_deref(),
-                extends: true,
-            },
-        ))
-        .await?;
-        Ok(first_change(&old, &next))
-    }
 }
 
-async fn read_view<B: SessionBackend>(
-    session: &Session<B>,
-    version: Option<u64>,
-    record: Option<RequestView>,
-) -> Result<Option<Arc<View>>, String> {
-    let Some(version) = version else {
-        return Ok(None);
+pub(super) fn routed_model(
+    attempt: &broca_session_store::record::Attempt,
+) -> Result<Option<ModelHandle>, String> {
+    attempt
+        .telemetry
+        .as_ref()
+        .and_then(|telemetry| telemetry.parse().get("routed_model").cloned())
+        .map(serde_json::from_value::<ModelHandle>)
+        .transpose()
+        .map_err(|error| format!("read the last request's routed model: {error}"))
+}
+
+async fn run_start_rides(
+    previous: &RequestShape,
+    candidate: &RequestShape,
+    input: &[Message],
+    joined: impl std::future::Future<Output = Result<Box<[usize]>, String>>,
+) -> Result<bool, String> {
+    if input.is_empty() || previous.marker_route || candidate.marker_route {
+        return Ok(previous.rides(candidate, 0));
+    }
+    let Some(change) = previous.difference(candidate) else {
+        return Ok(false);
     };
-    let record = record.ok_or("the request's view record is not indexed")?;
-    let Some(Record::View(view)) = session
-        .ledger_record(record.seq.get())
-        .await
-        .map_err(|e| format!("{e:?}"))?
-    else {
-        return Err("the request's view record is missing".into());
-    };
-    if view.version != version {
-        return Err("the request's view record names a different version".into());
+    if change.at_or_before_history {
+        return Ok(true);
     }
-    let mut state = v2::state::State::default();
-    let edits =
-        serde_json::from_value::<Vec<broca_records::record::StoredViewEdit>>(view.edits.parse())
-            .map_err(|error| error.to_string())?;
-    if edits
-        .iter()
-        .any(|edit| matches!(edit, broca_records::record::StoredViewEdit::Previous { .. }))
-    {
-        let previous = record.previous.ok_or("the view's base is not indexed")?;
-        let Some(Record::View(base)) = session
-            .ledger_record(previous.get())
-            .await
-            .map_err(|e| format!("{e:?}"))?
-        else {
-            return Err("the view's base is missing".into());
-        };
-        let edits = serde_json::from_value::<Vec<broca_records::record::StoredViewEdit>>(
-            base.edits.parse(),
-        )
-        .map_err(|error| error.to_string())?;
-        v2::fold::restore_view(
-            &mut state,
-            base.version,
-            base.checksum,
-            &edits,
-            base.built_through,
-            base.new_signed,
-            base.applied_by,
-        )?;
-    }
-    v2::fold::restore_view(
-        &mut state,
-        view.version,
-        view.checksum,
-        &edits,
-        view.built_through,
-        view.new_signed,
-        view.applied_by,
-    )?;
-    Ok(state
-        .latest_received()
-        .map(|received| Arc::new(received.view().clone())))
+    // The full render counts one contiguous tool-result group across the input boundary,
+    // and doesn't count any input the wire renderer omits. It cannot change the comparison
+    // of the two rendered histories above.
+    let endings = joined.await?;
+    Ok(endings.len() - endings.partition_point(|ending| *ending <= change.at) >= 20)
 }
 
-/// A cut can jump straight to its first surviving entry. Reads are bounded independently of
-/// the window's size; lookahead lets the wire renderer merge adjacent turns before comparison.
-struct Window<'a> {
-    start: u64,
-    through: u64,
-    view: Option<&'a View>,
-    extends: bool,
-}
-
-async fn render<B: SessionBackend>(
-    session: &Session<B>,
-    admission: &broca_session_loop::run::Admission,
-    frozen: &FrozenRenderConfig,
-    window: Window<'_>,
-) -> Result<Rendering, String> {
-    let Window {
-        mut start,
-        through,
-        view,
-        extends,
-    } = window;
-    let edits = view.map_or(&[][..], |view| &view.edits);
-    let mut named = Vec::new();
-    if let Some(mid) = view.and_then(v2::views::cut_through) {
-        let entry = session
-            .entry_by_mid(mid)
-            .await
-            .map_err(|e| format!("{e:?}"))?
-            .filter(|entry| entry.ordinal <= through)
-            .ok_or("the view's cut is outside the request history")?;
-        start = start.max(entry.ordinal + 1);
-        named.push(entry);
-    } else if start > 1 && view.is_some() {
-        return Err("a view without a cut can restore sealed entries ahead of the window".into());
-    }
-    for edit in edits {
-        if let EditOp::Insert {
-            at: InsertAt::Before(mid),
-            ..
-        } = &edit.op
-        {
-            let entry = session
-                .entry_by_mid(mid)
-                .await
-                .map_err(|e| format!("{e:?}"))?
-                .ok_or("an insertion anchor is missing")?;
-            if entry.ordinal < start && entry.ordinal <= through {
-                named.push(entry);
-            }
-        }
-    }
-    let count = through
-        .saturating_add(1)
-        .saturating_sub(start)
-        .min(HEAD_ENTRIES as u64) as usize;
-    let mut stored = session
-        .compaction_entries(start, count)
-        .await
-        .map_err(|e| format!("{e:?}"))?;
-    let sampled_through = stored
-        .last()
-        .map_or(start.saturating_sub(1), |entry| entry.ordinal);
-    named.append(&mut stored);
-    // The shared render planner protects the final turn. A truncated head is not that turn,
-    // so include the real last entry for planning without keeping its output in the preview.
-    if sampled_through < through {
-        named.extend(
-            session
-                .compaction_entries(through, 1)
-                .await
-                .map_err(|e| format!("{e:?}"))?,
-        );
-    }
-    named.sort_unstable_by_key(|entry| entry.ordinal);
-    named.dedup_by_key(|entry| entry.ordinal);
-    let entries = named
-        .iter()
-        .map(broca_session_loop::entries::project)
-        .collect::<Result<Vec<_>, _>>()?;
-    let stored: Vec<_> = named
-        .into_iter()
-        .map(|entry| entry.message.as_ref().clone())
-        .collect();
-    let prompt = v2::render::prompt_with_rides(
-        &stored,
-        &entries,
-        &Default::default(),
-        edits,
-        v2::host::image_reference,
-    )?;
-    let mut incomplete = sampled_through < through || extends;
-    let mut head = Vec::new();
-    for mut message in prompt {
-        if message
-            .ordinal
-            .is_some_and(|ordinal| ordinal >= sampled_through)
-        {
-            incomplete = true;
-            break;
-        }
-        if !matches!(message.role, Role::User | Role::Assistant | Role::System)
-            || !message
-                .content
-                .iter()
-                .all(|block| matches!(block, ContentBlock::Text { .. }))
-        {
-            incomplete = true;
-            // A reply with visible text still ends the preceding user row even if we cannot
-            // reconstruct its reasoning. Use its text only as lookahead and discard its row.
-            if message.role == Role::Assistant {
-                message.content.retain(
-                    |block| matches!(block, ContentBlock::Text { text } if !text.is_empty()),
-                );
-                if !message.content.is_empty() {
-                    head.push(message);
-                }
-            }
-            break;
-        }
-        head.push(message);
-    }
-    let wire =
-        broca_provider::registry::wire_family(frozen.family_id).ok_or("unknown wire family")?;
-    let mut opts = v2::systems::view(CallOptions::new(head), &admission.global_system)?;
-    opts.tools = admission.tools.clone();
-    opts.target_model = Some(admission.model.clone());
-    let mut shape = wire.shape(frozen, &opts);
-    let (main, rows) = match frozen.family_id {
-        WireFamilyId::AnthropicMessages => ("system", "messages"),
-        WireFamilyId::BedrockConverse => ("system", "messages"),
-        WireFamilyId::OpenAiChat => ("", "messages"),
-        WireFamilyId::OpenAiResponses | WireFamilyId::OpenAiResponsesChatgpt => {
-            ("instructions", "input")
-        }
-        WireFamilyId::Gemini => ("systemInstruction", "contents"),
-        WireFamilyId::GoogleCodeAssist => {
-            shape = shape["request"].take();
-            ("systemInstruction", "contents")
-        }
-    };
-    strip_cache_markers(&mut shape[rows]);
-    if !main.is_empty() {
-        strip_cache_markers(&mut shape[main]);
-    }
-    let mut leading = vec![shape[main].take()];
-    let messages = shape[rows]
-        .as_array_mut()
-        .map(std::mem::take)
-        .unwrap_or_default();
-    let first = messages
-        .iter()
-        .position(|row| !matches!(row["role"].as_str(), Some("system" | "developer")))
-        .unwrap_or(messages.len());
-    let mut messages = messages.into_iter();
-    leading.extend(messages.by_ref().take(first));
-    let mut messages: Vec<_> = messages.collect();
-    if incomplete {
-        // The last wire row may merge with the part of the window we did not read.
-        messages.pop();
-    }
-    Ok(Rendering { leading, messages })
-}
-
-fn strip_cache_markers(value: &mut Value) {
-    match value {
-        Value::Array(values) => {
-            values.retain(|value| value.get("cachePoint").is_none());
-            for value in values {
-                strip_cache_markers(value);
-            }
-        }
-        Value::Object(object) => {
-            object.remove("cache_control");
-            for value in object.values_mut() {
-                strip_cache_markers(value);
-            }
-        }
-        _ => {}
+fn render_config(
+    config: &Value,
+    target: Option<&ModelHandle>,
+) -> Result<FrozenRenderConfig, String> {
+    let frozen: FrozenRenderConfig =
+        serde_json::from_value(config.clone()).map_err(|error| error.to_string())?;
+    if let Some(target) = target {
+        frozen
+            .routed(target)
+            .cloned()
+            .ok_or_else(|| "unknown recorded route".into())
+    } else {
+        Ok(frozen)
     }
 }
 
@@ -484,33 +375,179 @@ fn strip_cache_markers(value: &mut Value) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn reports_the_wire_message_position_of_the_first_difference() {
-        let render = |system: &str, history: &[&str]| Rendering {
-            leading: vec![system.into()],
-            messages: history.iter().map(|message| (*message).into()).collect(),
+    use broca_protocol::{ContentBlock, Role};
+    use broca_provider::spec::WireFamilyId;
+
+    #[tokio::test]
+    async fn nineteen_endings_do_not_count_a_tool_run_twice_at_the_input_seam() {
+        use serde_json::json;
+        let render = |text| {
+            let mut rows = vec![
+                json!({"role":"user","content":"first"}),
+                json!({"role":"assistant","content":text}),
+            ];
+            for _ in 0..18 {
+                rows.push(json!({"role":"user","content":"user"}));
+            }
+            rows.push(json!({"role":"tool","content":"last history result"}));
+            rows
         };
-        let old = render("system", &["first", "second"]);
-        for (next, expected) in [
-            (
-                render("changed", &["first", "second"]),
-                Difference::BeforeHistory,
+        let shape = |rows| {
+            request_shape::from_body(
+                WireFamilyId::OpenAiChat,
+                &serde_json::to_vec(&json!({"messages":rows})).unwrap(),
+            )
+            .unwrap()
+        };
+        let previous = shape(render("old"));
+        let history = shape(render("edited"));
+        let mut joined = render("edited");
+        joined.push(json!({"role":"tool","content":"leading input result"}));
+        let input = [Message::new(Role::Tool, Vec::new())];
+        assert_eq!(previous.difference(&history).unwrap().endings_after, 19);
+        assert!(!run_start_rides(&previous, &history, &input, async {
+            Ok(shape(joined.clone()).endings)
+        })
+        .await
+        .unwrap());
+        joined.push(json!({"role":"user","content":"one more ending"}));
+        let input = [
+            input[0].clone(),
+            Message::new(
+                Role::User,
+                vec![ContentBlock::Text {
+                    text: "one more ending".into(),
+                }],
             ),
-            (
-                render("system", &["changed", "second"]),
-                Difference::History(0),
-            ),
-            (
-                render("system", &["first", "changed"]),
-                Difference::History(1),
-            ),
-            (
-                render("system", &["first", "second", "new"]),
-                Difference::Unchanged,
-            ),
-            (render("system", &[]), Difference::Unknown),
-        ] {
-            assert_eq!(first_change(&old, &next), expected);
+        ];
+        assert!(run_start_rides(&previous, &history, &input, async {
+            Ok(shape(joined).endings)
+        })
+        .await
+        .unwrap());
+    }
+
+    #[tokio::test]
+    async fn gemini_input_without_rendered_parts_does_not_add_an_ending() {
+        use serde_json::json;
+        let render = |text| {
+            let mut rows = vec![
+                json!({"role":"user","parts":[{"text":"first"}]}),
+                json!({"role":"model","parts":[{"text":text}]}),
+            ];
+            for _ in 0..19 {
+                rows.push(json!({"role":"user","parts":[{"text":"user"}]}));
+            }
+            request_shape::from_body(
+                WireFamilyId::Gemini,
+                &serde_json::to_vec(&json!({"contents":rows})).unwrap(),
+            )
+            .unwrap()
+        };
+        let previous = render("old");
+        let history = render("edited");
+        let input = [Message::new(Role::User, Vec::new())];
+        assert!(!run_start_rides(&previous, &history, &input, async {
+            Ok(history.endings.clone())
+        })
+        .await
+        .unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_text_only_comparison_respects_the_live_renderers_media_fit() {
+        use crate::store_actor::tests::{bind, executor};
+        use broca_protocol::media_limits::{Fit, MediaRefusal};
+        use broca_session_store::{
+            backend::{MemoryBackend, SessionAddr},
+            head::SessionTriple,
+            keys::DeploymentKey,
+            session::Session,
+        };
+        let key = bind();
+        let session = Session::create(
+            MemoryBackend::default(),
+            SessionAddr("0123456789abcdef".into()),
+            SessionTriple {
+                project_root: key.project_root.to_string_lossy().into_owned(),
+                harness: key.harness.clone(),
+                session: key.session.clone(),
+            },
+            &DeploymentKey::new(1, &[7; 32]),
+            true,
+        )
+        .await
+        .unwrap();
+        let actor = super::super::StoreActor::new(
+            key,
+            session,
+            Arc::new(executor(vec![], None)),
+            Box::new(broca_session_loop::parts::MemoryParts::default()),
+        );
+        let frozen = broca_provider::families::openai_chat_frozen_config("gpt-4.1");
+        let mut opts = CallOptions::new(vec![Message::new(
+            Role::User,
+            vec![ContentBlock::Text {
+                text: "text-only request".into(),
+            }],
+        )]);
+        opts.media_fit = Fit::Retry {
+            refusal: Arc::new(MediaRefusal::default()),
+        };
+        let config = serde_json::to_value(&frozen).unwrap();
+        let live = actor
+            .media
+            .for_run()
+            .render(&config, &opts, false, None)
+            .unwrap_err();
+        assert_eq!(
+            actor
+                .shape_body(&frozen, &opts, false, 0)
+                .await
+                .unwrap_err(),
+            live.message
+        );
+    }
+
+    #[tokio::test]
+    async fn run_start_counts_nineteen_twenty_and_twenty_one_endings() {
+        use serde_json::json;
+        let render = |text: &str, user_endings: usize| {
+            let mut rows = vec![
+                json!({"role":"user","content":"first"}),
+                json!({"role":"assistant","content":text}),
+            ];
+            for _ in 0..user_endings {
+                rows.push(json!({"role":"user","content":"user"}));
+                rows.push(json!({"role":"assistant","content":"assistant"}));
+            }
+            let body = serde_json::to_vec(&json!({"messages":rows})).unwrap();
+            request_shape::from_body(WireFamilyId::OpenAiChat, &body).unwrap()
+        };
+        let input = [Message::new(
+            Role::User,
+            vec![ContentBlock::Text {
+                text: "next turn".into(),
+            }],
+        )];
+        for count in [18, 19, 20, 21] {
+            let old = render("old", count);
+            let edited = render("edited", count);
+            assert_eq!(old.difference(&edited).unwrap().endings_after, count);
+            assert_eq!(old.rides(&edited, 0), count >= 20);
+            assert_eq!(
+                run_start_rides(&old, &edited, &input, async {
+                    Ok(render("edited", count + 1).endings)
+                })
+                .await
+                .unwrap(),
+                count >= 19
+            );
+            assert!(!run_start_rides(&old, &old, &input, async {
+                panic!("unchanged history needs no input render")
+            })
+            .await
+            .unwrap());
         }
     }
 }

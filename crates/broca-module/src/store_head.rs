@@ -263,6 +263,28 @@ pub(crate) async fn build_with_retry<B: SessionBackend>(
         .map(|latest| frozen_manifest(latest, parts))
         .transpose()?
         .flatten();
+    let newest_stamp =
+        if let Some(start) = latest_start.filter(|start| start.declares_mid_run_apply()) {
+            use broca_session_loop::Writer as _;
+            let applies = session
+                .mid_run_applies(&start.run_id, u64::MAX)
+                .await
+                .map_err(|error| {
+                    StoreHeadError::Setup(format!("read the latest plan apply: {error:?}"))
+                })?;
+            if let Some(applied) = applies.last() {
+                broca_session_loop::run::stored_manifest(applied.manifest(), parts)
+                    .map_err(|error| {
+                        StoreHeadError::Setup(format!("read the latest applied plan: {error:?}"))
+                    })?
+                    .rich_ui
+                    .clone()
+            } else {
+                latest_manifest.and_then(|manifest| manifest.rich_ui.clone())
+            }
+        } else {
+            latest_manifest.and_then(|manifest| manifest.rich_ui.clone())
+        };
     let senders = broca_session_loop::plan::sender_manifest(operations, parts)
         .map_err(StoreHeadError::Setup)?
         .as_deref()
@@ -307,7 +329,7 @@ pub(crate) async fn build_with_retry<B: SessionBackend>(
         interrupt_reason,
         selection,
         run_model: latest_model,
-        rich_ui: latest_manifest.and_then(|manifest| manifest.rich_ui.clone()),
+        rich_ui: newest_stamp,
         usage: crate::store_read::session_usage(operations.session_usage.as_ref()),
         title: operations.title.clone(),
         // The session is on the current compaction contract when its latest run froze a

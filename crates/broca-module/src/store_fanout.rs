@@ -87,6 +87,7 @@ impl CursorIdentity {
 pub(crate) enum LiveItem {
     AdmissionChanged,
     Unit(Arc<ControlEvent>),
+    Lifecycle(Arc<cortexkit_role_llm_runner::live::LiveEvent>),
     /// The live projection lost continuity: every subscriber resumes from its last cursor.
     Detach,
     /// Read access ended at this point (see [`StoreFanout::end_read_access`]).
@@ -102,9 +103,35 @@ enum Live {
     /// state it reaches there.
     Seeding {
         generation: u64,
-        waiting: Vec<(u64, Vec<Record>)>,
+        waiting: Vec<Publication>,
     },
     Seeded(Box<LiveProjection>),
+}
+
+enum Publication {
+    Hold(Arc<StepKey>),
+    Batch(u64, Vec<Record>),
+    Release(u64, Option<Option<broca_protocol::RichUiStamp>>),
+}
+
+struct StepKey {
+    ticket: u64,
+    run_id: String,
+    step: u64,
+}
+
+impl StepKey {
+    fn starts_at(&self, record: &Record) -> bool {
+        matches!(record, Record::StepStart(start) if start.run_id == self.run_id && start.step_id == self.step)
+    }
+}
+
+struct Reservation {
+    key: Arc<StepKey>,
+    first: Option<u64>,
+    /// If projection continuity is lost before the hold ends, seed before StepStart and replay
+    /// these batches afterwards, so a new subscriber cannot see that boundary too early.
+    tail: Vec<(u64, Vec<Record>)>,
 }
 
 const SEED_FAILED: &str = "the catch-up seeding the live projection failed";
@@ -116,6 +143,14 @@ struct LiveProjection {
     last: Option<Cursor>,
     step: StepReplay<Arc<ControlEvent>>,
     through: u64,
+    next_hold: Option<Arc<StepKey>>,
+    held_step: Option<HeldStep>,
+}
+
+struct HeldStep {
+    ticket: u64,
+    last_published: Option<Cursor>,
+    units: Vec<Arc<ControlEvent>>,
 }
 
 impl LiveProjection {
@@ -179,6 +214,8 @@ pub(crate) struct Publisher {
     /// The id of the message the current step writes, which its display deltas name.
     display_mid: Arc<Mutex<Option<String>>>,
     identity: CursorIdentity,
+    next_ticket: u64,
+    reservation: Option<Box<Reservation>>,
 }
 
 impl Publisher {
@@ -209,23 +246,70 @@ impl Publisher {
     /// Publishes the batches a barrier just made durable, in seq order.
     fn publish_durable(&mut self) {
         for (first, records) in std::mem::take(&mut self.unsynced) {
-            match &mut self.live {
-                Live::Unseeded => {}
-                Live::Seeding { waiting, .. } => waiting.push((first, records)),
-                Live::Seeded(projection) => {
-                    match publish(
-                        projection,
-                        &self.identity,
-                        &mut self.ring,
-                        first,
-                        &records,
-                        &mut self.live_attaches,
-                    ) {
-                        Ok(()) => {}
-                        Err(error) => self.lose_continuity(&error),
-                    }
+            if let Some(reservation) = self.reservation.as_mut() {
+                let offset = if reservation.first.is_some() {
+                    Some(0)
+                } else {
+                    records
+                        .iter()
+                        .position(|record| reservation.key.starts_at(record))
+                };
+                if let Some(offset) = offset {
+                    let start = first + offset as u64;
+                    reservation.first.get_or_insert(start);
+                    reservation.tail.push((start, records[offset..].to_vec()));
                 }
             }
+            self.publish(Publication::Batch(first, records));
+        }
+    }
+
+    fn publish(&mut self, publication: Publication) {
+        match &mut self.live {
+            Live::Unseeded => {}
+            Live::Seeding { waiting, .. } => waiting.push(publication),
+            Live::Seeded(projection) => {
+                if let Err(error) = publish(
+                    projection,
+                    &self.identity,
+                    &mut self.ring,
+                    publication,
+                    &mut self.live_attaches,
+                ) {
+                    self.lose_continuity(&error);
+                }
+            }
+        }
+    }
+
+    fn hold(&mut self, run_id: String, step: u64) -> Option<u64> {
+        if self.reservation.is_some() {
+            return None;
+        }
+        let ticket = self.next_ticket;
+        self.next_ticket = ticket.wrapping_add(1);
+        let key = Arc::new(StepKey {
+            ticket,
+            run_id,
+            step,
+        });
+        self.reservation = Some(Box::new(Reservation {
+            key: Arc::clone(&key),
+            first: None,
+            tail: Vec::new(),
+        }));
+        self.publish(Publication::Hold(key));
+        Some(ticket)
+    }
+
+    fn release(&mut self, ticket: u64, changed: Option<Option<broca_protocol::RichUiStamp>>) {
+        if self
+            .reservation
+            .as_ref()
+            .is_some_and(|step| step.key.ticket == ticket)
+        {
+            self.reservation = None;
+            self.publish(Publication::Release(ticket, changed));
         }
     }
 
@@ -269,9 +353,18 @@ impl Publisher {
             return None;
         }
         self.seedings += 1;
+        let mut waiting = Vec::new();
+        if let Some(step) = self.reservation.as_ref() {
+            waiting.push(Publication::Hold(Arc::clone(&step.key)));
+            waiting.extend(
+                step.tail
+                    .iter()
+                    .map(|(first, records)| Publication::Batch(*first, records.clone())),
+            );
+        }
         self.live = Live::Seeding {
             generation: self.seedings,
-            waiting: Vec::new(),
+            waiting,
         };
         Some(self.seedings)
     }
@@ -293,13 +386,12 @@ impl Publisher {
             return;
         };
         projection.answer_attaches(&mut self.live_attaches);
-        for (first, records) in waiting {
+        for publication in waiting {
             match publish(
                 &mut projection,
                 &self.identity,
                 &mut self.ring,
-                first,
-                &records,
+                publication,
                 &mut self.live_attaches,
             ) {
                 Ok(()) => {}
@@ -316,7 +408,12 @@ impl Publisher {
     /// for a stream with no unit yet, `None` while nothing is seeded.
     pub(crate) fn head(&self) -> Option<Option<Cursor>> {
         match &self.live {
-            Live::Seeded(projection) => Some(projection.last),
+            Live::Seeded(projection) => Some(
+                projection
+                    .held_step
+                    .as_ref()
+                    .map_or(projection.last, |step| step.last_published),
+            ),
             _ => None,
         }
     }
@@ -328,6 +425,16 @@ impl Publisher {
             .first()
             .map_or(last, |(first, _)| first.saturating_sub(1))
     }
+
+    fn published_end(&self, last: u64) -> u64 {
+        let durable = self.durable_end(last);
+        // A subscriber attaching during a hold must receive the stamp before replay or the
+        // live snapshot can announce the new assistant message.
+        self.reservation
+            .as_ref()
+            .and_then(|step| step.first)
+            .map_or(durable, |first| durable.min(first.saturating_sub(1)))
+    }
 }
 
 /// Projects each durable record once and answers live attaches at their exact barrier.
@@ -335,18 +442,64 @@ fn publish(
     projection: &mut LiveProjection,
     identity: &CursorIdentity,
     ring: &mut LiveRing,
-    first: u64,
-    records: &[Record],
+    publication: Publication,
     attaches: &mut LiveAttaches,
 ) -> Result<(), String> {
+    let (first, records) = match publication {
+        Publication::Hold(step) => {
+            projection.next_hold = Some(step);
+            return Ok(());
+        }
+        Publication::Batch(first, records) => (first, records),
+        Publication::Release(ticket, changed) => {
+            projection.next_hold.take_if(|next| next.ticket == ticket);
+            release_held_step(projection, ring, ticket, changed);
+            projection.answer_attaches(attaches);
+            return Ok(());
+        }
+    };
     for (offset, record) in records.iter().enumerate() {
         let seq = first + offset as u64;
-        for event in projection.project(seq, record, records.get(offset + 1), identity, true)? {
-            ring.send(LiveItem::Unit(event));
+        if let Some(step) = projection.next_hold.take_if(|step| step.starts_at(record)) {
+            projection.held_step.get_or_insert_with(|| HeldStep {
+                ticket: step.ticket,
+                last_published: projection.last,
+                units: Vec::new(),
+            });
         }
-        projection.answer_attaches(attaches);
+        for event in projection.project(seq, record, records.get(offset + 1), identity, true)? {
+            if let Some(held) = projection.held_step.as_mut() {
+                held.units.push(event);
+            } else {
+                ring.send(LiveItem::Unit(event));
+            }
+        }
+        if projection.held_step.is_none() {
+            projection.answer_attaches(attaches);
+        }
     }
     Ok(())
+}
+
+fn release_held_step(
+    projection: &mut LiveProjection,
+    ring: &mut LiveRing,
+    ticket: u64,
+    changed: Option<Option<broca_protocol::RichUiStamp>>,
+) {
+    let Some(held) = projection.held_step.take_if(|step| step.ticket == ticket) else {
+        return;
+    };
+    if let Some(stamp) = changed {
+        if let Ok(event) =
+            serde_json::from_value(serde_json::json!({"type":"rich_ui_changed", "rich_ui":stamp}))
+        {
+            ring.send(LiveItem::Lifecycle(Arc::new(event)));
+        }
+    }
+    for event in held.units {
+        ring.send(LiveItem::Unit(event));
+    }
 }
 
 /// The subscriptions of one store session, held by its actor.
@@ -364,6 +517,22 @@ pub(crate) struct StoreFanout<B> {
 }
 
 impl<B: SessionBackend + Send + Sync + 'static> StoreFanout<B> {
+    pub(crate) fn hold_step_frames(
+        &self,
+        run_id: String,
+        step: u64,
+    ) -> Option<broca_session_loop::writer::StepFrameHold> {
+        let ticket = self.publisher.lock().ok()?.hold(run_id, step)?;
+        let publisher = Arc::clone(&self.publisher);
+        Some(broca_session_loop::writer::StepFrameHold::new(
+            move |changed| {
+                if let Ok(mut publisher) = publisher.lock() {
+                    publisher.release(ticket, changed);
+                }
+            },
+        ))
+    }
+
     /// The subscriptions of `session`, whose appends it observes from now on. A catch-up reads
     /// the session's records over a backend `readers` makes. The live projection starts seeding
     /// at once, in the background (see [`StoreFanout::ensure_seeded`]).
@@ -408,6 +577,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreFanout<B> {
             display: display.clone(),
             display_mid: Arc::clone(&display_mid),
             identity: CursorIdentity::of(session),
+            next_ticket: 1,
+            reservation: None,
         }));
         let hook = Arc::clone(&publisher);
         session.add_append_observer(Box::new(move |appended| {
@@ -436,7 +607,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreFanout<B> {
         };
         let (seeding, head, identity) = {
             let mut publisher = self.publisher.lock().unwrap();
-            let head = publisher.durable_end(session.next_seq().saturating_sub(1));
+            let head = publisher.published_end(session.next_seq().saturating_sub(1));
             (publisher.start_seeding(), head, publisher.identity.clone())
         };
         let Some(generation) = seeding else {
@@ -520,7 +691,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreFanout<B> {
         let (rx, position, identity, head, live_replay) = {
             let mut publisher = self.publisher.lock().unwrap();
             let rx = publisher.ring.subscribe();
-            let head = publisher.durable_end(session.next_seq().saturating_sub(1));
+            let held = publisher
+                .reservation
+                .as_ref()
+                .is_some_and(|step| step.first.is_some());
+            let head = publisher.published_end(session.next_seq().saturating_sub(1));
             let live_replay = if matches!(from, AttachFrom::Live) {
                 let (answer, replay) = oneshot::channel();
                 publisher.live_attaches.push((head, answer));
@@ -529,7 +704,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreFanout<B> {
                     let through = projection.through;
                     let step = projection.step.units().to_vec();
                     let (_, answer) = publisher.live_attaches.pop().unwrap();
-                    let _ = answer.send(if through == head {
+                    let _ = answer.send(if held {
+                        Ok(Vec::new())
+                    } else if through == head {
                         Ok(step)
                     } else {
                         Err(SEED_FAILED.into())
@@ -600,7 +777,19 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreFanout<B> {
         };
         let live = match &publisher.live {
             Live::Unseeded => 0,
-            Live::Seeding { waiting, .. } => waiting.heap_bytes(),
+            Live::Seeding { waiting, .. } => {
+                waiting.capacity() * std::mem::size_of::<Publication>()
+                    + waiting
+                        .iter()
+                        .map(|entry| match entry {
+                            Publication::Batch(_, records) => records.heap_bytes(),
+                            Publication::Hold(key) => key.run_id.capacity(),
+                            Publication::Release(_, changed) => {
+                                serde_json::to_vec(changed).map_or(0, |bytes| bytes.len())
+                            }
+                        })
+                        .sum::<usize>()
+            }
             Live::Seeded(projection) => {
                 std::mem::size_of::<LiveProjection>()
                     + projection.control.held_bytes()
@@ -864,6 +1053,8 @@ fn project_log_with_labels(
     labels: crate::store_awaits::Labels,
 ) -> Result<LiveProjection, String> {
     let mut projection = LiveProjection {
+        next_hold: None,
+        held_step: None,
         control: StoreControl::at_checkpoint(
             &log.checkpoint.conversation,
             &log.checkpoint.operational,
@@ -1206,6 +1397,11 @@ async fn subscriber_stream<R: SessionBackend + Send + Sync + 'static>(
                         if deliver_from_ring(event.0, head, from)
                             && park::deliver_control(sink, &cancel, event, resume).await.is_break()
                         {
+                            return;
+                        }
+                    }
+                    Ok(LiveItem::Lifecycle(event)) => {
+                        if deliver(sink, &cancel, Delivery::Live(event)).await.is_break() {
                             return;
                         }
                     }

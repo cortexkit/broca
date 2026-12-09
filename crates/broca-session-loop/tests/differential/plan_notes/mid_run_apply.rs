@@ -226,3 +226,56 @@ async fn mid_run_apply_is_the_signing_baseline_for_the_next_run() {
         )
         .await;
 }
+
+#[tokio::test]
+async fn rebuild_the_request_shape_from_five_thousand_durable_messages() {
+    use broca_provider::cache_evidence::request_shape;
+    use broca_provider::families::{openai_chat_frozen_config, OpenAiChat};
+    use broca_provider::wire::WireFamily;
+
+    let frozen = openai_chat_frozen_config("k3.1-pro");
+    let model = ModelHandle::new("moonshot", "k3.1-pro");
+    ROUTE.scope((model, frozen.clone()), Box::pin(async {
+        let mut scenario = reader_scenario(vec![attempted(
+            signed("done", false), vec![attempt(1, 200, "complete")],
+        )]);
+        scenario.input = (0..5_000).map(|at| Message::new(Role::User, vec![ContentBlock::Text {
+            text: format!("message {at}: {}", "a".repeat(256)).into(),
+        }])).collect();
+        let mut source = new_source(&scenario, None, scenario.steps.clone()).await;
+        let live_body = OpenAiChat.render(&frozen, &source.outcome.requests[0]);
+        let live_shape = request_shape::from_body(frozen.family_id, &live_body).unwrap();
+        assert_eq!(live_shape.messages.len(), 5_000);
+
+        // The scripted transport lacks a wire digest; use the bytes it would have sent.
+        let mut run_id = String::new();
+        for record in &mut source.records {
+            if let Record::Attempt(attempt) = record {
+                attempt.request_body_sha256 = broca_session_store::codec::Digest(broca_core::request_digest(&live_body));
+                attempt.request_body_len = live_body.len() as u64;
+                run_id.clone_from(&attempt.run_id);
+            }
+        }
+        assert!(!run_id.is_empty());
+        let backend = MemoryBackend::default();
+        let triple = SessionTriple {
+            project_root: "/project".into(), harness: "differential".into(), session: "s1".into(),
+        };
+        let address = SessionAddr("0123456789abcdef".into());
+        let key = DeploymentKey::new(1, &[7; 32]);
+        let mut session = Session::create(&backend, address.clone(), triple.clone(), &key, true).await.unwrap();
+        session.append(&source.records, true).await.unwrap();
+        drop(session);
+
+        let started = std::time::Instant::now();
+        let session = Session::load(&backend, address, &triple, &key).await.unwrap();
+        let all = session.open_log_records().await.unwrap();
+        let parts = MemoryParts { parts: source.parts };
+        let replay = broca_session_loop::recorded_request::rebuild(
+            &session, &all, &parts, &bind(), &run_id, Some(1), broca_session_loop::recorded_request::Through::Request,
+        ).await.unwrap();
+        let restored = request_shape::from_recorded(&replay).unwrap();
+        eprintln!("5,000-message request shape: {} owned bytes; reopen, replay, render and hash {:?}", restored.owned_bytes(), started.elapsed());
+        assert_eq!(restored, live_shape);
+    })).await;
+}

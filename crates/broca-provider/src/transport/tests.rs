@@ -111,10 +111,14 @@ async fn assert_offloaded_render_matches_direct<F>(
     F: WireFamily + 'static,
 {
     let direct = family.render(&frozen, &opts);
+    let family_id = frozen.family_id;
+    let request_shapes = broca_core::request_shape::RequestShapes::default();
     let job = super::RenderJob {
+        drafted: None,
         credential_hosts: Default::default(),
         quota_observer: None,
         cache_session: None,
+        request_shapes: Some(request_shapes.clone()),
         cache_provider: None,
         subscription_auth: false,
         media_renderer: None,
@@ -134,9 +138,77 @@ async fn assert_offloaded_render_matches_direct<F>(
         .expect("render job succeeds");
     assert_eq!(
         offloaded.request.body,
-        Bytes::from(direct),
+        Bytes::copy_from_slice(&direct),
         "offloaded render changed request bytes"
     );
+    assert_eq!(
+        request_shapes
+            .get(&offloaded.request_digest.sha256)
+            .as_deref(),
+        Some(&crate::cache_evidence::request_shape::from_body(family_id, &direct).unwrap()),
+    );
+}
+
+#[test]
+fn measure_ordinary_request_capture_cost() {
+    use crate::families::{openai_chat_frozen_config, OpenAiChat};
+    use broca_core::request_shape::RequestShapes;
+
+    let rows = (0..5_000)
+        .map(|at| {
+            Message::new(
+                Role::User,
+                vec![ContentBlock::Text {
+                    text: format!("message {at}: {}", "a".repeat(256)).into(),
+                }],
+            )
+        })
+        .collect();
+    let opts = Arc::new(CallOptions::new(rows));
+    let frozen = Arc::new(openai_chat_frozen_config("gpt-4.1"));
+    let render = |request_shapes| {
+        super::RenderJob {
+            drafted: None,
+            credential_hosts: Default::default(),
+            quota_observer: None,
+            cache_session: None,
+            request_shapes,
+            cache_provider: None,
+            subscription_auth: false,
+            media_renderer: None,
+            media_render_tags: false,
+            auth_revision: 0,
+            family: Arc::new(OpenAiChat),
+            frozen: Arc::clone(&frozen),
+            auth: Arc::new(AuthHandle::None),
+            opts: Arc::clone(&opts),
+            step_id: StepId(1),
+            kept: None,
+            prepared: None,
+        }
+        .render()
+        .unwrap()
+    };
+    let expected = render(None).request.body;
+    let mut before = Vec::new();
+    let mut after = Vec::new();
+    for pass in 0..14 {
+        let capture = pass % 2 == 0;
+        let shapes = RequestShapes::default();
+        let started = std::time::Instant::now();
+        let actual = render(capture.then(|| shapes.clone()));
+        let elapsed = started.elapsed();
+        assert_eq!(actual.request.body, expected);
+        assert_eq!(shapes.get(&actual.request_digest.sha256).is_some(), capture);
+        if capture {
+            before.push(elapsed);
+        } else {
+            after.push(elapsed);
+        }
+    }
+    before.sort_unstable();
+    after.sort_unstable();
+    eprintln!("5,000-message pre-send render median: ordinary capture before {:?}, after {:?}; body {} bytes", before[3], after[3], expected.len());
 }
 
 fn comprehensive_render_options() -> CallOptions {
@@ -266,9 +338,11 @@ async fn render_job_builds_tool_name_map_once() {
     macro_rules! check_family {
         ($family:expr, $id:expr) => {{
             let job = super::RenderJob {
+                drafted: None,
                 credential_hosts: Default::default(),
                 quota_observer: None,
                 cache_session: None,
+                request_shapes: None,
                 cache_provider: None,
                 subscription_auth: false,
                 media_renderer: None,
@@ -949,9 +1023,11 @@ fn legacy_render_keeps_billing_only_metadata_absent() {
     let mut frozen = crate::families::anthropic_frozen_config("m");
     frozen.speed = Some("fast".into());
     let rendered = super::RenderJob {
+        drafted: None,
         credential_hosts: Default::default(),
         quota_observer: None,
         cache_session: None,
+        request_shapes: None,
         cache_provider: None,
         subscription_auth: false,
         media_renderer: None,

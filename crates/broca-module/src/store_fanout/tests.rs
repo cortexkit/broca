@@ -72,6 +72,191 @@ fn seqs(deliveries: &[Delivery]) -> Vec<u64> {
         .collect()
 }
 
+#[tokio::test]
+async fn mid_run_apply_announces_the_stamp_before_releasing_step_cursors() {
+    let mut session = session().await;
+    let fanout = fanout(&mut session);
+    broca_test_support::wait_until("the subscription projector is seeded", || {
+        let seeded = fanout.head().is_some();
+        async move { seeded.then_some(()).ok_or_else(|| "not seeded".into()) }
+    })
+    .await;
+    let hold = fanout.hold_step_frames("run".into(), 2).unwrap();
+    let mut receiver = {
+        let mut publisher = fanout.publisher.lock().unwrap();
+        let Live::Seeded(projection) = &mut publisher.live else {
+            panic!("expected a seeded projector")
+        };
+        let LiveItem::Unit(first) = unit(8) else {
+            unreachable!()
+        };
+        let LiveItem::Unit(second) = unit(9) else {
+            unreachable!()
+        };
+        let ticket = projection.next_hold.take().unwrap().ticket;
+        projection.held_step = Some(HeldStep {
+            ticket,
+            last_published: Some(Cursor::new(7, 0)),
+            units: vec![first, second],
+        });
+        publisher.ring.subscribe()
+    };
+    hold.release(Some(None));
+    let LiveItem::Lifecycle(event) = receiver.try_recv().unwrap() else {
+        panic!("step cursor preceded the stamp")
+    };
+    assert_eq!(
+        serde_json::to_value(event.as_ref()).unwrap(),
+        serde_json::json!({"type":"rich_ui_changed","rich_ui":null})
+    );
+    for seq in [8, 9] {
+        let LiveItem::Unit(event) = receiver.try_recv().unwrap() else {
+            panic!("the step cursor was not released")
+        };
+        assert_eq!(event.0, Cursor::new(seq, 0));
+    }
+}
+
+async fn before_step_two() -> (Vec<Record>, Record) {
+    let mut source = session().await;
+    let shape = broca_session_store::synthetic::Shape {
+        runs: 1,
+        ..broca_session_store::synthetic::Shape::production(12)
+    };
+    broca_session_store::synthetic::write(&mut source, &shape)
+        .await
+        .unwrap();
+    let records: Vec<_> = source
+        .open_log_records()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(_, record)| record)
+        .collect();
+    let at = records
+        .iter()
+        .position(|record| matches!(record, Record::StepStart(start) if start.step_id == 2))
+        .unwrap();
+    (records[..at].to_vec(), records[at].clone())
+}
+
+#[tokio::test]
+async fn a_fork_or_program_with_a_pending_refresh_does_not_hold_frames() {
+    use broca_session_store::fold::operations::{PendingChange, Plan};
+    let (before, _) = before_step_two().await;
+    let mut target = session().await;
+    target.append(&before, true).await.unwrap();
+    for kind in ["fork", "code_mode"] {
+        let mut operations = target.operations.clone();
+        let start = operations.run.as_mut().unwrap().start.as_mut().unwrap();
+        start.origin = Some(serde_json::json!({"kind":kind}));
+        start.run_choices = Some(serde_json::json!({"config":{"mid_run_apply":true}}));
+        operations.plan = Some(Plan {
+            pending: Some(PendingChange {
+                generation: 1,
+                policy: broca_core::plan_notes::NOTES_UNTIL_REBUILD.into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert!(
+            !broca_session_loop::run::tests_mid_run_refresh(&operations, 2),
+            "{kind} held its next step's frames"
+        );
+    }
+}
+
+#[tokio::test]
+async fn attaching_during_seeding_gets_the_stamp_before_the_queued_step() {
+    let (before, step) = before_step_two().await;
+    let mut target = session().await;
+    target.append(&before, true).await.unwrap();
+    let readers = *target.backend();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let mut fanout = StoreFanout::held(
+        &mut target,
+        Arc::new(move || readers),
+        Arc::clone(&gate),
+        Default::default(),
+    );
+    // Let the attach take its barrier while the seed is still blocked.
+    let (sink, mut subscriber) = mpsc::channel(64);
+    fanout.attach(&target, AttachFrom::Live, sink);
+    let Record::StepStart(start) = &step else {
+        unreachable!()
+    };
+    let hold = fanout
+        .hold_step_frames(start.run_id.clone(), start.step_id)
+        .unwrap();
+    target.append(&[step], true).await.unwrap();
+    hold.release(Some(None));
+    gate.notify_one();
+    tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, async {
+        let mut announced = false;
+        while let Some(delivery) = subscriber.recv().await {
+            match delivery {
+                Delivery::Live(event) if serde_json::to_value(event.as_ref()).unwrap()["type"] == "rich_ui_changed" => announced = true,
+                Delivery::Control(event) if matches!(event.1, ControlUnit::StepStarted { step_id } if step_id.0 == 2) => {
+                    assert!(announced, "the queued StepStart overtook the stamp change");
+                    return;
+                }
+                _ => {}
+            }
+        }
+        panic!("the seeded subscriber ended before step two");
+    }).await.expect("the seeded subscriber reaches the queued step");
+}
+
+#[tokio::test]
+async fn abandoned_step_preparations_release_the_seeded_subscribers_frames() {
+    let (before, step) = before_step_two().await;
+    let Record::StepStart(start) = &step else {
+        unreachable!()
+    };
+    for failure in [
+        "compaction unavailable",
+        "overflow ride unanswered",
+        "context ceiling",
+        "signed floor read failed",
+        "injected error",
+    ] {
+        let mut target = session().await;
+        target.append(&before, true).await.unwrap();
+        let fanout = fanout(&mut target);
+        broca_test_support::wait_until("the subscription projector is seeded", || {
+            let seeded = fanout.head().is_some();
+            async move { seeded.then_some(()).ok_or_else(|| "not seeded".into()) }
+        })
+        .await;
+        let mut ring = fanout.publisher.lock().unwrap().ring.subscribe();
+        let early_return = async {
+            let _hold = fanout
+                .hold_step_frames(start.run_id.clone(), start.step_id)
+                .unwrap();
+            target
+                .append(std::slice::from_ref(&step), true)
+                .await
+                .unwrap();
+            assert!(matches!(
+                ring.try_recv(),
+                Err(broadcast::error::TryRecvError::Empty)
+            ));
+            if failure == "injected error" {
+                Err(failure)?;
+            }
+            Err::<(), _>(failure)
+        };
+        assert_eq!(early_return.await, Err(failure));
+        let LiveItem::Unit(event) = ring
+            .try_recv()
+            .expect("ending preparation released StepStart")
+        else {
+            panic!("the abandoned step announced a new stamp")
+        };
+        assert!(matches!(event.1, ControlUnit::StepStarted { step_id } if step_id.0 == 2));
+    }
+}
+
 /// A unit published live after a subscriber attached, but recorded at or before its barrier,
 /// came with its catch-up: it isn't delivered again. One recorded after the barrier is.
 #[tokio::test]

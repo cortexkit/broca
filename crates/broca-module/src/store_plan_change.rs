@@ -417,6 +417,14 @@ pub(crate) fn baseline<B: SessionBackend>(
                 absent_items: effective.absent_items.clone(),
             });
     baseline.rungs = Some(crate::serve::supported_rungs());
+    let mid_run_apply = first.declares_mid_run_apply()
+        || session
+            .operations
+            .run
+            .as_ref()
+            .and_then(|run| run.start.as_ref())
+            .is_some_and(broca_session_store::record::RunStart::declares_mid_run_apply);
+    crate::plan_notes::declare_baseline(&mut baseline, mid_run_apply);
     Ok(Some(BaselineFacts {
         first_run,
         first_config,

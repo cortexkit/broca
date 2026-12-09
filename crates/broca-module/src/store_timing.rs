@@ -173,6 +173,8 @@ pub(crate) fn run_request_kind(request: &broca_session_loop::shared::Request) ->
         OpenRunTail { .. } => "RunRequest::OpenRunTail",
         AcceptedSend { .. } => "RunRequest::AcceptedSend",
         CachePredecessor { .. } => "RunRequest::CachePredecessor",
+        RidingRefresh { .. } => "RunRequest::RidingRefresh",
+        HoldStepFrames { .. } => "RunRequest::HoldStepFrames",
         RunStart { .. } => "RunRequest::RunStart",
         MidRunApplies { .. } => "RunRequest::MidRunApplies",
         ToolIntent { .. } => "RunRequest::ToolIntent",

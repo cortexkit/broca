@@ -1,5 +1,26 @@
 use super::*;
 
+use broca_core::request_shape::RequestShapes;
+use broca_session_store::fold::operations::Operations;
+
+fn capture_for_step<'a>(
+    operations: &Operations,
+    shapes: Option<&'a RequestShapes>,
+) -> Option<&'a RequestShapes> {
+    let shapes = shapes?;
+    if operations
+        .plan
+        .as_ref()
+        .and_then(|plan| plan.pending.as_ref())
+        .is_some_and(|pending| pending.policy == broca_core::plan_notes::NOTES_UNTIL_REBUILD)
+    {
+        Some(shapes)
+    } else {
+        shapes.clear();
+        None
+    }
+}
+
 /// Runs one model call and assembles its answer. Display events go straight to the listener.
 /// Asks the provider for one step. Each HTTP attempt's evidence is appended as the attempt ends,
 /// without a barrier; billing and cache evidence read it. The outer error is the session store's;
@@ -60,6 +81,10 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
             _ = seams.cancel.cancelled() => return Ok(Err(StepFailure::Cancelled)),
         }
     }
+    seams.provider.set_request_shapes(capture_for_step(
+        writer.operations(),
+        writer.request_shapes(),
+    ));
     let runtime = StepRuntime {
         cancel: seams.cancel.clone(),
         deadline: None,
@@ -309,5 +334,16 @@ pub(super) fn incomplete_stream() -> ProviderError {
         affordable_max_tokens: None,
         account_continue: None,
         media_failure: None,
+    }
+}
+
+#[cfg(test)]
+mod capture_tests {
+    use super::*;
+
+    #[test]
+    fn an_ordinary_step_does_not_capture_request_shape() {
+        let shapes = RequestShapes::default();
+        assert!(capture_for_step(&Operations::default(), Some(&shapes)).is_none());
     }
 }

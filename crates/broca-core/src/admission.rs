@@ -586,6 +586,8 @@ pub struct FirstEpisodeV1 {
     /// The first episode's plan facts, derived in memory from its stored start.
     #[serde(skip)]
     pub plan: Option<Arc<FrozenPlan>>,
+    #[serde(skip)]
+    pub mid_run_apply: bool,
 }
 
 impl FirstEpisodeV1 {
@@ -601,6 +603,7 @@ impl FirstEpisodeV1 {
                 .map(|tool| tool.name.clone())
                 .collect(),
             plan: manifest.map(|manifest| Arc::new(manifest.frozen_plan())),
+            mid_run_apply: false,
         }
     }
 }

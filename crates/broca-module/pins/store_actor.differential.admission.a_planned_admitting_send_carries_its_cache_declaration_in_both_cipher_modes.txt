@@ -45,6 +45,7 @@ Some(
                 ),
             },
         ),
+        session_capabilities: {},
     },
 )
 == baseline of r2
@@ -96,6 +97,7 @@ Some(
                 ),
             },
         ),
+        session_capabilities: {},
     },
 )
 == baseline of r2

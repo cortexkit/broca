@@ -1,7 +1,11 @@
 //! Reader prerequisites belong to publications, not to content-addressed blobs.
 
 use super::*;
-use broca_records::floor::TOOL_ROUTES_FEATURE;
+use broca_records::floor::{RECORD_FIELDS_FEATURE_V5, TOOL_ROUTES_FEATURE};
+
+pub(super) fn record_has_mid_run_apply(record: &Record) -> bool {
+    matches!(record, Record::RefreshApplied(applied) if applied.at_step.is_some())
+}
 
 pub(super) fn record_has_routes(record: &Record) -> bool {
     let parts = match record {
@@ -60,32 +64,26 @@ pub(super) fn state_has_routes(state: &Operations) -> bool {
     })
 }
 
-fn mark_routed(head: &mut Head) {
-    if !head
-        .features
-        .iter()
-        .any(|feature| feature == TOOL_ROUTES_FEATURE)
-    {
-        head.features.push(TOOL_ROUTES_FEATURE.to_owned());
+fn mark_required(head: &mut Head, required: &str) {
+    if !head.features.iter().any(|feature| feature == required) {
+        head.features.push(required.to_owned());
         head.features.sort_unstable();
     }
 }
 
 impl<B: SessionBackend> Session<B> {
-    pub(super) async fn require_routed_plan(&mut self) -> Result<(), SessionError> {
-        self.backend.require_features(&[TOOL_ROUTES_FEATURE])?;
-        if self
-            .head
-            .features
-            .iter()
-            .any(|feature| feature == TOOL_ROUTES_FEATURE)
-        {
+    pub(super) async fn require_record_feature(
+        &mut self,
+        required: &str,
+    ) -> Result<(), SessionError> {
+        self.backend.require_features(&[required])?;
+        if self.head.features.iter().any(|feature| feature == required) {
             return Ok(());
         }
         // The same feature travels in the authenticated head of an agent-data export. Publish
-        // it before the first routed record, leaving the current log and its offsets unchanged.
+        // it before the first record that needs it, keeping the current log and its offsets.
         let mut head = self.head.clone();
-        mark_routed(&mut head);
+        mark_required(&mut head, required);
         self.version = self
             .backend
             .write_head(
@@ -108,7 +106,15 @@ impl<B: SessionBackend> Session<B> {
                 .any(|feature| feature == TOOL_ROUTES_FEATURE)
         {
             self.backend.require_features(&[TOOL_ROUTES_FEATURE])?;
-            mark_routed(&mut self.head);
+            mark_required(&mut self.head, TOOL_ROUTES_FEATURE);
+        }
+        if self
+            .head
+            .features
+            .iter()
+            .any(|feature| feature == RECORD_FIELDS_FEATURE_V5)
+        {
+            self.backend.require_features(&[RECORD_FIELDS_FEATURE_V5])?;
         }
         Ok(())
     }

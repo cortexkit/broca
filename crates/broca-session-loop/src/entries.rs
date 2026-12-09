@@ -519,6 +519,33 @@ impl<W: Writer> Writer for Placed<'_, W> {
         self.inner.attempt_requests()
     }
 
+    fn request_shapes(&self) -> Option<&broca_core::request_shape::RequestShapes> {
+        self.inner.request_shapes()
+    }
+
+    fn admit_mid_run_apply(&self) -> bool {
+        self.inner.admit_mid_run_apply()
+    }
+
+    fn set_step_rich_ui(&mut self, stamp: Option<&broca_protocol::RichUiStamp>) {
+        self.rich_ui = stamp.and_then(rich_ui);
+    }
+
+    async fn hold_step_frames(
+        &self,
+        run_id: &str,
+        step: u64,
+    ) -> Result<Option<crate::writer::StepFrameHold>, SessionError> {
+        self.inner.hold_step_frames(run_id, step).await
+    }
+
+    async fn riding_refresh(
+        &self,
+        candidate: crate::writer::RidingCandidate,
+    ) -> Result<Option<Record>, SessionError> {
+        self.inner.riding_refresh(candidate).await
+    }
+
     async fn open_log_records(&self) -> Result<Vec<(u64, Record)>, SessionError> {
         self.inner.open_log_records().await
     }

@@ -116,6 +116,15 @@ pub enum Request {
             Result<Option<broca_core::provider::CachePredecessor>, String>,
         >,
     },
+    RidingRefresh {
+        candidate: crate::writer::RidingCandidate,
+        reply: Reply<Option<Record>>,
+    },
+    HoldStepFrames {
+        run_id: String,
+        step: u64,
+        reply: Reply<Option<crate::writer::StepFrameHold>>,
+    },
     RunStart {
         run_id: String,
         reply: Reply<Option<RunStart>>,
@@ -180,6 +189,8 @@ pub enum Request {
 pub struct ActorWriter {
     message_ids: Option<crate::entries::MessageIds>,
     attempt_requests: Option<AttemptRequests>,
+    request_shapes: Option<broca_core::request_shape::RequestShapes>,
+    admit_mid_run_apply: bool,
     requests: mpsc::Sender<Request>,
     conversation: Conversation,
     operations: Operations,
@@ -245,6 +256,16 @@ impl ActorWriter {
         self
     }
 
+    pub fn with_request_shapes(mut self, shapes: broca_core::request_shape::RequestShapes) -> Self {
+        self.request_shapes = Some(shapes);
+        self
+    }
+
+    pub fn with_mid_run_apply(mut self, admit: bool) -> Self {
+        self.admit_mid_run_apply = admit;
+        self
+    }
+
     /// A writer for a run, starting from the session's folds as they stand, and the actor's end
     /// of it. `media` is where a tool result's media is captured while its call runs; the actor
     /// stores those bytes when it appends the result's record.
@@ -255,6 +276,8 @@ impl ActorWriter {
             Self {
                 message_ids: None,
                 attempt_requests: None,
+                request_shapes: None,
+                admit_mid_run_apply: false,
                 requests: sender,
                 conversation: session.conversation().clone(),
                 operations: session.operations().clone(),
@@ -518,6 +541,35 @@ impl Writer for ActorWriter {
         self.attempt_requests.as_ref()
     }
 
+    fn request_shapes(&self) -> Option<&broca_core::request_shape::RequestShapes> {
+        self.request_shapes.as_ref()
+    }
+
+    fn admit_mid_run_apply(&self) -> bool {
+        self.admit_mid_run_apply
+    }
+
+    async fn riding_refresh(
+        &self,
+        candidate: crate::writer::RidingCandidate,
+    ) -> Result<Option<Record>, SessionError> {
+        self.ask(|reply| Request::RidingRefresh { candidate, reply })
+            .await
+    }
+
+    async fn hold_step_frames(
+        &self,
+        run_id: &str,
+        step: u64,
+    ) -> Result<Option<crate::writer::StepFrameHold>, SessionError> {
+        self.ask(|reply| Request::HoldStepFrames {
+            run_id: run_id.to_owned(),
+            step,
+            reply,
+        })
+        .await
+    }
+
     async fn open_log_records(&self) -> Result<Vec<(u64, Record)>, SessionError> {
         self.ask(|reply| Request::OpenLogRecords { reply }).await
     }
@@ -775,6 +827,12 @@ impl RunLink {
                 let _ = reply.send(Err(
                     "the session owner does not rebuild recorded requests".into()
                 ));
+            }
+            Request::RidingRefresh { reply, .. } => {
+                let _ = reply.send(Ok(None));
+            }
+            Request::HoldStepFrames { reply, .. } => {
+                let _ = reply.send(Ok(None));
             }
             Request::WindowMessageWhole { ordinal, reply } => {
                 let _ = reply.send(session.window_message_whole(ordinal).await);

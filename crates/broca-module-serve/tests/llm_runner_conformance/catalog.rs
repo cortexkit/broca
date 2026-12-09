@@ -41,6 +41,15 @@ pub(super) fn catalog(request: &Value) -> Value {
             "preflight_digest":"conformance", "composition_digest":digest,
             "tool_names":if tool_free { json!([]) } else { json!([SCRIPTED_TOOL]) },
         });
+        if item["params"]["mid_run_session"].is_string() {
+            let digest = if item["params"]["replacement"] == true {
+                "b"
+            } else {
+                "a"
+            };
+            answer["system_text"]["rich_ui"] =
+                json!({"dialect":"1.0", "catalog_digest":digest.repeat(64)});
+        }
     }
     answer
 }

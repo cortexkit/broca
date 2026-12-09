@@ -140,6 +140,18 @@ pub trait Provider: Send + Sync {
     /// Exclusively acquire any in-memory connection retained for this full session bind.
     fn bind_run_transport(&self, _session: &broca_protocol::BindIdentity) {}
 
+    /// The session's runtime-only slot for the latest canonical provider request shape.
+    fn set_request_shapes(&self, _shapes: Option<&crate::request_shape::RequestShapes>) {}
+
+    /// Render without applying the pending plan refresh. The transport can send that body
+    /// unchanged if the refresh stays pending.
+    async fn draft_request_shape(
+        &self,
+        _opts: &Arc<CallOptions>,
+    ) -> Option<crate::request_shape::DraftedShape> {
+        None
+    }
+
     /// Install a read of the last recorded request, used only when a cache diagnostic
     /// comparison after a restart needs its predecessor. Installing it performs no history reads.
     fn set_cache_predecessor_loader(&self, _loader: Arc<dyn CachePredecessorLoader>) {}
@@ -514,6 +526,17 @@ impl Provider for Box<dyn Provider> {
 
     fn bind_run_transport(&self, session: &broca_protocol::BindIdentity) {
         (**self).bind_run_transport(session);
+    }
+
+    fn set_request_shapes(&self, shapes: Option<&crate::request_shape::RequestShapes>) {
+        (**self).set_request_shapes(shapes);
+    }
+
+    async fn draft_request_shape(
+        &self,
+        opts: &Arc<CallOptions>,
+    ) -> Option<crate::request_shape::DraftedShape> {
+        (**self).draft_request_shape(opts).await
     }
 
     fn set_cache_predecessor_loader(&self, loader: Arc<dyn CachePredecessorLoader>) {

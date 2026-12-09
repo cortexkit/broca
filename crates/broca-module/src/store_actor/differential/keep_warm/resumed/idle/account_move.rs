@@ -131,6 +131,14 @@ async fn recorded_request_uses_config_at_its_attempt(cipher: Cipher) {
             serde_json::to_value(frozen(account)).unwrap()
         );
         assert_eq!(render(&rebuilt), bodies[index]);
+        let captured = broca_provider::cache_evidence::request_shape::from_body(
+            broca_provider::spec::WireFamilyId::AnthropicMessages,
+            &bodies[index],
+        )
+        .unwrap();
+        let rebuilt_shape =
+            broca_provider::cache_evidence::request_shape::from_recorded(&rebuilt).unwrap();
+        assert_eq!(rebuilt_shape, captured);
         assert_eq!(
             rebuilt.request_body_sha256,
             broca_core::render::request_digest_hex(&bodies[index])

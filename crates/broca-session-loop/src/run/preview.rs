@@ -36,7 +36,7 @@ pub async fn next_note_anchors_for<W: Writer>(
         step,
         true,
         true,
-        Some(route),
+        RoutePreview::Note(route),
     ))
     .await?;
     let mut frozen: broca_provider::wire::FrozenRenderConfig =
@@ -67,7 +67,8 @@ pub async fn offline_next_media_request<W: Writer>(
     bind: &broca_protocol::BindIdentity,
     step: u64,
 ) -> Result<CallOptions, LoopError> {
-    let (opts, admission) = base_request(writer, parts, bind, step, true, true, None).await?;
+    let (opts, admission) =
+        base_request(writer, parts, bind, step, true, true, RoutePreview::Frozen).await?;
     let opts = project_step(writer, &admission, step, opts)?;
     let route = broca_core::provider_errors::recorded_render_route(
         &admission.render_config,
@@ -81,15 +82,74 @@ pub async fn offline_next_media_request<W: Writer>(
     Ok(opts)
 }
 
-pub(super) async fn offline_request_for<W: Writer>(
+/// Render the history a new run would take from the prospective view, using the previous run's
+/// frozen model, system and tools. The new input has not been placed in the transcript yet.
+pub async fn next_history_request<W: Writer>(
+    writer: &W,
+    parts: &dyn Parts,
+    bind: &BindIdentity,
+    target: Option<&ModelHandle>,
+    previous: Option<&broca_core::RecordedRequest>,
+) -> Result<(CallOptions, Arc<Value>, bool), LoopError> {
+    let step = writer
+        .operations()
+        .run
+        .as_ref()
+        .map_or(1, |run| run.completed_steps + 1);
+    let (opts, admission) = base_request(
+        writer,
+        parts,
+        bind,
+        step,
+        true,
+        true,
+        previous.map_or(RoutePreview::Frozen, RoutePreview::History),
+    )
+    .await?;
+    let opts = plan_notes::project_for(writer, &admission, opts, target)?;
+    let render_tags = frozen_render_tags(&admission);
+    Ok((opts, admission.render_config, render_tags))
+}
+
+/// A request rebuilt from the stored session without a provider or tool plane. A run whose
+/// plan names a compaction provider renders from the view recorded as applied for the step.
+pub async fn offline_request<W: Writer>(
+    writer: &W,
+    parts: &dyn Parts,
+    bind: &BindIdentity,
+    step_id: u64,
+) -> Result<CallOptions, LoopError> {
+    offline_request_for(writer, parts, bind, step_id, false).await
+}
+
+/// [`offline_request`] for a media renderer, which tags each message holding media only after
+/// preparing its attachments.
+pub async fn offline_media_request<W: Writer>(
+    writer: &W,
+    parts: &dyn Parts,
+    bind: &BindIdentity,
+    step_id: u64,
+) -> Result<CallOptions, LoopError> {
+    offline_request_for(writer, parts, bind, step_id, true).await
+}
+
+async fn offline_request_for<W: Writer>(
     writer: &W,
     parts: &dyn Parts,
     bind: &broca_protocol::BindIdentity,
     step_id: u64,
     defer_media_tags: bool,
 ) -> Result<CallOptions, LoopError> {
-    let (opts, admission) =
-        base_request(writer, parts, bind, step_id, defer_media_tags, false, None).await?;
+    let (opts, admission) = base_request(
+        writer,
+        parts,
+        bind,
+        step_id,
+        defer_media_tags,
+        false,
+        RoutePreview::Frozen,
+    )
+    .await?;
     let opts = project_step(writer, &admission, step_id, opts)?;
     let route = broca_core::provider_errors::recorded_render_route(
         &admission.render_config,
@@ -135,6 +195,13 @@ fn project_step<W: Writer>(
     Ok(source)
 }
 
+#[derive(Clone, Copy)]
+enum RoutePreview<'a> {
+    Frozen,
+    Note(Option<(&'a ModelHandle, &'a Value)>),
+    History(&'a broca_core::RecordedRequest),
+}
+
 async fn base_request<W: Writer>(
     writer: &W,
     parts: &dyn Parts,
@@ -142,7 +209,7 @@ async fn base_request<W: Writer>(
     step_id: u64,
     defer_media_tags: bool,
     prospective_view: bool,
-    prospective_run: Option<Option<(&ModelHandle, &Value)>>,
+    route: RoutePreview<'_>,
 ) -> Result<(CallOptions, Admission), LoopError> {
     refuse_first_protocol_compaction(writer)?;
     let run = writer
@@ -150,11 +217,35 @@ async fn base_request<W: Writer>(
         .run
         .as_ref()
         .ok_or(LoopError::Unsupported("a session with no run"))?;
-    let mut admission = frozen_admission(run, parts)?;
-    mid_run::read(writer, parts, &run.run_id, step_id)
+    let mut admission = if let RoutePreview::History(previous) = route {
+        let run_id = &previous.run_id.0;
+        let step = previous.step_id.0;
+        let start = writer
+            .run_start(run_id)
+            .await?
+            .ok_or(LoopError::Unsupported(
+                "the previously sent run has no start",
+            ))?;
+        let mut admission = admission_of_start(&start, parts)?;
+        mid_run::read_for_contract(
+            writer,
+            parts,
+            run_id,
+            step,
+            start.compaction_plan_version.is_some(),
+        )
         .await?
-        .overlay(&mut admission, step_id);
-    if let Some(Some((model, config))) = prospective_run {
+        .overlay(&mut admission, step);
+        admission.render_config = Arc::new(previous.config.frozen_render_config.clone());
+        admission
+    } else {
+        let mut admission = frozen_admission(run, parts)?;
+        mid_run::read(writer, parts, &run.run_id, step_id)
+            .await?
+            .overlay(&mut admission, step_id);
+        admission
+    };
+    if let RoutePreview::Note(Some((model, config))) = route {
         admission.model = model.clone();
         admission.render_config = Arc::new(config.clone());
     }
@@ -167,19 +258,20 @@ async fn base_request<W: Writer>(
             .is_some(),
         _ => false,
     };
-    if prospective_run.is_some() && admission.render_config["family_id"] == "anthropic_messages" {
+    let note_preview = matches!(route, RoutePreview::Note(_));
+    if note_preview && admission.render_config["family_id"] == "anthropic_messages" {
         let config = Arc::make_mut(&mut admission.render_config);
         config["renderer_version"] = broca_provider::families::ANTHROPIC_RENDERER_VERSION.into();
-        if prospective_run == Some(None) && config["reasoning"]["mode"] == "anthropic_interleaved" {
+        if matches!(route, RoutePreview::Note(None))
+            && config["reasoning"]["mode"] == "anthropic_interleaved"
+        {
             config["reasoning"]["echo_scope"] =
                 broca_core::provider_errors::ANTHROPIC_ECHO_SCOPE.into();
         }
     }
     // A prospective run that will cut reasoning previews its cut; any other request renders
     // with the history the current run renders with.
-    let episodes = if prospective_run.is_some()
-        && signed_floor::drops_reasoning(&admission.render_config)
-    {
+    let episodes = if note_preview && signed_floor::drops_reasoning(&admission.render_config) {
         let mut history = RenderHistory::from(render_episodes(writer, parts)?);
         history.signed_floor =
             signed_floor::preview_floor(writer, parts, &admission.model, &admission.render_config)
@@ -222,10 +314,14 @@ async fn base_request<W: Writer>(
     )?;
     drop(whole);
     if crate::responses_reasoning::ResponsesReasoningRemovals::applies(&admission.render_config) {
+        let removals_step = match route {
+            RoutePreview::History(previous) => previous.step_id.0 + 1,
+            _ => step_id,
+        };
         writer
             .responses_reasoning_removals(&admission.run_id, None)
             .await?
-            .apply(&mut opts, step_id);
+            .apply(&mut opts, removals_step);
     }
     crate::budget::finalize_tool_choice(writer.operations(), &mut opts);
     if !compacted {

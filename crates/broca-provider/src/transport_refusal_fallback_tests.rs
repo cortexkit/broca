@@ -124,6 +124,20 @@ fn body(bytes: &[u8]) -> Value {
     serde_json::from_slice(bytes).expect("rendered body is JSON")
 }
 
+#[tokio::test]
+async fn drafting_names_the_selected_fallback_even_without_a_target_in_the_options() {
+    let (source, _) = source_with_fallback(None);
+    let provider = LiveProvider::new(AnthropicMessages, source, AuthHandle::None);
+    let opts = Arc::new(options());
+    assert!(opts.target_model.is_none());
+    provider.set_step_route(StepRoute::Fallback);
+    let draft = provider.draft_request_shape(&opts).await.unwrap();
+    assert_eq!(
+        draft.routed_model,
+        Some(ModelHandle::new("anthropic", FALLBACK))
+    );
+}
+
 #[test]
 fn the_fallback_route_renders_the_fallback_models_request_and_nothing_else_moves() {
     let (source, fallback) = source_with_fallback(None);

@@ -5,7 +5,11 @@ use cortexkit_role_llm_runner_conformance::{ModelRequestObservation, PlanNotesFi
 
 const PRESET: &str = "plan-notes";
 pub(super) const MODEL_PREFIX: &str = "conformance-plan-notes-";
-const CASE_MODELS: [(&str, &str); 7] = [
+const CASE_MODELS: [(&str, &str); 8] = [
+    (
+        "plan_mid_run_apply_restart",
+        "conformance-plan-notes-mid-run",
+    ),
     (
         "plan_notes_pending_until_reconcile",
         "conformance-plan-notes-reconcile",

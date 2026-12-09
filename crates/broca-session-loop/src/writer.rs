@@ -7,6 +7,9 @@
 
 use std::sync::{Arc, Mutex};
 
+mod step_frame_hold;
+pub use step_frame_hold::StepFrameHold;
+
 use broca_core::cache_warm::SentRequestFacts;
 use broca_session_store::backend::SessionBackend;
 use broca_session_store::fold::conversation::Conversation;
@@ -19,6 +22,14 @@ use broca_session_store::session::{MediaError, NewInputMedia, Session, SessionEr
 /// facts during the append, without writing them to the session log.
 #[derive(Clone, Default)]
 pub struct AttemptRequests(Arc<Mutex<Option<PendingRequest>>>);
+
+/// A request ready to send under the current plan, before any pending refresh is applied.
+pub struct RidingCandidate {
+    pub run_id: String,
+    pub step: u64,
+    pub model: broca_protocol::ModelHandle,
+    pub shape: Arc<broca_core::request_shape::RequestShape>,
+}
 
 struct PendingRequest {
     attempt_id: String,
@@ -132,6 +143,31 @@ pub trait Writer {
     /// Optional live-event handoff for a sent model attempt's request facts.
     fn attempt_requests(&self) -> Option<&AttemptRequests> {
         None
+    }
+
+    fn request_shapes(&self) -> Option<&broca_core::request_shape::RequestShapes> {
+        None
+    }
+
+    fn admit_mid_run_apply(&self) -> bool {
+        false
+    }
+
+    fn set_step_rich_ui(&mut self, _stamp: Option<&broca_protocol::RichUiStamp>) {}
+
+    async fn hold_step_frames(
+        &self,
+        _run_id: &str,
+        _step: u64,
+    ) -> Result<Option<StepFrameHold>, SessionError> {
+        Ok(None)
+    }
+
+    async fn riding_refresh(
+        &self,
+        _candidate: RidingCandidate,
+    ) -> Result<Option<Record>, SessionError> {
+        Ok(None)
     }
 
     /// Every record of the open log after its checkpoint, with its seq: what a reader needs
@@ -774,6 +810,13 @@ pub struct StepPlanApply {
     pub(crate) step: u64,
     pub(crate) manifest: broca_session_store::fold::operations::ManifestRef,
     pub(crate) boundary: StepBoundary,
+}
+
+impl StepPlanApply {
+    /// The stored refresh manifest that this step made effective.
+    pub fn manifest(&self) -> &broca_session_store::fold::operations::ManifestRef {
+        &self.manifest
+    }
 }
 
 /// A reasoning cutoff through the last entry placed before a step began.

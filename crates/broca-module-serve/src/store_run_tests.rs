@@ -144,6 +144,8 @@ fn request_kind(request: &broca_session_loop::shared::Request) -> &'static str {
         Request::AcceptedSend { .. } => "accepted send",
         Request::ResponsesReasoningRemovals { .. } => "responses reasoning removals",
         Request::CachePredecessor { .. } => "cache predecessor",
+        Request::RidingRefresh { .. } => "riding refresh",
+        Request::HoldStepFrames { .. } => "hold step frames",
         Request::RunStart { .. } => "run start",
         Request::MidRunApplies { .. } => "mid-run applies",
         Request::WindowMessageWhole { .. } => "window message whole",

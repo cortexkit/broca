@@ -3821,6 +3821,7 @@ impl ServeHandler for crate::LineageRegistry {
                     .map(|declaration| declaration.to_wire());
                 // The admitting send carries the same rungs `session.baseline` will report.
                 baseline.rungs = Some(supported_rungs());
+                crate::plan_notes::declare_baseline(&mut baseline, first.mid_run_apply);
                 baseline
             })
     }

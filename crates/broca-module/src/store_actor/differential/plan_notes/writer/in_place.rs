@@ -42,6 +42,11 @@ async fn a_first_history_edit_applies_the_pending_plan_after_restart() {
 }
 
 #[tokio::test]
+async fn a_first_history_edit_does_not_apply_after_an_unreproducible_retry() {
+    history_edit(Some("r1"), true, None, AttemptBody::EditedRetry, false).await;
+}
+
+#[tokio::test]
 async fn a_later_history_edit_keeps_the_pending_plan_waiting() {
     history_edit_at_run_start(Some("r2"), false).await;
 }
@@ -49,6 +54,21 @@ async fn a_later_history_edit_keeps_the_pending_plan_waiting() {
 #[tokio::test]
 async fn unchanged_history_keeps_the_pending_plan_waiting() {
     history_edit_at_run_start(None, false).await;
+}
+
+#[tokio::test]
+async fn run_start_rides_a_later_history_edit_on_its_first_marker() {
+    history_edit_with_marker(Some("r2"), false, Some(2)).await;
+}
+
+#[tokio::test]
+async fn run_start_keeps_the_plan_waiting_when_its_marker_precedes_the_edit() {
+    let conservative = history_edit_with_marker(Some("r2"), false, None).await;
+    let exact = history_edit_with_marker(Some("r2"), false, Some(0)).await;
+    assert_eq!(
+        exact, conservative,
+        "a non-riding run sends unchanged bytes"
+    );
 }
 
 #[tokio::test]
@@ -105,6 +125,273 @@ async fn six_hours_do_not_force_a_pending_plan_to_apply() {
 }
 
 async fn history_edit_at_run_start(drop_turn: Option<&str>, restart: bool) {
+    let first = drop_turn == Some("r1");
+    let body = if first {
+        AttemptBody::Canonical
+    } else {
+        AttemptBody::Placeholder
+    };
+    history_edit(drop_turn, restart, None, body, first).await;
+}
+
+async fn history_edit_with_marker(
+    drop_turn: Option<&str>,
+    restart: bool,
+    marker: Option<usize>,
+) -> Vec<u8> {
+    history_edit(
+        drop_turn,
+        restart,
+        marker,
+        AttemptBody::Placeholder,
+        marker == Some(2),
+    )
+    .await
+}
+
+enum AttemptBody {
+    Placeholder,
+    Canonical,
+    EditedRetry,
+}
+
+#[tokio::test]
+async fn an_unsent_model_start_does_not_invalidate_the_last_sent_cache() {
+    assert!(!plan_after_last_send(LastSend::UnsentOtherModel).await);
+}
+
+#[tokio::test]
+async fn the_last_sent_fallback_route_counts_even_with_the_same_run_start_model() {
+    assert!(plan_after_last_send(LastSend::Fallback).await);
+}
+
+#[tokio::test]
+async fn an_unsent_scoped_start_does_not_replace_the_sent_surface() {
+    assert!(!plan_after_last_send(LastSend::UnsentScoped).await);
+}
+
+#[tokio::test]
+async fn late_wire_comparison_ignores_a_cancelled_unsent_route() {
+    assert!(!plan_after_last_send(LastSend::LateWire).await);
+}
+
+#[derive(Clone, Copy)]
+enum LastSend {
+    UnsentOtherModel,
+    Fallback,
+    UnsentScoped,
+    LateWire,
+}
+
+async fn plan_after_last_send(case: LastSend) -> bool {
+    use broca_provider::wire::{CacheClass, CachePolicy, CacheTtl, MarkerSyntax};
+    use broca_session_loop::parts::Parts;
+    use broca_session_store::{backend::MemoryBackend, head::SessionTriple};
+
+    let first = manifest(&plan("before", &["read"], None, None), "plan-1");
+    let pending = manifest(&plan("after", &["read"], None, None), "plan-2");
+    let mut exec = claude(vec![confirmed(text_step("a1", "ready"))]);
+    let mut frozen: broca_provider::wire::FrozenRenderConfig =
+        serde_json::from_value(exec.provider.render_config.take().unwrap()).unwrap();
+    frozen.cache = Some(CachePolicy {
+        version: 1,
+        class: CacheClass::Markers {
+            syntax: MarkerSyntax::AnthropicCacheControl,
+            ttl: CacheTtl::FiveMinutes,
+            max_breakpoints: 4,
+            lookback_blocks: 20,
+            tail: None,
+            omit_ttl: true,
+        },
+    });
+    exec.provider.render_config = Some(serde_json::to_value(&frozen).unwrap());
+    let recorded = frozen.clone();
+    exec.provider.attempt_digest = Some(Arc::new(move |opts| {
+        broca_core::render::request_digest_hex(
+            &AnthropicMessages.render(&recorded.for_step(opts), opts),
+        )
+    }));
+    let (module, executor) = module_with_executor(exec, true, false).await;
+    send_claude(&module, "r1", Some(&first)).await;
+    refresh(&module, 1, pending, Some(NOTE)).await;
+    let calls = executor.provider.inner.calls();
+    let body = AnthropicMessages.render(&frozen.for_step(&calls[0]), &calls[0]);
+    let shape =
+        broca_provider::cache_evidence::request_shape::from_body(frozen.family_id, &body).unwrap();
+    assert!(
+        !shape.markers.is_empty(),
+        "the previous request cached history"
+    );
+
+    let original = module.load().await;
+    let runtime = module.registry.store_runtime().unwrap();
+    let mut parts = runtime
+        .parts_for(
+            broca_records::session_storage::StorageClass::Ordinary,
+            original.head().cipher(),
+        )
+        .clone();
+    let mut records: Vec<_> = original
+        .open_log_records()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(_, record)| record)
+        .collect();
+    let last = records
+        .iter_mut()
+        .find_map(|record| match record {
+            Record::Attempt(attempt) if attempt.sent_at_ms.is_some() => Some(attempt),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(last.run_id, "r1");
+    let model = ModelHandle::new("anthropic", "claude-opus-5-5");
+    let other = ModelHandle::new("anthropic", "claude-sonnet-4-6");
+    if matches!(case, LastSend::Fallback) {
+        last.telemetry = Some(serde_json::json!({"routed_model":other}).into());
+    } else {
+        let Record::RunStart(mut start) = records
+            .iter()
+            .find(|r| matches!(r, Record::RunStart(_)))
+            .unwrap()
+            .clone()
+        else {
+            unreachable!()
+        };
+        start.run_id = "cancelled".into();
+        start.send_id = None;
+        start.submission_id = None;
+        if matches!(case, LastSend::UnsentOtherModel | LastSend::LateWire) {
+            start.model = other;
+            let mut unsent = frozen.clone();
+            unsent.wire_model_id = start.model.model_id.clone();
+            let render = start
+                .setup
+                .iter_mut()
+                .find(|part| part.kind == broca_session_store::record::PartKind::RenderConfig)
+                .unwrap();
+            *render = parts
+                .put(
+                    broca_session_store::record::PartKind::RenderConfig,
+                    &serde_json::to_value(unsent).unwrap(),
+                )
+                .unwrap();
+            start.render_identity = None;
+        } else {
+            let tools = start
+                .setup
+                .iter_mut()
+                .find(|part| part.kind == broca_session_store::record::PartKind::Tools)
+                .unwrap();
+            let mut scoped_tool = calls[0].tools[0].clone();
+            scoped_tool.name = "scoped_tool".into();
+            *tools = parts
+                .put(
+                    broca_session_store::record::PartKind::Tools,
+                    &serde_json::json!([scoped_tool]),
+                )
+                .unwrap();
+            start.scope =
+                Some(serde_json::json!({"owner":core(), "ref":"scoped-only", "scope_epoch":1}));
+        }
+        // The intermediate run was started and cancelled without a model attempt.
+        let (mut input, mut facts) = records
+            .windows(2)
+            .find_map(|pair| match pair {
+                [Record::Input(input), Record::EntryFacts(facts)]
+                    if input.message.role == Role::User =>
+                {
+                    Some((input.clone(), facts.clone()))
+                }
+                _ => None,
+            })
+            .expect("the first run placed its input");
+        input.run_id = "cancelled".into();
+        input.submission_id = None;
+        let placed_facts = Arc::make_mut(&mut facts);
+        placed_facts.run_id = Some("cancelled".into());
+        placed_facts.ordinal = original.conversation().placed + 1;
+        placed_facts.mid = "cancelled-input".into();
+        let before_refresh = records
+            .iter()
+            .position(|record| matches!(record, Record::SessionRefresh(_)))
+            .unwrap();
+        records.splice(
+            before_refresh..before_refresh,
+            [
+                Record::RunStart(start),
+                Record::Input(input),
+                Record::EntryFacts(facts),
+                Record::RunEnd(broca_session_store::record::RunEnd {
+                    run_id: "cancelled".into(),
+                    reason: broca_protocol::RunFinishReason::Cancelled,
+                    usage: None,
+                    ts_ms: None,
+                    retries_used: 0,
+                    interrupt_reason: None,
+                    error: None,
+                }),
+            ],
+        );
+    }
+    let mut copied = broca_session_store::session::Session::create(
+        MemoryBackend::default(),
+        original.address().clone(),
+        SessionTriple {
+            project_root: module.key.project_root.to_string_lossy().into_owned(),
+            harness: module.key.harness.clone(),
+            session: module.key.session.clone(),
+        },
+        &broca_session_store::keys::DeploymentKey::new(1, &[7; 32]),
+        true,
+    )
+    .await
+    .unwrap();
+    copied.append(&records, true).await.unwrap();
+    let actor =
+        crate::store_actor::StoreActor::new(module.key.clone(), copied, executor, Box::new(parts))
+            .with_clock(Arc::new(|| 10));
+    if matches!(case, LastSend::LateWire) {
+        assert_eq!(
+            actor.late_note_apply().await.wire_model_id.as_deref(),
+            Some(frozen.wire_model_id.as_str())
+        );
+    }
+    if matches!(case, LastSend::UnsentScoped) {
+        let last = actor.last_send().await.unwrap().unwrap();
+        let digest = broca_core::render::request_digest_hex(&body);
+        let replay = actor
+            .replay_shape_request(&last.attempt, &digest)
+            .await
+            .unwrap();
+        let (candidate, _, _) = broca_session_loop::run::next_history_request(
+            &actor.session,
+            &actor.parts,
+            &actor.key,
+            None,
+            Some(&replay.request),
+        )
+        .await
+        .unwrap();
+        assert_eq!(candidate.tools, calls[0].tools);
+        actor.request_shapes.remember(digest, Arc::new(shape));
+    }
+    actor
+        .run_plan(&model, None, false, &request("r3").input)
+        .await
+        .unwrap()
+        .1
+        .is_some()
+}
+
+async fn history_edit(
+    drop_turn: Option<&str>,
+    restart: bool,
+    marker: Option<usize>,
+    attempt_body: AttemptBody,
+    should_apply: bool,
+) -> Vec<u8> {
     use broca_core::compaction_v2::{
         protocol::view::{Edit, EditOp, View},
         received::ReceivedView,
@@ -118,6 +405,29 @@ async fn history_edit_at_run_start(drop_turn: Option<&str>, restart: bool) {
         confirmed(text_step("a2", "second reply")),
         confirmed(text_step("a3", "done")),
     ]);
+    if !matches!(attempt_body, AttemptBody::Placeholder) {
+        let frozen: broca_provider::wire::FrozenRenderConfig =
+            serde_json::from_value(exec.provider.render_config.clone().unwrap()).unwrap();
+        exec.provider.attempt_digest = Some(Arc::new(move |opts| {
+            let mut body = AnthropicMessages.render(&frozen.for_step(opts), opts);
+            if matches!(attempt_body, AttemptBody::EditedRetry)
+                && opts
+                    .step_context
+                    .as_ref()
+                    .is_some_and(|step| step.run_id == "r2")
+            {
+                // A credited retry can edit the refused request before it sends it. Replay
+                // has the recorded digest, but not the edited body.
+                let mut edited: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                edited["messages"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(serde_json::json!({"role":"assistant", "content":"retry prefix"}));
+                body = serde_json::to_vec(&edited).unwrap();
+            }
+            broca_core::render::request_digest_hex(&body)
+        }));
+    }
     exec.planes.compaction = Some(Arc::new(Compactor));
     let form = Arc::new(Form(true, false.into()));
     let (mut module, executor) = module_with_form(exec, form.clone()).await;
@@ -167,12 +477,31 @@ async fn history_edit_at_run_start(drop_turn: Option<&str>, restart: bool) {
             open_registry(&module.dir, executor.clone(), form, "restart-leases").await;
         send_limited(&module, "r3", None).await;
     } else {
-        start_with_writer(
+        let capture = marker.map(|marker| {
+            let frozen =
+                serde_json::from_value(executor.provider.render_config.clone().unwrap()).unwrap();
+            let calls = executor.provider.inner.calls();
+            let mut body = AnthropicMessages.shape(&frozen, &calls[1]);
+            let rows = body["messages"].as_array_mut().unwrap();
+            for row in rows.iter_mut() {
+                for part in row["content"].as_array_mut().unwrap() {
+                    part.as_object_mut().unwrap().remove("cache_control");
+                }
+            }
+            rows[marker]["content"][0]["cache_control"] = serde_json::json!({"type":"ephemeral"});
+            let bytes = serde_json::to_vec(&body).unwrap();
+            Arc::new(
+                broca_provider::cache_evidence::request_shape::from_body(frozen.family_id, &bytes)
+                    .unwrap(),
+            )
+        });
+        start_with_writer_using_shape(
             &module,
             executor.clone(),
             session,
             ModelHandle::new("anthropic", "claude-opus-5-5"),
             None,
+            capture,
         )
         .await;
     }
@@ -201,7 +530,6 @@ async fn history_edit_at_run_start(drop_turn: Option<&str>, restart: bool) {
             }
             _ => None,
         });
-    let should_apply = drop_turn == Some("r1");
     assert_eq!(applied, should_apply.then(|| (1, "fold".into(), None)));
     assert!(candidate.iter().any(|(role, turn, text)| {
         *role == Role::System && !*turn && text == if should_apply { "after" } else { "before" }
@@ -210,6 +538,8 @@ async fn history_edit_at_run_start(drop_turn: Option<&str>, restart: bool) {
         candidate.iter().any(|(_, _, text)| text == NOTE),
         !should_apply
     );
+    let frozen = serde_json::from_value(executor.provider.render_config.clone().unwrap()).unwrap();
+    AnthropicMessages.render(&frozen, &calls[2])
 }
 
 pub(super) async fn start_with_writer(
@@ -218,6 +548,17 @@ pub(super) async fn start_with_writer(
     session: broca_session_store::session::Session<broca_session_store::backend::LocalBackend>,
     model: ModelHandle,
     now_ms: Option<u64>,
+) {
+    start_with_writer_using_shape(module, executor, session, model, now_ms, None).await;
+}
+
+async fn start_with_writer_using_shape(
+    module: &Module,
+    executor: Arc<LoopExecutor>,
+    session: broca_session_store::session::Session<broca_session_store::backend::LocalBackend>,
+    model: ModelHandle,
+    now_ms: Option<u64>,
+    shape: Option<Arc<broca_core::request_shape::RequestShape>>,
 ) {
     use crate::actor::{LineageCmd, SendKey};
     use broca_records::session_storage::StorageClass;
@@ -240,6 +581,10 @@ pub(super) async fn start_with_writer(
         actor = actor.with_clock(Arc::new(move || now_ms));
     }
     actor.registry = Some(module.registry.handle());
+    if let Some(shape) = shape {
+        // The stepped provider fixture records a placeholder digest, not a transport body.
+        actor.request_shapes.remember("00".repeat(32), shape);
+    }
 
     let mut req = request("r3");
     req.model = model;

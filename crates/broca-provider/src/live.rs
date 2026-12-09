@@ -61,6 +61,17 @@ impl Provider for LiveAnthropicProvider {
         self.inner.supports_media_renderer()
     }
 
+    fn set_request_shapes(&self, shapes: Option<&broca_core::request_shape::RequestShapes>) {
+        self.inner.set_request_shapes(shapes);
+    }
+
+    async fn draft_request_shape(
+        &self,
+        opts: &Arc<CallOptions>,
+    ) -> Option<broca_core::request_shape::DraftedShape> {
+        self.inner.draft_request_shape(opts).await
+    }
+
     fn set_media_request_renderer(
         &self,
         renderer: Arc<broca_core::provider::MediaRequestRenderer>,

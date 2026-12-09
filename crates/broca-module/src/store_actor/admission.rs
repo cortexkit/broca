@@ -47,11 +47,13 @@ impl Admission {
                 );
             }
         }
-        let _ = self.0.set(FirstEpisodeV1::new(
+        let mut episode = FirstEpisodeV1::new(
             broca_protocol::RunId(admission.run_id),
             &admission.tools,
             admission.manifest.as_deref(),
-        ));
+        );
+        episode.mid_run_apply = first.declares_mid_run_apply();
+        let _ = self.0.set(episode);
         Ok(())
     }
 }

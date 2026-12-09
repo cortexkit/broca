@@ -333,6 +333,9 @@ const MEDIA_FIXTURE_MODEL: &str = "conformance-media-blocks";
 mod bus;
 #[path = "llm_runner_conformance/catalog.rs"]
 mod catalog;
+#[cfg(feature = "test-clock")]
+#[path = "llm_runner_conformance/plan_mid_run.rs"]
+mod plan_mid_run;
 #[path = "llm_runner_conformance/plan_notes.rs"]
 mod plan_notes;
 #[path = "llm_runner_conformance/tool_routes.rs"]
@@ -482,6 +485,8 @@ struct Shared {
     model_holds: Mutex<HashMap<String, Arc<HoldGate>>>,
     stream_holds: Mutex<HashMap<String, usize>>,
     raw_bodies: Mutex<HashMap<String, Vec<Vec<u8>>>>,
+    #[cfg(feature = "test-clock")]
+    mid_run_stamps: Mutex<HashMap<String, Vec<cortexkit_role_llm_runner::rich_ui::RichUiStamp>>>,
     attachment_models: Mutex<HashMap<String, bool>>,
     session_roots: Mutex<HashMap<String, PathBuf>>,
     session_bindings: Mutex<HashMap<String, broca_protocol::BindIdentity>>,
@@ -1442,6 +1447,19 @@ impl ToolProvider {
             .push(request.clone());
         let mut answer =
             signed_floor::catalog(request).unwrap_or_else(|| catalog::catalog(request));
+        #[cfg(feature = "test-clock")]
+        if let Some(session) =
+            request["arguments"]["system_text"]["params"]["mid_run_session"].as_str()
+        {
+            let stamp = serde_json::from_value(answer["system_text"]["rich_ui"].clone()).unwrap();
+            self.shared
+                .mid_run_stamps
+                .lock()
+                .unwrap()
+                .entry(session.into())
+                .or_default()
+                .push(stamp);
+        }
         held_late_results::declare_in_catalog(&self.shared, &session, &mut answer);
         answer
     }
@@ -4186,6 +4204,22 @@ impl LlmRunnerSubject for BrocaSubject {
         &self,
     ) -> Option<cortexkit_role_llm_runner_conformance::PlanNotesFixture> {
         Some(plan_notes::fixture())
+    }
+
+    #[cfg(feature = "test-clock")]
+    fn plan_mid_run_apply_restart_supported(&self) -> bool {
+        !self.process_kills_disabled
+    }
+
+    #[cfg(feature = "test-clock")]
+    async fn plan_mid_run_apply_restart_observation(
+        &self,
+        state_root: &Path,
+        fixture: &cortexkit_role_llm_runner_conformance::PlanNotesFixture,
+        script: Script,
+    ) -> Result<cortexkit_role_llm_runner_conformance::PlanMidRunApplyObservation, HarnessError>
+    {
+        plan_mid_run::observe(self, state_root, fixture, script).await
     }
 
     /// A plan for `session.refresh` of `session`. `ChangedTools` is a tool-free plan: the

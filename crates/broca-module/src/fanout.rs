@@ -45,6 +45,8 @@ pub enum Delivery {
         expired_at_ms: u64,
     },
     Control(Arc<ControlEvent>),
+    /// Ordered with control frames, but not a durable cursor position.
+    Live(Arc<cortexkit_role_llm_runner::live::LiveEvent>),
     Display(Arc<broca_protocol::display::DisplayEvent>),
     /// The subscriber could not replay the durable prefix; the serve adapter emits a typed
     /// stream Error frame instead of misreporting a clean empty stream.
@@ -242,7 +244,7 @@ pub(crate) async fn deliver(
     //
     // Detached and Error carry no unit at all, so they never count either.
     let lane = match &item {
-        Delivery::Control(_) => Some(&CONTROL_DELIVERIES),
+        Delivery::Control(_) | Delivery::Live(_) => Some(&CONTROL_DELIVERIES),
         Delivery::Display(event) => match **event {
             // Not a delivery AND not nothing: a gap is the display lane's only loss signal,
             // so it gets its own counter rather than vanishing from both readings.

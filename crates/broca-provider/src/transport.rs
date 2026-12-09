@@ -162,6 +162,7 @@ use failure::{
     attempt_url, check_endpoint_url, read_error_text, redact_account_path, redact_endpoint_error,
     transport_error, without_endpoint,
 };
+use render_job::{step_frozen, DraftedBody, RenderJob};
 
 pub use responses_websocket::Connections as ChatgptConnections;
 
@@ -426,6 +427,8 @@ pub struct LiveProvider<F: WireFamily + 'static> {
     websocket: Arc<responses_websocket::Session>,
     websocket_lease: std::sync::Mutex<Option<responses_websocket::Lease>>,
     cache_session: std::sync::Mutex<Option<Arc<cache_runtime::Session>>>,
+    request_shapes: std::sync::Mutex<Option<broca_core::request_shape::RequestShapes>>,
+    drafted: std::sync::Mutex<Option<DraftedBody>>,
     cache_predecessor_loader:
         std::sync::Mutex<Option<Arc<dyn broca_core::provider::CachePredecessorLoader>>>,
     /// The last request body of a step, kept for its credited retry (see [`credited_retry`]).
@@ -511,35 +514,6 @@ impl From<HttpRequest> for PreparedHttpRequest {
             credit: None,
         }
     }
-}
-
-/// Immutable, whole-request input for one blocking render. All expensive input stays behind
-/// shared handles; the closure is the sole owner that releases its prompt snapshot.
-struct RenderJob<F: WireFamily + 'static> {
-    quota_observer: Option<Arc<dyn crate::quota::QuotaObserver>>,
-    cache_session: Option<Arc<cache_runtime::Session>>,
-    cache_provider: Option<String>,
-    subscription_auth: bool,
-    media_renderer: Option<Arc<broca_core::provider::MediaRequestRenderer>>,
-    media_render_tags: bool,
-    auth_revision: u64,
-    family: Arc<F>,
-    frozen: Arc<FrozenRenderConfig>,
-    auth: Arc<AuthHandle>,
-    credential_hosts: CredentialHosts,
-    opts: Arc<CallOptions>,
-    step_id: StepId,
-    /// Where the rendered body is kept for a credited retry of the step, when the episode can
-    /// make one (see [`credited_retry`]).
-    kept: Option<credited_retry::KeptRequests>,
-    /// A credited retry's body, sent in place of a render.
-    prepared: Option<credited_retry::Prepared>,
-}
-
-struct RenderedRequest {
-    request: PreparedHttpRequest,
-    name_map: Arc<crate::tool_name_alias::ToolNameMap>,
-    request_digest: RequestDigest,
 }
 
 /// Length and SHA-256 of the canonical full request. Computed once per step on the render
@@ -810,15 +784,6 @@ fn ratelimit_unified_headers(
     )
 }
 
-/// `frozen` with the step's lowered output cap applied (see [`FrozenRenderConfig::for_step`]);
-/// the same allocation when the step keeps the frozen cap.
-fn step_frozen(frozen: Arc<FrozenRenderConfig>, opts: &CallOptions) -> Arc<FrozenRenderConfig> {
-    match frozen.for_step(opts) {
-        std::borrow::Cow::Borrowed(_) => frozen,
-        std::borrow::Cow::Owned(lowered) => Arc::new(lowered),
-    }
-}
-
 fn build_retry_normalizer<F: WireFamily>(
     family: &F,
     frozen: &FrozenRenderConfig,
@@ -1055,6 +1020,8 @@ impl<F: WireFamily + 'static> LiveProvider<F> {
             websocket: Arc::new(responses_websocket::Session::default()),
             websocket_lease: std::sync::Mutex::new(None),
             cache_session: std::sync::Mutex::new(None),
+            request_shapes: std::sync::Mutex::new(None),
+            drafted: std::sync::Mutex::new(None),
             cache_predecessor_loader: std::sync::Mutex::new(None),
             refused_requests: Default::default(),
             target: std::sync::RwLock::new(None),
@@ -1206,8 +1173,10 @@ impl<F: WireFamily + 'static> LiveProvider<F> {
         }
         let (routed_model, frozen) = self.step_render(&opts, retry.as_ref());
         let render_job = RenderJob {
+            drafted: self.drafted.lock().unwrap().take(),
             quota_observer: self.quota_observer.clone(),
             cache_session: self.cache_session.lock().unwrap().clone(),
+            request_shapes: self.request_shapes.lock().unwrap().clone(),
             cache_provider: routed_model
                 .as_ref()
                 .or(opts.target_model.as_ref())
@@ -1342,6 +1311,17 @@ impl<F: WireFamily + 'static> Provider for LiveProvider<F> {
         loader: Arc<dyn broca_core::provider::CachePredecessorLoader>,
     ) {
         *self.cache_predecessor_loader.lock().unwrap() = Some(loader);
+    }
+
+    fn set_request_shapes(&self, shapes: Option<&broca_core::request_shape::RequestShapes>) {
+        *self.request_shapes.lock().unwrap() = shapes.cloned();
+    }
+
+    async fn draft_request_shape(
+        &self,
+        opts: &Arc<CallOptions>,
+    ) -> Option<broca_core::request_shape::DraftedShape> {
+        self.draft_shape(opts).await
     }
 
     fn set_cache_evidence_view(&self, view: Option<u64>) {

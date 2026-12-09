@@ -118,6 +118,7 @@ pub use provider::{Provider, StubProvider};
 pub use queue::PendingSubmission;
 pub use render::CANONICAL_RENDERER_VERSION;
 pub use render::{canonical_request_bytes, request_digest, request_digest_hex};
+pub mod request_shape;
 pub use replay::{OpenCallState, ReconciledRunState, ReplayError};
 pub use resume::DeferredCloseKind;
 

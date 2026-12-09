@@ -234,6 +234,8 @@ pub struct StoreActor<B: SessionBackend> {
     step_event_warm_requests: crate::step_events::WarmRequests,
     step_message_ids: Option<broca_session_loop::entries::MessageIds>,
     step_attempt_requests: Option<broca_session_loop::writer::AttemptRequests>,
+    request_shapes: broca_core::request_shape::RequestShapes,
+    admit_mid_run_apply: bool,
     /// Whether each queued ordered send names `idle_start`, as `ordered::order_starts_runs`
     /// read it from its records.
     ordered_starts: std::sync::Mutex<std::collections::HashMap<String, bool>>,
@@ -588,6 +590,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             step_event_warm_requests: Default::default(),
             step_message_ids: None,
             step_attempt_requests: None,
+            request_shapes: Default::default(),
+            admit_mid_run_apply: crate::plan_notes::DECLARE_MID_RUN_APPLY,
             ordered_starts: Default::default(),
             created: None,
             collect_due: false,
@@ -1170,42 +1174,6 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         std::mem::take(&mut self.close_when_idle)
             && self.idle_holds().is_empty()
             && matches!(self.queue_starts_runs().await, Ok(false))
-    }
-
-    /// Serves one write the active run asks for.
-    async fn serve_request(&mut self, request: broca_session_loop::shared::Request) {
-        if let broca_session_loop::shared::Request::CachePredecessor { reply } = request {
-            let _ = reply.send(self.cache_predecessor().await);
-            return;
-        }
-        // A seal's own deletions come due a grace period after it, but earlier ones may be due.
-        let seals = matches!(request, broca_session_loop::shared::Request::Seal { .. });
-        let active = self
-            .run
-            .as_mut()
-            .expect("a request comes from the active run");
-        let parts = self.parts.clone();
-        let mut appends = crate::store_media::RunAppends {
-            session: &mut self.session,
-            // A result's media is stored with the result that names it.
-            tool_media: &active.tool_media,
-            index: &mut self.media,
-            parts: &parts,
-        };
-        let mut writer = broca_session_loop::durable::Durable {
-            writer: &mut appends,
-            parts: &mut self.parts,
-            store: self.storage.as_ref(),
-            // The run's start names the media of the send it places, which are stored with it.
-            media: Some(&mut self.held),
-        };
-        active.link.serve(&mut writer, request).await;
-        self.close_releases_of_closing_run();
-        self.answer_admission();
-        self.refresh_warm_config();
-        if seals {
-            self.collect_due = true;
-        }
     }
 
     /// Serves the active run, and nothing else, until no run is active.
@@ -2294,7 +2262,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         req.retention_policy = prepared.retention_policy;
         let step: broca_core::provider::LiveStepProgress = Arc::default();
         let (steer_yields, steer_yields_seen) = tokio::sync::watch::channel(Default::default());
-        let note_route = (prepared.applies_refresh.is_none()
+        let note_route = if prepared.applies_refresh.is_none()
             && self
                 .session
                 .operations()
@@ -2303,8 +2271,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 .and_then(|plan| plan.pending.as_ref())
                 .is_some_and(|pending| {
                     pending.policy == broca_core::plan_notes::NOTES_UNTIL_REBUILD
-                }))
-        .then(|| self.late_note_apply());
+                }) {
+            Some(Box::pin(self.late_note_apply()).await)
+        } else {
+            None
+        };
         let control = RunControl {
             steer_yields: Some(broca_core::tool_plane::SteerYields(steer_yields_seen)),
             clock: self.retention_clock.clone(),
@@ -2355,7 +2326,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let writer = writer
             .sharing_window(Arc::clone(&window))
             .with_message_ids(self.step_message_ids.clone())
-            .with_attempt_requests(self.step_attempt_requests.clone());
+            .with_attempt_requests(self.step_attempt_requests.clone())
+            .with_request_shapes(self.request_shapes.clone())
+            .with_mid_run_apply(self.admit_mid_run_apply);
         let parts: Box<dyn Parts> = Box::new(self.parts.clone());
         let executor = Arc::clone(&self.executor);
         let (out, mut events) = mpsc::channel(256);
@@ -2889,6 +2862,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         model: &broca_protocol::ModelHandle,
         variant: Option<&str>,
         scoped: bool,
+        input: &[broca_protocol::Message],
     ) -> Result<crate::plan_change::RunPlan, SendOutcome> {
         use broca_fetch_plan::session_change::{
             applies_at_run_start, model_key, Applying, EffectiveState, PendingState,
@@ -3008,20 +2982,38 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             None
         };
         let mut history_reconcile = None;
+        let mut notes_route = None;
         let notes = if let Some(pending) = pending
             .as_ref()
             .filter(|pending| pending.policy == broca_core::plan_notes::NOTES_UNTIL_REBUILD)
         {
+            let last = self.last_send().await.unwrap_or_else(|error| {
+                tracing::debug!(session = %self.key.session, %error, "the last provider route is unknown");
+                None
+            });
+            let last_model = last.as_ref().map(|last| &last.model);
+            let sent_effort_rebuild = crate::plan_change::effort_change_rebuilds(
+                last.as_ref().and_then(plan_prefix::LastSend::effort),
+                model,
+                variant,
+                || {
+                    self.registry
+                        .as_ref()
+                        .is_some_and(|registry| registry.effort_change_keeps_cache(model))
+                },
+            );
+            notes_route = Some((last_model.map(model_key), sent_effort_rebuild));
             let cache_lost = plan.flushed_since_accept
-                || effort_rebuild
-                || plan
-                    .last_model
-                    .as_deref()
-                    .is_some_and(|last| last != model_key(model))
+                || sent_effort_rebuild
+                || last_model.is_some_and(|previous| previous != model)
                 || adds_compaction
                 || Box::pin(self.reported_cache_lapsed(last_cache, model, now_ms)).await;
-            let rewrites_history =
-                !cache_lost && Box::pin(self.rewrites_first_history(latest.as_ref())).await;
+            let rewrites_history = match last.as_ref() {
+                Some(last) if !cache_lost => {
+                    Box::pin(self.history_rides(&last.attempt, input)).await
+                }
+                _ => false,
+            };
             history_reconcile = rewrites_history.then_some(pending.generation);
             let cache_lost = cache_lost || rewrites_history;
             let mut noted_system = if cache_lost {
@@ -3137,10 +3129,14 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             _ => None,
         };
         let operations = self.session.operations();
+        let (previous_model, effort_rebuild) = match &notes_route {
+            Some((previous, effort)) => (previous.as_deref(), *effort),
+            None => (plan.last_model.as_deref(), effort_rebuild),
+        };
         let rebuild_point = (applies.is_some() && (!unchanged_without_notes || adds_compaction))
             || effort_rebuild
             || crate::plan_change::run_rebuilds_prefix(
-                plan.last_model.as_deref(),
+                previous_model,
                 &model_key(model),
                 plan.flushed_since_accept,
                 crate::plan_change::view_waiting(operations),
@@ -3154,21 +3150,6 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             delivery,
             history_reconcile,
         ))
-    }
-
-    fn late_note_apply(&self) -> broca_core::run::NoteRouteApply {
-        let latest = self.latest_admission().ok().flatten();
-        let field = |key| {
-            latest
-                .as_ref()
-                .and_then(|run| run.render_config.get(key))
-                .and_then(serde_json::Value::as_str)
-                .map(str::to_owned)
-        };
-        broca_core::run::NoteRouteApply {
-            family: field("family_id"),
-            wire_model_id: field("wire_model_id"),
-        }
     }
 
     /// Freezes the session's fetch plan into a run about to start according to
@@ -3188,6 +3169,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     &start.request.model,
                     start.request.variant.as_deref(),
                     start.scope.is_some(),
+                    &start.request.input,
                 )
                 .await?;
             start.manifest = manifest;
@@ -4860,6 +4842,7 @@ mod import;
 mod inline_import;
 mod keep_warm;
 mod memory;
+mod mid_run_apply;
 mod moved_here;
 mod ordered;
 mod park;
@@ -4876,6 +4859,7 @@ mod shutdown;
 mod steer;
 mod timing;
 mod warm;
+mod writer_requests;
 pub(crate) use warm::run_config as warm_run_config;
 
 #[cfg(test)]

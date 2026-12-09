@@ -1039,7 +1039,12 @@ impl<B: SessionBackend> Session<B> {
             return Err(SessionError::ChangeOpen);
         }
         if records.iter().any(store_features::record_has_routes) {
-            self.require_routed_plan().await?;
+            self.require_record_feature(broca_records::floor::TOOL_ROUTES_FEATURE)
+                .await?;
+        }
+        if records.iter().any(store_features::record_has_mid_run_apply) {
+            self.require_record_feature(broca_records::floor::RECORD_FIELDS_FEATURE_V5)
+                .await?;
         }
         let timing = crate::metrics::Phase::Append
             .start()

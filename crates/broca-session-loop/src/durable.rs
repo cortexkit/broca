@@ -211,6 +211,33 @@ impl<W: Writer, S: PartStore> Writer for Durable<'_, W, S> {
         self.writer.attempt_requests()
     }
 
+    fn request_shapes(&self) -> Option<&broca_core::request_shape::RequestShapes> {
+        self.writer.request_shapes()
+    }
+
+    fn admit_mid_run_apply(&self) -> bool {
+        self.writer.admit_mid_run_apply()
+    }
+
+    fn set_step_rich_ui(&mut self, stamp: Option<&broca_protocol::RichUiStamp>) {
+        self.writer.set_step_rich_ui(stamp);
+    }
+
+    async fn hold_step_frames(
+        &self,
+        run_id: &str,
+        step: u64,
+    ) -> Result<Option<crate::writer::StepFrameHold>, SessionError> {
+        self.writer.hold_step_frames(run_id, step).await
+    }
+
+    async fn riding_refresh(
+        &self,
+        candidate: crate::writer::RidingCandidate,
+    ) -> Result<Option<Record>, SessionError> {
+        self.writer.riding_refresh(candidate).await
+    }
+
     async fn open_log_records(&self) -> Result<Vec<(u64, Record)>, SessionError> {
         self.writer.open_log_records().await
     }

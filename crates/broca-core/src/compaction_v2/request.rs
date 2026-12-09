@@ -18,6 +18,8 @@ use super::{
 };
 
 pub struct At<'a> {
+    /// A surface change was committed after this step's first compaction preparation.
+    pub surface_change_after_apply: bool,
     pub step: u64,
     pub preset: &'a str,
     pub entries: &'a [Entry],
@@ -241,6 +243,9 @@ pub async fn prepare_reading_back(
             at.conditions,
         )
     };
+    if at.surface_change_after_apply && !causes.contains(&RideCause::SurfaceChange) {
+        causes.push(RideCause::SurfaceChange);
+    }
     // A request the model provider refused as too long rides for a smaller view even on a step
     // that already applied one: the refused bytes were never processed, so no cache they could
     // have written is lost by changing them. The ride names the provider's own count.
@@ -297,7 +302,13 @@ pub async fn prepare_reading_back(
     }
     // A cache-rewrite ride can return a larger view. It still owes an over-limit
     // opportunity before refusal, just as a request initially over the limit does.
-    if tokens > usable && !rode_over_limit && !frozen {
+    if over_limit_ride_needed(
+        tokens,
+        usable,
+        rode_over_limit,
+        frozen,
+        at.surface_change_after_apply,
+    ) {
         ride(
             state,
             runtime,
@@ -343,6 +354,17 @@ pub async fn prepare_reading_back(
         media_frozen,
         media_ride,
     })
+}
+
+fn over_limit_ride_needed(
+    tokens: u64,
+    usable: u64,
+    rode_over_limit: bool,
+    frozen: bool,
+    surface_change_after_apply: bool,
+) -> bool {
+    // A view frozen before the durable apply is not the final view for the new surface.
+    tokens > usable && !rode_over_limit && (!frozen || surface_change_after_apply)
 }
 
 #[derive(PartialEq, Eq)]
@@ -435,4 +457,17 @@ async fn apply_ride_answer(
     }
     setup.applied_view = state.applied_identity();
     Ok(())
+}
+
+#[cfg(test)]
+mod surface_change_tests {
+    use super::*;
+
+    #[test]
+    fn a_recovered_surface_change_with_only_a_pre_refresh_view_can_ride_over_limit() {
+        assert!(over_limit_ride_needed(101, 100, false, false, true));
+        assert!(over_limit_ride_needed(101, 100, false, true, true));
+        assert!(!over_limit_ride_needed(101, 100, false, true, false));
+        assert!(!over_limit_ride_needed(101, 100, true, true, true));
+    }
 }

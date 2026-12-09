@@ -54,11 +54,13 @@ pub fn ownership_with_first_episode(
     {
         let admission = crate::run::admission_of_start(first, parts)
             .map_err(|error| format!("the first run's start: {error:?}"))?;
-        summary.first_episode = Some(FirstEpisodeV1::new(
+        let mut episode = FirstEpisodeV1::new(
             broca_protocol::RunId(admission.run_id),
             &admission.tools,
             admission.manifest.as_deref(),
-        ));
+        );
+        episode.mid_run_apply = first.declares_mid_run_apply();
+        summary.first_episode = Some(episode);
     }
     Ok(summary)
 }
