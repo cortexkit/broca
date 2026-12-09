@@ -305,6 +305,16 @@ fn rows(sealed: &Value) -> &Vec<Value> {
     sealed["messages"].as_array().unwrap()
 }
 
+fn part_descriptions(row: &Value) -> Value {
+    let mut parts = row["parts"].clone();
+    for part in parts.as_array_mut().unwrap() {
+        let members = part.as_object_mut().unwrap();
+        members.remove("edit_id");
+        members.remove("digest");
+    }
+    parts
+}
+
 /// The highest number on the list, or the floor when no row is numbered.
 fn highest(sealed: &Value) -> u64 {
     rows(sealed)
@@ -362,7 +372,7 @@ async fn omp_numbers_count_only_placed_text_and_calls_and_skip_tool_rows() {
         json!([{"part":1, "number":b + 1}, {"part":3, "number":b + 2}])
     );
     assert_eq!(
-        rows[1]["parts"],
+        part_descriptions(&rows[1]),
         json!([
             {"part":"0", "kind":"reasoning"},
             {"part":"1", "kind":"text"},
@@ -434,7 +444,7 @@ async fn opencode2_move_list_numbers_match_its_install_checkpoint() {
             (
                 row["entry"].clone(),
                 row.get("numbers").cloned(),
-                row["parts"].clone(),
+                part_descriptions(row),
             )
         })
         .collect();
@@ -492,7 +502,10 @@ async fn a_list_with_no_numbered_part_gives_the_floor() {
     assert_eq!(rows(&sealed).len(), 2, "{sealed}");
     for row in rows(&sealed) {
         assert!(row.get("numbers").is_none(), "{row}");
-        assert_eq!(row["parts"], json!([{"part":"0", "kind":"reasoning"}]));
+        assert_eq!(
+            part_descriptions(row),
+            json!([{"part":"0", "kind":"reasoning"}])
+        );
     }
     assert_eq!(highest(&sealed), FLOOR);
     rig.install_checkpoint(FLOOR).await;

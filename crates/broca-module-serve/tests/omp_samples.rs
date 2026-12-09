@@ -744,8 +744,7 @@ fn without_writer_fields(sealed: &[u8]) -> String {
     original.replacen(raw, &format!("[{}]", legacy.join(",")), 1)
 }
 
-async fn record_move_omp_parts(path: &Path) {
-    let mut rig = Rig::start("synthetic-omp-parts-destination").await;
+fn omp_parts_params(rig: &Rig) -> Value {
     let source = rig.copy_journal("07-cleanup", "move-parts");
     // Isolate the answered call from the fixture's later cleanup cases.
     let mut journal: Vec<Value> = fs::read_to_string(&source)
@@ -771,6 +770,12 @@ async fn record_move_omp_parts(path: &Path) {
 
     let mut params = omp_params(&source, "synthetic-omp-parts-move");
     params["move_list"] = seal();
+    params
+}
+
+async fn record_move_omp_parts(path: &Path) {
+    let mut rig = Rig::start("synthetic-omp-parts-destination").await;
+    let params = omp_parts_params(&rig);
     let bytes = capture_move(&mut rig, path, "omp-parts", params).await;
     let sealed: Value = serde_json::from_slice(&bytes).unwrap();
     let [_, call, result, empty] = sealed["messages"].as_array().unwrap().as_slice() else {
@@ -846,6 +851,86 @@ async fn record_move_row_numbers() {
         assert_eq!(sealed["messages"][0]["source_mid"], "00000005");
         drop(rig);
         record_move_omp_parts(&path).await;
+    }
+    checksum_set(&path);
+}
+
+#[tokio::test]
+#[ignore = "records Linux wire samples; run the recorders serially"]
+async fn record_move_row_numbers_v2() {
+    #[derive(serde::Deserialize)]
+    struct JournalRows<'a> {
+        #[serde(borrow)]
+        messages: Vec<JournalRow<'a>>,
+    }
+    #[derive(serde::Deserialize)]
+    struct JournalRow<'a> {
+        #[serde(borrow)]
+        pi: Option<&'a RawValue>,
+    }
+
+    let path = set("move-row-numbers-v2");
+    let legacy = set("move-row-numbers-v1");
+    for (name, session) in [
+        ("after", "synthetic-opencode2-destination"),
+        ("omp", "synthetic-omp-destination"),
+        ("omp-parts", "synthetic-omp-parts-destination"),
+    ] {
+        let mut rig = Rig::start(session).await;
+        let params = match name {
+            "after" => opencode2_params(&rig.home),
+            "omp-parts" => omp_parts_params(&rig),
+            _ => {
+                let source = rig.copy_journal("01-compaction", "compaction");
+                rig.copy_image();
+                let mut params = omp_params(&source, "synthetic-omp-move");
+                params["move_list"] = seal();
+                params
+            }
+        };
+        let bytes = capture_move(&mut rig, &path, name, params).await;
+        let sealed: Value = serde_json::from_slice(&bytes).unwrap();
+        let parts = sealed["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|row| row["parts"].as_array().into_iter().flatten());
+        // Remove just the new member bytes so every other byte can be compared with v1.
+        let mut stripped = String::from_utf8(bytes).unwrap();
+        let mut editable = 0;
+        for part in parts {
+            if part["kind"] == "tool_result" || part["empty"] == true {
+                assert!(part.get("edit_id").is_none() && part.get("digest").is_none());
+                continue;
+            }
+            assert_eq!(part["edit_id"], part["part"], "{part}");
+            assert!(part["digest"].is_string(), "{part}");
+            let added = format!(
+                r#","edit_id":{},"digest":{}"#,
+                part["edit_id"], part["digest"]
+            );
+            assert!(stripped.contains(&added));
+            stripped = stripped.replacen(&added, "", 1);
+            editable += 1;
+        }
+        assert!(editable > 0);
+        // The v1 Oh My Pi recordings predate the journal-entry metadata on these rows.
+        let journal_metadata: Vec<_> = serde_json::from_str::<JournalRows<'_>>(&stripped)
+            .unwrap()
+            .messages
+            .into_iter()
+            .filter_map(|row| row.pi.map(|pi| format!(r#","pi":{pi}"#)))
+            .collect();
+        for added in journal_metadata {
+            assert_eq!(sealed["source_harness"], "omp");
+            assert!(stripped.contains(&added));
+            stripped = stripped.replacen(&added, "", 1);
+        }
+        assert_eq!(
+            stripped,
+            fs::read_to_string(legacy.join(format!("{name}.sealed.json"))).unwrap(),
+            "{name}: unwinding the added members must recover the v1 sealed bytes"
+        );
     }
     checksum_set(&path);
 }

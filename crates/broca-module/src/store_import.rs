@@ -902,7 +902,15 @@ pub(crate) fn newest_of_entry(
 /// Projects an offline seed with the same conversation fold and stored-entry projector the
 /// store uses. An added newest's provisional store id/digest never escape the offline wrapper.
 pub(crate) fn newest_of_records(records: &[Record]) -> Result<ImportNewest, ImportRefusal> {
-    let mut conversation = broca_session_store::fold::conversation::Conversation::new(true);
+    newest_of_seed(&fold_seed(records, true)?)
+}
+
+fn fold_seed(
+    records: &[Record],
+    appends_in_conversation: bool,
+) -> Result<broca_session_store::fold::conversation::Conversation, ImportRefusal> {
+    let mut conversation =
+        broca_session_store::fold::conversation::Conversation::new(appends_in_conversation);
     // Only transcript records change messages. Run starts/ends belong to the session's
     // operational state and cannot be applied to Conversation.
     for record in records
@@ -916,18 +924,30 @@ pub(crate) fn newest_of_records(records: &[Record]) -> Result<ImportNewest, Impo
             )
         })?;
     }
-    // An import seed is folded whole, so its newest message is held.
-    let entry = broca_session_store::session::window_entries(&conversation, conversation.placed, 1)
+    Ok(conversation)
+}
+
+fn seed_entry(
+    conversation: &broca_session_store::fold::conversation::Conversation,
+    ordinal: u64,
+) -> Result<Option<broca_session_store::session::StoredEntry>, ImportRefusal> {
+    // The entire import is folded at once, so the entry and any following tool result are held.
+    broca_session_store::session::window_entries(conversation, ordinal, 1)
+        .map(|mut entries| entries.pop())
         .map_err(|not| {
             ImportRefusal::new(
                 "import_source_unmapped",
                 format!("the import seed's message {} isn't held", not.ordinal),
             )
-        })?
-        .pop()
-        .ok_or_else(|| {
-            ImportRefusal::new("import_empty", "the import seed placed no newest entry")
-        })?;
+        })
+}
+
+fn newest_of_seed(
+    conversation: &broca_session_store::fold::conversation::Conversation,
+) -> Result<ImportNewest, ImportRefusal> {
+    let entry = seed_entry(conversation, conversation.placed)?.ok_or_else(|| {
+        ImportRefusal::new("import_empty", "the import seed placed no newest entry")
+    })?;
     newest_of_entry(&entry)
 }
 

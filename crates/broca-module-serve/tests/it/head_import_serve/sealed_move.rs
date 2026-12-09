@@ -235,7 +235,7 @@ async fn sealed_move_pages_require_reader_and_end_on_release() {
     if let Some(dir) = recording() {
         std::fs::write(dir.join("sealed-list.json"), &bytes).unwrap();
     }
-    let sealed: Value = serde_json::from_slice(&bytes).unwrap();
+    let mut sealed: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(
         sealed["session"],
         json!({"runner":"broca","harness":"runner","session":"head"})
@@ -247,6 +247,26 @@ async fn sealed_move_pages_require_reader_and_end_on_release() {
     assert_eq!(sealed["tag_floor"], 40);
     assert!(sealed.get("project").is_none());
     assert_eq!(sealed["newest"], imported["result"]["newest"]);
+    for part in sealed["messages"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .filter_map(|row| row.get_mut("parts").and_then(Value::as_array_mut))
+        .flatten()
+    {
+        if part["kind"] == "tool_result" {
+            assert!(
+                part.get("edit_id").is_none() && part.get("digest").is_none(),
+                "{part}"
+            );
+        } else {
+            assert_eq!(part["edit_id"], part["part"], "{part}");
+            assert!(part["digest"].is_string(), "{part}");
+            let members = part.as_object_mut().unwrap();
+            members.remove("edit_id");
+            members.remove("digest");
+        }
+    }
     let added = &imported["result"]["moves"]["rows"][2]["mid"];
     let text = json!([{"part":"0","kind":"text"}]);
     assert_eq!(

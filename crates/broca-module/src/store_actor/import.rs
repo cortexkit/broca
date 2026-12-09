@@ -426,7 +426,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             },
         )
         .map_err(|refusal| (refusal, false))?;
-        let move_list = if let Some((source, setup)) = facts.move_setup {
+        let move_list = if let Some(move_setup) = facts.move_setup {
             let (meta, bytes) = crate::store_import::move_list::seal(
                 &key,
                 facts
@@ -434,11 +434,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     .move_list
                     .as_ref()
                     .expect("only a list import resolves its Setup"),
-                source,
-                setup,
+                move_setup,
                 &seed,
                 facts.now_ms,
                 facts.params.tag_floor.unwrap_or(0),
+                staged.head().appends_in_conversation.unwrap_or(false),
             )
             .map_err(|refusal| (refusal, false))?;
             seed.receipt.sealed_move = Some(meta);

@@ -7,17 +7,14 @@ use std::{
 };
 
 use broca_core::compaction_v2::{
-    entries::{project, Deliveries, EntryFacts as ProjectedFacts},
     metadata::{numbered_parts_of, NumberingKind},
     protocol::{part::Seal, rules::ProviderRules},
 };
-use broca_protocol::{
-    content::{ContentBlock, Message},
-    BindIdentity,
-};
+use broca_protocol::{content::ContentBlock, BindIdentity};
 use broca_session_store::{
-    record::{Record, SealedMove},
-    session::is_broca_id_form,
+    fold::conversation::Conversation,
+    record::SealedMove,
+    session::{is_broca_id_form, StoredEntry},
 };
 use broca_wire::head_import::{ImportNewest, MoveSourceMapFile, SealMoveList};
 use ck_session_import::head::omp;
@@ -259,6 +256,12 @@ struct DestinationPart {
     /// Text with no characters, which takes no number.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     empty: bool,
+    /// The part id a view can edit. Absent where `part` is only a position.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    edit_id: Option<String>,
+    /// The digest `session.entries` reports for the editable part.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    digest: Option<String>,
 }
 
 /// Builds the request once, using the entry ids, ordinals and digest of the staged import. The
@@ -266,14 +269,20 @@ struct DestinationPart {
 pub(crate) fn seal(
     destination: &BindIdentity,
     requested: &SealMoveList,
-    source: &SourceMap,
-    setup: MoveSetup,
+    (source, setup): (&SourceMap, MoveSetup),
     seed: &Seed,
     now: u64,
     tag_floor: u64,
+    appends_in_conversation: bool,
 ) -> Result<(SealedMove, Vec<u8>), ImportRefusal> {
-    let newest = super::newest_of_records(&seed.records)?;
-    let messages = rows(source, seed, &newest)?;
+    let (newest, messages) = {
+        // Match the destination's fold: delivered text can be kept separately or joined into
+        // the tool result, which changes the tool part's digest.
+        let conversation = super::fold_seed(&seed.records, appends_in_conversation)?;
+        let newest = super::newest_of_seed(&conversation)?;
+        let messages = rows(source, seed, &conversation, &newest)?;
+        (newest, messages)
+    };
     let messages_count = messages.len() as u64;
     let request = MoveRequest {
         session: Destination {
@@ -317,7 +326,12 @@ pub(crate) fn seal(
     Ok((meta, bytes))
 }
 
-fn rows(source: &SourceMap, seed: &Seed, newest: &ImportNewest) -> Result<Vec<Row>, ImportRefusal> {
+fn rows(
+    source: &SourceMap,
+    seed: &Seed,
+    conversation: &Conversation,
+    newest: &ImportNewest,
+) -> Result<Vec<Row>, ImportRefusal> {
     let placed: HashMap<_, _> = seed
         .receipt
         .moves
@@ -394,42 +408,19 @@ fn rows(source: &SourceMap, seed: &Seed, newest: &ImportNewest) -> Result<Vec<Ro
             "the source map does not account for every imported entry",
         ));
     }
-    let placed = placed_messages(&seed.records);
     for row in &mut rows {
         let Some(entry) = row.entry else { continue };
-        let (message, facts) = placed.get(&entry).ok_or_else(|| {
+        let stored = super::seed_entry(conversation, entry)?.ok_or_else(|| {
             ImportRefusal::new(
                 "import_source_unmapped",
                 format!("the import seed holds no message for entry {entry}"),
             )
         })?;
-        let (numbers, parts) = destination(message, facts);
+        let (numbers, parts) = destination(&stored)?;
         row.numbers = (!numbers.is_empty()).then_some(numbers);
         row.parts = Some(parts);
     }
     Ok(rows)
-}
-
-/// Each imported message with the entry facts the seed records for it, by entry ordinal. A
-/// message's `Input` record comes before its `EntryFacts`, with only its own call and ride
-/// records between them.
-fn placed_messages(
-    records: &[Record],
-) -> HashMap<u64, (&Message, &broca_session_store::record::EntryFacts)> {
-    let mut placed = HashMap::new();
-    let mut message = None;
-    for record in records {
-        match record {
-            Record::Input(input) => message = Some(&*input.message),
-            Record::EntryFacts(facts) => {
-                if let Some(message) = message.take() {
-                    placed.insert(facts.ordinal, (message, &**facts));
-                }
-            }
-            _ => {}
-        }
-    }
-    placed
 }
 
 /// A destination message's numbered parts and its whole top-level content, as a sealed row
@@ -437,31 +428,35 @@ fn placed_messages(
 ///
 /// A part is numbered by the rule `session.entries` numbers it by (`NumberingKind` and
 /// `numbered_parts_of`): the entry's `tag_base` plus the part's rank among the message's
-/// numbered parts. Part ids and seals come from the projection `session.entries` serves. That
-/// projection leaves out empty text and tool results, which it never serves as parts; their id
-/// is still their position, the form it gives every part it serves.
+/// numbered parts. Project the stored entry so tool calls include their results and delivered
+/// text, just as on `session.entries`. Parts the projection omits still carry their position.
 fn destination(
-    message: &Message,
-    facts: &broca_session_store::record::EntryFacts,
-) -> (Vec<PartNumber>, Vec<DestinationPart>) {
-    let projected = project(
-        std::slice::from_ref(message),
-        &[ProjectedFacts {
-            mid: facts.mid.clone(),
-            ordinal: facts.ordinal,
-            tag_base: Some(facts.tag_base),
-            ..ProjectedFacts::default()
-        }],
-        &Deliveries::new(),
-        true,
-    );
+    stored: &StoredEntry,
+) -> Result<(Vec<PartNumber>, Vec<DestinationPart>), ImportRefusal> {
+    let mut number = stored
+        .state
+        .facts
+        .as_ref()
+        .ok_or_else(|| {
+            ImportRefusal::new(
+                "import_source_unmapped",
+                format!("the import seed's entry {} has no facts", stored.ordinal),
+            )
+        })?
+        .tag_base;
+    let projected = broca_session_loop::entries::project(stored).map_err(|error| {
+        ImportRefusal::new(
+            "import_source_unmapped",
+            format!("the import seed's entry could not be projected: {error}"),
+        )
+    })?;
     // The projection names each part by its block's position, so the position finds it again.
     let served: HashMap<usize, _> = projected
+        .parts
         .iter()
-        .flat_map(|entry| &entry.parts)
         .filter_map(|part| Some((part.id.parse::<usize>().ok()?, part)))
         .collect();
-    let mut number = facts.tag_base;
+    let message = &stored.message;
     let mut numbers = Vec::new();
     let mut parts = Vec::with_capacity(message.content.len());
     for (index, block) in message.content.iter().enumerate() {
@@ -492,14 +487,17 @@ fn destination(
             signed: kind == "reasoning"
                 && served.is_some_and(|part| matches!(part.seal, Seal::Signed)),
             empty,
+            edit_id: served.map(|part| part.id.clone()),
+            digest: served.map(|part| part.digest.to_string()),
         });
     }
-    (numbers, parts)
+    Ok((numbers, parts))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use broca_protocol::content::Message;
 
     #[test]
     fn move_request_decodes_thalamus_recording() {
@@ -654,14 +652,23 @@ mod tests {
             ],
         }))
         .unwrap();
-        let newest = super::super::newest_of_records(&seed.records).unwrap();
-        let rows = rows(&source, &seed, &newest).unwrap();
+        let conversation = super::super::fold_seed(&seed.records, false).unwrap();
+        let newest = super::super::newest_of_seed(&conversation).unwrap();
+        let rows = rows(&source, &seed, &conversation, &newest).unwrap();
         (seed, rows)
     }
 
     #[test]
     fn sealed_rows_name_every_destination_part_and_number_the_numbered_ones() {
-        let (_, rows) = sealed_rows();
+        let (_, mut rows) = sealed_rows();
+        for part in rows
+            .iter_mut()
+            .filter_map(|row| row.parts.as_mut())
+            .flatten()
+        {
+            part.edit_id = None;
+            part.digest = None;
+        }
         let rows: Vec<_> = rows
             .iter()
             .map(|row| serde_json::to_value(row).unwrap())
@@ -719,12 +726,12 @@ mod tests {
     }
 
     /// Folds the seed the way the store folds an import and projects each entry with the
-    /// projector `session.entries` serves, so every part id, seal and number on the sealed
-    /// rows is the one a compaction provider reads after the import.
+    /// projector `session.entries` serves, so every part id, digest, seal and number on the
+    /// sealed rows is the one a compaction provider reads after the import.
     #[test]
     fn sealed_parts_and_numbers_match_what_session_entries_serves() {
         let (seed, rows) = sealed_rows();
-        let mut conversation = broca_session_store::fold::conversation::Conversation::new(true);
+        let mut conversation = broca_session_store::fold::conversation::Conversation::new(false);
         for record in seed
             .records
             .iter()
@@ -744,6 +751,11 @@ mod tests {
                 .unwrap();
             let parts = row.parts.as_ref().unwrap();
             let numbers = row.numbers.clone().unwrap_or_default();
+            for sealed in parts {
+                if sealed.empty || sealed.kind == "tool_result" {
+                    assert!(sealed.edit_id.is_none() && sealed.digest.is_none());
+                }
+            }
             for part in &served.parts {
                 let sealed = parts
                     .iter()
@@ -751,6 +763,8 @@ mod tests {
                     .unwrap_or_else(|| {
                         panic!("entry {} part {} is not on the row", entry.ordinal, part.id)
                     });
+                assert_eq!(sealed.edit_id.as_deref(), Some(part.id.as_str()));
+                assert_eq!(sealed.digest, Some(part.digest.to_string()));
                 assert_eq!(
                     sealed.signed,
                     sealed.kind == "reasoning" && matches!(part.seal, Seal::Signed),

@@ -2846,6 +2846,16 @@ are byte counts, starting at offset 0; a positive limit is capped at 1,048,576. 
 the first run has started. After that, an import retry can still identify its original list but
 cannot make it readable again. Another module is refused `compaction_not_permitted`.
 
+A sealed row with a destination message can carry `parts`, the message's top-level blocks
+in order. Each part has `part` and `kind`, with `call_id` on tool calls, `signed: true` on
+reasoning that retains a provider signature, and `empty: true` on empty text. New lists also
+carry `edit_id` and `digest` on each part that `session.entries` serves. These match that entry's
+part id and digest: use `edit_id` to name the part in a view's `Drop` or `Replace`, and use
+`digest` as `Replace.expect`. Both are absent on parts that `session.entries` does not serve,
+such as empty text and tool results, where `part` is only a position. Older lists may omit both
+members even for served parts. List access alone is enough to get these values before a plan
+admits `session.entries`.
+
 `session.install_view {view, tag_checkpoint?}` accepts the checkpoint only when it equals the
 highest imported part number, counting from `tag_floor`. Otherwise it refuses
 `tag_checkpoint_mismatch` with `detail: {expected, sent}` and does not install the view. A repeat
