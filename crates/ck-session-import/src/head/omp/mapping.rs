@@ -28,10 +28,11 @@ fn is_digest(digest: &str) -> bool {
 fn blob_path(blobs: &Path, digest: &str) -> io::Result<PathBuf> {
     let refused = || io::Error::from(io::ErrorKind::PermissionDenied);
     let is_link = |path| fs::symlink_metadata(path).is_ok_and(|meta| meta.is_symlink());
-    // A symlinked blob directory cannot have any direct children of the admitted directory.
-    if is_link(blobs) {
+    // Resolving a symlink or junction here would admit its target instead of the blob directory.
+    if broca_owner_only::is_reparse(&fs::symlink_metadata(blobs)?) {
         return Err(refused());
     }
+    let blobs = blobs.canonicalize()?;
     let candidate = blobs.join(digest);
     let path = candidate.canonicalize().map_err(|error| {
         if is_link(&candidate) {
@@ -40,7 +41,7 @@ fn blob_path(blobs: &Path, digest: &str) -> io::Result<PathBuf> {
             error
         }
     })?;
-    if path.parent() != Some(blobs)
+    if path.parent() != Some(blobs.as_path())
         || !path
             .file_name()
             .and_then(|name| name.to_str())

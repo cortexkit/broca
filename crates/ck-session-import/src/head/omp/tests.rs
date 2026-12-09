@@ -260,6 +260,52 @@ fn survey_and_import_report_same_typed_refusals() {
 }
 
 #[test]
+fn admits_a_blob_under_a_noncanonical_directory_path() {
+    let blobs = fixtures().join("blobs").join("..").join("blobs");
+    let mut validated = 0;
+    let mut check = |bytes: &[u8], mime: &str| {
+        validated += 1;
+        accept(bytes, mime)
+    };
+    read(
+        &journal("01-compaction"),
+        &blobs,
+        MAX_IMAGE_BYTES,
+        &mut check,
+    )
+    .unwrap();
+    assert_eq!(validated, 1);
+}
+
+#[test]
+fn blob_names_cannot_address_files_outside_blobs() {
+    let fixture = fixtures();
+    let blobs = fixture.join("blobs");
+    let outside = fixture.join("outside.png").canonicalize().unwrap();
+    let entry = String::from_utf8(journal("refuse-blob-missing")).unwrap();
+    let mut must_not_validate = |_: &[u8], _: &str| panic!("outside blob reached the validator");
+    for name in ["../outside.png", outside.to_str().unwrap()] {
+        let data = serde_json::to_string(&format!("blob:sha256:{name}")).unwrap();
+        let entry = entry.replace(
+            "\"blob:sha256:9eeefeb62e3272a1a8496ac941006f05a5fc97aa7a7a862731e1afb11d979147\"",
+            &data,
+        );
+        let err = read(
+            entry.as_bytes(),
+            &blobs,
+            MAX_IMAGE_BYTES,
+            &mut must_not_validate,
+        )
+        .unwrap_err();
+        assert_eq!(
+            (err.code, err.entry.as_deref()),
+            ("unknown_block", Some("00000003")),
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn blob_symlink_outside_agent_is_refused_without_media_validation() {
     let blobs = fixtures().join("blobs");
     let entry = journal("refuse-blob-outside");
@@ -285,6 +331,28 @@ fn blob_symlink_outside_agent_is_refused_without_media_validation() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn linked_blob_directory_is_not_admitted_as_the_blob_root() {
+    let scratch = broca_test_support::scratch_root().join("omp-linked-blobs");
+    fs::create_dir(&scratch).unwrap();
+    let blobs = scratch.join("blobs");
+    std::os::unix::fs::symlink(fixtures().join("blobs"), &blobs).unwrap();
+    let mut must_not_validate = |_: &[u8], _: &str| panic!("outside blob reached the validator");
+    let err = read(
+        &journal("01-compaction"),
+        &blobs,
+        MAX_IMAGE_BYTES,
+        &mut must_not_validate,
+    )
+    .unwrap_err();
+    assert_eq!(
+        (err.code, err.entry.as_deref()),
+        ("import_path_refused", Some("00000003"))
+    );
+    fs::remove_dir_all(scratch).unwrap();
+}
+
 #[test]
 fn size_limits_reject_sparse_journal_and_blob() {
     let scratch = broca_test_support::scratch_root().join("omp-reader-limits");
@@ -300,13 +368,8 @@ fn size_limits_reject_sparse_journal_and_blob() {
     let blobs = scratch.canonicalize().unwrap().join("blobs");
     fs::create_dir(&blobs).unwrap();
     let bytes = journal("01-compaction");
-    let digest = fs::read_dir(fixtures().join("blobs"))
-        .unwrap()
-        .map(Result::unwrap)
-        .find(|entry| entry.file_type().unwrap().is_file())
-        .unwrap()
-        .file_name();
-    File::create(blobs.join(digest))
+    let kept_image_digest = "5e3d382db4dd83d59aa5742793ad6b7903409e865c83bcbc54835049f043bc15";
+    File::create(blobs.join(kept_image_digest))
         .unwrap()
         .set_len(MAX_IMAGE_BYTES + 1)
         .unwrap();
