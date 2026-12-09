@@ -1690,9 +1690,9 @@ impl subc_client_rs::ModuleHandler for DefaultTextProvider {
 }
 
 /// The connection files of the rigs whose daemons fixtures build against (rich UI stamps,
-/// default system text), newest last. A case that starts its own daemon, as a restart case
-/// does, becomes the current one while its rig lives; when that rig drops, the daemon started
-/// before it is current again, so later cases never build against a stopped daemon.
+/// default system text), newest last. A restart case uses its own daemon while that rig lives;
+/// dropping the rig makes the previous daemon current again. A daemon isolated just to give
+/// the plan-note cases a fixed clock does not host these shared fixtures.
 #[derive(Default)]
 struct FixtureConnections(Arc<Mutex<FixtureEntries>>);
 
@@ -1703,6 +1703,14 @@ struct FixtureEntries {
 }
 
 impl FixtureConnections {
+    fn register_runner(
+        &self,
+        connection_file: PathBuf,
+        shared_fixtures: bool,
+    ) -> Option<FixtureRegistration> {
+        shared_fixtures.then(|| self.register(connection_file))
+    }
+
     /// Makes `connection_file` current until the returned registration drops.
     fn register(&self, connection_file: PathBuf) -> FixtureRegistration {
         let mut entries = self.0.lock().unwrap();
@@ -1720,6 +1728,17 @@ impl FixtureConnections {
         let entries = self.0.lock().unwrap();
         entries.live.last().map(|(_, path)| path.clone())
     }
+}
+
+#[test]
+fn the_cached_note_runner_never_takes_provider_registration_from_main() {
+    let fixtures = FixtureConnections::default();
+    let main_file = PathBuf::from("main/runtime/subc-connection.json");
+    let note_file = PathBuf::from("main/plan-notes/runtime/subc-connection.json");
+    let _main = fixtures.register_runner(main_file.clone(), true);
+    let notes = fixtures.register_runner(note_file, false);
+    assert_eq!(fixtures.current(), Some(main_file));
+    assert!(notes.is_none());
 }
 
 /// A rig's place in [`FixtureConnections`]. Dropping it removes only this rig's entry, even when
@@ -2068,6 +2087,8 @@ impl Drop for Live {
 struct BrocaSubject {
     shared: Arc<Shared>,
     routed_instances: Arc<tokio::sync::Mutex<HashMap<String, std::sync::Weak<Live>>>>,
+    #[cfg(feature = "test-clock")]
+    plan_note_runner: Arc<tokio::sync::OnceCell<Arc<Live>>>,
     model_url: String,
     /// The project root for legacy seeds; routed identities use the session-ref inventory.
     project_root: PathBuf,
@@ -2088,6 +2109,10 @@ struct BrocaSubject {
     bus: Option<Arc<bus::BusRig>>,
 }
 
+fn daemon_state_root(root: &Path) -> PathBuf {
+    root.join("broca-state")
+}
+
 impl BrocaSubject {
     async fn new(scratch: &Path) -> Self {
         enable_client_diagnostics();
@@ -2098,6 +2123,8 @@ impl BrocaSubject {
         Self {
             shared,
             routed_instances: Default::default(),
+            #[cfg(feature = "test-clock")]
+            plan_note_runner: Default::default(),
             model_url,
             project_root: project_root.canonicalize().unwrap(),
             dump_dir: None,
@@ -2146,6 +2173,7 @@ impl BrocaSubject {
         self.start_configured_inner(
             root,
             routed_session,
+            true,
             #[cfg(unix)]
             None,
         )
@@ -2156,6 +2184,7 @@ impl BrocaSubject {
         &self,
         root: &Path,
         routed_session: Option<&str>,
+        shared_fixtures: bool,
         #[cfg(unix)] upgrade: Option<&held_late_results::DaemonUpgradeRig>,
     ) -> Result<Live, HarnessError> {
         let routed = routed_session.is_some();
@@ -2165,7 +2194,7 @@ impl BrocaSubject {
         let data_home = root.join("data-home");
         let home = root.join("home");
         std::fs::create_dir_all(&home).map_err(|e| fail(e.to_string()))?;
-        let state_root = root.join("broca-state");
+        let state_root = daemon_state_root(root);
         seed_structured_output_catalog(&state_root).map_err(|e| fail(e.to_string()))?;
         if let Some(session) = routed_session {
             routed_accounts::seed_catalog(&state_root, &self.model_url, session)
@@ -2369,11 +2398,10 @@ impl BrocaSubject {
             Some(bus) => Some(bus.register(&connection_file).await),
             None => None,
         };
-        let fixture = (!routed).then(|| {
-            self.shared
-                .fixture_connections
-                .register(connection_file.clone())
-        });
+        let fixture = self
+            .shared
+            .fixture_connections
+            .register_runner(connection_file.clone(), shared_fixtures && !routed);
         publish_scope_fixtures(&scope_sync, &scope_events).await?;
         Ok(Live {
             daemon: Mutex::new(Some(daemon)),
@@ -4024,6 +4052,12 @@ impl LlmRunnerSubject for BrocaSubject {
         } else {
             routed_accounts::session_live(self, handle, session).await?
         };
+        #[cfg(feature = "test-clock")]
+        let private_live = if plan_notes::uses_history_markers(session) {
+            Some(plan_notes::cached_runner(self, handle).await?)
+        } else {
+            private_live
+        };
         let handle = private_live.as_deref().unwrap_or(handle);
         let connection = self.connection(handle, &stamp).await?;
         self.shared
@@ -4215,11 +4249,11 @@ impl LlmRunnerSubject for BrocaSubject {
     async fn plan_mid_run_apply_restart_observation(
         &self,
         state_root: &Path,
-        fixture: &cortexkit_role_llm_runner_conformance::PlanNotesFixture,
+        _fixture: &cortexkit_role_llm_runner_conformance::PlanNotesFixture,
         script: Script,
     ) -> Result<cortexkit_role_llm_runner_conformance::PlanMidRunApplyObservation, HarnessError>
     {
-        plan_mid_run::observe(self, state_root, fixture, script).await
+        plan_mid_run::observe(self, state_root, &plan_notes::mid_run_fixture(), script).await
     }
 
     /// A plan for `session.refresh` of `session`. `ChangedTools` is a tool-free plan: the
@@ -7456,6 +7490,8 @@ mod held_call_tests {
         BrocaSubject {
             shared,
             routed_instances: Default::default(),
+            #[cfg(feature = "test-clock")]
+            plan_note_runner: Default::default(),
             model_url: String::new(),
             project_root: PathBuf::new(),
             dump_dir: None,

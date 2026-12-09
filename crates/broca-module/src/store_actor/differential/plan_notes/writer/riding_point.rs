@@ -4,6 +4,78 @@ use broca_session_loop::Writer as _;
 const TTL_MS: u64 = 300_000;
 const SENT_AT: u64 = 1;
 
+#[tokio::test]
+async fn an_unmarked_anthropic_prefix_reconciles_at_the_next_run_start() {
+    notes_after_anthropic_send(false).await;
+}
+
+#[tokio::test]
+async fn implicit_anthropic_history_markers_keep_the_notes_pending() {
+    notes_after_anthropic_send(true).await;
+}
+
+async fn notes_after_anthropic_send(markers: bool) {
+    use broca_provider::{
+        families::AnthropicMessages,
+        wire::{CacheClass, CachePolicy, CacheTtl, FrozenRenderConfig, MarkerSyntax, WireFamily},
+    };
+
+    let plan_for = |system, tools: &[&str], name| {
+        let mut plan = plan(system, tools, None, None);
+        if !markers {
+            plan["cache"] = serde_json::json!({"ttl":"none"});
+        }
+        manifest(&plan, name)
+    };
+    let first = plan_for("before", &["read"], "plan-1");
+    let next = plan_for("after", &[], "plan-2");
+    let mut exec = claude(vec![
+        confirmed(text_step("a1", "first answer")),
+        text_step("a2", "second answer"),
+    ]);
+    let mut frozen: FrozenRenderConfig =
+        serde_json::from_value(exec.provider.render_config.take().unwrap()).unwrap();
+    frozen.cache = markers.then_some(CachePolicy {
+        version: 1,
+        class: CacheClass::Markers {
+            syntax: MarkerSyntax::AnthropicCacheControl,
+            ttl: CacheTtl::FiveMinutes,
+            max_breakpoints: 4,
+            lookback_blocks: 20,
+            tail: None,
+            omit_ttl: true,
+        },
+    });
+    exec.provider.render_config = Some(serde_json::to_value(&frozen).unwrap());
+    let sent = frozen.clone();
+    exec.provider.attempt_digest = Some(Arc::new(move |opts| {
+        broca_core::render::request_digest_hex(
+            &AnthropicMessages.render(&sent.for_step(opts), opts),
+        )
+    }));
+    let (module, executor) = module_with_executor(exec, true, true).await;
+    send_claude(&module, "r1", Some(&first)).await;
+    refresh(&module, 1, next, Some(NOTE)).await;
+    in_place::start_with_writer(
+        &module,
+        executor.clone(),
+        module.load().await,
+        ModelHandle::new("anthropic", "claude-opus-5-5"),
+        Some(SENT_AT),
+    )
+    .await;
+    let requests = executor.provider.inner.calls();
+    let rendered = AnthropicMessages.render(&frozen.for_step(&requests[0]), &requests[0]);
+    let old = broca_provider::cache_evidence::request_shape::from_body(frozen.family_id, &rendered)
+        .unwrap();
+    assert_eq!(!old.markers.is_empty(), markers);
+    let applied = records(&module).await.iter().any(|record| matches!(record, Record::RefreshApplied(apply) if apply.generation == 1 && apply.at_step.is_none()));
+    assert_eq!(applied, !markers);
+    assert_eq!(requests[1].tools.is_empty(), !markers);
+    let next = AnthropicMessages.render(&frozen.for_step(&requests[1]), &requests[1]);
+    assert_eq!(std::str::from_utf8(&next).unwrap().contains(NOTE), markers);
+}
+
 enum Lifetime {
     Reported,
     Unreported,

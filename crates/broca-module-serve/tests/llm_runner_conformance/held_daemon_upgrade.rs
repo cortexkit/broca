@@ -330,7 +330,7 @@ async fn daemon_upgrade_preserves_broca_run_feed_and_subscription_cursor() {
         .unwrap();
     let mut live = case
         .subject
-        .start_configured_inner(&rig.root, None, Some(&rig))
+        .start_configured_inner(&rig.root, None, true, Some(&rig))
         .await
         .unwrap();
     let _failure_logs = FailureLogGuard(&rig);
@@ -600,7 +600,7 @@ async fn daemon_upgrade_resume_deadline_recovers_the_held_run_after_crash() {
     let case = HeldCase::new("upgrade-missed-deadline").await;
     let mut live = case
         .subject
-        .start_configured_inner(&rig.root, None, Some(&rig))
+        .start_configured_inner(&rig.root, None, true, Some(&rig))
         .await
         .unwrap();
     let _failure_logs = FailureLogGuard(&rig);

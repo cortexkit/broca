@@ -9,6 +9,29 @@ use cortexkit_role_llm_runner_conformance::{
 
 pub(super) const SESSION: &str = "cf-plan_mid_run_apply_restart-broca";
 
+fn enable_mid_run_fixture(root: &Path) -> Result<PathBuf, HarnessError> {
+    let state = daemon_state_root(root);
+    let switch = state.join("test-mid-run-apply");
+    std::fs::create_dir_all(state)
+        .and_then(|()| std::fs::write(&switch, b"enabled\n"))
+        .map_err(|error| {
+            HarnessError::new(format!(
+                "enabling mid-run apply at {}: {error}",
+                switch.display()
+            ))
+        })?;
+    Ok(switch)
+}
+
+#[test]
+fn the_upgrade_switch_is_written_where_the_daemon_opens_its_session_store() {
+    let root = broca_test_support::scratch_root().join("mid-run-switch-location");
+    std::fs::create_dir_all(&root).unwrap();
+    let switch = enable_mid_run_fixture(&root).unwrap();
+    assert_eq!(switch, root.join("broca-state/test-mid-run-apply"));
+    assert!(switch.is_file());
+}
+
 pub(super) async fn observe(
     subject: &BrocaSubject,
     root: &Path,
@@ -16,8 +39,7 @@ pub(super) async fn observe(
     script: Script,
 ) -> Result<PlanMidRunApplyObservation, HarnessError> {
     let fail = |message: &str| HarnessError::new(message);
-    std::fs::write(root.join("test-mid-run-apply"), b"enabled\n")
-        .map_err(|error| HarnessError::new(error.to_string()))?;
+    let switch = enable_mid_run_fixture(root)?;
     subject.install_script(SESSION, script).await?;
     subject.hold_next_model_step(SESSION).await?;
     let mut live = subject.start(root).await?;
@@ -56,6 +78,12 @@ pub(super) async fn observe(
         .cloned()
         .unwrap_or_default();
     if observed.session_capabilities.get("mid_run_apply") != Some(&Value::Bool(true)) {
+        eprintln!(
+            "{SESSION} on {} did not declare mid_run_apply with {} present; send baseline: {}",
+            live.state_root.display(),
+            switch.display(),
+            sent["baseline"]
+        );
         return Ok(observed);
     }
     let run_id = sent["run_id"].clone();
@@ -226,12 +254,12 @@ fn from_value<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, Harness
     serde_json::from_value(value).map_err(|error| HarnessError::new(error.to_string()))
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn an_existing_session_can_gain_then_keep_the_declaration() -> Result<(), HarnessError> {
     let root = broca_test_support::scratch_root().join("mid-run-declaration-upgrade");
     std::fs::create_dir_all(&root).map_err(|error| HarnessError::new(error.to_string()))?;
     let subject = BrocaSubject::new(&root).await;
-    let fixture = plan_notes::fixture();
+    let fixture = plan_notes::mid_run_fixture();
     let model = plan_notes::model_for_session(SESSION).expect("the fixture has a model");
     let answer = |text| ScriptedTurn::new(vec![ScriptedPart::Text(text)]);
     subject
@@ -277,8 +305,7 @@ async fn an_existing_session_can_gain_then_keep_the_declaration() -> Result<(), 
 
     drop(route);
     drop(live);
-    let switch = root.join("test-mid-run-apply");
-    std::fs::write(&switch, b"enabled\n").map_err(|error| HarnessError::new(error.to_string()))?;
+    let switch = enable_mid_run_fixture(&root)?;
     let live = subject.restart(&root).await?;
     let route = subject
         .session_route(&live, SESSION, &subject.owner_stamp())
@@ -289,7 +316,13 @@ async fn an_existing_session_can_gain_then_keep_the_declaration() -> Result<(), 
     subject.hold_next_model_step(SESSION).await?;
     let second = reply(&route, "session.send", fields(false, "declare-now")).await?;
     subject.await_model_step(SESSION).await?;
-    assert!(result(&reply(&route, "session.baseline", json!({})).await?));
+    let upgraded = reply(&route, "session.baseline", json!({})).await?;
+    assert!(
+        result(&upgraded),
+        "{SESSION} on {} did not gain mid_run_apply with {} present: {upgraded}",
+        live.state_root.display(),
+        switch.display()
+    );
     reply(
         &route,
         "session.refresh",
