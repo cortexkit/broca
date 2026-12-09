@@ -146,14 +146,14 @@ impl Route {
     }
 
     /// What the step's attempts record about its route: the fallback reasoning its request left
-    /// out, and, on a `client`-mode step sent to a fallback target, that target.
+    /// out and the fallback model, if the step was sent to one.
     pub fn routing(&self) -> StepRouting<'_> {
         StepRouting {
             removed: &self.removed,
             routed_model: self
                 .fallback
                 .as_ref()
-                .filter(|_| self.client.is_some() && self.route == StepRoute::Fallback),
+                .filter(|_| self.route == StepRoute::Fallback),
         }
     }
 
@@ -417,6 +417,10 @@ pub(crate) fn carries_notes(config: &serde_json::Value, opts: &CallOptions) -> b
                 opts,
             )
     })
+}
+
+pub(crate) fn has_configured_fallback(provider: &impl Provider) -> bool {
+    provider.refusal_fallback_model().is_some() || provider.refusal_fallback_plan().is_some()
 }
 
 /// What a committed step records about the refusal fallback.

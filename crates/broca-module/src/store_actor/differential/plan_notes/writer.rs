@@ -75,6 +75,50 @@ async fn queued_late_incompatible_route_full_applies_without_resubmission() {
     late_incompatible_route(true).await;
 }
 
+#[tokio::test]
+async fn late_reconciliation_without_a_sent_attempt_cannot_apply() {
+    let first = manifest(&plan("before", &["read"], None, None), "plan-1");
+    let pending = manifest(&plan("after", &["read", "search"], None, None), "plan-2");
+    let executor = responses(vec![text_step("a1", "ready"), text_step("a2", "done")]);
+    let (module, executor) = module_with_executor(executor, true, true).await;
+    send_on_same_model(&module, "r1", Some(&first)).await;
+    let log = records(&module).await;
+    assert!(log
+        .iter()
+        .any(|record| matches!(record, Record::RunStart(start) if start.run_id == "r1")));
+    assert!(!log
+        .iter()
+        .any(|record| matches!(record, Record::Attempt(attempt) if attempt.sent_at_ms.is_some())));
+    refresh(&module, 1, pending, Some(NOTE)).await;
+
+    // The old RunStart was Responses, but without an attempt it cannot prove the path to the
+    // provider. Resolve the same logical model to Chat, which also cannot carry this note.
+    *executor.next_render_config.lock().unwrap() =
+        Some(serde_json::to_value(openai_chat_frozen_config("gpt-4o")).unwrap());
+    send_on_same_model(&module, "r2", None).await;
+    let calls = executor.provider.inner.calls();
+    assert_eq!(names(&calls[1]), ["read"]);
+    assert!(!shown(&calls[1]).iter().any(|(_, _, text)| text == NOTE));
+    let log = records(&module).await;
+    assert!(log
+        .iter()
+        .any(|record| matches!(record, Record::RunStart(start) if start.run_id == "r2")));
+    assert!(!log
+        .iter()
+        .any(|record| matches!(record, Record::RefreshApplied(_))));
+    assert_eq!(
+        module
+            .load()
+            .await
+            .operations
+            .plan
+            .as_ref()
+            .and_then(|plan| plan.pending.as_ref())
+            .map(|change| change.generation),
+        Some(1)
+    );
+}
+
 async fn late_incompatible_route(ordered: bool) {
     use crate::{actor::SendKey, RunKind};
     let first = manifest(&plan("before", &["read"], None, None), "plan-1");

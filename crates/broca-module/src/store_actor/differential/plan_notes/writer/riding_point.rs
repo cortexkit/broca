@@ -50,6 +50,136 @@ async fn a_recent_warm_prevents_a_run_start_cache_lapse() {
 }
 
 #[tokio::test]
+async fn a_refrozen_hour_cache_is_still_live_six_minutes_after_its_send() {
+    use broca_provider::wire::{CacheClass, CachePolicy, CacheTtl, MarkerSyntax};
+    use broca_session_store::{
+        backend::MemoryBackend,
+        codec::Digest,
+        head::SessionTriple,
+        record::{ConfigRefrozen, Warmed},
+        session::Session,
+    };
+
+    let first = manifest(&plan("before", &["read"], None, None), "plan-1");
+    let model = ModelHandle::new("bedrock", "claude-opus-5-5");
+    let config = |ttl| {
+        let mut frozen = broca_provider::families::bedrock_frozen_config("claude-opus-5-5");
+        frozen.cache = Some(CachePolicy {
+            version: 1,
+            class: CacheClass::Markers {
+                syntax: MarkerSyntax::BedrockCachePoint,
+                ttl,
+                max_breakpoints: 4,
+                lookback_blocks: 20,
+                tail: None,
+                omit_ttl: false,
+            },
+        });
+        frozen
+    };
+    let mut exec = executor(vec![confirmed(text_step("a1", "ready"))], None);
+    exec.provider.render_config =
+        Some(serde_json::to_value(config(CacheTtl::FiveMinutes)).unwrap());
+    let (module, executor) = module_with_executor(exec, false, false).await;
+    let mut req = request("r1");
+    req.model = model.clone();
+    send_request(&module, "r1", Some(&first), &mut req).await;
+    let original = module.load().await;
+    let parts = module
+        .registry
+        .store_runtime()
+        .unwrap()
+        .parts_for(
+            broca_records::session_storage::StorageClass::Ordinary,
+            original.head().cipher(),
+        )
+        .clone();
+    let mut log = records(&module).await;
+    let attempt_at = log.iter().position(|record| matches!(record, Record::Attempt(attempt) if attempt.sent_at_ms == Some(SENT_AT))).unwrap();
+    let Record::Attempt(attempt) = &log[attempt_at] else {
+        unreachable!()
+    };
+    let request_body_sha256 = attempt.request_body_sha256;
+    let refreeze = |ttl| {
+        let frozen = config(ttl);
+        Record::ConfigRefrozen(ConfigRefrozen {
+            run_id: "r1".into(),
+            ts_ms: None,
+            renderer_version: frozen.renderer_version,
+            render_config: serde_json::to_value(frozen).unwrap(),
+        })
+    };
+    log.insert(attempt_at, refreeze(CacheTtl::OneHour));
+    // A later config does not replace the config of the request that already touched the cache.
+    log.insert(attempt_at + 2, refreeze(CacheTtl::FiveMinutes));
+    let mut session = Session::create(
+        MemoryBackend::default(),
+        original.address().clone(),
+        SessionTriple {
+            project_root: module.key.project_root.to_string_lossy().into_owned(),
+            harness: module.key.harness.clone(),
+            session: module.key.session.clone(),
+        },
+        &broca_session_store::keys::DeploymentKey::new(1, &[7; 32]),
+        true,
+    )
+    .await
+    .unwrap();
+    session.append(&log, true).await.unwrap();
+    let mut actor =
+        crate::store_actor::StoreActor::new(module.key.clone(), session, executor, Box::new(parts));
+    let send = actor.session.operations().last_cache_send.as_ref();
+    assert_eq!(send.unwrap().sent_at_ms, SENT_AT);
+    assert!(
+        !actor
+            .reported_cache_lapsed(send, &model, SENT_AT + 360_000)
+            .await
+    );
+    assert!(
+        actor
+            .reported_cache_lapsed(send, &model, SENT_AT + 3_600_001)
+            .await
+    );
+    let warm_at = SENT_AT + 1_000;
+    actor
+        .session
+        .append(
+            &[Record::Warmed(Warmed {
+                run_id: "r1".into(),
+                step_id: 1,
+                trigger: None,
+                request_body_sha256,
+                warm_body_sha256: Digest([2; 32]),
+                usage: Default::default(),
+                served_account_ref: None,
+                sent_at_ms: warm_at,
+                ttl_ms: Some(3_600_000),
+                expires_at_ms: Some(warm_at + 3_600_000),
+                attempt_id: None,
+                billing: None,
+                ratelimit_headers: None,
+                reached_cache: Some(true),
+                requested_cache_ttl_ms: None,
+            })],
+            true,
+        )
+        .await
+        .unwrap();
+    let warm = actor.session.operations().last_cache_send.as_ref();
+    assert_eq!(warm.unwrap().sent_at_ms, warm_at);
+    assert!(
+        !actor
+            .reported_cache_lapsed(warm, &model, warm_at + 3_600_000)
+            .await
+    );
+    assert!(
+        actor
+            .reported_cache_lapsed(warm, &model, warm_at + 3_600_001)
+            .await
+    );
+}
+
+#[tokio::test]
 async fn a_new_logical_model_reconciles_the_pending_plan() {
     let first = manifest(&plan("before", &["read"], None, None), "plan-1");
     let pending = manifest(&plan("after", &[], None, None), "plan-2");

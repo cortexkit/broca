@@ -133,7 +133,11 @@ where
         .filter(|cut| cut.step_id.0 == step_id)
     {
         let request = cut.request_facts.take();
-        let record = attempt::cut_attempt_record(&run_id, cut)?;
+        let record = attempt::cut_attempt_record(
+            &run_id,
+            cut,
+            crate::refusal::has_configured_fallback(seams.provider),
+        )?;
         if let Some(request) = request {
             attempt::stage_request(writer, &record, &request);
         }

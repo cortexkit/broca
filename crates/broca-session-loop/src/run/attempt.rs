@@ -82,6 +82,7 @@ pub(super) fn attempt_record(
         account_limit_pause,
         request,
         routed_model,
+        sent_on_primary,
     } = context;
     let disposition = account_limit_pause
         .then(|| {
@@ -125,6 +126,8 @@ pub(super) fn attempt_record(
             ROUTED_MODEL.into(),
             serde_json::to_value(model).map_err(|e| invalid(&e.to_string()))?,
         );
+    } else if *sent_on_primary && attempt.sent_at_ms.is_some() {
+        fields.insert("sent_on_primary".into(), Value::Bool(true));
     }
     let telemetry = (!fields.is_empty()).then(|| Value::Object(std::mem::take(fields)));
     Ok(Record::Attempt(Attempt {
@@ -192,8 +195,10 @@ pub(super) fn stage_request(
 pub(super) fn cut_attempt_record(
     run_id: &str,
     cut: broca_core::SealedAttempt,
+    has_configured_fallback: bool,
 ) -> Result<Record, LoopError> {
     let context = AttemptContext {
+        sent_on_primary: cut.routed_model.is_none() && has_configured_fallback,
         routed_model: cut.routed_model,
         ..AttemptContext::default()
     };
@@ -241,6 +246,9 @@ pub(super) struct AttemptContext {
     /// The fallback target the request went to instead of the run's own model, when recorded
     /// for billing.
     pub routed_model: Option<broca_protocol::request::ModelHandle>,
+    /// A source send when a fallback was configured. An older record with neither marker
+    /// cannot prove which model handled the request.
+    pub sent_on_primary: bool,
 }
 
 /// What a step's request offers its provider, for the step events that compare requests: its

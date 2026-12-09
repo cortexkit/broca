@@ -96,6 +96,23 @@ impl<B: SessionBackend + Send + Sync + 'static> super::StoreActor<B> {
             .map_err(|error| format!("read start of last sending run: {error:?}"))?
             .ok_or("the last sending run has no start")?;
         let routed = routed_model(&attempt)?;
+        if routed.is_none()
+            && !attempt
+                .telemetry
+                .as_ref()
+                .is_some_and(|telemetry| telemetry.parse()["sent_on_primary"] == true)
+        {
+            let config = broca_session_loop::run::run_config_of_start(&start, &self.parts)
+                .map_err(|error| format!("read last sending run's render config: {error:?}"))?;
+            let configured_fallback = ["refusal_fallback", "refusal_fallback_plan"]
+                .into_iter()
+                .any(|field| !config.frozen_render_config[field].is_null());
+            // Before source sends had their own marker, absence did not distinguish a source
+            // send from a fallback. Neither route is evidence that the cache is lost.
+            if configured_fallback {
+                return Ok(None);
+            }
+        }
         let ran_on_primary = routed.is_none();
         let model = routed.unwrap_or(start.model);
         let variant = start
@@ -293,21 +310,16 @@ impl<B: SessionBackend + Send + Sync + 'static> super::StoreActor<B> {
         };
         let lifetime = async {
             let start = self.session.find_run_start(&send.run_id).await.ok()??;
-            if &start.model != model {
+            if broca_protocol::session_change::model_key(&start.model)
+                != broca_protocol::session_change::model_key(model)
+            {
                 return None;
             }
-            let part = start
-                .setup
-                .iter()
-                .find(|part| part.kind == PartKind::RenderConfig)?;
-            let blob = broca_session_loop::parts::shared(&self.parts, part).ok()?;
-            let render = start.render_config(blob).ok()?;
-            let frozen: FrozenRenderConfig =
-                serde_json::from_value(Arc::unwrap_or_clone(render)).ok()?;
+            let frozen = self.cache_send_render(send, &start).await?;
             // A model request or a cache-warming send can refresh the timestamp. The stored
             // fact identifies its run but not which route reached the cache. If that run could
             // use a refusal fallback, the primary route's reported lifetime is not enough.
-            if frozen.refusal_fallback.is_some() {
+            if frozen.refusal_fallback.is_some() || frozen.refusal_fallback_plan.is_some() {
                 return None;
             }
             cache_lifetime(
@@ -318,6 +330,74 @@ impl<B: SessionBackend + Send + Sync + 'static> super::StoreActor<B> {
         }
         .await;
         matches!(lifetime, Some(CacheLifetime::Explicit(ttl)) if now_ms.saturating_sub(send.sent_at_ms) > ttl)
+    }
+
+    /// Walk back to the configuration in force when the cached prefix was sent, not when
+    /// the cache was warmed or the run last refroze its configuration.
+    async fn cache_send_render(
+        &self,
+        send: &CacheSend,
+        start: &broca_session_store::record::RunStart,
+    ) -> Option<FrozenRenderConfig> {
+        let mut warmed_prefix = None;
+        let mut reached_source = false;
+        let mut refrozen = None;
+        self.session
+            .ledger_tail_until(|record| {
+                match record {
+                    Record::Attempt(attempt)
+                        if !reached_source && attempt.run_id == send.run_id =>
+                    {
+                        reached_source = match warmed_prefix {
+                            Some((step, digest)) => {
+                                attempt.step_id == step
+                                    && attempt.request_body_sha256 == digest
+                                    && attempt.sent_at_ms.is_some()
+                            }
+                            None => {
+                                attempt.reached_cache == Some(true)
+                                    && attempt.sent_at_ms == Some(send.sent_at_ms)
+                                    && attempt.requested_cache_ttl_ms == send.requested_ttl_ms
+                            }
+                        };
+                    }
+                    Record::Warmed(warm)
+                        if !reached_source
+                            && warmed_prefix.is_none()
+                            && warm.run_id == send.run_id
+                            && warm.reached_cache == Some(true)
+                            && warm.sent_at_ms == send.sent_at_ms
+                            && warm.requested_cache_ttl_ms == send.requested_ttl_ms =>
+                    {
+                        warmed_prefix = Some((warm.step_id, warm.request_body_sha256));
+                    }
+                    Record::ConfigRefrozen(config)
+                        if reached_source && config.run_id == send.run_id =>
+                    {
+                        refrozen = Some(config.render_config.clone());
+                        return true;
+                    }
+                    Record::RunStart(start) if start.run_id == send.run_id => return true,
+                    _ => {}
+                }
+                false
+            })
+            .await
+            .ok()?;
+        if !reached_source {
+            return None;
+        }
+        let render = if let Some(render) = refrozen {
+            render
+        } else {
+            let part = start
+                .setup
+                .iter()
+                .find(|part| part.kind == PartKind::RenderConfig)?;
+            let blob = broca_session_loop::parts::shared(&self.parts, part).ok()?;
+            Arc::unwrap_or_clone(start.render_config(blob).ok()?)
+        };
+        serde_json::from_value(render).ok()
     }
 }
 

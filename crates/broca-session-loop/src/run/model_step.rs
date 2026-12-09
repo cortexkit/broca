@@ -59,6 +59,8 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
         account_limit_pause,
         request,
         routed_model: routing.routed_model.cloned(),
+        sent_on_primary: routing.routed_model.is_none()
+            && crate::refusal::has_configured_fallback(seams.provider),
     };
     // The seal lets a graceful stop collect the attempt in flight. The cache-warming driver
     // also uses it to learn which requests touched the model provider's cache.

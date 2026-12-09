@@ -3005,7 +3005,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             notes_route = Some((last_model.map(model_key), sent_effort_rebuild));
             let cache_lost = plan.flushed_since_accept
                 || sent_effort_rebuild
-                || last_model.is_some_and(|previous| previous != model)
+                || last_model.is_some_and(|previous| model_key(previous) != model_key(model))
                 || adds_compaction
                 || Box::pin(self.reported_cache_lapsed(last_cache, model, now_ms)).await;
             let rewrites_history = match last.as_ref() {
