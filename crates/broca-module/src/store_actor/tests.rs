@@ -1650,8 +1650,7 @@ async fn a_sign_in_pause_resumes_on_its_retry() {
     );
 }
 
-/// While a run is running, a send naming another routing decision is refused before its key is
-/// looked at.
+/// A send joining or retrying a running run cannot change that run's routing decision.
 #[tokio::test]
 async fn a_running_runs_routing_decision_is_fixed() {
     let gate = Arc::new(Notify::new());
@@ -1669,13 +1668,114 @@ async fn a_running_runs_routing_decision_is_fixed() {
     let mut other = request("first");
     other.route_decision_id = Some("decision-2".into());
     assert_eq!(
-        send_with(&commands, "r-k1", other, SendKey::SendId("k1".into())).await,
+        send_with(
+            &commands,
+            "r-k1",
+            other.clone(),
+            SendKey::SendId("k1".into())
+        )
+        .await,
+        SendOutcome::RouteDecisionFixed
+    );
+    other.tools = None;
+    assert_eq!(
+        send_as(
+            &commands,
+            "r2",
+            other.clone(),
+            SendKey::Minted,
+            broca_protocol::Delivery::Steer,
+        )
+        .await,
+        SendOutcome::RouteDecisionFixed
+    );
+    assert_eq!(
+        send_ordered(&commands, "r3", other, &["steer", "idle_start"], None)
+            .await
+            .unwrap(),
         SendOutcome::RouteDecisionFixed
     );
     gate.notify_one();
     idle(&commands).await;
     drop(commands);
     assert_eq!(texts(&served.await.unwrap()).await, ["first", "hello"]);
+}
+
+#[tokio::test]
+async fn a_queued_send_freezes_its_own_routing_decision() {
+    assert_queued_routing_decisions(None).await;
+}
+
+#[tokio::test]
+async fn an_idle_start_only_send_freezes_its_own_routing_decision() {
+    assert_queued_routing_decisions(Some(&["idle_start"])).await;
+}
+
+async fn assert_queued_routing_decisions(modes: Option<&[&str]>) {
+    let gate = Arc::new(Notify::new());
+    let hold = Arc::new(Hold::default());
+    let mut executor = executor(
+        vec![text_step("a1", "hello"), text_step("a2", "again")],
+        Some(Arc::clone(&gate)),
+    );
+    executor.provider.hold = Some(Arc::clone(&hold));
+    let (commands, served, _) = actor(executor).await;
+    let mut first = request("first");
+    first.route_decision_id = Some("decision-1".into());
+    assert!(matches!(
+        send_with(&commands, "r1", first, SendKey::Minted).await,
+        SendOutcome::Active { .. }
+    ));
+    broca_test_support::wait_for("the first model call", hold.reached.notified(), || {
+        format!("actor finished: {}", served.is_finished())
+    })
+    .await;
+
+    let mut second = untooled("second");
+    second.route_decision_id = Some("decision-2".into());
+    let outcome = match modes {
+        Some(modes) => send_ordered(&commands, "r2", second, modes, None)
+            .await
+            .unwrap(),
+        None => send_with(&commands, "r2", second, SendKey::Minted).await,
+    };
+    assert_eq!(
+        outcome,
+        SendOutcome::Pending {
+            submission_id: broca_protocol::SubmissionId("sub-r2".into()),
+        }
+    );
+    gate.notify_one();
+    broca_test_support::wait_for(
+        "the queued run's model call",
+        hold.reached.notified(),
+        || format!("actor finished: {}", served.is_finished()),
+    )
+    .await;
+    gate.notify_one();
+    idle(&commands).await;
+    drop(commands);
+
+    let session = served.await.unwrap();
+    assert_eq!(texts(&session).await, ["first", "hello", "second", "again"]);
+    assert!(session.operations().queue.is_empty());
+    let decisions: Vec<_> = session
+        .open_log_records()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|(_, record)| match record {
+            Record::RunStart(start) => Some((start.run_id, start.route_decision_id)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        decisions,
+        [
+            ("r1".into(), Some("decision-1".into())),
+            ("r2".into(), Some("decision-2".into())),
+        ]
+    );
 }
 
 /// A send while a run runs is queued durably, answered `pending`, and starts when that run ends,
@@ -2448,6 +2548,16 @@ fn send_idle_start(
     request: SubmissionRequest,
     manifest: Option<broca_records::record::PlanManifest>,
 ) -> oneshot::Receiver<SendOutcome> {
+    send_ordered(commands, run_id, request, &["idle_start"], manifest)
+}
+
+fn send_ordered(
+    commands: &mpsc::UnboundedSender<LineageCmd>,
+    run_id: &str,
+    request: SubmissionRequest,
+    modes: &[&str],
+    manifest: Option<broca_records::record::PlanManifest>,
+) -> oneshot::Receiver<SendOutcome> {
     let (reply, answer) = oneshot::channel();
     commands
         .send(LineageCmd::Send {
@@ -2470,7 +2580,7 @@ fn send_idle_start(
                 })
             }),
             order: Some(Box::new(
-                serde_json::from_value(serde_json::json!({"modes": ["idle_start"]})).unwrap(),
+                serde_json::from_value(serde_json::json!({"modes": modes})).unwrap(),
             )),
             reply,
         })

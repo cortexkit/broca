@@ -1583,34 +1583,26 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         return false;
                     }
                 }
-                // The account route chose the running run's account at its admission, so a send
-                // joining that run, or retrying it, can't name another one; a send that only
-                // leaves the route out keeps the run's.
+                // A send joining or retrying the running run keeps the routing frozen at its
+                // admission. A send that queues its own run can name different routing.
                 let joins_running = delivery == broca_protocol::Delivery::Steer
                     || order.as_ref().is_some_and(ordered::joins_a_run);
-                if let (Some(requested), Some(start)) = (
-                    &request.account_route,
-                    self.running()
-                        .and_then(|run| run.start.as_ref())
-                        .filter(|start| joins_running || start.run_id == run_id.0),
-                ) {
-                    if frozen_account_route(start).as_ref() != Some(requested) {
+                if let Some(start) = self
+                    .running()
+                    .and_then(|run| run.start.as_ref())
+                    .filter(|start| joins_running || start.run_id == run_id.0)
+                {
+                    if request.account_route.as_ref().is_some_and(|requested| {
+                        frozen_account_route(start).as_ref() != Some(requested)
+                    }) {
                         let _ = reply.send(SendOutcome::AccountRouteFixed);
                         return false;
                     }
-                }
-                // A running run's routing decision is fixed, and a send naming another is
-                // refused before its key is looked at.
-                if let Some(fixed) = self.running().map(|run| {
-                    run.start
-                        .as_ref()
-                        .and_then(|start| start.route_decision_id.as_ref())
-                }) {
-                    if let Some(requested) = &request.route_decision_id {
-                        if Some(requested) != fixed {
-                            let _ = reply.send(SendOutcome::RouteDecisionFixed);
-                            return false;
-                        }
+                    if request.route_decision_id.as_ref().is_some_and(|requested| {
+                        start.route_decision_id.as_ref() != Some(requested)
+                    }) {
+                        let _ = reply.send(SendOutcome::RouteDecisionFixed);
+                        return false;
                     }
                 }
                 let mut identity = None;
