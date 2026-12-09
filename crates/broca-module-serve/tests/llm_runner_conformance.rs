@@ -2089,6 +2089,8 @@ struct BrocaSubject {
     routed_instances: Arc<tokio::sync::Mutex<HashMap<String, std::sync::Weak<Live>>>>,
     #[cfg(feature = "test-clock")]
     plan_note_runner: Arc<tokio::sync::OnceCell<Arc<Live>>>,
+    #[cfg(feature = "test-clock")]
+    test_mid_run_apply: bool,
     model_url: String,
     /// The project root for legacy seeds; routed identities use the session-ref inventory.
     project_root: PathBuf,
@@ -2125,6 +2127,8 @@ impl BrocaSubject {
             routed_instances: Default::default(),
             #[cfg(feature = "test-clock")]
             plan_note_runner: Default::default(),
+            #[cfg(feature = "test-clock")]
+            test_mid_run_apply: false,
             model_url,
             project_root: project_root.canonicalize().unwrap(),
             dump_dir: None,
@@ -7492,6 +7496,8 @@ mod held_call_tests {
             routed_instances: Default::default(),
             #[cfg(feature = "test-clock")]
             plan_note_runner: Default::default(),
+            #[cfg(feature = "test-clock")]
+            test_mid_run_apply: false,
             model_url: String::new(),
             project_root: PathBuf::new(),
             dump_dir: None,
