@@ -595,7 +595,7 @@ async fn omp_seals_fixture_one_including_its_compaction_entry_and_keeps_all_sour
 }
 
 #[tokio::test]
-async fn omp_seals_nonidentity_source_parts_only_for_copied_top_level_blocks() {
+async fn omp_seals_original_journal_types_roles_and_source_parts() {
     let mut rig = Rig::start("source-parts").await;
     rig.copy_image();
     let path = rig.agent.join("sessions/fixture/source-parts.jsonl");
@@ -603,7 +603,9 @@ async fn omp_seals_nonidentity_source_parts_only_for_copied_top_level_blocks() {
         json!({"type":"session", "id":"source-parts", "version":3}),
         json!({"type":"message", "id":"user", "parentId":null,
             "message":{"role":"user", "content":"Open a file."}}),
-        json!({"type":"message", "id":"assistant", "parentId":"user",
+        json!({"type":"compaction", "id":"summary", "parentId":"user",
+            "firstKeptEntryId":"user", "summary":"Context so far."}),
+        json!({"type":"message", "id":"assistant", "parentId":"summary",
         "message":{"role":"assistant", "content":[
             {"type":"redactedThinking", "data":"omitted"},
             {"type":"thinking", "thinking":"Check the file."},
@@ -618,6 +620,10 @@ async fn omp_seals_nonidentity_source_parts_only_for_copied_top_level_blocks() {
         json!({"type":"custom_message", "id":"rendered", "parentId":"tool", "content":[
             {"type":"fallback"}, {"type":"text", "text":"Rendered custom message."},
         ]}),
+        json!({"type":"branch_summary", "id":"branch", "parentId":"rendered",
+            "summary":"Context from another branch."}),
+        json!({"type":"message", "id":"bash", "parentId":"branch",
+            "message":{"role":"bashExecution", "command":"pwd", "output":"/work"}}),
     ];
     let bytes = journal
         .iter()
@@ -633,9 +639,22 @@ async fn omp_seals_nonidentity_source_parts_only_for_copied_top_level_blocks() {
     assert_eq!(kind, FrameType::Response, "{body}");
     let sealed = rig.sealed_request(&body["result"]["list"]).await;
     let rows = sealed["messages"].as_array().unwrap();
-    assert_eq!(rows.len(), 4, "{sealed}");
-    for (row, mid) in rows.iter().zip(["user", "assistant", "tool", "rendered"]) {
+    let expected = [
+        ("summary", json!({"type":"compaction"})),
+        ("user", json!({"type":"message", "role":"user"})),
+        ("assistant", json!({"type":"message", "role":"assistant"})),
+        (
+            "tool",
+            json!({"type":"message", "role":"toolResult", "has_tool_call_id":true}),
+        ),
+        ("rendered", json!({"type":"custom_message"})),
+        ("branch", json!({"type":"branch_summary"})),
+        ("bash", json!({"type":"message", "role":"bashExecution"})),
+    ];
+    assert_eq!(rows.len(), expected.len(), "{sealed}");
+    for (row, (mid, pi)) in rows.iter().zip(expected) {
         assert_eq!(row["source_mid"], mid);
+        assert_eq!(row["pi"], pi, "{row}");
         if mid == "assistant" {
             assert_eq!(row["source_parts"], json!([1, 2, 3, 4]));
         } else {

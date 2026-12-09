@@ -717,6 +717,7 @@ fn read_omp_source(
         .is_some()
         .then(|| Vec::with_capacity(imported.rows.len()));
     let mut source_parts = HashMap::new();
+    let mut pi = HashMap::new();
     for row in imported.rows {
         let mid = row.message.mid.as_ref().ok_or_else(|| {
             ImportRefusal::new(
@@ -728,6 +729,7 @@ fn read_omp_source(
             coordinates.push(serde_json::json!({
                 "id": mid, "source_mid": mid, "source_entry": row.source_entry,
             }));
+            pi.insert(mid.clone(), row.pi);
             if let Some(parts) = row.source_parts.filter(|parts| {
                 !row.finished_summary && (0u32..).zip(parts).any(|(index, &part)| index != part)
             }) {
@@ -749,7 +751,7 @@ fn read_omp_source(
                 "source": {"harness": "omp", "session": imported.metadata.session},
                 "rows": rows,
             }))
-            .map(|source| source.with_omp_source_parts(source_parts))
+            .map(|source| source.with_omp_source_facts(source_parts, pi))
         })
         .transpose()
         .map_err(|error| {

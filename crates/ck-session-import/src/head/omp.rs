@@ -80,8 +80,17 @@ pub struct Row {
     /// message, counting even dropped source blocks. Absent for tool results (whose parts
     /// are nested), rendered wrappers and summaries, which have no top-level block mapping.
     pub source_parts: Option<Vec<u32>>,
+    pub pi: EntryFacts,
     /// `mid` always holds the Oh My Pi entry id, including on summaries.
     pub message: HeadMessage,
+}
+
+/// Journal facts used for Pi numbering even when the imported message's role differs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryFacts {
+    pub entry_type: String,
+    pub role: Option<String>,
+    pub has_tool_call_id: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq)]

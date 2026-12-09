@@ -11,7 +11,7 @@ use serde_json::Value;
 use super::context::{truthy, Context, Selected, NOTEBOOK};
 use super::execution;
 use super::journal::{id, timestamp};
-use super::{summary, Refusal, Row};
+use super::{summary, EntryFacts, Refusal, Row};
 use crate::head::{base64_bytes, HeadMedium, HeadMessage, MediaCheck};
 
 const BLOB_PREFIX: &str = "blob:sha256:";
@@ -95,6 +95,14 @@ impl<'a, 'b> Converter<'a, 'b> {
         let entry = row.entry;
         let mid = id(entry);
         let source = row.message();
+        let entry_type = entry["type"]
+            .as_str()
+            .ok_or_else(|| Refusal::new("unknown_entry", mid, "unrecognized journal entry type"))?;
+        let source_role = if entry_type == "message" {
+            source["role"].as_str()
+        } else {
+            None
+        };
         let mut content = Vec::new();
         let mut media = Vec::new();
         let mut source_parts = None;
@@ -102,27 +110,27 @@ impl<'a, 'b> Converter<'a, 'b> {
             content = summary::blocks(path, row.index, self.blobs);
             Role::User
         } else {
-            match entry["type"].as_str() {
-                Some("custom_message") => {
+            match entry_type {
+                "custom_message" => {
                     if let Some(text) = self.custom_text(mid, entry)? {
                         content.push(text_block(text));
                     }
                     Role::User
                 }
-                Some("branch_summary") => {
+                "branch_summary" => {
                     content.push(text_block(format!(
                         "Branch-return summary:\n\n<summary>\n{}\n</summary>",
                         text(&entry["summary"])
                     )));
                     Role::User
                 }
-                Some("message") => match source["role"].as_str() {
+                "message" => match source_role {
                     Some("developer") => {
                         self.dropped_system_messages += 1;
                         return Ok(None);
                     }
                     Some("user" | "assistant") => {
-                        let assistant = source["role"] == "assistant";
+                        let assistant = source_role == Some("assistant");
                         let mut positions = Vec::new();
                         for (index, block) in (0u32..).zip(value_blocks(mid, &source["content"])?) {
                             let before = content.len();
@@ -245,7 +253,7 @@ impl<'a, 'b> Converter<'a, 'b> {
                 }
             }
         };
-        if content.is_empty() && (entry["type"] != "message" || source["role"] == "custom") {
+        if content.is_empty() && (entry_type != "message" || source_role == Some("custom")) {
             return Ok(None);
         }
         let mid =
@@ -258,6 +266,12 @@ impl<'a, 'b> Converter<'a, 'b> {
             source_entry: row.index as u64 + 1,
             finished_summary: row.summary,
             source_parts,
+            pi: EntryFacts {
+                entry_type: entry_type.to_owned(),
+                role: source_role.map(str::to_owned),
+                has_tool_call_id: (source_role == Some("toolResult"))
+                    .then(|| nonempty_tool_id(&source["toolCallId"]).is_some()),
+            },
             message: HeadMessage {
                 mid: Some(mid.to_owned()),
                 message: Message::new(role, content),
@@ -379,10 +393,12 @@ fn unknown_block(mid: Option<&str>) -> Refusal {
     )
 }
 
+fn nonempty_tool_id(value: &Value) -> Option<&str> {
+    value.as_str().filter(|id| !id.is_empty())
+}
+
 fn tool_id(mid: Option<&str>, value: &Value) -> Result<ToolCallId, Refusal> {
-    value
-        .as_str()
-        .filter(|id| !id.is_empty())
+    nonempty_tool_id(value)
         .map(|id| ToolCallId(id.to_owned()))
         .ok_or_else(|| unknown_block(mid))
 }

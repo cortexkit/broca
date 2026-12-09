@@ -20,6 +20,7 @@ use broca_session_store::{
     session::is_broca_id_form,
 };
 use broca_wire::head_import::{ImportNewest, MoveSourceMapFile, SealMoveList};
+use ck_session_import::head::omp;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -46,9 +47,11 @@ struct SourceRow {
     source_mid: String,
     source_entry: u64,
     merged_into: Option<String>,
-    // Only the Oh My Pi reader can supply these indexes, never a caller's source map.
+    // Only the Oh My Pi reader can supply these journal facts, never a caller's source map.
     #[serde(skip_deserializing)]
     source_parts: Option<Vec<u32>>,
+    #[serde(skip_deserializing)]
+    pi: Option<PiEntry>,
 }
 
 fn bad_source_map(message: impl Into<String>) -> ImportRefusal {
@@ -109,9 +112,14 @@ pub(super) fn read_source_map(
 }
 
 impl SourceMap {
-    pub(super) fn with_omp_source_parts(mut self, mut parts: HashMap<String, Vec<u32>>) -> Self {
+    pub(super) fn with_omp_source_facts(
+        mut self,
+        mut parts: HashMap<String, Vec<u32>>,
+        mut pi: HashMap<String, omp::EntryFacts>,
+    ) -> Self {
         for row in &mut self.rows {
             row.source_parts = parts.remove(&row.source_mid);
+            row.pi = pi.remove(&row.source_mid).map(PiEntry::from);
         }
         self
     }
@@ -194,6 +202,9 @@ struct Row {
     /// Tool results have nested parts; rendered and summary rows have no direct block mapping.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source_parts: Option<Vec<u32>>,
+    /// Original journal type and role for Pi numbering, independent of the destination message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pi: Option<PiEntry>,
     /// The number each numbered part of the destination message took, omitted when it has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     numbers: Option<Vec<PartNumber>>,
@@ -201,6 +212,26 @@ struct Row {
     /// destination message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     parts: Option<Vec<DestinationPart>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PiEntry {
+    #[serde(rename = "type")]
+    entry_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    has_tool_call_id: Option<bool>,
+}
+
+impl From<omp::EntryFacts> for PiEntry {
+    fn from(entry: omp::EntryFacts) -> Self {
+        Self {
+            entry_type: entry.entry_type,
+            role: entry.role,
+            has_tool_call_id: entry.has_tool_call_id,
+        }
+    }
 }
 
 /// A numbered part: its position in the destination message's content and its number.
@@ -325,6 +356,7 @@ fn rows(source: &SourceMap, seed: &Seed, newest: &ImportNewest) -> Result<Vec<Ro
                 .transpose()?,
             added: false,
             source_parts,
+            pi: row.pi.clone(),
             numbers: None,
             parts: None,
         });
@@ -338,6 +370,7 @@ fn rows(source: &SourceMap, seed: &Seed, newest: &ImportNewest) -> Result<Vec<Ro
                     merged_into: None,
                     added: true,
                     source_parts: None,
+                    pi: None,
                     numbers: None,
                     parts: None,
                 });
@@ -757,6 +790,24 @@ mod tests {
                 error.to_string().contains("unknown field `source_parts`"),
                 "{error}"
             );
+        }
+    }
+
+    #[test]
+    fn a_supplied_source_map_cannot_attest_pi() {
+        let map = serde_json::json!({
+            "source": {"harness":"omp", "session":"s"},
+            "rows": [{"id":"m", "source_mid":"m", "source_entry":1}]
+        });
+        assert!(serde_json::from_value::<SourceMap>(map.clone()).is_ok());
+        for supplied in [
+            serde_json::json!({"type":"message", "role":"user"}),
+            serde_json::Value::Null,
+        ] {
+            let mut map = map.clone();
+            map["rows"][0]["pi"] = supplied;
+            let error = serde_json::from_value::<SourceMap>(map).unwrap_err();
+            assert!(error.to_string().contains("unknown field `pi`"), "{error}");
         }
     }
 }
