@@ -134,7 +134,7 @@ pub enum Request {
         run_id: String,
         step: u64,
         replayed_stamp: Option<Option<broca_protocol::RichUiStamp>>,
-        reply: Reply<crate::writer::StepFrameHold>,
+        reply: Reply<Option<crate::writer::StepFrameHold>>,
     },
     RunStart {
         run_id: String,
@@ -605,7 +605,7 @@ impl Writer for ActorWriter {
         run_id: &str,
         step: u64,
         replayed_stamp: Option<Option<broca_protocol::RichUiStamp>>,
-    ) -> Result<crate::writer::StepFrameHold, SessionError> {
+    ) -> Result<Option<crate::writer::StepFrameHold>, SessionError> {
         self.ask(|reply| Request::HoldStepFrames {
             run_id: run_id.to_owned(),
             step,

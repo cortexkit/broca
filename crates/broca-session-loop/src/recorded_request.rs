@@ -399,7 +399,7 @@ impl<W: Writer> Writer for Before<'_, W> {
         _run_id: &str,
         _step: u64,
         _replayed_stamp: Option<Option<broca_protocol::RichUiStamp>>,
-    ) -> Result<crate::writer::StepFrameHold, SessionError> {
+    ) -> Result<Option<crate::writer::StepFrameHold>, SessionError> {
         Err(SessionError::StepFramesUnavailable(
             "a recorded request reader has no live subscription to hold",
         ))

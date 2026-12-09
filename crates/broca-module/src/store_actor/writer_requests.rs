@@ -1,7 +1,9 @@
 use super::StoreActor;
 use broca_session_loop::shared::Request;
 use broca_session_store::backend::SessionBackend;
-use broca_session_store::session::SessionError;
+
+#[cfg(test)]
+mod tests;
 
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// Serves one request from the active run.
@@ -34,20 +36,20 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         ))
                         || broca_session_loop::run::tests_mid_run_refresh(operations, step)
                 });
-                let hold = if waiting {
-                    match &self.fanout {
-                        Some(fanout) => fanout.hold_step_frames(run_id.clone(), step),
-                        None => Ok(broca_session_loop::writer::StepFrameHold::new(|_| {})),
-                    }
-                } else {
-                    Err(SessionError::StepFramesUnavailable(
-                        "the run is no longer waiting for this plan decision",
-                    ))
+                if !waiting {
+                    // A refresh accepted since the run last read its folds can leave nothing
+                    // to decide at this step. No frames have been held in that case.
+                    let _ = reply.send(Ok(None));
+                    return;
+                }
+                let hold = match &self.fanout {
+                    Some(fanout) => fanout.hold_step_frames(run_id.clone(), step),
+                    None => Ok(broca_session_loop::writer::StepFrameHold::new(|_| {})),
                 };
                 if let Err(error) = &hold {
                     tracing::warn!(session = %self.key.session, %run_id, step, ?error, "the step's live frame reservation failed; no plan change was applied");
                 }
-                let _ = reply.send(hold.map(|hold| hold.with_durable_stamp(replayed_stamp)));
+                let _ = reply.send(hold.map(|hold| Some(hold.with_durable_stamp(replayed_stamp))));
                 return;
             }
             _ => {}

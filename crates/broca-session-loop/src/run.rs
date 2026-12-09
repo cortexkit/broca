@@ -2211,11 +2211,9 @@ where
         let mut held_step_frames = if next_boundary
             && (reannounce || tests_mid_run_refresh(writer.operations(), step_id))
         {
-            Some(
-                writer
-                    .hold_step_frames(&run_id, step_id, replayed_stamp)
-                    .await?,
-            )
+            writer
+                .hold_step_frames(&run_id, step_id, replayed_stamp)
+                .await?
         } else {
             None
         };

@@ -247,7 +247,7 @@ impl<W: Writer, S: PartStore> Writer for Durable<'_, W, S> {
         run_id: &str,
         step: u64,
         replayed_stamp: Option<Option<broca_protocol::RichUiStamp>>,
-    ) -> Result<crate::writer::StepFrameHold, SessionError> {
+    ) -> Result<Option<crate::writer::StepFrameHold>, SessionError> {
         self.writer
             .hold_step_frames(run_id, step, replayed_stamp)
             .await

@@ -1,6 +1,9 @@
 use super::*;
 use serde_json::json;
 
+#[path = "store_head_tests/mid_run.rs"]
+mod mid_run;
+
 fn facts(selection: Option<PlanModel>, run_model: Option<HeadModel>) -> HeadFacts {
     HeadFacts {
         lineage_state: SessionReadLineageState {

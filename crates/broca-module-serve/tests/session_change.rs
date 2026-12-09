@@ -2,6 +2,9 @@
 mod delivery_rig;
 #[path = "session_change/interrupt_cancel.rs"]
 mod interrupt_cancel;
+#[cfg(feature = "test-clock")]
+#[path = "session_change/mid_run_samples.rs"]
+mod mid_run_samples;
 
 use broca_session_store::record::Record;
 use delivery_rig::*;

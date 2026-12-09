@@ -37,6 +37,9 @@ use tokio::sync::{mpsc, Notify};
 mod usage_compat;
 pub use usage_compat::legacy_bytes;
 
+#[cfg(feature = "test-clock")]
+mod confirmed_sample;
+
 /// One scripted model step.
 #[derive(Clone)]
 pub enum Step {
@@ -228,6 +231,8 @@ pub struct Script {
     /// Each model step's request as the OpenAI Chat family renders it from the run's frozen
     /// structured-output decision, in call order.
     pub rendered: Mutex<Vec<Vec<u8>>>,
+    #[cfg(feature = "test-clock")]
+    pub record_sample_attempts: Mutex<bool>,
     /// Optional serving-family config for media tests; other scripts keep their legacy bytes.
     pub media_frozen: Mutex<Option<broca_provider::wire::FrozenRenderConfig>>,
     pub omit_media_profile: Mutex<bool>,
@@ -314,7 +319,19 @@ impl Provider for ScriptedProvider {
     }
 
     fn reports_attempt_evidence(&self) -> bool {
+        #[cfg(feature = "test-clock")]
+        if *self.0.record_sample_attempts.lock().unwrap() {
+            return true;
+        }
         self.3.is_some()
+    }
+
+    #[cfg(feature = "test-clock")]
+    async fn draft_request_shape(
+        &self,
+        opts: &Arc<CallOptions>,
+    ) -> Option<broca_core::request_shape::DraftedShape> {
+        self.sample_shape(opts)
     }
 
     fn supports_media_renderer(&self) -> bool {
@@ -392,6 +409,8 @@ impl Provider for ScriptedProvider {
         } else {
             broca_provider::families::OpenAiChat.render(&self.frozen(), opts)
         };
+        #[cfg(feature = "test-clock")]
+        let sample_attempt = self.sample_attempt(&rendered);
         self.0.rendered.lock().unwrap().push(rendered);
         self.0.prompts.lock().unwrap().push(opts.prompt.clone());
         self.0
@@ -418,6 +437,12 @@ impl Provider for ScriptedProvider {
                     .events()
             });
         tokio::spawn(async move {
+            #[cfg(feature = "test-clock")]
+            if let Some(attempt) = sample_attempt {
+                if tx.send(attempt).await.is_err() {
+                    return;
+                }
+            }
             for event in events {
                 if matches!(
                     event,

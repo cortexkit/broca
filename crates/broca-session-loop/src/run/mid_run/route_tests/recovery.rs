@@ -11,7 +11,7 @@ use broca_session_store::{
 
 #[tokio::test]
 async fn recovering_an_unsent_applied_step_keeps_the_validated_source_route() {
-    let (writer, parts, provider) = reopened_apply(false).await;
+    let (writer, parts, provider) = reopened_apply(false, None).await;
     let (_, resumed) = routes(&writer, &parts, &provider, None).await;
     provider.step(StepId(2), &CallOptions::new(vec![])).await;
     assert_eq!(resumed.route, StepRoute::Source);
@@ -20,13 +20,31 @@ async fn recovering_an_unsent_applied_step_keeps_the_validated_source_route() {
 
 #[tokio::test]
 async fn recovering_an_applied_client_round_on_another_account_uses_the_source() {
-    let (writer, parts, provider) = reopened_apply(true).await;
+    let (writer, parts, provider) = reopened_apply(true, Some("original")).await;
     let (_, same_account) = routes(&writer, &parts, &provider, Some("original")).await;
     assert_eq!(same_account.route, StepRoute::Fallback);
     let (_, moved) = routes(&writer, &parts, &provider, Some("moved")).await;
     provider.step(StepId(2), &CallOptions::new(vec![])).await;
     assert_eq!(moved.route, StepRoute::Source);
     assert_eq!(*provider.sent.lock().unwrap(), [StepRoute::Source]);
+}
+
+#[tokio::test]
+async fn returning_to_the_old_round_account_cannot_revive_its_fallback() {
+    let (writer, parts, provider) = reopened_apply(true, Some("moved")).await;
+    let (_, stayed) = routes(&writer, &parts, &provider, Some("moved")).await;
+    let (_, returned) = routes(&writer, &parts, &provider, Some("original")).await;
+    provider.step(StepId(2), &CallOptions::new(vec![])).await;
+    assert_eq!(stayed.route, StepRoute::Source);
+    assert_eq!(returned.route, StepRoute::Source);
+    assert_eq!(*provider.sent.lock().unwrap(), [StepRoute::Source]);
+}
+
+#[tokio::test]
+async fn a_missing_original_client_account_cannot_prove_a_validated_fallback() {
+    let (writer, parts, provider) = reopened_apply(true, None).await;
+    let (_, routed) = routes(&writer, &parts, &provider, Some("original")).await;
+    assert_eq!(routed.route, StepRoute::Source);
 }
 
 async fn routes(
@@ -66,6 +84,7 @@ async fn routes(
 
 async fn reopened_apply(
     client: bool,
+    step_account: Option<&str>,
 ) -> (
     Session<MemoryBackend>,
     crate::parts::MemoryParts,
@@ -152,6 +171,7 @@ async fn reopened_apply(
         unreachable!()
     };
     step.started_at_ms = Some(3);
+    step.account_ref = step_account.map(str::to_owned);
     if !client {
         records.insert(
             boundary,

@@ -122,7 +122,7 @@ impl Writer for Counting<'_, '_> {
         run_id: &str,
         step: u64,
         stamp: Option<Option<broca_protocol::RichUiStamp>>,
-    ) -> Result<broca_session_loop::writer::StepFrameHold, SessionError> {
+    ) -> Result<Option<broca_session_loop::writer::StepFrameHold>, SessionError> {
         self.session.hold_step_frames(run_id, step, stamp).await
     }
 

@@ -173,14 +173,14 @@ pub trait Writer {
     fn set_step_rich_ui(&mut self, _stamp: Option<&broca_protocol::RichUiStamp>) {}
 
     /// Reserve the next model step's live subscription frames until its plan decision is made.
-    /// A writer that cannot make that reservation returns an error instead of skipping the
-    /// requested decision.
+    /// Only the owner may return `None`, after checking that the step no longer needs a plan
+    /// decision. A writer that cannot make a needed reservation returns an error.
     async fn hold_step_frames(
         &self,
         run_id: &str,
         step: u64,
         replayed_stamp: Option<Option<broca_protocol::RichUiStamp>>,
-    ) -> Result<StepFrameHold, SessionError>;
+    ) -> Result<Option<StepFrameHold>, SessionError>;
 
     async fn riding_refresh(
         &self,
@@ -439,7 +439,7 @@ impl<B: SessionBackend> Writer for Session<B> {
         _run_id: &str,
         _step: u64,
         _replayed_stamp: Option<Option<broca_protocol::RichUiStamp>>,
-    ) -> Result<StepFrameHold, SessionError> {
+    ) -> Result<Option<StepFrameHold>, SessionError> {
         Err(SessionError::StepFramesUnavailable(
             "a storage session has no live subscription to hold",
         ))
@@ -488,6 +488,7 @@ impl<B: SessionBackend> Writer for Session<B> {
             step,
             generation,
             started_at_ms,
+            account_ref,
         } in applies
         {
             // A refresh can arrive during step preparation. Look up its acceptance through
@@ -514,6 +515,7 @@ impl<B: SessionBackend> Writer for Session<B> {
                 apply_seq,
                 was_sent: sent_steps.contains(&step),
                 started_at_ms,
+                account_ref,
                 manifest,
                 boundary: step_boundary(&entries, boundary_seq)?,
             });
@@ -890,6 +892,7 @@ pub struct StepPlanApply {
     pub(crate) apply_seq: u64,
     pub(crate) was_sent: bool,
     pub(crate) started_at_ms: Option<u64>,
+    pub(crate) account_ref: Option<String>,
     pub(crate) manifest: broca_session_store::fold::operations::ManifestRef,
     pub(crate) boundary: StepBoundary,
 }
@@ -914,6 +917,7 @@ struct ApplyAt {
     step: u64,
     generation: u64,
     started_at_ms: Option<u64>,
+    account_ref: Option<String>,
 }
 
 fn step_applies<'a>(
@@ -929,9 +933,7 @@ fn step_applies<'a>(
             Record::StepStart(start) if start.run_id == run_id => {
                 // Account-limit replay may write another start for the same step. The first
                 // start places its input and is the boundary that applied the change.
-                steps
-                    .entry(start.step_id)
-                    .or_insert((*seq, start.started_at_ms));
+                steps.entry(start.step_id).or_insert((*seq, start));
             }
             Record::RefreshApplied(apply) => {
                 if let Some(step) = apply.at_step.filter(|step| *step <= through_step) {
@@ -944,14 +946,14 @@ fn step_applies<'a>(
     applies
         .into_iter()
         .map(|(apply_seq, step, generation)| {
-            let (boundary_seq, started_at_ms) =
-                steps.get(&step).copied().ok_or(SessionError::Missing)?;
+            let (boundary_seq, start) = steps.get(&step).copied().ok_or(SessionError::Missing)?;
             Ok(ApplyAt {
                 boundary_seq,
                 apply_seq,
                 step,
                 generation,
-                started_at_ms,
+                started_at_ms: start.started_at_ms,
+                account_ref: start.account_ref.clone(),
             })
         })
         .collect()

@@ -56,15 +56,25 @@ async fn choose_before_apply<W: Writer, P: Provider>(
     let allowed =
         super::super::preview::historical_fallback_allowed(&before, parts, bind, provider, at.step)
             .await?;
-    // The schedule, provider fill and view come from the cut tested before the apply.
-    // Keep the resumed account: moving accounts ends a client round even on recovery.
-    let mut route = Route::decide(&before, provider, at.step, allowed, || {
+    let mut route = if provider.refusal_fallback_plan().is_some() {
         let mut clock = clock();
-        if provider.refusal_fallback_plan().is_some() {
-            clock.now_ms = apply.started_at_ms;
-        }
-        clock
-    })?;
+        clock.now_ms = apply.started_at_ms;
+        // A resumed account can end a round, but returning to the round's account must not
+        // revive it if the original step was validated on the source. Without a recorded
+        // account there is no proof that the original decision allowed the round to continue.
+        let same_account = apply
+            .account_ref
+            .as_deref()
+            .zip(clock.account.as_deref())
+            .is_some_and(|(original, resumed)| {
+                broca_records::account_identity::same_account(original, resumed)
+            });
+        Route::decide(&before, provider, at.step, allowed && same_account, || {
+            clock
+        })
+    } else {
+        Route::decide(&before, provider, at.step, allowed, clock)
+    }?;
     route.refresh_legacy_resend(writer, provider, at.applied_eligibility);
     Ok(route)
 }

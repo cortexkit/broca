@@ -554,7 +554,7 @@ impl<W: Writer> Writer for Placed<'_, W> {
         run_id: &str,
         step: u64,
         replayed_stamp: Option<Option<broca_protocol::RichUiStamp>>,
-    ) -> Result<crate::writer::StepFrameHold, SessionError> {
+    ) -> Result<Option<crate::writer::StepFrameHold>, SessionError> {
         self.inner
             .hold_step_frames(run_id, step, replayed_stamp)
             .await
