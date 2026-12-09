@@ -5,6 +5,7 @@ mod in_place;
 mod revision11;
 mod revision3;
 mod revision4;
+mod riding_point;
 
 use broca_protocol::{ModelHandle, NormalizedEvent, ProviderControl};
 use broca_provider::families::{openai_chat_frozen_config, openai_responses_frozen_config};
@@ -119,7 +120,8 @@ async fn late_incompatible_route(ordered: bool) {
     assert!(matches!(outcome, SendOutcome::Active { .. }), "{outcome:?}");
     module.closed().await;
     let requests = executor.provider.inner.calls();
-    assert_eq!(names(&requests[1]), ["read"]);
+    assert_eq!(names(&requests[0]), ["read"]);
+    assert_eq!(names(&requests[1]), ["read", "search"]);
     assert!(shown(&requests[1])
         .iter()
         .any(|(_, _, text)| text == "after"));

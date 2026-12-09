@@ -1,5 +1,6 @@
 use super::*;
 use broca_provider::{families::AnthropicMessages, wire::WireFamily};
+use broca_session_loop::Writer as _;
 
 fn compacted(text: &str, tools: &[&str], id: &str) -> broca_records::record::PlanManifest {
     let mut value = plan(text, tools, None, None);
@@ -48,6 +49,59 @@ async fn a_later_history_edit_keeps_the_pending_plan_waiting() {
 #[tokio::test]
 async fn unchanged_history_keeps_the_pending_plan_waiting() {
     history_edit_at_run_start(None, false).await;
+}
+
+#[tokio::test]
+async fn six_hours_do_not_force_a_pending_plan_to_apply() {
+    let first = manifest(&plan("before", &["read"], None, None), "plan-1");
+    let pending = manifest(&plan("after", &["read"], None, None), "plan-2");
+    let (mut module, executor) = module_with_executor(
+        claude(vec![text_step("a1", "ready"), text_step("a3", "done")]),
+        true,
+        false,
+    )
+    .await;
+    send_claude(&module, "r1", Some(&first)).await;
+    refresh(&module, 1, pending, Some(NOTE)).await;
+    let session = module.load().await;
+    let ops = session.operations();
+    assert!(
+        ops.last_cache_send.is_none(),
+        "this fixture has no cache clock"
+    );
+    let accepted = ops.plan.as_ref().unwrap().pending_since_ms.unwrap();
+    sample_reconcile(&module, "six-hours", "before", "r1").await;
+    start_with_writer(
+        &module,
+        executor.clone(),
+        session,
+        ModelHandle::new("anthropic", "claude-opus-5-5"),
+        Some(accepted + 21_600_001),
+    )
+    .await;
+    if std::env::var_os("BROCA_RIDING_POINT_SAMPLES").is_some() {
+        module.registry = open_registry(
+            &module.dir,
+            executor.clone(),
+            Arc::new(Form(true, false.into())),
+            "sample-leases",
+        )
+        .await;
+    }
+    sample_reconcile(&module, "six-hours", "after", "r3").await;
+
+    assert!(!records(&module)
+        .await
+        .iter()
+        .any(|record| matches!(record, Record::RefreshApplied(_))));
+    let calls = executor.provider.inner.calls();
+    let visible = shown(&calls[1]);
+    assert!(visible
+        .iter()
+        .any(|(role, turn, text)| *role == Role::System && !turn && text == "before"));
+    assert!(visible
+        .iter()
+        .any(|(role, turn, text)| *role == Role::System && *turn && text == NOTE));
 }
 
 async fn history_edit_at_run_start(drop_turn: Option<&str>, restart: bool) {
@@ -113,7 +167,14 @@ async fn history_edit_at_run_start(drop_turn: Option<&str>, restart: bool) {
             open_registry(&module.dir, executor.clone(), form, "restart-leases").await;
         send_limited(&module, "r3", None).await;
     } else {
-        start_with_writer(&module, executor.clone(), session).await;
+        start_with_writer(
+            &module,
+            executor.clone(),
+            session,
+            ModelHandle::new("anthropic", "claude-opus-5-5"),
+            None,
+        )
+        .await;
     }
 
     let calls = executor.provider.inner.calls();
@@ -151,10 +212,12 @@ async fn history_edit_at_run_start(drop_turn: Option<&str>, restart: bool) {
     );
 }
 
-async fn start_with_writer(
+pub(super) async fn start_with_writer(
     module: &Module,
     executor: Arc<LoopExecutor>,
     session: broca_session_store::session::Session<broca_session_store::backend::LocalBackend>,
+    model: ModelHandle,
+    now_ms: Option<u64>,
 ) {
     use crate::actor::{LineageCmd, SendKey};
     use broca_records::session_storage::StorageClass;
@@ -173,10 +236,13 @@ async fn start_with_writer(
         runtime.deployment_shared(),
         cipher,
     );
+    if let Some(now_ms) = now_ms {
+        actor = actor.with_clock(Arc::new(move || now_ms));
+    }
     actor.registry = Some(module.registry.handle());
 
     let mut req = request("r3");
-    req.model = ModelHandle::new("anthropic", "claude-opus-5-5");
+    req.model = model;
     req.context_limit = Some(200_000);
     req.principal = Some(core());
     req.tools = None;

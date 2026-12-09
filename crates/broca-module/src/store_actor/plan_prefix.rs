@@ -6,12 +6,16 @@ use broca_core::compaction_v2::{
     self as v2,
     protocol::view::{EditOp, InsertAt, View},
 };
-use broca_protocol::{CallOptions, ContentBlock, Role};
-use broca_provider::{spec::WireFamilyId, wire::FrozenRenderConfig};
+use broca_protocol::{CallOptions, ContentBlock, ModelHandle, Role};
+use broca_provider::{
+    spec::WireFamilyId,
+    wire::{cache_lifetime, CacheLifetime, FrozenRenderConfig},
+};
 use broca_session_loop::Writer;
 use broca_session_store::{
     backend::SessionBackend,
-    record::Record,
+    fold::operations::CacheSend,
+    record::{PartKind, Record},
     session::{RequestView, Session},
 };
 use serde_json::Value;
@@ -61,6 +65,44 @@ fn first_change(previous: &Rendering, candidate: &Rendering) -> Difference {
 }
 
 impl<B: SessionBackend + Send + Sync + 'static> super::StoreActor<B> {
+    pub(super) async fn reported_cache_lapsed(
+        &self,
+        send: Option<&CacheSend>,
+        model: &ModelHandle,
+        now_ms: u64,
+    ) -> bool {
+        let Some(send) = send else {
+            return false;
+        };
+        let lifetime = async {
+            let start = self.session.find_run_start(&send.run_id).await.ok()??;
+            if &start.model != model {
+                return None;
+            }
+            let part = start
+                .setup
+                .iter()
+                .find(|part| part.kind == PartKind::RenderConfig)?;
+            let blob = broca_session_loop::parts::shared(&self.parts, part).ok()?;
+            let render = start.render_config(blob).ok()?;
+            let frozen: FrozenRenderConfig =
+                serde_json::from_value(Arc::unwrap_or_clone(render)).ok()?;
+            // A model request or a cache-warming send can refresh the timestamp. The stored
+            // fact identifies its run but not which route reached the cache. If that run could
+            // use a refusal fallback, the primary route's reported lifetime is not enough.
+            if frozen.refusal_fallback.is_some() {
+                return None;
+            }
+            cache_lifetime(
+                frozen.cache.as_ref(),
+                frozen.family_id,
+                &start.model.provider_module_id,
+            )
+        }
+        .await;
+        matches!(lifetime, Some(CacheLifetime::Explicit(ttl)) if now_ms.saturating_sub(send.sent_at_ms) > ttl)
+    }
+
     pub(super) async fn rewrites_first_history(
         &self,
         admission: Option<&broca_session_loop::run::Admission>,

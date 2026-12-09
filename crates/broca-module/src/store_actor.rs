@@ -2295,16 +2295,15 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let step: broca_core::provider::LiveStepProgress = Arc::default();
         let (steer_yields, steer_yields_seen) = tokio::sync::watch::channel(Default::default());
         let note_route = (prepared.applies_refresh.is_none()
-            && (prepared
-                .plan_notes
+            && self
+                .session
+                .operations()
+                .plan
                 .as_ref()
-                .is_some_and(|delivery| !delivery.notes.is_empty())
-                || self
-                    .session
-                    .operations()
-                    .plan
-                    .as_ref()
-                    .is_some_and(|plan| plan.has_rendered_notes())))
+                .and_then(|plan| plan.pending.as_ref())
+                .is_some_and(|pending| {
+                    pending.policy == broca_core::plan_notes::NOTES_UNTIL_REBUILD
+                }))
         .then(|| self.late_note_apply());
         let control = RunControl {
             steer_yields: Some(broca_core::tool_plane::SteerYields(steer_yields_seen)),
@@ -3013,15 +3012,14 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .as_ref()
             .filter(|pending| pending.policy == broca_core::plan_notes::NOTES_UNTIL_REBUILD)
         {
-            // No recorded rebuild counts here: `false` leaves the compaction provider joining
-            // and a proven lapse of the cache.
             let cache_lost = plan.flushed_since_accept
                 || effort_rebuild
                 || plan
                     .last_model
                     .as_deref()
                     .is_some_and(|last| last != model_key(model))
-                || crate::plan_change::prefix_rebuilt(false, adds_compaction, last_cache, now_ms);
+                || adds_compaction
+                || Box::pin(self.reported_cache_lapsed(last_cache, model, now_ms)).await;
             let rewrites_history =
                 !cache_lost && Box::pin(self.rewrites_first_history(latest.as_ref())).await;
             history_reconcile = rewrites_history.then_some(pending.generation);
@@ -3072,8 +3070,6 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 system_note: plan.pending_note.as_deref().or(inherited_note.as_deref()),
                 delivered: &plan.notes,
                 window_start: self.session.conversation().window_start(),
-                pending_since_ms: plan.pending_since_ms,
-                now_ms,
                 cache_lost,
                 turn_system,
                 model_key: model_key(model),
@@ -3089,7 +3085,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             None
         };
         let applying = match &notes {
-            Some((_, crate::plan_notes::AtStart::Apply { .. })) => pending.as_ref(),
+            Some((_, crate::plan_notes::AtStart::Apply)) => pending.as_ref(),
             Some((_, crate::plan_notes::AtStart::Wait(_))) => None,
             None => crate::plan_change::pending_applying(
                 pending.as_ref(),
@@ -3115,32 +3111,26 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let manifest = crate::plan_change::run_manifest(current, applying, false, model, variant)
             .map_err(SendOutcome::PlanRefused)?;
         let applies = applying.map(|pending| {
-            let (applied_by, reason) = match &notes {
-                Some((cache_lost, crate::plan_notes::AtStart::Apply { reason })) => {
-                    (if *cache_lost { "fold" } else { "append" }, *reason)
-                }
-                _ => (
-                    applies_at_run_start(
-                        &pending.policy,
-                        rebuild,
-                        plan.flushed_since_accept,
-                        plan.last_model.as_deref(),
-                        &model_key(model),
-                    )
-                    .expect("the pending change applies at this run"),
-                    None,
-                ),
+            let applied_by = match &notes {
+                Some((true, crate::plan_notes::AtStart::Apply)) => "fold",
+                Some((false, crate::plan_notes::AtStart::Apply)) => "append",
+                _ => applies_at_run_start(
+                    &pending.policy,
+                    rebuild,
+                    plan.flushed_since_accept,
+                    plan.last_model.as_deref(),
+                    &model_key(model),
+                )
+                .expect("the pending change applies at this run"),
             };
-            let mut applied = EffectiveState::of(
+            EffectiveState::of(
                 &pending.manifest,
                 Applying {
                     generation: pending.generation,
                     applied_by,
                 },
             )
-            .applied_change();
-            applied.reason = reason.map(str::to_owned);
-            applied
+            .applied_change()
         });
         let delivery = match notes {
             Some((_, crate::plan_notes::AtStart::Wait(delivery))) => delivery,
@@ -3167,12 +3157,18 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     }
 
     fn late_note_apply(&self) -> broca_core::run::NoteRouteApply {
-        let family = self
-            .latest_admission()
-            .ok()
-            .flatten()
-            .and_then(|run| run.render_config["family_id"].as_str().map(str::to_owned));
-        broca_core::run::NoteRouteApply { family }
+        let latest = self.latest_admission().ok().flatten();
+        let field = |key| {
+            latest
+                .as_ref()
+                .and_then(|run| run.render_config.get(key))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        };
+        broca_core::run::NoteRouteApply {
+            family: field("family_id"),
+            wire_model_id: field("wire_model_id"),
+        }
     }
 
     /// Freezes the session's fetch plan into a run about to start according to

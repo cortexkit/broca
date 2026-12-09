@@ -7,10 +7,11 @@ use tokio_util::sync::CancellationToken;
 
 use broca_protocol::ProviderError;
 
-/// A pending refresh the executor can apply if its final route cannot carry the old notes.
+/// A pending refresh the executor can apply on a different wire family or wire model.
 #[derive(Clone)]
 pub struct NoteRouteApply {
     pub family: Option<String>,
+    pub wire_model_id: Option<String>,
 }
 
 /// Cooperative run controls. Optional controls default to "off"; ordinary control-payload

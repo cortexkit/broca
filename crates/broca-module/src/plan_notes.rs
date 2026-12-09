@@ -20,19 +20,14 @@ pub(crate) use resolved_route::form as frozen_addition_form;
 pub use resolved_route::reconcile_note_route;
 pub(crate) use resolved_route::text_form;
 
-/// How long a change may wait for a cheaper moment before it applies in full anyway, counted
-/// from the acceptance of the oldest change still pending (llm-runner: "at least six hours").
-pub(crate) const APPLY_AFTER_MS: u64 = 6 * 60 * 60 * 1000;
-
 // Enable only after deployed readers understand the stored ToolRestored kind.
 pub(crate) const WRITE_TOOL_RESTORATIONS: bool = false;
 
 /// What a run start does with a change pending under `notes_until_rebuild`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AtStart {
-    /// The change applies in full at this run. `reason` is `no_note_form` when nothing but the
-    /// missing form made it apply.
-    Apply { reason: Option<&'static str> },
+    /// The change applies in full at this run.
+    Apply,
     /// The change keeps waiting. The run records the delivery, when it delivers anything new.
     Wait(Option<NotesDelivery>),
 }
@@ -56,8 +51,6 @@ pub(crate) struct Facts<'a> {
     /// projection, only anchors before `window_start` are known to be cut.
     pub rendering_anchors: Option<&'a BTreeSet<u64>>,
     pub redelivery_enabled: bool,
-    pub pending_since_ms: Option<u64>,
-    pub now_ms: u64,
     /// This run loses the prompt cache anyway: a flush, a model change, an effort change that
     /// loses the cache, a proven lapse of the cache, or a compaction provider joining.
     pub cache_lost: bool,
@@ -106,41 +99,26 @@ pub(crate) fn has_delivered_notes(delivered: &[PlanNotes]) -> bool {
     delivered.iter().any(|delivery| !delivery.notes.is_empty())
 }
 
-/// The run start's decision. The change applies in full where it costs no extra prompt rewrite
-/// (`cache_lost`), once the oldest pending change is six hours old, and when it changes the
-/// system text on a route with no system-role turn to carry the note: a system note never goes
-/// out at the person's authority. Otherwise the run delivers what no rendering note says yet:
-/// the system note, the removal wording for dropped tools, and declarations for new tools when
-/// the route can make them callable. Changed definitions wait for a full apply. Every removed
-/// tool is refused at the gate from this run on, with or without a note.
+/// A pending surface change applies in full at a run start where it costs no extra prompt
+/// rewrite. Otherwise the run can deliver the system note, removal wording, and declarations
+/// for new tools in forms the route supports. A missing form leaves the change pending without
+/// that note. Removed tools are refused at the gate with or without a note.
 pub(crate) fn at_start(facts: &Facts<'_>) -> AtStart {
-    let aged = facts
-        .pending_since_ms
-        .is_some_and(|since| facts.now_ms >= since.saturating_add(APPLY_AFTER_MS));
     let Some(current) = facts.current else {
         // Nothing frozen to keep rendering.
-        return AtStart::Apply { reason: None };
+        return AtStart::Apply;
     };
-    if facts.cache_lost || aged {
-        return AtStart::Apply { reason: None };
+    if facts.cache_lost {
+        return AtStart::Apply;
     }
     let drops_notes = has_delivered_notes(facts.delivered);
     if !drops_notes && unchanged_surface(current, facts.pending) {
-        return AtStart::Apply { reason: None };
+        return AtStart::Apply;
     }
     let system_changed =
         facts.noted_system.unwrap_or(current).system_text != facts.pending.system_text;
     let system_note = if system_changed {
-        if let Some(note) = facts.system_note.filter(|_| facts.turn_system) {
-            Some(note)
-        } else if drops_notes {
-            // The prefix still carries the old note unless the resolved route forces an apply.
-            None
-        } else {
-            return AtStart::Apply {
-                reason: Some("no_note_form"),
-            };
-        }
+        facts.system_note.filter(|_| facts.turn_system)
     } else {
         // Re-deliver only the note describing the current pending text, not a superseded change.
         facts

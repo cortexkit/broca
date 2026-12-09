@@ -50,16 +50,21 @@ async fn last_resolved_text_form_takes_precedence_over_the_catalog() {
     let pending = manifest(&plan("after", &["read"], None, None), "plan-2");
     let executor = responses(vec![text_step("a1", "ready"), text_step("a2", "done")]);
     let (module, executor) = module_with_executor(executor, true, true).await;
-    *executor.next_render_config.lock().unwrap() =
-        Some(serde_json::to_value(openai_chat_frozen_config("gpt-4o")).unwrap());
+    let resolved = serde_json::to_value(openai_chat_frozen_config("gpt-4o")).unwrap();
+    *executor.next_render_config.lock().unwrap() = Some(resolved.clone());
     send_on_same_model(&module, "r1", Some(&first)).await;
     refresh(&module, 1, pending, Some(NOTE)).await;
+    *executor.next_render_config.lock().unwrap() = Some(resolved);
     send_on_same_model(&module, "r2", None).await;
     let requests = executor.provider.inner.calls();
     assert!(shown(&requests[1])
         .iter()
-        .any(|(role, _, text)| *role == Role::System && text == "after"));
-    assert!(records(&module).await.iter().any(|record| matches!(record, Record::RefreshApplied(apply) if apply.reason.as_deref() == Some("no_note_form"))));
+        .any(|(role, _, text)| *role == Role::System && text == "before"));
+    assert!(!shown(&requests[1]).iter().any(|(_, _, text)| text == NOTE));
+    assert!(!records(&module)
+        .await
+        .iter()
+        .any(|record| matches!(record, Record::RefreshApplied(_) | Record::PlanNotes(_))));
 }
 
 #[tokio::test]

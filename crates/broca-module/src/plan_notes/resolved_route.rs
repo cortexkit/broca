@@ -23,7 +23,6 @@ pub fn reconcile_note_route(
     parts: &dyn broca_session_loop::parts::Parts,
     frozen: &serde_json::Value,
 ) -> Result<(), broca_core::RunError> {
-    use broca_session_store::record::PlanNoteKind;
     let Some(apply) = control.note_route.take() else {
         return Ok(());
     };
@@ -31,28 +30,31 @@ pub fn reconcile_note_route(
         control.plan_notes = None;
         return Ok(());
     };
-    let mut proposed = control
-        .plan_notes
-        .iter()
-        .flat_map(|delivery| &delivery.notes);
-    let mut active = plan
-        .into_iter()
-        .flat_map(|plan| plan.latest_notes().map(|(_, note)| note));
-    let supports = |native: bool, form: &str| {
-        turn_system::tool_addition::carries_form(
-            &config,
-            &req.model.provider_module_id,
-            native.then_some(form),
-        )
-    };
-    let compatible = proposed.all(|note| supports(note.kind == NoteKind::ToolAddition, &note.form))
-        && active.all(|note| supports(note.kind == PlanNoteKind::ToolAddition, &note.form));
-    if compatible
-        && apply
-            .family
-            .as_deref()
-            .is_none_or(|family| frozen["family_id"] == family)
-    {
+    // Account, endpoint and cloud-project changes alone do not prove that the provider's cache
+    // namespace changed. A different wire family or wire model does.
+    let route_changed = apply
+        .family
+        .as_deref()
+        .is_some_and(|family| frozen["family_id"] != family)
+        || apply
+            .wire_model_id
+            .as_ref()
+            .is_some_and(|model| model != &config.wire_model_id);
+    if !route_changed {
+        // A missing form is not evidence that the route lost its prefix. Keep removal
+        // refusals, which apply even when there is no note to show them to the model.
+        if let Some(delivery) = control.plan_notes.as_mut() {
+            delivery.notes.retain(|note| {
+                turn_system::tool_addition::carries_form(
+                    &config,
+                    &req.model.provider_module_id,
+                    (note.kind == NoteKind::ToolAddition).then_some(note.form.as_str()),
+                )
+            });
+            if delivery.notes.is_empty() && delivery.refused_tools.is_empty() {
+                control.plan_notes = None;
+            }
+        }
         return Ok(());
     }
     use broca_fetch_plan::session_change::{Applying, EffectiveState, PendingState};
@@ -84,7 +86,7 @@ pub fn reconcile_note_route(
         control.plan_notes = None;
         return Ok(());
     }
-    let mut change = EffectiveState::of(
+    let change = EffectiveState::of(
         &manifest,
         Applying {
             generation: pending.generation,
@@ -92,13 +94,8 @@ pub fn reconcile_note_route(
         },
     )
     .applied_change();
-    if !compatible {
-        change.reason = Some("no_note_form".into());
-    }
-    if !control.tools_were_omitted {
-        req.tools = manifest.tools.as_ref().clone();
-        req.policy_allowed = req.tools.iter().map(|tool| tool.name.clone()).collect();
-    }
+    req.tools = manifest.tools.as_ref().clone();
+    req.policy_allowed = req.tools.iter().map(|tool| tool.name.clone()).collect();
     control.new_log_compaction_plan_version =
         crate::plan_episode::plan_compaction_version(Some(&manifest));
     control.manifest = Some(manifest);

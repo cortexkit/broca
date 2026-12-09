@@ -54,7 +54,7 @@ fn tool_routes_pending_tool_waits_for_full_apply_without_an_inline_machine_argum
     let mut facts = proposed(&applied, &pending);
     assert_eq!(at_start(&facts), AtStart::Wait(None));
     facts.cache_lost = true;
-    assert_eq!(at_start(&facts), AtStart::Apply { reason: None });
+    assert_eq!(at_start(&facts), AtStart::Apply);
 }
 
 #[test]

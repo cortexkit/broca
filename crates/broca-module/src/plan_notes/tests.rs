@@ -34,8 +34,6 @@ fn facts<'a>(current: &'a PlanManifest, pending: &'a PlanManifest) -> Facts<'a> 
         rendering_anchors: None,
         redelivery_enabled: true,
         window_start: 1,
-        pending_since_ms: Some(1_000),
-        now_ms: 2_000,
         cache_lost: false,
         turn_system: true,
         tool_addition_form: None,
@@ -93,31 +91,21 @@ fn a_waiting_change_delivers_the_system_note_and_each_removal_but_no_addition() 
 }
 
 #[test]
-fn a_cache_loss_or_six_hours_apply_the_change_in_full() {
+fn a_cache_loss_applies_the_change_in_full() {
     let (current, pending) = (manifest(&["read"], "old"), manifest(&["read"], "new"));
     let mut lost = facts(&current, &pending);
     lost.cache_lost = true;
-    assert_eq!(at_start(&lost), AtStart::Apply { reason: None });
-    let mut aged = facts(&current, &pending);
-    aged.now_ms = 1_000 + APPLY_AFTER_MS;
-    assert_eq!(at_start(&aged), AtStart::Apply { reason: None });
-    aged.now_ms -= 1;
-    assert!(matches!(at_start(&aged), AtStart::Wait(Some(_))));
+    assert_eq!(at_start(&lost), AtStart::Apply);
 }
 
 #[test]
-fn a_system_change_without_a_form_applies_in_full_and_a_tools_change_waits_gated() {
+fn changes_without_a_form_wait_and_removed_tools_are_gated() {
     let current = manifest(&["read", "grep"], "old");
     let mut no_form = facts(&current, &current);
     no_form.turn_system = false;
     let system = manifest(&["read", "grep"], "new");
     no_form.pending = &system;
-    assert_eq!(
-        at_start(&no_form),
-        AtStart::Apply {
-            reason: Some("no_note_form")
-        }
-    );
+    assert_eq!(at_start(&no_form), AtStart::Wait(None));
     // Tools only: nothing can be said, but the removed tool is refused from this run on.
     let tools = manifest(&["read"], "old");
     no_form.pending = &tools;

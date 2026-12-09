@@ -1,8 +1,7 @@
 //! Plan notes (llm-runner `plan_notes`) on a session kept in the session store: a refresh
 //! waiting under `notes_until_rebuild` keeps the applied plan rendering, its run delivers the
 //! system note after its user turn and refuses the removed tool, and a flush applies the change
-//! in full and ends the notes. A route without a system-role turn applies a change of system
-//! text at once, recording why.
+//! in full and ends the notes. A route without a system-role turn sends no new text note.
 
 use std::sync::Arc;
 
@@ -192,6 +191,38 @@ async fn sample(module: &Module, name: &str) {
     std::fs::write(path, serde_json::to_vec(&reply).unwrap()).unwrap();
 }
 
+async fn sample_reconcile(module: &Module, scenario: &str, phase: &str, run: &str) {
+    let Some(dir) = std::env::var_os("BROCA_RIDING_POINT_SAMPLES") else {
+        return;
+    };
+    let scope = SendScope::default();
+    let owner = core();
+    let head = module
+        .registry
+        .head_for(&module.key, Some(&owner), &scope)
+        .await
+        .unwrap();
+    let baseline = module
+        .registry
+        .baseline(&module.key, Some(&owner), &scope)
+        .await
+        .unwrap();
+    let status = module
+        .registry
+        .run_status_reply(&module.key, broca_protocol::RunId(run.into()))
+        .await
+        .unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    for (operation, bytes) in [
+        ("session.head", serde_json::to_vec(&head).unwrap()),
+        ("session.baseline", serde_json::to_vec(&baseline).unwrap()),
+        ("run.status", serde_json::to_vec(&status).unwrap()),
+    ] {
+        let name = format!("{scenario}.{phase}.{operation}.json");
+        std::fs::write(std::path::Path::new(&dir).join(name), bytes).unwrap();
+    }
+}
+
 /// Reads the session's whole transcript as `session.read` serves it and checks the note isn't in
 /// it, and writes it in the same folder as [`sample`] for readers to check the same.
 async fn sample_read(module: &Module, name: &str) {
@@ -344,7 +375,7 @@ async fn a_waiting_change_is_told_in_notes_until_a_flush_applies_it() {
 }
 
 #[tokio::test]
-async fn a_system_change_on_a_route_without_a_form_applies_at_once() {
+async fn a_system_change_on_a_route_without_a_form_waits() {
     let first = manifest(&plan("you are a worker", &["read"], None, None), "plan-1");
     let next = manifest(&plan("you are a reviewer", &["read"], None, None), "plan-2");
     let (module, executor) =
@@ -362,22 +393,19 @@ async fn a_system_change_on_a_route_without_a_form_applies_at_once() {
         )
         .await
         .unwrap();
+    sample_reconcile(&module, "no-note-form", "before", "r1").await;
     send(&module, "r2", None).await;
+    sample_reconcile(&module, "no-note-form", "after", "r2").await;
     let calls = executor.provider.inner.calls();
-    assert!(!shown(&calls[1]).iter().any(|(_, _, text)| text == NOTE));
-    let applied: Vec<_> = records(&module)
+    let visible = shown(&calls[1]);
+    assert!(!visible.iter().any(|(_, _, text)| text == NOTE));
+    assert!(!records(&module)
         .await
-        .into_iter()
-        .filter_map(|record| match record {
-            Record::RefreshApplied(applied) => Some((applied.applied_by, applied.reason)),
-            Record::PlanNotes(_) => panic!("no notes without a form"),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        applied,
-        vec![("append".to_owned(), Some("no_note_form".to_owned()))]
-    );
+        .iter()
+        .any(|record| matches!(record, Record::RefreshApplied(_) | Record::PlanNotes(_))));
+    assert!(visible
+        .iter()
+        .any(|(role, turn, text)| *role == Role::System && !turn && text == "you are a worker"));
 }
 
 /// A note sent with a change that leaves the system text as it is (only the tools change) is
@@ -864,7 +892,7 @@ async fn undoing_a_tool_removal_only_restores_calls_when_the_writer_is_enabled()
         .any(|record| matches!(record, Record::RefreshApplied(_))));
 }
 
-async fn repeating_a_noted_plan_with_resolved_route(supports_note: bool) {
+async fn repeating_a_noted_plan_with_resolved_route(switches_family: bool) {
     let original = manifest(
         &plan("Original instructions.", &["read"], None, None),
         "plan-1",
@@ -889,7 +917,7 @@ async fn repeating_a_noted_plan_with_resolved_route(supports_note: bool) {
         .iter()
         .any(|(_, turn, text)| *turn && text == NOTE));
     assert_accepts(note_refresh(&module, 2, &pending, None).await, false);
-    if !supports_note {
+    if switches_family {
         let frozen = broca_provider::families::openai_chat_frozen_config("gpt-5");
         *executor.next_render_config.lock().unwrap() = Some(serde_json::to_value(frozen).unwrap());
     }
@@ -899,13 +927,13 @@ async fn repeating_a_noted_plan_with_resolved_route(supports_note: bool) {
     let visible = shown(&requests[2]);
     assert_eq!(
         visible.iter().any(|(_, turn, text)| *turn && text == NOTE),
-        supports_note
+        !switches_family
     );
     assert_eq!(
         visible
             .iter()
             .any(|(_, turn, text)| !turn && text == "Updated instructions."),
-        !supports_note
+        switches_family
     );
     let log = records(&module).await;
     assert_eq!(
@@ -914,20 +942,65 @@ async fn repeating_a_noted_plan_with_resolved_route(supports_note: bool) {
             .count(),
         1
     );
-    assert_eq!(log.iter().any(|record| matches!(record, Record::RefreshApplied(apply) if apply.generation == 2 && apply.reason.as_deref() == Some("no_note_form"))), !supports_note);
     assert_eq!(
         log.iter()
-            .any(|record| matches!(record, Record::RefreshApplied(_))),
-        !supports_note
+            .filter_map(|record| match record {
+                Record::RefreshApplied(apply) => Some((
+                    apply.generation,
+                    apply.applied_by.as_str(),
+                    apply.reason.as_deref()
+                )),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        if switches_family {
+            vec![(2, "fold", None)]
+        } else {
+            vec![]
+        }
     );
 }
 
 #[tokio::test]
 async fn compatible_resolved_route_keeps_a_delivered_note_for_an_unchanged_noted_refresh() {
+    repeating_a_noted_plan_with_resolved_route(false).await;
+}
+
+#[tokio::test]
+async fn a_different_resolved_family_reconciles_the_noted_refresh() {
     repeating_a_noted_plan_with_resolved_route(true).await;
 }
 
 #[tokio::test]
-async fn incompatible_resolved_route_applies_the_same_noted_refresh() {
-    repeating_a_noted_plan_with_resolved_route(false).await;
+async fn a_resolved_route_without_a_form_keeps_refusals_but_sends_no_new_note() {
+    let first = manifest(&plan("before", &["read"], None, None), "plan-1");
+    let next = manifest(&plan("after", &[], None, None), "plan-2");
+    let (module, executor) = module_with_executor(
+        writer::claude(vec![text_step("a1", "ready"), text_step("a2", "done")]),
+        true,
+        false,
+    )
+    .await;
+    writer::send_claude(&module, "r1", Some(&first)).await;
+    assert_accepts(note_refresh(&module, 1, &next, Some(NOTE)).await, false);
+    let config = broca_provider::families::anthropic_apikey_frozen_config("claude-opus-5-5");
+    assert!(!config.anthropic_turn_system);
+    *executor.next_render_config.lock().unwrap() = Some(serde_json::to_value(config).unwrap());
+    writer::send_claude(&module, "r2", None).await;
+
+    let log = records(&module).await;
+    assert!(!log
+        .iter()
+        .any(|record| matches!(record, Record::RefreshApplied(_))));
+    let notes = log
+        .iter()
+        .find_map(|record| match record {
+            Record::PlanNotes(notes) => Some(notes),
+            _ => None,
+        })
+        .expect("the removal refusal is still recorded");
+    assert!(notes.notes.is_empty());
+    assert_eq!(notes.refused_tools, ["read"]);
+    let calls = executor.provider.inner.calls();
+    assert!(!shown(&calls[1]).iter().any(|(_, _, text)| text == NOTE));
 }
