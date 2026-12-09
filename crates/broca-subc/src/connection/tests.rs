@@ -1186,7 +1186,7 @@ fn aft_tool_bind_forwards_only_accepted_session_harnesses() {
             ToolProviderRoutePolicy {
                 declares_role: true,
                 session_identity: true,
-                aft_harness: None,
+                ..Default::default()
             }
             .bind("aft", &identity)
             .harness,
@@ -1353,6 +1353,7 @@ fn test_connection(
     SubcConnection {
         shared: Arc::new(ConnectionShared {
             aft_harness_answer: Mutex::new(None),
+            route_declarations: Default::default(),
             steer_yields: Mutex::default(),
             catalog: Default::default(),
             #[cfg(test)]
@@ -3366,6 +3367,7 @@ async fn unreachable_reconnect_attempts_back_off_instead_of_spinning() {
     let (reconnect_tx, reconnect_rx) = mpsc::unbounded_channel();
     let shared = Arc::new(ConnectionShared {
         aft_harness_answer: Mutex::new(None),
+        route_declarations: Default::default(),
         steer_yields: Mutex::default(),
         catalog: Default::default(),
         #[cfg(test)]

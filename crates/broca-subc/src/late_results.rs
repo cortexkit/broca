@@ -52,8 +52,8 @@ pub async fn withdraw_held_call(
             return withdraw_error(federated, error);
         }
     }
-    let catalog = match conn.catalog_list().await {
-        Ok(catalog) => crate::provider_catalog::ProviderCatalog::from(catalog),
+    let catalog = match conn.provider_catalog().await {
+        Ok(catalog) => catalog,
         Err(error) => return withdraw_error(federated, error),
     };
     let policy = crate::connection::ToolProviderRoutePolicy::for_provider(
@@ -313,7 +313,7 @@ impl LateResultsFeed {
                 detail: None,
             });
         }
-        let catalog = crate::provider_catalog::ProviderCatalog::from(conn.catalog_list().await?);
+        let catalog = conn.provider_catalog().await?;
         // Calls keep the id their module had when they were made; the feed opens under the id
         // the daemon lists now, so a renamed module's late results reach its old calls.
         let live = crate::provider_catalog::live_module_id(&catalog, module);

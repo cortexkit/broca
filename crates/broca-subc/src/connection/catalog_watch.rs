@@ -24,6 +24,7 @@ use subc_protocol::{ErrorBody, Flags, Frame, FrameType, Priority, FLAG_SUBSCRIPT
 use tokio::sync::mpsc;
 
 use super::{control_flags, ConnError, ConnResult, ConnToken, PendingRegistration, SubcConnection};
+use crate::provider_catalog::ProviderCatalog;
 
 /// The first wait before watching again after a watch ended or could not start.
 const WATCH_RETRY_FIRST: Duration = Duration::from_millis(500);
@@ -66,12 +67,12 @@ struct MemoState {
     pushed: Option<(ConnToken, u64)>,
     /// The last `catalog.list` reply, with the socket that read it and its generation.
     /// The reply contains parsed JSON schemas, shared through the `Arc` instead of copied.
-    held: Option<(ConnToken, u64, Arc<Vec<CatalogEntry>>)>,
+    held: Option<(ConnToken, u64, Arc<ProviderCatalog>)>,
 }
 
 impl CatalogMemo {
     /// The held reply, when it is still the catalog `current` serves.
-    fn current(&self, current: ConnToken) -> Option<Arc<Vec<CatalogEntry>>> {
+    fn current(&self, current: ConnToken) -> Option<Arc<ProviderCatalog>> {
         let state = self.state.lock().unwrap();
         match (&state.pushed, &state.held) {
             (Some((pushed_on, pushed)), Some((read_on, read, entries)))
@@ -83,7 +84,7 @@ impl CatalogMemo {
         }
     }
 
-    fn hold(&self, read_on: ConnToken, generation: u64, entries: Arc<Vec<CatalogEntry>>) {
+    fn hold(&self, read_on: ConnToken, generation: u64, entries: Arc<ProviderCatalog>) {
         self.state.lock().unwrap().held = Some((read_on, generation, entries));
     }
 
@@ -105,6 +106,10 @@ impl SubcConnection {
     /// catalog, the last reply while its generation is still current, shared rather than
     /// copied; otherwise read now.
     pub async fn catalog_list(&self) -> ConnResult<Arc<Vec<CatalogEntry>>> {
+        Ok(self.provider_catalog().await?.entries())
+    }
+
+    pub(crate) async fn provider_catalog(&self) -> ConnResult<Arc<ProviderCatalog>> {
         // A model can finish its step while the tool consumer is still authenticating its
         // replacement socket.
         // Batch setup reads the catalog before opening a tool route, so that read also needs
@@ -114,7 +119,7 @@ impl SubcConnection {
             .await
     }
 
-    async fn catalog_list_once(&self) -> ConnResult<Arc<Vec<CatalogEntry>>> {
+    async fn catalog_list_once(&self) -> ConnResult<Arc<ProviderCatalog>> {
         let memo = &self.shared.catalog;
         if !memo.following.load(Ordering::Acquire) {
             return self
@@ -232,7 +237,7 @@ impl SubcConnection {
     }
 
     /// Read `catalog.list` now, with the socket that answered and the reply's generation.
-    async fn read_catalog(&self) -> ConnResult<(ConnToken, u64, Vec<CatalogEntry>)> {
+    async fn read_catalog(&self) -> ConnResult<(ConnToken, u64, ProviderCatalog)> {
         let body = serde_json::to_vec(&ClientControlRequest::CatalogList { module_id: None })
             .map_err(|e| ConnError::Transport(e.to_string()))?;
         let corr = self.next_corr();
@@ -253,7 +258,11 @@ impl SubcConnection {
                 generation,
                 modules,
                 ..
-            }) => Ok((runtime.conn, generation, modules)),
+            }) => Ok((
+                runtime.conn,
+                generation,
+                ProviderCatalog::observe(modules, Arc::clone(&self.shared.route_declarations)),
+            )),
             Ok(other) => Err(ConnError::Protocol(format!(
                 "unexpected catalog.list reply: {other:?}"
             ))),

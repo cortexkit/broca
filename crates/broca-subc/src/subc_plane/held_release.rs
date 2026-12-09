@@ -80,12 +80,11 @@ pub async fn release_held_call(
             release.log_skipped("release_claim_closed");
             return HeldReleaseDelivery::Undelivered;
         }
-        catalog = conn.catalog_list() => catalog,
+        catalog = conn.provider_catalog() => catalog,
     };
     let Ok(catalog) = catalog else {
         return before_delivery(guard);
     };
-    let catalog = crate::provider_catalog::ProviderCatalog::from(catalog);
     let Some(entry) = crate::provider_catalog::find_module(&catalog, &call.module) else {
         return before_delivery(guard);
     };

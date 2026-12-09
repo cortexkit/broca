@@ -76,6 +76,7 @@ impl SubcConnection {
         let conn = SubcConnection {
             shared: Arc::new(ConnectionShared {
                 aft_harness_answer: Mutex::new(None),
+                route_declarations: Default::default(),
                 steer_yields: Mutex::default(),
                 catalog: Default::default(),
                 #[cfg(test)]

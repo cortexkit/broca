@@ -497,6 +497,12 @@ trait ToolPlaneConnection: Send + Sync {
     }
     async fn catalog_list(&self) -> Result<Arc<Vec<CatalogEntry>>, ConnError>;
 
+    async fn provider_catalog(
+        &self,
+    ) -> Result<Arc<crate::provider_catalog::ProviderCatalog>, ConnError> {
+        Ok(Arc::new(self.catalog_list().await?.into()))
+    }
+
     /// The catalog the connection serves now, when it follows the daemon's catalog generation
     /// (see [`SubcConnection::follow_catalog`]); `None` when it can't tell. The plane rebuilds
     /// its catalog snapshot when this changes.
@@ -659,6 +665,12 @@ impl ToolPlaneConnection for SubcConnection {
 
     async fn catalog_list(&self) -> Result<Arc<Vec<CatalogEntry>>, ConnError> {
         SubcConnection::catalog_list(self).await
+    }
+
+    async fn provider_catalog(
+        &self,
+    ) -> Result<Arc<crate::provider_catalog::ProviderCatalog>, ConnError> {
+        SubcConnection::provider_catalog(self).await
     }
 
     fn catalog_generation(&self) -> Option<crate::connection::CatalogGeneration> {
@@ -1627,13 +1639,7 @@ impl SubcToolPlane {
             return Ok(Arc::clone(catalog));
         }
 
-        let fetched: Arc<crate::provider_catalog::ProviderCatalog> = Arc::new(
-            self.conn
-                .catalog_list()
-                .await
-                .map_err(conn_to_plane)?
-                .into(),
-        );
+        let fetched = self.conn.provider_catalog().await.map_err(conn_to_plane)?;
         let mut memo = self.catalog_memo.lock().unwrap();
         if !matches!(memo.as_ref(), Some((held, _)) if *held == generation) {
             *memo = Some((generation, fetched));
@@ -1646,23 +1652,9 @@ impl SubcToolPlane {
     ) -> Result<Arc<crate::provider_catalog::ProviderCatalog>, ToolPlaneError> {
         // Other calls can keep using the current generation while the refresh is in flight.
         let generation = self.conn.catalog_generation();
-        let fetched: Arc<crate::provider_catalog::ProviderCatalog> = Arc::new(
-            self.conn
-                .catalog_list()
-                .await
-                .map_err(conn_to_plane)?
-                .into(),
-        );
+        let fetched = self.conn.provider_catalog().await.map_err(conn_to_plane)?;
         *self.catalog_memo.lock().unwrap() = Some((generation, Arc::clone(&fetched)));
         Ok(fetched)
-    }
-
-    fn aft_harness(&self) -> Option<Arc<crate::provider_catalog::AftHarness>> {
-        self.catalog_memo
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|(_, catalog)| Arc::clone(&catalog.aft_harness))
     }
 
     fn clear_catalog_memo(&self) {
@@ -2727,13 +2719,7 @@ impl SubcToolPlane {
             return Ok(w);
         }
         let generation = self.conn.catalog_generation();
-        let catalog: Arc<crate::provider_catalog::ProviderCatalog> = Arc::new(
-            self.conn
-                .catalog_list()
-                .await
-                .map_err(conn_to_plane)?
-                .into(),
-        );
+        let catalog = self.conn.provider_catalog().await.map_err(conn_to_plane)?;
         self.catalog_memo
             .lock()
             .unwrap()
@@ -2818,6 +2804,7 @@ impl SubcToolPlane {
         guard: &ToolOpenGuard,
         patience: RouteOpenPatience,
         shape: RouteShape,
+        policy: &crate::connection::ToolProviderRoutePolicy,
     ) -> Result<(RouteHandle, Option<ScopeStamp>), RouteEnsureError> {
         // One computed deadline keeps the caller budget authoritative while retaining a short
         // per-iteration cap. Using either bound alone would either overshoot a short warm timeout
@@ -2855,13 +2842,14 @@ impl SubcToolPlane {
         let Some(scope) = scope else {
             let selector = self.direct_carrier_selector().await?;
             let attempt = || {
+                policy.log_retained();
                 self.conn.route_open_dispatch(
                     module_id,
                     bind,
                     selector.as_ref(),
                     shape,
                     self.held_reply_declared(),
-                    self.aft_harness(),
+                    policy.aft_harness.clone(),
                 )
             };
             return match outage {
@@ -2947,13 +2935,14 @@ impl SubcToolPlane {
                 }
             };
             let attempt = || {
+                policy.log_retained();
                 self.conn.route_open_dispatch(
                     module_id,
                     bind,
                     Some(&selector),
                     shape,
                     self.held_reply_declared(),
-                    self.aft_harness(),
+                    policy.aft_harness.clone(),
                 )
             };
             let opened = match outage {
@@ -3138,6 +3127,7 @@ impl SubcToolPlane {
                 guard,
                 patience,
                 shape,
+                &policy,
             )
             .await?;
         let sem = Arc::new(Semaphore::new(window));

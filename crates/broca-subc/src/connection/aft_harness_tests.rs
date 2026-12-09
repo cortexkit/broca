@@ -1,6 +1,6 @@
 use super::*;
-use subc_control::CatalogEntry;
 use crate::provider_catalog::ProviderCatalog;
+use subc_control::CatalogEntry;
 
 pub(super) fn catalog(accepts_broca: bool) -> ProviderCatalog {
     let mut entry = CatalogEntry::new("aft", vec![], vec![]);
@@ -58,8 +58,8 @@ fn accept(daemon: &InProcessModuleEnd, request: &Frame, channel: u16) {
         serde_json::to_vec(&ClientControlResponse::RouteOpen {
             route_channel: channel,
             route_epoch: 1,
-                                    request_window: None,
-                                    watch_window: None,
+            request_window: None,
+            watch_window: None,
         })
         .unwrap()
     ));
@@ -80,6 +80,82 @@ async fn aft_tool_routes_require_the_catalog_capability() {
         result.unwrap();
         assert!(daemon.take_written_for_test().is_empty());
     }
+}
+
+#[tokio::test]
+async fn aft_declarations_learned_during_plan_fetch_are_available_to_dispatch() {
+    use broca_fetch_plan::admit::{tool_catalog_request, Fetcher};
+
+    async fn request_before<T: std::fmt::Debug>(
+        daemon: &mut InProcessModuleEnd,
+        operation: impl std::future::Future<Output = T>,
+        expected: &str,
+    ) -> Frame {
+        tokio::select! {
+            result = operation => panic!("operation finished before {expected}: {result:?}"),
+            request = daemon.next_request() => request,
+            () = tokio::time::sleep(broca_test_support::EVENT_HANG_GUARD) => panic!("no {expected} request"),
+        }
+    }
+
+    let (fetch, _, mut fetch_daemon) = SubcConnection::in_process_for_test(7, 1);
+    let (mut dispatch, _, mut dispatch_daemon) = SubcConnection::in_process_for_test(8, 1);
+    Arc::get_mut(&mut dispatch.shared)
+        .unwrap()
+        .route_declarations = Arc::clone(&fetch.shared.route_declarations);
+    let bind = BindIdentity::new("/project", "broca", "worker");
+    let fetcher = crate::SubcPlanFetcher::new(Arc::new(fetch), bind.clone(), None);
+    let plane = crate::SubcToolPlane::new(dispatch, "aft");
+    let expected_role = serde_json::json!({"tool-provider": "v1"});
+
+    let request = tool_catalog_request(None);
+    let fetch = fetcher.catalog("aft", &request);
+    tokio::pin!(fetch);
+    let list = request_before(&mut fetch_daemon, &mut fetch, "plan catalog list").await;
+    assert!(matches!(
+        serde_json::from_slice::<ClientControlRequest>(&list.body).unwrap(),
+        ClientControlRequest::CatalogList { .. }
+    ));
+    assert!(fetch_daemon.reply(
+        &list,
+        serde_json::to_vec(&ClientControlResponse::CatalogList {
+            generation: 1,
+            modules: catalog(true).entries().as_ref().clone(),
+            subc_ops: vec![],
+        })
+        .unwrap()
+    ));
+    let open = request_before(&mut fetch_daemon, &mut fetch, "plan route open").await;
+    let body: serde_json::Value = serde_json::from_slice(&open.body).unwrap();
+    assert_eq!(body["role_versions"], expected_role);
+    assert_eq!(body["identity"]["harness"], "broca");
+    accept(&fetch_daemon, &open, 7);
+    let call = request_before(&mut fetch_daemon, &mut fetch, "plan tool.catalog call").await;
+    assert!(fetch_daemon.reply(&call, br#"{"tools":[]}"#.to_vec()));
+    assert_eq!(fetch.await.unwrap(), serde_json::json!({"tools": []}));
+
+    let warm = plane.warm_bind(&bind, Duration::from_secs(3));
+    tokio::pin!(warm);
+    let list = request_before(&mut dispatch_daemon, &mut warm, "dispatch catalog list").await;
+    assert!(matches!(
+        serde_json::from_slice::<ClientControlRequest>(&list.body).unwrap(),
+        ClientControlRequest::CatalogList { .. }
+    ));
+    assert!(dispatch_daemon.reply(
+        &list,
+        serde_json::to_vec(&ClientControlResponse::CatalogList {
+            generation: 2,
+            modules: vec![],
+            subc_ops: vec![],
+        })
+        .unwrap()
+    ));
+    let open = request_before(&mut dispatch_daemon, &mut warm, "dispatch route open").await;
+    let body: serde_json::Value = serde_json::from_slice(&open.body).unwrap();
+    assert_eq!(body["role_versions"], expected_role);
+    assert_eq!(body["identity"]["harness"], "broca");
+    accept(&dispatch_daemon, &open, 8);
+    warm.await.unwrap();
 }
 
 #[tokio::test]

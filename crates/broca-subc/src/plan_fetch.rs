@@ -115,9 +115,8 @@ impl SubcPlanFetcher {
                 // The shared future stays in the admission-local cache if an optional caller
                 // stops waiting. Another provider must not start a duplicate control request.
                 async move {
-                    conn.catalog_list()
+                    conn.provider_catalog()
                         .await
-                        .map(|entries| Arc::new(entries.into()))
                         .map_err(|error| FetchError::Lost(error.to_string()))
                 }
                 .boxed()

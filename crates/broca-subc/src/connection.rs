@@ -337,7 +337,7 @@ pub(crate) struct RouteShape {
     pub(crate) tool_result_v1: bool,
     /// Ask for call keepalives (the provider declared them in the plan).
     pub(crate) call_keepalive: bool,
-    /// Declare `tool-provider: v1` when the daemon manifest lists that role.
+    /// Declare `tool-provider: v1` when the newest known catalog entry lists that role.
     pub(crate) tool_provider_v1: bool,
     /// Bind the session's own harness and session, as its compaction and hook routes do,
     /// because this provider also serves one of those roles for the session. Other tool modules
@@ -353,6 +353,7 @@ pub(crate) struct ToolProviderRoutePolicy {
     pub(crate) declares_role: bool,
     pub(crate) session_identity: bool,
     pub(crate) aft_harness: Option<Arc<crate::provider_catalog::AftHarness>>,
+    retained: Option<crate::provider_catalog::RetainedDeclaration>,
 }
 
 impl ToolProviderRoutePolicy {
@@ -361,14 +362,18 @@ impl ToolProviderRoutePolicy {
         provider: &str,
         session_identity: bool,
     ) -> Self {
+        let (declaration, retained) = catalog.declaration(provider);
         Self {
-            declares_role: crate::provider_catalog::find_module(catalog, provider).is_some_and(
-                |entry| {
-                    crate::catalog_entry_provides(entry, cortexkit_role_tool_provider::PROVIDES)
-                },
-            ),
+            declares_role: declaration.declares_role,
             session_identity,
-            aft_harness: Some(Arc::clone(&catalog.aft_harness)),
+            aft_harness: declaration.aft_harness,
+            retained,
+        }
+    }
+
+    pub(crate) fn log_retained(&self) {
+        if let Some(retained) = &self.retained {
+            retained.log();
         }
     }
 
@@ -384,8 +389,8 @@ impl ToolProviderRoutePolicy {
 
     fn bind(&self, module_id: &str, identity: &BindIdentity) -> SubcBindIdentity {
         // AFT sends background-command completion notices back to the session, so it needs
-        // the real harness. Only a catalog snapshot declaring scope-background-tasks/v1
-        // permits broca; missing declarations or a successful fallback retain runner.
+        // the real harness. The last known scope-background-tasks/v1 declaration permits
+        // broca unless that bind was refused and a fallback to runner succeeded.
         // This changes only the bind identity, not the attested principal or scope selector.
         let aft_session_harness = self.forwards_aft_harness(module_id, identity);
         let harness = if self.session_identity || aft_session_harness {
@@ -945,6 +950,7 @@ type LateGoodbyeHandoffHook = Arc<dyn Fn(LateGoodbyeHandoffStage) + Send + Sync>
 
 struct ConnectionShared {
     aft_harness_answer: Mutex<Option<bool>>,
+    route_declarations: Arc<crate::provider_catalog::RouteDeclarations>,
     /// Keys of calls whose provider accepted a hand-back for the person's steer
     /// (`person_message`), until the plane takes each one with the call's terminal frame.
     steer_yields: Mutex<std::collections::HashSet<String>>,
@@ -1240,8 +1246,7 @@ impl SubcConnection {
             scope,
             ToolProviderRoutePolicy {
                 declares_role: true,
-                session_identity: false,
-                aft_harness: None,
+                ..Default::default()
             },
         )
         .await
@@ -1373,6 +1378,9 @@ impl SubcConnection {
         let (reconnect_tx, reconnect_rx) = mpsc::unbounded_channel();
         let shared = Arc::new(ConnectionShared {
             aft_harness_answer: Mutex::new(None),
+            route_declarations: crate::provider_catalog::RouteDeclarations::for_daemon(
+                connection_file_path,
+            ),
             steer_yields: Mutex::default(),
             catalog: Default::default(),
             #[cfg(test)]
@@ -1800,6 +1808,7 @@ impl SubcConnection {
             declares_role: tool_provider_v1,
             session_identity,
             aft_harness,
+            retained: None,
         };
         let mut handle = self
             .route_open_tool_with_fallback(
@@ -2088,6 +2097,7 @@ impl SubcConnection {
         policy: &ToolProviderRoutePolicy,
         capabilities: Option<Vec<String>>,
     ) -> ConnResult<RouteHandle> {
+        policy.log_retained();
         let forwards_broca = policy.forwards_aft_harness(module_id, identity);
         if module_id == "aft" && identity.harness == "broca" && !policy.session_identity {
             let mut previous = self.shared.aft_harness_answer.lock().unwrap();
@@ -4893,9 +4903,8 @@ fn to_subc_bind(
                 }) =>
         {
             return ToolProviderRoutePolicy {
-                declares_role: false,
                 session_identity: true,
-                aft_harness: None,
+                ..Default::default()
             }
             .bind(module_id, identity);
         }
