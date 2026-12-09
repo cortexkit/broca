@@ -80,6 +80,9 @@ pub struct Row {
     /// message, counting even dropped source blocks. Absent for tool results (whose parts
     /// are nested), rendered wrappers and summaries, which have no top-level block mapping.
     pub source_parts: Option<Vec<u32>>,
+    /// The ordinal among source text blocks for each copied text part (indexed by placed part
+    /// position). Non-text parts have no ordinal, and rendered or joined text has no mapping.
+    pub source_text_ordinals: Vec<Option<u32>>,
     pub pi: EntryFacts,
     /// `mid` always holds the Oh My Pi entry id, including on summaries.
     pub message: HeadMessage,

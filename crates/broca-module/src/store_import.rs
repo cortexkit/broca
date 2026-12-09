@@ -717,6 +717,7 @@ fn read_omp_source(
         .is_some()
         .then(|| Vec::with_capacity(imported.rows.len()));
     let mut source_parts = HashMap::new();
+    let mut source_text_ordinals = HashMap::new();
     let mut pi = HashMap::new();
     for row in imported.rows {
         let mid = row.message.mid.as_ref().ok_or_else(|| {
@@ -735,6 +736,9 @@ fn read_omp_source(
             }) {
                 source_parts.insert(mid.clone(), parts);
             }
+            if row.source_text_ordinals.iter().any(Option::is_some) {
+                source_text_ordinals.insert(mid.clone(), row.source_text_ordinals);
+            }
         }
         rows.push(SourceRow {
             mid: mid.clone(),
@@ -751,7 +755,7 @@ fn read_omp_source(
                 "source": {"harness": "omp", "session": imported.metadata.session},
                 "rows": rows,
             }))
-            .map(|source| source.with_omp_source_facts(source_parts, pi))
+            .map(|source| source.with_omp_source_facts(source_parts, source_text_ordinals, pi))
         })
         .transpose()
         .map_err(|error| {

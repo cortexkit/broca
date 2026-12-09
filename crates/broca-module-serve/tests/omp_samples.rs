@@ -855,6 +855,29 @@ async fn record_move_row_numbers() {
     checksum_set(&path);
 }
 
+const MOVE_ROW_CASES: [(&str, &str); 3] = [
+    ("after", "synthetic-opencode2-destination"),
+    ("omp", "synthetic-omp-destination"),
+    ("omp-parts", "synthetic-omp-parts-destination"),
+];
+
+async fn capture_move_case(path: &Path, name: &str, session: &'static str) -> Vec<u8> {
+    let mut rig = Rig::start(session).await;
+    let params = match name {
+        "after" => opencode2_params(&rig.home),
+        "omp-parts" => omp_parts_params(&rig),
+        "omp" => {
+            let source = rig.copy_journal("01-compaction", "compaction");
+            rig.copy_image();
+            let mut params = omp_params(&source, "synthetic-omp-move");
+            params["move_list"] = seal();
+            params
+        }
+        _ => panic!("unknown move sample: {name}"),
+    };
+    capture_move(&mut rig, path, name, params).await
+}
+
 #[tokio::test]
 #[ignore = "records Linux wire samples; run the recorders serially"]
 async fn record_move_row_numbers_v2() {
@@ -871,24 +894,8 @@ async fn record_move_row_numbers_v2() {
 
     let path = set("move-row-numbers-v2");
     let legacy = set("move-row-numbers-v1");
-    for (name, session) in [
-        ("after", "synthetic-opencode2-destination"),
-        ("omp", "synthetic-omp-destination"),
-        ("omp-parts", "synthetic-omp-parts-destination"),
-    ] {
-        let mut rig = Rig::start(session).await;
-        let params = match name {
-            "after" => opencode2_params(&rig.home),
-            "omp-parts" => omp_parts_params(&rig),
-            _ => {
-                let source = rig.copy_journal("01-compaction", "compaction");
-                rig.copy_image();
-                let mut params = omp_params(&source, "synthetic-omp-move");
-                params["move_list"] = seal();
-                params
-            }
-        };
-        let bytes = capture_move(&mut rig, &path, name, params).await;
+    for (name, session) in MOVE_ROW_CASES {
+        let bytes = capture_move_case(&path, name, session).await;
         let sealed: Value = serde_json::from_slice(&bytes).unwrap();
         let parts = sealed["messages"]
             .as_array()
@@ -932,5 +939,91 @@ async fn record_move_row_numbers_v2() {
             "{name}: unwinding the added members must recover the v1 sealed bytes"
         );
     }
+    checksum_set(&path);
+}
+
+#[tokio::test]
+#[ignore = "records Linux wire samples; run the recorders serially"]
+async fn record_move_row_numbers_v3() {
+    let path = set("move-row-numbers-v3");
+    let v2 = set("move-row-numbers-v2");
+    for (name, session) in MOVE_ROW_CASES {
+        let bytes = capture_move_case(&path, name, session).await;
+        let sealed: Value = serde_json::from_slice(&bytes).unwrap();
+        // Remove the trailing member in place so the comparison checks all remaining bytes.
+        let mut stripped = String::from_utf8(bytes).unwrap();
+        for row in sealed["messages"].as_array().unwrap() {
+            let source_text = sealed["source_harness"] == "omp"
+                && row["pi"]["type"] == "message"
+                && matches!(row["pi"]["role"].as_str(), Some("user" | "assistant"));
+            for part in row["parts"].as_array().into_iter().flatten() {
+                if source_text && part["kind"] == "text" {
+                    let ordinal = part["text_ordinal"].as_u64().expect("source text ordinal");
+                    let tail = format!(r#","text_ordinal":{ordinal}}}"#);
+                    assert!(stripped.contains(&tail));
+                    stripped = stripped.replacen(&tail, "}", 1);
+                } else {
+                    assert!(part.get("text_ordinal").is_none(), "{row}");
+                }
+            }
+        }
+        assert_eq!(
+            stripped,
+            fs::read_to_string(v2.join(format!("{name}.sealed.json"))).unwrap(),
+            "{name}: removing text_ordinal must recover the v2 sealed bytes"
+        );
+    }
+    checksum_set(&path);
+}
+
+#[tokio::test]
+#[ignore = "records Linux wire samples; run the recorders serially"]
+async fn record_move_row_numbers_v3_1() {
+    let path = set("move-row-numbers-v3.1");
+    let mut rig = Rig::start("synthetic-omp-text-ordinals-destination").await;
+    let source = rig.agent.join("sessions/fixture/text-ordinals.jsonl");
+    fs::copy(path.join("source.jsonl"), &source).unwrap();
+    rig.copy_image();
+    let mut params = omp_params(&source, "synthetic-omp-text-ordinals-move");
+    params["move_list"] = seal();
+
+    let bytes = capture_move(&mut rig, &path, "omp-text-ordinals", params).await;
+    let sealed: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(sealed["source_harness"], "omp");
+    let [plain, thinking, image] = sealed["messages"].as_array().unwrap().as_slice() else {
+        panic!("expected exactly three sealed rows: {sealed}");
+    };
+    let check = |row: &Value, mid: &str, expected: &[(&str, Option<u64>)]| {
+        assert_eq!(row["source_mid"], mid);
+        let parts = row["parts"].as_array().unwrap();
+        assert_eq!(parts.len(), expected.len(), "{row}");
+        for (index, (part, (kind, ordinal))) in parts.iter().zip(expected).enumerate() {
+            assert_eq!(part["part"], index.to_string(), "{row}");
+            assert_eq!(part["kind"], *kind, "{row}");
+            assert_eq!(
+                part.get("text_ordinal").cloned(),
+                ordinal.map(Value::from),
+                "{row}"
+            );
+        }
+    };
+    check(plain, "plain", &[("text", Some(0))]);
+    check(
+        thinking,
+        "thinking",
+        &[
+            ("reasoning", None),
+            ("text", Some(0)),
+            ("text", Some(1)),
+            ("text", Some(2)),
+        ],
+    );
+    check(image, "image", &[("file", None), ("text", Some(0))]);
+    let empty = &thinking["parts"][2];
+    assert_eq!(empty["empty"], true);
+    assert!(
+        empty.get("edit_id").is_none() && empty.get("digest").is_none(),
+        "{empty}"
+    );
     checksum_set(&path);
 }

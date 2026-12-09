@@ -48,6 +48,8 @@ struct SourceRow {
     #[serde(skip_deserializing)]
     source_parts: Option<Vec<u32>>,
     #[serde(skip_deserializing)]
+    source_text_ordinals: Option<Vec<Option<u32>>>,
+    #[serde(skip_deserializing)]
     pi: Option<PiEntry>,
 }
 
@@ -112,10 +114,12 @@ impl SourceMap {
     pub(super) fn with_omp_source_facts(
         mut self,
         mut parts: HashMap<String, Vec<u32>>,
+        mut text_ordinals: HashMap<String, Vec<Option<u32>>>,
         mut pi: HashMap<String, omp::EntryFacts>,
     ) -> Self {
         for row in &mut self.rows {
             row.source_parts = parts.remove(&row.source_mid);
+            row.source_text_ordinals = text_ordinals.remove(&row.source_mid);
             row.pi = pi.remove(&row.source_mid).map(PiEntry::from);
         }
         self
@@ -262,6 +266,9 @@ struct DestinationPart {
     /// The digest `session.entries` reports for the editable part.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     digest: Option<String>,
+    /// The source text block's ordinal in an Oh My Pi user or assistant message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    text_ordinal: Option<u32>,
 }
 
 /// Builds the request once, using the entry ids, ordinals and digest of the staged import. The
@@ -344,19 +351,23 @@ fn rows(
         .collect();
     let mut moves = seed.receipt.moves.iter().peekable();
     let mut rows = Vec::with_capacity(source.rows.len());
+    let mut text_ordinals = HashMap::new();
     for row in &source.rows {
         let carry = moves.next_if(|next| row.id.as_deref() == Some(next.mid.as_str()));
-        let source_parts =
-            if source.source.harness == "omp" && carry.is_some_and(|row| row.ordinal.is_some()) {
-                row.source_parts.clone()
-            } else {
-                None
-            };
+        let entry = carry.and_then(|row| row.ordinal);
+        let source_parts = if let Some(entry) = entry.filter(|_| source.source.harness == "omp") {
+            if let Some(ordinals) = row.source_text_ordinals.as_deref() {
+                text_ordinals.insert(entry, ordinals);
+            }
+            row.source_parts.clone()
+        } else {
+            None
+        };
         rows.push(Row {
             mid: carry
                 .filter(|row| row.ordinal.is_some())
                 .map_or_else(|| row.source_mid.clone(), |row| row.mid.clone()),
-            entry: carry.and_then(|row| row.ordinal),
+            entry,
             source_entry: Some(row.source_entry),
             source_mid: Some(row.source_mid.clone()),
             merged_into: row
@@ -416,7 +427,10 @@ fn rows(
                 format!("the import seed holds no message for entry {entry}"),
             )
         })?;
-        let (numbers, parts) = destination(&stored)?;
+        let (numbers, parts) = destination(
+            &stored,
+            text_ordinals.get(&entry).copied().unwrap_or_default(),
+        )?;
         row.numbers = (!numbers.is_empty()).then_some(numbers);
         row.parts = Some(parts);
     }
@@ -432,6 +446,7 @@ fn rows(
 /// text, just as on `session.entries`. Parts the projection omits still carry their position.
 fn destination(
     stored: &StoredEntry,
+    source_text_ordinals: &[Option<u32>],
 ) -> Result<(Vec<PartNumber>, Vec<DestinationPart>), ImportRefusal> {
     let mut number = stored
         .state
@@ -489,6 +504,11 @@ fn destination(
             empty,
             edit_id: served.map(|part| part.id.clone()),
             digest: served.map(|part| part.digest.to_string()),
+            text_ordinal: source_text_ordinals
+                .get(index)
+                .copied()
+                .flatten()
+                .filter(|_| kind == "text"),
         });
     }
     Ok((numbers, parts))

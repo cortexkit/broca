@@ -375,7 +375,7 @@ async fn omp_numbers_count_only_placed_text_and_calls_and_skip_tool_rows() {
         part_descriptions(&rows[1]),
         json!([
             {"part":"0", "kind":"reasoning"},
-            {"part":"1", "kind":"text"},
+            {"part":"1", "kind":"text", "text_ordinal":0},
             {"part":"2", "kind":"file"},
             {"part":"3", "kind":"tool_call", "call_id":"call-1"},
         ])
@@ -388,6 +388,66 @@ async fn omp_numbers_count_only_placed_text_and_calls_and_skip_tool_rows() {
 
     assert_eq!(highest(&sealed), b + 3);
     rig.install_checkpoint(b + 3).await;
+}
+
+#[tokio::test]
+async fn omp_move_list_text_ordinals_count_source_text_including_empty_blocks() {
+    let mut rig = Rig::start("omp-text-ordinals").await;
+    rig.copy_image();
+    let params = rig.omp_journal(
+        "text-ordinals",
+        &[
+            json!({"type":"session", "id":"move-numbers", "version":3}),
+            json!({"type":"message", "id":"plain", "parentId":null,
+                "message":{"role":"user", "content":"Open a file."}}),
+            json!({"type":"message", "id":"thinking", "parentId":"plain",
+            "message":{"role":"assistant", "content":[
+                {"type":"thinking", "thinking":"Check the file."},
+                {"type":"text", "text":"First."},
+                {"type":"text", "text":""},
+                {"type":"text", "text":"Last."},
+            ]}}),
+            json!({"type":"message", "id":"image", "parentId":"thinking",
+            "message":{"role":"user", "content":[
+                {"type":"image", "mimeType":"image/png", "data":format!("blob:sha256:{IMAGE}")},
+                {"type":"text", "text":"What about this?"},
+            ]}}),
+            json!({"type":"custom_message", "id":"custom", "parentId":"image",
+                "customType":"context", "content":[{"type":"text", "text":"A custom note."}]}),
+        ],
+    );
+    let list = rig.import(params).await;
+    let sealed = rig.sealed(&list).await;
+    let [plain, thinking, image, custom] = rows(&sealed).as_slice() else {
+        panic!("expected four placed rows: {sealed}");
+    };
+    let check = |row: &Value, mid, expected: &[(&str, Option<u64>)]| {
+        assert_eq!(row["source_mid"], mid);
+        let parts = row["parts"].as_array().unwrap();
+        assert_eq!(parts.len(), expected.len(), "{row}");
+        for (part, (kind, ordinal)) in parts.iter().zip(expected) {
+            assert_eq!(part["kind"], *kind, "{row}");
+            assert_eq!(
+                part.get("text_ordinal").cloned(),
+                ordinal.map(|n| json!(n)),
+                "{row}"
+            );
+        }
+    };
+    check(plain, "plain", &[("text", Some(0))]);
+    check(
+        thinking,
+        "thinking",
+        &[
+            ("reasoning", None),
+            ("text", Some(0)),
+            ("text", Some(1)),
+            ("text", Some(2)),
+        ],
+    );
+    assert_eq!(thinking["parts"][2]["empty"], true);
+    check(image, "image", &[("file", None), ("text", Some(0))]);
+    check(custom, "custom", &[("text", None)]);
 }
 
 #[tokio::test]

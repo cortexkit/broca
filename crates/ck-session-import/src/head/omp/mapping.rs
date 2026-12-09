@@ -106,6 +106,7 @@ impl<'a, 'b> Converter<'a, 'b> {
         let mut content = Vec::new();
         let mut media = Vec::new();
         let mut source_parts = None;
+        let mut source_text_ordinals = Vec::new();
         let role = if row.summary {
             content = summary::blocks(path, row.index, self.blobs);
             Role::User
@@ -132,9 +133,16 @@ impl<'a, 'b> Converter<'a, 'b> {
                     Some("user" | "assistant") => {
                         let assistant = source_role == Some("assistant");
                         let mut positions = Vec::new();
+                        let mut next_text = 0u32;
                         for (index, block) in (0u32..).zip(value_blocks(mid, &source["content"])?) {
                             let before = content.len();
-                            match kind(block) {
+                            let block_kind = kind(block);
+                            let text_ordinal = (block_kind == "text").then(|| {
+                                let ordinal = next_text;
+                                next_text += 1;
+                                ordinal
+                            });
+                            match block_kind {
                                 "text" => content.push(text_block(
                                     block.as_str().unwrap_or_else(|| text(&block["text"])),
                                 )),
@@ -152,6 +160,7 @@ impl<'a, 'b> Converter<'a, 'b> {
                             }
                             if content.len() > before {
                                 positions.push(index);
+                                source_text_ordinals.push(text_ordinal);
                             }
                         }
                         if assistant && content.is_empty() {
@@ -266,6 +275,7 @@ impl<'a, 'b> Converter<'a, 'b> {
             source_entry: row.index as u64 + 1,
             finished_summary: row.summary,
             source_parts,
+            source_text_ordinals,
             pi: EntryFacts {
                 entry_type: entry_type.to_owned(),
                 role: source_role.map(str::to_owned),
