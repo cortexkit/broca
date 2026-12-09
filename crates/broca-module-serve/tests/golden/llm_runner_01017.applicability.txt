@@ -1,1 +1,1 @@
-N/A plan_mid_run_apply_restart: session does not declare mid_run_apply
+PASS plan_mid_run_apply_restart

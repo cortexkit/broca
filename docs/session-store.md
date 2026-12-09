@@ -67,8 +67,12 @@ exception is a schedule member that can only end a round early (`round_account`,
 the table lists it as skippable, it takes no floor name, and a reader that drops it keeps the
 round going, as builds before it did.
 
-The names a build raises are `WRITTEN_RECORD_FIELDS_FEATURES` in `broca_records::floor`, a
-subset of the names it knows. This build raises `record-fields/v1` through `record-fields/v4`.
+The floor names a build raises regardless of which records a session holds are
+`WRITTEN_RECORD_FIELDS_FEATURES` in `broca_records::floor`, a subset of the names it knows.
+This build lists `record-fields/v1` through `record-fields/v4` there. Before appending a
+mid-run `RefreshApplied` with `at_step`, it also raises
+`record-fields/v5` on the state root and adds it to the session head. Declaring `mid_run_apply`
+at a run start does not by itself raise `record-fields/v5`.
 The v4 floor covers `tool_waits` in a run's recorded `keep_warm` or in its plan.
 
 When broca starts on a state root whose floor already lists `session-storage/v1` or

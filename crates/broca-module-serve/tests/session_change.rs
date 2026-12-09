@@ -3,6 +3,9 @@ mod delivery_rig;
 #[path = "session_change/interrupt_cancel.rs"]
 mod interrupt_cancel;
 #[cfg(feature = "test-clock")]
+#[path = "session_change/mid_run_declaration.rs"]
+mod mid_run_declaration;
+#[cfg(feature = "test-clock")]
 #[path = "session_change/mid_run_samples.rs"]
 mod mid_run_samples;
 

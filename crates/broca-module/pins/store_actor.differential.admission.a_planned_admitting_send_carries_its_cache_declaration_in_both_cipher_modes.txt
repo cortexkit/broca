@@ -45,7 +45,9 @@ Some(
                 ),
             },
         ),
-        session_capabilities: {},
+        session_capabilities: {
+            "mid_run_apply": Bool(true),
+        },
     },
 )
 == baseline of r2
@@ -97,7 +99,9 @@ Some(
                 ),
             },
         ),
-        session_capabilities: {},
+        session_capabilities: {
+            "mid_run_apply": Bool(true),
+        },
     },
 )
 == baseline of r2

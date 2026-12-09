@@ -2089,8 +2089,6 @@ struct BrocaSubject {
     routed_instances: Arc<tokio::sync::Mutex<HashMap<String, std::sync::Weak<Live>>>>,
     #[cfg(feature = "test-clock")]
     plan_note_runner: Arc<tokio::sync::OnceCell<Arc<Live>>>,
-    #[cfg(feature = "test-clock")]
-    test_mid_run_apply: bool,
     model_url: String,
     /// The project root for legacy seeds; routed identities use the session-ref inventory.
     project_root: PathBuf,
@@ -2127,8 +2125,6 @@ impl BrocaSubject {
             routed_instances: Default::default(),
             #[cfg(feature = "test-clock")]
             plan_note_runner: Default::default(),
-            #[cfg(feature = "test-clock")]
-            test_mid_run_apply: false,
             model_url,
             project_root: project_root.canonicalize().unwrap(),
             dump_dir: None,
@@ -4246,7 +4242,7 @@ impl LlmRunnerSubject for BrocaSubject {
 
     #[cfg(feature = "test-clock")]
     fn plan_mid_run_apply_restart_supported(&self) -> bool {
-        !self.process_kills_disabled
+        !self.process_kills_disabled && !skip_crash_kills()
     }
 
     #[cfg(feature = "test-clock")]
@@ -5807,9 +5803,17 @@ fn expected_native_case_pins() -> Vec<(&'static str, CaseOutcome)> {
 
 fn check_native_case_pins(
     cases: &[cortexkit_role_llm_runner_conformance::CaseReport],
+    no_crash_kills: bool,
 ) -> Result<(), String> {
     let mut mismatches = Vec::new();
-    for (name, expected) in expected_native_case_pins() {
+    for (name, mut expected) in expected_native_case_pins() {
+        // The kit gates this case through the observer's restart support, not a KillAt
+        // capability, so it reports inapplicable rather than skipped without process kills.
+        if no_crash_kills && name == "plan_mid_run_apply_restart" {
+            expected = CaseOutcome::Inapplicable {
+                reason: "adapter does not opt into plan mid-run apply restart".into(),
+            };
+        }
         match cases.iter().find(|case| case.case == name) {
             None => mismatches.push(format!("the suite has no case {name}")),
             Some(case) if case.outcome != expected => {
@@ -5862,7 +5866,7 @@ fn runner_0821_send_identity_pins_the_exact_replacement_rule() {
     cases[index].outcome = CaseOutcome::Inapplicable {
         reason: REASON.into(),
     };
-    check_native_case_pins(&cases).unwrap();
+    check_native_case_pins(&cases, false).unwrap();
     for reason in [
         "",
         "runner returned no submission_id",
@@ -5872,7 +5876,9 @@ fn runner_0821_send_identity_pins_the_exact_replacement_rule() {
         changed[index].outcome = CaseOutcome::Inapplicable {
             reason: reason.into(),
         };
-        assert!(check_native_case_pins(&changed).unwrap_err().contains(CASE));
+        assert!(check_native_case_pins(&changed, false)
+            .unwrap_err()
+            .contains(CASE));
     }
     for outcome in [
         CaseOutcome::Passed,
@@ -5882,7 +5888,9 @@ fn runner_0821_send_identity_pins_the_exact_replacement_rule() {
     ] {
         let mut changed = cases.clone();
         changed[index].outcome = outcome;
-        assert!(check_native_case_pins(&changed).unwrap_err().contains(CASE));
+        assert!(check_native_case_pins(&changed, false)
+            .unwrap_err()
+            .contains(CASE));
     }
     // The send-id case itself: any other outcome, or the same outcome for another reason,
     // is a drift.
@@ -5900,13 +5908,13 @@ fn runner_0821_send_identity_pins_the_exact_replacement_rule() {
     ] {
         let mut changed = cases.clone();
         changed[send_id].outcome = outcome;
-        assert!(check_native_case_pins(&changed)
+        assert!(check_native_case_pins(&changed, false)
             .unwrap_err()
             .contains(SEND_ID));
     }
     cases.remove(index);
     assert_eq!(
-        check_native_case_pins(&cases).unwrap_err(),
+        check_native_case_pins(&cases, false).unwrap_err(),
         format!("the suite has no case {CASE}")
     );
 }
@@ -5926,7 +5934,7 @@ fn runner_contract_cases_pin_exact_native_outcomes() {
         })
         .collect();
     assert_eq!(cases.len(), 128);
-    check_native_case_pins(&cases).unwrap();
+    check_native_case_pins(&cases, false).unwrap();
     for index in 0..cases.len() {
         for outcome in [
             CaseOutcome::Passed,
@@ -5953,15 +5961,50 @@ fn runner_contract_cases_pin_exact_native_outcomes() {
             let mut changed = cases.clone();
             changed[index].outcome = outcome;
             assert!(
-                check_native_case_pins(&changed).is_err(),
+                check_native_case_pins(&changed, false).is_err(),
                 "{}",
                 changed[index].case
             );
         }
         let mut missing = cases.clone();
         missing.remove(index);
-        assert!(check_native_case_pins(&missing).is_err());
+        assert!(check_native_case_pins(&missing, false).is_err());
     }
+}
+
+#[test]
+fn mid_run_restart_pin_requires_the_exact_no_kill_outcome() {
+    use cortexkit_role_llm_runner_conformance::CaseReport;
+    const CASE: &str = "plan_mid_run_apply_restart";
+    let mut cases: Vec<_> = expected_native_case_pins()
+        .into_iter()
+        .map(|(case, outcome)| CaseReport {
+            case,
+            requires: vec![],
+            outcome,
+        })
+        .collect();
+    let index = cases.iter().position(|case| case.case == CASE).unwrap();
+    assert_eq!(cases[index].outcome, CaseOutcome::Passed);
+    check_native_case_pins(&cases, false).unwrap();
+    assert!(check_native_case_pins(&cases, true)
+        .unwrap_err()
+        .contains(CASE));
+
+    cases[index].outcome = CaseOutcome::Inapplicable {
+        reason: "adapter does not opt into plan mid-run apply restart".into(),
+    };
+    check_native_case_pins(&cases, true).unwrap();
+    assert!(check_native_case_pins(&cases, false)
+        .unwrap_err()
+        .contains(CASE));
+
+    cases[index].outcome = CaseOutcome::Inapplicable {
+        reason: "session does not declare mid_run_apply".into(),
+    };
+    assert!(check_native_case_pins(&cases, true)
+        .unwrap_err()
+        .contains(CASE));
 }
 
 #[test]
@@ -5983,7 +6026,7 @@ fn native_pin_check_reports_every_mismatch_and_missing_case() {
             reason: "pin regression fixture".into(),
         };
     }
-    let mismatches = check_native_case_pins(&cases).unwrap_err();
+    let mismatches = check_native_case_pins(&cases, false).unwrap_err();
     let lines: Vec<_> = mismatches.lines().collect();
     assert_eq!(lines.len(), 3, "{mismatches}");
     assert_eq!(lines[0], format!("the suite has no case {missing}"));
@@ -6483,7 +6526,7 @@ async fn ck_broca_passes_the_llm_runner_conformance_suite() {
         eprintln!("{}", subject.failure_evidence().await);
     }
     // Report every pin drift even when a failed case would stop the later contract checks.
-    let pinned = check_native_case_pins(&report.cases);
+    let pinned = check_native_case_pins(&report.cases, skip_crash_kills());
     if let Err(mismatches) = &pinned {
         eprintln!("Conformance pin mismatches:\n{mismatches}");
     }
@@ -7496,8 +7539,6 @@ mod held_call_tests {
             routed_instances: Default::default(),
             #[cfg(feature = "test-clock")]
             plan_note_runner: Default::default(),
-            #[cfg(feature = "test-clock")]
-            test_mid_run_apply: false,
             model_url: String::new(),
             project_root: PathBuf::new(),
             dump_dir: None,

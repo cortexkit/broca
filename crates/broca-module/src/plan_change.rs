@@ -484,12 +484,10 @@ pub(crate) fn pending_applying<'a>(
     })
 }
 
-/// The manifest a new run of a session that already ran freezes. A pending change applies at the
-/// start of the first run at or after its policy's trigger, never inside a running run, so a run
-/// re-driven after a crash (`resuming`) keeps the latest run's manifest, `current`. Otherwise
-/// `applying`, the pending change when it applies at this run, gives the run its manifest, once
-/// its model-bearing items accept the run's `model` and `variant`. Earlier runs keep resuming
-/// from their own manifests.
+/// Select the manifest at run start for a session that has already run. A re-driven run
+/// (`resuming`) keeps `current`; the run loop handles decisions at later steps. Otherwise
+/// `applying`, the pending change when it applies at this run, gives the run its manifest once
+/// its model-bearing items accept the run's `model` and `variant`.
 pub(crate) fn run_manifest(
     current: Option<Arc<PlanManifest>>,
     applying: Option<&PendingState>,
@@ -498,7 +496,7 @@ pub(crate) fn run_manifest(
     variant: Option<&str>,
 ) -> Result<Option<Arc<PlanManifest>>, broca_fetch_plan::Refusal> {
     if resuming {
-        // A pending refresh cannot change an episode re-driven after a crash.
+        // A restart is not a new run start and cannot apply a pending refresh here.
         return Ok(current);
     }
     match applying {

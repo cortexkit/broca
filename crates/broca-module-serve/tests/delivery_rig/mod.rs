@@ -2016,20 +2016,31 @@ pub fn assert_golden(frame: &Frame, file: &str, run_id: &str) {
 }
 
 /// The bytes the session's baseline adds to the reply of the send that admitted the session (and
-/// of every retry of that send): a session admitted without a fetch plan, running the rig's one
-/// tool.
-pub const ADMITTING_BASELINE: &str = r#","baseline":{"items":[],"tool_names":["work"],"accepted_generation":0,"applied_generation":0,"rungs":{"tools":["on_prefix_rebuild","immediately"],"system_text":["on_prefix_rebuild","immediately"]}}"#;
+/// of every retry of that send). Preserve the pinned bytes without reserializing the baseline.
+pub fn admitting_baseline() -> String {
+    let reply = std::fs::read_to_string(plan_less_baseline_golden()).unwrap();
+    reply
+        .strip_prefix(r#"{"result":{"state":"ready""#)
+        .and_then(|suffix| suffix.strip_suffix("}}"))
+        .expect("the plan-less baseline golden is a ready reply")
+        .to_owned()
+}
+
+pub fn plan_less_baseline_golden() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/session_baseline.plan_less.json")
+}
 
 /// [`assert_golden`] for the reply to the send that admitted the session: the pinned bytes of
-/// `file` with exactly [`ADMITTING_BASELINE`] added at the end of `result`.
+/// `file` with exactly [`admitting_baseline`] added at the end of `result`.
 pub fn assert_golden_admitting(frame: &Frame, file: &str, run_id: &str) {
     let pinned = std::fs::read_to_string(golden_path(file)).unwrap();
     let pinned = pinned.trim_end_matches('\n').replace("@RUN_ID@", run_id);
     let expected = format!(
-        "{}{ADMITTING_BASELINE}}}}}",
+        "{}{}}}}}",
         pinned
             .strip_suffix("}}")
-            .expect("a pinned reply ends its result and body")
+            .expect("a pinned reply ends its result and body"),
+        admitting_baseline(),
     );
     assert_eq!(
         String::from_utf8_lossy(&frame.body),

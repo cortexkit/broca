@@ -13,14 +13,14 @@ use cortexkit_role_llm_runner_conformance::{
 
 pub(super) const SESSION: &str = "cf-plan_mid_run_apply_restart-broca";
 
-fn enable_mid_run_fixture(root: &Path) -> Result<PathBuf, HarnessError> {
+fn write_undeclared_session_switch(root: &Path) -> Result<PathBuf, HarnessError> {
     let state = daemon_state_root(root);
-    let switch = state.join("test-mid-run-apply");
+    let switch = state.join("test-no-mid-run-declaration");
     std::fs::create_dir_all(state)
         .and_then(|()| std::fs::write(&switch, b"enabled\n"))
         .map_err(|error| {
             HarnessError::new(format!(
-                "enabling mid-run apply at {}: {error}",
+                "suppressing new mid-run declarations at {}: {error}",
                 switch.display()
             ))
         })?;
@@ -28,11 +28,11 @@ fn enable_mid_run_fixture(root: &Path) -> Result<PathBuf, HarnessError> {
 }
 
 #[test]
-fn the_upgrade_switch_is_written_where_the_daemon_opens_its_session_store() {
+fn the_undeclared_session_switch_is_written_in_the_daemon_state_root() {
     let root = broca_test_support::scratch_root().join("mid-run-switch-location");
     std::fs::create_dir_all(&root).unwrap();
-    let switch = enable_mid_run_fixture(&root).unwrap();
-    assert_eq!(switch, root.join("broca-state/test-mid-run-apply"));
+    let switch = write_undeclared_session_switch(&root).unwrap();
+    assert_eq!(switch, root.join("broca-state/test-no-mid-run-declaration"));
     assert!(switch.is_file());
 }
 
@@ -43,10 +43,6 @@ pub(super) async fn observe(
     script: Script,
 ) -> Result<PlanMidRunApplyObservation, HarnessError> {
     let fail = |message: &str| HarnessError::new(message);
-    let switch = subject
-        .test_mid_run_apply
-        .then(|| enable_mid_run_fixture(root))
-        .transpose()?;
     subject.install_script(SESSION, script).await?;
     subject.hold_next_model_step(SESSION).await?;
     let mut live = subject.start(root).await?;
@@ -85,14 +81,6 @@ pub(super) async fn observe(
         .cloned()
         .unwrap_or_default();
     if observed.session_capabilities.get("mid_run_apply") != Some(&Value::Bool(true)) {
-        if let Some(switch) = switch {
-            eprintln!(
-                "{SESSION} on {} did not declare mid_run_apply with {} present; send baseline: {}",
-                live.state_root.display(),
-                switch.display(),
-                sent["baseline"]
-            );
-        }
         return Ok(observed);
     }
     let run_id = sent["run_id"].clone();
@@ -188,52 +176,6 @@ pub(super) async fn observe(
         }
     }
     Ok(observed)
-}
-
-/// Design 57's release-3 gate: before advertising mid-run apply, prove that a declared session
-/// resends the same request after restart and preserves each step's rich UI stamp. The release
-/// suite tests the shipping declaration without enabling the override.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn declared_mid_run_apply_passes_restart_conformance() {
-    if std::env::var("BROCA_CONFORMANCE_MID_RUN").as_deref() != Ok("1") {
-        return;
-    }
-    for (name, env_key) in [
-        ("ck-subc", "SUBC_CORE_BIN"),
-        ("fake-aft-stub", "FAKE_AFT_STUB_BIN"),
-    ] {
-        let bin = sibling_bin(name, env_key);
-        assert!(
-            bin.exists(),
-            "{bin:?} is required by BROCA_CONFORMANCE_MID_RUN=1"
-        );
-    }
-    std::env::remove_var("SUBC_MODULE_ID");
-    std::env::remove_var("SUBC_LAUNCH_NONCE");
-    let root = broca_test_support::scratch_root().join("mid-run-restart-conformance");
-    let work_dir = root.join("suite");
-    std::fs::create_dir_all(&work_dir).unwrap();
-    let mut subject = BrocaSubject::new(&root).await;
-    subject.test_mid_run_apply = true;
-    attach_notice_bus(&mut subject, &root).await;
-    let shared = subject.shared.clone();
-    let options = SuiteOptions::new().with_progress(move |event| {
-        shared.case_evidence.lock().unwrap().progress(event);
-    });
-    let report = run_suite_with(&subject, &work_dir, options)
-        .await
-        .expect("the kit set up");
-    let case = report
-        .cases
-        .iter()
-        .find(|case| case.case == "plan_mid_run_apply_restart")
-        .expect("the kit includes the mid-run apply restart case");
-    assert_eq!(
-        case.outcome,
-        CaseOutcome::Passed,
-        "{}",
-        subject.failure_evidence().await
-    );
 }
 
 fn replace_hold(subject: &BrocaSubject) -> Result<(), HarnessError> {
@@ -380,6 +322,7 @@ async fn an_existing_session_can_gain_then_keep_the_declaration() -> Result<(), 
         fields
     };
     let result = |value: &Value| value["baseline"]["session_capabilities"]["mid_run_apply"] == true;
+    let switch = write_undeclared_session_switch(&root)?;
     let live = subject.start(&root).await?;
     let route = subject
         .session_route(&live, SESSION, &subject.owner_stamp())
@@ -396,7 +339,7 @@ async fn an_existing_session_can_gain_then_keep_the_declaration() -> Result<(), 
 
     drop(route);
     drop(live);
-    let switch = enable_mid_run_fixture(&root)?;
+    std::fs::remove_file(switch).map_err(|error| HarnessError::new(error.to_string()))?;
     let live = subject.restart(&root).await?;
     let route = subject
         .session_route(&live, SESSION, &subject.owner_stamp())
@@ -410,9 +353,8 @@ async fn an_existing_session_can_gain_then_keep_the_declaration() -> Result<(), 
     let upgraded = reply(&route, "session.baseline", json!({})).await?;
     assert!(
         result(&upgraded),
-        "{SESSION} on {} did not gain mid_run_apply with {} present: {upgraded}",
-        live.state_root.display(),
-        switch.display()
+        "{SESSION} on {} did not gain mid_run_apply at its next run: {upgraded}",
+        live.state_root.display()
     );
     reply(
         &route,
@@ -432,7 +374,7 @@ async fn an_existing_session_can_gain_then_keep_the_declaration() -> Result<(), 
 
     drop(route);
     drop(live);
-    std::fs::remove_file(switch).map_err(|error| HarnessError::new(error.to_string()))?;
+    write_undeclared_session_switch(&root)?;
     let live = subject.restart(&root).await?;
     let route = subject
         .session_route(&live, SESSION, &subject.owner_stamp())

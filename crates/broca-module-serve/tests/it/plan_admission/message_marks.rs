@@ -701,7 +701,7 @@ async fn send_without_undeclared_notice_members_preserves_legacy_reply_bytes() {
     let expected = format!(
         "{{\"result\":{{\"state\":\"active\",\"run_id\":{}{}}}}}",
         serde_json::to_string(body["run_id"].as_str().unwrap()).unwrap(),
-        crate::delivery_rig::ADMITTING_BASELINE,
+        crate::delivery_rig::admitting_baseline(),
     );
     assert_eq!(reply.body.as_slice(), expected.as_bytes());
     rig.script.hold_model(false);

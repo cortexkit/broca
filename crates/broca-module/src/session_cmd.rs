@@ -166,9 +166,9 @@ pub enum LineageCmd {
         reply: oneshot::Sender<RetractOutcome>,
     },
     /// Accept a mid-session plan change, durable before its reply. The manifest was fetched
-    /// by the serve layer with the same admission code as a first send. Applies at the next run
-    /// selected by its policy (`immediately`, `on_prefix_rebuild` or `notes_until_rebuild`),
-    /// never inside a running episode.
+    /// by the serve layer with the same admission code as a first send. Applies at the run
+    /// start selected by its policy, or at an eligible later step for `notes_until_rebuild`
+    /// on a session declaring `mid_run_apply`.
     SessionRefresh {
         generation: u64,
         policy: String,

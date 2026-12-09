@@ -1,8 +1,7 @@
 //! Fetch-plan admission through the real serve path and core loop over a real session log.
 //!
-//! A session admitted without a plan (every session before plans existed) must keep exactly the
-//! bytes it had: its `RunStarted`, the reply to the send that admitted it, and its
-//! `session.baseline` reply.
+//! Pin the admitting send and `session.baseline` bytes of a session admitted without a fetch
+//! plan, and verify that the run freezes no plan manifest.
 //!
 //! A session whose first send carries a plan is fetched once per provider (through an in-test
 //! admitter that answers what the plan composed and counts every call), frozen in its
@@ -23,10 +22,6 @@ use cortexkit_role_tool_provider::catalog::CatalogRequest;
 use serde_json::{json, Value};
 use subc_protocol::FrameType;
 
-/// The `session.baseline` reply of a session admitted without a plan, running the rig's one
-/// tool: no items, no composition digest, both generations 0.
-const PLAN_LESS_BASELINE_REPLY: &str = r#"{"result":{"state":"ready","baseline":{"items":[],"tool_names":["work"],"accepted_generation":0,"applied_generation":0,"rungs":{"tools":["on_prefix_rebuild","immediately"],"system_text":["on_prefix_rebuild","immediately"]}}}}"#;
-
 /// A plan-less session keeps its bytes: the reply to its first send (with the plan-less
 /// baseline) and the `session.baseline` reply. Its run freezes no plan manifest.
 #[tokio::test]
@@ -35,7 +30,6 @@ async fn a_plan_less_session_keeps_its_bytes() {
     rig.script.push(&[Step::Text("answer")]);
     let active = rig.send("turn-1", "hi", None).await;
     let run_id = result(&active)["run_id"].as_str().unwrap().to_owned();
-    assert_golden_admitting(&active, "send_reply.active.json", &run_id);
     rig.wait_for_finished(1).await;
     let admissions = rig.admissions().await;
     assert_eq!(admissions.len(), 1);
@@ -47,10 +41,15 @@ async fn a_plan_less_session_keeps_its_bytes() {
             serde_json::json!({"method": "session.baseline", "params": {}}),
         )
         .await;
+    assert_eq!(baseline.header.ty, FrameType::Response, "{baseline:?}");
+    if std::env::var_os("BROCA_REGENERATE_PLAN_LESS_BASELINE_GOLDEN").is_some() {
+        std::fs::write(plan_less_baseline_golden(), &baseline.body).unwrap();
+    }
     assert_eq!(
-        String::from_utf8_lossy(&baseline.body),
-        PLAN_LESS_BASELINE_REPLY
+        baseline.body,
+        std::fs::read(plan_less_baseline_golden()).unwrap()
     );
+    assert_golden_admitting(&active, "send_reply.active.json", &run_id);
     rig.finish().await;
 }
 

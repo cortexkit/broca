@@ -1134,7 +1134,7 @@ without a plan, including one seeded by `session.import`, refuses a later send's
 compaction provider as `plan_drift`, and the refused send writes nothing.
 
 The `session_change` group serves the owner-only `session.refresh`, `session.refresh_policy`
-and `session.flush_prefix` operations defined by the [llm-runner contract](https://docs.rs/crate/cortexkit-role-llm-runner/0.7.14/source/CONTRACT.md)
+and `session.flush_prefix` operations defined by the [llm-runner contract](https://docs.rs/crate/cortexkit-role-llm-runner/0.10.18/source/CONTRACT.md)
 (§10.2). Every ready baseline
 states `rungs` for tools and system text, accepted/applied generations, and any pending/effective
 change. Both surfaces support `immediately` (the next run) and `on_prefix_rebuild` (the first
@@ -1149,10 +1149,9 @@ plan plus the notes already delivered. A correction goes in a new note rather th
 the earlier one. The system note and the fixed wording for each removed tool appear as
 system-role turns right after the run's user turn. A call to a removed tool is refused with that
 wording. Notes are runner records, so
-reads and history never show them. The change applies in full at the first run that loses the
-prompt cache anyway (a flush, a model or route change, an effort change that loses the cache,
-a lapsed cache, a refresh adding a compaction provider), once the oldest pending change is six
-hours old, or at once when the resolved route cannot carry the note. The
+reads and history never show them. The change applies in full at a request that does not retain
+a cached history prefix. At run start, a durable prefix flush or a gap longer than the last
+reported cache lifetime also lets the change apply. The
 OpenAI Responses API, Kimi, and supported Anthropic Messages models can also receive a native
 declaration for a new tool without changing the prefix tool list. The tool is callable from the
 run that delivers it. Changed definitions, and tools that would change the transport settings of
@@ -1167,6 +1166,17 @@ change the prefix covered by that signature, so broca refuses the view.
 When a provider's content filter triggers a retry on another model, broca uses the notes' original
 request format and checks which replies that model would render at their anchors. Notes do not change
 the provider's server-side fallback setting.
+
+Broca declares `session_capabilities.mid_run_apply: true` in a new session's admitting-send
+baseline and in `session.baseline`. An existing session gains the declaration at its next run's
+first request and keeps it thereafter. On a declaring session, a pending `notes_until_rebuild`
+change to tools and system text can also apply before a later model step if the request does not
+retain a cached history prefix. Fork and code-mode requests do not apply changes mid-run. When an
+apply changes the rich UI stamp, `session.subscribe` sends `rich_ui_changed` as a durable
+control with the apply's cursor and no `unit`. It follows `step_started` in cursor order and
+arrives before that step's display frames. Its `rich_ui` sets, replaces, or clears the stamp
+for subsequent frames; replay from an earlier cursor serves the same event. Earlier messages
+keep their own stamps.
 
 With `notice_yield`, the scope owner may mark its own or another module's plan sender
 `yields: true`. An unscoped session refuses the plan member, even if it is false.
@@ -1186,8 +1196,9 @@ reported before any refresh applies.
 
 Refresh admission uses the ordinary plan admitter and durably records the fetched manifest and
 original reply before answering. Identical retries fetch and write nothing, even after restart
-or application. Changes never alter a running episode: the applying `RunStart` freezes its
-own manifest, and an earlier episode resumes from its own manifest. While a change is pending,
+or application. A run-start apply freezes its manifest in `RunStart`. A mid-run apply preserves
+the plan used for earlier steps and freezes the change before the first step that uses it. On
+resume, the step uses the plan that was frozen for it. While a change is pending,
 sends may carry either the effective or latest accepted plan; any other identity is `plan_drift`
 against the latest accepted identity. Sessions never refreshed retain the first-plan drift rule.
 A refresh carries no model. Before an episode can apply it, broca checks its model-bearing

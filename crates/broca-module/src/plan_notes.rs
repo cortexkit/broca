@@ -23,10 +23,6 @@ pub(crate) use resolved_route::text_form;
 // Enable only after deployed readers understand the stored ToolRestored kind.
 pub(crate) const WRITE_TOOL_RESTORATIONS: bool = false;
 
-// Enable only after session.subscribe clients handle rich_ui_changed, so each reply is drawn
-// with the dialect and catalog the plan declared for that step.
-pub(crate) const DECLARE_MID_RUN_APPLY: bool = false;
-
 pub(crate) fn declare_baseline(baseline: &mut broca_wire::BaselineWire, declared: bool) {
     if declared {
         baseline.session_capabilities.insert(

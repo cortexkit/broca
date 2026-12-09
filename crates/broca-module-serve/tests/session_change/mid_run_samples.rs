@@ -77,7 +77,6 @@ async fn rich_ui_apply_is_a_durable_control_before_display() {
 async fn capture_mid_run_rich_ui(record_samples: bool) {
     let mut rig = Rig::start("mid-run-rich-ui-samples").await;
     let _diagnostics = rig.failure_diagnostics();
-    fs::write(rig.dir.join("test-mid-run-apply"), b"enabled\n").unwrap();
     rig.registry()
         .set_plan_admitter(Arc::new(StampedAdmitter(Admitter::default())));
     let owner = || {

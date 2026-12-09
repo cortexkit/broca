@@ -235,6 +235,9 @@ pub struct StoreActor<B: SessionBackend> {
     step_message_ids: Option<broca_session_loop::entries::MessageIds>,
     step_attempt_requests: Option<broca_session_loop::writer::AttemptRequests>,
     request_shapes: broca_core::request_shape::RequestShapes,
+    /// Whether a run this actor admits declares `mid_run_apply`. A session gains the
+    /// declaration only at a run start, so a run already going never gains it mid-run. Always
+    /// on in production; a test turns it off to build a session from before the declaration.
     admit_mid_run_apply: bool,
     /// Whether each queued ordered send names `idle_start`, as `ordered::order_starts_runs`
     /// read it from its records.
@@ -591,7 +594,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             step_message_ids: None,
             step_attempt_requests: None,
             request_shapes: Default::default(),
-            admit_mid_run_apply: crate::plan_notes::DECLARE_MID_RUN_APPLY,
+            admit_mid_run_apply: true,
             ordered_starts: Default::default(),
             created: None,
             collect_due: false,

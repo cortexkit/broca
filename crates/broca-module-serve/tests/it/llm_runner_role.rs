@@ -1840,8 +1840,8 @@ async fn an_unknown_delivery_is_refused_naming_it() {
 /// Before the first send the baseline is `not_yet`. The reply to the send that admits the
 /// session carries the baseline, as does every retry of that send, and `session.baseline`
 /// answers the same: no fetched items and no composition digest, since the session was admitted
-/// without a fetch plan, the tool names it was admitted with, and both generations 0. A later
-/// send's reply carries none.
+/// without a fetch plan, the tool names it was admitted with, both generations 0, and the
+/// session's mid-run apply declaration. A later send's reply carries no baseline.
 #[tokio::test]
 async fn the_admitting_send_and_session_baseline_answer_the_same_baseline() {
     use cortexkit_role_llm_runner::{baseline::BaselineReply, send::SendReply};
@@ -1866,7 +1866,8 @@ async fn the_admitting_send_and_session_baseline_answer_the_same_baseline() {
     assert_eq!(
         result(&first)["baseline"],
         serde_json::json!({"items": [], "tool_names": ["work"], "accepted_generation": 0,
-            "applied_generation": 0, "rungs":{"tools":["on_prefix_rebuild","immediately"],"system_text":["on_prefix_rebuild","immediately"]}})
+            "applied_generation": 0, "rungs":{"tools":["on_prefix_rebuild","immediately"],"system_text":["on_prefix_rebuild","immediately"]},
+            "session_capabilities":{"mid_run_apply":true}})
     );
     rig.wait_for_finished(1).await;
     rig.wait_idle().await;

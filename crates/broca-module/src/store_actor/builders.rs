@@ -5,8 +5,8 @@ use super::*;
 
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     #[cfg(feature = "test-clock")]
-    pub(crate) fn enable_mid_run_apply_for_test(&mut self) {
-        self.admit_mid_run_apply = true;
+    pub(crate) fn disable_new_mid_run_declarations_for_test(&mut self) {
+        self.admit_mid_run_apply = false;
     }
 
     /// Stages an import in `staging` and publishes it over this session from there.
