@@ -2,7 +2,11 @@
 //! the daemon, and capture the resend and display rows from the same run.
 
 use super::*;
-use cortexkit_role_llm_runner::{baseline::Baseline, display::DisplayRow, live::RunStarted};
+use cortexkit_role_llm_runner::{
+    baseline::Baseline,
+    display::{DisplayEntry, DisplayRow},
+    live::RunStarted,
+};
 use cortexkit_role_llm_runner_conformance::{
     PlanMidRunApplyObservation, PlanMidRunModelRequest, PlanNotesFixture,
 };
@@ -235,7 +239,30 @@ async fn rows(route: &BrocaRoute) -> Result<Vec<DisplayRow>, HarnessError> {
         json!({"form":"display", "limit":100}),
     )
     .await?;
-    from_value(reply["messages"].clone())
+    display_rows(reply).map_err(|error| {
+        HarnessError::new(format!(
+            "{SESSION} session.history (display), runner logs at {}: {error}",
+            route.logs_dir.display()
+        ))
+    })
+}
+
+fn display_rows(reply: Value) -> Result<Vec<DisplayRow>, HarnessError> {
+    let entries: Vec<DisplayEntry> = from_value(reply["messages"].clone())?;
+    Ok(entries.into_iter().map(|entry| entry.row).collect())
+}
+
+#[test]
+fn the_restart_observer_reads_the_row_inside_each_history_entry() {
+    let rows = [
+        DisplayRow::new("user", Vec::new()),
+        DisplayRow::new("assistant", Vec::new()),
+    ];
+    let page = json!({"messages":[
+        DisplayEntry::new(1, "m1", 10, rows[0].clone()),
+        DisplayEntry::new(2, "m2", 11, rows[1].clone()),
+    ]});
+    assert_eq!(display_rows(page).unwrap(), rows);
 }
 
 fn decode_event(frame: &Value) -> Result<RunStarted, HarnessError> {

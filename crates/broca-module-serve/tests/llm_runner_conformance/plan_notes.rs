@@ -1,7 +1,9 @@
 //! A Messages fixture for the plan-note cases; ordinary scripted Chat has no note turn.
 
 use super::*;
-use cortexkit_role_llm_runner_conformance::{ModelRequestObservation, PlanNotesFixture};
+use cortexkit_role_llm_runner_conformance::{
+    ModelRequestObservation, ModelToolResultObservation, PlanNotesFixture,
+};
 
 const PRESET: &str = "plan-notes";
 pub(super) const MODEL_PREFIX: &str = "conformance-plan-notes-";
@@ -206,9 +208,47 @@ pub(super) fn observe(request: &Value) -> ModelRequestObservation {
         } else {
             rendered.extend(parts);
         }
+        observation.tool_results.extend(
+            message["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|part| {
+                    if part["type"] != "tool_result" {
+                        return None;
+                    }
+                    let id = part["tool_use_id"].as_str()?;
+                    let text = texts(&part["content"]).collect::<Vec<_>>().join("\n");
+                    Some(ModelToolResultObservation::new(
+                        id,
+                        part["is_error"].as_bool().unwrap_or(false),
+                        None,
+                        text,
+                    ))
+                }),
+        );
     }
     observation.system_text = Some(system_text);
     observation.with_rendered(rendered)
+}
+
+#[test]
+fn the_messages_observer_preserves_tool_results_in_request_order() {
+    let request = json!({"messages":[
+        {"role":"assistant","content":[{"type":"tool_use","id":"first"}]},
+        {"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"first","is_error":false,"content":"successful result"},
+            {"type":"tool_result","tool_use_id":"second","is_error":true,"content":[{"type":"text","text":"error result"}]}
+        ]},
+    ]});
+    let obs = observe(&request);
+    assert_eq!(
+        obs.tool_results,
+        [
+            ModelToolResultObservation::new("first", false, None, "successful result"),
+            ModelToolResultObservation::new("second", true, None, "error result"),
+        ]
+    );
 }
 
 #[test]
