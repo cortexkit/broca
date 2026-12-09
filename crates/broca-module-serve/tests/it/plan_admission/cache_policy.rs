@@ -171,8 +171,12 @@ async fn check_tool_waits_vectors(on_plan: bool) {
     )
     .unwrap();
     let vectors = &vectors["tool_waits"];
-    for cache in vectors["valid"].as_array().unwrap() {
-        let (mut rig, _) = plan_rig("tool-waits-cache-admission").await;
+    // A rig's folder is named by its tag, and the send and plan variants of this check run in
+    // parallel in one process: each rig takes its own tag, or two rigs share one session's
+    // lease and the second send is refused `session_held`.
+    let lane = if on_plan { "plan" } else { "send" };
+    for (index, cache) in vectors["valid"].as_array().unwrap().iter().enumerate() {
+        let (mut rig, _) = plan_rig(&format!("tool-waits-cache-admission-{lane}-{index}")).await;
         rig.script.push(&[Step::Text("answer")]);
         result(&send_with_cache(&mut rig, cache, on_plan).await);
         rig.wait_for_finished(1).await;
@@ -187,8 +191,9 @@ async fn check_tool_waits_vectors(on_plan: bool) {
         );
         rig.finish().await;
     }
-    for invalid in vectors["invalid"].as_array().unwrap() {
-        let (mut rig, admitter) = plan_rig("tool-waits-cache-refusal").await;
+    for (index, invalid) in vectors["invalid"].as_array().unwrap().iter().enumerate() {
+        let (mut rig, admitter) =
+            plan_rig(&format!("tool-waits-cache-refusal-{lane}-{index}")).await;
         let refused = send_with_cache(&mut rig, &invalid["cache"], on_plan).await;
         let error = error_body(&refused);
         let prefix = if on_plan { "plan.cache" } else { "cache" };
