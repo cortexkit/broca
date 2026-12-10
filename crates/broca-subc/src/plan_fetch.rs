@@ -1089,17 +1089,32 @@ mod default_text_tests {
 
     #[tokio::test]
     async fn system_text_default_uses_matching_daemon_catalog_declaration() {
-        for (module, provides, expected) in [
+        for (module, provides, state, expected) in [
             (
-                "persona",
+                Some("persona"),
                 vec![cortexkit_role_tool_provider::SYSTEM_TEXT_DEFAULT],
+                None,
                 true,
             ),
-            ("persona", vec![], false),
+            (Some("persona"), vec![], None, false),
             (
-                "another-provider",
+                Some("another-provider"),
                 vec![cortexkit_role_tool_provider::SYSTEM_TEXT_DEFAULT],
+                None,
                 false,
+            ),
+            (None, vec![], None, false),
+            (
+                Some("persona"),
+                vec![cortexkit_role_tool_provider::SYSTEM_TEXT_DEFAULT],
+                Some("stopped"),
+                false,
+            ),
+            (
+                Some("persona"),
+                vec![cortexkit_role_tool_provider::SYSTEM_TEXT_DEFAULT],
+                Some("running"),
+                true,
             ),
         ] {
             let (conn, _, mut daemon) = SubcConnection::in_process_for_test(1, 1);
@@ -1113,20 +1128,29 @@ mod default_text_tests {
                 let request = daemon.next_request().await;
                 let body: Value = serde_json::from_slice(&request.body).unwrap();
                 assert_eq!(body["op"], "catalog.list");
-                let mut entry =
-                    serde_json::to_value(subc_control::CatalogEntry::new(module, vec![], vec![]))
-                        .unwrap();
-                entry["capabilities"] = json!({"provides":provides});
-                let entry = serde_json::from_value(entry).unwrap();
-                let response = subc_control::ClientControlResponse::CatalogList {
-                    generation: 1,
-                    modules: vec![entry],
-                    subc_ops: vec![],
-                };
+                let modules: Vec<_> = module
+                    .map(|module| {
+                        let entry = subc_control::CatalogEntry::new(module, vec![], vec![]);
+                        let mut entry = serde_json::to_value(entry).unwrap();
+                        entry["capabilities"] = json!({"provides": provides});
+                        if let Some(state) = state {
+                            entry["state"] = json!(state);
+                        }
+                        entry
+                    })
+                    .into_iter()
+                    .collect();
+                let response = json!({
+                    "op": "catalog.list", "generation": 1, "modules": modules, "subc_ops": [],
+                });
                 assert!(daemon.reply(&request, serde_json::to_vec(&response).unwrap()));
             };
             let (supported, ()) = tokio::join!(read, reply);
-            assert_eq!(supported.unwrap(), expected);
+            assert_eq!(
+                supported.unwrap(),
+                expected,
+                "module {module:?}, state {state:?}"
+            );
             assert!(
                 tokio::time::timeout(Duration::from_millis(10), daemon.next_request())
                     .await

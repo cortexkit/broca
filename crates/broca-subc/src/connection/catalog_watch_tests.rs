@@ -191,6 +191,65 @@ async fn a_followed_catalog_is_read_again_only_when_its_generation_moves() {
 }
 
 #[tokio::test]
+async fn a_stopped_aft_in_a_watch_refresh_cannot_replace_known_declarations() {
+    let (conn, mut write_rx, pending) = route_open_test_connection();
+    let conn = Arc::new(conn);
+    conn.follow_catalog();
+    let (watch, op) = next_request(&mut write_rx).await;
+    assert_eq!(op, "catalog.watch");
+
+    let mut running = serde_json::to_value(CatalogEntry::new("aft", vec![], vec![])).unwrap();
+    running["state"] = serde_json::json!("running");
+    running["capabilities"] = serde_json::json!({
+        "provides": ["tool-provider/v1", "scope-background-tasks/v1"],
+    });
+    let mut stopped = running.clone();
+    stopped["state"] = serde_json::json!("stopped");
+    stopped["capabilities"] = serde_json::json!({"provides": []});
+
+    for (generation, modules) in [
+        (1, vec![running]),
+        (2, vec![]),
+        (3, vec![stopped]),
+        (4, vec![]),
+    ] {
+        push(&pending, &watch, generation);
+        recorded(&conn, generation).await;
+        let (snapshot, ()) = tokio::join!(conn.provider_catalog(), async {
+            let (request, op) = next_request(&mut write_rx).await;
+            assert_eq!(op, "catalog.list");
+            answer(
+                &pending,
+                &request,
+                FrameType::Response,
+                control_flags(),
+                serde_json::to_vec(&serde_json::json!({
+                    "op": "catalog.list", "generation": generation, "modules": modules, "subc_ops": [],
+                }))
+                .unwrap(),
+            );
+        });
+        let snapshot = snapshot.unwrap();
+        let (declaration, retained) = snapshot.declaration("aft");
+        assert!(
+            declaration.declares_role,
+            "role lost at generation {generation}"
+        );
+        assert!(
+            declaration.aft_harness.unwrap().accepts_broca(),
+            "harness lost at generation {generation}"
+        );
+        assert_eq!(retained.is_some(), generation != 1);
+        assert_eq!(snapshot.len(), usize::from(generation == 1));
+        assert_eq!(snapshot.aft_harness.accepts_broca(), generation == 1);
+        assert!(Arc::ptr_eq(
+            &snapshot,
+            &conn.provider_catalog().await.unwrap()
+        ));
+    }
+}
+
+#[tokio::test]
 async fn a_refused_watch_leaves_every_list_a_read() {
     let (conn, mut write_rx, pending) = route_open_test_connection();
     let conn = Arc::new(conn);

@@ -3114,6 +3114,65 @@ fn resolves_catalog_unique_provider() {
     assert_eq!(route, ToolRoute::Module("catalog".into()));
 }
 
+#[tokio::test]
+async fn non_running_catalog_entries_do_not_compete_for_tool_routes() {
+    let mut running = serde_json::to_value(catalog_entry("running-tools", &["shared"])).unwrap();
+    running["state"] = serde_json::json!("running");
+    running["ready"] = serde_json::json!(false);
+    let legacy = serde_json::to_value(catalog_entry("legacy-tools", &["legacy"])).unwrap();
+    let manifest = ToolManifest::from_tools(vec![
+        request_tool("shared", None),
+        request_tool("legacy", None),
+        request_tool("retired", None),
+    ]);
+    for state in [
+        None,
+        Some("stopped"),
+        Some("failed"),
+        Some("disabled"),
+        Some("future-state"),
+    ] {
+        let (conn, _, mut daemon) = SubcConnection::in_process_for_test(1, 1);
+        let plane = SubcToolPlane::new(conn, "fallback");
+        let mut modules = vec![running.clone(), legacy.clone()];
+        if let Some(state) = state {
+            let entry = catalog_entry("offline-tools", &["shared", "retired"]);
+            let mut offline = serde_json::to_value(entry).unwrap();
+            offline["state"] = serde_json::json!(state);
+            modules.push(offline);
+        }
+        let (catalog, ()) = tokio::join!(plane.catalog_snapshot(), async {
+            let next = daemon.next_request();
+            let request = tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, next)
+                .await
+                .expect("tool routing did not read the daemon catalog");
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&request.body).unwrap()["op"],
+                "catalog.list"
+            );
+            assert!(daemon.reply(
+                &request,
+                serde_json::to_vec(&serde_json::json!({
+                    "op": "catalog.list", "generation": 1, "modules": modules, "subc_ops": [],
+                }))
+                .unwrap()
+            ));
+        });
+        let catalog = catalog.unwrap();
+        for (tool, provider) in [
+            ("shared", "running-tools"),
+            ("legacy", "legacy-tools"),
+            ("retired", "fallback"),
+        ] {
+            assert_eq!(
+                resolve_tool_module(tool, &manifest, &catalog, Some("fallback")),
+                ToolRoute::Module(provider.into()),
+                "tool {tool}, added module state: {state:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn ambiguous_without_hint_fails_the_call() {
     let route = resolve_tool_module(

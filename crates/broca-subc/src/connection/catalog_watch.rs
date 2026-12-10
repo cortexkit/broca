@@ -256,13 +256,18 @@ impl SubcConnection {
         match serde_json::from_slice::<ClientControlResponse>(&frame.body) {
             Ok(ClientControlResponse::CatalogList {
                 generation,
-                modules,
+                mut modules,
                 ..
-            }) => Ok((
-                runtime.conn,
-                generation,
-                ProviderCatalog::observe(modules, Arc::clone(&self.shared.route_declarations)),
-            )),
+            }) => {
+                // Installed modules can remain listed after stopping. Their metadata must not
+                // replace the last route declarations learned while they were running.
+                modules.retain(CatalogEntry::is_running);
+                Ok((
+                    runtime.conn,
+                    generation,
+                    ProviderCatalog::observe(modules, Arc::clone(&self.shared.route_declarations)),
+                ))
+            }
             Ok(other) => Err(ConnError::Protocol(format!(
                 "unexpected catalog.list reply: {other:?}"
             ))),
