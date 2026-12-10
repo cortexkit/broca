@@ -3423,7 +3423,7 @@ fn captured_kimi_weekly_usage_limit_403_is_account_limit_exhausted() {
         Some(ACCOUNT_LIMIT_EXHAUSTED)
     );
     assert_eq!(error.resets_at_ms, None);
-    assert_eq!(error.limit_window, None);
+    assert_eq!(error.limit_window.as_deref(), Some("seven_day"));
     assert_eq!(
         error.message,
         format!("403: {KIMI_WEEKLY_USAGE_LIMIT_BODY}")
@@ -3936,6 +3936,20 @@ async fn assert_kimi_weekly_usage_limit_429(family: WireFamilyId, body: &'static
     assert_eq!(error.retry_after_secs, None);
     assert_eq!(error.resets_at_ms, None);
     assert_eq!(error.resets_at_source, None);
+    assert_eq!(error.limit_window.as_deref(), Some("seven_day"));
+    let observation = events
+        .iter()
+        .find_map(|event| match event {
+            NormalizedEvent::Control(ProviderControl::AttemptFinished { attempt }) => {
+                attempt.account_observation.limit.as_ref()
+            }
+            _ => None,
+        })
+        .expect("the refused attempt still reports an account wall");
+    assert_eq!(
+        observation.limit_window, None,
+        "no new routing continuation"
+    );
     assert_eq!(server.request_bodies().len(), 1);
     assert!(waits.lock().unwrap().is_empty());
 }

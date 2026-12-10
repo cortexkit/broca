@@ -267,6 +267,22 @@ pub(crate) fn queued_admission_error(error: RunError) -> (ProviderError, Option<
         error => ServeError::Open(error.to_string(), Some(class)),
     };
     let refusal = admission_refusal(&served).expect("run admission errors have a wire refusal");
+    // Account-selection refusals keep their code and original routing detail.
+    // Only the exhausted-pool refusal already maps to an account usage limit.
+    let limit_window = match &refusal {
+        AdmissionRefusal::AccountSelection(body)
+            if body.detail.routing_code == "account_pool_exhausted" =>
+        {
+            body.detail
+                .routing_detail
+                .as_deref()
+                .and_then(|detail| detail.get("limit_window"))
+                .and_then(Value::as_str)
+                .filter(|window| !window.is_empty())
+                .map(Into::into)
+        }
+        _ => None,
+    };
     let (code, message, retry_after_secs, resets_at_ms, detail) = match refusal {
         AdmissionRefusal::AccountSelection(body) => (
             body.code,
@@ -295,7 +311,7 @@ pub(crate) fn queued_admission_error(error: RunError) -> (ProviderError, Option<
             provider_subcode: None,
             refusal: None,
             resets_at_source: None,
-            limit_window: None,
+            limit_window,
             account_ref: None,
             credential_id: None,
             affordable_max_tokens: None,
@@ -415,6 +431,71 @@ mod tests {
             assert_eq!(detail, None);
             assert_eq!(queued.provider_code.as_deref(), Some(code));
             assert_eq!(queued.class, class);
+        }
+    }
+
+    #[test]
+    fn queued_run_error_copies_a_routing_quota_refusals_limit_window() {
+        for (code, reason, class, provider_code, expected) in [
+            (
+                "account_pool_exhausted",
+                "quota_exhausted",
+                ErrorClass::Transient,
+                "account_limit_exhausted",
+                Some("five_hour"),
+            ),
+            (
+                "pin_unavailable",
+                "quota_exhausted",
+                ErrorClass::Permanent,
+                "account_selection_final",
+                None,
+            ),
+            (
+                "no_route",
+                "quota_or_cooldown",
+                ErrorClass::Permanent,
+                "account_selection_final",
+                None,
+            ),
+            (
+                "no_route",
+                "accounts_blocked",
+                ErrorClass::Permanent,
+                "account_selection_final",
+                None,
+            ),
+            (
+                "account_hold",
+                "quota_exhausted",
+                ErrorClass::Transient,
+                "account_limit_exhausted",
+                None,
+            ),
+        ] {
+            let routing_detail = json!({"reason":reason, "limit_window":"five_hour"});
+            let (error, detail) = queued_admission_error(RunError::AccountSelectionRefused(
+                broca_core::AccountSelectionRefusal {
+                    routing_code: code.into(),
+                    class,
+                    routing_detail: Some(Box::new(routing_detail.clone())),
+                    retry_after_s: None,
+                    resets_at_ms: None,
+                    decision_id: None,
+                },
+            ));
+            let wire = serde_json::to_value(
+                broca_protocol::caller::SharedProviderError::from(error)
+                    .with_admission_detail(detail.map(Box::new)),
+            )
+            .unwrap();
+            assert_eq!(wire["provider_code"], provider_code, "{code}: {reason}");
+            assert_eq!(wire["detail"]["routing_detail"], routing_detail);
+            assert_eq!(
+                wire.get("limit_window").and_then(Value::as_str),
+                expected,
+                "{code}: {reason}"
+            );
         }
     }
 

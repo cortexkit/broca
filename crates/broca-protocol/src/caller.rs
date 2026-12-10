@@ -192,6 +192,9 @@ impl SharedProviderError {
             };
             shared.inner.provider_code = Some(code.to_owned());
         }
+        if !shared.inner.is_account_limit_exhausted() {
+            shared.inner.limit_window = None;
+        }
         shared
     }
 
@@ -551,6 +554,21 @@ mod tests {
             account_continue: None,
             media_failure: None,
         }
+    }
+
+    #[test]
+    fn shared_limit_window_is_only_for_account_limit_exhaustion() {
+        let mut error = unavailable_error();
+        error.limit_window = Some("five_hour".into());
+        let ordinary = serde_json::to_string(&SharedProviderError::from(error.clone())).unwrap();
+        assert_eq!(
+            ordinary,
+            r#"{"class":"transient","message":"provider stream disconnected","provider_code":"transient"}"#
+        );
+
+        error.provider_code = Some(crate::error::ACCOUNT_LIMIT_EXHAUSTED.into());
+        let shared = serde_json::to_value(SharedProviderError::from(error)).unwrap();
+        assert_eq!(shared["limit_window"], "five_hour");
     }
 
     #[test]

@@ -397,10 +397,10 @@ fn opencode_go_usage_limit_429_is_account_limit_exhausted_and_logged_safely() {
     assert_eq!(error.provider_code.as_deref(), Some(ACCOUNT_LIMIT_EXHAUSTED));
     assert_eq!(error.resets_at_ms, Some(1_700_019_380_000));
     assert_eq!(error.resets_at_source.as_deref(), Some("retry_after"));
-    assert_eq!(error.limit_window.as_deref(), Some("5 hour"));
+    assert_eq!(error.limit_window.as_deref(), Some("five_hour"));
     assert!(error.is_account_limit_exhausted());
 
-    for limit_window in ["weekly", "monthly"] {
+    for (limit_window, served_window) in [("weekly", "seven_day"), ("monthly", "monthly")] {
         let window_body = OPENCODE_GO_USAGE_LIMIT_BODY.replace("5 hour", limit_window);
         let error = super::super::classify_http_error_in_family(
             429,
@@ -418,7 +418,7 @@ fn opencode_go_usage_limit_429_is_account_limit_exhausted_and_logged_safely() {
             now,
             error,
         );
-        assert_eq!(error.limit_window.as_deref(), Some(limit_window));
+        assert_eq!(error.limit_window.as_deref(), Some(served_window));
     }
 
     let error = super::super::classify_http_error_in_family(
@@ -522,7 +522,16 @@ async fn an_opencode_go_usage_limit_429_ends_the_step_without_retry() {
     let error = terminal_error(&events);
     assert_eq!(error.class, ErrorClass::Transient);
     assert_eq!(error.provider_code.as_deref(), Some(ACCOUNT_LIMIT_EXHAUSTED));
-    assert_eq!(error.limit_window.as_deref(), Some("5 hour"));
+    assert_eq!(error.limit_window.as_deref(), Some("five_hour"));
+    let observed_window = events.iter().find_map(|event| match event {
+        NormalizedEvent::Control(ProviderControl::AttemptFinished { attempt }) => attempt
+            .account_observation
+            .limit
+            .as_ref()
+            .and_then(|limit| limit.limit_window.as_deref()),
+        _ => None,
+    });
+    assert_eq!(observed_window, Some("5 hour"), "routing keeps its existing label");
     assert!(error.resets_at_ms.is_some());
     assert_eq!(server.request_bodies().len(), 1);
     assert!(events.iter().any(|event| matches!(

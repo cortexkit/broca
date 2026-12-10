@@ -86,13 +86,13 @@ cortexkit-role-harness = "=0.1.0"
 cortexkit-role-tool-provider = "=0.15.30"
 cortexkit-llm-tools = "=0.4.0"
 cortexkit-role-tool-provider-conformance = "=0.15.34"
-cortexkit-role-llm-runner = "=0.10.18"
+cortexkit-role-llm-runner = "=0.10.20"
 # Recorded v1 requests must keep the exact tag-rendering bytes of their original contract.
 cortexkit-role-llm-runner-v1 = { package = "cortexkit-role-llm-runner", version = "=0.7.48" }
 cortexkit-bus-naming = "=0.5.12"
 cortexkit-bus-trait = "=0.3.1"
 cortexkit-bus-nats = "=0.5.10"
-cortexkit-role-llm-runner-conformance = "=0.19.17"
+cortexkit-role-llm-runner-conformance = "=0.19.20"
 # Draft 2020-12 validation of structured-output values. Default features are off so the
 # validator has no HTTP or file retriever: a schema can never make broca fetch anything.
 jsonschema = { version = "=0.58.6", default-features = false }
@@ -110,7 +110,7 @@ cortexkit-role-classifier = "=0.6.7"
 cortexkit-role-classifier-conformance = "=0.8.7"
 cortexkit-role-extractor = "=0.3.1"
 cortexkit-role-extractor-conformance = "=0.5.1"
-cortexkit-role-routing = "=0.8.1"
+cortexkit-role-routing = "=0.8.4"
 cortexkit-model-batch = "=0.3.4"
 
 # The logging facade every crate here emits through. The records are formatted and

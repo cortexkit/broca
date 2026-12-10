@@ -1134,7 +1134,7 @@ without a plan, including one seeded by `session.import`, refuses a later send's
 compaction provider as `plan_drift`, and the refused send writes nothing.
 
 The `session_change` group serves the owner-only `session.refresh`, `session.refresh_policy`
-and `session.flush_prefix` operations defined by the [llm-runner contract](https://docs.rs/crate/cortexkit-role-llm-runner/0.10.18/source/CONTRACT.md)
+and `session.flush_prefix` operations defined by the [llm-runner contract](https://docs.rs/crate/cortexkit-role-llm-runner/0.10.20/source/CONTRACT.md)
 (§10.2). Every ready baseline
 states `rungs` for tools and system text, accepted/applied generations, and any pending/effective
 change. Both surfaces support `immediately` (the next run) and `on_prefix_rebuild` (the first
@@ -3095,11 +3095,14 @@ Calls without a known model message position, including programmatic calls,
 omit `step`.
 
 An error `session.head` can carry `last_run_error: {class, retry_after_secs?,
-resets_at_ms?, provider_code?}`. Its values come from the error `run.status` reports
+resets_at_ms?, provider_code?, limit_window?}`. Its values come from the error `run.status` reports
 for the same named run, with the same caller-facing class mapping. Fractional retry
 delays are preserved; a missing delay remains absent. `provider_code` copies that
 run error's `provider_code` string verbatim, including `billing_exhausted` and
 `account_limit_exhausted`; an error without a code leaves the member absent.
+Only `account_limit_exhausted` errors can carry `limit_window`. It names the
+usage limit when known (`five_hour`, `seven_day`, `monthly`, or `credit`), and
+the head copies it from that run error. It is for display, not retry decisions.
 Paused, interrupted, successful and never-written sessions carry no error summary.
 
 Compaction Setup continues to omit `ride_wait_max_ms`, `view_apply` and child-run

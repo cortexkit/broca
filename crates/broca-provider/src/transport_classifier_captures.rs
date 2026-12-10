@@ -38,7 +38,7 @@ fn kimi_body(family: WireFamilyId, message: &str) -> Value {
     json!({"error":{"type":kind,"message":message}})
 }
 
-fn assert_kimi_wall(family: WireFamilyId, status: u16, message: &str) {
+fn assert_kimi_wall(family: WireFamilyId, status: u16, message: &str, window: Option<&str>) {
     let error = classify(family, status, &kimi_body(family, message));
     assert_eq!(error.class, ErrorClass::Transient);
     assert_eq!(
@@ -49,7 +49,7 @@ fn assert_kimi_wall(family: WireFamilyId, status: u16, message: &str) {
     assert_eq!(error.status, Some(status));
     assert_eq!(error.resets_at_ms, None);
     assert_eq!(error.resets_at_source, None);
-    assert_eq!(error.limit_window, None);
+    assert_eq!(error.limit_window.as_deref(), window);
 }
 
 #[test]
@@ -103,19 +103,29 @@ fn anthropic_credit_message_requires_its_captured_status_type_and_no_code() {
 
 #[test]
 fn captured_kimi_weekly_membership_message_is_an_account_wall() {
-    assert_kimi_wall(WireFamilyId::OpenAiChat, 403, KIMI_WEEKLY);
+    assert_kimi_wall(
+        WireFamilyId::OpenAiChat,
+        403,
+        KIMI_WEEKLY,
+        Some("seven_day"),
+    );
 }
 
 #[test]
 fn captured_kimi_five_hour_message_is_an_account_wall_on_both_captured_families() {
     for family in [WireFamilyId::OpenAiChat, WireFamilyId::AnthropicMessages] {
-        assert_kimi_wall(family, 403, KIMI_FIVE_HOUR);
+        assert_kimi_wall(family, 403, KIMI_FIVE_HOUR, Some("five_hour"));
     }
 }
 
 #[test]
 fn captured_kimi_billing_pricing_message_is_an_account_wall() {
-    assert_kimi_wall(WireFamilyId::AnthropicMessages, 403, KIMI_BILLING_PRICING);
+    assert_kimi_wall(
+        WireFamilyId::AnthropicMessages,
+        403,
+        KIMI_BILLING_PRICING,
+        None,
+    );
 }
 
 #[test]
@@ -124,6 +134,7 @@ fn captured_kimi_billing_membership_message_is_an_account_wall() {
         WireFamilyId::AnthropicMessages,
         403,
         KIMI_BILLING_MEMBERSHIP,
+        None,
     );
 }
 
@@ -131,8 +142,12 @@ fn captured_kimi_billing_membership_message_is_an_account_wall() {
 fn kimi_usage_walls_match_on_both_routes_and_statuses() {
     for family in [WireFamilyId::OpenAiChat, WireFamilyId::AnthropicMessages] {
         for status in [403, 429] {
-            for message in [KIMI_WEEKLY, KIMI_FIVE_HOUR, KIMI_BILLING_MEMBERSHIP] {
-                assert_kimi_wall(family, status, message);
+            for (message, window) in [
+                (KIMI_WEEKLY, Some("seven_day")),
+                (KIMI_FIVE_HOUR, Some("five_hour")),
+                (KIMI_BILLING_MEMBERSHIP, None),
+            ] {
+                assert_kimi_wall(family, status, message, window);
             }
         }
     }

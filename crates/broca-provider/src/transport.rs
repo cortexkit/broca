@@ -4156,10 +4156,10 @@ async fn drive_http_attempt(
             None => error,
         };
         let observed_at_ms = clock.now_ms();
-        let error = match request.family {
+        let (error, observed_window) = match request.family {
             Some(family) => {
                 let error = classify_chatgpt_upstream_key_rejection(family, code, &text, error);
-                classify_account_limit_exhausted_with_auth(
+                classify_attempt_account_limit(
                     AccountLimitContext {
                         family,
                         subscription_auth: request.subscription_auth,
@@ -4171,7 +4171,7 @@ async fn drive_http_attempt(
                     error,
                 )
             }
-            None => error,
+            None => (error, None),
         };
         let error = opencode_payment_required(&request.url, code, error);
         let mut error = inception_payment_required(&request.url, code, error);
@@ -4209,7 +4209,7 @@ async fn drive_http_attempt(
                 observed_at_ms,
                 resets_at_ms: error.resets_at_ms,
                 resets_at_source: error.resets_at_source.clone(),
-                limit_window: error.limit_window.clone(),
+                limit_window: observed_window,
             });
         }
         return Err(AttemptFailure::http(error, retry_forbidden));
@@ -5065,24 +5065,48 @@ fn classify_account_limit_exhausted_with_auth(
     now: SystemTime,
     error: ProviderError,
 ) -> ProviderError {
-    let family = context.family;
-    if kimi_usage_limit_reached(family, status, body) {
-        return ProviderError {
-            refusal: None,
-            class: ErrorClass::Transient,
-            provider_code: Some(ACCOUNT_LIMIT_EXHAUSTED.to_owned()),
-            // A short Retry-After on a Kimi usage-limit response does not give the quota reset.
-            retry_after_secs: None,
-            resets_at_ms: None,
-            resets_at_source: None,
-            limit_window: None,
-            account_ref: None,
-            credential_id: None,
-            affordable_max_tokens: None,
-            account_continue: None,
-            ..error
-        };
+    classify_attempt_account_limit(context, status, headers, body, now, error).0
+}
+
+#[path = "transport_kimi.rs"]
+mod kimi;
+
+fn classify_attempt_account_limit(
+    context: AccountLimitContext,
+    status: u16,
+    headers: &crate::wire::ResponseHeaders,
+    body: &str,
+    now: SystemTime,
+    error: ProviderError,
+) -> (
+    ProviderError,
+    Option<broca_protocol::error::AccountLimitWindow>,
+) {
+    if let Some(error) = kimi::usage_wall(context.family, status, body, &error) {
+        // Kimi's named window is display-only, not an offer to continue on another account.
+        return (error, None);
     }
+    let mut error = classify_other_account_limit(context, status, headers, body, now, error);
+    // Keep the attempt's original routing window while serving OpenCode Go's labels in the
+    // shared run-error vocabulary.
+    let observed_window = error.limit_window.clone();
+    match observed_window.as_deref() {
+        Some("5 hour") => error.limit_window = Some("five_hour".into()),
+        Some("weekly") => error.limit_window = Some("seven_day".into()),
+        _ => {}
+    }
+    (error, observed_window)
+}
+
+fn classify_other_account_limit(
+    context: AccountLimitContext,
+    status: u16,
+    headers: &crate::wire::ResponseHeaders,
+    body: &str,
+    now: SystemTime,
+    error: ProviderError,
+) -> ProviderError {
+    let family = context.family;
     if status == 402 {
         if let Some(unaffordable) = openrouter_credit_insufficient(body, &error) {
             return unaffordable;
@@ -5663,46 +5687,6 @@ fn inception_payment_required(
     }
 }
 
-/// Kimi's quota sentences identify the limit without a particular error type, code, or link.
-/// A window name does not supply a reset timestamp.
-fn kimi_usage_limit_reached(family: crate::spec::WireFamilyId, status: u16, body: &str) -> bool {
-    if !matches!(status, 403 | 429)
-        || !matches!(
-            family,
-            crate::spec::WireFamilyId::OpenAiChat | crate::spec::WireFamilyId::AnthropicMessages
-        )
-    {
-        return false;
-    }
-    let Ok(body) = serde_json::from_str::<Value>(body) else {
-        return false;
-    };
-    let Some(detail) = body.get("error") else {
-        return false;
-    };
-    let matched = detail
-        .get("message")
-        .and_then(Value::as_str)
-        .is_some_and(|message| {
-            KIMI_USAGE_WALL_PREFIXES
-                .into_iter()
-                .any(|prefix| message.starts_with(prefix))
-        });
-    if matched {
-        let error_type = detail
-            .get("type")
-            .and_then(Value::as_str)
-            .filter(|value| crate::safe_provider_subcode(value));
-        tracing::info!(
-            target: "provider",
-            status,
-            error_type = ?error_type,
-            "Kimi usage limit matched"
-        );
-    }
-    matched
-}
-
 /// Google's account quota wall: a 429 whose body's `error.details[]` holds a
 /// `google.rpc.ErrorInfo` with `reason: "QUOTA_EXHAUSTED"`.
 ///
@@ -5976,12 +5960,6 @@ use cortexkit_anthropic_policy::{
     UNIFIED_REPRESENTATIVE_CLAIM as ANTHROPIC_UNIFIED_REPRESENTATIVE_CLAIM,
     UNIFIED_RESET as ANTHROPIC_UNIFIED_RESET, UNIFIED_STATUS as ANTHROPIC_UNIFIED_STATUS,
 };
-
-const KIMI_USAGE_WALL_PREFIXES: [&str; 3] = [
-    "You've reached your weekly (7-day) usage limit. Your quota will reset when the current 7-day window ends.",
-    "You've reached your 5-hour usage limit. Your quota will reset when the current 5-hour window ends.",
-    "You've reached your usage limit for this billing cycle. Your quota will be refreshed in the next cycle.",
-];
 
 /// The provider code for [`classify_chatgpt_upstream_key_rejection`].
 pub const CHATGPT_UPSTREAM_KEY_REJECTED: &str = "chatgpt_upstream_key_rejected";
