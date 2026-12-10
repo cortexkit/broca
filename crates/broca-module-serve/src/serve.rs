@@ -2786,6 +2786,10 @@ async fn authorize_route_request<H: ServeHandler>(
         handler
             .authorize_session_read(session, &read_access(session, bind, method, params))
             .await
+    } else if method == OP_RUN_RESULT {
+        handler
+            .authorize_run_result(session, bind.principal.as_ref())
+            .await
     } else if method == OP_RETRACT {
         handler
             .authorize_session_retract(

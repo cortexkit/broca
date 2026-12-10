@@ -1939,6 +1939,15 @@ pub trait ServeHandler: Send + Sync {
             .await
     }
 
+    /// Authorize `run.result` by the session's sender, not by its plan reader list.
+    async fn authorize_run_result(
+        &self,
+        session: &LineageKey,
+        principal: Option<&broca_protocol::BindPrincipal>,
+    ) -> Result<(), ServeError> {
+        self.authorize_session(session, principal).await
+    }
+
     /// Reader policies are served only for sessions kept, or being created, in the session store.
     fn plan_readers_supported(
         &self,
@@ -2701,7 +2710,9 @@ impl ServeHandler for crate::LineageRegistry {
                 .await
         }
         .await;
-        if access.op != "session.read" || !matches!(admission, Err(ServeError::Open(..))) {
+        if !matches!(access.op.as_str(), "session.read" | "session.head")
+            || !matches!(admission, Err(ServeError::Open(..)))
+        {
             return admission;
         }
         let Some(expired @ OpenError::Expired { .. }) =
@@ -2716,6 +2727,23 @@ impl ServeHandler for crate::LineageRegistry {
             .map_err(ServeError::ScopeRefused)?;
         self.check_migration(session, false).await?;
         Err(expired.into())
+    }
+
+    async fn authorize_run_result(
+        &self,
+        session: &LineageKey,
+        principal: Option<&broca_protocol::BindPrincipal>,
+    ) -> Result<(), ServeError> {
+        let admission = self.authorize_session(session, principal).await;
+        if matches!(admission, Err(ServeError::Open(..)))
+            && self.retention_refusal_without_head(session).is_some()
+        {
+            // The deleted session has no sender. Leave the expiry decision to the result read,
+            // which can match the request's run ID after migration and parameter checks.
+            return broca_core::scope_admission::decide_sender_access(principal, None)
+                .map_err(ServeError::ScopeRefused);
+        }
+        admission
     }
 
     async fn fork_prepare(
@@ -3673,14 +3701,7 @@ impl ServeHandler for crate::LineageRegistry {
                 .and_then(|()| crate::store_read::serve_unwritten(&req)),
             Err(error) => Err(error.into()),
         };
-        reply.map_err(|error| {
-            if matches!(error, ServeError::Open(..)) {
-                self.retention_refusal_without_head(&req.session)
-                    .map_or(error, ServeError::from)
-            } else {
-                error
-            }
-        })
+        reply.map_err(|error| self.session_read_error_after_retention(&req.session, error))
     }
 
     async fn store_history_head(
@@ -3716,19 +3737,20 @@ impl ServeHandler for crate::LineageRegistry {
         principal: Option<&broca_protocol::BindPrincipal>,
         scope: &broca_protocol::SendScope,
     ) -> Result<broca_wire::HeadResponse, ServeError> {
-        match self.read_store_holding(session)? {
-            Some(store) => crate::store_head::serve_head(self, &store, session, principal, scope)
-                .await
-                .map_err(|error| self.read_error_after_retention(session, error)),
+        let reply = match self.store_holding(session) {
+            Ok(Some(store)) => {
+                crate::store_head::serve_head(self, &store, session, principal, scope).await
+            }
             // A session no send created: its head names nothing, as an unwritten one's does.
             // One retention deleted still answers expired.
-            None => {
-                self.check_expired(session, None)
-                    .await
-                    .map_err(|error| self.read_error_after_retention(session, error.into()))?;
-                Ok(broca_wire::HeadResponse::default())
-            }
-        }
+            Ok(None) => self
+                .check_expired(session, None)
+                .await
+                .map(|()| broca_wire::HeadResponse::default())
+                .map_err(ServeError::from),
+            Err(error) => Err(error.into()),
+        };
+        reply.map_err(|error| self.session_read_error_after_retention(session, error))
     }
 
     async fn warm(
@@ -3754,13 +3776,25 @@ impl ServeHandler for crate::LineageRegistry {
         session: &LineageKey,
         run_id: broca_protocol::RunId,
     ) -> Result<broca_wire::RunResultResponse, ServeError> {
-        if let Some(store) = self.store_holding(session)? {
-            return crate::store_status::StoreRead::new(&store, session, self)
-                .run_result(&run_id)
-                .await;
+        let reply = async {
+            if let Some(store) = self.store_holding(session)? {
+                return crate::store_status::StoreRead::new(&store, session, self)
+                    .run_result(&run_id)
+                    .await;
+            }
+            self.check_expired(session, Some(&run_id.0)).await?;
+            Err(ServeError::UnknownRun(run_id.0.clone()))
         }
-        self.check_expired(session, Some(&run_id.0)).await?;
-        Err(ServeError::UnknownRun(run_id.0))
+        .await;
+        reply.map_err(|error| {
+            if matches!(error, ServeError::Open(..)) {
+                self.store_runtime()
+                    .and_then(|store| store.run_result_refusal_without_head(session, &run_id.0))
+                    .unwrap_or(error)
+            } else {
+                error
+            }
+        })
     }
 
     async fn run_tool_calls(

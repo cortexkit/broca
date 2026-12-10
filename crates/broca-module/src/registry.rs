@@ -2638,7 +2638,22 @@ impl LineageRegistry {
         self.store_runtime()?.retention_refusal_without_head(key)
     }
 
-    /// Preserve the original storage refusal unless retention has already removed the session.
+    /// Transcript and head reads distinguish retention expiry from policy deletion.
+    pub(crate) fn session_read_error_after_retention(
+        &self,
+        key: &LineageKey,
+        error: crate::serve::ServeError,
+    ) -> crate::serve::ServeError {
+        use crate::serve::ServeError;
+        if matches!(error, ServeError::Open(..)) {
+            self.retention_refusal_without_head(key)
+                .map_or(error, ServeError::from)
+        } else {
+            error
+        }
+    }
+
+    /// Preserve the original storage refusal unless a storage policy deleted the session.
     pub(crate) fn read_error_after_retention(
         &self,
         key: &LineageKey,

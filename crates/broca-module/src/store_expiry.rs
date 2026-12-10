@@ -18,34 +18,53 @@ impl StoreRuntime {
     /// the session it names, so also check that no root has a live head. An inconclusive check
     /// does not prove deletion.
     pub(crate) fn policy_deleted_without_head(&self, key: &BindIdentity) -> bool {
-        self.deletion_marker_without_head(key, |marker| marker.policy_deleted == Some(true))
+        self.after_proven_deletion(key, |markers| policy_deletion(markers).map(|_| ()))
             .is_some()
     }
 
     /// Once no root has a live head, a failed session read can use the newest marker to give the
     /// same refusal as a read that found the address empty in the first place.
     pub(crate) fn retention_refusal_without_head(&self, key: &BindIdentity) -> Option<OpenError> {
-        let marker = self.deletion_marker_without_head(key, |_| true)?;
-        Some(if marker.policy_deleted == Some(true) {
-            OpenError::UnknownSession
-        } else {
-            OpenError::Expired {
-                expired_at_ms: marker.expired_at_ms,
-            }
+        self.after_proven_deletion(key, |markers| {
+            let marker = newest_marker(markers)?;
+            Some(if marker.policy_deleted == Some(true) {
+                OpenError::UnknownSession
+            } else {
+                OpenError::Expired {
+                    expired_at_ms: marker.expired_at_ms,
+                }
+            })
         })
     }
 
-    fn deletion_marker_without_head(
+    /// A run can belong to an older incarnation at the address. Use the same run lookup as a
+    /// normal expiry check rather than attributing the newest marker's deadline to that run.
+    pub(crate) fn run_result_refusal_without_head(
         &self,
         key: &BindIdentity,
-        accept: impl FnOnce(&Marker) -> bool,
-    ) -> Option<Marker> {
-        let marker = self
-            .expiry_markers(key)
-            .ok()?
-            .into_iter()
-            .max_by_key(|marker| marker.seq)
-            .filter(accept)?;
+        run: &str,
+    ) -> Option<crate::serve::ServeError> {
+        use crate::serve::ServeError;
+        self.after_proven_deletion(key, |markers| {
+            let newest = newest_marker(markers)?;
+            Some(if let Some(marker) = expired_run_marker(markers, run) {
+                ServeError::Expired {
+                    expired_at_ms: marker.expired_at_ms,
+                }
+            } else if newest.policy_deleted == Some(true) {
+                ServeError::UnknownSession
+            } else {
+                ServeError::UnknownRun(run.to_owned())
+            })
+        })
+    }
+
+    fn after_proven_deletion<T>(
+        &self,
+        key: &BindIdentity,
+        reply: impl FnOnce(&[Marker]) -> Option<T>,
+    ) -> Option<T> {
+        let reply = reply(&self.expiry_markers(key).ok()?)?;
         matches!(
             broca_records::session_storage::session_storage_class_by(
                 &self.state_root,
@@ -54,7 +73,7 @@ impl StoreRuntime {
             ),
             Ok(None)
         )
-        .then_some(marker)
+        .then_some(reply)
     }
 
     /// Gets the identity needed to lease a possibly deleted session at boot. The caller must
@@ -145,18 +164,11 @@ impl StoreRuntime {
         // A session a storage policy or a release deleted is no longer there at all (llm-runner
         // `session_retention`): its runs aren't known, and with no session at the address since,
         // the session isn't either.
-        let expired_marker = |marker: &&Marker| marker.policy_deleted != Some(true);
-        if let Some(run) = run {
-            if let Some(marker) = markers
-                .iter()
-                .filter(expired_marker)
-                .find(|marker| marker.runs.iter().any(|id| id == run))
-            {
-                return Ok(ExpiryRead {
-                    deadline: Some(marker.expired_at_ms),
-                    ..Default::default()
-                });
-            }
+        if let Some(marker) = run.and_then(|run| expired_run_marker(&markers, run)) {
+            return Ok(ExpiryRead {
+                deadline: Some(marker.expired_at_ms),
+                ..Default::default()
+            });
         }
         // Only a session with a retention policy expires, and such a session is created in the
         // ephemeral root. One kept in any other root can't expire, and an open session's actor
@@ -201,7 +213,7 @@ impl StoreRuntime {
             None => None,
         };
         let Some(view) = view else {
-            let newest = markers.iter().max_by_key(|m| m.seq);
+            let newest = newest_marker(&markers);
             if newest.is_some_and(|marker| marker.policy_deleted == Some(true)) {
                 return Err(OpenError::UnknownSession);
             }
@@ -306,11 +318,19 @@ impl StoreRuntime {
     }
 }
 
-fn policy_deletion(markers: &[Marker]) -> Option<&Marker> {
+fn expired_run_marker<'a>(markers: &'a [Marker], run: &str) -> Option<&'a Marker> {
     markers
         .iter()
-        .max_by_key(|marker| marker.seq)
-        .filter(|marker| marker.policy_deleted == Some(true))
+        .filter(|marker| marker.policy_deleted != Some(true))
+        .find(|marker| marker.runs.iter().any(|id| id == run))
+}
+
+fn newest_marker(markers: &[Marker]) -> Option<&Marker> {
+    markers.iter().max_by_key(|marker| marker.seq)
+}
+
+fn policy_deletion(markers: &[Marker]) -> Option<&Marker> {
+    newest_marker(markers).filter(|marker| marker.policy_deleted == Some(true))
 }
 
 fn head_present_after_delete(head: &Path) -> io::Result<bool> {

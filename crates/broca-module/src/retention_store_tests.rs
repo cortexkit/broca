@@ -652,6 +652,93 @@ async fn repeated_session_release_with_a_live_copy_preserves_open_failed() {
 
 #[cfg(feature = "test-clock")]
 #[tokio::test]
+async fn session_head_after_proven_seconds_deletion_answers_expired() {
+    use crate::serve::{ServeError, ServeHandler};
+    let (rig, key, head) = swept_retention_seconds_session("head-expired-lookup").await;
+
+    // During deletion, Windows can refuse both the first lookup and the proof's recheck.
+    for code in [5, 303] {
+        fail_head_metadata_probe(head.clone(), code, || {});
+        let reply = rig.registry.head(&key).await;
+        assert!(
+            matches!(
+                reply,
+                Err(ServeError::Expired {
+                    expired_at_ms: DEADLINE_MS
+                })
+            ),
+            "{code}: {reply:?}"
+        );
+    }
+}
+
+#[cfg(feature = "test-clock")]
+#[tokio::test]
+async fn session_head_admission_answers_expired_after_a_head_lookup_error() {
+    use crate::serve::{ServeError, ServeHandler};
+    let (rig, key, head) = swept_retention_seconds_session("head-expired-admission").await;
+    for principal in [broca_protocol::BindPrincipal::Direct, flow_only_principal()] {
+        let mut access = seconds_read_access(principal);
+        access.op = "session.head".into();
+        fail_head_metadata_probe(head.clone(), 303, || {});
+        let reply = rig.registry.authorize_session_read(&key, &access).await;
+        assert!(
+            matches!(
+                reply,
+                Err(ServeError::Expired {
+                    expired_at_ms: DEADLINE_MS
+                })
+            ),
+            "{access:?}: {reply:?}"
+        );
+    }
+}
+
+#[cfg(feature = "test-clock")]
+#[tokio::test]
+async fn run_result_after_proven_seconds_deletion_answers_for_the_requested_run() {
+    use crate::serve::{ServeError, ServeHandler};
+    use broca_protocol::RunId;
+
+    let (rig, key, head) = swept_retention_seconds_session("result-expired-lookup").await;
+    fail_head_metadata_probe(head.clone(), 5, || {});
+    let expired = rig.registry.run_result(&key, RunId("r1".into())).await;
+    assert!(
+        matches!(
+            expired,
+            Err(ServeError::Expired {
+                expired_at_ms: DEADLINE_MS
+            })
+        ),
+        "{expired:?}"
+    );
+
+    fail_head_metadata_probe(head, 303, || {});
+    let unknown = rig
+        .registry
+        .run_result(&key, RunId("never-ran".into()))
+        .await;
+    assert!(
+        matches!(&unknown, Err(ServeError::UnknownRun(id)) if id == "never-ran"),
+        "{unknown:?}"
+    );
+}
+
+#[cfg(feature = "test-clock")]
+#[tokio::test]
+async fn run_result_sender_admission_recognizes_proven_deletion_after_a_head_lookup_error() {
+    use crate::serve::ServeHandler;
+
+    let (rig, key, head) = swept_retention_seconds_session("result-expired-admission").await;
+    fail_head_metadata_probe(head, 303, || {});
+    rig.registry
+        .authorize_run_result(&key, Some(&flow_only_principal()))
+        .await
+        .unwrap();
+}
+
+#[cfg(feature = "test-clock")]
+#[tokio::test]
 async fn session_read_after_proven_seconds_deletion_answers_expired() {
     use crate::serve::{ServeError, ServeHandler, SessionReadRequest};
     let (rig, key, head) = swept_retention_seconds_session("read-expired-head-error").await;
@@ -750,11 +837,22 @@ async fn assert_seconds_head_error_stays_open_failed(
             "{error:?}"
         );
     };
-    let access = seconds_read_access(flow_only_principal());
+    let principal = flow_only_principal();
+    for op in ["session.read", "session.head"] {
+        let mut access = seconds_read_access(principal.clone());
+        access.op = op.into();
+        inject();
+        unchanged(
+            rig.registry
+                .authorize_session_read(key, &access)
+                .await
+                .unwrap_err(),
+        );
+    }
     inject();
     unchanged(
         rig.registry
-            .authorize_session_read(key, &access)
+            .authorize_run_result(key, Some(&principal))
             .await
             .unwrap_err(),
     );
@@ -764,6 +862,15 @@ async fn assert_seconds_head_error_stays_open_failed(
     unchanged(
         rig.registry
             .read(SessionReadRequest::new(key.clone(), None, None))
+            .await
+            .unwrap_err(),
+    );
+    inject();
+    unchanged(rig.registry.head(key).await.unwrap_err());
+    inject();
+    unchanged(
+        rig.registry
+            .run_result(key, broca_protocol::RunId("r1".into()))
             .await
             .unwrap_err(),
     );
