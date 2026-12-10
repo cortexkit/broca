@@ -1,4 +1,4 @@
-//! Deadline evidence for clients of a real daemon, collected before the rig is torn down.
+//! Admission budgets and deadline evidence for clients of a real daemon.
 
 pub use broca_test_support::rig_log_diagnostics;
 use std::future::{ready, Future};
@@ -10,7 +10,31 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 
+use super::send_reply::SEND_REPLY_DEADLINE;
+
 pub const CLIENT_DEADLINE: Duration = Duration::from_secs(120);
+
+pub async fn send(
+    client: &broca_module_serve::SessionClient,
+    spec: broca_module_serve::client::SendSpec<'_>,
+) -> Result<broca_module_serve::client::SendOutcome, broca_subc::ConnError> {
+    client.send_with_deadline(spec, SEND_REPLY_DEADLINE).await
+}
+
+pub fn client_args<'a>(command: &'a mut Command, args: &[&str]) -> &'a mut Command {
+    if let [verb @ ("run" | "send"), rest @ ..] = args {
+        command.arg(verb);
+        if !rest.contains(&"--send-timeout-secs") {
+            command.args([
+                "--send-timeout-secs",
+                &SEND_REPLY_DEADLINE.as_secs().to_string(),
+            ]);
+        }
+        command.args(rest)
+    } else {
+        command.args(args)
+    }
+}
 
 pub struct ClientRun {
     pub lines: Vec<String>,
@@ -151,5 +175,135 @@ pub fn append_process_status(output: &mut String, name: &str, child: &mut Child)
             child.id()
         )),
         Err(error) => output.push_str(&format!("{name} process status: unavailable ({error})\n")),
+    }
+}
+
+mod tests {
+    use super::*;
+    use broca_module_serve::client::{SendOutcome, SendSpec, SessionClient};
+    use serde_json::{json, Value};
+    use subc_control::{ClientControlRequest, ClientControlResponse};
+    use subc_protocol::FrameType;
+    use tokio::sync::Notify;
+
+    #[test]
+    fn rig_cli_only_supplies_a_default_for_admission_commands() {
+        let args = |input: &[&str]| {
+            let mut command = Command::new("broca-session");
+            client_args(&mut command, input);
+            command
+                .as_std()
+                .get_args()
+                .map(|arg| arg.to_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            args(&["run", "--prompt", "hello"]),
+            ["run", "--send-timeout-secs", "60", "--prompt", "hello"]
+        );
+        assert_eq!(
+            args(&["send", "--send-timeout-secs", "10"]),
+            ["send", "--send-timeout-secs", "10"]
+        );
+        assert_eq!(
+            args(&["subscribe", "--from", "start"]),
+            ["subscribe", "--from", "start"]
+        );
+    }
+
+    #[tokio::test]
+    async fn rig_send_accepts_an_admission_reply_after_ten_seconds() {
+        let project = broca_test_support::scratch_root().join("slow-admission-reply");
+        std::fs::create_dir(&project).unwrap();
+        let connection_file = project.join("connection.json");
+        let received = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let daemon = crate::ungated_daemon::spawn_with_requests(&connection_file, {
+            let received = Arc::clone(&received);
+            let release = Arc::clone(&release);
+            move |channel, body| {
+                let received = Arc::clone(&received);
+                let release = Arc::clone(&release);
+                async move {
+                    let reply = if channel == 0 {
+                        assert!(matches!(
+                            serde_json::from_slice::<ClientControlRequest>(&body).unwrap(),
+                            ClientControlRequest::RouteOpen { .. }
+                        ));
+                        serde_json::to_vec(&ClientControlResponse::RouteOpen {
+                            route_channel: 7,
+                            route_epoch: 1,
+                            request_window: None,
+                            watch_window: None,
+                        })
+                        .unwrap()
+                    } else {
+                        let request: Value = serde_json::from_slice(&body).unwrap();
+                        assert_eq!(request["method"], "session.send");
+                        received.notify_one();
+                        release.notified().await;
+                        serde_json::to_vec(&json!({"result":{"state":"active","run_id":"late"}}))
+                            .unwrap()
+                    };
+                    (FrameType::Response, reply)
+                }
+            }
+        })
+        .await;
+        let conn = broca_subc::SubcConnection::connect(&connection_file)
+            .await
+            .expect("connect to the stand-in daemon");
+        let client = SessionClient::bind(
+            conn,
+            "broca",
+            broca_protocol::BindIdentity::new(&project, "test", "first-send"),
+        )
+        .await
+        .expect("bind management route");
+        let send = super::send(
+            &client,
+            SendSpec {
+                prompt: "hello",
+                system: None,
+                provider: "mock",
+                model: "mock-model",
+                variant: None,
+                service_tier: None,
+                tools: None,
+                send_id: None,
+                max_output_tokens: None,
+                cache: None,
+                budget: None,
+                auth: None,
+                one_shot: None,
+                context_management: None,
+                session_class: None,
+                plan: None,
+            },
+        );
+        tokio::pin!(send);
+        tokio::select! {
+            outcome = &mut send => panic!("send finished before the stand-in held it: {outcome:?}"),
+            observed = tokio::time::timeout(SEND_REPLY_DEADLINE, received.notified()) => {
+                observed.expect("the stand-in received session.send");
+            }
+        }
+
+        // The socket work uses real time. Advance only while the stand-in has the request
+        // and cannot answer, so the test isolates the client's reply timer.
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(11)).await;
+        let pending = futures::poll!(&mut send);
+        tokio::time::resume();
+        assert!(
+            pending.is_pending(),
+            "send finished before release: {pending:?}"
+        );
+        release.notify_one();
+
+        let outcome = send.await.expect("admission reply after eleven seconds");
+        assert!(matches!(outcome, SendOutcome::Active { run_id } if run_id == "late"));
+        daemon.abort();
+        broca_test_support::remove_rig_dir(project);
     }
 }

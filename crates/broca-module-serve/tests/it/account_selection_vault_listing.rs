@@ -5,7 +5,7 @@ use broca_session_store::record::Record;
 use serde_json::json;
 use tokio::sync::{watch, Notify};
 
-use super::{assert_golden_file, spec, Rig};
+use super::{assert_golden_file, session_client, spec, Rig};
 
 /// Park every startup listing reply until the fixture has seen a send refused while cold.
 #[derive(Default)]
@@ -65,7 +65,7 @@ pub(super) async fn billing_exhausted_xai_status() {
     let mut xai_spec = spec("send-billing-exhausted-xai", None);
     xai_spec.provider = "xai";
     xai_spec.model = "grok-4.7";
-    let run_id = match client.send(xai_spec).await.expect("send") {
+    let run_id = match session_client::send(&client, xai_spec).await.expect("send") {
         SendOutcome::Active { run_id } | SendOutcome::Finished { run_id, .. } => run_id,
         other => panic!("unexpected send outcome {other:?}"),
     };

@@ -565,10 +565,6 @@ struct VaultSeed {
 /// The account a seeded subscription sign-in belongs to.
 const RIG_ACCOUNT: &str = "acct1";
 
-// Let a first send open and sync a new session on a slow CI disk before checking its reply.
-// This is a test wait budget, not a latency guarantee for session admission.
-const CI_FIRST_SEND_TIMEOUT_SECS: u64 = 30;
-
 /// Where the rig sends one provider's traffic instead of its catalog endpoint.
 ///
 /// Both variants use the module's operator endpoint override (`providers.<id>.base_url` in the
@@ -1698,8 +1694,8 @@ async fn run_client_with_probe(
         .arg("--project-root")
         .arg(project_root)
         .arg("--session")
-        .arg(session)
-        .args(args);
+        .arg(session);
+    session_client::client_args(&mut command, args);
     session_client::run_with_deadline(
         &mut command,
         CLIENT_DEADLINE,
@@ -1750,7 +1746,6 @@ async fn run_shared_module_client(
         }
     }])
     .to_string();
-    let send_timeout = CI_FIRST_SEND_TIMEOUT_SECS.to_string();
     let args = [
         "run",
         "--prompt",
@@ -1759,8 +1754,6 @@ async fn run_shared_module_client(
         slot.model,
         "--tools",
         tools.as_str(),
-        "--send-timeout-secs",
-        send_timeout.as_str(),
     ];
     run_client_with_probe(daemon, project_root, &slot.session, &args, Some(probe)).await
 }
@@ -2532,6 +2525,9 @@ async fn empty_tools_send_completes_when_tool_module_rejects_binds() {
     let project_root = daemon.dir.join("project");
     std::fs::create_dir_all(&project_root).unwrap();
 
+    let send_timeout = broca_subc::connection::RESPONSE_TIMEOUT
+        .as_secs()
+        .to_string();
     let started = Instant::now();
     let run = run_client(
         &daemon,
@@ -2545,6 +2541,8 @@ async fn empty_tools_send_completes_when_tool_module_rejects_binds() {
             "mock/mock-model",
             "--tools",
             "[]",
+            "--send-timeout-secs",
+            &send_timeout,
         ],
     )
     .await;
@@ -2873,7 +2871,6 @@ async fn a_provider_401_evicts_the_current_real_vault_credential_from_process_ca
 
     let project_root = daemon.dir.join("vault-provider-401-project");
     std::fs::create_dir_all(&project_root).unwrap();
-    let send_timeout = CI_FIRST_SEND_TIMEOUT_SECS.to_string();
     let run_args = [
         "run",
         "--prompt",
@@ -2882,8 +2879,6 @@ async fn a_provider_401_evicts_the_current_real_vault_credential_from_process_ca
         "atomic-chat/cache-eviction-probe",
         "--tools",
         "[]",
-        "--send-timeout-secs",
-        send_timeout.as_str(),
     ];
 
     let rejected = timeout(

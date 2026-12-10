@@ -386,8 +386,9 @@ async fn registers_and_attests_a_later_route(kept: Kept) {
         "input_schema": {"type": "object", "properties": {}}
     }))
     .expect("tool schema");
-    let outcome = client
-        .send(SendSpec {
+    let outcome = super::session_client::send(
+        &client,
+        SendSpec {
             prompt: "hi",
             system: None,
             provider: "mock",
@@ -404,8 +405,9 @@ async fn registers_and_attests_a_later_route(kept: Kept) {
             context_management: None,
             session_class: None,
             plan: None,
-        })
-        .await;
+        },
+    )
+    .await;
     assert!(
         matches!(outcome, Ok(SendOutcome::Active { .. })),
         "the tool-bearing send was not admitted: {outcome:?}"

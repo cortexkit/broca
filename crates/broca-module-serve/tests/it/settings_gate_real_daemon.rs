@@ -195,8 +195,9 @@ async fn an_old_settings_file_moves_and_its_settings_reach_broca_through_the_gat
     let client = SessionClient::bind_with_timeout(conn, "broca", identity, Duration::from_secs(20))
         .await
         .unwrap_or_else(|error| panic!("bind broca: {error:?}\n{}", rig.logs()));
-    let outcome = client
-        .send(SendSpec {
+    let outcome = super::session_client::send(
+        &client,
+        SendSpec {
             prompt: "hi",
             system: None,
             provider: "mock",
@@ -213,8 +214,9 @@ async fn an_old_settings_file_moves_and_its_settings_reach_broca_through_the_gat
             context_management: None,
             session_class: None,
             plan: None,
-        })
-        .await;
+        },
+    )
+    .await;
     assert!(
         outcome.is_ok(),
         "the send was refused: {outcome:?}\n{}",

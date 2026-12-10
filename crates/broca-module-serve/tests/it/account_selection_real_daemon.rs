@@ -22,6 +22,8 @@ fn auth_of(
     serde_json::from_value(serde_json::to_value(&start.auth_selection).unwrap()).unwrap()
 }
 
+use super::send_reply::{self, SEND_REPLY_DEADLINE};
+use super::session_client;
 use crate::delivery_rig as usage_compat;
 use broca_session_store::record::Record;
 
@@ -1404,6 +1406,16 @@ impl Rig {
     /// durable: its error body parsed and as the exact bytes the serve path sent. Nothing in
     /// the session store changes: no session is created and no existing file changes size.
     async fn refused_send(&self, name: &str, send_id: &str) -> (Value, Vec<u8>) {
+        self.refused_send_with_deadline(name, send_id, SEND_REPLY_DEADLINE)
+            .await
+    }
+
+    async fn refused_send_with_deadline(
+        &self,
+        name: &str,
+        send_id: &str,
+        deadline: Duration,
+    ) -> (Value, Vec<u8>) {
         let conn = SubcConnection::connect(&self.connection_file)
             .await
             .unwrap();
@@ -1425,7 +1437,7 @@ impl Rig {
             });
         let before = super::stored_log::stored_files(&self.state_root);
         let reply = conn
-            .route_request_terminal(
+            .route_request_terminal_with_deadline(
                 &route,
                 serde_json::to_vec(&json!({ "method": "session.send", "params": {
                     "prompt": "hello",
@@ -1434,6 +1446,7 @@ impl Rig {
                     "send_id": send_id,
                 }}))
                 .unwrap(),
+                deadline,
             )
             .await
             .unwrap();
@@ -1519,9 +1532,10 @@ impl Rig {
         method: &str,
         params: Value,
     ) -> Result<Vec<u8>, Vec<u8>> {
-        conn.route_request_terminal(
+        conn.route_request_terminal_with_deadline(
             route,
             serde_json::to_vec(&json!({"method": method, "params": params})).unwrap(),
+            send_reply::deadline(method),
         )
         .await
         .unwrap()
@@ -2054,7 +2068,7 @@ async fn send(
 ) -> String {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        match client.send(spec(send_id, auth.clone())).await {
+        match session_client::send(client, spec(send_id, auth.clone())).await {
             Ok(SendOutcome::Active { run_id } | SendOutcome::Finished { run_id, .. }) => {
                 return run_id
             }
@@ -2765,7 +2779,7 @@ async fn routing_decides_reports_and_never_blocks_admission_through_the_real_dae
     // spell the same way on every platform.
     let asked_before = rig.routing.requests.lock().unwrap().len();
     let reply = conn
-        .route_request_terminal(
+        .route_request_terminal_with_deadline(
             &route,
             serde_json::to_vec(&json!({ "method": "session.send", "params": {
                 "prompt": "hello",
@@ -2774,6 +2788,7 @@ async fn routing_decides_reports_and_never_blocks_admission_through_the_real_dae
                 "send_id": "send-refused",
             }}))
             .unwrap(),
+            SEND_REPLY_DEADLINE,
         )
         .await
         .unwrap();
@@ -2981,8 +2996,7 @@ async fn routing_decides_reports_and_never_blocks_admission_through_the_real_dae
         .relisted
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let client = rig.client("relisted").await;
-    let refused = client
-        .send(spec("send-relisted", None))
+    let refused = session_client::send(&client, spec("send-relisted", None))
         .await
         .expect_err("the unserved credential refuses the first attempt");
     // A permanent refusal goes out as `account_selection_final`, as routing's own
@@ -3040,7 +3054,13 @@ async fn routing_decides_reports_and_never_blocks_admission_through_the_real_dae
     rig.routing_task.take().unwrap().abort();
     tokio::time::sleep(Duration::from_millis(500)).await;
     let started = Instant::now();
-    let (error, _) = rig.refused_send("unreachable", "send-unreachable").await;
+    let (error, _) = rig
+        .refused_send_with_deadline(
+            "unreachable",
+            "send-unreachable",
+            broca_subc::connection::RESPONSE_TIMEOUT,
+        )
+        .await;
     assert!(
         started.elapsed() < Duration::from_secs(8),
         "the admission waited {:?}",
@@ -4188,7 +4208,10 @@ async fn request_invalid_openai_status_matches_golden_through_real_serve() {
     let mut openai_spec = spec("send-request-invalid-openai", None);
     openai_spec.provider = "openai";
     openai_spec.model = "gpt-5.5";
-    let run_id = match client.send(openai_spec).await.expect("send") {
+    let run_id = match session_client::send(&client, openai_spec)
+        .await
+        .expect("send")
+    {
         SendOutcome::Active { run_id } | SendOutcome::Finished { run_id, .. } => run_id,
         other => panic!("unexpected send outcome {other:?}"),
     };
@@ -4256,7 +4279,10 @@ async fn credit_insufficient_openrouter_status_matches_golden_through_real_serve
     let mut openrouter_spec = spec("send-credit-insufficient-openrouter", None);
     openrouter_spec.provider = "openrouter";
     openrouter_spec.model = "openai/gpt-4.1";
-    let run_id = match client.send(openrouter_spec).await.expect("send") {
+    let run_id = match session_client::send(&client, openrouter_spec)
+        .await
+        .expect("send")
+    {
         SendOutcome::Active { run_id } | SendOutcome::Finished { run_id, .. } => run_id,
         other => panic!("unexpected send outcome {other:?}"),
     };
@@ -4485,7 +4511,7 @@ async fn an_antigravity_sign_in_without_a_project_is_refused_at_admission() {
     let mut google_spec = spec("send-codeassist-no-project", None);
     google_spec.provider = "google";
     google_spec.model = "gemini-3.8-flash-high";
-    let refusal = match client.send(google_spec).await {
+    let refusal = match session_client::send(&client, google_spec).await {
         Err(error) => error.to_string(),
         Ok(SendOutcome::Active { run_id } | SendOutcome::Finished { run_id, .. }) => {
             let status = client.run_status(&run_id).await.unwrap();
@@ -4522,7 +4548,10 @@ async fn account_limit_exhausted_code_assist_status_matches_golden_through_real_
     let mut google_spec = spec("send-codeassist-account-limit", None);
     google_spec.provider = "google";
     google_spec.model = "gemini-3.8-flash-high";
-    let run_id = match client.send(google_spec).await.expect("send") {
+    let run_id = match session_client::send(&client, google_spec)
+        .await
+        .expect("send")
+    {
         SendOutcome::Active { run_id } | SendOutcome::Finished { run_id, .. } => run_id,
         other => panic!("unexpected send outcome {other:?}"),
     };
@@ -4584,7 +4613,10 @@ async fn meta_subscription_quota_status_matches_golden_through_real_serve() {
     let mut meta_spec = spec("send-meta-subscription-quota", None);
     meta_spec.provider = "meta";
     meta_spec.model = "muse-spark-1.3-contributor";
-    let run_id = match client.send(meta_spec).await.expect("send") {
+    let run_id = match session_client::send(&client, meta_spec)
+        .await
+        .expect("send")
+    {
         SendOutcome::Active { run_id } | SendOutcome::Finished { run_id, .. } => run_id,
         other => panic!("unexpected send outcome {other:?}"),
     };

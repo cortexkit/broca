@@ -456,8 +456,10 @@ async fn run_client_with_deadline(
         .arg("--project-root")
         .arg(request.project_root)
         .arg("--session")
-        .arg(request.session)
-        .args([
+        .arg(request.session);
+    session_client::client_args(
+        &mut command,
+        &[
             "run",
             "--prompt",
             request.prompt,
@@ -465,13 +467,14 @@ async fn run_client_with_deadline(
             request.model,
             "--tools",
             request.tools,
-        ])
-        .args(
-            request
-                .budget_json
-                .into_iter()
-                .flat_map(|budget| ["--budget-json", budget]),
-        );
+        ],
+    )
+    .args(
+        request
+            .budget_json
+            .into_iter()
+            .flat_map(|budget| ["--budget-json", budget]),
+    );
     session_client::run_with_deadline_after(
         &mut command,
         deadline,
@@ -507,8 +510,8 @@ async fn run_json_client(
         .arg(project_root)
         .arg("--session")
         .arg(session)
-        .arg("--json-events")
-        .args(args);
+        .arg("--json-events");
+    session_client::client_args(&mut command, args);
     session_client::run_with_deadline(
         &mut command,
         CLIENT_DEADLINE,
@@ -963,8 +966,9 @@ async fn send_anthropic_turn(
         }
     }]))
     .unwrap();
-    let outcome = client
-        .send(broca_module_serve::client::SendSpec {
+    let outcome = session_client::send(
+        &client,
+        broca_module_serve::client::SendSpec {
             prompt: "What time is it in Madrid?",
             system: None,
             provider: "anthropic",
@@ -986,9 +990,10 @@ async fn send_anthropic_turn(
             context_management: None,
             session_class: None,
             plan: None,
-        })
-        .await
-        .map_err(|error| error.to_string())?;
+        },
+    )
+    .await
+    .map_err(|error| error.to_string())?;
     assert!(
         matches!(
             outcome,

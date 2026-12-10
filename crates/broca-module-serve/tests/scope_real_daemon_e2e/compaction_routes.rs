@@ -156,14 +156,19 @@ async fn scoped_worker_send_stamps_compaction_setup_with_scope_workdir() {
     let owner = rig.connect_as(OWNER, &rig.owner_nonce).await;
     let identity = rig.session("scoped-worker");
     let route = open_scoped(&owner, &identity).await.unwrap();
-    let reply = owner.route_request(&route, serde_json::to_vec(&json!({
-        "method":"session.send", "params":{
+    let reply = scope_request(
+        &owner,
+        &route,
+        "session.send",
+        json!({
             "prompt":"hi", "send_id":"scoped-compaction", "model":{"provider":"mock","model":"mock-model"},
             // Compaction needs a frozen context limit; the mock model has none in the catalog.
             "context_limit": 32000,
             "plan":compaction_plan()
-        }
-    })).unwrap()).await.unwrap();
+        }),
+    )
+    .await
+    .unwrap();
     assert_eq!(reply["result"]["state"], "active", "{reply}");
     broca_test_support::wait_until("scoped worker compaction Setup", || async {
         if seen.setups.lock().unwrap().is_empty() {

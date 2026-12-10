@@ -1,14 +1,34 @@
 //! A stand-in daemon without the settings gate, for tests that boot the real binary only as far
 //! as its settings or its storage. It writes a connection file, accepts every connection,
 //! answers broca's HELLO with an acknowledgement that offers no capabilities (so broca reads its
-//! settings file, as it does under a daemon that doesn't manage settings), answers pings, and
-//! refuses every request. It serves no modules or providers, so no application work can run.
+//! settings file, as it does under a daemon that doesn't manage settings), and answers pings.
+//! Requests are refused by default or answered by a test's script, without running a module.
 
+use std::future::Future;
 use std::path::Path;
+
+use subc_protocol::FrameType;
 
 /// Writes `connection_file` naming a fresh listener and serves every connection made to it.
 /// Abort the returned task to stop listening.
 pub async fn spawn(connection_file: &Path) -> tokio::task::JoinHandle<()> {
+    spawn_with_requests(connection_file, |_, _| async {
+        (
+            FrameType::Error,
+            br#"{"code":"unknown_method","message":"no services in the stand-in"}"#.to_vec(),
+        )
+    })
+    .await
+}
+
+pub async fn spawn_with_requests<F, Reply>(
+    connection_file: &Path,
+    answer_request: F,
+) -> tokio::task::JoinHandle<()>
+where
+    F: Fn(u16, Vec<u8>) -> Reply + Clone + Send + 'static,
+    Reply: Future<Output = (FrameType, Vec<u8>)> + Send + 'static,
+{
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let key = vec![0x51; 32];
     let daemon_id = [0x15; 16];
@@ -30,13 +50,26 @@ pub async fn spawn(connection_file: &Path) -> tokio::task::JoinHandle<()> {
     .unwrap();
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
-            tokio::spawn(serve(stream, key.clone(), daemon_id));
+            tokio::spawn(serve(
+                stream,
+                key.clone(),
+                daemon_id,
+                answer_request.clone(),
+            ));
         }
     })
 }
 
-async fn serve(mut stream: tokio::net::TcpStream, key: Vec<u8>, daemon_id: [u8; 16]) {
-    use subc_protocol::{Flags, Frame, FrameType, ModuleHelloAckBody, Priority, PROTOCOL_VERSION};
+async fn serve<F, Reply>(
+    mut stream: tokio::net::TcpStream,
+    key: Vec<u8>,
+    daemon_id: [u8; 16],
+    answer_request: F,
+) where
+    F: Fn(u16, Vec<u8>) -> Reply,
+    Reply: Future<Output = (FrameType, Vec<u8>)>,
+{
+    use subc_protocol::{Flags, Frame, ModuleHelloAckBody, Priority, PROTOCOL_VERSION};
     if subc_transport::authenticate_server(
         &mut stream,
         &key,
@@ -63,10 +96,7 @@ async fn serve(mut stream: tokio::net::TcpStream, key: Vec<u8>, daemon_id: [u8; 
                 })
                 .unwrap(),
             ),
-            FrameType::Request => (
-                FrameType::Error,
-                br#"{"code":"unknown_method","message":"no services in the stand-in"}"#.to_vec(),
-            ),
+            FrameType::Request => answer_request(frame.header.channel, frame.body).await,
             FrameType::Ping => (FrameType::Pong, vec![]),
             _ => continue,
         };

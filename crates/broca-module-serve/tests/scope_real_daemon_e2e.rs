@@ -19,6 +19,8 @@ mod usage_compat;
 
 #[path = "common/broca_catalog_readiness.rs"]
 mod broca_catalog_readiness;
+#[path = "common/send_reply.rs"]
+mod send_reply;
 #[path = "common/stored_log.rs"]
 mod stored_log;
 use broca_session_store::record::Record;
@@ -1326,13 +1328,17 @@ async fn send(
     route: &broca_subc::RouteHandle,
     send_id: &str,
 ) -> Result<serde_json::Value, broca_subc::ConnError> {
-    let body = serde_json::json!({"method": "session.send", "params": {
-        "prompt": "hi",
-        "send_id": send_id,
-        "model": {"provider": "mock", "model": "mock-model"},
-    }});
-    conn.route_request(route, serde_json::to_vec(&body).unwrap())
-        .await
+    scope_request(
+        conn,
+        route,
+        "session.send",
+        serde_json::json!({
+            "prompt": "hi",
+            "send_id": send_id,
+            "model": {"provider": "mock", "model": "mock-model"},
+        }),
+    )
+    .await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1473,15 +1479,7 @@ async fn the_real_daemons_stamp_freezes_the_scope_and_refuses_another_identity()
         .route_open_management("broca", &unscoped)
         .await
         .expect("an unscoped open");
-    let reply = direct
-        .route_request(
-            &direct_route,
-            serde_json::to_vec(&serde_json::json!({"method": "session.send", "params": {
-                "prompt": "hi", "send_id": "direct-1",
-                "model": {"provider": "mock", "model": "mock-model"},
-            }}))
-            .unwrap(),
-        )
+    let reply = send(&direct, &direct_route, "direct-1")
         .await
         .expect("the direct send");
     assert_eq!(reply["result"]["state"], "active", "{reply}");
@@ -1510,19 +1508,19 @@ async fn an_ordered_first_send_freezes_the_stamped_scope() {
     let route = open_scoped(&owner, &session)
         .await
         .expect("the owner's scoped open to a fresh session is admitted");
-    let reply = owner
-        .route_request(
-            &route,
-            serde_json::to_vec(&serde_json::json!({"method": "session.send", "params": {
-                "prompt": "hi",
-                "send_id": "ordered-first",
-                "delivery": ["steer", "idle_start"],
-                "model": {"provider": "mock", "model": "mock-model"},
-            }}))
-            .unwrap(),
-        )
-        .await
-        .expect("the owner's ordered send");
+    let reply = scope_request(
+        &owner,
+        &route,
+        "session.send",
+        serde_json::json!({
+            "prompt": "hi",
+            "send_id": "ordered-first",
+            "delivery": ["steer", "idle_start"],
+            "model": {"provider": "mock", "model": "mock-model"},
+        }),
+    )
+    .await
+    .expect("the owner's ordered send");
     assert_eq!(reply["result"]["state"], "active", "{reply}");
     let scopes: Vec<_> = rig
         .admissions(&session)
@@ -1582,9 +1580,7 @@ async fn real_flow_carrier_freezes_identity_refuses_tools_changes_and_adoption()
             .as_object_mut()
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
-        let body = serde_json::json!({"method": "session.send", "params": params});
-        let error = carrier
-            .route_request(&tools_route, serde_json::to_vec(&body).unwrap())
+        let error = scope_request(&carrier, &tools_route, "session.send", params)
             .await
             .expect_err("flow tools refused");
         println!("FLOW sent reserved:basal session.send with {field}; returned {error}");
@@ -1719,12 +1715,11 @@ async fn real_basal_unscoped_send_refused_writing_nothing_and_reads_allowed() {
         .unwrap();
     let before = rig.debug_records(&session).await;
     for delivery in ["queue", "steer", "interrupt"] {
-        let request = serde_json::json!({"method":"session.send", "params": {
+        let params = serde_json::json!({
             "prompt":"hi", "delivery":delivery,
             "model":{"provider":"mock", "model":"mock-model"}
-        }});
-        let error = basal
-            .route_request(&route, serde_json::to_vec(&request).unwrap())
+        });
+        let error = scope_request(&basal, &route, "session.send", params)
             .await
             .expect_err("unscoped Basal cannot send");
         assert!(error.to_string().contains("flow_scope_required"), "{error}");
@@ -1919,11 +1914,12 @@ async fn scope_request(
     method: &str,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, broca_subc::ConnError> {
-    conn.route_request(
-        route,
-        serde_json::to_vec(&serde_json::json!({"method":method,"params":params})).unwrap(),
-    )
-    .await
+    let body = serde_json::to_vec(&serde_json::json!({"method":method,"params":params})).unwrap();
+    let response = conn
+        .route_request_raw_with_deadline(route, body, send_reply::deadline(method))
+        .await?;
+    serde_json::from_slice(&response)
+        .map_err(|error| broca_subc::ConnError::Protocol(format!("decode route response: {error}")))
 }
 
 async fn completed_run(conn: &SubcConnection, route: &broca_subc::RouteHandle, run: &str) {
@@ -2182,7 +2178,7 @@ async fn real_agent_run_scope_freezes_bills_and_refuses_every_invalid_send_witho
             .route_unary_reply(
                 &changed,
                 serde_json::to_vec(&body).unwrap(),
-                Duration::from_secs(20),
+                send_reply::SEND_REPLY_DEADLINE,
             )
             .await
             .unwrap()

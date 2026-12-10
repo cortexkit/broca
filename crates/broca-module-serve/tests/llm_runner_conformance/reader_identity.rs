@@ -9,9 +9,10 @@ async fn request(
     params: Value,
 ) -> Value {
     let bytes = connection
-        .route_request_raw(
+        .route_request_raw_with_deadline(
             route,
             serde_json::to_vec(&json!({"method":method,"params":params})).unwrap(),
+            send_reply::deadline(method),
         )
         .await
         .unwrap();

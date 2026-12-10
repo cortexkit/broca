@@ -19,6 +19,8 @@
 //! `SUBC_CORE_BIN` and `FAKE_AFT_STUB_BIN` name the staged daemon/stand-in fixtures.
 //! `BROCA_REQUIRE_SUBC=1` makes missing fixtures fail rather than silently pass a skip.
 mod delivery_rig;
+#[path = "common/send_reply.rs"]
+mod send_reply;
 mod step_transform_rig;
 #[path = "common/stored_log.rs"]
 mod stored_log;
@@ -3096,7 +3098,7 @@ impl BrocaRoute {
         });
         let terminal = self
             .connection
-            .route_request_terminal(&self.route, body)
+            .route_request_terminal_with_deadline(&self.route, body, send_reply::deadline(method))
             .await;
         if let Some(call) = describe_call {
             eprintln!(

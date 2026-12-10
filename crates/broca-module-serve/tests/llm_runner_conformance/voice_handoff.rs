@@ -98,20 +98,32 @@ fn decode(bytes: &[u8]) -> Value {
     serde_json::from_slice(bytes).expect("the captured body is JSON")
 }
 
-fn request(method: &str, params: Value) -> Vec<u8> {
-    serde_json::to_vec(&json!({"method":method,"params":params})).unwrap()
+struct Request {
+    method: &'static str,
+    body: Vec<u8>,
 }
 
-async fn terminal(route: &BrocaRoute, body: Vec<u8>) -> Result<Vec<u8>, Vec<u8>> {
+fn request(method: &'static str, params: Value) -> Request {
+    Request {
+        method,
+        body: serde_json::to_vec(&json!({"method":method,"params":params})).unwrap(),
+    }
+}
+
+async fn terminal(route: &BrocaRoute, request: &Request) -> Result<Vec<u8>, Vec<u8>> {
     route
         .connection
-        .route_request_terminal(&route.route, body)
+        .route_request_terminal_with_deadline(
+            &route.route,
+            request.body.clone(),
+            send_reply::deadline(request.method),
+        )
         .await
         .unwrap()
 }
 
-async fn response(route: &BrocaRoute, body: Vec<u8>) -> Vec<u8> {
-    terminal(route, body)
+async fn response(route: &BrocaRoute, request: &Request) -> Vec<u8> {
+    terminal(route, request)
         .await
         .unwrap_or_else(|error| panic!("request refused: {}", String::from_utf8_lossy(&error)))
 }
@@ -152,7 +164,7 @@ fn tool_turn(id: &str, tool: &str, arguments: Value, result: Value) -> ScriptedT
     .with_finish_reason("tool_calls")
 }
 
-fn handoff(send_id: &str, text: &str) -> Vec<u8> {
+fn handoff(send_id: &str, text: &str) -> Request {
     request(
         "session.send",
         json!({"send_id":send_id,"prompt":text,"delivery":["steer","idle_start"]}),
@@ -238,7 +250,7 @@ async fn capture_voice_handoff_reader_frames() {
         .open(&owner.connection, &owner.session)
         .await
         .unwrap();
-    let subscribe = request("session.subscribe", json!({"from":"live"}));
+    let subscribe = request("session.subscribe", json!({"from":"live"})).body;
     let mut stream = owner
         .connection
         .subscribe(&stream_route, subscribe.clone())
@@ -290,12 +302,12 @@ async fn capture_voice_handoff_reader_frames() {
             }
         }),
     );
-    let started = decode(&response(&owner, start.clone()).await);
+    let started = decode(&response(&owner, &start).await);
     let run1 = &started["result"]["run_id"];
     assert!(run1.is_string(), "{started}");
     subject.await_model_step(SESSION).await.unwrap();
     let steer_request = handoff("voice-steer", STEER);
-    let steer_reply = response(&voice, steer_request.clone()).await;
+    let steer_reply = response(&voice, &steer_request).await;
     let joined = decode(&steer_reply);
     assert_eq!(joined["result"]["state"], "pending", "{joined}");
     assert!(joined["result"]["submission_id"].is_string(), "{joined}");
@@ -303,7 +315,7 @@ async fn capture_voice_handoff_reader_frames() {
     let steer_frames = through_run(&mut stream, run1).await;
 
     let read = request("session.read", json!({"include_display_facts":true}));
-    let steer_read = response(&owner, read.clone()).await;
+    let steer_read = response(&owner, &read).await;
     let steer_page = decode(&steer_read);
     let steer_entry = handoff_entry(&steer_page, STEER);
     assert_eq!(steer_entry["send_id"], "voice-steer");
@@ -332,7 +344,7 @@ async fn capture_voice_handoff_reader_frames() {
         .await
         .unwrap();
     broca_test_support::wait_until("head session idle before next hand-off", || async {
-        let status = decode(&response(&owner, request("run.status", json!({}))).await);
+        let status = decode(&response(&owner, &request("run.status", json!({}))).await);
         if status["result"]["state"] == "idle" {
             Ok(())
         } else {
@@ -341,7 +353,7 @@ async fn capture_voice_handoff_reader_frames() {
     })
     .await;
     let idle_request = handoff("voice-idle", IDLE);
-    let idle_reply = response(&voice, idle_request.clone()).await;
+    let idle_reply = response(&voice, &idle_request).await;
     let idle = decode(&idle_reply);
     let run2 = &idle["result"]["run_id"];
     assert_eq!(idle["result"]["state"], "active", "{idle}");
@@ -349,7 +361,7 @@ async fn capture_voice_handoff_reader_frames() {
     let idle_frames = through_run(&mut stream, run2).await;
     drop(stream);
 
-    let idle_read = response(&owner, read.clone()).await;
+    let idle_read = response(&owner, &read).await;
     let idle_page = decode(&idle_read);
     let idle_entry = handoff_entry(&idle_page, IDLE);
     assert_eq!(idle_entry["send_id"], "voice-idle");
@@ -398,11 +410,11 @@ async fn capture_voice_handoff_reader_frames() {
     }
     // A tag read resolves against one dispatched call, so it can only run after say has a key.
     let tag_request = request("session.read", json!({"tag":tag,"call_key":call_key}));
-    let sender_refusal = terminal(&voice, tag_request.clone())
+    let sender_refusal = terminal(&voice, &tag_request)
         .await
         .expect_err("a named sender is not the tag-read owner");
     assert_eq!(decode(&sender_refusal)["code"], "scope_owner_mismatch");
-    let tag_reply = terminal(&owner, tag_request.clone()).await;
+    let tag_reply = terminal(&owner, &tag_request).await;
     let tag_filename = match &tag_reply {
         Ok(reply) => {
             let body = decode(reply);
@@ -417,17 +429,17 @@ async fn capture_voice_handoff_reader_frames() {
         }
     };
     let mut samples = BTreeMap::from([
-        ("head-start.request.json".into(), start),
+        ("head-start.request.json".into(), start.body),
         ("subscribe.request.json".into(), subscribe),
         ("subscribe.attach.json".into(), attached),
-        ("steer.send.request.json".into(), steer_request),
+        ("steer.send.request.json".into(), steer_request.body),
         ("steer.send.reply.json".into(), steer_reply),
-        ("idle.send.request.json".into(), idle_request),
+        ("idle.send.request.json".into(), idle_request.body),
         ("idle.send.reply.json".into(), idle_reply),
-        ("read.request.json".into(), read),
+        ("read.request.json".into(), read.body),
         ("steer.read.reply.json".into(), steer_read),
         ("idle.read.reply.json".into(), idle_read),
-        ("tag-read.request.json".into(), tag_request),
+        ("tag-read.request.json".into(), tag_request.body),
         (tag_filename.into(), tag_reply.unwrap_or_else(|error| error)),
         ("tag-read.sender-refusal.json".into(), sender_refusal),
         ("say.model.request.json".into(), say_model_request),

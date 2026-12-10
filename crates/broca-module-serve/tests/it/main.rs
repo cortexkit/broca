@@ -33,6 +33,8 @@ mod delivery_rig;
 mod first_offer_routing;
 #[path = "../common/routing_fixture.rs"]
 mod routing_fixture;
+#[path = "../common/send_reply.rs"]
+mod send_reply;
 #[path = "../step_transform_rig/mod.rs"]
 mod step_transform_rig;
 #[path = "../common/store_exec.rs"]

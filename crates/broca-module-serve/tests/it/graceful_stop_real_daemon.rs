@@ -699,14 +699,17 @@ async fn stop_during_tool_lets_the_call_finish_and_the_run_continue() {
     }])
     .to_string();
     // The client only starts the run; its own fate once broca stops does not matter here.
-    let mut client = Command::new(env!("CARGO_BIN_EXE_broca-session"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_broca-session"));
+    command
         .arg("--subc")
         .arg(&rig.connection_file)
         .arg("--project-root")
         .arg(&project_root)
         .arg("--session")
-        .arg(session)
-        .args([
+        .arg(session);
+    let mut client = super::session_client::client_args(
+        &mut command,
+        &[
             "run",
             "--prompt",
             "Run the slow tool.",
@@ -714,14 +717,15 @@ async fn stop_during_tool_lets_the_call_finish_and_the_run_continue() {
             "mock/mock-model",
             "--tools",
             &tools,
-        ])
-        // A child's output bypasses the test harness's capture, so inheriting it would
-        // interleave raw client lines with the harness's own result lines.
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .expect("spawn broca-session");
+        ],
+    )
+    // A child's output bypasses the test harness's capture, so inheriting it would
+    // interleave raw client lines with the harness's own result lines.
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .kill_on_drop(true)
+    .spawn()
+    .expect("spawn broca-session");
 
     let deadline = Instant::now() + Duration::from_secs(30);
     while !rig.stub_holds_the_call() {
@@ -835,13 +839,15 @@ async fn start_keyed_run(rig: &Rig, policy: Option<&str>) -> String {
         params["on_restart"] = serde_json::json!(policy);
     }
     let reply = conn
-        .route_request(
+        .route_request_raw_with_deadline(
             &route,
             serde_json::to_vec(&serde_json::json!({"method":"session.send", "params":params}))
                 .unwrap(),
+            super::send_reply::SEND_REPLY_DEADLINE,
         )
         .await
         .unwrap();
+    let reply: serde_json::Value = serde_json::from_slice(&reply).unwrap();
     reply["result"]["run_id"].as_str().unwrap().to_owned()
 }
 
