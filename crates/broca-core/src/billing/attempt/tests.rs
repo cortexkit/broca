@@ -4,7 +4,7 @@ use crate::billing::{BillingEvent, BillingRecord};
 use broca_protocol::{caller::RunFinishReason, request::ModelHandle, RunId, StepId, Usage};
 use serde_json::json;
 
-use super::{compute_attempt_facts, AttemptEvidence, AttemptFact};
+use super::{compute_attempt_facts, AttemptEvidence, AttemptFact, StepAttemptBilling};
 use crate::billing::tests::{
     frame, resolver, started, step, synthetic_iteration_records, terminal, usage,
 };
@@ -94,6 +94,81 @@ fn refused_and_retried_run() -> (Vec<BillingRecord>, Vec<AttemptEvidence>) {
         attempt(90, 3, 1, "connect_failed", false),
     ];
     (records, attempts)
+}
+
+#[test]
+fn step_export_is_byte_identical_to_run_end_with_the_same_resolver() {
+    for (case, (mut records, evidence)) in [
+        refused_and_retried_run(),
+        pooled_fast_run(),
+        reasoning_removed_run(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let BillingEvent::RunStarted { run_id, scope, .. } = &mut records[0].event else {
+            panic!("the first record starts the run");
+        };
+        if case < 2 {
+            *scope = Some(broca_protocol::SessionScope {
+                owner: broca_protocol::BindPrincipal::Reserved {
+                    module_id: "synthetic-owner".into(),
+                },
+                scope_ref: "synthetic-scope".into(),
+                scope_epoch: 1,
+                flow_id: (case == 0).then(|| "flow-1".into()),
+                sender: None,
+                agent_id: (case == 1).then(|| "agent-1".into()),
+                run_id: (case == 1).then(|| "agent-run-1".into()),
+                agent_id_frozen: false,
+            });
+        }
+        let run_id = run_id.clone();
+        let mut step = StepAttemptBilling::new(&records[0], "instance-a").unwrap();
+        let mut remaining = evidence.iter().peekable();
+        let mut early = Vec::new();
+        let mut completed = Vec::new();
+        for record in &records[1..] {
+            while remaining
+                .peek()
+                .is_some_and(|attempt| attempt.seq < record.seq)
+            {
+                step.attempt(remaining.next().unwrap().clone());
+            }
+            let facts = step.apply(record, &resolver, true);
+            if let BillingEvent::StepFinished { step_id, .. } = &record.event {
+                assert!(!facts.is_empty());
+                completed.push(step_id.0);
+                early.extend(facts);
+            } else {
+                assert!(facts.is_empty());
+            }
+        }
+        let settled = compute_attempt_facts(&records, &run_id, &evidence, "instance-a", &resolver);
+        assert_eq!(settled.orphan_step, None);
+        let settled: Vec<_> = settled
+            .attempts
+            .into_iter()
+            .filter(|fact| completed.contains(&fact.step_id))
+            .collect();
+        assert_eq!(
+            serde_json::to_vec(&early).unwrap(),
+            serde_json::to_vec(&settled).unwrap()
+        );
+    }
+}
+
+#[test]
+fn replayed_orphan_usage_disables_early_export_for_the_rest_of_the_run() {
+    let start = started(10, "run", Some(100));
+    let mut billing = StepAttemptBilling::new(&start, "instance-a").unwrap();
+    assert!(billing
+        .apply(&step(20, 1, usage(10, 2), 0), &resolver, false)
+        .is_empty());
+    billing.attempt(attempt(30, 2, 0, "complete", true));
+    assert!(billing
+        .apply(&step(40, 2, usage(10, 2), 0), &resolver, true)
+        .is_empty());
 }
 
 #[test]

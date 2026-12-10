@@ -190,6 +190,7 @@ pub enum Request {
 
 /// The run's writer: a client of the actor that owns the session.
 pub struct ActorWriter {
+    attempt_evidence: Option<Arc<std::sync::atomic::AtomicBool>>,
     message_ids: Option<crate::entries::MessageIds>,
     attempt_requests: Option<AttemptRequests>,
     request_shapes: Option<broca_core::request_shape::RequestShapes>,
@@ -241,6 +242,14 @@ impl broca_core::provider::CachePredecessorLoader for PredecessorLoader {
 }
 
 impl ActorWriter {
+    pub fn with_attempt_evidence(
+        mut self,
+        evidence: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Self {
+        self.attempt_evidence = evidence;
+        self
+    }
+
     /// A deferred read through the owning actor. The provider consumes it before recording
     /// its first attempt, so the newest durable attempt is still its predecessor.
     pub fn cache_predecessor_loader(
@@ -277,6 +286,7 @@ impl ActorWriter {
         let (sender, receiver) = mpsc::channel(1);
         (
             Self {
+                attempt_evidence: None,
                 message_ids: None,
                 attempt_requests: None,
                 request_shapes: None,
@@ -385,6 +395,12 @@ impl ActorWriter {
 }
 
 impl Writer for ActorWriter {
+    fn set_attempt_evidence(&self, reports: bool) {
+        if let Some(evidence) = &self.attempt_evidence {
+            evidence.store(reports, Ordering::Release);
+        }
+    }
+
     async fn mid_run_applies(
         &self,
         run_id: &str,

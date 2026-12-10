@@ -118,6 +118,9 @@ pub trait Writer {
     /// The conversation as the folds hold it after every appended record.
     fn conversation(&self) -> &Conversation;
 
+    /// Whether the active provider records attempts before it reports a step's usage.
+    fn set_attempt_evidence(&self, _reports: bool) {}
+
     /// The run state as the folds hold it after every appended record.
     fn operations(&self) -> &Operations;
 

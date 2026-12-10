@@ -173,6 +173,7 @@ mod tests {
         ] {
             let frozen = frozen_config_for_family(family, "m");
             let provider = live_provider(frozen, AuthHandle::None).expect("every family is wired");
+            assert!(provider.reports_attempt_evidence(), "{family:?}");
             // The renderer version comes straight off the frozen config. On Anthropic and
             // OpenAI Chat that is the version the config's own opt-in calls for, which for the
             // family default (no opt-in) is the version before the family's current constant.

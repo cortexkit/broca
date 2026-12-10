@@ -139,8 +139,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         self
     }
 
-    /// The actor writes the spend facts of each run that ends to `billing`.
+    /// The actor settles runs in `billing` and offers their durable steps for early export.
     pub fn with_billing(mut self, billing: crate::store_billing::StoreBilling) -> Self {
+        self.step_exports = Some(crate::store_billing::step_export::StepExports::attach(
+            &mut self.session,
+        ));
         self.billing = Some(billing);
         self
     }

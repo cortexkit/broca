@@ -695,7 +695,7 @@ impl LoopExecutor {
                 keep_warm,
                 account_reports: None,
                 max_same_account_wait: Default::default(),
-                auth_selection: None,
+                auth_selection: self.auth_selection.clone(),
                 step_progress: control.step_progress.clone(),
                 accepting_drain: control.accepting_drain.clone(),
                 model_call_ready: readiness,

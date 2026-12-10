@@ -1,12 +1,15 @@
 //! A graceful stop while a model attempt streams: the transport hands that attempt over to the
 //! run's shutdown seal, and the seal writes it as an `Attempt` record (outcome
 //! `sealed_in_flight`) ahead of the restart pause, so the spend of the cut attempt reaches the
-//! usage export once the run ends. Written only when `BROCA_CUT_ATTEMPT_SAMPLE_DIR` names a
+//! usage export with the resent step or, if that step never ends, at run end. Written only when `BROCA_CUT_ATTEMPT_SAMPLE_DIR` names a
 //! folder: the export fact of the cut attempt, for readers of the export.
 
 use super::*;
 use broca_core::billing::attempt::AttemptFact;
 use broca_session_store::codec::{Digest, Message};
+
+#[path = "live_attempt_export.rs"]
+mod live_attempt_export;
 
 /// The session's `Attempt` records, with the seq each took.
 async fn attempts(rig: &Rig) -> Vec<(u64, broca_session_store::record::Attempt)> {
@@ -88,6 +91,343 @@ fn completed_attempt() -> NormalizedEvent {
     }))
     .unwrap();
     NormalizedEvent::Control(broca_protocol::ProviderControl::AttemptFinished { attempt })
+}
+
+#[tokio::test]
+async fn completed_step_attempts_are_exported_before_the_run_ends() {
+    let mut step = super::super::super::tests::read_step("a1");
+    step.insert(0, completed_attempt());
+    let mut provider = Cutting::new(1, partial_reply(), vec![step]).on_seal(OnSeal::HandsOver);
+    provider.first_cut_step = 2;
+    let original = Rig::with_selection(provider, Some(frozen_selection())).await;
+    let lock = broca_store::open_sqlite_writer(
+        &original.dir.join("run-index.db"),
+        rusqlite::OpenFlags::default(),
+    )
+    .unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    // The following request must start while SQLite cannot accept an attempt insert.
+    original.send_and_hang(request("hello")).await;
+    lock.execute_batch("ROLLBACK").unwrap();
+    let before = wait_for_attempt_rows(&original, 1).await;
+    assert!(original
+        .view()
+        .await
+        .operations
+        .run
+        .as_ref()
+        .is_some_and(|run| run.finished.is_none()));
+    assert_eq!(
+        original
+            .export
+            .read_export_page(None, 1_000)
+            .unwrap()
+            .facts
+            .len(),
+        1
+    );
+    // Take the crash image without letting the old actor write a restart pause or run end.
+    let restarted = original
+        .restart_snapshot(
+            Cutting::new(0, Vec::new(), vec![resent_step()]),
+            Some(frozen_selection()),
+            true,
+        )
+        .await;
+    original.stop().await;
+    restarted.recover().await;
+    restarted.ended().await;
+    let after = export_rows(&restarted);
+    assert_eq!(
+        after[0], before[0],
+        "the original attempt row is retained byte for byte"
+    );
+    assert_eq!(attempt_facts(&restarted).len(), 2);
+    assert_eq!(
+        after.len(),
+        3,
+        "two attempts and the normal segment after crash recovery"
+    );
+    assert_run_end_bytes(&restarted, &after).await;
+    if std::env::var_os("BROCA_MEASURE_STEP_EXPORT").is_some() {
+        measure_step_export(&restarted).await;
+    }
+    restarted.stop().await;
+}
+
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+struct ExportRow {
+    export_seq: i64,
+    fact_id: String,
+    run_id: String,
+    segment_json: String,
+}
+
+fn readback_db(rig: &Rig) -> rusqlite::Connection {
+    rusqlite::Connection::open_with_flags(
+        rig.dir.join("run-index.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap()
+}
+
+fn export_rows(rig: &Rig) -> Vec<ExportRow> {
+    let db = readback_db(rig);
+    let mut statement = db.prepare(
+        "SELECT export_seq, fact_id, run_id, segment_json FROM export_facts ORDER BY export_seq",
+    ).unwrap();
+    let rows = statement
+        .query_map([], |row| {
+            Ok(ExportRow {
+                export_seq: row.get(0)?,
+                fact_id: row.get(1)?,
+                run_id: row.get(2)?,
+                segment_json: row.get(3)?,
+            })
+        })
+        .unwrap();
+    rows.map(Result::unwrap).collect()
+}
+
+async fn wait_for_attempt_rows(rig: &Rig, count: usize) -> Vec<ExportRow> {
+    broca_test_support::wait_until(
+        "attempt rows without segments during an active run",
+        || async {
+            let rows = export_rows(rig);
+            if rows.len() == count
+                && rows
+                    .iter()
+                    .all(|row| row.segment_json.starts_with("{\"kind\":\"model_attempt\""))
+            {
+                Ok(rows)
+            } else {
+                Err(format!("exported rows: {rows:?}"))
+            }
+        },
+    )
+    .await
+}
+
+async fn assert_run_end_bytes(rig: &Rig, stored: &[ExportRow]) {
+    use broca_session_loop::parts::{DeploymentParts, SetupSource};
+    use broca_session_store::{backend::LocalBackend, setup::SetupKey};
+    let parts = DeploymentParts::stored(Arc::new(SetupSource {
+        backend: LocalBackend::for_state_root(
+            rig.dir.join(broca_records::SESSION_STORAGE_DIR),
+            &rig.dir,
+        ),
+        key: SetupKey::plain(),
+    }));
+    let view = rig.view().await;
+    let (records, attempts) = broca_session_loop::billing::run_billing_inputs::<LocalBackend>(
+        &view, "r1", &rig.key, &parts,
+    )
+    .await
+    .unwrap();
+    let facts = broca_core::billing::attempt::compute_attempt_facts(
+        &records,
+        &RunId("r1".into()),
+        &attempts,
+        rig.export.source_instance_id(),
+        &super::billing_resolver,
+    );
+    assert_eq!(facts.orphan_step, None);
+    assert_eq!(stored.len(), facts.attempts.len() + facts.segments.len());
+    for (id, json) in facts
+        .attempts
+        .iter()
+        .map(|fact| (&fact.fact_id, serde_json::to_string(fact)))
+        .chain(
+            facts
+                .segments
+                .iter()
+                .map(|fact| (&fact.fact_id, serde_json::to_string(fact))),
+        )
+    {
+        let row = stored
+            .iter()
+            .find(|row| &row.fact_id == id)
+            .expect("derived fact was stored");
+        assert_eq!(row.segment_json, json.unwrap(), "stored bytes for {id}");
+    }
+}
+
+async fn expect_cut_step_in_flight(rig: &Rig, phase: &str) {
+    tokio::select! {
+        () = rig.provider.hung() => {},
+        () = rig.ended() => panic!("{phase}: run ended before the cut: {:?}, status: {}", rig.story().await, rig.status().await),
+    }
+}
+
+#[tokio::test]
+async fn midrun_export_matches_run_end_for_a_refrozen_retried_fallback_run() {
+    use super::super::super::tests::{read_step, text_step};
+    use broca_protocol::{FinishReason, ModelHandle, ProviderControl};
+
+    let target = ModelHandle::new("anthropic", "synthetic-fallback-model");
+    let tool_step = |id: &str| {
+        let mut events = read_step(id);
+        let NormalizedEvent::Control(ProviderControl::AssistantMessage { message }) =
+            &mut events[0]
+        else {
+            panic!("the scripted step sends a message");
+        };
+        let broca_protocol::content::ContentBlock::ToolCall(call) = &mut message.content[0] else {
+            panic!("the scripted step calls a tool");
+        };
+        call.tool_call_id = broca_protocol::ToolCallId(id.into());
+        call.input = serde_json::json!({"synthetic": id}).into();
+        events
+    };
+    let mut first = tool_step("synthetic-tool-one");
+    let mut failed = completed_attempt();
+    if let NormalizedEvent::Control(ProviderControl::AttemptFinished { attempt }) = &mut failed {
+        attempt.outcome = broca_protocol::AttemptOutcome::HttpError;
+        attempt.http_status = Some(503);
+    }
+    let mut retried = completed_attempt();
+    if let NormalizedEvent::Control(ProviderControl::AttemptFinished { attempt }) = &mut retried {
+        attempt.attempt = 1;
+    }
+    first.splice(0..0, [failed, retried]);
+    let mut provider = Cutting::new(1, partial_reply(), vec![first]).on_seal(OnSeal::HandsOver);
+    provider.first_cut_step = 2;
+    provider.inner = provider.inner.with_refusal_fallback(target.clone(), None);
+    let original = Rig::at(
+        scratch_dir(),
+        BindIdentity::new(
+            "/synthetic/project",
+            "synthetic-harness",
+            "synthetic-session",
+        ),
+        provider,
+        Some(frozen_selection()),
+    )
+    .await;
+    let mut request = request("synthetic request");
+    request.stop_when.clear();
+    let reply = original.send(request).await;
+    assert!(matches!(reply, SendOutcome::Active { .. }), "{reply:?}");
+    expect_cut_step_in_flight(&original, "initial run").await;
+    let before = wait_for_attempt_rows(&original, 2).await;
+    original.stop().await;
+    assert_eq!(
+        export_rows(&original),
+        before,
+        "a restart seal alone does not export its attempt"
+    );
+
+    let mut refused = text_step("synthetic-refusal", "synthetic refusal");
+    let Some(NormalizedEvent::Control(ProviderControl::Finished { finish_reason, .. })) =
+        refused.last_mut()
+    else {
+        panic!("a model step reports a finish reason");
+    };
+    *finish_reason = FinishReason::ContentFilter;
+    refused.insert(0, completed_attempt());
+    let mut fallback = tool_step("synthetic-tool-two");
+    fallback.insert(0, completed_attempt());
+    let mut third = tool_step("synthetic-tool-three");
+    third.insert(0, completed_attempt());
+    let mut provider =
+        Cutting::new(1, partial_reply(), vec![refused, fallback, third]).on_seal(OnSeal::HandsOver);
+    provider.first_cut_step = 4;
+    provider.inner = provider.inner.with_refusal_fallback(target.clone(), None);
+    let mut moved = frozen_selection();
+    moved.account_ref = Some("synthetic-account-two".into());
+    moved.resolved_credential_id = Some("synthetic-credential-two".into());
+    let restarted = original.restart_snapshot(provider, Some(moved), true).await;
+    restarted.recover().await;
+    expect_cut_step_in_flight(&restarted, "resumed run").await;
+    let during = wait_for_attempt_rows(&restarted, 6).await;
+    assert_eq!(during[..2], before);
+    let attempts = attempt_facts(&restarted);
+    assert_eq!(
+        attempts.iter().map(|a| a.step_id).collect::<Vec<_>>(),
+        [1, 1, 2, 2, 2, 3]
+    );
+    assert_eq!(attempts[0].outcome, "http_error");
+    assert_eq!(attempts[2].outcome, "sealed_in_flight");
+    assert!(
+        attempts[3].usage_by_model.is_some(),
+        "the refused send has its own usage"
+    );
+    assert_eq!(attempts[4].model, target.model_id);
+    assert_eq!(
+        attempts[4].account_ref.as_deref(),
+        Some("synthetic-account-two")
+    );
+    restarted
+        .registry
+        .route_cancel(&restarted.key, RunId("r1".into()))
+        .await
+        .unwrap();
+    restarted.ended().await;
+    let after = export_rows(&restarted);
+    assert_eq!(after[..during.len()], during);
+    assert_run_end_bytes(&restarted, &after).await;
+    assert!(
+        after[during.len()..]
+            .iter()
+            .filter(|row| row.segment_json.contains("\"usage_in_attempts\":true"))
+            .count()
+            >= 2
+    );
+    if std::env::var_os("BROCA_MEASURE_STEP_EXPORT").is_some() {
+        measure_step_export(&restarted).await;
+    }
+    if let Some(dir) = std::env::var_os("BROCA_MIDRUN_ATTEMPT_SAMPLE_DIR") {
+        let dir = std::path::Path::new(&dir);
+        std::fs::create_dir_all(dir).unwrap();
+        let rows: String = after
+            .iter()
+            .map(|row| serde_json::to_string(row).unwrap() + "\n")
+            .collect();
+        std::fs::write(dir.join("export-facts.jsonl"), rows).unwrap();
+    }
+    restarted.stop().await;
+}
+
+async fn measure_step_export(rig: &Rig) {
+    use broca_core::ExportIndex as _;
+    let records = rig
+        .view()
+        .await
+        .records_from(0)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(_, record)| record)
+        .skip_while(|record| !matches!(record, Record::Attempt(_)))
+        .take_while(|record| !matches!(record, Record::StepEnd(_)))
+        .chain(
+            rig.view()
+                .await
+                .records_from(0)
+                .await
+                .unwrap()
+                .into_iter()
+                .find_map(|(_, record)| matches!(record, Record::StepEnd(_)).then_some(record)),
+        )
+        .collect::<Vec<_>>();
+    let (enqueue_p50_ns, enqueue_p90_ns) =
+        crate::store_billing::step_export::measure_enqueue(&records);
+    let store = broca_store::SqliteStore::open(rig.dir.join("measurement-index.db")).unwrap();
+    let mut facts = attempt_facts(rig)
+        .into_iter()
+        .filter(|fact| fact.step_id == 1)
+        .collect::<Vec<_>>();
+    let mut commits = Vec::new();
+    for step in 0..400 {
+        for (index, fact) in facts.iter_mut().enumerate() {
+            fact.fact_id = format!("synthetic-probe-{step:05}-{index}");
+        }
+        let start = std::time::Instant::now();
+        store.emit_step_attempts(&facts).unwrap();
+        commits.push(start.elapsed().as_micros());
+    }
+    commits.sort_unstable();
+    println!("early export per step: enqueue p50 {enqueue_p50_ns} ns, p90 {enqueue_p90_ns} ns (2000 samples); SQLite commit p50 {} µs, p90 {} µs (400 batches, {} rows per batch)", commits[200], commits[360], facts.len());
 }
 
 /// A graceful stop while the step's attempt streams writes exactly one `Attempt` for it, outcome
@@ -272,11 +612,7 @@ async fn a_restart_cut_on_a_scheduled_fallback_exports_the_fallback_model() {
 /// columns, and its `segment_json` byte for byte in a file of its own.
 fn write_sample(rig: &Rig, dir: &std::path::Path) {
     std::fs::create_dir_all(dir).unwrap();
-    let db = rusqlite::Connection::open_with_flags(
-        rig.dir.join("run-index.db"),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .unwrap();
+    let db = readback_db(rig);
     let (export_seq, fact_id, run_id, segment_json): (i64, String, String, String) = db
         .query_row(
             "SELECT export_seq, fact_id, run_id, segment_json FROM export_facts \

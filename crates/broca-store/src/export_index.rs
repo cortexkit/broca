@@ -321,7 +321,7 @@ impl ExportStore {
         &self,
         records: &[BillingRecord],
         run_id: &RunId,
-        attempts: &[broca_core::billing::attempt::AttemptEvidence],
+        evidence: &[broca_core::billing::attempt::AttemptEvidence],
         resolver: &dyn ChargeBasisResolver,
     ) -> Result<(), ExportError> {
         let source_instance_id = self.source_instance_id();
@@ -329,10 +329,11 @@ impl ExportStore {
         let broca_core::billing::attempt::RunAttemptFacts {
             mut segments,
             mut attempts,
+            orphan_step,
         } = broca_core::billing::attempt::compute_attempt_facts(
             records,
             run_id,
-            attempts,
+            evidence,
             source_instance_id,
             &resolver,
         );
@@ -343,6 +344,26 @@ impl ExportStore {
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(storage)?;
+        if let (Some(step_id), Some(segment)) = (orphan_step, segments.iter().find(|s| !s.warm)) {
+            let exported = evidence.iter().any(|attempt| {
+                let id = broca_core::billing::attempt::attempt_fact_id(
+                    source_instance_id,
+                    &segment.session,
+                    run_id,
+                    attempt.seq,
+                );
+                tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM export_facts WHERE fact_id=?1)",
+                    [id],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap_or(false)
+            });
+            if exported {
+                tracing::error!(target: "store", run_id = %run_id.0, step_id,
+                    "run ended with usage that has no owning attempt after earlier attempts were exported");
+            }
+        }
         let mut billed_before = false;
         for segment in segments.iter().filter(|segment| segment.usage_in_attempts) {
             billed_before |= stored_unmarked(&tx, &segment.fact_id)?;
@@ -359,6 +380,27 @@ impl ExportStore {
         for attempt in &attempts {
             insert_attempt(&tx, attempt)?;
         }
+        self.commit_facts(tx)
+    }
+
+    pub fn emit_step_attempts(
+        &self,
+        attempts: &[broca_core::billing::attempt::AttemptFact],
+    ) -> Result<(), ExportError> {
+        if attempts.is_empty() {
+            return Ok(());
+        }
+        let mut conn = crate::lock_connection(&self.conn).map_err(storage)?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(storage)?;
+        for attempt in attempts {
+            insert_attempt(&tx, attempt)?;
+        }
+        self.commit_facts(tx)
+    }
+
+    fn commit_facts(&self, tx: rusqlite::Transaction<'_>) -> Result<(), ExportError> {
         let high_water = tx
             .query_row(
                 "SELECT COALESCE(MAX(export_seq), 0) FROM export_facts",
@@ -826,6 +868,13 @@ impl ExportIndex for SqliteStore {
         resolver: &dyn ChargeBasisResolver,
     ) -> Result<(), ExportError> {
         self.emit_export_run_with_attempts(records, run_id, attempts, resolver)
+    }
+
+    fn emit_step_attempts(
+        &self,
+        attempts: &[broca_core::billing::attempt::AttemptFact],
+    ) -> Result<(), ExportError> {
+        self.export.emit_step_attempts(attempts)
     }
 
     fn read_page(

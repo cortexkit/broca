@@ -49,23 +49,40 @@ pub fn billing_records(
         .iter()
         .position(|(_, record)| matches!(record, Record::RunStart(start) if start.run_id == run_id))
         .ok_or_else(|| format!("the session holds no start of the run {run_id}"))?;
-    let mut out = Vec::new();
-    // Whether the records being read are the run's own, from one of its starts up to the next
-    // run's start, and whether those ended it.
-    let mut own = false;
-    let mut ended = false;
-    let mut assistant: Option<&Assistant> = None;
-    for (seq, record) in records.iter().skip(first) {
+    let mut input = BillingInput::default();
+    records[first..]
+        .iter()
+        .filter_map(|(seq, record)| input.read(*seq, record, run_id, session, parts).transpose())
+        .collect()
+}
+
+/// Decodes the same ordered billing records for a full replay or an append observer.
+#[derive(Default)]
+pub struct BillingInput {
+    own: bool,
+    ended: bool,
+    assistant: Option<Assistant>,
+}
+
+impl BillingInput {
+    pub fn read(
+        &mut self,
+        seq: u64,
+        record: &Record,
+        run_id: &str,
+        session: &BindIdentity,
+        parts: &dyn Parts,
+    ) -> Result<Option<BillingRecord>, String> {
         let event = match record {
             Record::RunStart(start) if start.run_id == run_id => {
-                own = true;
-                ended = false;
-                assistant = None;
+                self.own = true;
+                self.ended = false;
+                self.assistant = None;
                 Some(run_started(start, session, parts)?)
             }
             Record::RunStart(start) => {
-                let closes = own && !ended;
-                own = false;
+                let closes = self.own && !self.ended;
+                self.own = false;
                 if closes {
                     Some(run_started(start, session, parts)?)
                 } else {
@@ -83,13 +100,14 @@ pub fn billing_records(
                     .transpose()?,
                 trigger: warmed.trigger.clone(),
             }),
-            _ if !own => None,
+            _ if !self.own => None,
             Record::Assistant(message) => {
-                assistant = Some(message);
+                self.assistant = Some(message.clone());
                 None
             }
             Record::StepEnd(end) => {
-                let message = assistant
+                let message = self
+                    .assistant
                     .take()
                     .filter(|message| {
                         message.run_id == end.run_id && message.step_id == end.step_id
@@ -143,7 +161,7 @@ pub fn billing_records(
             }),
             Record::Pause(pause) => Some(BillingEvent::RunPaused { ts_ms: pause.ts_ms }),
             Record::RunEnd(end) => {
-                ended = true;
+                self.ended = true;
                 // A run end that recorded no usage can't be billed: its facts would claim a
                 // total nobody measured.
                 end.usage
@@ -156,11 +174,8 @@ pub fn billing_records(
             }
             _ => None,
         };
-        if let Some(event) = event {
-            out.push(BillingRecord { seq: *seq, event });
-        }
+        Ok(event.map(|event| BillingRecord { seq, event }))
     }
-    Ok(out)
 }
 
 /// The builder's record of `start`: the run's config as the serve executor reads it from the
@@ -253,28 +268,32 @@ pub async fn run_billing_inputs<B: SessionBackend>(
 pub fn attempt_evidence(records: &[(u64, Record)], run_id: &str) -> Vec<AttemptEvidence> {
     records
         .iter()
-        .filter_map(|(seq, record)| match record {
-            Record::Attempt(attempt) if attempt.run_id == run_id => Some(AttemptEvidence {
-                seq: *seq,
-                step_id: attempt.step_id,
-                attempt: attempt.attempt,
-                attempt_id: attempt.attempt_id.clone(),
-                outcome: attempt.outcome.clone(),
-                http_status: attempt.http_status,
-                response_bytes: attempt.response_body_len,
-                content_received: attempt.first_content_at_ms.is_some(),
-                sent_at_ms: attempt.sent_at_ms,
-                recorded_at_ms: attempt.ts_ms,
-                served_account_ref: attempt.served_account_ref.clone(),
-                input_transformations: attempt
-                    .telemetry
-                    .as_ref()
-                    .and_then(reported_input_transformations),
-                routed_model: attempt.telemetry.as_ref().and_then(routed_model),
-            }),
-            _ => None,
-        })
+        .filter_map(|(seq, record)| attempt_at(*seq, record, run_id))
         .collect()
+}
+
+pub fn attempt_at(seq: u64, record: &Record, run_id: &str) -> Option<AttemptEvidence> {
+    match record {
+        Record::Attempt(attempt) if attempt.run_id == run_id => Some(AttemptEvidence {
+            seq,
+            step_id: attempt.step_id,
+            attempt: attempt.attempt,
+            attempt_id: attempt.attempt_id.clone(),
+            outcome: attempt.outcome.clone(),
+            http_status: attempt.http_status,
+            response_bytes: attempt.response_body_len,
+            content_received: attempt.first_content_at_ms.is_some(),
+            sent_at_ms: attempt.sent_at_ms,
+            recorded_at_ms: attempt.ts_ms,
+            served_account_ref: attempt.served_account_ref.clone(),
+            input_transformations: attempt
+                .telemetry
+                .as_ref()
+                .and_then(reported_input_transformations),
+            routed_model: attempt.telemetry.as_ref().and_then(routed_model),
+        }),
+        _ => None,
+    }
 }
 
 /// The fallback target an attempt record's telemetry names, when the request went to one.

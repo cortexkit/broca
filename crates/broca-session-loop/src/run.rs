@@ -461,7 +461,7 @@ where
     P: Provider,
     T: ToolPlane,
 {
-    let mut transport = crate::transport::Guard::bind(seams.provider, &seams.bind);
+    let mut transport = crate::transport::Guard::for_run(writer, seams.provider, &seams.bind);
     crate::transport::seed(
         writer,
         seams.provider,
@@ -689,7 +689,7 @@ where
     P: Provider,
     T: ToolPlane,
 {
-    let mut transport = crate::transport::Guard::bind(seams.provider, &seams.bind);
+    let mut transport = crate::transport::Guard::for_run(writer, seams.provider, &seams.bind);
     if let Some(run) = writer.operations().run.as_ref() {
         let admission = frozen_admission(run, parts)?;
         crate::transport::seed(

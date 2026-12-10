@@ -30,7 +30,7 @@ use sha2::{Digest, Sha256};
 
 use super::{
     append_len_prefixed, compute_run_billing, credential_id_method, usage_policy_version,
-    ChargeBasis, ChargeBasisResolver, ModelShare, SpendSegment,
+    ChargeBasis, ChargeBasisResolver, ModelShare, OpenRun, SpendSegment,
 };
 
 /// What the session recorded about one model attempt, as the attempt fact needs it.
@@ -154,6 +154,8 @@ pub struct RunAttemptFacts {
     pub segments: Vec<SpendSegment>,
     /// Empty when the run's attempts and shares don't line up (see the module doc).
     pub attempts: Vec<AttemptFact>,
+    /// The first step whose usage could not be attributed to an attempt.
+    pub orphan_step: Option<u64>,
 }
 
 /// The export facts of `run_id`: its segments, as [`super::compute_segments_for_run`] builds
@@ -166,17 +168,22 @@ pub fn compute_attempt_facts<R: ChargeBasisResolver>(
     resolver: &R,
 ) -> RunAttemptFacts {
     let billing = compute_run_billing(records, run_id, source_instance_id, resolver);
-    let Some(owners) = share_owners(attempts, &billing.shares) else {
-        return RunAttemptFacts {
-            segments: billing.segments,
-            attempts: Vec::new(),
-        };
+    let owners = match share_owners(attempts, &billing.shares) {
+        Ok(owners) => owners,
+        Err(step_id) => {
+            return RunAttemptFacts {
+                segments: billing.segments,
+                attempts: Vec::new(),
+                orphan_step: Some(step_id),
+            }
+        }
     };
     let context = RunContext::read(records, run_id);
     let Some(session) = context.session.clone() else {
         return RunAttemptFacts {
             segments: billing.segments,
             attempts: Vec::new(),
+            orphan_step: None,
         };
     };
     let mut owned: Vec<Vec<&ModelShare>> = vec![Vec::new(); attempts.len()];
@@ -190,6 +197,7 @@ pub fn compute_attempt_facts<R: ChargeBasisResolver>(
             return RunAttemptFacts {
                 segments: billing.segments,
                 attempts: Vec::new(),
+                orphan_step: None,
             };
         };
         facts.push(attempt_fact(
@@ -212,15 +220,163 @@ pub fn compute_attempt_facts<R: ChargeBasisResolver>(
     RunAttemptFacts {
         segments,
         attempts: facts,
+        orphan_step: None,
     }
 }
 
-/// Which attempt each share belongs to, as indexes into `attempts`; `None` when a share has no
+/// A durable run's attempt attribution, advanced once per billing record. The step's shares
+/// stay pending until its real end, which supplies the reported serving speed for every attempt,
+/// even one that was refused or cut off.
+pub struct StepAttemptBilling {
+    open: OpenRun,
+    context: RunContext,
+    attempts: Vec<AttemptEvidence>,
+    eligible: bool,
+}
+
+impl StepAttemptBilling {
+    pub fn new(start: &BillingRecord, source_instance_id: &str) -> Option<Self> {
+        let BillingEvent::RunStarted {
+            run_id,
+            session,
+            config,
+            ts_ms,
+            scope,
+            ..
+        } = &start.event
+        else {
+            return None;
+        };
+        let mut context = RunContext::default();
+        context.observe(start);
+        Some(Self {
+            open: OpenRun::new(
+                source_instance_id,
+                run_id.clone(),
+                session.clone(),
+                (**config).clone(),
+                *ts_ms,
+                scope.clone(),
+            ),
+            context,
+            attempts: Vec::new(),
+            eligible: true,
+        })
+    }
+
+    pub fn attempt(&mut self, evidence: AttemptEvidence) {
+        if self.eligible {
+            self.attempts.push(evidence);
+        }
+    }
+
+    /// Apply a billing record; only a completed step yields facts. During replay, apply the same
+    /// ownership check without returning facts for steps that already ended before the open.
+    pub fn apply<R: ChargeBasisResolver>(
+        &mut self,
+        record: &BillingRecord,
+        resolver: &R,
+        publish: bool,
+    ) -> Vec<AttemptFact> {
+        if !self.eligible {
+            return Vec::new();
+        }
+        self.context.observe(record);
+        match &record.event {
+            BillingEvent::ConfigRefrozen {
+                renderer_version,
+                ts_ms,
+                frozen_render_config,
+            } => {
+                self.open.close_segment(resolver, false);
+                self.open.config.renderer_version = *renderer_version;
+                self.open
+                    .config
+                    .frozen_render_config
+                    .clone_from(frozen_render_config);
+                self.open.freeze_ts_ms = *ts_ms;
+                self.open.segment_open = true;
+            }
+            BillingEvent::AuthRefrozen {
+                auth_selection,
+                ts_ms,
+            } => {
+                self.open.close_segment(resolver, false);
+                self.open.config.auth_selection = Some(auth_selection.clone());
+                self.open.freeze_ts_ms = *ts_ms;
+                self.open.segment_open = true;
+            }
+            BillingEvent::StepRefused { ts_ms, .. } => {
+                self.open
+                    .record_usage(resolver, record.seq, &record.event, *ts_ms, 0, None);
+            }
+            BillingEvent::StepFinished {
+                written_at_ms,
+                retries_used,
+                service_tier_used,
+                ..
+            } => {
+                self.open.record_usage(
+                    resolver,
+                    record.seq,
+                    &record.event,
+                    *written_at_ms,
+                    *retries_used,
+                    service_tier_used.as_deref(),
+                );
+                return self.finish_step(resolver, publish);
+            }
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    fn finish_step<R: ChargeBasisResolver>(
+        &mut self,
+        resolver: &R,
+        publish: bool,
+    ) -> Vec<AttemptFact> {
+        let attempts = std::mem::take(&mut self.attempts);
+        let mut shares = std::mem::take(&mut self.open.shares);
+        for share in &mut shares {
+            share.usage = share.usage.with_complete_cache_write_lifetimes();
+        }
+        let Ok(owners) = share_owners(&attempts, &shares) else {
+            self.eligible = false;
+            return Vec::new();
+        };
+        if !publish {
+            return Vec::new();
+        }
+        let mut owned = vec![Vec::new(); attempts.len()];
+        for (index, share) in owners {
+            owned[index].push(share);
+        }
+        attempts
+            .iter()
+            .zip(&owned)
+            .filter_map(|(attempt, shares)| {
+                Some(attempt_fact(
+                    &self.open.source_instance_id,
+                    &self.open.run_id,
+                    &self.open.session,
+                    &self.context,
+                    self.context.config_at(attempt.seq)?,
+                    attempt,
+                    shares,
+                    resolver,
+                ))
+            })
+            .collect()
+    }
+}
+
+/// Which attempt each share belongs to, as indexes into `attempts`; an error when a share has no
 /// attempt to go to.
 fn share_owners<'s>(
     attempts: &[AttemptEvidence],
     shares: &'s [ModelShare],
-) -> Option<Vec<(usize, &'s ModelShare)>> {
+) -> Result<Vec<(usize, &'s ModelShare)>, u64> {
     // Each step's attempts, in seq order, so a share looks only at its own step's.
     let mut by_step: HashMap<u64, Vec<usize>> = HashMap::new();
     for (index, attempt) in attempts.iter().enumerate() {
@@ -235,7 +391,7 @@ fn share_owners<'s>(
         let after = claimed.get(&share.step_id).copied();
         if after == Some(share.seq) {
             // Another model's share of the same request.
-            owners.push((*owner_at.get(&share.seq)?, share));
+            owners.push((*owner_at.get(&share.seq).ok_or(share.step_id)?, share));
             continue;
         }
         let owner = by_step.get(&share.step_id).and_then(|indexes| {
@@ -250,7 +406,7 @@ fn share_owners<'s>(
             if share.usage == broca_protocol::Usage::default() {
                 continue;
             }
-            return None;
+            return Err(share.step_id);
         };
         // Nor does a share with no usage for another model than its attempt went to: the end of
         // a step that stands on its refusal after a fallback retry failed, where the refusal's
@@ -266,11 +422,12 @@ fn share_owners<'s>(
         owner_at.insert(share.seq, owner);
         owners.push((owner, share));
     }
-    Some(owners)
+    Ok(owners)
 }
 
 /// What the run's records say about each attempt's request: the run's effective config over its
 /// seqs, the model each refused step was sent to next, and each step's served speed.
+#[derive(Default)]
 struct RunContext {
     /// The run's config from each seq on, in seq order: its starts and refreezes.
     configs: Vec<(u64, RunConfig)>,
@@ -285,71 +442,71 @@ struct RunContext {
 
 impl RunContext {
     fn read(records: &[BillingRecord], run_id: &RunId) -> Self {
-        let mut context = RunContext {
-            configs: Vec::new(),
-            session: None,
-            scope: None,
-            refused_at: HashMap::new(),
-            routed: HashMap::new(),
-            speed: HashMap::new(),
-        };
+        let mut context = RunContext::default();
         let mut own = false;
         for framed in records {
-            match &framed.event {
-                BillingEvent::RunStarted {
-                    run_id: started,
-                    session,
-                    config,
-                    scope,
-                    ..
-                } => {
-                    own = started == run_id;
-                    if own {
-                        context.configs.push((framed.seq, (**config).clone()));
-                        context.session = Some(session.clone());
-                        context.scope = scope.clone();
-                    }
-                }
-                _ if !own => {}
-                BillingEvent::ConfigRefrozen {
-                    renderer_version,
-                    frozen_render_config,
-                    ..
-                } => {
-                    if let Some((_, config)) = context.configs.last() {
-                        let mut config = config.clone();
-                        config.renderer_version = *renderer_version;
-                        config.frozen_render_config = frozen_render_config.clone();
-                        context.configs.push((framed.seq, config));
-                    }
-                }
-                BillingEvent::AuthRefrozen { auth_selection, .. } => {
-                    if let Some((_, config)) = context.configs.last() {
-                        let mut config = config.clone();
-                        config.auth_selection = Some(auth_selection.clone());
-                        context.configs.push((framed.seq, config));
-                    }
-                }
-                BillingEvent::StepRefused { step_id, .. } => {
-                    context.refused_at.insert(step_id.0, framed.seq);
-                }
-                BillingEvent::StepFinished {
-                    step_id,
-                    speed_used,
-                    fallback,
-                    ..
-                } => {
-                    if let Some(route) = &fallback.route {
-                        context.routed.insert(step_id.0, route.model.clone());
-                    }
-                    if let Some(speed) = speed_used {
-                        context.speed.insert(step_id.0, speed.clone());
-                    }
-                }
-                _ => {}
+            if let BillingEvent::RunStarted {
+                run_id: started, ..
+            } = &framed.event
+            {
+                own = started == run_id;
+            }
+            if own {
+                context.observe(framed);
             }
         }
         context
+    }
+
+    fn observe(&mut self, framed: &BillingRecord) {
+        match &framed.event {
+            BillingEvent::RunStarted {
+                session,
+                config,
+                scope,
+                ..
+            } => {
+                self.configs.push((framed.seq, (**config).clone()));
+                self.session = Some(session.clone());
+                self.scope = scope.clone();
+            }
+            BillingEvent::ConfigRefrozen {
+                renderer_version,
+                frozen_render_config,
+                ..
+            } => {
+                if let Some((_, config)) = self.configs.last() {
+                    let mut config = config.clone();
+                    config.renderer_version = *renderer_version;
+                    config.frozen_render_config = frozen_render_config.clone();
+                    self.configs.push((framed.seq, config));
+                }
+            }
+            BillingEvent::AuthRefrozen { auth_selection, .. } => {
+                if let Some((_, config)) = self.configs.last() {
+                    let mut config = config.clone();
+                    config.auth_selection = Some(auth_selection.clone());
+                    self.configs.push((framed.seq, config));
+                }
+            }
+            BillingEvent::StepRefused { step_id, .. } => {
+                self.refused_at.insert(step_id.0, framed.seq);
+            }
+            BillingEvent::StepFinished {
+                step_id,
+                speed_used,
+                fallback,
+                ..
+            } => {
+                if let Some(route) = &fallback.route {
+                    self.routed.insert(step_id.0, route.model.clone());
+                }
+                if let Some(speed) = speed_used {
+                    self.speed.insert(step_id.0, speed.clone());
+                }
+            }
+            _ => {}
+        }
     }
 
     /// The run's config in effect when the record at `seq` was written.
@@ -452,7 +609,7 @@ fn attempt_fact<R: ChargeBasisResolver>(
 
 /// The id of an attempt's fact, over the attempt record's seq. The encoding adds a tag no other
 /// fact id has, so it can never equal a segment's or a warm's, whatever the numbers.
-fn attempt_fact_id(
+pub fn attempt_fact_id(
     source_instance_id: &str,
     session: &BindIdentity,
     run_id: &RunId,

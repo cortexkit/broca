@@ -199,12 +199,23 @@ SHA-256 over `system_one/v1`, source instance id, role, batch id, first-admissio
 index. `system-one.db` commits the exact fact bytes to an outbox in the same transaction as the
 paid outcome; publishing inserts once into `export_facts`, then acknowledges the outbox.
 
-**Writers.** After a run's end is durable, the session actor derives the run's segment and
-attempt facts and inserts them in one transaction, then records the run billed in the session.
-A run stays owed in the session's records until that billed record lands, so a crash before it
-bills the run again at the session's next open, and the boot sweep opens every session that
-still owes billing. An existing `fact_id` is **never overwritten**: inserts are `INSERT OR
-IGNORE`, and a re-derivation that differs is logged while the stored row stays.
+**Writers.** For a run with attempt evidence that accounts for all its recorded step usage so
+far, broca offers each step's attempt facts for export once its `StepEnd` is durable, without
+waiting for the export database. A refusal or a restart cut can still be followed by a resend of
+the same step, so neither publishes its attempts on its own. If the step never records a
+`StepEnd`, its attempt facts are written at run end. The attempt's charge basis is the one in
+force when its step ended if it was exported then. A reader may see these attempts long before
+their segments, which are written at run end.
+
+After the run's end is durable, broca still derives and inserts all the run's segment and attempt
+facts in one transaction, including attempts missed by the early export, then records the run
+billed in the session. A run stays owed until that billed record lands, so a crash before it bills
+the run again at the next open, and the boot sweep opens every session that still owes billing.
+An existing `fact_id` is **never overwritten**: inserts are `INSERT OR IGNORE`. An earlier build
+that already exports model attempts derives the same ids when it finishes such a run, and writes
+its segments marked as counted in the attempts. If a re-derivation differs (for example, because
+the charge basis table changed across a restart), broca logs the difference and keeps the first
+bytes written.
 
 **Source of truth?** The stored rows are the authoritative record of spend: consumers have read
 and cursored past them, and deriving an old fact again today can produce different bytes (a

@@ -29,6 +29,17 @@ pub(crate) struct Guard<'a, P: Provider> {
 }
 
 impl<'a, P: Provider> Guard<'a, P> {
+    /// Binds the transport for a fresh or resumed run and tells the writer whether the provider
+    /// reports attempts before it reports step usage.
+    pub(crate) fn for_run<W: crate::writer::Writer>(
+        writer: &W,
+        provider: &'a P,
+        bind: &BindIdentity,
+    ) -> Self {
+        writer.set_attempt_evidence(provider.reports_attempt_evidence());
+        Self::bind(provider, bind)
+    }
+
     pub(crate) fn bind(provider: &'a P, bind: &BindIdentity) -> Self {
         provider.bind_run_transport(bind);
         Self {

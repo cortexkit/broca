@@ -209,6 +209,7 @@ impl broca_core::provider::Provider for Cutting {
 /// The module's runs over a [`Cutting`] provider.
 struct CutExecutor {
     provider: Cutting,
+    live: Option<Box<dyn broca_core::Provider>>,
     base: super::super::tests::LoopExecutor,
 }
 
@@ -219,6 +220,12 @@ impl RunExecutor for CutExecutor {
         job: StoreRunJob,
         out: mpsc::Sender<OutputEvent>,
     ) -> StoreRunEnd {
+        if let Some(provider) = &self.live {
+            return self
+                .base
+                .execute_with_provider(job, out, provider, None)
+                .await;
+        }
         self.base
             .execute_with_provider(job, out, &self.provider, None)
             .await
@@ -238,6 +245,13 @@ struct Rig {
     auth_selection: Option<broca_records::record::AuthSelection>,
 }
 
+fn billing_resolver(_: &str, method: &str) -> (broca_core::ChargeBasis, u32) {
+    match method {
+        "oauth" => (broca_core::ChargeBasis::SubscriptionIncluded, 4),
+        _ => (broca_core::ChargeBasis::MeteredApi, 4),
+    }
+}
+
 impl Drop for Rig {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
@@ -251,10 +265,21 @@ impl Rig {
         provider: Cutting,
         auth_selection: Option<broca_records::record::AuthSelection>,
     ) -> Self {
+        Self::at_with_provider(dir, key, provider, auth_selection, None).await
+    }
+
+    async fn at_with_provider(
+        dir: std::path::PathBuf,
+        key: BindIdentity,
+        provider: Cutting,
+        auth_selection: Option<broca_records::record::AuthSelection>,
+        live: Option<Box<dyn broca_core::Provider>>,
+    ) -> Self {
         let mut base = executor(Vec::new(), None);
         base.auth_selection.clone_from(&auth_selection);
         let executor = Arc::new(CutExecutor {
             provider: provider.clone(),
+            live,
             base,
         });
         std::fs::create_dir_all(&dir).unwrap();
@@ -270,10 +295,7 @@ impl Rig {
         .with_billing(crate::store_billing::StoreBilling {
             index: Arc::clone(&export) as Arc<dyn broca_core::ExportIndex>,
             // A subscription credential's spend is included in it; any other is metered.
-            resolver: Arc::new(|_: &str, method: &str| match method {
-                "oauth" => (broca_core::ChargeBasis::SubscriptionIncluded, 4),
-                _ => (broca_core::ChargeBasis::MeteredApi, 4),
-            }),
+            resolver: Arc::new(billing_resolver),
         });
         let opener = crate::opener::DefaultOpener::new(
             Arc::new(FileLeaseStore::new(dir.join("leases"))),
@@ -363,6 +385,27 @@ impl Rig {
 
     /// [`Self::restarted`] before its routes are registered: nothing is recovered yet.
     async fn restarted_unready(&self, provider: Cutting) -> Self {
+        self.restart_snapshot(provider, self.auth_selection.clone(), false)
+            .await
+    }
+
+    /// Copies the durable session state and, when requested, the same export stream.
+    async fn restart_snapshot(
+        &self,
+        provider: Cutting,
+        selection: Option<broca_records::record::AuthSelection>,
+        copy_export: bool,
+    ) -> Self {
+        Self::at(
+            self.snapshot_dir(copy_export),
+            self.key.clone(),
+            provider,
+            selection,
+        )
+        .await
+    }
+
+    fn snapshot_dir(&self, copy_export: bool) -> std::path::PathBuf {
         fn copy(from: &std::path::Path, to: &std::path::Path) {
             if !from.exists() {
                 return;
@@ -382,7 +425,19 @@ impl Rig {
         for folder in [broca_records::SESSION_STORAGE_DIR, "setup"] {
             copy(&self.dir.join(folder), &dir.join(folder));
         }
-        Self::at(dir, self.key.clone(), provider, self.auth_selection.clone()).await
+        if copy_export {
+            let db = broca_store::open_sqlite_writer(
+                &self.dir.join("run-index.db"),
+                rusqlite::OpenFlags::default(),
+            )
+            .unwrap();
+            db.execute(
+                "VACUUM INTO ?1",
+                [dir.join("run-index.db").to_str().unwrap()],
+            )
+            .unwrap();
+        }
+        dir
     }
 
     async fn view(

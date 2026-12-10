@@ -182,6 +182,7 @@ pub struct StoreActor<B: SessionBackend> {
     /// Where the session's spend facts are written. Without it, a run that ends stays owed
     /// until an actor that has it opens the session.
     billing: Option<crate::store_billing::StoreBilling>,
+    step_exports: Option<crate::store_billing::step_export::StepExports>,
     /// Owed runs whose own records don't build their spend facts, found so while this actor
     /// has the session open. Each stays owed, but isn't read again at every run's end: the
     /// records never change, and reading them reads the whole history after the run.
@@ -572,6 +573,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             stopping: false,
             stopped_seal: None,
             billing: None,
+            step_exports: None,
             unbillable: Default::default(),
             compaction_session: Arc::default(),
             pending_views: Vec::new(),
@@ -2322,6 +2324,21 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         };
         let tool_media = Arc::new(broca_session_loop::PendingMedia::default());
         let window = broca_session_loop::shared::RunWindow::default();
+        let attempt_evidence = match (&self.step_exports, &self.billing, mode) {
+            (Some(exports), Some(billing), mode) if !matches!(mode, StoreRunMode::Seal(_)) => {
+                exports
+                    .start(
+                        &self.session,
+                        billing,
+                        &self.key,
+                        &self.parts,
+                        &run_id.0,
+                        mode != StoreRunMode::Fresh,
+                    )
+                    .await
+            }
+            _ => None,
+        };
         let (writer, link) = ActorWriter::new(
             &self.session,
             Some(Arc::clone(&tool_media) as Arc<dyn broca_core::tool_media::MediaCapture>),
@@ -2330,6 +2347,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .sharing_window(Arc::clone(&window))
             .with_message_ids(self.step_message_ids.clone())
             .with_attempt_requests(self.step_attempt_requests.clone())
+            .with_attempt_evidence(attempt_evidence)
             .with_request_shapes(self.request_shapes.clone())
             .with_mid_run_apply(self.admit_mid_run_apply);
         let parts: Box<dyn Parts> = Box::new(self.parts.clone());

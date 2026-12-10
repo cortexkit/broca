@@ -197,6 +197,15 @@ pub trait ExportIndex: Send + Sync {
         self.emit_run(records, run_id, resolver)
     }
 
+    /// Best-effort publication of the immutable attempt facts of a durable step. This does not
+    /// settle billing or write its segment; the run-end batch still does both.
+    fn emit_step_attempts(
+        &self,
+        _attempts: &[crate::billing::attempt::AttemptFact],
+    ) -> Result<(), ExportError> {
+        Ok(())
+    }
+
     fn read_page(&self, since: Option<ExportCursor>, limit: u64)
         -> Result<ExportPage, ExportError>;
 

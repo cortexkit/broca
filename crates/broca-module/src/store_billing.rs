@@ -7,7 +7,8 @@
 //! index's `emit_run_with_attempts`, which writes the run's segment facts and a fact per
 //! attempt, and only once that insert has committed appends a `Billed` record, which settles
 //! the run. The insert keeps a fact already stored under the same id unchanged, so billing
-//! a run twice (after a crash between the insert and its `Billed`) writes nothing new.
+//! a run twice (after a crash between the insert and its `Billed`) writes nothing new. The
+//! detached step exporter can publish attempt facts sooner, without settling the run's billing.
 
 use std::sync::Arc;
 
@@ -17,6 +18,8 @@ use broca_protocol::{BindIdentity, RunId};
 use broca_session_loop::parts::Parts;
 use broca_session_store::backend::SessionBackend;
 use broca_session_store::session::Session;
+
+pub(crate) mod step_export;
 
 /// Where a session's spend facts are written: the deployment's usage export, and the
 /// charge-basis resolver used to bill runs.
