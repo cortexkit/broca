@@ -56,6 +56,14 @@ class ClassifyTests(unittest.TestCase):
     def test_no_facts_and_not_running_is_unconfirmed(self):
         self.assertEqual(classify([]), UNCONFIRMED)
 
+    def test_attempt_facts_alone_do_not_mean_paused(self):
+        # Attempt facts land as each step ends, so a run that is still going, or that the
+        # restart stopped mid-step, has them too.
+        attempt = {"kind": "model_attempt", "run_id": "run-1"}
+        self.assertEqual(classify([attempt]), UNCONFIRMED)
+        self.assertEqual(classify([attempt, fact(None)]), PAUSED)
+        self.assertEqual(classify([attempt], state="active"), RESUMED)
+
     def test_a_cancel_after_the_drain_began_is_the_drain_s(self):
         self.assertEqual(classify([fact("cancelled", DRAIN)]), CANCELLED)
 
@@ -71,7 +79,7 @@ class ClassifyTests(unittest.TestCase):
 
     def test_a_run_with_no_ending_fact_is_what_its_status_says(self):
         # A run paused at the restart, or waiting for its held tool calls to answer, writes no
-        # fact and isn't in progress: before its status was asked it read as unconfirmed.
+        # ending fact and isn't in progress: before its status was asked it read as unconfirmed.
         for state, expected in (("active", RESUMED), ("paused", PAUSED),
                                 ("interrupted", SEALED), ("cancelled", CANCELLED),
                                 ("completed", FINISHED), ("error", FINISHED)):

@@ -114,6 +114,9 @@ def classify_run(
         return CANCELLED
     if state in FINISHED_STATES:
         return FINISHED
-    if facts:
+    # A segment fact (one with no `kind`) without a `terminal_reason` is the spend a paused run
+    # has recorded so far. `model_attempt` facts are written as each step ends, while the run is
+    # still going, so they say nothing about a pause.
+    if any(fact.get("kind") != "model_attempt" for fact in facts):
         return PAUSED
     return UNCONFIRMED

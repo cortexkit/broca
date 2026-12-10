@@ -201,8 +201,8 @@ paid outcome; publishing inserts once into `export_facts`, then acknowledges the
 
 **Writers.** For a run with attempt evidence that accounts for all its recorded step usage so
 far, broca offers each step's attempt facts for export once its `StepEnd` is durable, without
-waiting for the export database. A refusal or a restart cut can still be followed by a resend of
-the same step, so neither publishes its attempts on its own. If the step never records a
+waiting for the export database. A refused attempt, or one a restart stopped mid-answer, can
+still be followed by a resend of the same step, so neither publishes its attempts on its own. If the step never records a
 `StepEnd`, its attempt facts are written at run end. The attempt's charge basis is the one in
 force when its step ended if it was exported then. A reader may see these attempts long before
 their segments, which are written at run end.
