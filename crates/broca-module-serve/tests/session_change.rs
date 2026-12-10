@@ -8,6 +8,9 @@ mod mid_run_declaration;
 #[cfg(feature = "test-clock")]
 #[path = "session_change/mid_run_samples.rs"]
 mod mid_run_samples;
+#[cfg(feature = "test-clock")]
+#[path = "session_change/running_pinned_call.rs"]
+mod running_pinned_call;
 
 use broca_session_store::record::Record;
 use delivery_rig::*;
