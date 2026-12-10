@@ -359,6 +359,10 @@ async fn head_run_error_matches_status(storage: &str) {
         if let Some(summary) = summary {
             assert_eq!(head["last_run_error"], summary, "{storage}: {name}");
             assert_eq!(
+                status["error"].get("resets_at_ms"),
+                summary.get("resets_at_ms")
+            );
+            assert_eq!(
                 head["last_run_error"]["provider_code"],
                 status["error"]["provider_code"]
             );

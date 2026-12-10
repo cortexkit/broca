@@ -25,7 +25,7 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use broca_core::{FileLeaseStore, OutputEvent, RunError};
@@ -936,9 +936,9 @@ async fn account_selection_refusals_say_by_their_code_whether_to_wait() {
 
 /// A send queued behind a running run and refused at its own admission ends with its run's
 /// `error.provider_code` from the same mapping as a direct send's refusal code, with its class and
-/// timing: `account_limit_exhausted` for the limit set, `account_selection_refused` for another
-/// transient code, `account_selection_final` for a permanent one. On both storages, as Core sends
-/// (a fetch plan, a scope).
+/// retry hint: `account_limit_exhausted` for an exhausted pool, `account_selection_refused` for
+/// another transient code, `account_selection_final` for a permanent one. A quota recheck time is
+/// kept in the routing detail, not served as the provider's reset.
 #[tokio::test]
 async fn a_queued_send_refused_by_routing_ends_with_the_refusal_code() {
     let samples = std::env::var_os("BROCA_ACCOUNT_WAIT_SAMPLES").map(PathBuf::from);
@@ -948,35 +948,43 @@ async fn a_queued_send_refused_by_routing_ends_with_the_refusal_code() {
     let cases = [
         (
             json!({"code": "account_pool_exhausted", "message": "exhausted",
-                "detail": {"retry_after_s": 120, "reset_at_ms": 4_102_444_800_000u64,
+                "detail": {"reset_at_ms": 4_102_444_800_000u64,
                     "accounts": ["acct1", "acct2"]}}),
             "account_limit_exhausted",
             "transient",
-            json!(120.0),
-            json!(4_102_444_800_000u64),
+        ),
+        (
+            json!({"code": "pin_unavailable", "message": "pinned account over quota",
+                "detail": {"reason": "quota_exhausted", "reset_at_ms": 4_102_444_800_000u64}}),
+            "account_selection_final",
+            "permanent",
         ),
         (
             json!({"code": "account_selection_unavailable", "message": "unavailable",
                 "detail": {"retry_after_s": 30}}),
             "account_selection_refused",
             "transient",
-            json!(30.0),
-            Value::Null,
         ),
         (
             json!({"code": "account_not_authorized", "message": "excluded",
                 "detail": {"account": "acct2"}}),
             "account_selection_final",
             "permanent",
-            Value::Null,
-            Value::Null,
         ),
     ];
+    let now_ms = || {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    };
+    let mut unexpected_resets = Vec::new();
     {
         let storage = "new";
         let mut rig = Rig::start(&format!("account-queued-{storage}")).await;
-        for (routing, provider_code, class, retry_after_secs, resets_at_ms) in &cases {
-            let channel = rig.bind(&format!("queued-{provider_code}")).await;
+        for (routing, provider_code, class) in cases {
+            let name = routing["code"].as_str().unwrap();
+            let channel = rig.bind(&format!("queued-{name}")).await;
             let hold = Arc::new(tokio::sync::Notify::new());
             *rig.executor.error.lock().unwrap() = None;
             *rig.executor.hold.lock().unwrap() = Some(hold.clone());
@@ -988,7 +996,10 @@ async fn a_queued_send_refused_by_routing_ends_with_the_refusal_code() {
                 String::from_utf8_lossy(&first.body)
             );
             *rig.executor.hold.lock().unwrap() = None;
-            *rig.executor.error.lock().unwrap() = Some(routing_refusal(routing.clone()));
+            let before = now_ms();
+            let refusal = routing_refusal(routing.clone());
+            let after = now_ms();
+            *rig.executor.error.lock().unwrap() = Some(refusal);
             let queued_reply = rig.send(channel, "turn-2", true).await;
             let queued: Value = serde_json::from_slice(&queued_reply.body).unwrap();
             assert_eq!(queued["result"]["state"], "pending", "{queued}");
@@ -1026,7 +1037,12 @@ async fn a_queued_send_refused_by_routing_ends_with_the_refusal_code() {
                 )
                 .await;
             if let Some(samples) = &samples {
-                let prefix = format!("5_queued_{provider_code}.{storage}");
+                let sample_name = if name == "pin_unavailable" {
+                    name
+                } else {
+                    provider_code
+                };
+                let prefix = format!("5_queued_{sample_name}.{storage}");
                 for (part, body) in [
                     ("session_send", &queued_reply.body[..]),
                     ("session_send_status", &status[..]),
@@ -1039,15 +1055,34 @@ async fn a_queued_send_refused_by_routing_ends_with_the_refusal_code() {
             assert_eq!(status["result"]["reason"], "error", "{status}");
             let run: Value = serde_json::from_slice(&run.body).unwrap();
             let error = &run["result"]["error"];
-            assert_eq!(error["provider_code"], *provider_code, "{storage}: {run}");
-            assert_eq!(error["class"], *class, "{storage}: {run}");
+            assert_eq!(error["provider_code"], provider_code, "{name}: {run}");
+            assert_eq!(error["class"], class, "{name}: {run}");
             assert_eq!(
-                error["retry_after_secs"], *retry_after_secs,
-                "{storage}: {run}"
+                error["detail"]["routing_detail"], routing["detail"],
+                "{name}: {run}"
             );
-            assert_eq!(error["resets_at_ms"], *resets_at_ms, "{storage}: {run}");
+            if let Some(recheck) = routing["detail"]["reset_at_ms"].as_u64() {
+                let lower = recheck.saturating_sub(after).div_ceil(1000) as f64;
+                let upper = recheck.saturating_sub(before).div_ceil(1000) as f64;
+                let delay = error["retry_after_secs"].as_f64().unwrap();
+                assert!((lower..=upper).contains(&delay), "{name}: {run}");
+            } else {
+                assert_eq!(
+                    error["retry_after_secs"].as_f64(),
+                    routing["detail"]["retry_after_s"].as_f64(),
+                    "{name}: {run}"
+                );
+            }
+            if let Some(reset) = error.get("resets_at_ms") {
+                unexpected_resets.push(format!("{name} reported a provider reset of {reset}"));
+            }
         }
     }
+    assert!(
+        unexpected_resets.is_empty(),
+        "{}",
+        unexpected_resets.join("\n")
+    );
 }
 
 /// An ordered send (`["steer", "idle_start"]`, as prefrontal sends to a head) on an idle session

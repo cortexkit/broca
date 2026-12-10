@@ -1838,12 +1838,16 @@ keep their existing behavior and omit this diagnostic.
 - **Routing capacity wait:** when routing refuses a mid-run quota continuation with `no_route`,
   `detail.reason: concurrency_full` and a future `detail.reset_at_ms`, the step can pause once
   with `pause_reason: account_limit`. `awaits.party: runner` and `resume_not_before_ms` describe
-  a wake at the reset, capped at 30 minutes. The original routing reset and reason appear in
+  a wake at the recheck time, capped at 30 minutes. The routing recheck time and reason appear in
   `error.account_continue.until_ms` and `.reason`, separate from the provider's reset and retry
   hints. At the wake the step re-enters on its frozen account; another wall can ask routing to
   move it. A second refusal cannot renew the wait in that step, even after a restart. An
   ordered send refused at admission does not pause: its run-shaped error retains the original
-  routing detail at `error.detail.routing_detail`.
+  routing detail at `error.detail.routing_detail`. A `concurrency_full` admission refusal still
+  reports the routing wait time as `error.resets_at_ms`. On usage-limit refusals (an exhausted
+  pool, an account hold, or a quota-related `no_route` or `pin_unavailable`), the run error
+  reports routing's wait as `error.retry_after_secs` when available, not as `error.resets_at_ms`.
+  Routing's recheck time does not tell callers when the provider's usage window refills.
 - **Run ids survive restart:** run-keyed ops find a run through the session store's id index,
   and a resumed run keeps its original `run_id`.
 - **Busy-vs-stale:** `session.send` on a live-active lineage returns `session_busy{run_id,

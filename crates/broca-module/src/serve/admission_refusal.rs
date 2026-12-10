@@ -284,15 +284,31 @@ pub(crate) fn queued_admission_error(error: RunError) -> (ProviderError, Option<
         _ => None,
     };
     let (code, message, retry_after_secs, resets_at_ms, detail) = match refusal {
-        AdmissionRefusal::AccountSelection(body) => (
-            body.code,
-            body.message,
-            body.detail.retry_after_secs,
-            body.detail.resets_at_ms,
-            body.detail
+        AdmissionRefusal::AccountSelection(body) => {
+            let detail = body.detail;
+            let reason = detail
                 .routing_detail
-                .map(|detail| json!({"routing_detail": detail})),
-        ),
+                .as_deref()
+                .and_then(|detail| detail["reason"].as_str());
+            // Routing's quota recheck tells callers when to try again, not when a provider's
+            // usage window refills. A concurrency refusal still carries its capacity deadline.
+            let resets_at_ms = match (detail.routing_code.as_str(), reason) {
+                (_, Some("concurrency_full")) => detail.resets_at_ms,
+                ("account_pool_exhausted" | "account_hold", _)
+                | ("no_route", Some("quota_or_cooldown" | "accounts_blocked"))
+                | ("pin_unavailable", Some("quota_exhausted")) => None,
+                _ => detail.resets_at_ms,
+            };
+            (
+                body.code,
+                body.message,
+                detail.retry_after_secs,
+                resets_at_ms,
+                detail
+                    .routing_detail
+                    .map(|detail| json!({"routing_detail": detail})),
+            )
+        }
         AdmissionRefusal::RoutingUnavailable(body) => (body.code, body.message, None, None, None),
         AdmissionRefusal::Other(body) if matches!(served, ServeError::ProviderUrlUnresolved(_)) => {
             (body.code, body.message, None, None, body.detail)
@@ -532,6 +548,61 @@ mod tests {
                 Some(
                     json!({"routing_detail":{"reason":"concurrency_full", "reset_at_ms":123_456}})
                 )
+            );
+        }
+    }
+
+    #[test]
+    fn queued_usage_refusals_do_not_serve_routing_recheck_times_as_resets() {
+        for (code, routing_detail, expected_reset) in [
+            ("account_hold", json!({"until_ms": 123_456}), None),
+            (
+                "no_route",
+                json!({"reason": "quota_or_cooldown", "reset_at_ms": 123_456}),
+                None,
+            ),
+            (
+                "no_route",
+                json!({"reason": "accounts_blocked", "reset_at_ms": 123_456}),
+                None,
+            ),
+            (
+                "no_route",
+                json!({"reason": "concurrency_full", "reset_at_ms": 123_456}),
+                Some(123_456),
+            ),
+            (
+                "pin_unavailable",
+                json!({"reason": "no_compatible_account", "reset_at_ms": 123_456}),
+                Some(123_456),
+            ),
+        ] {
+            let (error, detail) = queued_admission_error(RunError::AccountSelectionRefused(
+                broca_core::AccountSelectionRefusal {
+                    routing_code: code.into(),
+                    retry_after_s: Some(17),
+                    resets_at_ms: Some(123_456),
+                    routing_detail: Some(Box::new(routing_detail.clone())),
+                    decision_id: None,
+                    class: ErrorClass::Transient,
+                },
+            ));
+            assert_eq!(
+                error.retry_after_secs,
+                Some(17.0),
+                "{code}: {routing_detail}"
+            );
+            assert_eq!(
+                error.resets_at_ms, expected_reset,
+                "{code}: {routing_detail}"
+            );
+            assert_eq!(detail, Some(json!({"routing_detail": routing_detail})));
+            let summary = serde_json::to_value(crate::store_head::last_run_error(&error)).unwrap();
+            assert_eq!(summary["retry_after_secs"], 17.0, "{code}: {summary}");
+            assert_eq!(
+                summary.get("resets_at_ms"),
+                expected_reset.map(|ms| json!(ms)).as_ref(),
+                "{code}: {summary}"
             );
         }
     }

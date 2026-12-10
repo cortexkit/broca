@@ -663,6 +663,7 @@ async fn routing_wait_uses_the_reset_or_cap_and_moves_after_the_wake() {
         assert_eq!(state["awaits"]["party"], "runner");
         assert_eq!(state["awaits"]["next_ms"], deadline);
         assert_eq!(state["error"]["account_continue"]["until_ms"], reset);
+        assert_eq!(state["error"]["resets_at_ms"], ROUTING_NOW + 86_400_000);
         side.set_time(deadline - 1);
         side.idle().await;
         assert_eq!(side.executor.provider.calls.load(Ordering::SeqCst), 1);
