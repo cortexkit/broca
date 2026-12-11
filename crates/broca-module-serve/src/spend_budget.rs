@@ -1,0 +1,369 @@
+use std::future::Future;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::time::Instant;
+
+use broca_core::{ChargeBasis, ChargeBasisResolver};
+use broca_protocol::spend_budget::{self as wire, ReleaseReply, ReleaseRequest, VerdictRequest};
+use broca_protocol::{BindIdentity, SessionScope};
+use broca_session_loop::spend_limit::{BudgetOwner, BudgetReply, Question};
+use broca_subc::{CatalogEntry, RouteHandle, RouteOpenRetry, ScopeDescriber, SubcConnection};
+use serde::{de::DeserializeOwned, Serialize};
+
+const BOUND: Duration = Duration::from_millis(300);
+static OUTAGE: Mutex<bool> = Mutex::new(false);
+
+pub(crate) struct Client {
+    conn: Arc<SubcConnection>,
+    identity: BindIdentity,
+    scope: Arc<dyn ScopeDescriber>,
+    basis: Arc<broca_module_serve::ChargeBasisTable>,
+    route: tokio::sync::Mutex<Option<(String, RouteHandle)>>,
+}
+
+enum Unanswered {
+    Removed,
+    Unavailable(String),
+}
+
+impl Client {
+    pub(crate) fn new(
+        conn: Arc<SubcConnection>,
+        identity: BindIdentity,
+        scope: Arc<dyn ScopeDescriber>,
+        basis: Arc<broca_module_serve::ChargeBasisTable>,
+    ) -> Self {
+        Self {
+            conn,
+            identity,
+            scope,
+            basis,
+            route: Default::default(),
+        }
+    }
+
+    async fn owner_module(&self) -> Result<String, Unanswered> {
+        let entries = self.conn.catalog_roster().await.map_err(unavailable)?;
+        owner_module(&entries).map(str::to_owned)
+    }
+
+    async fn route(&self, module: &str) -> Result<RouteHandle, Unanswered> {
+        let mut cached = self.route.lock().await;
+        if let Some((cached_module, route)) = cached.as_ref() {
+            if cached_module == module && self.conn.route_is_open(route) {
+                return Ok(*route);
+            }
+        }
+        if let Some((_, route)) = cached.take() {
+            let _ = self.conn.route_close(&route).await;
+        }
+        // This is the runner's reserved principal, not a route acting as the spending agent.
+        let route = self
+            .conn
+            .route_open_management_within(
+                module,
+                &self.identity,
+                RouteOpenRetry::within(Duration::ZERO, Duration::ZERO),
+            )
+            .await
+            .map_err(unavailable)?;
+        *cached = Some((module.to_owned(), route));
+        Ok(route)
+    }
+
+    async fn attribute(
+        &self,
+        session: &BindIdentity,
+        scope: Option<&SessionScope>,
+        request: &mut VerdictRequest,
+        deadline: Instant,
+    ) {
+        request.agent_id = None;
+        request.project_id = None;
+        let Some(scope) = scope else { return };
+        // A slow describe must leave time for the owner to check overall and sign-in limits.
+        let describe_budget = deadline.saturating_duration_since(Instant::now()) / 2;
+        let stamp = tokio::time::timeout(describe_budget, async {
+            let principal: subc_protocol::Principal =
+                serde_json::from_value(serde_json::to_value(&scope.owner).ok()?).ok()?;
+            let described = self
+                .scope
+                .describe(&principal, &scope.scope_ref)
+                .await
+                .ok()?;
+            described.stamp.filter(|stamp| {
+                stamp.scope_epoch == scope.scope_epoch
+                    && stamp.scope_ref == scope.scope_ref
+                    && stamp.owner == principal
+            })
+        })
+        .await;
+        let Ok(Some(stamp)) = stamp else {
+            tracing::warn!(target: "budget", session = %session.session, "could not confirm the session scope; checking spend without agent or project attribution");
+            return;
+        };
+        let attrs = stamp.attributes;
+        let agent = attrs.agent_id.or(attrs.on_behalf_of_agent);
+        // Ordinary head scopes don't freeze an agent ID. The daemon keeps the scoped agent
+        // stable within an epoch, and routing attributes from the same confirmed stamp.
+        if scope
+            .agent_id
+            .as_ref()
+            .is_none_or(|frozen| Some(frozen) == agent.as_ref())
+        {
+            request.agent_id = agent;
+        } else {
+            tracing::warn!(target: "budget", session = %session.session, "session scope no longer names its frozen agent; checking spend without agent attribution");
+        }
+        request.project_id = stamp.project_id;
+    }
+
+    async fn call<T: DeserializeOwned>(
+        &self,
+        module: &str,
+        method: &str,
+        params: impl Serialize,
+    ) -> Result<T, Unanswered> {
+        let route = self.route(module).await?;
+        let body = serde_json::to_vec(&serde_json::json!({"method": method, "params": params}))
+            .map_err(unavailable)?;
+        let reply = self
+            .conn
+            .route_unary_reply(&route, body, BOUND)
+            .await
+            .map_err(unavailable)?
+            .map_err(|error| unavailable(error.code))?;
+        let body: serde_json::Value = serde_json::from_slice(&reply).map_err(unavailable)?;
+        match body {
+            serde_json::Value::Object(mut members) if members.contains_key("result") => {
+                serde_json::from_value(members.remove("result").expect("present result"))
+            }
+            body => serde_json::from_value(body),
+        }
+        .map_err(unavailable)
+    }
+}
+
+fn owner_module(entries: &[CatalogEntry]) -> Result<&str, Unanswered> {
+    let mut providers = entries
+        .iter()
+        .filter(|entry| broca_subc::catalog_entry_provides(entry, wire::CONTRACT))
+        .peekable();
+    if providers.peek().is_none() {
+        return Err(Unanswered::Removed);
+    }
+    let mut running = providers.filter(|entry| entry.is_running());
+    let owner = running
+        .next()
+        .ok_or_else(|| unavailable("no budget provider is running"))?;
+    if running.next().is_some() {
+        return Err(unavailable("more than one budget provider is running"));
+    }
+    Ok(&owner.module_id)
+}
+
+fn unavailable(error: impl std::fmt::Display) -> Unanswered {
+    Unanswered::Unavailable(error.to_string())
+}
+
+fn outage(state: &Mutex<bool>, reachable: bool, reason: &str) {
+    let mut outage = state.lock().unwrap();
+    match (reachable, *outage) {
+        (false, false) => tracing::warn!(target: "budget", %reason, "budget owner unavailable"),
+        (true, true) => tracing::info!(target: "budget", "budget owner answered again"),
+        _ => {}
+    }
+    *outage = !reachable;
+}
+
+async fn bounded_verdict(
+    call: impl Future<Output = Result<wire::Verdict, Unanswered>>,
+    question: Question,
+    state: &Mutex<bool>,
+    deadline: Instant,
+) -> BudgetReply {
+    match tokio::time::timeout_at(deadline, call).await {
+        Ok(Ok(answer)) => {
+            outage(state, true, "");
+            BudgetReply::Answer(answer)
+        }
+        Ok(Err(Unanswered::Removed)) => {
+            if question == Question::Dispatch {
+                outage(state, false, "no registered budget/v1 provider");
+            }
+            BudgetReply::Removed
+        }
+        Ok(Err(Unanswered::Unavailable(reason))) => {
+            outage(state, false, &reason);
+            BudgetReply::Unavailable
+        }
+        Err(_) => {
+            outage(state, false, "no budget answer within 300 ms");
+            BudgetReply::Unavailable
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl BudgetOwner for Client {
+    fn metered(&self, provider: &str, method: &str) -> bool {
+        self.basis.resolve_charge_basis(provider, method).0 == ChargeBasis::MeteredApi
+    }
+
+    fn rates(&self, provider: &str, model: &str) -> Option<broca_provider::spec::CostSchedule> {
+        broca_catalog::runtime::catalog()
+            .ok()?
+            .warm_cost_schedule(provider, model)
+    }
+
+    async fn verdict(
+        &self,
+        session: &BindIdentity,
+        scope: Option<&SessionScope>,
+        mut request: VerdictRequest,
+        question: Question,
+        deadline: Instant,
+    ) -> BudgetReply {
+        bounded_verdict(
+            async {
+                let module = self.owner_module().await?;
+                self.attribute(session, scope, &mut request, deadline).await;
+                self.call(&module, wire::VERDICT, request).await
+            },
+            question,
+            &OUTAGE,
+            deadline,
+        )
+        .await
+    }
+
+    fn verdict_timed_out(&self) {
+        outage(&OUTAGE, false, "no budget answer within 300 ms");
+    }
+
+    async fn release(&self, run_id: &str, hold_id: String) -> bool {
+        let result = tokio::time::timeout(BOUND, async {
+            let module = self.owner_module().await?;
+            self.call::<ReleaseReply>(&module, wire::RELEASE, ReleaseRequest::new(hold_id))
+                .await
+        })
+        .await;
+        match result {
+            Ok(Ok(reply)) => {
+                tracing::debug!(target: "budget", %run_id, released = reply.released, "budget release answered");
+                true
+            }
+            Ok(Err(Unanswered::Unavailable(reason))) => {
+                tracing::warn!(target: "budget.release", %run_id, %reason, "budget release failed");
+                false
+            }
+            Ok(Err(Unanswered::Removed)) => {
+                tracing::warn!(target: "budget.release", %run_id, "budget release could not find an owner");
+                false
+            }
+            Err(_) => {
+                tracing::warn!(target: "budget.release", %run_id, "budget release exceeded 300 ms");
+                false
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tracing_subscriber::prelude::*;
+
+    #[test]
+    fn spend_limit_budget_discovery_distinguishes_stopped_from_removed() {
+        let entry = |id, state, provides| {
+            let mut entry = serde_json::to_value(CatalogEntry::new(id, vec![], vec![])).unwrap();
+            entry["state"] = serde_json::json!(state);
+            entry["capabilities"] = serde_json::json!({"provides": [provides]});
+            serde_json::from_value(entry).unwrap()
+        };
+        let other = entry("not-budget", "running", "tool-provider/v1");
+        let stopped = entry("installed", "stopped", wire::CONTRACT);
+        let running = entry("ready", "running", wire::CONTRACT);
+        assert!(matches!(
+            owner_module(std::slice::from_ref(&other)),
+            Err(Unanswered::Removed)
+        ));
+        assert!(matches!(
+            owner_module(&[other, stopped.clone()]),
+            Err(Unanswered::Unavailable(_))
+        ));
+        assert!(matches!(owner_module(&[stopped, running]), Ok("ready")));
+    }
+
+    struct Levels(Arc<Mutex<Vec<tracing::Level>>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Levels {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if event.metadata().target() == "budget" {
+                self.0.lock().unwrap().push(*event.metadata().level());
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn spend_limit_budget_timeout_warns_once_until_the_owner_answers() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(Levels(events.clone()));
+        let _subscriber = tracing::subscriber::set_default(subscriber);
+        let state = Mutex::new(false);
+        let slow = bounded_verdict(
+            std::future::pending(),
+            Question::Dispatch,
+            &state,
+            Instant::now() + BOUND,
+        );
+        tokio::pin!(slow);
+        assert!(futures::poll!(&mut slow).is_pending());
+        tokio::time::advance(Duration::from_millis(299)).await;
+        assert!(futures::poll!(&mut slow).is_pending());
+        assert!(events.lock().unwrap().is_empty());
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(matches!(slow.await, BudgetReply::Unavailable));
+        let reply = bounded_verdict(
+            std::future::ready(Err(Unanswered::Removed)),
+            Question::Dispatch,
+            &state,
+            Instant::now() + BOUND,
+        )
+        .await;
+        assert!(matches!(reply, BudgetReply::Removed));
+        for _ in 0..2 {
+            let reply = bounded_verdict(
+                std::future::ready(Ok(wire::Verdict::allow())),
+                Question::Dispatch,
+                &state,
+                Instant::now() + BOUND,
+            )
+            .await;
+            assert!(matches!(
+                reply,
+                BudgetReply::Answer(wire::Verdict::Allow { .. })
+            ));
+        }
+        bounded_verdict(
+            std::future::ready(Err(unavailable("route refused"))),
+            Question::Dispatch,
+            &state,
+            Instant::now() + BOUND,
+        )
+        .await;
+        assert_eq!(
+            *events.lock().unwrap(),
+            [
+                tracing::Level::WARN,
+                tracing::Level::INFO,
+                tracing::Level::WARN
+            ]
+        );
+    }
+}

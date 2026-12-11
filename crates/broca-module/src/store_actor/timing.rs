@@ -26,7 +26,8 @@ impl Event {
             | Self::Warmed(_)
             | Self::IdleDeadline
             | Self::Collect
-            | Self::AccountLimit(_) => None,
+            | Self::AccountLimit(_)
+            | Self::SpendLimit => None,
         }
     }
 }

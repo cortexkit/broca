@@ -272,7 +272,7 @@ fn spend_limit_pause_record_round_trips() {
 }
 
 #[test]
-fn spend_limit_pause_floor_is_reader_only() {
+fn spend_limit_pause_floor_is_raised_only_on_write() {
     assert_eq!(V6, "record-fields/v6");
     check_floor(V6);
     assert!(!WRITTEN_RECORD_FIELDS_FEATURES.contains(&V6));

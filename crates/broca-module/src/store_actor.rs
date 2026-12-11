@@ -168,6 +168,13 @@ pub struct StoreActor<B: SessionBackend> {
     restart_admitting: bool,
     restart_waiters: Vec<oneshot::Sender<Result<(), String>>>,
     account_limit_timer: Option<account_limit_pause::TimedPause>,
+    spend_limit_timer: Option<spend_limit_pause::Timer>,
+    #[cfg(all(test, feature = "test-clock"))]
+    spend_boundary_fault: std::sync::atomic::AtomicBool,
+    #[cfg(all(test, feature = "test-clock"))]
+    spend_release_config_fault: Arc<std::sync::atomic::AtomicBool>,
+    spend_budget: Option<(RunId, Arc<broca_session_loop::spend_limit::RunBudget>)>,
+    spend_release_scheduled: Option<RunId>,
     /// The session's retention deadline and the older retention seconds its sends are held to.
     /// A closing actor keeps the deadline with its head (see `keep_closing_head`).
     retention_timer: expiry::Timer,
@@ -475,6 +482,7 @@ enum Event {
     /// The session is idle and may hold deletions that have come due.
     Collect,
     AccountLimit(account_limit_pause::TimedPause),
+    SpendLimit,
 }
 
 /// The next record of a warm the active run's keep-warm sent, or never when it keeps none.
@@ -565,6 +573,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             restart_admitting: false,
             restart_waiters: Vec::new(),
             account_limit_timer: None,
+            spend_limit_timer: None,
+            #[cfg(all(test, feature = "test-clock"))]
+            spend_boundary_fault: Default::default(),
+            #[cfg(all(test, feature = "test-clock"))]
+            spend_release_config_fault: Default::default(),
+            spend_budget: None,
+            spend_release_scheduled: None,
             retention_timer: Default::default(),
             sign_in_check: None,
             sign_in_in_flight: None,
@@ -730,6 +745,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
         if self.account_limit_timer.is_some() {
             holds.push("account_limit_pause");
+        }
+        if self.spend_limit_timer.is_some() {
+            holds.push("spend_limit_pause");
         }
         if self
             .fanout
@@ -995,6 +1013,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     noted = Some(holds);
                 }
             }
+            let spend_deadline = self.spend_deadline();
+            let spend_due = spend_deadline.is_some_and(|deadline| deadline <= (self.now_ms)());
             let built = media_built(&mut self.media_build);
             let probe_wake = self
                 .sign_in_open_deadline
@@ -1011,6 +1031,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 })
             });
             let account_deadline = timed_pause.as_ref().map(|pause| pause.resume_not_before_ms);
+            let spend_waiting_for_startup = self.spend_limit_timer.is_some()
+                && self
+                    .registry
+                    .as_ref()
+                    .is_some_and(|registry| !registry.restart_resume_ready());
             let collect_due = self.collect_due;
             // A warm the executor is sending ends whatever else the actor waits on.
             let has_warm = self.warm.is_some();
@@ -1040,6 +1065,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 None => tokio::select! {
                     biased;
                     _ = seal.cancelled() => return Exit::Stop,
+                    _ = async { if !spend_due { expiry::wait(spend_deadline, &clock).await; } } => Event::SpendLimit,
                     _ = clock_changes.changed() => continue,
                     _ = async {
                         match probe_wake {
@@ -1054,6 +1080,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     _ = expiry::wait(account_deadline, &clock) => {
                         Event::AccountLimit(timed_pause.expect("an account-limit timer is armed"))
                     },
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(250)), if spend_waiting_for_startup => continue,
                     // Only once no command is waiting: the session is idle.
                     () = std::future::ready(()), if collect_due => Event::Collect,
                     _ = async {
@@ -1091,6 +1118,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         tracing::warn!(target: "broca.store_actor", %error, "account-limit wake could not be recovered");
                     }
                 }
+                Event::SpendLimit => self.wake_spend_limit().await,
                 Event::Command(None) => return Exit::Closed,
                 Event::Command(Some(command)) => {
                     idle_deadline = idle_after(tokio::time::Instant::now());
@@ -1217,7 +1245,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 | Event::Warmed(_)
                 | Event::IdleDeadline
                 | Event::Collect
-                | Event::AccountLimit(_) => {
+                | Event::AccountLimit(_)
+                | Event::SpendLimit => {
                     unreachable!("no command is read here, and no idle deadline is waited on")
                 }
             }
@@ -2366,6 +2395,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             }
         }
         let job = StoreRunJob {
+            spend_budget: self.budget_for(&run_id),
             req,
             auth,
             control,
@@ -2566,119 +2596,6 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
         if let Some(waiting) = self.media_waiting.take() {
             let _ = waiting.send(self.media.for_run());
-        }
-    }
-
-    /// Recovers the session's unfinished work on opening it, before any command:
-    /// Recovers the session's unfinished work on opening it, before any command:
-    /// - A running run is sealed without calling the model, unless it has a cancel pending. The
-    ///   actor owns the session while a run runs, and a graceful stop ends or pauses it, so a
-    ///   running run left on open was left by a process that ended without doing either. The
-    ///   seal pauses it for the restart when no call of its step was dispatched, and the restart
-    ///   pause then resumes as below; otherwise it ends `Interrupted`
-    ///   (`broca_session_loop::seal`);
-    /// - a running run with a cancel pending resumes so the cancel can end it;
-    /// - a run whose last step ended it naturally, with only its end lost, resumes, which writes
-    ///   just that end;
-    /// - with no unfinished run, the first queued send drains.
-    ///
-    /// A held run parks until a late result resumes its original batch, even with an interrupt
-    /// queued behind it. After dependency routes are ready, a routed sign-in pause gets one probe
-    /// that may ask routing and move on an offer, but never resumes the old account. Other
-    /// sign-in pauses wait for their retry. A queued interrupt ends a paused run now
-    /// (`end_paused`). A restart pause resumes after routes register. An account-limit pause
-    /// rebuilds its timer from its durable evidence.
-    async fn recover(&mut self) {
-        self.bill_owed().await;
-        self.bill_recorded_idle_warms().await;
-        if self.park_held().await {
-            return;
-        }
-        let operations = self.session.operations();
-        let Some(run) = operations.run.as_ref().filter(|run| run.finished.is_none()) else {
-            return self.drain().await;
-        };
-        if run.paused == Some(broca_protocol::PauseReason::Restart) && run.cancel.is_none() {
-            if self.interrupt_waits_on_pause() {
-                return self.end_paused().await;
-            }
-            if let Err(error) = Box::pin(self.resume_restart_pause()).await {
-                tracing::warn!(target: "lifecycle", %error, "restart resume recovery failed");
-            }
-            return;
-        }
-        let mode = match recovery_mode(run) {
-            Some(mode) => mode,
-            None => {
-                if self.interrupt_waits_on_pause() {
-                    return self.end_paused().await;
-                }
-                if run.paused == Some(broca_protocol::PauseReason::AccountLimit) {
-                    self.arm_account_limit().await;
-                    return;
-                }
-                // Reading a spend-limit pause must not send the pending step without a verdict.
-                if run.paused == Some(broca_protocol::PauseReason::SpendLimit) {
-                    return;
-                }
-                if run.paused == Some(broca_protocol::PauseReason::AuthRequired) {
-                    // The boot sweep skips the same unrouted pauses (`recovery::needs_recovery`).
-                    if !crate::store_open::recovery::sign_in_move_routed(run, &self.parts) {
-                        return;
-                    }
-                    self.sign_in_open_owed = true;
-                    self.sign_in_open_deadline.get_or_insert_with(|| {
-                        tokio::time::Instant::now() + std::time::Duration::from_secs(120)
-                    });
-                    self.probe_sign_in_on_open().await;
-                    return;
-                }
-                if !matches!(run.paused, Some(broca_protocol::PauseReason::AuthRequired)) {
-                    tracing::warn!(
-                        target: "broca.store_actor",
-                        session = %self.key.session,
-                        run_id = %run.run_id,
-                        paused = ?run.paused,
-                        "an unfinished run is left as it is: recovering it isn't built for the new storage yet",
-                    );
-                }
-                return;
-            }
-        };
-        match self.recovery_start(run) {
-            Ok(start) => {
-                // A stop acknowledged before the restart is owed at once: a stop asked for now,
-                // or any stop of a paused run, which has no step boundary left to wait for.
-                let stop_now = run.cancel == Some(broca_session_store::record::CancelPoint::Now)
-                    || (run.cancel.is_some() && run.paused.is_some());
-                if stop_now {
-                    let cancel = CancellationToken::new();
-                    cancel.cancel();
-                    self.start_run_under(start, None, None, mode, cancel).await;
-                } else {
-                    self.start_run(start, None, None, mode).await;
-                }
-                // A crash orphan is sealed before any command is taken, so no caller sees it as
-                // running; the seal sends nothing, so it ends at once. One it paused for the
-                // restart continues as any restart pause does.
-                if matches!(mode, StoreRunMode::Seal(_)) {
-                    self.run_current_to_end().await;
-                    let paused = self.session.operations().run.as_ref().is_some_and(|run| {
-                        run.finished.is_none()
-                            && run.paused == Some(broca_protocol::PauseReason::Restart)
-                    });
-                    if paused {
-                        return Box::pin(self.recover()).await;
-                    }
-                }
-            }
-            Err(error) => tracing::error!(
-                target: "broca.store_actor",
-                session = %self.key.session,
-                run_id = %run.run_id,
-                error = %error,
-                "the unfinished run's start could not be read back to recover it",
-            ),
         }
     }
 
@@ -3623,6 +3540,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             ))),
         };
         let completed = result.is_ok();
+        let spend_paused = result
+            .as_ref()
+            .is_ok_and(|finished| finished.paused == Some(broca_protocol::PauseReason::SpendLimit));
+        let malformed_spend_refusal = matches!(&result,
+            Err(StoreRunError::Admission(broca_core::RunError::AccountSelectionRefused(refusal)))
+                if refusal.routing_code == broca_protocol::spend_budget::SPEND_LIMIT_REACHED);
         let restart_error = if active.restart_from_seq.is_some() && self.restart_admitting {
             result.as_ref().err().map(|error| match error {
                 StoreRunError::Admission(error) => error.to_string(),
@@ -3669,6 +3592,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     run.run_id == active.run_id.0
                         && run.finished.is_none()
                         && !(active.preserve_auth_pause && run.paused == Some(broca_protocol::PauseReason::AuthRequired))
+                        && !(self.spend_limit_timer.is_some() && run.paused == Some(broca_protocol::PauseReason::SpendLimit))
                         && (run.paused.is_none()
                             || matches!(error, StoreRunError::Admission(error)
                                 if error.admission_error_class() == broca_protocol::ErrorClass::Permanent))
@@ -3764,7 +3688,16 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 );
             }
         }
-        if let Some(from) = active.restart_from_seq.filter(|_| self.restart_admitting) {
+        if self.restart_admitting && (spend_paused || malformed_spend_refusal) {
+            // Routing may decline even a resume's admission. A new spend pause stays parked;
+            // a malformed refusal leaves the prior pause intact for another admission.
+            self.finish_restart_waiters(if spend_paused {
+                Ok(())
+            } else {
+                Err(restart_error
+                    .unwrap_or_else(|| "routing returned an unusable spend refusal".into()))
+            });
+        } else if let Some(from) = active.restart_from_seq.filter(|_| self.restart_admitting) {
             let result = if self.restart_stopping() {
                 Err("shutdown interrupted restart admission".into())
             } else {
@@ -3803,6 +3736,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         self.finish_sign_in_check(sign_in_outcome).await;
         // The run's end, if it wrote one, is durable now: a run's last batch ends with a
         // barrier, and the run's task has returned.
+        self.release_finished_budget(&active.run_id).await;
         self.bill_owed().await;
         let one_shot_ended = active.one_shot
             && completed
@@ -3826,6 +3760,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             self.drain().await;
         }
         self.arm_account_limit().await;
+        self.arm_spend_limit(false).await;
         self.arm_idle_warm().await;
     }
 
@@ -4476,6 +4411,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .as_ref()
             .filter(|run| run.run_id == run_id.0 && run.finished.is_none())
             .and_then(|run| run.cancel);
+        // A budget recheck owns a job but hasn't lifted the pause or sent the held step. A
+        // step-boundary cancel there must behave like a cancel on the parked run.
+        let spend_paused = self.session.operations().run.as_ref().is_some_and(|run| {
+            run.run_id == run_id.0 && run.paused == Some(broca_protocol::PauseReason::SpendLimit)
+        });
         let already = owed == Some(CancelPoint::Now) || owed == Some(point);
         let Some(active) = self.run.as_mut().filter(|active| &active.run_id == run_id) else {
             return CancelOutcome::NotActive;
@@ -4499,7 +4439,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             Ok(seq) => active.link.note_own(seq, &[record]),
             Err(error) => return CancelOutcome::Error(format!("{error:?}")),
         }
-        if point == CancelPoint::Now {
+        if point == CancelPoint::Now || spend_paused {
             active.cancel.cancel();
         }
         self.close_releases_of_closing_run();
@@ -4881,6 +4821,7 @@ mod retries;
 mod scopes;
 mod service_tier;
 mod shutdown;
+mod spend_limit_pause;
 mod steer;
 mod timing;
 mod warm;

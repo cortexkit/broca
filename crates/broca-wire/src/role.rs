@@ -145,6 +145,9 @@ pub struct HeadResponse {
     pub head: Option<CursorWire>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_run_state: Option<LastRunState>,
+    /// The budget evidence of the latest run while its state is paused for `spend_limit`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_spend_limit: Option<broca_protocol::SpendLimitReached>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<u64>,
     /// The session's prompt-cache clock, present once this broca process has sent a request of
@@ -198,6 +201,7 @@ impl Default for HeadResponse {
             history_version: 0,
             head: None,
             last_run_state: None,
+            last_run_spend_limit: None,
             updated_at: None,
             cache: None,
             title: None,
@@ -945,6 +949,7 @@ mod pinned_reply_bytes {
                 service_tier: None,
                 mode3: false,
                 last_run_rich_ui: None,
+                last_run_spend_limit: None,
                 model: None,
                 usage: None,
                 sender: None,
@@ -984,6 +989,7 @@ mod pinned_reply_bytes {
                 service_tier: None,
                 mode3: false,
                 last_run_rich_ui: None,
+                last_run_spend_limit: None,
                 model: None,
                 usage: None,
                 sender: None,
@@ -1060,6 +1066,7 @@ mod pinned_reply_bytes {
             service_tier: None,
             mode3: false,
             last_run_rich_ui: None,
+            last_run_spend_limit: None,
             model: None,
             usage: None,
             sender: None,
@@ -1742,6 +1749,7 @@ mod pinned_reply_bytes {
                 service_tier: None,
                 mode3: false,
                 last_run_rich_ui: None,
+                last_run_spend_limit: None,
                 model: None,
                 usage: None,
                 sender: None,

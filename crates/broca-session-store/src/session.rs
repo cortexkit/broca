@@ -1046,6 +1046,10 @@ impl<B: SessionBackend> Session<B> {
             self.require_record_feature(broca_records::floor::RECORD_FIELDS_FEATURE_V5)
                 .await?;
         }
+        if records.iter().any(store_features::record_has_spend_limit) {
+            self.require_record_feature(broca_records::floor::RECORD_FIELDS_FEATURE_V6)
+                .await?;
+        }
         let timing = crate::metrics::Phase::Append
             .start()
             .with_session(|| Some(self.addr.0.clone()));

@@ -109,6 +109,18 @@ impl SubcConnection {
         Ok(self.provider_catalog().await?.entries())
     }
 
+    /// An uncached roster read, including installed modules which are not running. A caller
+    /// deciding whether an owner was removed must distinguish stopped from absent.
+    pub async fn catalog_roster(&self) -> ConnResult<Vec<CatalogEntry>> {
+        let deadline = tokio::time::Instant::now() + super::RESPONSE_TIMEOUT;
+        self.read_during_upgrade(deadline, "catalog.list", || async {
+            self.read_catalog_entries()
+                .await
+                .map(|(_, _, entries)| entries)
+        })
+        .await
+    }
+
     pub(crate) async fn provider_catalog(&self) -> ConnResult<Arc<ProviderCatalog>> {
         // A model can finish its step while the tool consumer is still authenticating its
         // replacement socket.
@@ -238,6 +250,17 @@ impl SubcConnection {
 
     /// Read `catalog.list` now, with the socket that answered and the reply's generation.
     async fn read_catalog(&self) -> ConnResult<(ConnToken, u64, ProviderCatalog)> {
+        let (conn, generation, mut modules) = self.read_catalog_entries().await?;
+        // Stopped modules must not replace the last route declarations learned while running.
+        modules.retain(CatalogEntry::is_running);
+        Ok((
+            conn,
+            generation,
+            ProviderCatalog::observe(modules, Arc::clone(&self.shared.route_declarations)),
+        ))
+    }
+
+    async fn read_catalog_entries(&self) -> ConnResult<(ConnToken, u64, Vec<CatalogEntry>)> {
         let body = serde_json::to_vec(&ClientControlRequest::CatalogList { module_id: None })
             .map_err(|e| ConnError::Transport(e.to_string()))?;
         let corr = self.next_corr();
@@ -256,18 +279,9 @@ impl SubcConnection {
         match serde_json::from_slice::<ClientControlResponse>(&frame.body) {
             Ok(ClientControlResponse::CatalogList {
                 generation,
-                mut modules,
+                modules,
                 ..
-            }) => {
-                // Installed modules can remain listed after stopping. Their metadata must not
-                // replace the last route declarations learned while they were running.
-                modules.retain(CatalogEntry::is_running);
-                Ok((
-                    runtime.conn,
-                    generation,
-                    ProviderCatalog::observe(modules, Arc::clone(&self.shared.route_declarations)),
-                ))
-            }
+            }) => Ok((runtime.conn, generation, modules)),
             Ok(other) => Err(ConnError::Protocol(format!(
                 "unexpected catalog.list reply: {other:?}"
             ))),

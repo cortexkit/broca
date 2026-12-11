@@ -1,0 +1,602 @@
+//! Model-step reservations are held in memory across executor jobs, never in the log.
+
+use std::future::Future;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::time::Instant;
+
+use broca_protocol::spend_budget::{Kind, SpendLimitReached, Verdict, VerdictRequest, MAX_NANOS};
+use broca_protocol::{BindIdentity, ModelHandle, SessionScope, Usage};
+use broca_provider::spec::CostSchedule;
+use broca_records::record::AuthSelection;
+use broca_session_store::record::{SpendLimitPause, SpendLimitQuestion};
+
+const CHECK_BOUND: Duration = Duration::from_millis(300);
+const RELEASE_WINDOW: Duration = Duration::from_secs(120);
+
+pub enum BudgetReply {
+    Answer(Verdict),
+    /// A successful catalog read found no provider at all, even stopped.
+    Removed,
+    Unavailable,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Question {
+    Dispatch,
+    Paused,
+    Release,
+}
+
+#[async_trait::async_trait]
+pub trait BudgetOwner: Send + Sync {
+    fn metered(&self, provider: &str, method: &str) -> bool;
+    fn rates(&self, catalog_provider: &str, model: &str) -> Option<CostSchedule>;
+    async fn verdict(
+        &self,
+        session: &BindIdentity,
+        scope: Option<&SessionScope>,
+        request: VerdictRequest,
+        question: Question,
+        deadline: Instant,
+    ) -> BudgetReply;
+    fn verdict_timed_out(&self) {}
+    /// True for any acknowledged release, including a hold already gone on the owner.
+    async fn release(&self, run_id: &str, hold_id: String) -> bool;
+}
+
+#[derive(Default)]
+struct State {
+    hold_id: Option<String>,
+    checked_step: Option<u64>,
+    // Keep the original estimate as well as the request id when asking the same question.
+    held_request: Option<(u64, VerdictRequest)>,
+    latest: Option<SpendLimitReached>,
+    // Keep the hold for cleanup, but re-open by run id before authorizing a new step.
+    reopen: bool,
+    last_checked: Option<HoldLookup>,
+}
+
+pub struct RunBudget {
+    owner: Arc<dyn BudgetOwner>,
+    session: BindIdentity,
+    state: Mutex<State>,
+}
+
+/// A metered sign-in the run used, for finding its hold after a restart.
+pub struct ReleaseAccount {
+    pub scope: Option<SessionScope>,
+    pub selection: AuthSelection,
+}
+
+#[derive(Clone)]
+struct HoldLookup {
+    scope: Option<SessionScope>,
+    request: VerdictRequest,
+}
+
+pub enum Recheck {
+    Ready,
+    Waiting,
+}
+
+enum Authorization {
+    Ready,
+    Paused(Box<SpendLimitPause>),
+    Removed,
+    Unavailable,
+}
+
+impl RunBudget {
+    pub fn new(owner: Arc<dyn BudgetOwner>, session: BindIdentity) -> Self {
+        Self {
+            owner,
+            session,
+            state: Mutex::new(State::default()),
+        }
+    }
+
+    pub fn learn_hold(&self, hold_id: String) {
+        let mut state = self.state.lock().unwrap();
+        state.hold_id = Some(hold_id);
+        state.reopen = false;
+    }
+
+    pub fn latest(&self) -> Option<SpendLimitReached> {
+        self.state.lock().unwrap().latest.clone()
+    }
+
+    pub fn set_latest(&self, latest: SpendLimitReached) {
+        self.state.lock().unwrap().latest = Some(latest);
+    }
+
+    pub fn has_hold(&self) -> bool {
+        self.state.lock().unwrap().hold_id.is_some()
+    }
+
+    /// Ask for the run's metered sign-in only when neither its hold nor a checked sign-in is
+    /// still in memory. An error reading the run is retryable; `Ok(None)` means it never used one.
+    pub async fn release<F, Read>(self: &Arc<Self>, run_id: &str, account: F)
+    where
+        F: Fn() -> Read + Send + Sync + 'static,
+        Read: Future<Output = Result<Option<ReleaseAccount>, String>> + Send + 'static,
+    {
+        let deadline = Instant::now() + RELEASE_WINDOW;
+        if self.try_cleanup(run_id, &account, deadline).await {
+            return;
+        }
+        let budget = self.clone();
+        let run_id = run_id.to_owned();
+        // The end is already durable. A crash before release succeeds can lose this in-memory
+        // retry; the owner's expiry then counts the unspent remainder of the hold.
+        tokio::spawn(async move {
+            let mut delay = Duration::from_secs(1);
+            loop {
+                let retry_at = Instant::now() + delay;
+                if retry_at >= deadline {
+                    break;
+                }
+                tokio::time::sleep_until(retry_at).await;
+                if Instant::now() >= deadline
+                    || budget.try_cleanup(&run_id, &account, deadline).await
+                {
+                    break;
+                }
+                delay = (delay * 2).min(Duration::from_secs(30));
+            }
+        });
+    }
+
+    async fn try_cleanup<F, Read>(&self, run_id: &str, account: &F, deadline: Instant) -> bool
+    where
+        F: Fn() -> Read,
+        Read: Future<Output = Result<Option<ReleaseAccount>, String>>,
+    {
+        let (hold, lookup) = {
+            let state = self.state.lock().unwrap();
+            (state.hold_id.clone(), state.last_checked.clone())
+        };
+        let hold_id = if let Some(hold) = hold {
+            hold
+        } else {
+            let lookup = match lookup {
+                Some(lookup) => lookup,
+                None => match tokio::time::timeout_at(
+                    deadline.min(Instant::now() + CHECK_BOUND),
+                    account(),
+                )
+                .await
+                {
+                    Ok(Ok(Some(account))) => {
+                        let lookup = HoldLookup {
+                            scope: account.scope,
+                            request: request(run_id, &account.selection, 0),
+                        };
+                        self.state.lock().unwrap().last_checked = Some(lookup.clone());
+                        lookup
+                    }
+                    Ok(Ok(None)) => return true,
+                    Ok(Err(error)) => {
+                        tracing::warn!(target: "budget.release", %run_id, %error, "could not read the finished run's sign-ins");
+                        return false;
+                    }
+                    Err(_) => {
+                        tracing::warn!(target: "budget.release", %run_id, "reading the finished run's sign-ins exceeded its bound");
+                        return false;
+                    }
+                },
+            };
+            match self
+                .ask(
+                    lookup.scope.as_ref(),
+                    lookup.request,
+                    Question::Release,
+                    deadline.min(Instant::now() + CHECK_BOUND),
+                )
+                .await
+            {
+                BudgetReply::Answer(Verdict::Allow {
+                    hold_id: Some(hold),
+                    ..
+                }) => {
+                    self.learn_hold(hold.clone());
+                    hold
+                }
+                BudgetReply::Answer(Verdict::Allow { .. }) => return true,
+                BudgetReply::Answer(_) => {
+                    tracing::warn!(target: "budget.release", %run_id, "budget owner refused or carded a zero-estimate hold lookup during release");
+                    return false;
+                }
+                BudgetReply::Removed | BudgetReply::Unavailable => return false,
+            }
+        };
+        self.try_release(run_id, &hold_id, deadline).await
+    }
+
+    async fn try_release(&self, run_id: &str, hold_id: &str, deadline: Instant) -> bool {
+        let attempt_bound = deadline.min(Instant::now() + CHECK_BOUND);
+        match tokio::time::timeout_at(
+            attempt_bound,
+            self.owner.release(run_id, hold_id.to_owned()),
+        )
+        .await
+        {
+            Ok(true) => {}
+            Ok(false) => return false,
+            Err(_) => {
+                tracing::warn!(target: "budget.release", %run_id, "budget release did not answer within its bound");
+                return false;
+            }
+        }
+        let mut state = self.state.lock().unwrap();
+        if state.hold_id.as_deref() == Some(hold_id) {
+            state.hold_id = None;
+        }
+        true
+    }
+
+    pub fn metered(&self, selection: &AuthSelection, provider: &str) -> bool {
+        selection
+            .auth_method
+            .as_ref()
+            .is_some_and(|method| self.owner.metered(provider, method))
+    }
+
+    pub(crate) fn needs_check(&self, selection: &AuthSelection, provider: &str, step: u64) -> bool {
+        self.state.lock().unwrap().checked_step != Some(step) && self.metered(selection, provider)
+    }
+
+    pub(crate) fn rates(&self, model: &ModelHandle, served_provider: Option<&str>) -> CostSchedule {
+        self.owner
+            .rates(
+                served_provider.unwrap_or(model.provider_module_id.as_str()),
+                model.model_id.as_str(),
+            )
+            .unwrap_or_default()
+    }
+
+    fn checked(&self, step: u64) {
+        let mut state = self.state.lock().unwrap();
+        state.checked_step = Some(step);
+        state.held_request = None;
+        state.latest = None;
+    }
+
+    pub(crate) fn held_request(&self, step: u64) -> Option<VerdictRequest> {
+        self.state
+            .lock()
+            .unwrap()
+            .held_request
+            .as_ref()
+            .filter(|(held_step, _)| *held_step == step)
+            .map(|(_, request)| request.clone())
+    }
+
+    async fn ask(
+        &self,
+        scope: Option<&SessionScope>,
+        request: VerdictRequest,
+        question: Question,
+        deadline: Instant,
+    ) -> BudgetReply {
+        if Instant::now() >= deadline {
+            self.owner.verdict_timed_out();
+            return BudgetReply::Unavailable;
+        }
+        match tokio::time::timeout_at(
+            deadline,
+            self.owner
+                .verdict(&self.session, scope, request, question, deadline),
+        )
+        .await
+        {
+            Ok(reply) => reply,
+            Err(_) => {
+                self.owner.verdict_timed_out();
+                BudgetReply::Unavailable
+            }
+        }
+    }
+
+    pub(crate) async fn check(
+        &self,
+        scope: Option<&SessionScope>,
+        run_id: &str,
+        selection: &AuthSelection,
+        step: u64,
+        estimate: u64,
+    ) -> Option<Box<SpendLimitPause>> {
+        let request = request(run_id, selection, estimate);
+        self.remember_lookup(run_id, scope, &request);
+        match self
+            .authorize(scope, run_id, step, request, Question::Dispatch)
+            .await
+        {
+            Authorization::Paused(pause) => Some(pause),
+            _ => {
+                // If a run crashes after a refusal or card but before its pause is durable,
+                // replay asks again. An owner outage at replay still allows that dispatch.
+                self.checked(step);
+                None
+            }
+        }
+    }
+
+    fn remember_lookup(
+        &self,
+        run_id: &str,
+        scope: Option<&SessionScope>,
+        request: &VerdictRequest,
+    ) {
+        let mut open = request.clone();
+        open.request_id = run_id.to_owned();
+        open.hold_id = None;
+        open.est_cost_nanos = 0;
+        self.state.lock().unwrap().last_checked = Some(HoldLookup {
+            scope: scope.cloned(),
+            request: open,
+        });
+    }
+
+    async fn authorize(
+        &self,
+        scope: Option<&SessionScope>,
+        run_id: &str,
+        step: u64,
+        mut request: VerdictRequest,
+        question: Question,
+    ) -> Authorization {
+        let deadline = Instant::now() + CHECK_BOUND;
+        let remembered = {
+            let state = self.state.lock().unwrap();
+            if state.reopen {
+                None
+            } else {
+                state.hold_id.clone()
+            }
+        };
+        let hold_id = match remembered {
+            Some(hold) => hold,
+            None => {
+                let mut open = request.clone();
+                open.request_id = run_id.to_owned();
+                open.hold_id = None;
+                open.est_cost_nanos = 0;
+                match self.ask(scope, open, question, deadline).await {
+                    BudgetReply::Answer(Verdict::Allow {
+                        hold_id: Some(hold),
+                        ..
+                    }) => {
+                        self.learn_hold(hold.clone());
+                        hold
+                    }
+                    BudgetReply::Answer(Verdict::Allow { .. }) => return Authorization::Ready,
+                    BudgetReply::Answer(verdict) => {
+                        tracing::warn!(target: "budget", %run_id, "budget owner refused or carded a zero-estimate hold lookup");
+                        request.request_id = run_id.to_owned();
+                        return self.park(step, request, verdict);
+                    }
+                    other => return self.unanswered(other),
+                }
+            }
+        };
+        request.request_id = format!("{run_id}:step-{step}");
+        request.hold_id = Some(hold_id);
+        match self.ask(scope, request.clone(), question, deadline).await {
+            BudgetReply::Answer(Verdict::Allow { hold_id, .. }) => {
+                if let Some(hold) = hold_id {
+                    self.learn_hold(hold);
+                } else {
+                    self.state.lock().unwrap().reopen = true;
+                }
+                Authorization::Ready
+            }
+            BudgetReply::Answer(verdict) => self.park(step, request, verdict),
+            other => self.unanswered(other),
+        }
+    }
+
+    fn unanswered(&self, reply: BudgetReply) -> Authorization {
+        // A missing extension reply does not invalidate its known hold. If there is a hold,
+        // the next step can use its whole deadline for the extension, not a second lookup.
+        if matches!(reply, BudgetReply::Removed) {
+            Authorization::Removed
+        } else {
+            Authorization::Unavailable
+        }
+    }
+
+    fn park(&self, step: u64, request: VerdictRequest, verdict: Verdict) -> Authorization {
+        let Some(detail) = detail(verdict) else {
+            return Authorization::Unavailable;
+        };
+        let request_id = request.request_id.clone();
+        let mut state = self.state.lock().unwrap();
+        state.held_request = Some((step, request));
+        state.latest = Some(detail.clone());
+        Authorization::Paused(Box::new(SpendLimitPause {
+            detail,
+            request_id,
+            question: SpendLimitQuestion::BudgetOwner,
+        }))
+    }
+
+    pub(crate) async fn recheck(
+        &self,
+        scope: Option<&SessionScope>,
+        run_id: &str,
+        step: u64,
+        request: VerdictRequest,
+    ) -> Recheck {
+        self.remember_lookup(run_id, scope, &request);
+        match self
+            .authorize(scope, run_id, step, request, Question::Paused)
+            .await
+        {
+            Authorization::Ready => {
+                self.checked(step);
+                Recheck::Ready
+            }
+            Authorization::Removed => self.resume_without_owner(run_id, step),
+            Authorization::Paused(_) | Authorization::Unavailable => Recheck::Waiting,
+        }
+    }
+
+    fn resume_without_owner(&self, run_id: &str, step: u64) -> Recheck {
+        tracing::warn!(target: "budget", %run_id, "budget owner was removed; resuming the spend-limited run");
+        self.checked(step);
+        Recheck::Ready
+    }
+
+    pub(crate) fn continuation_ready(&self, step: u64) {
+        // The step was already authorized before the quota wall, and routing just granted
+        // the account move. Continuing the same step does not extend its hold again.
+        self.checked(step);
+    }
+}
+
+pub(crate) fn request(id: &str, selection: &AuthSelection, estimate: u64) -> VerdictRequest {
+    VerdictRequest::new(id, Kind::Model, estimate).with_credential_id(
+        selection
+            .resolved_credential_id
+            .as_ref()
+            .unwrap_or(&selection.credential_id),
+    )
+}
+
+fn detail(verdict: Verdict) -> Option<SpendLimitReached> {
+    match verdict {
+        Verdict::Refuse { limit } => Some(SpendLimitReached::new(limit)),
+        Verdict::Pending { limit, card_id } => {
+            Some(SpendLimitReached::new(limit).with_card_id(card_id))
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn estimate(rates: &CostSchedule, usage: Usage) -> u64 {
+    let input = usage.input_tokens.unwrap_or(0);
+    let reads = usage.cached_input_tokens.unwrap_or(0);
+    let writes = usage.cache_write_tokens.unwrap_or(0);
+    let tier = rates
+        .tiers
+        .iter()
+        .rev()
+        .find(|tier| input.saturating_add(reads).saturating_add(writes) >= tier.min_context);
+    let output = usage.output_tokens.unwrap_or(0);
+    let reasoning = if rates.reasoning.is_some() {
+        usage.reasoning_tokens.unwrap_or(0).min(output)
+    } else {
+        0
+    };
+    let cost = [
+        (input, tier.map_or(rates.input, |tier| tier.input)),
+        (reads, tier.map_or(rates.cache_read, |tier| tier.cache_read)),
+        (
+            writes,
+            tier.map_or(rates.cache_write, |tier| tier.cache_write),
+        ),
+        (
+            output - reasoning,
+            tier.map_or(rates.output, |tier| tier.output),
+        ),
+        (reasoning, rates.reasoning),
+    ]
+    .into_iter()
+    .map(|(tokens, rate)| {
+        tokens as f64
+            * rate
+                .filter(|rate| rate.is_finite() && *rate >= 0.0)
+                .unwrap_or(0.0)
+            * 1_000.0
+    })
+    .sum::<f64>();
+    // The catalog prices a million tokens in dollars; the wire carries integer nanodollars.
+    (cost.ceil() as u64).min(MAX_NANOS)
+}
+
+#[cfg(test)]
+#[path = "spend_limit_audit_tests.rs"]
+mod audit;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Owner {
+        requests: Mutex<Vec<VerdictRequest>>,
+        reservations: Mutex<std::collections::BTreeMap<String, u64>>,
+    }
+
+    #[async_trait::async_trait]
+    impl BudgetOwner for Owner {
+        fn metered(&self, _: &str, _: &str) -> bool {
+            true
+        }
+        fn rates(&self, _: &str, _: &str) -> Option<CostSchedule> {
+            None
+        }
+        async fn verdict(
+            &self,
+            _: &BindIdentity,
+            _: Option<&SessionScope>,
+            request: VerdictRequest,
+            _: Question,
+            _: Instant,
+        ) -> BudgetReply {
+            self.reservations
+                .lock()
+                .unwrap()
+                .entry(request.request_id.clone())
+                .or_insert(request.est_cost_nanos);
+            self.requests.lock().unwrap().push(request);
+            BudgetReply::Answer(Verdict::allow_with_hold("run-hold", 60_000))
+        }
+        async fn release(&self, _: &str, _: String) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn spend_limit_step_extension_id_survives_loss_of_the_checked_step() {
+        let selection = serde_json::from_value(
+            serde_json::json!({"credential_id": "example-key", "auth_method": "apikey"}),
+        )
+        .unwrap();
+        let owner = Arc::new(Owner::default());
+        let session = BindIdentity::new("/example", "budget", "session");
+        let run = RunBudget::new(owner.clone(), session.clone());
+        let run_id = "example-run";
+        assert!(run.check(None, run_id, &selection, 1, 21).await.is_none());
+        assert!(run.check(None, run_id, &selection, 2, 34).await.is_none());
+        // The check answered, but the sending process loses all its memory before dispatch.
+        drop(run);
+        let resumed = RunBudget::new(owner.clone(), session);
+        assert!(resumed
+            .check(None, run_id, &selection, 2, 34)
+            .await
+            .is_none());
+        let requests = owner.requests.lock().unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .map(|request| request.request_id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                run_id,
+                "example-run:step-1",
+                "example-run:step-2",
+                run_id,
+                "example-run:step-2"
+            ]
+        );
+        assert_eq!(requests[0].est_cost_nanos, 0);
+        assert_eq!(requests[3].est_cost_nanos, 0);
+        assert_eq!(requests[2], requests[4]);
+        assert_eq!(requests[4].hold_id.as_deref(), Some("run-hold"));
+        assert_eq!(owner.reservations.lock().unwrap().values().sum::<u64>(), 55);
+        assert!(!resumed.needs_check(&selection, "example", 2));
+        assert!(resumed.needs_check(&selection, "example", 3));
+    }
+}

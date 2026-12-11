@@ -481,13 +481,14 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> su
         let latest = operations.run.as_ref();
         let warms = match mode {
             StoreRunMode::Fresh => fresh.is_some_and(KeepWarm::warms),
-            StoreRunMode::Resume | StoreRunMode::RecheckSignIn | StoreRunMode::ProbeSignIn => {
-                latest
-                    .and_then(|run| run.start.as_ref())
-                    .and_then(|start| start.keep_warm.clone())
-                    .and_then(|keep_warm| serde_json::from_value::<KeepWarm>(keep_warm).ok())
-                    .is_some_and(|keep_warm| keep_warm.warms())
-            }
+            StoreRunMode::Resume
+            | StoreRunMode::RecheckSignIn
+            | StoreRunMode::ProbeSignIn
+            | StoreRunMode::RecheckSpendLimit => latest
+                .and_then(|run| run.start.as_ref())
+                .and_then(|start| start.keep_warm.clone())
+                .and_then(|keep_warm| serde_json::from_value::<KeepWarm>(keep_warm).ok())
+                .is_some_and(|keep_warm| keep_warm.warms()),
             StoreRunMode::Seal(_) => false,
         };
         let registry = self.registry.clone().filter(|_| warms)?;
@@ -509,7 +510,10 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> su
         });
         let recorded = if matches!(
             mode,
-            StoreRunMode::Resume | StoreRunMode::RecheckSignIn | StoreRunMode::ProbeSignIn
+            StoreRunMode::Resume
+                | StoreRunMode::RecheckSignIn
+                | StoreRunMode::ProbeSignIn
+                | StoreRunMode::RecheckSpendLimit
         ) {
             Some(self.recorded_warm_request().await.and_then(|request| {
                 super::recorded_warm::media(media).map(|renderer| (request, renderer))

@@ -1,10 +1,16 @@
 //! Reader prerequisites belong to publications, not to content-addressed blobs.
 
 use super::*;
-use broca_records::floor::{RECORD_FIELDS_FEATURE_V5, TOOL_ROUTES_FEATURE};
+use broca_records::floor::{
+    RECORD_FIELDS_FEATURE_V5, RECORD_FIELDS_FEATURE_V6, TOOL_ROUTES_FEATURE,
+};
 
 pub(super) fn record_has_mid_run_apply(record: &Record) -> bool {
     matches!(record, Record::RefreshApplied(applied) if applied.at_step.is_some())
+}
+
+pub(super) fn record_has_spend_limit(record: &Record) -> bool {
+    matches!(record, Record::Pause(pause) if pause.spend_limit.is_some())
 }
 
 pub(super) fn record_has_routes(record: &Record) -> bool {
@@ -108,13 +114,10 @@ impl<B: SessionBackend> Session<B> {
             self.backend.require_features(&[TOOL_ROUTES_FEATURE])?;
             mark_required(&mut self.head, TOOL_ROUTES_FEATURE);
         }
-        if self
-            .head
-            .features
-            .iter()
-            .any(|feature| feature == RECORD_FIELDS_FEATURE_V5)
-        {
-            self.backend.require_features(&[RECORD_FIELDS_FEATURE_V5])?;
+        for required in [RECORD_FIELDS_FEATURE_V5, RECORD_FIELDS_FEATURE_V6] {
+            if self.head.features.iter().any(|feature| feature == required) {
+                self.backend.require_features(&[required])?;
+            }
         }
         Ok(())
     }

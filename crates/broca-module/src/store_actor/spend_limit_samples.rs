@@ -152,6 +152,8 @@ async fn spend_limit_pause_projects_the_contract_and_serves_reader_samples() {
         let bus = Arc::new(Bus::default());
         crate::store_run_events::observe(&mut writer, &bind(), bus.clone());
         writer.append(prefix, true).await.unwrap();
+        let floor = broca_records::floor::RECORD_FIELDS_FEATURE_V6;
+        assert!(!writer.head().features.iter().any(|name| name == floor));
         let mut answer = detail.clone();
         answer.card_id = card_id.clone();
         let pause_seq = writer
@@ -172,9 +174,11 @@ async fn spend_limit_pause_projects_the_contract_and_serves_reader_samples() {
             )
             .await
             .unwrap();
+        assert!(writer.head().features.iter().any(|name| name == floor));
         let view = Session::view(&backend, address.clone(), &triple(), &deployment())
             .await
             .unwrap();
+        assert!(view.head().features.iter().any(|name| name == floor));
         let paused = served(&view, &parts, &bus).await;
         let mut expected = vectors.clone();
         if card_id.is_none() {
@@ -244,8 +248,11 @@ fn sample(name: &str, value: &Served) {
     let Some(dir) = std::env::var_os("BROCA_SPEND_LIMIT_SAMPLE_DIR") else {
         return;
     };
-    let dir = std::path::PathBuf::from(dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    write_sample(&std::path::PathBuf::from(dir), name, value);
+}
+
+fn write_sample(dir: &std::path::Path, name: &str, value: &Served) {
+    std::fs::create_dir_all(dir).unwrap();
     for (surface, body) in [
         ("run_status", value.status.clone()),
         ("run_result", value.result.clone()),
@@ -257,3 +264,7 @@ fn sample(name: &str, value: &Served) {
         std::fs::write(dir.join(format!("{name}.{surface}.json")), bytes).unwrap();
     }
 }
+
+#[cfg(feature = "test-clock")]
+#[path = "spend_limit_writer_tests.rs"]
+mod writer;

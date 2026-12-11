@@ -96,6 +96,7 @@ pub(crate) fn recovery_owed(
         Resolution::Paused(PauseReason::AuthRequired) => "run_paused_sign_in",
         Resolution::Paused(PauseReason::Restart) => "run_paused_restart",
         Resolution::Paused(PauseReason::AccountLimit) => "run_paused_account_limit",
+        Resolution::Paused(PauseReason::SpendLimit) => "run_paused_spend_limit",
         Resolution::Paused(_) => "run_paused_other",
         Resolution::Resume => "run_resume",
     })

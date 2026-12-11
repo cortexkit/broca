@@ -2242,6 +2242,8 @@ impl Operations {
                 }
             }
             Record::StepStart(start) => {
+                let replaying_spend =
+                    run.paused == Some(PauseReason::SpendLimit) && run.provider_call_started;
                 run.step_request = None;
                 run.step_attempt = None;
                 run.step_mid = start.mid.clone();
@@ -2250,7 +2252,7 @@ impl Operations {
                 run.provider_call_started = true;
                 // A quota replay restarts the attempt but leaves pending input for the next new
                 // step. Older readers clear that input on every start, even this replay's.
-                if run.account_limit_pause.is_none() {
+                if run.account_limit_pause.is_none() && !replaying_spend {
                     run.pending_steers.clear();
                 }
                 run.account_limit_pause = None;

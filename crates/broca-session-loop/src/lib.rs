@@ -53,6 +53,7 @@ mod repetition;
 pub mod responses_reasoning;
 pub mod run;
 pub mod shared;
+pub mod spend_limit;
 mod transport;
 mod window_shape;
 pub mod writer;

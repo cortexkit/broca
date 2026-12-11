@@ -944,6 +944,8 @@ struct EpisodeJob<'a> {
     /// Whether routing serves continuation (see `resume_asks_routing`).
     routing_serves_continuation: bool,
     probe_sign_in: bool,
+    spend_budget: Option<&'a broca_session_loop::spend_limit::RunBudget>,
+    recheck_spend_admission: bool,
     /// The session's first run since it moved here (see `RunControl::moved_here`).
     moved_here: bool,
 }
@@ -984,6 +986,7 @@ struct EpisodeAdmission {
     account_choice: AccountChoice,
     /// Routing refused the caller's decision; the run pauses on it without a model call.
     routing_decision_error: Option<ProviderError>,
+    spend_at_admission: Option<Box<broca_session_store::record::SpendLimitPause>>,
     resolved: broca_catalog::live::ProviderResolution,
     /// The catalog provider whose rows the run borrowed, when its model's provider is one
     /// the catalog doesn't carry (`RunConfig::served_provider`).
@@ -1152,20 +1155,19 @@ fn resume_asks_routing(
     moved && records_account_change && routing_serves_continuation
 }
 
-/// What a resume that asked routing for its account goes on with. Only an account routing
-/// chose (`AccountChoice::Routed`) is a usable answer. Anything else (no answer in the
-/// budget, routing unreachable, a hold, a refusal, a conflict, every candidate needing a
-/// sign-in, or a static pick when selection is off or one candidate is listed) leaves a moved
-/// run's resume on the account and decision it recorded, as a resume that doesn't ask:
-/// when broca can't tell which account routing holds the run on, it keeps the one it wrote
-/// down. The usual sign-in and account checks then apply to that account. `resume_asks` is
-/// cleared then, so nothing after this follows an account routing didn't give. A choice no
-/// resume asked for passes unchanged.
+/// A moved run can replace its frozen account only with a routed offer. An unusable answer
+/// clears `resume_asks`, so credential resolution and reporting keep the recorded account.
+/// A spending refusal passes through because the recorded account must not bypass the limit.
+/// When the request wasn't a resume, its admission result passes through unchanged.
 fn resumed_choice(
     chosen: Result<AccountChoice, RunError>,
     resume_asks: &mut bool,
     run_id: &broca_protocol::RunId,
 ) -> Result<AccountChoice, RunError> {
+    if matches!(&chosen, Err(RunError::AccountSelectionRefused(refusal)) if refusal.routing_code == SPEND_LIMIT_REACHED)
+    {
+        return chosen;
+    }
     match chosen {
         Ok(routed @ AccountChoice::Routed { .. }) => Ok(routed),
         unusable if *resume_asks => {
@@ -1402,6 +1404,9 @@ struct AccountMoves<'a> {
     adopted: std::sync::Mutex<Option<MovedCredential>>,
     recheck_sign_in: bool,
     probe_only: bool,
+    spend_budget: Option<&'a broca_session_loop::spend_limit::RunBudget>,
+    spend_at_admission: Option<Box<broca_session_store::record::SpendLimitPause>>,
+    recheck_spend_limit: bool,
     sent: Option<Arc<std::sync::Mutex<SentCredentials>>>,
 }
 
@@ -1422,6 +1427,9 @@ impl<'a> AccountMoves<'a> {
             adopted: Default::default(),
             recheck_sign_in: true,
             probe_only: false,
+            spend_budget: None,
+            spend_at_admission: None,
+            recheck_spend_limit: false,
             sent: None,
         }
     }
@@ -1446,7 +1454,7 @@ impl<'a> AccountMoves<'a> {
         let Some(routing) = self.executor.routing.as_ref() else {
             return Err(Answer::Ignored);
         };
-        let Some(request) = broca_module_serve::account_routing::continue_request(wall) else {
+        let Some(mut request) = broca_module_serve::account_routing::continue_request(wall) else {
             tracing::warn!(
                 target: "accounts",
                 run_id = wall.run_id,
@@ -1455,6 +1463,14 @@ impl<'a> AccountMoves<'a> {
             );
             return Err(Answer::Ignored);
         };
+        if self.recheck_spend_limit {
+            // Routing replays an answer for an existing selection id. Each timer tick is a
+            // new question; the routing client's transport retries still use this same id.
+            let Ok(id) = broca_core::attempt_id::mint_attempt_id() else {
+                return Err(Answer::Ignored);
+            };
+            request.selection_id = id.as_str().to_owned();
+        }
         let deadline = *self
             .deadlines
             .lock()
@@ -1757,6 +1773,8 @@ impl broca_session_loop::account_move::AccountContinue<Box<dyn broca_core::provi
                     // the resume rule that would ask routing again doesn't apply.
                     routing_serves_continuation: false,
                     probe_sign_in: false,
+                    spend_budget: None,
+                    recheck_spend_admission: false,
                     moved_here: false,
                 },
                 &history,
@@ -1834,6 +1852,15 @@ impl broca_session_loop::account_move::AccountContinue<Box<dyn broca_core::provi
     }
     fn probe_only(&self) -> bool {
         self.probe_only
+    }
+    fn spend_budget(&self) -> Option<&broca_session_loop::spend_limit::RunBudget> {
+        self.spend_budget
+    }
+    fn spend_at_admission(&self) -> Option<&broca_session_store::record::SpendLimitPause> {
+        self.spend_at_admission.as_deref()
+    }
+    fn recheck_spend_limit(&self) -> bool {
+        self.recheck_spend_limit
     }
 
     async fn missing_login(&self, selection: &broca_core::AuthSelection) -> Option<String> {
@@ -2313,6 +2340,7 @@ struct EpisodeAccountPreference<'a> {
 /// (or a base_url override), dispatches tools through the shared `SubcToolPlane`, and
 /// threads the admission ack so the coordinator admits a run only once it's durable.
 pub struct LiveLoopExecutor {
+    spend_budget: Option<Arc<dyn broca_session_loop::spend_limit::BudgetOwner>>,
     runner_module: String,
     /// broca's state root. It keeps the random seed this installation derives its Claude Code
     /// and ChatGPT device ids from, so subscription requests name the same device every run.
@@ -2397,6 +2425,7 @@ impl LiveLoopExecutor {
     ) -> Self {
         Self {
             runner_module: "broca".into(),
+            spend_budget: None,
             state_root: state_root.into(),
             plane,
             hooks: None,
@@ -2421,6 +2450,14 @@ impl LiveLoopExecutor {
 
     pub fn with_runner_module(mut self, module: String) -> Self {
         self.runner_module = module;
+        self
+    }
+
+    pub(crate) fn with_spend_budget(
+        mut self,
+        client: Arc<dyn broca_session_loop::spend_limit::BudgetOwner>,
+    ) -> Self {
+        self.spend_budget = Some(client);
         self
     }
 
@@ -2599,17 +2636,18 @@ impl LiveLoopExecutor {
         let records_account_change = prior_run
             .as_ref()
             .is_some_and(|prior| prior.records_account_change);
-        let mut resume_asks = resume_asks_routing(
-            moved,
-            records_account_change,
-            job.routing_serves_continuation,
-        );
+        let mut resume_asks = job.recheck_spend_admission
+            || resume_asks_routing(
+                moved,
+                records_account_change,
+                job.routing_serves_continuation,
+            );
         let chosen = match job.continue_offer {
             Some(offer) => Ok(offer.clone()),
             None => {
                 self.choose_account_for_episode(
                     job.req,
-                    fresh_episode || resume_asks,
+                    fresh_episode || resume_asks || job.recheck_spend_admission,
                     EpisodeAccountPreference {
                         pin: (pinned_method, pinned_account),
                         pool: job.auth.as_ref().and_then(|auth| auth.pool.as_deref()),
@@ -2645,8 +2683,36 @@ impl LiveLoopExecutor {
             }
         };
         let chosen = resumed_choice(chosen, &mut resume_asks, &job.req.run_id);
+        let mut spend_at_admission = None;
         let mut account_choice = match chosen {
             Ok(choice) => choice,
+            Err(RunError::AccountSelectionRefused(refusal))
+                if job.spend_budget.is_some() && refusal.routing_code == SPEND_LIMIT_REACHED =>
+            {
+                use broca_session_store::record::{SpendLimitPause, SpendLimitQuestion};
+                let Some(detail) = refusal
+                    .routing_detail
+                    .as_deref()
+                    .and_then(|detail| serde_json::from_value(detail.clone()).ok())
+                else {
+                    let routing = self
+                        .routing
+                        .as_ref()
+                        .and_then(|client| client.config().routing_module.as_deref())
+                        .unwrap_or(cortexkit_role_routing::PROVIDES);
+                    tracing::error!(target: "accounts", routing, session = %job.req.session.session,
+                        "routing refused at a spend limit without valid budget evidence");
+                    return Err(RunError::AccountSelectionRefused(refusal));
+                };
+                spend_at_admission = Some(Box::new(SpendLimitPause {
+                    detail,
+                    request_id: broca_module_serve::account_routing::admission_id(
+                        &job.req.run_id.0,
+                    ),
+                    question: SpendLimitQuestion::RoutingAdmission,
+                }));
+                AccountChoice::NotApplicable
+            }
             Err(RunError::AccountSelectionRefused(refusal))
                 if job.req.route_decision_id.is_some()
                     && refusal.routing_code == "unknown_decision" =>
@@ -2662,6 +2728,18 @@ impl LiveLoopExecutor {
                 return Err(refusal);
             }
         };
+        if let (
+            Some(budget),
+            AccountChoice::Routed {
+                budget_hold: Some(hold),
+                ..
+            },
+        ) = (job.spend_budget, &account_choice)
+        {
+            // Remember the reservation even if the vault or model configuration later refuses
+            // the admission; the actor can still release it when the run job ends.
+            budget.learn_hold(hold.hold_id.clone());
+        }
         if let (
             AccountChoice::Routed {
                 service_tier_chosen: Some(tier),
@@ -2680,10 +2758,13 @@ impl LiveLoopExecutor {
                 .and_then(|prior| prior.config.auth_selection.as_ref())
                 .and_then(|selection| selection.account_decision.clone())
         };
-        let mut resolution = if let Some(error) = &routing_decision_error {
+        let still_waiting_admission = spend_at_admission.is_some()
+            || (job.recheck_spend_admission
+                && !matches!(account_choice, AccountChoice::Routed { .. }));
+        let mut resolution = if routing_decision_error.is_some() || still_waiting_admission {
             AuthResolution {
                 mode: AuthMode::None,
-                pause: Some(error.clone()),
+                pause: routing_decision_error.clone(),
                 selection: None,
                 method: pinned_method,
                 project_id: None,
@@ -3038,51 +3119,63 @@ impl LiveLoopExecutor {
             },
             other => other,
         };
-        // For a ChatGPT auth-at-start pause, this provider exists solely to satisfy the
-        // core's provider type until resume rebuilds real credentials and runs the pre-call
-        // refreeze check. The core durably writes RunStarted and RunPaused without rendering or
-        // calling the pause-only provider. Verifiable non-pause attempts use strict auth;
-        // an unreadable bundle uses an inert identity solely for core's refusal path.
-        let resolved = match if let Some(Err(error)) = &recorded_render_config {
+        // A refused resume keeps its frozen config and cannot build an authenticated provider.
+        let inert =
+            || unverifiable_recorded_resolution(&model_id, resolution.method, family_override);
+        let resolved = match if still_waiting_admission && !fresh_episode {
+            Ok(inert())
+        } else if let Some(Err(error)) = &recorded_render_config {
             tracing::warn!(%error, "recorded render config is unverifiable");
-            Ok(unverifiable_recorded_resolution(
-                &model_id,
-                resolution.method,
-                family_override,
-            ))
+            Ok(inert())
         } else {
-            resolve_provider_for_episode(
-                &model_id,
-                self.provider_base_url.as_deref(),
-                // Renderers use u32 caps; saturation preserves the caller's u64 in the
-                // admitted identity while never raising the effective request bound.
-                job.req
-                    .generation
-                    .max_output_tokens
-                    .map(|limit| limit.min(u64::from(u32::MAX)) as u32),
-                &resolution,
-                &resolve_options,
-                self.provider_client.clone(),
-                broca_catalog::live::EpisodeRenderConfig {
-                    recorded_config: recorded_render_config
-                        .as_ref()
-                        .and_then(|config| config.as_ref().ok()),
-                    opencode_go_session_id: opencode_go_session_id.as_deref(),
-                    codeassist_identity: codeassist_identity.as_ref(),
-                    chatgpt_wire: chatgpt_wire.as_ref(),
-                    // A gateway key goes to its gateway's own address, which the run freezes
-                    // like any other endpoint, so a resume keeps it.
-                    base_url: if fresh_episode {
-                        match &resolution.mode {
-                            AuthMode::Gateway { endpoint, .. } => Some(endpoint.base_url.as_str()),
-                            _ => self.provider_overrides.base_url(catalog_provider),
-                        }
-                    } else {
-                        None
-                    },
-                    ..Default::default()
+            // Renderers use u32 caps; saturation never raises the effective request bound.
+            let max_output = job
+                .req
+                .generation
+                .max_output_tokens
+                .map(|limit| limit.min(u64::from(u32::MAX)) as u32);
+            let render = broca_catalog::live::EpisodeRenderConfig {
+                recorded_config: recorded_render_config
+                    .as_ref()
+                    .and_then(|config| config.as_ref().ok()),
+                opencode_go_session_id: opencode_go_session_id.as_deref(),
+                codeassist_identity: codeassist_identity.as_ref(),
+                chatgpt_wire: chatgpt_wire.as_ref(),
+                // A gateway key goes to its gateway's own address, which the run freezes so a
+                // resume keeps it.
+                base_url: if fresh_episode {
+                    match &resolution.mode {
+                        AuthMode::Gateway { endpoint, .. } => Some(endpoint.base_url.as_str()),
+                        _ => self.provider_overrides.base_url(catalog_provider),
+                    }
+                } else {
+                    None
                 },
-            )
+                ..Default::default()
+            };
+            if still_waiting_admission
+                && family_override == Some(WireFamilyId::OpenAiResponsesChatgpt)
+            {
+                // No token may be read or sent while routing still refuses admission. As for an
+                // auth pause, keep a provider that cannot send until admission has succeeded.
+                broca_catalog::live::resolve_chatgpt_pause_episode_with_client(
+                    &model_id,
+                    max_output,
+                    &resolve_options,
+                    self.provider_client.clone(),
+                    render,
+                )
+            } else {
+                resolve_provider_for_episode(
+                    &model_id,
+                    self.provider_base_url.as_deref(),
+                    max_output,
+                    &resolution,
+                    &resolve_options,
+                    self.provider_client.clone(),
+                    render,
+                )
+            }
         } {
             Ok(r) => r,
             Err(e) => {
@@ -3125,6 +3218,7 @@ impl LiveLoopExecutor {
         // rather than letting its first request fail to render. A run paused for sign-in has
         // no token yet and is checked when it resumes.
         if fresh_episode
+            && !still_waiting_admission
             && resolution.pause.is_none()
             && resolved.family_id == WireFamilyId::GoogleCodeAssist
             && resolution.project_id.is_none()
@@ -3136,6 +3230,7 @@ impl LiveLoopExecutor {
         }
 
         Ok(EpisodeAdmission {
+            spend_at_admission,
             fresh_episode,
             episode_context_management,
             resolution,
@@ -3332,6 +3427,7 @@ impl LiveLoopExecutor {
         writer: &mut broca_session_loop::shared::ActorWriter,
         parts: &mut dyn broca_session_loop::parts::Parts,
         mode: broca_module::executor::StoreRunMode,
+        spend_budget: Option<Arc<broca_session_loop::spend_limit::RunBudget>>,
         media: Option<broca_module::store_media::StoreRunMediaWait>,
         mut queued_service_tier: Option<String>,
         keep_warm: Option<
@@ -3352,7 +3448,10 @@ impl LiveLoopExecutor {
         let compaction_plane = control.compaction_plane.clone();
         let cancelled_resume = matches!(
             mode,
-            StoreRunMode::Resume | StoreRunMode::RecheckSignIn | StoreRunMode::ProbeSignIn
+            StoreRunMode::Resume
+                | StoreRunMode::RecheckSignIn
+                | StoreRunMode::ProbeSignIn
+                | StoreRunMode::RecheckSpendLimit
         ) && control
             .cancel
             .as_ref()
@@ -3468,6 +3567,27 @@ impl LiveLoopExecutor {
             && self
                 .compaction_declares_media_limits(control.manifest.as_deref())
                 .await;
+        let recheck_spend_admission = if mode == StoreRunMode::RecheckSpendLimit {
+            use broca_session_store::record::{Record, SpendLimitQuestion};
+            let records = writer
+                .open_log_records()
+                .await
+                .map_err(|error| StoreRunError::Loop(error.into()))?;
+            records
+                .iter()
+                .rev()
+                .find_map(|(_, record)| match record {
+                    Record::Pause(pause) if pause.run_id == req.run_id.0 => {
+                        Some(pause.spend_limit.as_ref().is_some_and(|pause| {
+                            pause.question == SpendLimitQuestion::RoutingAdmission
+                        }))
+                    }
+                    _ => None,
+                })
+                .unwrap_or(false)
+        } else {
+            false
+        };
         let admitted = self
             .admit_episode(
                 EpisodeJob {
@@ -3482,6 +3602,8 @@ impl LiveLoopExecutor {
                     continue_offer: None,
                     routing_serves_continuation,
                     probe_sign_in: mode == StoreRunMode::ProbeSignIn,
+                    spend_budget: spend_budget.as_deref(),
+                    recheck_spend_admission,
                     moved_here: control.moved_here,
                 },
                 &history,
@@ -3494,6 +3616,7 @@ impl LiveLoopExecutor {
             resolution,
             account_choice,
             routing_decision_error,
+            spend_at_admission,
             resolved,
             served_provider,
         } = admitted;
@@ -3618,6 +3741,9 @@ impl LiveLoopExecutor {
             StoreRunMode::RecheckSignIn | StoreRunMode::ProbeSignIn
         );
         moves.probe_only = mode == StoreRunMode::ProbeSignIn;
+        moves.recheck_spend_limit = mode == StoreRunMode::RecheckSpendLimit;
+        moves.spend_budget = spend_budget.as_deref();
+        moves.spend_at_admission = spend_at_admission;
         moves.sent = Some(sent.clone());
         let mut seams = store_seams(
             &resolved.provider,
@@ -4397,6 +4523,9 @@ include!("fork_executor.rs");
 
 #[async_trait]
 impl RunExecutor for LiveLoopExecutor {
+    fn spend_budget(&self) -> Option<Arc<dyn broca_session_loop::spend_limit::BudgetOwner>> {
+        self.spend_budget.clone()
+    }
     fn joining_temperature(
         &self,
         model: &broca_protocol::request::ModelHandle,
@@ -4796,6 +4925,7 @@ impl RunExecutor for LiveLoopExecutor {
         out: mpsc::Sender<OutputEvent>,
     ) -> broca_module::executor::StoreRunEnd {
         let broca_module::executor::StoreRunJob {
+            spend_budget,
             mut req,
             auth,
             control,
@@ -4814,6 +4944,7 @@ impl RunExecutor for LiveLoopExecutor {
                 &mut writer,
                 parts.as_mut(),
                 mode,
+                spend_budget,
                 media,
                 queued_service_tier,
                 keep_warm,

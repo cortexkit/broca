@@ -22,6 +22,7 @@ fn store_run_parent_future_stays_small() {
             todo!(),
             todo!(),
             todo!(),
+            todo!(),
         )
     });
     eprintln!("run_on_store future: {bytes} bytes");
@@ -79,6 +80,7 @@ async fn serve_store_run_with_control(
     let _ = media_sent.send(index.for_run());
     let (writer, mut link) = broca_session_loop::shared::ActorWriter::new(session, None);
     let job = broca_module::executor::StoreRunJob {
+        spend_budget: None,
         req,
         auth,
         control,

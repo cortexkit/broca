@@ -412,7 +412,8 @@ impl RunExecutor for RenderExecutor {
                 }
                 crate::executor::StoreRunMode::Resume
                 | crate::executor::StoreRunMode::RecheckSignIn
-                | crate::executor::StoreRunMode::ProbeSignIn => {
+                | crate::executor::StoreRunMode::ProbeSignIn
+                | crate::executor::StoreRunMode::RecheckSpendLimit => {
                     broca_session_loop::run::resume(&mut writer, parts.as_ref(), &seams).await
                 }
             }

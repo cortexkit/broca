@@ -765,6 +765,8 @@ async fn admit_chatgpt_resume(
                 continue_offer: None,
                 routing_serves_continuation: true,
                 probe_sign_in: false,
+                spend_budget: Some(&broca_session_loop::spend_limit::RunBudget::new(Arc::new(NoVerdicts), req.session.clone())),
+                recheck_spend_admission: false,
                 moved_here: false,
             },
             &history,
@@ -787,6 +789,43 @@ async fn admit_chatgpt_resume(
         daemon.assert_healthy();
     }
     (admitted, asked)
+}
+
+struct NoVerdicts;
+
+#[async_trait::async_trait]
+impl broca_session_loop::spend_limit::BudgetOwner for NoVerdicts {
+    fn metered(&self, _: &str, _: &str) -> bool { false }
+    fn rates(&self, _: &str, _: &str) -> Option<broca_provider::spec::CostSchedule> { None }
+    async fn verdict(&self, _: &broca_protocol::BindIdentity, _: Option<&broca_protocol::SessionScope>, _: broca_protocol::spend_budget::VerdictRequest,
+        _: broca_session_loop::spend_limit::Question, _: tokio::time::Instant) -> broca_session_loop::spend_limit::BudgetReply {
+        unreachable!("routing, not the runner, checks the admission")
+    }
+    async fn release(&self, _: &str, _: String) -> bool { true }
+}
+
+#[tokio::test]
+async fn spend_limit_audit_moved_resume_does_not_fall_back_to_the_recorded_account() {
+    let (admitted, asked) = admit_chatgpt_resume("moved-spend-refusal", "chatgpt-a", true, true,
+        Err(serde_json::json!({"code":"spend_limit_reached", "message":"limit reached", "detail": {
+            "limit": {"scope":"overall", "period":"day", "limit_nanos":20, "spent_nanos":20,
+                "resets_at_ms": 4_102_444_800_000_u64}, "card_id":"example-card"
+        }})), None, true).await;
+    assert_eq!(asked, 1);
+    let admitted = admitted.unwrap_or_else(|error| panic!("a decodable spend refusal should pause: {error}"));
+    let pause = admitted.spend_at_admission.expect("the moved run remains paused at its spend limit");
+    assert_eq!(pause.request_id, "chatgpt-run");
+    assert_eq!(pause.detail.card_id.as_deref(), Some("example-card"));
+    assert!(admitted.resolution.selection.is_none(), "do not use the recorded account to bypass routing's refusal");
+}
+
+#[tokio::test]
+async fn spend_limit_audit_malformed_moved_resume_refusal_does_not_fall_back() {
+    let (admitted, asked) = admit_chatgpt_resume("moved-malformed-spend-refusal", "chatgpt-a", true, true,
+        Err(serde_json::json!({"code":"spend_limit_reached", "message":"limit reached", "detail": {"card_id": "no-limit-member"}})),
+        None, true).await;
+    assert_eq!(asked, 1);
+    assert!(matches!(admitted, Err(error) if error.contains("spend_limit_reached")), "malformed evidence is a transient refusal, never an account choice");
 }
 
 fn chosen(account: &str, credential: &str) -> serde_json::Value {
@@ -1281,6 +1320,8 @@ async fn a_fresh_run_after_chatgpt_a(label: &str, moved_here: bool) -> serde_jso
                 continue_offer: None,
                 routing_serves_continuation: true,
                 probe_sign_in: false,
+                spend_budget: None,
+                recheck_spend_admission: false,
                 moved_here,
             },
             &history,

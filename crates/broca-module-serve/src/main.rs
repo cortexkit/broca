@@ -527,6 +527,12 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
         executor_impl.with_max_same_account_wait(account_limit_pause.max_same_account_wait);
     let charge_basis_table =
         Arc::new(ChargeBasisTable::from_settings(&settings).map_err(ServeIoError)?);
+    executor_impl = executor_impl.with_spend_budget(Arc::new(spend_budget::Client::new(
+        plan_conn.clone(),
+        broca_protocol::BindIdentity::new(&state_root, "broca", "budget"),
+        scope_describer.clone(),
+        charge_basis_table.clone(),
+    )));
     // Local override rows no longer stop startup; they are named here once and recorded on
     // every fact as charge_basis_overrides. Silent when there are none.
     if let Some(warning) = charge_basis_table.override_warning() {
@@ -1875,6 +1881,7 @@ fn parse_launch_args(args: impl IntoIterator<Item = OsString>) -> Result<LaunchA
 /// from the catalog plus the real `SubcToolPlane`. Kept in a submodule so the binary's
 /// wiring is the only place that builds a live provider.
 mod executor;
+mod spend_budget;
 
 fn create_state_directories(state_root: &std::path::Path) -> Result<(), ServeIoError> {
     broca_owner_only::create_dir_all(state_root)

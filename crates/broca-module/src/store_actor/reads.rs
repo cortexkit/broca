@@ -77,12 +77,19 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             // The actor has the folded head facts already. Missing pieces come from the newest
             // page, the latest run's records, or the cursor's log. Resolve those against this
             // session, rather than making the caller reload and fold another copy of its view.
-            let reply = Box::pin(crate::store_reads::execute_head(
+            let mut reply = Box::pin(crate::store_reads::execute_head(
                 &self.session,
                 &context,
                 Self::head_cursor(&self.session, self.fanout.as_ref(), context.stream_head),
             ))
             .await;
+            if let (crate::store_reads::StoreReadReply::Head(Ok(head)), Some(latest)) =
+                (&mut reply, self.live_spend_limit())
+            {
+                if head.reply.last_run_spend_limit.is_some() {
+                    head.reply.last_run_spend_limit = Some(latest);
+                }
+            }
             return crate::store_reads::StoreReadOutcome::Served(Box::new(reply));
         }
         // Keep the generic read future off the actor stack while the head branch walks its
@@ -96,6 +103,28 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         .await;
         if let crate::store_reads::StoreReadOutcome::Stored { compaction, .. } = &mut outcome {
             *compaction = Some(Arc::clone(&self.compaction_session));
+        }
+        if let (Some(latest), crate::store_reads::StoreReadOutcome::Served(reply)) =
+            (self.live_spend_limit(), &mut outcome)
+        {
+            use crate::store_reads::StoreReadReply;
+            use broca_wire::{RunStatusReply, RunStatusResponse};
+            let status = match reply.as_mut() {
+                StoreReadReply::RunStatus(Ok(status)) => Some(status),
+                StoreReadReply::RunStatusReply(Ok(RunStatusReply::Run { status, .. })) => {
+                    Some(status.as_mut())
+                }
+                StoreReadReply::RunResult(Ok(result)) if result.spend_limit.is_some() => {
+                    result.spend_limit = Some(Box::new(latest.clone()));
+                    None
+                }
+                _ => None,
+            };
+            if let Some(RunStatusResponse::Paused { spend_limit, .. }) = status {
+                if spend_limit.is_some() {
+                    *spend_limit = Some(Box::new(latest));
+                }
+            }
         }
         outcome
     }

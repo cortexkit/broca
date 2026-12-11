@@ -20,6 +20,118 @@ fn restart_pause_expired(paused_at_ms: Option<u64>, now_ms: u64) -> bool {
 }
 
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
+    /// Recovers the session's unfinished work on opening it, before any command:
+    /// - A running run is sealed without calling the model, unless it has a cancel pending. The
+    ///   actor owns the session while a run runs, and a graceful stop ends or pauses it, so a
+    ///   running run left on open was left by a process that ended without doing either. The
+    ///   seal pauses it for the restart when no call of its step was dispatched, and the restart
+    ///   pause then resumes as below; otherwise it ends `Interrupted`
+    ///   (`broca_session_loop::seal`);
+    /// - a running run with a cancel pending resumes so the cancel can end it;
+    /// - a run whose last step ended it naturally, with only its end lost, resumes, which writes
+    ///   just that end;
+    /// - with no unfinished run, the first queued send drains.
+    ///
+    /// A held run parks until a late result resumes its original batch, even with an interrupt
+    /// queued behind it. After dependency routes are ready, a routed sign-in pause gets one probe
+    /// that may ask routing and move on an offer, but never resumes the old account. Other
+    /// sign-in pauses wait for their retry. A queued interrupt ends a paused run now
+    /// (`end_paused`). A restart pause resumes after routes register. An account-limit pause
+    /// or a spend-limit pause rebuilds its timer from its durable evidence.
+    pub(super) async fn recover(&mut self) {
+        self.bill_owed().await;
+        self.bill_recorded_idle_warms().await;
+        if self.park_held().await {
+            return;
+        }
+        let operations = self.session.operations();
+        let Some(run) = operations.run.as_ref().filter(|run| run.finished.is_none()) else {
+            return self.drain().await;
+        };
+        if run.paused == Some(broca_protocol::PauseReason::Restart) && run.cancel.is_none() {
+            if self.interrupt_waits_on_pause() {
+                return self.end_paused().await;
+            }
+            if let Err(error) = Box::pin(self.resume_restart_pause()).await {
+                tracing::warn!(target: "lifecycle", %error, "restart resume recovery failed");
+            }
+            return;
+        }
+        let mode = match recovery_mode(run) {
+            Some(mode) => mode,
+            None => {
+                if self.interrupt_waits_on_pause() {
+                    return self.end_paused().await;
+                }
+                if run.paused == Some(broca_protocol::PauseReason::AccountLimit) {
+                    self.arm_account_limit().await;
+                    return;
+                }
+                if run.paused == Some(broca_protocol::PauseReason::SpendLimit) {
+                    self.arm_spend_limit(true).await;
+                    return;
+                }
+                if run.paused == Some(broca_protocol::PauseReason::AuthRequired) {
+                    // The boot sweep skips the same unrouted pauses (`recovery::needs_recovery`).
+                    if !crate::store_open::recovery::sign_in_move_routed(run, &self.parts) {
+                        return;
+                    }
+                    self.sign_in_open_owed = true;
+                    self.sign_in_open_deadline.get_or_insert_with(|| {
+                        tokio::time::Instant::now() + std::time::Duration::from_secs(120)
+                    });
+                    self.probe_sign_in_on_open().await;
+                    return;
+                }
+                if !matches!(run.paused, Some(broca_protocol::PauseReason::AuthRequired)) {
+                    tracing::warn!(
+                        target: "broca.store_actor",
+                        session = %self.key.session,
+                        run_id = %run.run_id,
+                        paused = ?run.paused,
+                        "an unfinished run is left as it is: recovering it isn't built for the new storage yet",
+                    );
+                }
+                return;
+            }
+        };
+        match self.recovery_start(run) {
+            Ok(start) => {
+                // A stop acknowledged before the restart is owed at once: a stop asked for now,
+                // or any stop of a paused run, which has no step boundary left to wait for.
+                let stop_now = run.cancel == Some(broca_session_store::record::CancelPoint::Now)
+                    || (run.cancel.is_some() && run.paused.is_some());
+                if stop_now {
+                    let cancel = CancellationToken::new();
+                    cancel.cancel();
+                    self.start_run_under(start, None, None, mode, cancel).await;
+                } else {
+                    self.start_run(start, None, None, mode).await;
+                }
+                // A crash orphan is sealed before any command is taken, so no caller sees it as
+                // running; the seal sends nothing, so it ends at once. One it paused for the
+                // restart continues as any restart pause does.
+                if matches!(mode, StoreRunMode::Seal(_)) {
+                    self.run_current_to_end().await;
+                    let paused = self.session.operations().run.as_ref().is_some_and(|run| {
+                        run.finished.is_none()
+                            && run.paused == Some(broca_protocol::PauseReason::Restart)
+                    });
+                    if paused {
+                        return Box::pin(self.recover()).await;
+                    }
+                }
+            }
+            Err(error) => tracing::error!(
+                target: "broca.store_actor",
+                session = %self.key.session,
+                run_id = %run.run_id,
+                error = %error,
+                "the unfinished run's start could not be read back to recover it",
+            ),
+        }
+    }
+
     pub(super) fn restart_resumes_ready(&self) -> bool {
         self.registry
             .as_ref()
@@ -217,6 +329,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         )
         .await
         .map_err(|error| format!("seal refused restart resume: {error:?}"))?;
+        self.release_finished_budget(run_id).await;
         tracing::info!(target: "lifecycle", run_id = %run_id.0,
             session = %broca_core::session_addr(&self.key), outcome = "interrupted", code,
             "restart-paused run not continued; sealed interrupted");

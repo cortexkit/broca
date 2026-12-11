@@ -1,0 +1,747 @@
+use super::super::tests::request;
+use super::super::*;
+use super::*;
+use broca_core::{Clock, OutputEvent, Provider, StubToolPlane};
+use broca_protocol::spend_budget::{Period, Scope, SpendLimit, Verdict, VerdictRequest};
+use broca_protocol::{NormalizedEvent, StepId};
+use broca_session_loop::account_move::{AccountContinue, Answer, Move, Wall};
+use broca_session_loop::spend_limit::{BudgetOwner, BudgetReply, Question, RunBudget};
+use broca_session_store::record::{SpendLimitPause, SpendLimitQuestion};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+#[path = "spend_limit_writer_audit.rs"]
+mod audit;
+
+const START: u64 = 1_900_000_235_000;
+const RESET: u64 = START + 65_000;
+
+fn limit(spent: u64) -> SpendLimit {
+    SpendLimit::new(Scope::Overall, Period::Day, 20, spent, RESET)
+}
+
+#[derive(Default)]
+struct Budget {
+    replies: Mutex<VecDeque<BudgetReply>>,
+    requests: Mutex<Vec<VerdictRequest>>,
+    released: Mutex<Vec<(String, String)>>,
+    release_answered: tokio::sync::Notify,
+    release_lookups: Mutex<VecDeque<BudgetReply>>,
+    hang_release_lookup: std::sync::atomic::AtomicBool,
+    verdict_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    release_failures: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl BudgetOwner for Budget {
+    fn metered(&self, _: &str, method: &str) -> bool {
+        method == "apikey"
+    }
+    fn rates(&self, _: &str, _: &str) -> Option<broca_provider::spec::CostSchedule> {
+        Some(broca_provider::spec::CostSchedule {
+            input: Some(1.0),
+            output: Some(2.0),
+            ..Default::default()
+        })
+    }
+    async fn verdict(
+        &self,
+        _: &BindIdentity,
+        _: Option<&broca_protocol::SessionScope>,
+        request: VerdictRequest,
+        question: Question,
+        _: tokio::time::Instant,
+    ) -> BudgetReply {
+        self.requests.lock().unwrap().push(request);
+        if question == Question::Release {
+            if self.hang_release_lookup.swap(false, Ordering::SeqCst) {
+                return std::future::pending().await;
+            }
+            return self
+                .release_lookups
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| answer(Verdict::allow()));
+        }
+        let gate = self.verdict_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.notified().await;
+        }
+        self.replies
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("scripted verdict")
+    }
+    async fn release(&self, run_id: &str, hold_id: String) -> bool {
+        if self
+            .release_failures
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_err()
+        {
+            self.released.lock().unwrap().push((run_id.into(), hold_id));
+            self.release_answered.notify_one();
+            return true;
+        }
+        false
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Lane {
+    Api,
+    Subscription,
+    Admission,
+    Continuation,
+    Tool,
+}
+
+struct Executor {
+    budget: Arc<Budget>,
+    lane: Lane,
+    requests: Arc<Mutex<Vec<Vec<u8>>>>,
+    rechecks: AtomicUsize,
+    recheck_waited: Mutex<Option<bool>>,
+    walls: Mutex<Vec<(u64, u64, Option<u64>)>>,
+}
+
+struct Model {
+    requests: Arc<Mutex<Vec<Vec<u8>>>>,
+    quota_wall: bool,
+    first_tool: bool,
+}
+
+#[async_trait::async_trait]
+impl Provider for Model {
+    async fn step(
+        &self,
+        step: StepId,
+        opts: &broca_protocol::request::CallOptions,
+    ) -> mpsc::Receiver<NormalizedEvent> {
+        use broca_protocol::provider::{AccountLimitDisposition, ProviderControl};
+        let body = self.render_request(opts);
+        let bytes = body.len();
+        let sha = broca_core::render::request_digest_hex(&body);
+        self.requests.lock().unwrap().push(body);
+        let events = if self.quota_wall {
+            let mut attempt: broca_protocol::ModelAttempt = serde_json::from_value(json!({
+                "attempt": 0, "request_body_len": bytes, "request_body_sha256": sha, "response_body_len": 0,
+                "response_body_sha256": "0".repeat(64), "outcome": "http_error", "ts_ms": START + 3,
+                "served_account_ref": "first-sign-in"
+            })).unwrap();
+            attempt.account_observation.limit = Some(broca_protocol::AttemptAccountLimit {
+                disposition: AccountLimitDisposition::ACCOUNT,
+                observed_at_ms: START + 2,
+                resets_at_ms: Some(RESET),
+                resets_at_source: Some("body".into()),
+                limit_window: Some("seven_day".into()),
+            });
+            vec![
+                NormalizedEvent::Control(ProviderControl::AttemptFinished { attempt }),
+                NormalizedEvent::Control(ProviderControl::Error {
+                    error: serde_json::from_value(json!({
+                        "class": "transient", "message": "quota reached", "status": 429,
+                        "provider_code": "account_limit_exhausted", "limit_window": "seven_day",
+                        "resets_at_ms": RESET, "retry_after_secs": 5.0
+                    }))
+                    .unwrap(),
+                    retries_used: 0,
+                }),
+            ]
+        } else if self.first_tool && step == StepId(1) {
+            super::super::tests::read_step("example-call")
+        } else {
+            text_step("example-answer", "The run continued.")
+        };
+        let (tx, rx) = mpsc::channel(16);
+        for event in events {
+            tx.try_send(event).unwrap();
+        }
+        rx
+    }
+}
+
+fn selection(lane: Lane, account: &str) -> broca_records::record::AuthSelection {
+    serde_json::from_value(json!({
+        "credential_id": format!("credential-{account}"), "account_ref": account,
+        "auth_method": if matches!(lane, Lane::Subscription) { "oauth" } else { "apikey" },
+        "account_decision": {"path":"routed", "admission_id": RUN,
+            "decision_id": format!("decision-{account}"), "conversation_key": "example-conversation"}
+    })).unwrap()
+}
+
+struct Accounts<'a> {
+    executor: &'a Executor,
+    budget: &'a RunBudget,
+    recheck: bool,
+    admission_pause: Option<SpendLimitPause>,
+}
+
+#[async_trait::async_trait]
+impl AccountContinue<Model> for Accounts<'_> {
+    async fn ask(&self, wall: &Wall<'_>) -> Answer<Model> {
+        self.executor.walls.lock().unwrap().push((
+            wall.attempt_seq,
+            wall.observed_at_ms,
+            wall.retry_after_s,
+        ));
+        if self.recheck {
+            Answer::Move(Box::new(Move {
+                selection: selection(self.executor.lane, "next-sign-in"),
+                account: "next-sign-in".into(),
+                valid_until_ms: RESET + 600_000,
+                render: None,
+                provider: Model {
+                    first_tool: false,
+                    requests: self.executor.requests.clone(),
+                    quota_wall: false,
+                },
+            }))
+        } else {
+            Answer::Hold(broca_protocol::error::AccountContinueAnswer {
+                routing_code: "spend_limit_reached".into(),
+                until_ms: Some(RESET),
+                reason: None,
+                spend_limit: Some(Box::new(SpendLimitReached::new(limit(21)))),
+            })
+        }
+    }
+    fn adopted(&self, _: &broca_records::record::AuthSelection) {}
+    fn spend_budget(&self) -> Option<&RunBudget> {
+        Some(self.budget)
+    }
+    fn spend_at_admission(&self) -> Option<&SpendLimitPause> {
+        self.admission_pause.as_ref()
+    }
+    fn recheck_spend_limit(&self) -> bool {
+        self.recheck
+    }
+}
+
+#[async_trait::async_trait]
+impl RunExecutor for Executor {
+    fn spend_budget(&self) -> Option<Arc<dyn BudgetOwner>> {
+        Some(self.budget.clone())
+    }
+
+    async fn execute_on_store(
+        &self,
+        job: StoreRunJob,
+        out: mpsc::Sender<OutputEvent>,
+    ) -> StoreRunEnd {
+        let StoreRunJob {
+            mut req,
+            mut control,
+            mut writer,
+            mut parts,
+            mode,
+            spend_budget,
+            ..
+        } = job;
+        let fresh = mode == StoreRunMode::Fresh;
+        let recheck = mode == StoreRunMode::RecheckSpendLimit;
+        let checks = if recheck {
+            self.rechecks.fetch_add(1, Ordering::SeqCst) + 1
+        } else {
+            0
+        };
+        let waiting_at_admission = matches!(self.lane, Lane::Admission) && (fresh || checks == 1);
+        let auth = (!waiting_at_admission).then(|| selection(self.lane, "first-sign-in"));
+        control.auth_selection = auth.clone();
+        let budget = spend_budget.unwrap();
+        let accounts = Accounts {
+            executor: self,
+            budget: &budget,
+            recheck,
+            admission_pause: waiting_at_admission.then(|| SpendLimitPause {
+                detail: SpendLimitReached::new(limit(21 + checks as u64)),
+                request_id: req.run_id.0.clone(),
+                question: SpendLimitQuestion::RoutingAdmission,
+            }),
+        };
+        let provider = Model {
+            requests: self.requests.clone(),
+            quota_wall: fresh && matches!(self.lane, Lane::Continuation),
+            first_tool: matches!(self.lane, Lane::Tool),
+        };
+        let tools = StubToolPlane::new();
+        let now = || control.clock.as_ref().unwrap().now_ms();
+        let seams = broca_session_loop::Seams {
+            provider: &provider,
+            tools: &tools,
+            bind: req.session.clone(),
+            out: Some(&out),
+            cancel: control.cancel.clone().unwrap_or_default(),
+            stop: Default::default(),
+            held: None,
+            approval: &broca_core::AllowAll,
+            hook_plane: None,
+            now_ms: &now,
+            session_address: None,
+            compaction_plane: None,
+            compaction_session: None,
+            compaction_changes: false,
+            keep_warm: None,
+            account_reports: None,
+            max_same_account_wait: Default::default(),
+            accepting_drain: None,
+            auth_selection: auth,
+            step_progress: None,
+            model_call_ready: None,
+            shutdown_seal: None,
+            pause_for_auth_at_start: None,
+            account_continue: Some(&accounts),
+            steer_yields: None,
+        };
+        let result = if fresh {
+            match broca_session_loop::admit::admission(
+                &mut req,
+                &control,
+                &provider,
+                writer.operations(),
+                Some(now()),
+            ) {
+                Ok(admission) => {
+                    broca_session_loop::run(&mut writer, parts.as_mut(), admission, &seams)
+                        .await
+                        .map_err(StoreRunError::Loop)
+                }
+                Err(error) => Err(StoreRunError::Admission(error)),
+            }
+        } else if let StoreRunMode::Seal(cause) = mode {
+            broca_session_loop::seal(&mut writer, parts.as_ref(), &seams, cause)
+                .await
+                .map_err(StoreRunError::Loop)
+        } else {
+            broca_session_loop::resume(&mut writer, parts.as_ref(), &seams)
+                .await
+                .map_err(StoreRunError::Loop)
+        };
+        if recheck {
+            *self.recheck_waited.lock().unwrap() = Some(
+                result
+                    .as_ref()
+                    .is_ok_and(|finished| finished.paused == Some(PauseReason::SpendLimit)),
+            );
+        }
+        StoreRunEnd { parts, result }
+    }
+}
+
+struct Fixture {
+    actor: StoreActor<&'static MemoryBackend>,
+    executor: Arc<Executor>,
+    parts: SharedParts,
+    bus: Arc<Bus>,
+    root: std::path::PathBuf,
+    clock: Clock,
+    backend: &'static MemoryBackend,
+}
+
+impl Fixture {
+    async fn new(name: &str, lane: Lane, replies: Vec<BudgetReply>) -> Self {
+        let root = broca_test_support::scratch_root()
+            .join(format!("spend-limit-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("test-clock"),
+            json!({"now_ms": START}).to_string(),
+        )
+        .unwrap();
+        let clock = Clock::for_state_root(&root).unwrap();
+        let backend: &'static MemoryBackend = Box::leak(Box::default());
+        let mut session = Session::create(
+            backend,
+            SessionAddr(ADDR.into()),
+            triple(),
+            &deployment(),
+            false,
+        )
+        .await
+        .unwrap();
+        let parts = SharedParts::new(Box::new(MemoryParts::default()));
+        let bus = Arc::new(Bus::default());
+        crate::store_run_events::observe(&mut session, &bind(), bus.clone());
+        let executor = Arc::new(Executor {
+            budget: Arc::new(Budget {
+                replies: Mutex::new(replies.into()),
+                ..Budget::default()
+            }),
+            lane,
+            requests: Default::default(),
+            rechecks: AtomicUsize::new(0),
+            recheck_waited: Mutex::new(None),
+            walls: Default::default(),
+        });
+        let actor = StoreActor::new(bind(), session, executor.clone(), Box::new(parts.clone()))
+            .with_retention_clock(clock.clone());
+        Self {
+            actor,
+            executor,
+            parts,
+            bus,
+            root,
+            clock,
+            backend,
+        }
+    }
+
+    async fn start(&mut self) {
+        let (reply, result) = oneshot::channel();
+        self.actor
+            .handle(LineageCmd::Send {
+                session_class: None,
+                retention: None,
+                stop_sequences_named: false,
+                conversation_key: None,
+                title: None,
+                run_id: RunId(RUN.into()),
+                request: Box::new(request("Continue when the limit clears.")),
+                kind: RunKind::FreshOrResume,
+                key: crate::session_cmd::SendKey::RunId,
+                skip_materialization: false,
+                delivery: broca_protocol::Delivery::Queue,
+                plan: None,
+                order: None,
+                reply,
+            })
+            .await;
+        self.actor.run_current_to_end().await;
+        assert!(matches!(result.await.unwrap(), SendOutcome::Active { .. }));
+    }
+
+    async fn tick(&mut self, now: u64) {
+        std::fs::write(
+            self.root.join("test-clock"),
+            json!({"now_ms": now}).to_string(),
+        )
+        .unwrap();
+        self.clock.refresh().unwrap();
+        self.actor.wake_spend_limit().await;
+        if self.actor.run.is_some() {
+            self.actor.run_current_to_end().await;
+        }
+    }
+
+    async fn reopen(self) -> Self {
+        drop(self.actor);
+        let mut session = Session::load(
+            self.backend,
+            SessionAddr(ADDR.into()),
+            &triple(),
+            &deployment(),
+        )
+        .await
+        .unwrap();
+        crate::store_run_events::observe(&mut session, &bind(), self.bus.clone());
+        let mut actor = StoreActor::new(
+            bind(),
+            session,
+            self.executor.clone(),
+            Box::new(self.parts.clone()),
+        )
+        .with_retention_clock(self.clock.clone())
+        .with_readers(Arc::new(move || self.backend));
+        actor.recover().await;
+        Self { actor, ..self }
+    }
+
+    fn count_sends(&self) -> usize {
+        self.executor.requests.lock().unwrap().len()
+    }
+
+    async fn sample(&self, name: &str) -> Served {
+        let value = served(&self.actor.session, &self.parts, &self.bus).await;
+        if let Some(dir) = std::env::var_os("BROCA_SPEND_LIMIT_WRITER_SAMPLE_DIR") {
+            write_sample(&std::path::PathBuf::from(dir), name, &value);
+        }
+        value
+    }
+
+    async fn head_sample(&mut self, name: &str) -> Value {
+        use crate::store_reads::{StoreReadOutcome, StoreReadReply, StoreReadRequest};
+        let StoreReadOutcome::Served(reply) = self.actor.store_read(&StoreReadRequest::Head).await
+        else {
+            panic!("the actor must answer its head")
+        };
+        let StoreReadReply::Head(Ok(head)) = *reply else {
+            panic!("expected a session head")
+        };
+        let value = serde_json::to_value(head.reply).unwrap();
+        if let Some(dir) = std::env::var_os("BROCA_SPEND_LIMIT_WRITER_SAMPLE_DIR") {
+            let dir = std::path::PathBuf::from(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join(format!("{name}.head.json")),
+                format!("{value:#}\n"),
+            )
+            .unwrap();
+        }
+        value
+    }
+}
+
+fn answer(verdict: Verdict) -> BudgetReply {
+    BudgetReply::Answer(verdict)
+}
+
+#[tokio::test]
+async fn spend_limit_writer_rechecks_on_interval_and_reset_without_changing_request_bytes() {
+    let mut baseline = Fixture::new("no-pause", Lane::Api, vec![answer(Verdict::allow())]).await;
+    baseline.start().await;
+
+    let vectors: Value = serde_json::from_str(
+        cortexkit_role_llm_runner::vectors::file("head-last-run-spend-limit.json").unwrap(),
+    )
+    .unwrap();
+    let expected = &vectors["answers"][0]["answer"];
+    let first_detail: SpendLimitReached =
+        serde_json::from_value(expected["last_run_spend_limit"].clone()).unwrap();
+    assert_eq!(first_detail.limit.resets_at_ms, RESET);
+    let mut changed_limit = first_detail.limit.clone();
+    changed_limit.spent_nanos += 3;
+    let mut fixture = Fixture::new(
+        "pending-card",
+        Lane::Api,
+        vec![
+            answer(Verdict::allow_with_hold("example-hold", RESET + 600_000)),
+            answer(Verdict::Pending {
+                limit: first_detail.limit.clone(),
+                card_id: first_detail.card_id.clone().unwrap(),
+            }),
+            answer(Verdict::Refuse {
+                limit: changed_limit.clone(),
+            }),
+            answer(Verdict::allow_with_hold("example-hold", RESET + 600_000)),
+        ],
+    )
+    .await;
+    fixture.start().await;
+    assert_eq!(fixture.count_sends(), 0);
+    assert_eq!(fixture.actor.spend_deadline(), Some(START + 60_000));
+    let first = fixture.sample("with-card").await;
+    assert_eq!(first.status["spend_limit"]["card_id"], "example-card");
+    let head = fixture.head_sample("with-card").await;
+    assert_eq!(
+        head["last_run_state"]["state"],
+        expected["last_run_state"]["state"]
+    );
+    assert_eq!(
+        head["last_run_state"]["reason"],
+        expected["last_run_state"]["reason"]
+    );
+    assert_eq!(
+        broca_protocol::canonical_json_bytes(&head["last_run_spend_limit"]),
+        broca_protocol::canonical_json_bytes(&expected["last_run_spend_limit"])
+    );
+    assert!(head["last_run_state"].get("last_run_spend_limit").is_none());
+    let meta: cortexkit_role_llm_runner::read::HeadMeta = serde_json::from_value(head).unwrap();
+    assert_eq!(meta.last_run_spend_limit, Some(first_detail.clone()));
+    fixture.tick(START + 59_999).await;
+    assert_eq!(fixture.executor.budget.requests.lock().unwrap().len(), 2);
+    fixture.tick(START + 60_000).await;
+    assert_eq!(fixture.actor.spend_deadline(), Some(RESET));
+    assert_eq!(fixture.count_sends(), 0);
+    let request = crate::store_reads::StoreReadRequest::RunResult(RunId(RUN.into()));
+    let crate::store_reads::StoreReadOutcome::Served(reply) =
+        fixture.actor.store_read(&request).await
+    else {
+        panic!("the actor must answer its paused run's snapshot")
+    };
+    let crate::store_reads::StoreReadReply::RunResult(Ok(result)) = *reply else {
+        panic!("expected a run result")
+    };
+    let latest = result.spend_limit.unwrap();
+    assert_eq!(latest.limit, changed_limit);
+    assert_eq!(latest.card_id, None);
+    let head = fixture.head_sample("refused").await;
+    assert_eq!(
+        head["last_run_spend_limit"],
+        serde_json::to_value(&latest).unwrap()
+    );
+    assert!(head["last_run_spend_limit"].get("card_id").is_none());
+    let closed = crate::store_head::build(&fixture.actor.session, &fixture.parts, false)
+        .await
+        .unwrap();
+    assert_eq!(closed.reply.last_run_spend_limit, Some(first_detail));
+    let durable = served(&fixture.actor.session, &fixture.parts, &fixture.bus).await;
+    assert_eq!(durable.status["spend_limit"], first.status["spend_limit"]);
+    assert_eq!(durable.events, first.events);
+    fixture.tick(RESET).await;
+    assert_eq!(fixture.count_sends(), 1);
+    assert_eq!(
+        *fixture.executor.requests.lock().unwrap(),
+        *baseline.executor.requests.lock().unwrap()
+    );
+    assert_eq!(fixture.actor.spend_deadline(), None);
+    let completed = fixture.sample("resumed").await;
+    assert_eq!(completed.result["state"], "completed");
+    assert!(completed.result.get("spend_limit").is_none());
+    let head = fixture.head_sample("resumed").await;
+    assert_eq!(head["last_run_state"]["state"], "completed");
+    assert!(head.get("last_run_spend_limit").is_none());
+    let requests = fixture.executor.budget.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[0].request_id, RUN);
+    assert_eq!(requests[0].est_cost_nanos, 0);
+    assert!(requests[1..]
+        .iter()
+        .all(|request| request.request_id == format!("{RUN}:step-1")
+            && request.hold_id.as_deref() == Some("example-hold")));
+    assert_eq!(requests[1], requests[2]);
+    assert_eq!(requests[2], requests[3]);
+    assert_eq!(
+        requests[1].est_cost_nanos,
+        (fixture.executor.requests.lock().unwrap()[0].len() as u64 / 4 + 8192) * 1000
+    );
+    assert_eq!(
+        *fixture.executor.budget.released.lock().unwrap(),
+        [(RUN.into(), "example-hold".into())]
+    );
+}
+
+#[tokio::test]
+async fn spend_limit_writer_admission_starts_without_an_account_and_refreezes_on_offer() {
+    let mut fixture =
+        Fixture::new("admission", Lane::Admission, vec![answer(Verdict::allow())]).await;
+    fixture.start().await;
+    assert_eq!(fixture.count_sends(), 0);
+    let sample = fixture.sample("admission").await;
+    assert_eq!(sample.result["reason"], "spend_limit");
+    assert!(sample.result.get("auth_selection").is_none());
+    assert!(fixture
+        .actor
+        .latest_admission()
+        .unwrap()
+        .unwrap()
+        .auth_selection
+        .is_none());
+    fixture.tick(START + 60_000).await;
+    assert_eq!(
+        fixture.actor.live_spend_limit().unwrap().limit.spent_nanos,
+        22
+    );
+    assert_eq!(fixture.count_sends(), 0);
+    fixture.tick(RESET).await;
+    assert_eq!(fixture.count_sends(), 1);
+    let records = fixture.actor.session.open_log_records().await.unwrap();
+    assert!(records
+        .iter()
+        .any(|(_, record)| matches!(record, Record::AuthRefrozen(change) if change.run_id == RUN)));
+}
+
+#[tokio::test]
+async fn spend_limit_writer_continuation_rebuilds_its_quota_question_after_reopen() {
+    let mut fixture = Fixture::new(
+        "continuation",
+        Lane::Continuation,
+        vec![
+            answer(Verdict::allow_with_hold("example-hold", RESET + 600_000)),
+            answer(Verdict::allow_with_hold("example-hold", RESET + 600_000)),
+        ],
+    )
+    .await;
+    fixture.start().await;
+    assert_eq!(fixture.count_sends(), 1);
+    fixture
+        .executor
+        .budget
+        .release_lookups
+        .lock()
+        .unwrap()
+        .push_back(answer(Verdict::allow_with_hold(
+            "example-hold",
+            RESET + 600_000,
+        )));
+    let mut fixture = fixture.reopen().await;
+    assert_eq!(fixture.actor.spend_deadline(), Some(START));
+    // The pause field itself is unchanged, and the original ProviderError reader ignores the
+    // added observation in its open JSON. No new record or pause member is needed to reopen it.
+    let records = fixture.actor.session.open_log_records().await.unwrap();
+    let pause = records
+        .iter()
+        .find_map(|(_, record)| match record {
+            Record::Pause(pause) => Some(pause),
+            _ => None,
+        })
+        .unwrap();
+    let old: broca_protocol::ProviderError =
+        serde_json::from_value(pause.error.as_ref().unwrap().parse()).unwrap();
+    assert_eq!(
+        old.account_continue.unwrap().routing_code,
+        "spend_limit_reached"
+    );
+    fixture.tick(START).await;
+    assert_eq!(fixture.count_sends(), 2);
+    let walls = fixture.executor.walls.lock().unwrap();
+    assert_eq!(walls.len(), 2);
+    assert_eq!(walls[0], walls[1]);
+    assert_eq!(walls[0].1, START + 2);
+    assert_eq!(walls[0].2, Some(5));
+    let requests = fixture.executor.budget.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[2].request_id, RUN);
+    assert_eq!(requests[2].est_cost_nanos, 0);
+    assert_eq!(
+        *fixture.executor.budget.released.lock().unwrap(),
+        [(RUN.into(), "example-hold".into())]
+    );
+}
+
+#[tokio::test]
+async fn spend_limit_writer_outage_holds_a_definite_pause_but_removal_releases_it() {
+    let mut fixture = Fixture::new(
+        "removed",
+        Lane::Api,
+        vec![
+            answer(Verdict::allow_with_hold("example-hold", RESET + 600_000)),
+            answer(Verdict::Refuse { limit: limit(20) }),
+            BudgetReply::Unavailable,
+            BudgetReply::Unavailable,
+            BudgetReply::Removed,
+        ],
+    )
+    .await;
+    fixture.start().await;
+    let mut fixture = fixture.reopen().await;
+    fixture.tick(START).await;
+    assert_eq!(fixture.count_sends(), 0);
+    fixture.tick(START + 60_000).await;
+    assert_eq!(fixture.count_sends(), 0);
+    assert_eq!(fixture.actor.spend_deadline(), Some(RESET));
+    fixture.tick(RESET).await;
+    assert_eq!(fixture.count_sends(), 1);
+}
+
+#[tokio::test]
+async fn spend_limit_writer_cancels_the_paused_run_without_another_verdict() {
+    let mut fixture = Fixture::new(
+        "cancel",
+        Lane::Api,
+        vec![
+            answer(Verdict::allow_with_hold("example-hold", RESET + 600_000)),
+            answer(Verdict::Refuse { limit: limit(20) }),
+        ],
+    )
+    .await;
+    fixture.start().await;
+    fixture.actor.end_paused().await;
+    fixture.actor.run_current_to_end().await;
+    assert_eq!(fixture.count_sends(), 0);
+    assert_eq!(fixture.executor.budget.requests.lock().unwrap().len(), 2);
+    assert_eq!(
+        *fixture.executor.budget.released.lock().unwrap(),
+        [(RUN.into(), "example-hold".into())]
+    );
+    let served = served(&fixture.actor.session, &fixture.parts, &fixture.bus).await;
+    assert_eq!(served.result["state"], "cancelled");
+}
+
+#[tokio::test]
+async fn spend_limit_writer_does_not_consult_the_owner_for_a_subscription() {
+    let mut fixture = Fixture::new("subscription", Lane::Subscription, vec![]).await;
+    fixture.start().await;
+    assert_eq!(fixture.count_sends(), 1);
+    assert!(fixture.executor.budget.requests.lock().unwrap().is_empty());
+}

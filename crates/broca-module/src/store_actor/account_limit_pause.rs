@@ -521,6 +521,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         )
         .await
         .map_err(|error| format!("{error:?}"))?;
+        self.release_finished_budget(run_id).await;
         self.bill_owed().await;
         Ok(())
     }

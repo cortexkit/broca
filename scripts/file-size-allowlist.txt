@@ -2,5 +2,4 @@
 # each had when the limit began, which it may not grow past. scripts/check-file-sizes.sh reads
 # this file. Lower or drop an entry when its file shrinks.
 6242 crates/broca-provider/src/transport.rs provider HTTP and socket transport; split retry and socket
-5030 crates/broca-session-loop/src/run.rs split model steps, tool batches and between-step work such as applying prompt edits and placing newly sent messages
 6017 crates/broca-wire/src/lib.rs wire types of every operation; split by operation family

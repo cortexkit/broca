@@ -326,6 +326,37 @@ pub(super) async fn pause<W: Writer, P, T>(
     let error = error
         .map(|error| serde_json::to_value(error).map_err(|e| LoopError::Parts(e.to_string())))
         .transpose()?;
+    let ts_ms = account_limit
+        .as_ref()
+        .map_or_else(|| (seams.now_ms)(), |pause| pause.paused_at_ms);
+    let account_limit = account_limit
+        .map(|pause| serde_json::to_value(pause).map_err(|e| LoopError::Parts(e.to_string())))
+        .transpose()?
+        .map(Into::into);
+    write_pause(
+        writer,
+        seams,
+        Pause {
+            run_id: run_id.into(),
+            reason,
+            ts_ms: Some(ts_ms),
+            error: error.map(Into::into),
+            account_limit,
+            spend_limit: None,
+        },
+        held,
+    )
+    .await
+}
+
+pub(super) async fn write_pause<W: Writer, P, T>(
+    writer: &mut W,
+    seams: &Seams<'_, P, T>,
+    pause: Pause,
+    held: Option<&BatchCtx>,
+) -> Result<Finished, LoopError> {
+    let run_id = pause.run_id.as_str();
+    let reason = pause.reason;
     let cancelled_now = seams.cancel.is_cancelled();
     let now = (seams.now_ms)();
     // Only the run writes its batch's records, so the close-out read here still holds when the
@@ -334,23 +365,8 @@ pub(super) async fn pause<W: Writer, P, T>(
         open_batch_close_out(writer, run_id, now, RunFinishReason::Cancelled);
     let mut close_out = Some(close_out);
     let mut cancelled_end = Some(run_end(writer, run_id, RunFinishReason::Cancelled, now));
-    let mut pause = Some(Record::Pause(Pause {
-        run_id: run_id.into(),
-        reason,
-        // An account-limit pause is dated by when it decided to pause.
-        ts_ms: Some(
-            account_limit
-                .as_ref()
-                .map_or_else(|| (seams.now_ms)(), |pause| pause.paused_at_ms),
-        ),
-        error: error.map(Into::into),
-        account_limit: (account_limit
-            .map(|pause| serde_json::to_value(pause).map_err(|e| LoopError::Parts(e.to_string())))
-            .transpose()?)
-        .map(Into::into),
-        spend_limit: None,
-    }));
     let owned_run_id = run_id.to_string();
+    let mut pause = Some(Record::Pause(pause));
     let batch = writer
         .append_with(
             &mut |_, operations, _| {

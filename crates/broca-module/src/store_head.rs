@@ -394,6 +394,9 @@ pub(crate) async fn build_with_retry<B: SessionBackend>(
                 last.state = wait.state.into();
                 last.reason = wait.reason;
             }
+            if last.state == "paused" && last.reason.as_deref() == Some("spend_limit") {
+                reply.last_run_spend_limit = facts.state.spend_limit.map(|detail| *detail);
+            }
         }
     }
     let head = session.head();

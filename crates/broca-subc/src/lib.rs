@@ -67,5 +67,6 @@ pub use provider_catalog::{catalog_entry_provides, find_module, live_module_id};
 pub use role_route_diagnostics::scoped_role_route_refusals;
 pub use scope_describe::{DescribedScope, ModuleScopeDescriber, ScopeDescriber};
 pub use session_door::{DoorCoverage, DoorRead, SessionDoorClient, SessionDoorError};
+pub use subc_control::CatalogEntry;
 pub use subc_plane::SubcToolPlane;
 pub use vault::{VaultAddress, VaultClient, VaultError, VaultGet, VaultToken};

@@ -97,6 +97,7 @@ use mid_run::{frozen_admission, resumed_admission};
 use model_step::{incomplete_stream, model_step};
 mod pause;
 mod refused;
+mod spend_limit;
 use pause::{pause, restart_pause, sign_in_at_start, sign_in_refused, take_deposited};
 pub mod plan_notes;
 use plan_notes::{removed_tools, with_plan_system};
@@ -449,184 +450,6 @@ pub enum LoopError {
 mod entry;
 pub use entry::run;
 
-/// The body of [`run`], which boxes it.
-async fn run_loop<W, P, T>(
-    writer: &mut W,
-    parts: &mut dyn Parts,
-    admission: Admission,
-    seams: &Seams<'_, P, T>,
-) -> Result<Finished, LoopError>
-where
-    W: Writer,
-    P: Provider,
-    T: ToolPlane,
-{
-    let mut transport = crate::transport::Guard::for_run(writer, seams.provider, &seams.bind);
-    crate::transport::seed(
-        writer,
-        seams.provider,
-        seams
-            .auth_selection
-            .as_ref()
-            .and_then(|selection| selection.account_ref.as_deref()),
-        &admission.render_config,
-        (seams.now_ms)(),
-    )
-    .await?;
-    refuse_first_protocol_compaction(writer)?;
-    refuse_unbuilt(&admission)?;
-    // A session on the current compaction contract stays on it, and a new run on it freezes the
-    // plan version broca records (`conditions::RECORDED_PLAN_VERSION`). A session that ran outside
-    // it moves onto it at the first run whose plan names a compaction provider: that run enrolls
-    // it (see `crate::enroll`).
-    let mut admission = admission;
-    if let Some(manifest) = admission.manifest.clone() {
-        admission.transport = seams
-            .tools
-            .run_transport(&seams.bind, admission.send.scope.as_ref(), &manifest)
-            .await;
-        // A prefix rebuild writes the prompt afresh, so the run takes a versioned tool's
-        // same-major definition there; its start records the tools it took.
-        if admission.rebuild_point {
-            let changes = seams
-                .tools
-                .compatible_tools(&seams.bind, admission.send.scope.as_ref(), &manifest)
-                .await;
-            if let Some((taken, tools)) =
-                crate::plan_tools::take_compatible_tools(&manifest, &admission.tools, &changes)
-            {
-                admission.manifest = Some(Arc::new(taken));
-                admission.tools = tools;
-            }
-        }
-    }
-    let contract =
-        crate::admit::session_contract(writer.operations(), admission.compaction_plan_version);
-    let enrolling =
-        contract && !writer.operations().on_contract() && writer.operations().run.is_some();
-    if enrolling && !crate::enroll::window_whole(writer.conversation()) {
-        return Err(crate::enroll::refused(
-            crate::enroll::Refusal::WindowNotWhole,
-        ));
-    }
-    admission.compaction_plan_version = crate::compaction::recorded_plan_version(contract);
-    let mut input = std::mem::take(&mut admission.input);
-    if contract {
-        admission.global_system = Arc::new(global_system(writer, parts, &mut input, &admission)?);
-    } else if let Some(previous) = writer.operations().run.as_ref() {
-        // A later run outside the contract: its system messages must repeat the session's.
-        // Only the window's system messages are compared, so only they are copied out of it.
-        let systems: Vec<Message> = writer
-            .conversation()
-            .held_messages_of(Role::System)
-            .map_err(crate::compaction::not_held)?
-            .iter()
-            .map(|message| Message::clone(message))
-            .collect();
-        broca_core::fresh_start::append_system_messages(
-            &mut input,
-            &systems,
-            previous_is_import(previous)?,
-        )
-        .map_err(LoopError::Refused)?;
-    }
-    admission.input = input;
-    // The run numbers its messages' parts by its own computed rules, after the highest number
-    // the session has shown, as its start freezes them. On the compaction contract, requests
-    // show the projection's numbers instead, but the run's numbering rules are still recorded.
-    let previous_cut_run = signed_floor::drops_reasoning(&admission.render_config)
-        .then(|| signed_floor::Prior::of(writer))
-        .flatten();
-    let checkpoint = shown_high(
-        writer,
-        parts,
-        signed_floor::drops_reasoning(&admission.render_config),
-    )
-    .await?;
-    // The enrolling run decides what the session serves about the messages placed before it,
-    // numbered after the highest number any earlier request showed, and stores the decisions
-    // before its start's batch names them.
-    let enrolled = if enrolling {
-        let decided = crate::enroll::decide(&*writer, checkpoint).await?;
-        let overlay = writer.put_enrollment(&decided.entries).await?;
-        Some(decided.record(overlay))
-    } else {
-        None
-    };
-    // The schedule is read first, so a session whose schedule can't be read stores no part.
-    let refusal_schedule = refusal_schedule(&*writer, &admission)?;
-    // From here the run holds the decoded values of the parts its start names, as its resume
-    // and the session's next run read them, so all of them render the same requests.
-    let setup = store_setup(parts, &mut admission)?;
-    let runner = broca_core::tags::rules_for(
-        Some(broca_records::record::ComputedTagRules { checkpoint }),
-        frozen_render_tags(&admission),
-        &admission.render_config,
-    )
-    .map(|rules| crate::entries::RunnerTags {
-        run_id: admission.run_id.clone(),
-        rules,
-        checkpoint,
-    });
-    let mut placed = Placed::for_run(writer, &admission, contract, runner);
-    let start_seq = admit(
-        &mut placed,
-        &admission,
-        setup,
-        refusal_schedule,
-        checkpoint,
-        enrolled,
-    )
-    .await?;
-    if let Some(reports) = &seams.account_reports {
-        reports.run_started(&event_id(&placed, start_seq), start_seq);
-    }
-    let compaction = compaction_ctx(&placed, parts, &admission, seams, true).await?;
-    let finished = match &admission.pre_model_error {
-        Some(error) => {
-            end_with_error(
-                &mut placed,
-                seams,
-                &admission.run_id,
-                RunFinishReason::Error,
-                error,
-            )
-            .await?
-        }
-        None => match seams.pause_for_auth_at_start.clone() {
-            Some(error) => {
-                sign_in_at_start(
-                    &mut placed,
-                    parts,
-                    seams,
-                    &admission,
-                    compaction.as_ref(),
-                    error,
-                )
-                .await?
-            }
-            None => {
-                Box::pin(drive(
-                    &mut placed,
-                    parts,
-                    &admission,
-                    seams,
-                    compaction.as_ref(),
-                    previous_cut_run,
-                ))
-                .await?
-            }
-        },
-    };
-    // Every end a run writes is followed by a notice of the session's changes; a pause isn't
-    // an end.
-    if finished.paused.is_none() {
-        tell_run_end(&placed, parts, &admission, seams, compaction.as_ref()).await;
-    }
-    transport.finished(&finished);
-    Ok(finished)
-}
-
 /// Takes the system messages out of a run's input and decides the system text its requests
 /// render, for a session on the current compaction contract, by
 /// `broca_core::fresh_start::new_episode_globals`, given the previous run's text.
@@ -778,6 +601,35 @@ where
     {
         return finish(writer, seams, &admission.run_id, RunFinishReason::Cancelled).await;
     }
+    let (spend_move, spend_admitted) = if resolution == Resolution::Paused(PauseReason::SpendLimit)
+    {
+        let wake = Box::pin(spend_limit::wake(writer, parts, seams, &admission)).await.unwrap_or_else(|error| {
+            tracing::error!(target: "budget", run_id = %admission.run_id, ?error, "could not recheck the spend-limit pause; keeping the run paused");
+            spend_limit::Wake::Waiting
+        });
+        match wake {
+            _ if seams.cancel.is_cancelled() => {
+                return finish(writer, seams, &admission.run_id, RunFinishReason::Cancelled).await
+            }
+            spend_limit::Wake::Waiting => {
+                return Ok(Finished {
+                    paused: Some(PauseReason::SpendLimit),
+                    ..finished(writer, RunFinishReason::Interrupted)
+                })
+            }
+            spend_limit::Wake::Ready(moved) => (moved, false),
+            spend_limit::Wake::RoutingAdmitted => (None, true),
+        }
+    } else {
+        if let Some(pause) = seams
+            .account_continue
+            .and_then(|accounts| accounts.spend_at_admission())
+        {
+            return spend_limit::park(writer, seams, &admission, Box::new(pause.clone()), None)
+                .await;
+        }
+        (None, false)
+    };
     if resolution == Resolution::Paused(PauseReason::AuthRequired) && !cancelling_held {
         if let Some(finished) = stale_sign_in_end(writer, seams, &admission).await? {
             return Ok(finished);
@@ -804,7 +656,9 @@ where
             && seams
                 .account_continue
                 .is_some_and(|continuer| continuer.recheck_sign_in()));
-    let moved = if may_ask {
+    let moved = if spend_move.is_some() {
+        spend_move
+    } else if may_ask {
         if let Some(error) = &mut sign_in_error {
             let step_id = run_state(writer).completed_steps.saturating_add(1);
             let mut refused = sign_in_refused(writer, seams, &admission, error, step_id).await?;
@@ -959,7 +813,11 @@ where
     if let Resolution::Paused(reason) = resolution {
         // A new account has none of the old one's cache, so its request can use a refrozen persona.
         let persona_follows_account = crate::account_move::resumed_persona_account_changed(
-            reason,
+            if reason == PauseReason::SpendLimit && (moved.is_some() || spend_admitted) {
+                PauseReason::AuthRequired
+            } else {
+                reason
+            },
             seams.auth_selection.as_ref(),
             admission.auth_selection.as_ref(),
         ) && seams.provider.renderer_version()
@@ -1108,7 +966,10 @@ where
         Resolution::Resume
         | Resolution::ProviderHeld(_)
         | Resolution::Paused(
-            PauseReason::AuthRequired | PauseReason::Restart | PauseReason::AccountLimit,
+            PauseReason::AuthRequired
+            | PauseReason::Restart
+            | PauseReason::AccountLimit
+            | PauseReason::SpendLimit,
         ) => {
             Box::pin(drive(
                 writer,
@@ -2108,7 +1969,7 @@ where
     // A `client`-mode round step the serving model refused for its context window: the step is
     // entered again with the round ended, and goes once to the run's own model, uncompacted.
     let mut round_overflowed = false;
-    let (mut resumed_tries, durable_media_step) = match &reentry {
+    let (mut resumed_tries, durable_media_step, spend_replay_step) = match &reentry {
         None if run_state(writer).provider_call_started => {
             let step_id = run_state(writer).completed_steps + 1;
             let records = writer.open_log_records().await?;
@@ -2125,9 +1986,10 @@ where
                     attempt::next_attempt(&records, &admission.run_id, step_id),
                 )),
                 started.then_some(step_id),
+                spend_limit::held_step(&records, &admission.run_id, step_id).then_some(step_id),
             )
         }
-        _ => (None, None),
+        _ => (None, None, None),
     };
     loop {
         let admission = changed_admission.as_ref().unwrap_or(original_admission);
@@ -2135,12 +1997,15 @@ where
         // the pause but takes no new input: its request must match the one the provider refused.
         let mut entering = reentry.take();
         let replaying_account_limit = account_limit_replay.is_some();
+        let replaying_spend_limit =
+            spend_replay_step == Some(run_state(writer).completed_steps + 1);
+        let replaying_boundary = replaying_account_limit || replaying_spend_limit;
         let mut media_step = entering.as_mut().map_or_else(Default::default, |entering| {
             std::mem::take(&mut entering.media)
         });
         // Rederive any budget firings a crash left unwritten after a durable tool turn, before
         // the next new step.
-        if entering.is_none() && !replaying_account_limit {
+        if entering.is_none() && !replaying_boundary {
             writer
                 .append_with(
                     &mut |conversation, operations, first_seq| {
@@ -2175,7 +2040,7 @@ where
                 .run
                 .as_ref()
                 .is_some_and(|run| run.cancel.is_some());
-        if let (Some(ctx), false) = (compaction, ending || replaying_account_limit) {
+        if let (Some(ctx), false) = (compaction, ending || replaying_boundary) {
             if let Err(message) = crate::compaction::apply_boundary(
                 writer,
                 admission,
@@ -2192,12 +2057,12 @@ where
         // Queued sends with a delivery order are read before the batch is built, since their
         // records may be sealed. One queued after this read waits for the next boundary.
         client_fallback::start_clock(&mut step_clock, seams, admission, entering.is_none());
-        let ordered = if entering.is_none() && !replaying_account_limit {
+        let ordered = if entering.is_none() && !replaying_boundary {
             Box::pin(ordered_sends(writer, &mut sends_read)).await?
         } else {
             Default::default()
         };
-        let next_boundary = entering.is_none() && !replaying_account_limit && !ending;
+        let next_boundary = entering.is_none() && !replaying_boundary && !ending;
         let replaying_apply = next_boundary
             && durable_media_step == Some(step_id)
             && admission.mid_run.replay.applied_at(step_id);
@@ -2230,7 +2095,7 @@ where
                             started_at_ms,
                             account_ref,
                         });
-                        if replaying_account_limit {
+                        if replaying_boundary {
                             // Keep the accepted messages pending until a new step can show them
                             // to the model. The replay starts only an attempt, not a new boundary.
                             return vec![start];
@@ -2523,7 +2388,8 @@ where
             &seams.bind,
             seams.provider,
             mid_run::FirstRoute {
-                cut_step: durable_media_step.filter(|_| next_boundary && call_ready),
+                cut_step: durable_media_step
+                    .filter(|_| (next_boundary || replaying_spend_limit) && call_ready),
                 step: step_id,
                 applied_eligibility: fallback_allowed,
                 admission,
@@ -2643,6 +2509,13 @@ where
         // The retries of an attempt the run's own model refused, which the re-sent step's count.
         let mut refusal_retries = 0u32;
         drop(request_timing);
+        if call_ready {
+            if let Some(limit) =
+                Box::pin(spend_limit::check(writer, seams, admission, step_id, &opts)).await
+            {
+                return spend_limit::park(writer, seams, admission, limit, None).await;
+            }
+        }
         let outcome = loop {
             if let Some(error) = signed_floor::ready(&readiness, seams.provider, admission, &opts) {
                 break Err(StepFailure::Error(Box::new(error), 0, None));
@@ -3097,6 +2970,49 @@ where
                                 },
                             });
                             return Ok(finished(writer, RunFinishReason::Interrupted));
+                        }
+                        Some(crate::account_move::AtWall::Held(ref answer))
+                            if answer.spend_limit.is_some()
+                                && seams
+                                    .account_continue
+                                    .is_some_and(|accounts| accounts.spend_budget().is_some()) =>
+                        {
+                            if let Some(wall) =
+                                limited.attempt.account_observation.limit.as_ref().and_then(
+                                    |limit| {
+                                        crate::account_move::QuotaWall::new(
+                                            limited,
+                                            limit,
+                                            error.retry_after_secs,
+                                        )
+                                    },
+                                )
+                            {
+                                let detail =
+                                    answer.spend_limit.clone().expect("checked hold detail");
+                                let record = Box::new(broca_session_store::record::SpendLimitPause {
+                                    detail: *detail,
+                                    request_id: admission.run_id.clone(),
+                                    question: broca_session_store::record::SpendLimitQuestion::RoutingContinuation { wall_attempt_seq: wall.attempt_seq },
+                                });
+                                crate::account_move::with_routing_answer(
+                                    &mut error,
+                                    answer.clone(),
+                                    (seams.now_ms)(),
+                                );
+                                let mut error = serde_json::to_value(&*error)
+                                    .map_err(|error| LoopError::Parts(error.to_string()))?;
+                                error["continuation_wall"] = serde_json::to_value(&wall)
+                                    .map_err(|error| LoopError::Parts(error.to_string()))?;
+                                return spend_limit::park(
+                                    writer,
+                                    seams,
+                                    admission,
+                                    record,
+                                    Some(error),
+                                )
+                                .await;
+                            }
                         }
                         Some(
                             crate::account_move::AtWall::Stayed(Some(answer))

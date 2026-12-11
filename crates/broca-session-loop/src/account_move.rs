@@ -145,6 +145,17 @@ pub trait AccountContinue<P>: Send + Sync {
     fn probe_only(&self) -> bool {
         false
     }
+    fn spend_budget(&self) -> Option<&crate::spend_limit::RunBudget> {
+        None
+    }
+    /// The account was not selected because routing reached a spend limit during admission.
+    fn spend_at_admission(&self) -> Option<&broca_session_store::record::SpendLimitPause> {
+        None
+    }
+    /// Only the pause timer authorizes asking again; an ordinary resume cannot release the step.
+    fn recheck_spend_limit(&self) -> bool {
+        false
+    }
     /// The frozen vault id, if a current listing proves it is no longer available for sign-in.
     async fn missing_login(
         &self,
@@ -215,19 +226,66 @@ pub(crate) async fn at_wall<W: Writer, P, T>(
     retry_after_secs: Option<f64>,
     refused: &mut Vec<String>,
 ) -> Result<Option<AtWall<P>>, LoopError> {
-    let Some(_) = seams.account_continue else {
-        return Ok(None);
-    };
     let Some(limit) = limited.attempt.account_observation.limit.as_ref() else {
         return Ok(None);
     };
-    let Some(window) = limit
-        .limit_window
-        .as_deref()
-        .filter(|window| CONTINUED_WINDOWS.contains(window))
-    else {
+    let Some(wall) = QuotaWall::new(limited, limit, retry_after_secs) else {
         return Ok(None);
     };
+    let answer = prepare_quota(writer, parts, seams, admission, step_id, &wall, refused).await?;
+    if let Some(AtWall::Moved(moved)) = &answer {
+        record_move(writer, seams, admission, moved).await?;
+    }
+    Ok(answer)
+}
+
+/// The part of a quota continuation question that the run start and attempt codecs don't keep.
+/// Only a durable spend-limit continuation pause needs it after the attempt leaves memory.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct QuotaWall {
+    pub attempt_seq: u64,
+    account: Option<String>,
+    limit_window: String,
+    resets_at_ms: Option<u64>,
+    observed_at_ms: u64,
+    retry_after_s: Option<u64>,
+}
+
+impl QuotaWall {
+    pub(crate) fn new(
+        limited: &FailedAccountLimitAttempt,
+        limit: &broca_protocol::AttemptAccountLimit,
+        retry_after_secs: Option<f64>,
+    ) -> Option<Self> {
+        let window = limit
+            .limit_window
+            .as_deref()
+            .filter(|window| CONTINUED_WINDOWS.contains(window))?;
+        Some(Self {
+            attempt_seq: limited.seq,
+            account: limited.attempt.served_account_ref.clone(),
+            limit_window: window.to_owned(),
+            resets_at_ms: limit.resets_at_ms,
+            observed_at_ms: limit.observed_at_ms,
+            retry_after_s: retry_after_seconds(retry_after_secs),
+        })
+    }
+}
+
+pub(crate) async fn prepare_quota<W: Writer, P, T>(
+    writer: &W,
+    parts: &dyn crate::parts::Parts,
+    seams: &Seams<'_, P, T>,
+    admission: &Admission,
+    step_id: u64,
+    evidence: &QuotaWall,
+    refused: &mut Vec<String>,
+) -> Result<Option<AtWall<P>>, LoopError> {
+    if seams.account_continue.is_none()
+        || !CONTINUED_WINDOWS.contains(&evidence.limit_window.as_str())
+    {
+        return Ok(None);
+    }
     let Some(selection) = crate::run::run_selection(seams, admission) else {
         return Ok(None);
     };
@@ -247,9 +305,8 @@ pub(crate) async fn at_wall<W: Writer, P, T>(
         return Ok(None);
     };
     // The account the refused attempt was served by, as its own record names it.
-    let Some(account) = limited
-        .attempt
-        .served_account_ref
+    let Some(account) = evidence
+        .account
         .as_deref()
         .or(selection.account_ref.as_deref())
         .map(str::to_owned)
@@ -267,11 +324,11 @@ pub(crate) async fn at_wall<W: Writer, P, T>(
         predecessor: &predecessor,
         credential_id: &selection.credential_id,
         account: &account,
-        limit_window: window,
-        resets_at_ms: limit.resets_at_ms,
-        retry_after_s: retry_after_seconds(retry_after_secs),
-        observed_at_ms: limit.observed_at_ms,
-        attempt_seq: limited.seq,
+        limit_window: &evidence.limit_window,
+        resets_at_ms: evidence.resets_at_ms,
+        retry_after_s: evidence.retry_after_s,
+        observed_at_ms: evidence.observed_at_ms,
+        attempt_seq: evidence.attempt_seq,
         refused_accounts: refused,
         renderer_version: admission.renderer_version,
         render_config: &admission.render_config,
@@ -282,11 +339,7 @@ pub(crate) async fn at_wall<W: Writer, P, T>(
     // An offer is taken only while routing still reserves its account. One that lapsed before
     // the move could be written is dead: routing is asked once more, under a new selection id,
     // within what is left of the wall's budget, and a second unusable answer ends the run.
-    let answer = prepare(seams, wall).await;
-    if let AtWall::Moved(moved) = &answer {
-        record_move(writer, seams, admission, moved).await?;
-    }
-    Ok(Some(answer))
+    Ok(Some(prepare(seams, wall).await))
 }
 
 async fn prepare<P, T>(seams: &Seams<'_, P, T>, mut wall: Wall<'_>) -> AtWall<P> {

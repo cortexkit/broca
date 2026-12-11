@@ -1753,6 +1753,9 @@ impl Value for SpendLimitPause {
 
     fn read(raw: Raw<'_>) -> Result<Self, DecodeError> {
         let json = serde_json::Value::read(raw)?;
+        // A build cannot open a pause with a scope or period its budget decoder does not know.
+        // In particular, 0.4.213 uses the closed enums in cortexkit-role-budget 0.1.0. The active
+        // writer and its rollback reader must both read a new value before the owner sends it.
         let pause: Self = serde_json::from_value(json.clone()).map_err(|error| {
             DecodeError::new(Self::NAME, DecodeErrorKind::BadJson(error.to_string()))
         })?;

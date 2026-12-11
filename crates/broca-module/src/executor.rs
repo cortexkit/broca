@@ -51,6 +51,9 @@ pub enum RunKind {
 /// fake.
 #[async_trait]
 pub trait RunExecutor: Send + Sync + 'static {
+    fn spend_budget(&self) -> Option<Arc<dyn broca_session_loop::spend_limit::BudgetOwner>> {
+        None
+    }
     /// Normalize an explicit joining temperature only for compatibility comparison. The outer
     /// `None` means model facts are unavailable and the actor must compare the value literally;
     /// `Some(None)` means this model omits temperature. This never changes the running request.
@@ -303,6 +306,8 @@ pub trait RunExecutor: Send + Sync + 'static {
 /// completes the control, admits the run by `broca_session_loop::admit::admission` and runs it
 /// through `writer`.
 pub struct StoreRunJob {
+    /// A metered run's in-memory budget state, shared across pauses and resume jobs.
+    pub spend_budget: Option<Arc<broca_session_loop::spend_limit::RunBudget>>,
     pub req: RunRequest,
     /// Caller-scoped credential selection carried separately from core's provider-agnostic
     /// request. The executor resolves it at admission and freezes only the resulting credential.
@@ -338,6 +343,8 @@ pub enum StoreRunMode {
     RecheckSignIn,
     /// At actor open, inspect sign-in and ask routing only; never resume the original account.
     ProbeSignIn,
+    /// Ask again at a durable spend-limit pause before writing a resume.
+    RecheckSpendLimit,
     /// End the session's unfinished run `Interrupted` without calling the model:
     /// `broca_session_loop::seal`.
     Seal(broca_core::seal::SealCause),
