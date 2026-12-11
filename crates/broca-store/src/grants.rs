@@ -146,6 +146,14 @@ pub enum GrantKind {
     Always,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RevokeOutcome {
+    Revoked,
+    NotFound,
+    KeptRegranted,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Grant {
     pub id: String,
@@ -565,11 +573,53 @@ impl GrantsStore {
     /// prevents a replayed answer page from recreating the deleted grant.
     pub fn revoke(&self, id: &str) -> Result<bool> {
         self.write(|tx| {
-            let key: Option<(String, String)> = tx.query_row("SELECT holder,provider FROM grants WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
-            let Some((holder, provider)) = key else { return Ok(false) };
-            tx.execute("DELETE FROM grants WHERE id=?1", [id])?;
-            tx.execute("INSERT INTO generations VALUES (?1,?2,1) ON CONFLICT(agent_id,provider) DO UPDATE SET generation=generation+1", params![holder, provider])?;
+            let key: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT holder,provider FROM grants WHERE id=?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((holder, provider)) = key else {
+                return Ok(false);
+            };
+            delete_grant(tx, id, &holder, &provider)?;
             Ok(true)
+        })
+    }
+
+    /// Apply a queued revoke without removing a grant given again after the request.
+    pub fn apply_revoke(
+        &self,
+        id: &str,
+        requested_at_ms: i64,
+        now_ms: i64,
+    ) -> Result<RevokeOutcome> {
+        self.write(|tx| {
+            // Like direct revoke, remove a stored run grant regardless of scope liveness:
+            // it cannot authorize an ended run, and revocation need not call the scope owner.
+            let row = tx
+                .query_row(
+                    "SELECT holder,provider,created_at_ms FROM grants
+                 WHERE id=?1 AND (expires_at_ms IS NULL OR expires_at_ms>?2)",
+                    params![id, now_ms],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((holder, provider, created_at_ms)) = row else {
+                return Ok(RevokeOutcome::NotFound);
+            };
+            if created_at_ms > requested_at_ms {
+                return Ok(RevokeOutcome::KeptRegranted);
+            }
+            delete_grant(tx, id, &holder, &provider)?;
+            Ok(RevokeOutcome::Revoked)
         })
     }
 
@@ -927,6 +977,12 @@ impl GrantsStore {
     }
 }
 
+fn delete_grant(tx: &Transaction<'_>, id: &str, holder: &str, provider: &str) -> Result<()> {
+    tx.execute("DELETE FROM grants WHERE id=?1", [id])?;
+    tx.execute("INSERT INTO generations VALUES (?1,?2,1) ON CONFLICT(agent_id,provider) DO UPDATE SET generation=generation+1", params![holder, provider])?;
+    Ok(())
+}
+
 fn read_call(conn: &Connection, batch_id: &str, now_ms: i64) -> Result<Option<HeldCall>> {
     let body: Option<String> = conn
         .query_row(
@@ -1027,6 +1083,68 @@ fn finalize(
     tx.execute("INSERT INTO late_cursors VALUES (?1,?2) ON CONFLICT(principal) DO UPDATE SET seq=excluded.seq", params![principal, seq])?;
     terminal.push((row.batch_id, row.admitted_at_ms));
     Ok(true)
+}
+
+#[cfg(test)]
+mod revoke_tests {
+    use super::*;
+
+    fn grant(store: &GrantsStore, key: &str, id: &str, decision: Decision, at: i64) {
+        let scope = ScopeIdentity {
+            owner: "direct".into(),
+            scope_ref: "run".into(),
+            scope_epoch: 1,
+        };
+        store
+            .put_card(&Card {
+                dedup_key: key.into(),
+                scope: scope.clone(),
+                agent_id: "agent".into(),
+                project_id: Some("project".into()),
+                provider: "provider".into(),
+                content: "{}".into(),
+                card_id: None,
+                state: CardState::Filing,
+            })
+            .unwrap();
+        store
+            .apply_answer(
+                &scope,
+                CardAnswer {
+                    dedup_key: key.into(),
+                    card_id: id.into(),
+                    decision,
+                    run_live: true,
+                },
+                at,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn durable_revoke_checks_row_liveness_and_time_and_advances_generation_once() {
+        use RevokeOutcome::*;
+        let store = GrantsStore::open_in_memory().unwrap();
+        grant(&store, "older", "grant", Decision::AllowAlways, 10);
+        assert_eq!(store.apply_revoke("missing", 10, 20).unwrap(), NotFound);
+        assert_eq!(store.apply_revoke("grant", 10, 20).unwrap(), Revoked);
+        assert_eq!(store.generation("agent", "provider").unwrap(), 1);
+        assert_eq!(store.apply_revoke("grant", 10, 21).unwrap(), NotFound);
+        assert_eq!(store.generation("agent", "provider").unwrap(), 1);
+        assert!(store.grants().unwrap().is_empty());
+
+        grant(&store, "newer", "grant", Decision::AllowAlways, 11);
+        assert_eq!(store.apply_revoke("grant", 10, 22).unwrap(), KeptRegranted);
+        assert_eq!(store.grants().unwrap()[0].created_at_ms, 11);
+        assert_eq!(store.generation("agent", "provider").unwrap(), 1);
+
+        grant(&store, "timed", "expired", Decision::Allow24h, 0);
+        assert_eq!(
+            store.apply_revoke("expired", 100, 86_400_000).unwrap(),
+            NotFound
+        );
+        assert_eq!(store.generation("agent", "provider").unwrap(), 1);
+    }
 }
 
 #[cfg(test)]

@@ -168,6 +168,12 @@ provider:
 - A flow that has read private content can use the listed providers and the providers allowed
   by the flow version you approved. Flows get no approval cards.
 
+Approvals can revoke saved grants even when the Model Runner is offline (`grant-revoke/v1`).
+When it starts, the Model Runner first catches up on pending revokes. A call relying on a saved
+approval waits up to two seconds for this catch-up, then follows the ordinary rules for a call
+without an approval. Saved denials still apply. Once the Model Runner has caught up, a later bus
+outage does not suspend saved approvals. The direct `permissions.revoke` operation is unchanged.
+
 ### Known limits
 
 - Unless a session restricts who can read it, any caller the daemon lets in can read the

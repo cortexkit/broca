@@ -6,12 +6,13 @@
 //! stream with nothing but the process's own wiring in between. The ck-bus credential service is
 //! a stand-in registered from this process; it mints user credentials from the private broker's
 //! own trust chain.
+#[path = "common/bus_fixture.rs"]
+mod bus_fixture;
 #[path = "common/routing_fixture.rs"]
 mod routing_fixture;
 #[path = "common/stored_log.rs"]
 mod stored_log;
 
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use broca_module_serve::{bus_events::now_ms, bus_events_nats::NatsPublisher};
 use broca_protocol::run_events::{RunEvent, RunEventDetail};
 use broca_protocol::{BindIdentity, PauseReason, RunFinishReason};
@@ -20,15 +21,10 @@ use broca_store::{
     SqliteStore,
 };
 use cortexkit_bus_naming::AccountNames;
-use cortexkit_bus_nats::{ConnectConfig, NatsConnection};
-use cortexkit_bus_testkit::{
-    trust::{box_root_id, signer_root_id, unix_now},
-    BusOptions, BusServer,
-};
+use cortexkit_bus_nats::NatsConnection;
+use cortexkit_bus_testkit::{BusOptions, BusServer};
 use cortexkit_bus_trait::{ContentDigest, DurableOwner, Stream, StreamCursor};
-use nkeys::KeyPair;
 use serde_json::json;
-use sha2::{Digest, Sha256};
 
 struct NoActor;
 #[async_trait::async_trait]
@@ -73,80 +69,12 @@ fn scratch() -> Scratch {
     Scratch(path)
 }
 
-fn jwt(signer: &KeyPair, subject: &str, nats: serde_json::Value) -> String {
-    let mut claims =
-        json!({"jti":"","iat":unix_now()-120,"iss":signer.public_key(),"sub":subject,"nats":nats});
-    claims["jti"] = format!("{:X}", Sha256::digest(claims.to_string())).into();
-    let input = format!(
-        "{}.{}",
-        URL_SAFE_NO_PAD.encode(br#"{"alg":"ed25519-nkey","typ":"JWT"}"#),
-        URL_SAFE_NO_PAD.encode(claims.to_string())
-    );
-    format!(
-        "{input}.{}",
-        URL_SAFE_NO_PAD.encode(signer.sign(input.as_bytes()).unwrap())
-    )
-}
-
 async fn fixture() -> Option<(BusServer, NatsConnection, AccountNames, String)> {
-    let bus = match BusServer::start(BusOptions {
-        directory: Some(scratch().path().join("broker")),
-        ..Default::default()
-    })
-    .await
-    {
-        Ok(bus) => bus,
-        Err(error) => {
-            cortexkit_bus_testkit::skip_or_fail(error);
-            return None;
-        }
-    };
-    println!("private NATS {}", bus.version);
-    let account = KeyPair::new_account();
-    // Testkit's default account has no JetStream quota. Provision only this disposable account.
-    let claims = json!({"type":"account","version":2,"signing_keys":[bus.trust.box_root_public()],"limits":{"subs":-1,"data":-1,"payload":-1,"imports":-1,"exports":-1,"wildcards":true,"conn":-1,"leaf":-1,"mem_storage":-1,"disk_storage":-1,"streams":-1,"consumer":-1},"default_permissions":{"pub":{},"sub":{}}});
-    std::fs::write(
-        bus.dir
-            .join("jwt")
-            .join(format!("{}.jwt", account.public_key())),
-        jwt(
-            &bus.trust.signer.root(&signer_root_id()).pair,
-            &account.public_key(),
-            claims,
-        ),
-    )
-    .unwrap();
-    let conn = fixture_connection(&bus, &account.public_key()).await;
-    let names = AccountNames::derive("box_broca_test").unwrap();
-    Some((bus, conn, names, account.public_key()))
-}
-
-async fn fixture_connection(bus: &BusServer, account_public: &str) -> NatsConnection {
-    let user = Arc::new(KeyPair::new_user());
-    let user_jwt = bus
-        .trust
-        .user_jwt(&box_root_id(), account_public, &user, unix_now() - 60);
-    let config = ConnectConfig::new(user.public_key()).unwrap();
-    let options = async_nats::ConnectOptions::with_jwt(user_jwt, move |nonce| {
-        let user = user.clone();
-        async move { user.sign(&nonce).map_err(async_nats::AuthError::new) }
-    });
-    NatsConnection::connect(&bus.url, options, config)
-        .await
-        .unwrap()
+    bus_fixture::fixture(&scratch().path().join("broker")).await
 }
 
 async fn provision(conn: &NatsConnection, names: &AccountNames) -> NatsPublisher {
-    let js = async_nats::jetstream::new(conn.client());
-    let stream = js
-        .create_stream(async_nats::jetstream::stream::Config {
-            name: names.streams().event.clone(),
-            subjects: vec![names.event_binding()],
-            duplicate_window: Duration::from_secs(120),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
+    let stream = bus_fixture::event_stream(conn, names).await;
     stream
         .create_consumer(async_nats::jetstream::consumer::pull::Config {
             durable_name: Some(AccountNames::module_consumer_name("prefrontal-core").unwrap()),
@@ -395,7 +323,7 @@ async fn real_bus_outage_queues_then_reconnect_resumes_identical_event() {
     })
     .await
     .unwrap();
-    let conn = fixture_connection(&broker, &account_public).await;
+    let conn = bus_fixture::fixture_connection(&broker, &account_public).await;
     let publisher = NatsPublisher {
         stream: conn.stream(names.streams().event.clone()),
         account: names,
@@ -421,70 +349,6 @@ async fn real_bus_outage_queues_then_reconnect_resumes_identical_event() {
 }
 
 // ---- one turn through the real daemon -----------------------------------------------------------
-
-/// The ck-bus credential service as broca reaches it: a management surface named `ckbus` that
-/// answers `ckbus.credential`, `ckbus.credential_renew` and `ckbus.nonce_sign` with a
-/// `{"result": ...}` body. It holds one user key, whose JWT the private broker's trust chain signs
-/// for the provisioned account, and signs the broker's connect nonce with it.
-struct FakeCkBus {
-    user: Arc<KeyPair>,
-    jwt: String,
-    acct: String,
-    server_url: String,
-    /// Every method broca asked for, in order.
-    methods: Arc<std::sync::Mutex<Vec<String>>>,
-}
-
-#[async_trait::async_trait]
-impl subc_client_rs::ModuleHandler for FakeCkBus {
-    async fn handle(
-        &self,
-        _ctx: subc_client_rs::RequestCtx,
-        body: Vec<u8>,
-    ) -> subc_client_rs::HandlerOutcome {
-        use base64::engine::general_purpose::STANDARD;
-        let request: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
-        let method = request["method"].as_str().unwrap_or_default().to_string();
-        self.methods.lock().unwrap().push(method.clone());
-        let public = self.user.public_key();
-        let exp = unix_now() + 3600;
-        let result = match method.as_str() {
-            "ckbus.credential" => json!({
-                "jwt": self.jwt,
-                "exp": exp,
-                "acct": self.acct,
-                "inbox_prefix": ConnectConfig::new(public.clone()).unwrap().inbox_prefix(),
-                "server_url": self.server_url,
-                "credential_public": public,
-            }),
-            "ckbus.credential_renew" => {
-                json!({"jwt": self.jwt, "exp": exp, "credential_public": public})
-            }
-            "ckbus.nonce_sign" => {
-                let nonce = STANDARD
-                    .decode(request["params"]["nonce_b64"].as_str().unwrap_or_default())
-                    .unwrap_or_default();
-                json!({"signature_b64": STANDARD.encode(self.user.sign(&nonce).unwrap())})
-            }
-            other => {
-                return subc_client_rs::HandlerOutcome::Error {
-                    code: "unknown_method".into(),
-                    message: format!("the ckbus stand-in does not serve {other}"),
-                }
-            }
-        };
-        subc_client_rs::HandlerOutcome::Response(
-            serde_json::to_vec(&json!({ "result": result })).unwrap(),
-        )
-    }
-
-    async fn on_bind(
-        &self,
-        _req: &subc_client_rs::RouteBindRequest,
-    ) -> subc_client_rs::BindDecision {
-        subc_client_rs::BindDecision::accept()
-    }
-}
 
 const GEMINI_MODEL: &str = "gemini-2.5-flash";
 
@@ -539,14 +403,10 @@ async fn serve_gemini() -> String {
 struct DaemonRig {
     daemon: tokio::process::Child,
     dir: std::path::PathBuf,
-    ckbus: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl Drop for DaemonRig {
     fn drop(&mut self) {
-        if let Some(task) = self.ckbus.take() {
-            task.abort();
-        }
         broca_test_support::kill_and_reap_tree(&mut self.daemon);
         broca_test_support::dump_rig_process_logs_on_failure(&self.dir, "daemon");
         broca_test_support::remove_rig_dir(&self.dir);
@@ -589,6 +449,14 @@ async fn real_daemon_turn_publishes_run_started_and_run_ended() {
         return;
     };
     let publisher = provision(&conn, &names).await;
+    let js = async_nats::jetstream::new(conn.client());
+    let stream = js.get_stream(&names.streams().event).await.unwrap();
+    let revokes = bus_fixture::event_reader(&stream, &names, "m_broca_revokes").await;
+    let confirmations = bus_fixture::event_reader(&stream, &names, "m_cingulate_revokes").await;
+    js.publish(
+        names.event_subject_with_reader("cingulate", "grant_revoke", 1, "broca").unwrap(),
+        (&br#"{"revoke_id":"offline-revoke","module":"broca","grant_id":"offline-grant","requested_at_ms":1500000}"#[..]).into(),
+    ).await.unwrap().await.unwrap();
     // A notice that belongs to no run, ahead of the turn's events, the way a `findings_changed`
     // lands when a finding appears while the rig starts. The reader below must step over it.
     let findings = names
@@ -625,6 +493,7 @@ async fn real_daemon_turn_publishes_run_started_and_run_ended() {
     for path in [&runtime_dir, &project, &state_root.join("catalog")] {
         std::fs::create_dir_all(path).unwrap();
     }
+    let grants = seed_offline_grant(&state_root);
     let project = project.canonicalize().unwrap();
     std::fs::write(
         state_root.join("catalog/fusiform-lkg.json"),
@@ -694,10 +563,9 @@ async fn real_daemon_turn_publishes_run_started_and_run_ended() {
             .spawn()
     })
     .expect("spawn ck-subc");
-    let mut rig = DaemonRig {
+    let rig = DaemonRig {
         daemon,
         dir: dir.clone(),
-        ckbus: None,
     };
     let connection_file = runtime_dir.join("subc-connection.json");
     broca_test_support::wait_until("the daemon's connection file", || async {
@@ -708,51 +576,13 @@ async fn real_daemon_turn_publishes_run_started_and_run_ended() {
         }
     })
     .await;
-    let user = Arc::new(KeyPair::new_user());
-    let methods = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let ckbus = FakeCkBus {
-        jwt: bus
-            .trust
-            .user_jwt(&box_root_id(), &account_public, &user, unix_now() - 60),
-        user,
-        acct: names.account().to_string(),
-        server_url: bus.url.clone(),
-        methods: methods.clone(),
-    };
-    let manifest = subc_protocol::manifest::ModuleManifest::builder("ckbus", "0.0.0")
-        .provides(vec![
-            subc_protocol::manifest::ProviderRole::ManagementSurface {
-                operations: [
-                    "ckbus.credential",
-                    "ckbus.credential_renew",
-                    "ckbus.nonce_sign",
-                ]
-                .iter()
-                .map(|name| subc_protocol::manifest::ManagementOperation {
-                    name: name.to_string(),
-                    kind: subc_protocol::manifest::ManagementOperationKind::Mutate,
-                    description: None,
-                })
-                .collect(),
-                config_schema: json!({}),
-                observability: Vec::new(),
-                identity_scope: Vec::new(),
-                concurrency: subc_protocol::manifest::Concurrency::ModuleManaged,
-            },
-        ])
-        .build();
-    let (_, serving) = subc_client_rs::serve_with_handle(&connection_file, manifest, ckbus)
-        .await
-        .expect("register the ckbus stand-in");
-    rig.ckbus = Some(tokio::spawn(async move {
-        let _ = serving.await;
-    }));
+    let ckbus = bus_fixture::serve_ckbus(&connection_file, &bus, &account_public, &names).await;
 
     // Events a run records before the publisher learns its account wait in memory until it does.
     // Send the turn once ck-bus has issued the credential, so this test watches events published
     // as the run records them.
     broca_test_support::wait_until("broca's ckbus.credential request", || async {
-        let seen = methods.lock().unwrap().clone();
+        let seen = ckbus.methods.lock().unwrap().clone();
         if seen.iter().any(|method| method == "ckbus.credential") {
             Ok(())
         } else {
@@ -760,6 +590,7 @@ async fn real_daemon_turn_publishes_run_started_and_run_ended() {
         }
     })
     .await;
+    assert_offline_grant_revoked(&names, &revokes, &confirmations, &grants).await;
 
     // One ordinary turn.
     let caller = broca_subc::SubcConnection::connect(&connection_file)
@@ -923,6 +754,87 @@ async fn real_daemon_turn_publishes_run_started_and_run_ended() {
     assert_eq!(events["bus_outbox_dropped"], 0, "{events}");
     assert_eq!(events["bus_store_batches_dropped"], 0, "{events}");
     drop(rig);
+}
+
+fn seed_offline_grant(state_root: &std::path::Path) -> broca_store::grants::GrantsStore {
+    use broca_store::grants::{Card, CardAnswer, CardState, Decision, GrantsStore, ScopeIdentity};
+    let grants = GrantsStore::open(state_root.join("grants.db")).unwrap();
+    let scope = ScopeIdentity {
+        owner: "direct".into(),
+        scope_ref: "run".into(),
+        scope_epoch: 1,
+    };
+    grants
+        .put_card(&Card {
+            dedup_key: "seed".into(),
+            scope: scope.clone(),
+            agent_id: "agent".into(),
+            project_id: Some("project".into()),
+            provider: "provider".into(),
+            content: "{}".into(),
+            card_id: None,
+            state: CardState::Filing,
+        })
+        .unwrap();
+    grants
+        .apply_answer(
+            &scope,
+            CardAnswer {
+                dedup_key: "seed".into(),
+                card_id: "offline-grant".into(),
+                decision: Decision::AllowAlways,
+                run_live: false,
+            },
+            1_000_000,
+        )
+        .unwrap();
+    grants
+}
+
+async fn assert_offline_grant_revoked(
+    names: &AccountNames,
+    revokes: &async_nats::jetstream::consumer::PullConsumer,
+    confirmations: &async_nats::jetstream::consumer::PullConsumer,
+    grants: &broca_store::grants::GrantsStore,
+) {
+    use futures::StreamExt;
+    let confirmed = broca_test_support::wait_until("offline grant revoke confirmation", || async {
+        confirmations
+            .fetch()
+            .max_messages(1)
+            .expires(Duration::from_secs(1))
+            .messages()
+            .await
+            .map_err(|error| error.to_string())?
+            .next()
+            .await
+            .ok_or_else(|| "no confirmation available".to_owned())?
+            .map_err(|error| error.to_string())
+    })
+    .await;
+    assert_eq!(
+        confirmed.subject.as_str(),
+        names
+            .event_subject_with_reader("broca", "grant_revoke_applied", 1, "cingulate",)
+            .unwrap()
+    );
+    let payload: serde_json::Value = serde_json::from_slice(&confirmed.payload).unwrap();
+    assert_eq!(payload["revoke_id"], "offline-revoke");
+    assert_eq!(payload["grant_id"], "offline-grant");
+    assert_eq!(payload["outcome"], "revoked");
+    assert!(payload["applied_at_ms"].as_i64().unwrap() >= 1_500_000);
+    confirmed.ack().await.unwrap();
+    assert!(grants.grants().unwrap().is_empty());
+    broca_test_support::wait_until("revoke durable acknowledged", || async {
+        let info = revokes
+            .get_info()
+            .await
+            .map_err(|error| error.to_string())?;
+        (info.num_pending == 0 && info.num_ack_pending == 0)
+            .then_some(())
+            .ok_or_else(|| format!("revoke still pending: {info:?}"))
+    })
+    .await;
 }
 
 /// Seconds from a turn's terminal to both of its lifecycle events on the stream.

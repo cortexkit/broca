@@ -6,14 +6,19 @@
 //! holders in one process would retire each other's keys on every issue.
 
 use crate::bus_events::{now_ms, BusConnection, BusConnector};
+use crate::grant_revokes::{self, Applied, Delivery, Inbox, InitialDrain};
+use async_nats::jetstream::consumer::PullConsumer;
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use broca_protocol::BindIdentity;
 use broca_store::bus_events::{BusPublisher, Publication};
 use broca_subc::{connection::RouteOpenRetry, SubcConnection};
 use cortexkit_bus_naming::AccountNames;
-use cortexkit_bus_nats::{CloseOutcome, ConnectConfig, NatsConnection, NatsStream};
+use cortexkit_bus_nats::{
+    CloseOutcome, ConnectConfig, NatsConnection, NatsConnectionState, NatsStream,
+};
 use cortexkit_bus_trait::{DurableOwner, PublishReceipt, Stream, StreamCursor};
+use futures::StreamExt;
 use serde::Deserialize;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::sync::Mutex;
@@ -657,9 +662,11 @@ impl NatsPublisher {
 #[async_trait]
 trait Link: Send + Sync {
     fn credential_public(&self) -> &str;
+    fn closed(&self) -> bool;
     async fn publish(&self, event: &Publication) -> Result<PublishReceipt, String>;
     async fn publish_live(&self, subject: &str, body: Vec<u8>) -> Result<(), String>;
     async fn attach_compaction(&self) -> Result<Box<dyn StreamCursor>, String>;
+    async fn attach_revokes(&self) -> Result<PullConsumer, String>;
     async fn close(&self, deadline: Duration) -> Result<CloseOutcome, String>;
 }
 
@@ -682,6 +689,9 @@ impl Link for NatsLink {
     fn credential_public(&self) -> &str {
         &self.credential_public
     }
+    fn closed(&self) -> bool {
+        *self.publisher.connection.connection_state().borrow() == NatsConnectionState::Closed
+    }
     async fn publish(&self, event: &Publication) -> Result<PublishReceipt, String> {
         self.publisher.publish(event).await
     }
@@ -695,6 +705,14 @@ impl Link for NatsLink {
     }
     async fn attach_compaction(&self) -> Result<Box<dyn StreamCursor>, String> {
         attach_compaction(&self.publisher.connection, &self.publisher.account).await
+    }
+    async fn attach_revokes(&self) -> Result<PullConsumer, String> {
+        event_consumer(
+            &self.publisher.connection,
+            &self.publisher.account,
+            grant_revokes::DURABLE,
+        )
+        .await
     }
     async fn close(&self, deadline: Duration) -> Result<CloseOutcome, String> {
         self.publisher
@@ -753,6 +771,142 @@ impl NatsConnector {
             .await
             .clone()
             .ok_or_else(|| "ckbus publisher absent".into())
+    }
+
+    pub fn spawn_grant_revokes(
+        self: &Arc<Self>,
+        store: Arc<broca_store::grants::GrantsStore>,
+        drain: Arc<InitialDrain>,
+        stop: tokio_util::sync::CancellationToken,
+    ) -> tokio::task::JoinHandle<()> {
+        let connector = self.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = stop.cancelled() => (),
+                _ = grant_revokes::run(&store, &drain, crate::llm_tools::held::epoch_ms, || connector.revoke_inbox()) => (),
+            }
+        })
+    }
+
+    async fn revoke_inbox(&self) -> Result<Box<dyn Inbox>, String> {
+        let publisher = self.shared_publisher().await?;
+        let link = publisher.connected_link().await?;
+        let consumer = match link.attach_revokes().await {
+            Ok(consumer) => consumer,
+            Err(error) => {
+                // A missing durable is a topology problem, not a reason to interrupt
+                // everyone else using this connection. Replace it only if it cannot reconnect.
+                if link.closed() {
+                    publisher.redial_after(&link).await;
+                }
+                return Err(error);
+            }
+        };
+        let confirmation_subject = publisher
+            .account
+            .event_subject_with_reader("broca", "grant_revoke_applied", 1, "cingulate")
+            .map_err(|error| error.to_string())?;
+        let revoke_subject = publisher
+            .account
+            .event_subject_with_reader("cingulate", "grant_revoke", 1, "broca")
+            .map_err(|error| error.to_string())?;
+        Ok(Box::new(RevokeInbox {
+            consumer,
+            publisher,
+            confirmation_subject,
+            revoke_subject,
+        }))
+    }
+}
+
+struct RevokeInbox {
+    consumer: PullConsumer,
+    publisher: Arc<LazyPublisher>,
+    confirmation_subject: String,
+    revoke_subject: String,
+}
+
+#[async_trait]
+impl Inbox for RevokeInbox {
+    async fn pull(&self, draining: bool) -> Result<Option<Box<dyn Delivery>>, String> {
+        // Check for a backlog immediately on startup. Once caught up, let the broker wait
+        // for the next event instead of sending repeated no-wait requests to an idle durable.
+        let expires = Duration::from_secs(1);
+        let mut batch = if draining {
+            self.consumer
+                .fetch()
+                .max_messages(1)
+                .expires(expires)
+                .messages()
+                .await
+        } else {
+            self.consumer
+                .batch()
+                .max_messages(1)
+                .expires(expires)
+                .messages()
+                .await
+        }
+        .map_err(|error| format!("pull {}: {error}", grant_revokes::DURABLE))?;
+        // The broker expires an empty batch. If it never answers, reconnect with backoff
+        // rather than treating the client's local timeout as an empty broker response.
+        let Some(message) = tokio::time::timeout(expires + Duration::from_secs(2), batch.next())
+            .await
+            .map_err(|_| format!("{} pull timed out", grant_revokes::DURABLE))?
+            .transpose()
+            .map_err(|error| format!("read {}: {error}", grant_revokes::DURABLE))?
+        else {
+            return Ok(None);
+        };
+        let info = message
+            .info()
+            .map_err(|_| "grant revoke is missing JetStream delivery metadata")?;
+        if message.subject.as_str() != self.revoke_subject
+            || info.stream != self.publisher.account.streams().event
+            || info.consumer != grant_revokes::DURABLE
+        {
+            return Err("grant revoke delivery does not match the bound consumer".into());
+        }
+        Ok(Some(Box::new(message)))
+    }
+
+    async fn is_empty(&self) -> Result<bool, String> {
+        let info = self
+            .consumer
+            .get_info()
+            .await
+            .map_err(|error| format!("read {} backlog: {error}", grant_revokes::DURABLE))?;
+        Ok(info.num_pending == 0 && info.num_ack_pending == 0)
+    }
+
+    async fn confirm(&self, applied: &Applied) -> Result<(), String> {
+        // A duplicate receipt is also success: the same revoke already has a confirmation
+        // stored on the broker, but its source message may not have been acked yet.
+        let _receipt = self
+            .publisher
+            .publish(&Publication {
+                event_key: format!("broca:grant_revoke_applied:{}", applied.revoke_id),
+                subject: self.confirmation_subject.clone(),
+                headers: Default::default(),
+                body: serde_json::to_vec(applied).map_err(|e| e.to_string())?,
+                digest: None,
+                inline: true,
+            })
+            .await?;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl Delivery for async_nats::jetstream::Message {
+    fn body(&self) -> &[u8] {
+        &self.payload
+    }
+
+    async fn ack(&self) -> Result<(), String> {
+        self.double_ack()
+            .await
+            .map_err(|error| format!("ack grant revoke: {error}"))
     }
 }
 
@@ -839,20 +993,34 @@ pub async fn attach_compaction(
     connection: &NatsConnection,
     account: &AccountNames,
 ) -> Result<Box<dyn StreamCursor>, String> {
+    event_consumer(connection, account, "m_broca").await?;
+    let cursor = connection
+        .stream(account.streams().event.clone())
+        .consumer(DurableOwner::Module("broca"))
+        .await
+        .map_err(|_| "m_broca attach failed")?;
+    Ok(Box::new(cursor))
+}
+
+async fn event_consumer(
+    connection: &NatsConnection,
+    account: &AccountNames,
+    durable: &str,
+) -> Result<PullConsumer, String> {
     let spec = cortexkit_bus_naming::event_consumer_specs(account)
         .map_err(|e| e.to_string())?
         .into_iter()
-        .find(|spec| spec.consumer.durable == "m_broca")
-        .ok_or("m_broca consumer spec absent")?;
+        .find(|spec| spec.consumer.durable == durable)
+        .ok_or_else(|| format!("{durable} consumer spec absent"))?;
     let consumer = async_nats::jetstream::new(connection.client())
         .get_consumer_from_stream::<async_nats::jetstream::consumer::pull::Config, _, _>(
             &spec.consumer.durable,
             &spec.consumer.stream,
         )
         .await
-        .map_err(|_| "m_broca consumer unavailable")?;
+        .map_err(|_| format!("{durable} consumer unavailable"))?;
     let config = &consumer.cached_info().config;
-    if config.durable_name.as_deref() != Some("m_broca")
+    if config.durable_name.as_deref() != Some(durable)
         || config.deliver_subject.is_some()
         || config.ack_policy != async_nats::jetstream::consumer::AckPolicy::Explicit
         || config.deliver_policy != async_nats::jetstream::consumer::DeliverPolicy::All
@@ -861,14 +1029,11 @@ pub async fn attach_compaction(
         || config.filter_subjects != spec.consumer.filter_subjects
         || !config.filter_subject.is_empty()
     {
-        return Err("m_broca consumer configuration does not match ModuleEventConsumerSpec".into());
+        return Err(format!(
+            "{durable} consumer configuration does not match ModuleEventConsumerSpec"
+        ));
     }
-    let cursor = connection
-        .stream(spec.consumer.stream)
-        .consumer(DurableOwner::Module("broca"))
-        .await
-        .map_err(|_| "m_broca attach failed")?;
-    Ok(Box::new(cursor))
+    Ok(consumer)
 }
 
 /// The connection every publish and the compaction consumer share, opened on first use.
@@ -1369,6 +1534,9 @@ mod tests {
         fn credential_public(&self) -> &str {
             &self.connection.inbox_key
         }
+        fn closed(&self) -> bool {
+            self.connection.closed.load(Ordering::SeqCst)
+        }
         async fn publish_live(&self, subject: &str, body: Vec<u8>) -> Result<(), String> {
             self.broker
                 .live
@@ -1395,6 +1563,9 @@ mod tests {
         }
         async fn attach_compaction(&self) -> Result<Box<dyn StreamCursor>, String> {
             Err("the fake broker has no compaction stream".into())
+        }
+        async fn attach_revokes(&self) -> Result<PullConsumer, String> {
+            Err("the fake broker has no grant revoke consumer".into())
         }
         async fn close(&self, deadline: Duration) -> Result<CloseOutcome, String> {
             assert!(deadline <= Duration::from_secs(3));

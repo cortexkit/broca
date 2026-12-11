@@ -18,6 +18,7 @@ use broca_subc::{
 use serde_json::{json, Value};
 
 use super::held::not_started;
+use crate::grant_revokes::InitialDrain;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunLiveness {
@@ -130,6 +131,7 @@ pub struct Consent {
     locks: Locks,
     feeds: Locks,
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
+    revoke_drain: Option<Arc<InitialDrain>>,
 }
 
 impl Consent {
@@ -143,12 +145,24 @@ impl Consent {
             locks: Mutex::new(HashMap::new()),
             feeds: Mutex::new(HashMap::new()),
             clock: Arc::new(super::held::epoch_ms),
+            revoke_drain: None,
         }
     }
 
     pub fn with_clock(mut self, clock: Arc<dyn Fn() -> i64 + Send + Sync>) -> Self {
         self.clock = clock;
         self
+    }
+
+    pub fn with_revoke_drain(mut self, drain: Arc<InitialDrain>) -> Self {
+        self.revoke_drain = Some(drain);
+        self
+    }
+
+    fn pending_revoke_drain(&self) -> Option<&InitialDrain> {
+        self.revoke_drain
+            .as_deref()
+            .filter(|drain| !drain.is_complete())
     }
 
     fn key_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -195,6 +209,33 @@ impl Consent {
         Ok(card_key(agent, provider, scope, generation))
     }
 
+    pub(super) async fn lock_admission_card(
+        &self,
+        agent: &str,
+        provider: &str,
+        scope: &ScopeIdentity,
+        now: i64,
+        bypass_settled_allow: bool,
+    ) -> Result<(String, tokio::sync::OwnedMutexGuard<()>), GrantsError> {
+        let mut key = self.dedup_key(agent, provider, scope, now)?;
+        loop {
+            let guard = self.key_lock(&key).lock_owned().await;
+            // Restart fallback needs a new card, not a grant generation change: a fresh
+            // answer to another card may be authorizing its waiting calls concurrently.
+            // The card lock keeps a pending card from settling between this check and admission.
+            if bypass_settled_allow
+                && self
+                    .store
+                    .card(&key)?
+                    .is_some_and(|card| card.state == CardState::Allowed)
+            {
+                key = super::admission::hash(&json!({"after_settled_consent_card": key}));
+                continue;
+            }
+            return Ok((key, guard));
+        }
+    }
+
     pub async fn granted(
         &self,
         scope: &SessionScope,
@@ -211,6 +252,49 @@ impl Consent {
     /// can report which one released a call. `project_id` must come from the scope's daemon
     /// stamp; without it only run and 24-hour grants can match.
     pub async fn releasing_grant(
+        &self,
+        scope: &SessionScope,
+        project_id: Option<&str>,
+        provider: &str,
+        now: i64,
+    ) -> Result<Option<Grant>, GrantsError> {
+        if self.pending_revoke_drain().is_some() {
+            return Ok(None);
+        }
+        self.matching_grant(scope, project_id, provider, now).await
+    }
+
+    /// Wait only if a standing grant would release the call. Re-read all authority after the
+    /// wait: the drain may have revoked the grant we found, or it may no longer cover the call.
+    pub(super) async fn admission_grant(
+        &self,
+        scope: &SessionScope,
+        project_id: Option<&str>,
+        provider: &str,
+        now: i64,
+    ) -> Result<(Option<Grant>, bool), GrantsError> {
+        let Some(drain) = self.pending_revoke_drain() else {
+            return Ok((
+                self.matching_grant(scope, project_id, provider, now)
+                    .await?,
+                false,
+            ));
+        };
+        let covered = self
+            .matching_grant(scope, project_id, provider, now)
+            .await?
+            .is_some();
+        if (covered && drain.wait().await) || (!covered && drain.is_complete()) {
+            return Ok((
+                self.matching_grant(scope, project_id, provider, (self.clock)())
+                    .await?,
+                false,
+            ));
+        }
+        Ok((None, true))
+    }
+
+    async fn matching_grant(
         &self,
         scope: &SessionScope,
         project_id: Option<&str>,
@@ -294,18 +378,18 @@ impl Consent {
         body: Value,
         now: i64,
     ) -> Result<HeldCall, GrantsError> {
-        self.file_with_admission(request, body, now, |_| {}).await
+        let guard = self.key_lock(&request.dedup_key).lock_owned().await;
+        self.file_locked(request, body, now, guard, |_| {}).await
     }
 
-    pub(super) async fn file_with_admission(
+    pub(super) async fn file_locked(
         &self,
         request: HoldRequest,
         body: Value,
         now: i64,
+        filing_guard: tokio::sync::OwnedMutexGuard<()>,
         admitted: impl FnOnce(&HeldCall) + Send,
     ) -> Result<HeldCall, GrantsError> {
-        let lock = self.key_lock(&request.dedup_key);
-        let filing_guard = lock.lock().await;
         let recovering = self
             .store
             .card(&request.dedup_key)?
@@ -340,7 +424,7 @@ impl Consent {
         if current.state == CardState::Pending && current.content == card.content {
             self.store.put_card(&current)?;
         } else if matches!(current.state, CardState::Allowed | CardState::Denied) {
-            self.settle_calls(&current, now).await?;
+            self.settle_calls(&current, now, false).await?;
         } else {
             self.store.put_card(&card)?;
             if recovering {
@@ -451,7 +535,7 @@ impl Consent {
             }
         }
         if let Some(card) = self.store.card(key)? {
-            self.settle_calls(&card, (self.clock)()).await?;
+            self.settle_calls(&card, (self.clock)(), false).await?;
         }
         Ok(())
     }
@@ -504,6 +588,7 @@ impl Consent {
                 }
             }
             let mut answers = Vec::new();
+            let mut newly_answered = std::collections::HashSet::new();
             let mut duplicates = Vec::new();
             let mut terminal = Vec::new();
             for record in records {
@@ -528,6 +613,9 @@ impl Consent {
                     continue;
                 }
                 if let Some(answer) = self.answer(&card, scope, &record).await {
+                    if matches!(card.state, CardState::Filing | CardState::Pending) {
+                        newly_answered.insert(key.to_owned());
+                    }
                     if let Some(id) = &card.card_id {
                         if id != &record.elicitation_id {
                             duplicates.push(id.clone());
@@ -544,7 +632,8 @@ impl Consent {
                     if card.card_id.as_deref() != Some(&answer.card_id) {
                         duplicates.push(answer.card_id.clone());
                     }
-                    self.settle_calls(&card, decided_at).await?;
+                    self.settle_calls(&card, decided_at, newly_answered.remove(&card.dedup_key))
+                        .await?;
                 }
             }
             // An explicit decision, including one for an older id adopted during recovery,
@@ -670,19 +759,27 @@ impl Consent {
         if self.finish_terminal_card(&current, &record, (self.clock)())? {
             return Ok(false);
         }
+        let mut newly_answered = false;
         if let Some(answer) = self.answer(&current, &scope, &record).await {
+            newly_answered = matches!(current.state, CardState::Filing | CardState::Pending);
             self.store
                 .apply_answer(&current.scope, answer, (self.clock)())?;
         }
         let current = self.store.card(key)?.unwrap_or(current);
-        self.settle_calls(&current, (self.clock)()).await?;
+        self.settle_calls(&current, (self.clock)(), newly_answered)
+            .await?;
         Ok(matches!(
             current.state,
             CardState::Pending | CardState::Filing
         ))
     }
 
-    async fn settle_calls(&self, card: &Card, now: i64) -> Result<(), GrantsError> {
+    async fn settle_calls(
+        &self,
+        card: &Card,
+        now: i64,
+        newly_answered: bool,
+    ) -> Result<(), GrantsError> {
         let rows = self.store.card_calls(&card.dedup_key, now)?;
         match card.state {
             CardState::Denied => {
@@ -697,6 +794,11 @@ impl Consent {
                 }
             }
             CardState::Allowed => {
+                // A fresh answer approves calls already waiting on this card, not later calls
+                // reusing its standing grant before the initial revoke drain.
+                if !newly_answered && self.pending_revoke_drain().is_some() {
+                    return Ok(());
+                }
                 // Read before the grant, as in `resume_granted`: authorization refuses the
                 // grant if a revoke committed after this point.
                 let generation = self.store.generation(&card.agent_id, &card.provider)?;

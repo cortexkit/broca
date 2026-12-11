@@ -1480,16 +1480,25 @@ impl LlmTools {
             }
             Err(error) => return refused(self.consent_unavailable(error)),
         }
-        match consent
-            .releasing_grant(&bind.scope, stamped_project_id, call.provider, now)
+        let bypass_settled_allow = match consent
+            .admission_grant(&bind.scope, stamped_project_id, call.provider, now)
             .await
         {
-            Ok(Some(grant)) => {
+            Ok((Some(grant), _)) => {
                 self.count(ConsentOutcome::ReleasedByGrant);
                 self.note_release(&grant, &bind.scope.scope_ref);
                 return Held::Released;
             }
-            Ok(None) => {}
+            Ok((None, bypass_settled_allow)) => bypass_settled_allow,
+            Err(error) => return refused(self.consent_unavailable(error)),
+        };
+        // A deny can land while a covered call waits for the revoke reader.
+        match consent.store.denied(agent, &identity, call.provider) {
+            Ok(false) => {}
+            Ok(true) => {
+                self.count(ConsentOutcome::DeniedByStandingDeny);
+                return refused(super::held::not_started("denied").into_bytes());
+            }
             Err(error) => return refused(self.consent_unavailable(error)),
         }
         if consent_reason != "consent_required" {
@@ -1509,8 +1518,11 @@ impl LlmTools {
             return refused(super::held::not_started("consent_unavailable").into_bytes());
         };
         let sources = self.private_content.card_sources(scope).await;
-        let dedup_key = match consent.dedup_key(agent, call.provider, &identity, now) {
-            Ok(key) => key,
+        let (dedup_key, card_guard) = match consent
+            .lock_admission_card(agent, call.provider, &identity, now, bypass_settled_allow)
+            .await
+        {
+            Ok(key_and_guard) => key_and_guard,
             Err(error) => return refused(self.consent_unavailable(error)),
         };
         let body = match broca_subc::consent_card::private_content_card_for_project(
@@ -1524,7 +1536,7 @@ impl LlmTools {
             Err(error) => return refused(self.consent_unavailable(error)),
         };
         let filed = consent
-            .file_with_admission(
+            .file_locked(
                 HoldRequest {
                     project_id: stamped_project_id.map(str::to_owned),
                     batch_id: call.batch_id,
@@ -1543,6 +1555,7 @@ impl LlmTools {
                 },
                 body,
                 now,
+                card_guard,
                 |row| retain(row, bind),
             )
             .await;

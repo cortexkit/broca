@@ -90,7 +90,7 @@ cortexkit-role-budget = "=0.1.1"
 cortexkit-role-llm-runner = "=0.10.22"
 # Recorded v1 requests must keep the exact tag-rendering bytes of their original contract.
 cortexkit-role-llm-runner-v1 = { package = "cortexkit-role-llm-runner", version = "=0.7.48" }
-cortexkit-bus-naming = "=0.5.12"
+cortexkit-bus-naming = "=0.5.18"
 cortexkit-bus-trait = "=0.3.1"
 cortexkit-bus-nats = "=0.5.10"
 cortexkit-role-llm-runner-conformance = "=0.19.22"

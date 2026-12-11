@@ -190,7 +190,11 @@ impl ConsentIo for FakeIo {
 }
 
 fn coordinator(store: Arc<GrantsStore>, io: Arc<FakeIo>, clock: Arc<AtomicI64>) -> Arc<Consent> {
-    Arc::new(Consent::new(store, io).with_clock(Arc::new(move || clock.load(Ordering::SeqCst))))
+    Arc::new(clock_consent(store, io, clock))
+}
+
+fn clock_consent(store: Arc<GrantsStore>, io: Arc<FakeIo>, clock: Arc<AtomicI64>) -> Consent {
+    Consent::new(store, io).with_clock(Arc::new(move || clock.load(Ordering::SeqCst)))
 }
 
 #[test]
@@ -1005,10 +1009,20 @@ struct ProjectRig {
 
 impl ProjectRig {
     fn new() -> Self {
+        Self::with_revoke_drain(None)
+    }
+
+    fn with_revoke_drain(
+        drain: Option<Arc<broca_module_serve::grant_revokes::InitialDrain>>,
+    ) -> Self {
         let store = Arc::new(GrantsStore::open_in_memory().unwrap());
         let io = Arc::new(FakeIo::default());
         let clock = Arc::new(AtomicI64::new(1000));
-        let consent = coordinator(store.clone(), io.clone(), clock.clone());
+        let consent = clock_consent(store.clone(), io.clone(), clock.clone());
+        let consent = match drain {
+            Some(drain) => consent.with_revoke_drain(drain),
+            None => consent,
+        };
         let provider = Arc::new(Provider::default());
         let system_clock = clock.clone();
         let system = SystemOne::new(
@@ -1030,7 +1044,7 @@ impl ProjectRig {
                     store.clone(),
                     "consent-test".into(),
                 )))
-                .with_consent(consent, stop.clone()),
+                .with_consent(Arc::new(consent), stop.clone()),
         );
         Self {
             tools,
@@ -1098,6 +1112,129 @@ impl Drop for ProjectRig {
     fn drop(&mut self) {
         self.stop.cancel();
     }
+}
+
+#[cfg(feature = "test-clock")]
+#[tokio::test(start_paused = true)]
+async fn revoke_start_gate_waits_then_files_a_new_card_and_honors_its_answer() {
+    let drain = Arc::new(broca_module_serve::grant_revokes::InitialDrain::default());
+    let rig = ProjectRig::with_revoke_drain(Some(drain.clone()));
+    assert_eq!(
+        rig.call("run", Some("project-a"), "first").await["held"]["reason"],
+        "consent"
+    );
+    // A real answer authorizes its own held call while the bus is still down.
+    let old = rig.allow_always().await;
+    broca_test_support::wait_until("fresh card can execute before the drain", || async {
+        (rig.provider.0.load(Ordering::SeqCst) == 1)
+            .then_some(())
+            .ok_or_else(|| "the fresh in-call approval has not executed".to_owned())
+    })
+    .await;
+
+    // The old answer may not release another call, even on the same scope and card key.
+    let mut again = std::pin::pin!(rig.call("run", Some("project-a"), "again"));
+    let before_wait = tokio::time::Instant::now();
+    assert!(tokio::time::timeout_at(
+        before_wait + std::time::Duration::from_millis(1990),
+        &mut again
+    )
+    .await
+    .is_err());
+    assert_eq!(rig.io.requests.lock().unwrap().len(), 1);
+    let reply =
+        tokio::time::timeout_at(before_wait + std::time::Duration::from_millis(2010), again)
+            .await
+            .expect("the two-second drain wait expired");
+    assert_eq!(reply["held"]["reason"], "consent");
+    assert_eq!(rig.provider.0.load(Ordering::SeqCst), 1);
+    let cards = rig.io.requests.lock().unwrap().clone();
+    assert_eq!(cards.len(), 2);
+    assert_ne!(cards[0]["dedup_key"], cards[1]["dedup_key"]);
+    assert_eq!(rig.store.grants().unwrap()[0].id, old.id);
+
+    let mut after = std::pin::pin!(rig.call("another-run", Some("project-a"), "after"));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(10), &mut after)
+            .await
+            .is_err()
+    );
+    drain.complete_for_test();
+    assert!(after.await.get("held").is_none());
+    assert_eq!(rig.provider.0.load(Ordering::SeqCst), 2);
+    assert_eq!(rig.io.requests.lock().unwrap().len(), 2);
+}
+
+#[cfg(feature = "test-clock")]
+#[tokio::test(start_paused = true)]
+async fn revoke_start_gate_reads_grants_again_after_the_drain() {
+    let drain = Arc::new(broca_module_serve::grant_revokes::InitialDrain::default());
+    let rig = ProjectRig::with_revoke_drain(Some(drain.clone()));
+    decide(
+        &rig.store,
+        "previous-run",
+        "timed-allow",
+        Decision::Allow24h,
+    );
+    let mut call = std::pin::pin!(rig.call("run", Some("project-a"), "recheck"));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(10), &mut call)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        rig.store.apply_revoke("timed-allow", 1000, 1000).unwrap(),
+        broca_store::grants::RevokeOutcome::Revoked
+    );
+    drain.complete_for_test();
+    assert_eq!(call.await["held"]["reason"], "consent");
+    assert_eq!(rig.provider.0.load(Ordering::SeqCst), 0);
+    assert_eq!(rig.io.requests.lock().unwrap().len(), 1);
+}
+
+#[cfg(feature = "test-clock")]
+#[tokio::test(start_paused = true)]
+async fn revoke_start_gate_does_not_delay_a_standing_deny() {
+    let drain = Arc::new(broca_module_serve::grant_revokes::InitialDrain::default());
+    let rig = ProjectRig::with_revoke_drain(Some(drain));
+    decide(&rig.store, "previous-run", "allow", Decision::Allow24h);
+    decide(&rig.store, "run", "deny", Decision::Deny);
+    let mut stamp = run_stamp();
+    let SendScope::Stamped(bind) = &mut stamp else {
+        unreachable!()
+    };
+    bind.scope.scope_ref = "run".into();
+    bind.scope.run_id = Some("run".into());
+    let request = json!({"name":"llm_classify", "arguments":args("typesafe/jev-1.13.0"), "call_key":"denied"}).to_string();
+    let principal = BindPrincipal::Reserved {
+        module_id: "caller".into(),
+    };
+    let before = tokio::time::Instant::now();
+    let body = rig
+        .tools
+        .answer_for_consumer_in_project(
+            request.as_bytes(),
+            Some(&principal),
+            &stamp,
+            ConsumerFormat {
+                result_format: None,
+                held_reply: true,
+            },
+            Some("project-a"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        before.elapsed(),
+        std::time::Duration::ZERO,
+        "a standing deny does not wait"
+    );
+    assert_eq!(
+        body,
+        broca_module_serve::llm_tools::held::not_started("denied").into_bytes()
+    );
+    assert!(rig.io.requests.lock().unwrap().is_empty());
+    assert_eq!(rig.provider.0.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

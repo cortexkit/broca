@@ -978,6 +978,12 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
             .map_err(|error| ServeIoError(format!("open grants store: {error}")))?,
     );
     startup.finished("llm_tools_store_open");
+    let revoke_drain = Arc::new(broca_module_serve::grant_revokes::InitialDrain::default());
+    let _grant_revokes = bus_connector.spawn_grant_revokes(
+        grants_store.clone(),
+        revoke_drain.clone(),
+        registry.stopping_signal(),
+    );
     let held_calls = Arc::new(broca_module_serve::llm_tools::held::HeldCalls::new(
         grants_store,
         broca_module_serve::serve::process_launch_id().into(),
@@ -1003,17 +1009,22 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
             None => tools,
         }
     };
-    let llm_tools = Arc::new(llm_tools.with_held(held_calls.clone()).with_consent(
-        Arc::new(broca_module_serve::llm_tools::consent::Consent::new(
-            held_calls.store.clone(),
-            Arc::new(broca_module_serve::llm_tools::consent::SubcConsentIo::new(
-                plan_conn.clone(),
-                llm_tools_identity,
-                scope_describer.clone(),
-            )),
-        )),
-        registry.stopping_signal(),
-    ));
+    let llm_tools = Arc::new(
+        llm_tools.with_held(held_calls.clone()).with_consent(
+            Arc::new(
+                broca_module_serve::llm_tools::consent::Consent::new(
+                    held_calls.store.clone(),
+                    Arc::new(broca_module_serve::llm_tools::consent::SubcConsentIo::new(
+                        plan_conn.clone(),
+                        llm_tools_identity,
+                        scope_describer.clone(),
+                    )),
+                )
+                .with_revoke_drain(revoke_drain),
+            ),
+            registry.stopping_signal(),
+        ),
+    );
     llm_tools
         .recover_authorized()
         .map_err(|error| ServeIoError(format!("recover authorized held calls: {error}")))?;

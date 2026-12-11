@@ -17,6 +17,9 @@ mod windows;
 #[cfg(windows)]
 use windows::cleanup_probe;
 #[cfg(debug_assertions)]
+#[path = "common/bus_fixture.rs"]
+mod bus_fixture;
+#[cfg(debug_assertions)]
 #[path = "common/retained_card.rs"]
 mod retained_card;
 
@@ -1141,6 +1144,30 @@ async fn always_grant_uses_the_daemon_project_not_the_workdir() {
     else {
         return;
     };
+    let Some((bus, conn, names, account)) = bus_fixture::fixture(&rig.root.join("broker")).await
+    else {
+        return;
+    };
+    let stream = bus_fixture::event_stream(&conn, &names).await;
+    bus_fixture::event_reader(&stream, &names, "m_broca_revokes").await;
+    let ckbus = bus_fixture::serve_ckbus(
+        &rig.root.join("runtime/subc-connection.json"),
+        &bus,
+        &account,
+        &names,
+    )
+    .await;
+    broca_test_support::wait_until(
+        "broca connects to the empty revoke durable's broker",
+        || async {
+            let seen = ckbus.methods.lock().unwrap();
+            seen.iter()
+                .any(|method| method == "ckbus.nonce_sign")
+                .then_some(())
+                .ok_or_else(|| format!("methods: {seen:?}"))
+        },
+    )
+    .await;
     let first = rig.open("project-a-first", false).await;
     let store = broca_store::grants::GrantsStore::open(rig.state.join("grants.db")).unwrap();
     let identity = broca_store::grants::ScopeIdentity {
