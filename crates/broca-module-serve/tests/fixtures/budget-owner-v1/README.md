@@ -1,0 +1,1 @@
+Sample `budget.verdict`/`budget.release` replies from the Spending Tracker sample set `budget-owner-v1` (all ids synthetic); kept byte-identical so `spend_budget`'s decode test pins the owner's real wire shape.

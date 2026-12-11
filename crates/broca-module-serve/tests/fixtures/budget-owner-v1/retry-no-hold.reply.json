@@ -1,0 +1,7 @@
+{
+  "result": {
+    "decision": "allow",
+    "hold_expires_at_ms": 1767270600000,
+    "hold_id": "example-hold"
+  }
+}

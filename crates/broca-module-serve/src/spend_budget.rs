@@ -133,14 +133,7 @@ impl Client {
             .await
             .map_err(unavailable)?
             .map_err(|error| unavailable(error.code))?;
-        let body: serde_json::Value = serde_json::from_slice(&reply).map_err(unavailable)?;
-        match body {
-            serde_json::Value::Object(mut members) if members.contains_key("result") => {
-                serde_json::from_value(members.remove("result").expect("present result"))
-            }
-            body => serde_json::from_value(body),
-        }
-        .map_err(unavailable)
+        decode_reply(&reply)
     }
 }
 
@@ -164,6 +157,18 @@ fn owner_module(entries: &[CatalogEntry]) -> Result<&str, Unanswered> {
 
 fn unavailable(error: impl std::fmt::Display) -> Unanswered {
     Unanswered::Unavailable(error.to_string())
+}
+
+/// Decode one budget-owner reply, unwrapping the `result` envelope the owner answers under.
+fn decode_reply<T: DeserializeOwned>(reply: &[u8]) -> Result<T, Unanswered> {
+    let body: serde_json::Value = serde_json::from_slice(reply).map_err(unavailable)?;
+    match body {
+        serde_json::Value::Object(mut members) if members.contains_key("result") => {
+            serde_json::from_value(members.remove("result").expect("present result"))
+        }
+        body => serde_json::from_value(body),
+    }
+    .map_err(unavailable)
 }
 
 fn outage(state: &Mutex<bool>, reachable: bool, reason: &str) {
@@ -365,5 +370,87 @@ mod tests {
                 tracing::Level::WARN
             ]
         );
+    }
+
+    /// The owner's sample replies decode through the same `result`-unwrapping path production
+    /// uses, so a bare-body reader cannot pass these fixtures while misreading live answers.
+    #[test]
+    fn spend_limit_budget_owner_samples_decode_through_result_envelope() {
+        // Each file is the Spending Tracker's published sample set `budget-owner-v1`, read as
+        // exact bytes so the test pins the wire shape, not a re-serialized copy of it.
+        const ALLOW_NO_HOLD: &[u8] =
+            include_bytes!("../tests/fixtures/budget-owner-v1/allow-no-hold.reply.json");
+        const EXTEND: &[u8] = include_bytes!("../tests/fixtures/budget-owner-v1/extend.reply.json");
+        const REFUSE: &[u8] = include_bytes!("../tests/fixtures/budget-owner-v1/refuse.reply.json");
+        const PENDING: &[u8] =
+            include_bytes!("../tests/fixtures/budget-owner-v1/pending.reply.json");
+        const REPEAT_PENDING: &[u8] =
+            include_bytes!("../tests/fixtures/budget-owner-v1/repeat-pending.reply.json");
+        const RETRY_NO_HOLD: &[u8] =
+            include_bytes!("../tests/fixtures/budget-owner-v1/retry-no-hold.reply.json");
+        const RELEASE: &[u8] =
+            include_bytes!("../tests/fixtures/budget-owner-v1/release.reply.json");
+
+        let verdict: wire::Verdict = decode_reply(ALLOW_NO_HOLD)
+            .unwrap_or_else(|_: Unanswered| panic!("allow-no-hold decodes"));
+        assert!(matches!(
+            verdict,
+            wire::Verdict::Allow {
+                hold_id: None,
+                hold_expires_at_ms: None
+            }
+        ));
+
+        for (name, bytes, expires_at_ms) in [
+            ("extend", EXTEND, 1_767_270_602_000_u64),
+            ("retry-no-hold", RETRY_NO_HOLD, 1_767_270_600_000_u64),
+        ] {
+            let verdict: wire::Verdict =
+                decode_reply(bytes).unwrap_or_else(|_: Unanswered| panic!("{name} decodes"));
+            match verdict {
+                wire::Verdict::Allow {
+                    hold_id,
+                    hold_expires_at_ms,
+                } => {
+                    assert_eq!(hold_id.as_deref(), Some("example-hold"), "{name} hold");
+                    assert_eq!(hold_expires_at_ms, Some(expires_at_ms), "{name} expiry");
+                }
+                _ => panic!("{name} is an allow with a hold"),
+            }
+        }
+
+        let verdict: wire::Verdict =
+            decode_reply(REFUSE).unwrap_or_else(|_: Unanswered| panic!("refuse decodes"));
+        match verdict {
+            wire::Verdict::Refuse { limit } => {
+                assert_eq!(limit.scope, wire::Scope::Overall);
+                assert_eq!(limit.period, wire::Period::Day);
+                assert_eq!(limit.limit_nanos, 10_000_000_000);
+                assert_eq!(limit.spent_nanos, 9_000_000_000);
+                assert_eq!(limit.resets_at_ms, 1_767_312_000_000);
+            }
+            _ => panic!("refuse carries its limit"),
+        }
+
+        for (name, bytes) in [("pending", PENDING), ("repeat-pending", REPEAT_PENDING)] {
+            let verdict: wire::Verdict =
+                decode_reply(bytes).unwrap_or_else(|_: Unanswered| panic!("{name} decodes"));
+            match verdict {
+                wire::Verdict::Pending { limit, card_id } => {
+                    assert_eq!(card_id, "example-card", "{name} card");
+                    assert_eq!(limit.scope, wire::Scope::Overall);
+                    assert_eq!(limit.period, wire::Period::Day);
+                    assert_eq!(limit.limit_nanos, 11_000_000_000);
+                    assert_eq!(limit.spent_nanos, 9_000_000_000);
+                    assert_eq!(limit.resets_at_ms, 1_767_312_000_000);
+                }
+                _ => panic!("{name} is a pending with a card"),
+            }
+        }
+
+        // The release reply travels the same production path (`call::<ReleaseReply>`).
+        let reply: wire::ReleaseReply =
+            decode_reply(RELEASE).unwrap_or_else(|_: Unanswered| panic!("release decodes"));
+        assert!(reply.released);
     }
 }
