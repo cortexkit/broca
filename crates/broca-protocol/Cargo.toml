@@ -9,6 +9,7 @@ description = "broca canonical types: provider<->runner stream-parts, runner<->c
 
 [dependencies]
 cortexkit-anthropic-policy.workspace = true
+cortexkit-role-budget.workspace = true
 cortexkit-role-llm-runner.workspace = true
 cortexkit-role-llm-runner-v1.workspace = true
 cortexkit-bus-naming.workspace = true

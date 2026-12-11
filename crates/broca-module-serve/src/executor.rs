@@ -19,7 +19,7 @@ use broca_subc::{SubcToolPlane, VaultError, VaultGet, VaultToken};
 use tokio::sync::mpsc;
 
 use broca_catalog::live::WireFamilyId;
-use broca_module_serve::account_routing::{AccountChoice, RoutingClient};
+use broca_module_serve::account_routing::{AccountChoice, RoutingClient, SPEND_LIMIT_REACHED};
 use broca_module_serve::{AuthMethod, CacheTtlTable};
 
 mod move_setup;
@@ -1494,6 +1494,17 @@ impl<'a> AccountMoves<'a> {
         match answer {
             ContinueAnswer::Offer(offer) => Ok(offer),
             ContinueAnswer::Hold(hold) => {
+                let spend_limit = if hold.routing_code == SPEND_LIMIT_REACHED {
+                    match serde_json::from_value(hold.detail) {
+                        Ok(detail) => Some(detail),
+                        Err(error) => {
+                            tracing::warn!(target: "accounts", %error, "routing returned invalid spend-limit evidence for a continuation hold");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
                 tracing::info!(
                     target: "accounts",
                     run_id = wall.run_id,
@@ -1502,6 +1513,7 @@ impl<'a> AccountMoves<'a> {
                     head_turn = wall.head_turn,
                     routing_code = %hold.routing_code,
                     until_ms = ?hold.until_ms,
+                    spend_limit = spend_limit.is_some(),
                     limit_window = wall.limit_window,
                     "routing held the run's account-continuation request"
                 );
@@ -1509,6 +1521,7 @@ impl<'a> AccountMoves<'a> {
                     routing_code: hold.routing_code,
                     until_ms: hold.until_ms,
                     reason: None,
+                    spend_limit,
                 }))
             }
             ContinueAnswer::Refuse(refusal) => {
@@ -1597,6 +1610,7 @@ fn continuation_refusal_answer(
         routing_code: refusal.routing_code,
         until_ms: None,
         reason: refusal.detail["reason"].as_str().map(str::to_owned),
+        spend_limit: None,
     };
     if answer.is_concurrency_refusal() {
         answer.until_ms = refusal.detail["reset_at_ms"].as_u64();
@@ -1692,6 +1706,7 @@ impl broca_session_loop::account_move::AccountContinue<Box<dyn broca_core::provi
             // offer by its decision instead.
             view_digest: String::new(),
             service_tier_chosen: None,
+            budget_hold: None,
         };
         let history = EpisodeHistory {
             prior_folded_run: None,

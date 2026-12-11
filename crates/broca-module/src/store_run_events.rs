@@ -272,6 +272,10 @@ impl Projector {
                 pause.ts_ms,
                 RunEventDetail::Paused {
                     pause_reason: pause.reason,
+                    spend_limit: pause
+                        .spend_limit
+                        .as_ref()
+                        .map(|pause| Box::new(pause.detail.clone())),
                 },
             )),
             Record::RunEnd(end) => {
@@ -366,6 +370,7 @@ mod tests {
             ts_ms,
             error: None,
             account_limit: None,
+            spend_limit: None,
         })
     }
 
@@ -419,7 +424,8 @@ mod tests {
                     10,
                     42,
                     RunEventDetail::Paused {
-                        pause_reason: PauseReason::AuthRequired
+                        pause_reason: PauseReason::AuthRequired,
+                        spend_limit: None,
                     }
                 ),
                 (

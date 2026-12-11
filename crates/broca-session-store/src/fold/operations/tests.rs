@@ -389,6 +389,7 @@ fn a_pause_is_reported_until_a_terminal_ends_the_run() {
         ts_ms: None,
         error: None,
         account_limit: None,
+        spend_limit: None,
     });
     let paused = [start(), pause.clone()];
     assert_eq!(
@@ -493,6 +494,7 @@ fn an_account_limit_pause_clears_when_the_run_continues() {
         ts_ms: None,
         error: None,
         account_limit: Some(serde_json::json!({"resume_not_before_ms": 5}).into()),
+        spend_limit: None,
     });
     let paused = fold(&[start(), pause.clone()]).unwrap().run.unwrap();
     assert!(paused.account_limit_pause.is_some());
@@ -767,6 +769,7 @@ fn a_runs_end_owes_its_billing_until_it_is_billed() {
             ts_ms: None,
             error: None,
             account_limit: None,
+            spend_limit: None,
         }),
     ]);
     assert!(fold(&records).unwrap().billing_owed.is_empty());

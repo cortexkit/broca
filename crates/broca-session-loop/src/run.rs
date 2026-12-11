@@ -97,7 +97,7 @@ use mid_run::{frozen_admission, resumed_admission};
 use model_step::{incomplete_stream, model_step};
 mod pause;
 mod refused;
-use pause::{pause, sign_in_at_start, sign_in_refused, take_deposited};
+use pause::{pause, restart_pause, sign_in_at_start, sign_in_refused, take_deposited};
 pub mod plan_notes;
 use plan_notes::{removed_tools, with_plan_system};
 mod resolved;
@@ -2164,13 +2164,7 @@ where
         let stopping = seams.stop.is_cancelled();
         let now = (seams.now_ms)();
         let mut cancelled_end = Some(run_end(writer, &run_id, RunFinishReason::Cancelled, now));
-        let mut restart_pause = Some(Record::Pause(Pause {
-            run_id: run_id.clone(),
-            reason: PauseReason::Restart,
-            ts_ms: Some(now),
-            error: None,
-            account_limit: None,
-        }));
+        let mut restart_pause = Some(restart_pause(&run_id, now));
         // Apply any view the compaction provider handed over before the next new step starts.
         // A boundary that ends the run applies none; a timed replay keeps the refused view.
         let ending = cancelled_now

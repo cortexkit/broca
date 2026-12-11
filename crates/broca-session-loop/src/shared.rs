@@ -1059,6 +1059,7 @@ mod tests {
             ts_ms: None,
             error: None,
             account_limit: None,
+            spend_limit: None,
         });
         let records = [pause];
         let request = tokio::select! {

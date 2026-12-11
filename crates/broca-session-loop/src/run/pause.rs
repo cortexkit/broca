@@ -294,6 +294,17 @@ fn tool_routes_deposited_input_borrows_original_when_no_args_were_rewritten() {
     );
 }
 
+pub(super) fn restart_pause(run_id: &str, now: u64) -> Record {
+    Record::Pause(Pause {
+        run_id: run_id.into(),
+        reason: PauseReason::Restart,
+        ts_ms: Some(now),
+        error: None,
+        account_limit: None,
+        spend_limit: None,
+    })
+}
+
 /// Pauses the run at a boundary, durably, before the run reports it. A caller's cancel wins
 /// until the pause is durable: the run then ends cancelled instead, so nobody is left with a
 /// paused run they already abandoned. Messages steered in stay unplaced, for the resume.
@@ -337,6 +348,7 @@ pub(super) async fn pause<W: Writer, P, T>(
             .map(|pause| serde_json::to_value(pause).map_err(|e| LoopError::Parts(e.to_string())))
             .transpose()?)
         .map(Into::into),
+        spend_limit: None,
     }));
     let owned_run_id = run_id.to_string();
     let batch = writer

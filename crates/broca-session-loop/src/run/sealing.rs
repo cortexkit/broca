@@ -147,13 +147,7 @@ where
         let cuts = restart_cuts(writer, &run_id).await?;
         if cuts < RESTART_RESENDS {
             // Messages steered in stay unplaced, for the resume, as at a boundary pause.
-            records.push(Record::Pause(Pause {
-                run_id: run_id.clone(),
-                reason: PauseReason::Restart,
-                ts_ms: Some(now),
-                error: None,
-                account_limit: None,
-            }));
+            records.push(restart_pause(&run_id, now));
             let mut batch = Some(records);
             writer
                 .append_with(

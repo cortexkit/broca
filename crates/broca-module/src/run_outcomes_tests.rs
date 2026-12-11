@@ -59,6 +59,7 @@ fn pause(run: &str, reason: PauseReason, ts_ms: u64) -> Record {
         ts_ms: Some(ts_ms),
         error: None,
         account_limit: None,
+        spend_limit: None,
     })
 }
 

@@ -189,6 +189,7 @@ fn run_events(session: &BindIdentity, run_id: &str) -> Vec<RunEvent> {
             4,
             RunEventDetail::Paused {
                 pause_reason: PauseReason::Restart,
+                spend_limit: None,
             },
         ),
         event(

@@ -279,6 +279,7 @@ fn state_heap_bytes(state: &ReconciledRunState) -> usize {
     }
     walked(&state.finish)
         + walked(&state.account_limit_pause)
+        + walked(&state.spend_limit)
         + walked(&state.budget_detail)
         + walked(&state.context_ceiling)
         + walked(&state.structured_output)
@@ -480,6 +481,7 @@ fn fresh_state(state: RunIndexState) -> ReconciledRunState {
     ReconciledRunState {
         finish: None,
         account_limit_pause: None,
+        spend_limit: None,
         budget_detail: None,
         context_ceiling: None,
         ceiling_deadline_ms: None,
@@ -786,6 +788,10 @@ impl<'a> Walk<'a> {
             }
             Record::Pause(pause) if pause.run_id == self.run_id => {
                 let mut state = fresh_state(RunIndexState::Paused);
+                state.spend_limit = pause
+                    .spend_limit
+                    .as_ref()
+                    .map(|pause| Box::new(pause.detail.clone()));
                 state.account_limit_pause = pause
                     .account_limit
                     .as_ref()
@@ -1192,6 +1198,7 @@ pub async fn run_facts<B: SessionBackend>(
         state.state = RunIndexState::Active;
         state.pause_reason = None;
         state.account_limit_pause = None;
+        state.spend_limit = None;
         state.error = None;
     }
     if matches!(state.state, RunIndexState::Active | RunIndexState::Paused) {
@@ -1774,6 +1781,7 @@ impl Reader<'_> {
         let structured_output = state.structured_output.clone();
         let usage = state.run_usage.clone();
         let finish = state.finish.clone();
+        let spend_limit = state.spend_limit.clone();
         let status = crate::serve::run_status_response_with_reader_policy(Some(state), false);
         let (state, mut reason, error) = crate::serve::result_state(status).ok_or_else(unknown)?;
         if state == "interrupted" {
@@ -1807,6 +1815,7 @@ impl Reader<'_> {
                 run_id: run_id.0.clone(),
                 state,
                 reason,
+                spend_limit,
                 error: error.map(|error| error.with_admission_detail(admission_error_detail)),
                 final_message,
                 structured_output,

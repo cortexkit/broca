@@ -82,6 +82,7 @@ impl AccountContinue<Box<dyn Provider>> for Continuation<'_> {
                     routing_code: "pool_wait".into(),
                     until_ms,
                     reason: None,
+                    spend_limit: None,
                 })
             }
             RoutingReply::Refuse => {
@@ -89,6 +90,7 @@ impl AccountContinue<Box<dyn Provider>> for Continuation<'_> {
                     routing_code: "pin_unavailable".into(),
                     until_ms: None,
                     reason: None,
+                    spend_limit: None,
                 }))
             }
             RoutingReply::Move => Answer::Move(Box::new(Move {

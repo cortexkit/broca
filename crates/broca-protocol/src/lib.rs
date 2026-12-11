@@ -83,6 +83,7 @@ pub use content::{
     MODULE_UNAVAILABLE_DETAIL_MAX_BYTES, MODULE_UNAVAILABLE_RETRY_MAX_BYTES,
     TOOL_PLANE_UNAVAILABLE_MESSAGE, TOOL_PLANE_UNAVAILABLE_RETRY,
 };
+pub use cortexkit_role_budget::SpendLimitReached;
 pub use cortexkit_role_llm_runner::errors::ContextCeilingDetail;
 pub use cortexkit_role_llm_runner::message_marks::{MessageMarks, SpeaksFor};
 pub use cortexkit_role_llm_runner::rich_ui::RichUiStamp;

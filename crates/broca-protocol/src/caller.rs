@@ -108,6 +108,8 @@ pub enum ControlUnit {
         resume_not_before_ms: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<SharedProviderError>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spend_limit: Option<Box<crate::SpendLimitReached>>,
     },
     RunFinished {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -421,6 +423,8 @@ pub enum PauseReason {
     /// publishes the call's late result. The reason is informational; which calls the run
     /// waits on is reported separately.
     ToolHeld,
+    /// A spending limit the person set stopped the run before its next model step.
+    SpendLimit,
 }
 
 impl PauseReason {
@@ -431,6 +435,7 @@ impl PauseReason {
             PauseReason::Restart => "restart",
             PauseReason::AccountLimit => "account_limit",
             PauseReason::ToolHeld => "tool_held",
+            PauseReason::SpendLimit => "spend_limit",
         }
     }
 }
@@ -619,6 +624,7 @@ mod tests {
             run_id: RunId("run-1".into()),
             reason: PauseReason::AuthRequired,
             error: Some(unavailable_error().into()),
+            spend_limit: None,
         })
         .unwrap();
 

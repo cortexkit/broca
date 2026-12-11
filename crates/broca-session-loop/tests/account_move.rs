@@ -460,11 +460,13 @@ impl AccountContinue<Box<dyn Provider>> for Routing {
                 routing_code: code.into(),
                 until_ms,
                 reason: None,
+                spend_limit: None,
             })),
             Scripted::Refuse(code) => Answer::Stay(Some(AccountContinueAnswer {
                 routing_code: code.into(),
                 until_ms: None,
                 reason: None,
+                spend_limit: None,
             })),
             Scripted::Nothing => Answer::Stay(None),
             Scripted::StopWhileAsked(stop) => {

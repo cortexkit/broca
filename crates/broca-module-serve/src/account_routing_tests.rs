@@ -1310,6 +1310,7 @@ async fn a_routing_answer_names_the_credential_and_the_decision() {
         choice,
         AccountChoice::Routed {
             service_tier_chosen: None,
+            budget_hold: None,
             account_id: "acct-b".into(),
             credential_id: "oauth:anthropic:acct-b".into(),
             method: AuthMethod::Oauth,
@@ -3601,6 +3602,73 @@ fn a_continue_request_is_built_from_the_wall_and_the_runs_selection() {
     assert_eq!(
         serde_json::to_value(&request).unwrap()["exhausted"]["retry_after_s"],
         604_800
+    );
+}
+
+#[test]
+fn spend_limit_admission_offer_keeps_the_budget_hold() {
+    let response = json!({"result": {
+        "account": {"account_id": "example-account", "credential_id": "example-credential"},
+        "budget_hold": {"hold_id": "example-hold", "expires_at_ms": 1_900_000_120_000_u64}
+    }});
+    let outcome = classify_account_for_reply(Ok(serde_json::to_vec(&response).unwrap()));
+    assert!(
+        matches!(outcome, AccountForOutcome::Chosen { budget_hold: Some(hold), .. }
+        if hold.hold_id == "example-hold" && hold.expires_at_ms == 1_900_000_120_000)
+    );
+}
+
+#[test]
+fn spend_limit_admission_refusal_is_transient_and_keeps_detail() {
+    let detail = json!({"limit": {
+        "scope": "project", "id": "example-project", "period": "day",
+        "limit_nanos": 20, "spent_nanos": 19, "resets_at_ms": 30
+    }, "card_id": "example-card"});
+    let outcome = classify_account_for_reply(Err(serde_json::to_vec(&json!({
+        "code": "spend_limit_reached", "detail": detail
+    }))
+    .unwrap()));
+    let AccountForOutcome::Refused(refusal) = outcome else {
+        panic!("expected a refusal, got {outcome:?}");
+    };
+    assert_eq!(refusal.routing_code, "spend_limit_reached");
+    assert_eq!(refusal.class, ErrorClass::Transient);
+    assert_eq!(refusal.routing_detail.as_deref(), Some(&detail));
+    assert_eq!(refusal.resets_at_ms, None);
+    let wire = broca_wire::AccountSelectionRefused::new(
+        refusal.routing_code,
+        refusal.class,
+        refusal.retry_after_s,
+        refusal.decision_id,
+    )
+    .with_routing_detail(refusal.routing_detail, refusal.resets_at_ms);
+    assert_eq!(wire.code, "account_selection_refused");
+    assert_eq!(wire.detail.class.as_str(), "transient");
+}
+
+#[test]
+fn spend_limit_continuation_keeps_the_hold_code_and_detail() {
+    use cortexkit_role_routing::account_continue::ContinueAnswer;
+    let detail = json!({"limit": {
+        "scope": "overall", "period": "day",
+        "limit_nanos": 20, "spent_nanos": 19, "resets_at_ms": 30
+    }});
+    let outcome = classify_continue_reply(Ok(serde_json::to_vec(&json!({"result": {
+        "kind": "hold", "routing_code": "spend_limit_reached", "until_ms": 30, "detail": detail
+    }}))
+    .unwrap()));
+    assert!(
+        matches!(outcome, ContinueOutcome::Answered(ContinueAnswer::Hold(hold))
+        if hold.routing_code == "spend_limit_reached" && hold.until_ms == Some(30) && hold.detail == detail)
+    );
+
+    let refusal = classify_continue_reply(Err(serde_json::to_vec(&json!({
+        "code": "spend_limit_reached", "detail": detail
+    }))
+    .unwrap()));
+    assert!(
+        matches!(refusal, ContinueOutcome::Answered(ContinueAnswer::Refuse(answer))
+        if answer.routing_code == "spend_limit_reached" && answer.detail == detail)
     );
 }
 

@@ -25,6 +25,8 @@ pub enum RunEventDetail {
     Started {},
     Paused {
         pause_reason: PauseReason,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        spend_limit: Option<Box<crate::SpendLimitReached>>,
     },
     Ended {
         terminal: RunFinishReason,

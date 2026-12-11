@@ -119,6 +119,7 @@ pub struct ReconciledRunState {
     /// Last completed model step's normalized native reason; display only.
     pub finish: Option<cortexkit_role_llm_runner::finish::Finish>,
     pub account_limit_pause: Option<Box<broca_records::record::AccountLimitPause>>,
+    pub spend_limit: Option<Box<broca_protocol::SpendLimitReached>>,
     pub budget_detail: Option<broca_protocol::BudgetExhaustedDetail>,
     pub context_ceiling: Option<broca_protocol::ContextCeilingDetail>,
     pub ceiling_deadline_ms: Option<u64>,

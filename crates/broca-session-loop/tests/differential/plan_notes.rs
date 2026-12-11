@@ -397,6 +397,7 @@ async fn paused_writer_run_applies_a_view_without_redelivering_a_cut_note_mid_ru
         records.push(Record::Pause(broca_session_store::record::Pause {
             run_id: "r1".into(), reason: broca_protocol::caller::PauseReason::Restart,
             ts_ms: None, error: None, account_limit: None,
+            spend_limit: None,
         }));
         let view = ReceivedView::from(View::seal(1, vec![Edit::new(1, EditOp::Cut { through: first })]));
         records.push(broca_session_loop::compaction::view_record(None, &view, None).unwrap());

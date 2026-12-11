@@ -305,6 +305,8 @@ pub struct RunResultResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend_limit: Option<Box<broca_protocol::SpendLimitReached>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<SharedProviderError>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub final_message: Option<FinalMessage>,

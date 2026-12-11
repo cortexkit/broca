@@ -22,6 +22,7 @@ fn bus_event_golden_jcs() {
             "paused",
             RunEventDetail::Paused {
                 pause_reason: PauseReason::AuthRequired,
+                spend_limit: None,
             },
         ),
         (

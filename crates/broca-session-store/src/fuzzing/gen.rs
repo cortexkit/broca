@@ -938,13 +938,18 @@ mod records {
         step_id,
         tool_call_id
     });
-    crate::fuzzing::gen::fields!(Pause {
-        run_id,
-        reason,
-        ts_ms,
-        error,
-        account_limit,
-    });
+    impl Gen for Pause {
+        fn gen(g: &mut G<'_>) -> Self {
+            Self {
+                run_id: gen(g),
+                reason: gen(g),
+                ts_ms: gen(g),
+                error: gen(g),
+                account_limit: gen(g),
+                spend_limit: None,
+            }
+        }
+    }
     crate::fuzzing::gen::fields!(ToolHeld {
         batch_id,
         tool_call_id,

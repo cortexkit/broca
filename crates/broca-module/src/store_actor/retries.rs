@@ -145,6 +145,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     Some(
                         reason @ (broca_protocol::PauseReason::Restart
                         | broca_protocol::PauseReason::AccountLimit
+                        | broca_protocol::PauseReason::SpendLimit
                         | broca_protocol::PauseReason::ToolHeld),
                     ),
                 ) => SendOutcome::Paused {

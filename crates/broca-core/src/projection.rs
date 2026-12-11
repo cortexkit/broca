@@ -436,8 +436,11 @@ pub fn paused_unit(
     reason: broca_protocol::PauseReason,
     resume_not_before_ms: Option<u64>,
     error: Option<broca_protocol::ProviderError>,
+    spend_limit: Option<broca_protocol::SpendLimitReached>,
 ) -> (ControlUnit, cortexkit_role_llm_runner::live::LiveEvent) {
     use cortexkit_role_llm_runner::live::{self, LiveEvent};
+    let mut event = live::RunEnded::new(run_id.0.clone(), reason.as_str());
+    event.spend_limit.clone_from(&spend_limit);
     (
         ControlUnit::Paused {
             awaits: None,
@@ -445,8 +448,9 @@ pub fn paused_unit(
             reason,
             resume_not_before_ms,
             error: error.map(SharedProviderError::from),
+            spend_limit: spend_limit.map(Box::new),
         },
-        LiveEvent::RunPaused(live::RunEnded::new(run_id.0.clone(), reason.as_str())),
+        LiveEvent::RunPaused(event),
     )
 }
 

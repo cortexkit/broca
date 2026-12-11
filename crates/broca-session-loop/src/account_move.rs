@@ -765,6 +765,7 @@ mod tests {
             routing_code: "no_compatible_account".into(),
             until_ms,
             reason: None,
+            spend_limit: None,
         }
     }
 
@@ -814,6 +815,7 @@ mod tests {
                 routing_code: "account_pinned".into(),
                 until_ms: None,
                 reason: None,
+                spend_limit: None,
             };
             let mut refused = limit_error(own);
             with_routing_answer(&mut refused, refusal.clone(), NOW);

@@ -61,6 +61,10 @@ pub const RECORD_FIELDS_FEATURE_V4: &str = "record-fields/v4";
 /// the application would resume the run with the wrong tools or system text.
 pub const RECORD_FIELDS_FEATURE_V5: &str = "record-fields/v5";
 
+/// State roots that may hold a run paused at a spend limit. Older builds cannot read the
+/// pause reason or the evidence needed to ask for permission to continue.
+pub const RECORD_FIELDS_FEATURE_V6: &str = "record-fields/v6";
+
 /// Every feature name this build knows, which `ck-broca --known-features` prints for release
 /// placement to check against the floor.
 pub const KNOWN_FEATURES: &[&str] = &[
@@ -69,6 +73,7 @@ pub const KNOWN_FEATURES: &[&str] = &[
     RECORD_FIELDS_FEATURE_V3,
     RECORD_FIELDS_FEATURE_V4,
     RECORD_FIELDS_FEATURE_V5,
+    RECORD_FIELDS_FEATURE_V6,
     SESSION_STORAGE_FEATURE,
     TOOL_ROUTES_FEATURE,
 ];

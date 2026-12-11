@@ -58,6 +58,7 @@ use broca_provider::transport::OAUTH_NOT_ALLOWED_FOR_ORGANIZATION;
 use broca_records::record::{ACCOUNT_DECISION_ROUTED, ACCOUNT_DECISION_UNREACHABLE};
 use broca_session_store::fold::operations::Run;
 use broca_subc::vault::{ScopedCredential, ScopedList};
+use cortexkit_role_routing::account::BudgetHold;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
@@ -73,6 +74,8 @@ pub const SELECTION_DISABLED: &str = "account_selection_disabled";
 pub const AUTH_REQUIRED: &str = "auth_required";
 /// The refusal broca records when the vault does not serve the credential routing chose.
 pub const ACCOUNT_NOT_AUTHORIZED: &str = "account_not_authorized";
+/// A fleet spend limit refused an admission or held an account continuation.
+pub const SPEND_LIMIT_REACHED: &str = "spend_limit_reached";
 
 /// The most an admission waits for routing, listing broca's candidates included when no
 /// listing is cached yet.
@@ -732,6 +735,7 @@ pub enum AccountForOutcome {
         method: Option<String>,
         decision_id: Option<String>,
         service_tier_chosen: Option<String>,
+        budget_hold: Option<BudgetHold>,
     },
     /// `auth_required`: every remaining candidate needs a fresh login.
     AuthRequired { decision_id: Option<String> },
@@ -762,9 +766,9 @@ impl AccountForOutcome {
 /// Known refusal classes are pinned by name. A routing code broca does not know is a permanent
 /// refusal (routed as `account_selection_final`), never a failed transport and never a wait: until
 /// broca learns the code it can't tell that waiting would clear it, and holding a send forever on
-/// a refusal that can't clear is the worse failure. Routing's own contract classes every untimed
-/// refusal it sends as permanent, except `account_selection_unavailable`. Login pauses and the
-/// module off-switch are handled before refusal classification.
+/// a refusal that can't clear is the worse failure. A spend limit can clear when the person
+/// approves a card, raises the limit, or the period resets. Login pauses and the module
+/// off-switch are handled before refusal classification.
 pub fn classify_refusal(code: &str) -> ErrorClass {
     match code {
         "account_hold"
@@ -773,6 +777,7 @@ pub fn classify_refusal(code: &str) -> ErrorClass {
         | "account_pool_reserve_limited"
         | "account_quota_unknown"
         | "account_selection_unavailable"
+        | SPEND_LIMIT_REACHED
         | "pin_generation_conflict"
         | "store_error"
         | "internal_error" => ErrorClass::Transient,
@@ -836,6 +841,13 @@ fn classify_account_for_reply_at(
                 (Some(account_id), Some(credential_id))
                     if !account_id.is_empty() && !credential_id.is_empty() =>
                 {
+                    let budget_hold = match serde_json::from_value(result["budget_hold"].clone()) {
+                        Ok(hold) => hold,
+                        Err(error) => {
+                            tracing::warn!(target: "accounts", %error, "route.account_for returned an invalid budget hold");
+                            None
+                        }
+                    };
                     AccountForOutcome::Chosen {
                         account_id: account_id.to_string(),
                         credential_id: credential_id.to_string(),
@@ -844,6 +856,7 @@ fn classify_account_for_reply_at(
                         service_tier_chosen: result["service_tier_chosen"]
                             .as_str()
                             .map(str::to_owned),
+                        budget_hold,
                     }
                 }
                 _ => AccountForOutcome::Unreachable(
@@ -1925,6 +1938,8 @@ pub enum AccountChoice {
         /// The digest of the listing the candidates were sent from.
         view_digest: String,
         service_tier_chosen: Option<String>,
+        /// Routing's reservation for the run, not part of the frozen selection or session log.
+        budget_hold: Option<BudgetHold>,
     },
     /// Routing gave no answer; read the previous run's credential, with no routing admission.
     Reused(Box<AuthSelection>, AuthMethod),
@@ -2349,6 +2364,7 @@ where
             method: answered_method,
             decision_id,
             service_tier_chosen,
+            budget_hold,
         } => {
             // Every answer must name an offered account/credential pair. Answers for a key
             // (an API key or a gateway key) must also confirm the offered key's method.
@@ -2372,6 +2388,10 @@ where
                 ));
             }
             client.counters.bump("routed");
+            if let Some(hold) = &budget_hold {
+                tracing::info!(target: "accounts", run_id = %inputs.run_id, expires_at_ms = hold.expires_at_ms,
+                    "route.account_for offered a budget hold");
+            }
             Ok(AccountChoice::Routed {
                 account_id,
                 credential_id,
@@ -2383,6 +2403,7 @@ where
                 ),
                 view_digest: candidates.view_digest,
                 service_tier_chosen,
+                budget_hold,
             })
         }
         AccountForOutcome::Unreachable(cause) => {

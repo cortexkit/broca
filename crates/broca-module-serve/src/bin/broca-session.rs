@@ -2536,6 +2536,7 @@ fn emit_control_to(
             reason,
             error,
             resume_not_before_ms,
+            spend_limit,
         } => {
             let mut value = serde_json::json!({
                 "event": "run_paused", "wal_seq": wal_seq, "run_id": run_id.0,
@@ -2543,6 +2544,10 @@ fn emit_control_to(
             });
             if let Some(deadline) = resume_not_before_ms {
                 value["resume_not_before_ms"] = serde_json::json!(deadline);
+            }
+            if let Some(limit) = spend_limit {
+                value["reason"] = serde_json::json!(reason.as_str());
+                value["spend_limit"] = serde_json::json!(limit);
             }
             value = with_awaits(value, awaits);
             emit_to(
@@ -3269,6 +3274,7 @@ mod tests {
             run_id: RunId(run_id.into()),
             reason: broca_protocol::PauseReason::AuthRequired,
             error: None,
+            spend_limit: None,
         }
     }
 
@@ -4174,6 +4180,7 @@ mod tests {
                 run_id: RunId("foreign".into()),
                 reason: PauseReason::AuthRequired,
                 error: None,
+                spend_limit: None,
             }),
             RunTurnAction::Ignore
         );
@@ -4184,6 +4191,7 @@ mod tests {
                 run_id: RunId("ours".into()),
                 reason: PauseReason::AuthRequired,
                 error: None,
+                spend_limit: None,
             }),
             RunTurnAction::Paused
         );
@@ -4199,6 +4207,7 @@ mod tests {
                 run_id: RunId("ours".into()),
                 reason: PauseReason::AccountLimit,
                 error: None,
+                spend_limit: None,
             }),
             RunTurnAction::Continue
         );

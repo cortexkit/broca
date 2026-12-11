@@ -210,6 +210,7 @@ async fn a_run_paused_for_sign_in_hands_run_paused() {
         [
             RunEventDetail::Started {},
             RunEventDetail::Paused {
+                spend_limit: None,
                 pause_reason: broca_protocol::PauseReason::AuthRequired
             },
         ]

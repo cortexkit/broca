@@ -292,10 +292,7 @@ impl SessionReadReason {
             SessionReadReason::Terminal(RunFinishReason::TransformUnavailable) => {
                 "transform_unavailable"
             }
-            SessionReadReason::Pause(PauseReason::AuthRequired) => "auth_required",
-            SessionReadReason::Pause(PauseReason::Restart) => "restart",
-            SessionReadReason::Pause(PauseReason::AccountLimit) => "account_limit",
-            SessionReadReason::Pause(PauseReason::ToolHeld) => "tool_held",
+            SessionReadReason::Pause(reason) => reason.as_str(),
         }
     }
 }

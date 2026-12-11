@@ -174,6 +174,7 @@ fn held_records(call_key: &str, module: &str) -> Vec<Record> {
             ts_ms: Some(43),
             error: None,
             account_limit: None,
+            spend_limit: None,
         }),
     ]
 }

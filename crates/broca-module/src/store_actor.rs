@@ -2617,6 +2617,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     self.arm_account_limit().await;
                     return;
                 }
+                // Reading a spend-limit pause must not send the pending step without a verdict.
+                if run.paused == Some(broca_protocol::PauseReason::SpendLimit) {
+                    return;
+                }
                 if run.paused == Some(broca_protocol::PauseReason::AuthRequired) {
                     // The boot sweep skips the same unrouted pauses (`recovery::needs_recovery`).
                     if !crate::store_open::recovery::sign_in_move_routed(run, &self.parts) {
@@ -4932,6 +4936,8 @@ mod run_events_tests;
 mod sign_in_probe_tests;
 #[cfg(all(test, feature = "test-clock"))]
 mod sign_in_schedule_tests;
+#[cfg(test)]
+mod spend_limit_samples;
 #[cfg(test)]
 mod status_tests;
 #[cfg(test)]

@@ -1389,12 +1389,14 @@ pub(crate) fn run_status_response_with_reader_policy(
                         broca_protocol::PauseReason::Restart
                             | broca_protocol::PauseReason::AccountLimit
                             | broca_protocol::PauseReason::ToolHeld
+                            | broca_protocol::PauseReason::SpendLimit
                     )
                 })
                 .map(Into::into),
             usage,
             retries_used,
             reason: pause_reason,
+            spend_limit: state.spend_limit,
             error,
             auth: state
                 .auth_selection
@@ -4348,6 +4350,7 @@ mod held_status_tests {
         broca_core::ReconciledRunState {
             finish: None,
             account_limit_pause: None,
+            spend_limit: None,
             state: index,
             held_calls: Vec::new(),
             budget_detail: None,
@@ -4462,6 +4465,7 @@ mod paused_auth_tests {
                 let state = broca_core::ReconciledRunState {
                     finish: None,
                     account_limit_pause: None,
+                    spend_limit: None,
                     held_calls: Vec::new(),
                     run_usage: Default::default(),
                     budget_detail: None,
@@ -4554,6 +4558,7 @@ mod context_ceiling_tests {
         broca_core::ReconciledRunState {
             finish: None,
             account_limit_pause: None,
+            spend_limit: None,
             held_calls: Vec::new(),
             state,
             context_ceiling: None,

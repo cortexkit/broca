@@ -195,6 +195,7 @@ fn a_resume_routing_gives_no_account_keeps_the_recorded_one() {
         decision,
         view_digest: String::new(),
         service_tier_chosen: None,
+        budget_hold: None,
     };
     assert!(matches!(
         resumed_choice(Ok(routed), &mut asks, &run_id),
@@ -1125,6 +1126,7 @@ async fn a_routed_run_its_seal_ends_reports_its_end_to_routing() {
                     ts_ms: Some(1_000),
                     error: None,
                     account_limit: None,
+                    spend_limit: None,
                 }),
                 broca_session_store::record::Record::StepStart(
                     broca_session_store::record::StepStart {

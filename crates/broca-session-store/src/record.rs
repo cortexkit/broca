@@ -27,7 +27,7 @@ use broca_protocol::content::{FinishReason, Message, ToolResult};
 use broca_protocol::ids::{MessageId, ToolCallId};
 use broca_protocol::request::ModelHandle;
 use broca_protocol::usage::Usage;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::codec::{
     put_varint, DecodeError, DecodeErrorKind, Digest, Message as CodecMessage, Raw, Value, Wire,
@@ -1669,6 +1669,7 @@ impl Value for PauseReason {
             PauseReason::Restart => 2,
             PauseReason::AccountLimit => 3,
             PauseReason::ToolHeld => 4,
+            PauseReason::SpendLimit => 5,
         };
         put_varint(out, n);
     }
@@ -1679,6 +1680,7 @@ impl Value for PauseReason {
             2 => PauseReason::Restart,
             3 => PauseReason::AccountLimit,
             4 => PauseReason::ToolHeld,
+            5 => PauseReason::SpendLimit,
             other => {
                 return Err(DecodeError::new(
                     Self::NAME,
@@ -1719,9 +1721,61 @@ message! {
     }
 }
 
+/// The service and operation that can give a fresh answer to a spend-limit pause.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum SpendLimitQuestion {
+    BudgetOwner,
+    RoutingAdmission,
+    RoutingContinuation { wall_attempt_seq: u64 },
+}
+
+/// The answer that paused a run and the durable identity of the question that got it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpendLimitPause {
+    pub detail: broca_protocol::SpendLimitReached,
+    /// Budget request id, run admission id, or refused continuation admission id. Asking
+    /// routing for a fresh continuation also requires a fresh selection id.
+    pub request_id: String,
+    pub question: SpendLimitQuestion,
+}
+
+impl Value for SpendLimitPause {
+    const WIRE: Wire = Wire::Len;
+    const NAME: &'static str = "SpendLimitPause";
+
+    fn write(&self, out: &mut Vec<u8>) {
+        serde_json::to_value(self)
+            .expect("a spend-limit pause serializes as JSON")
+            .write(out);
+    }
+
+    fn read(raw: Raw<'_>) -> Result<Self, DecodeError> {
+        let json = serde_json::Value::read(raw)?;
+        let pause: Self = serde_json::from_value(json.clone()).map_err(|error| {
+            DecodeError::new(Self::NAME, DecodeErrorKind::BadJson(error.to_string()))
+        })?;
+        if serde_json::to_value(&pause).ok().as_ref() != Some(&json) {
+            return Err(DecodeError::new(
+                Self::NAME,
+                DecodeErrorKind::BadValue("spend-limit pause would lose evidence"),
+            ));
+        }
+        Ok(pause)
+    }
+}
+
+impl crate::held::HeldBytes for SpendLimitPause {
+    fn heap_bytes(&self) -> usize {
+        self.request_id.capacity()
+            + self.detail.limit.id.as_ref().map_or(0, String::capacity)
+            + self.detail.card_id.as_ref().map_or(0, String::capacity)
+    }
+}
+
 message! {
-    /// A run paused without ending: it waits for re-authentication, a restart, an account
-    /// limit's reset, or a held tool call's late result, and resumes as the same run.
+    /// A run paused without ending; it resumes as the same run when the cause clears.
     #[derive(Debug, Clone, PartialEq, Serialize)]
     pub struct Pause {
         1 req run_id: String,
@@ -1731,7 +1785,19 @@ message! {
         4 opt error: broca_protocol::json::Json,
         /// Owned by the run loop: when an account-limit pause may resume.
         5 opt account_limit: broca_protocol::json::Json,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        6 opt [must] spend_limit: Box<SpendLimitPause>,
+    } => validate_pause
+}
+
+fn validate_pause(pause: &Pause) -> Result<(), DecodeError> {
+    if (pause.reason == PauseReason::SpendLimit) != pause.spend_limit.is_some() {
+        return Err(DecodeError::new(
+            "Pause.spend_limit",
+            DecodeErrorKind::BadValue("evidence is required exactly for a spend-limit pause"),
+        ));
     }
+    Ok(())
 }
 
 message! {

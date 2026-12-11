@@ -1045,6 +1045,22 @@ else:
         self.assertEqual(placed.returncode, 0, placed.stdout + placed.stderr)
         self.assertIn("floor     record-fields/v1, session-storage/v1 -- covered", placed.stdout)
 
+    def test_spend_limit_pause_floor_refuses_a_build_without_the_reader(self) -> None:
+        self.deploy(signed="adhoc,runtime")
+        previous = [f"record-fields/v{n}" for n in range(1, 6)]
+        previous += ["session-storage/v1", "tool-routes/v1"]
+        reader = sorted([*previous, "record-fields/v6"])
+        self.floor.write_text("\n".join(reader) + "\n")
+
+        stub_binary(self.staged, signed="adhoc,runtime", features=previous)
+        refused = self.place()
+        self.assert_refused(refused, "feature-floor")
+        self.assertIn("does not know: record-fields/v6", refused.stderr)
+
+        stub_binary(self.staged, signed="adhoc,runtime", features=reader)
+        placed = self.place()
+        self.assertEqual(placed.returncode, 0, placed.stdout + placed.stderr)
+
     def test_an_unreadable_floor_is_not_an_empty_one(self) -> None:
         if os.geteuid() == 0:
             self.skipTest("root reads a mode-000 file")

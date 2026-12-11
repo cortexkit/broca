@@ -365,6 +365,9 @@ pub struct AccountContinueAnswer {
     /// Routing's finer-grained reason, when a refusal supplied one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Spending-limit evidence from a continuation held by routing, distinct from quota.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spend_limit: Option<Box<crate::SpendLimitReached>>,
 }
 
 impl AccountContinueAnswer {

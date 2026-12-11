@@ -335,6 +335,7 @@ impl RunExecutor for HeldExecutor {
                                 ts_ms: self.pause_ts_ms(reason),
                                 error: None,
                                 account_limit: None,
+                                spend_limit: None,
                             },
                         )],
                         true,

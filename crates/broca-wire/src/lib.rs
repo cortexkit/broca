@@ -2201,6 +2201,8 @@ pub enum RunStatusResponse {
         /// Explicit restart-pause discriminator; authentication-pause replies omit this field to preserve their existing wire shape.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pause_reason: Option<broca_protocol::OpenPauseReason>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        spend_limit: Option<Box<broca_protocol::SpendLimitReached>>,
         #[serde(
             default,
             deserialize_with = "crate::role::deserialize_optional_run_usage",
@@ -4841,6 +4843,7 @@ mod tests {
                 auth_selection: None,
                 title: None,
                 pause_reason: None,
+                spend_limit: None,
                 usage: None,
                 retries_used: 0,
                 reason: None,
@@ -5369,60 +5372,7 @@ mod send_tool_shape_tests {
 }
 
 #[cfg(test)]
-mod restart_wire_tests {
-    use super::*;
-
-    #[test]
-    fn restart_pause_status_and_invalid_policy_match_goldens() {
-        scope_refusal_golden::assert_golden(
-            RunStatusResponse::Paused {
-                awaits: None,
-                resume_not_before_ms: None,
-                held_calls: Vec::new(),
-                auth_selection: None,
-                title: None,
-                pause_reason: Some(broca_protocol::PauseReason::Restart.into()),
-                usage: None,
-                retries_used: 0,
-                reason: Some("restart".into()),
-                error: None,
-                auth: None,
-            },
-            "run_status.paused_restart.json",
-            "772ecd026752bc3e58e27e7ac300abef5408455a4ead4a8cfb7cf591c5bae3f8",
-        );
-        use sha2::{Digest, Sha256};
-        let refusal = include_bytes!("../tests/golden/invalid_params.on_restart.json");
-        assert_eq!(
-            format!("{:x}", Sha256::digest(refusal)),
-            "5ac94e184f148b0fc204e6647ec87c9a2bffbbeff864efd4fef582d17bfc7316"
-        );
-    }
-
-    #[test]
-    fn restart_policy_is_strict_and_defaults_to_interrupt() {
-        for value in [
-            serde_json::json!("always"),
-            serde_json::json!(true),
-            serde_json::json!(null),
-            serde_json::json!(1),
-        ] {
-            let params = serde_json::json!({"prompt":"hi", "on_restart":value});
-            let error = serde_json::from_value::<SendParams>(params.clone()).unwrap_err();
-            assert_eq!(
-                failing_field::<SendParams>(&params, &error).as_deref(),
-                Some("on_restart")
-            );
-        }
-        let absent: SendParams =
-            serde_json::from_value(serde_json::json!({"prompt":"hi"})).unwrap();
-        assert_eq!(
-            absent.on_restart.unwrap_or_default(),
-            broca_protocol::request::OnRestart::Interrupt
-        );
-        assert!(send_params_keys().contains(&"on_restart"));
-    }
-}
+mod restart_wire_tests;
 
 #[cfg(test)]
 mod client_message_id_wire_tests {

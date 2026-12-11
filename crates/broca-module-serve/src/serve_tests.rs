@@ -1282,6 +1282,7 @@ async fn reply_too_large_detail_bytes_match_published_vectors() {
 async fn a_source_less_run_result_uses_the_generic_frame_limit_error() {
     let oversized = "x".repeat(broca_wire::SUBC_MAX_FRAME_BYTES as usize);
     let run_result = broca_wire::RunResultResponse {
+        spend_limit: None,
         awaits: None,
         finish: None,
         auth_selection: None,

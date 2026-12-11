@@ -246,6 +246,7 @@ impl Rig {
                         ts_ms: Some(broca_core::clock::epoch_millis().unwrap() - age_ms),
                         error: None,
                         account_limit: None,
+                        spend_limit: None,
                     }),
                 ],
                 true,

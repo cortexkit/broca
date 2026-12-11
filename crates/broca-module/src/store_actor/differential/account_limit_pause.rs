@@ -625,6 +625,7 @@ fn concurrency_refusal(until_ms: Option<u64>) -> RouteReply {
         routing_code: "no_route".into(),
         until_ms,
         reason: Some("concurrency_full".into()),
+        spend_limit: None,
     })
 }
 
@@ -757,6 +758,7 @@ async fn routing_refusal_without_a_future_concurrency_reset_ends_at_once() {
                 routing_code: "no_route".into(),
                 reason: Some("no_compatible_account".into()),
                 until_ms: None,
+                spend_limit: None,
             }),
             json!({"routing_code":"no_route", "reason":"no_compatible_account"}),
         ),

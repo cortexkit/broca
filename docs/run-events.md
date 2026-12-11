@@ -61,7 +61,7 @@ The machine account comes from ck-bus, not the caller:
 | Subject | Additional JCS fields |
 | --- | --- |
 | `ck.{acct}.event.broca.run.started.v1` | none |
-| `ck.{acct}.event.broca.run.paused.v1` | `pause_reason` |
+| `ck.{acct}.event.broca.run.paused.v1` | `pause_reason`, `spend_limit` only for `pause_reason: "spend_limit"` |
 | `ck.{acct}.event.broca.run.ended.v1` | `terminal`, optional `error_class`, `structured_output` |
 | `ck.{acct}.event.broca.run.steer_consumed.v1` | `step`, `consumed`, `send_ids`, `truncated` |
 | `ck.{acct}.event.broca.run.progress.v1` | `step`, optional `last_content_at_ms`, `max_content_gap_ms` |
@@ -82,6 +82,9 @@ are not added to the progress event.
 Error classes use only `transient`, `permanent`, `auth_required`,
 `context_overflow`. Structured output is `passed`, `failed` or `absent`; values
 and validation errors never leave the session read surface.
+For `spend_limit`, the body has the `budget/v1` `{limit, card_id?}` detail as
+`run.status` and `run.result` serve it. It does not expose the runner's request id
+or the question it will ask again.
 
 Bodies are RFC 8785 JCS, **strictly less than 512 bytes**. Prompts, outputs, error
 text and tool arguments are excluded. Oversize events are refused with a WARN and

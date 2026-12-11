@@ -8,7 +8,7 @@ use crate::record::{self, PartKind, Record};
 use broca_records::floor::{
     KNOWN_FEATURES, RECORD_FIELDS_FEATURE_V1 as V1, RECORD_FIELDS_FEATURE_V2 as V2,
     RECORD_FIELDS_FEATURE_V3 as V3, RECORD_FIELDS_FEATURE_V4 as V4, RECORD_FIELDS_FEATURE_V5 as V5,
-    TOOL_ROUTES_FEATURE, WRITTEN_RECORD_FIELDS_FEATURES,
+    RECORD_FIELDS_FEATURE_V6 as V6, TOOL_ROUTES_FEATURE, WRITTEN_RECORD_FIELDS_FEATURES,
 };
 use std::any::TypeId;
 use std::collections::BTreeSet;
@@ -47,6 +47,7 @@ const MESSAGES: &[MessageCoverage] = &[
         (32, "render_identity", V1),
     ]),
     message::<record::StepEnd>(&[(15, "by_model", V1)]),
+    message::<record::Pause>(&[(6, "spend_limit", V6)]),
     message::<record::View>(&[
         (4, "built_through", V1),
         (5, "new_signed", V1),
@@ -220,6 +221,67 @@ fn check_floor(floor: &str) {
 fn mid_run_refresh_floor_is_reader_only() {
     check_floor(V5);
     assert!(!WRITTEN_RECORD_FIELDS_FEATURES.contains(&V5));
+}
+
+#[test]
+fn spend_limit_pause_record_round_trips() {
+    use super::put_one;
+
+    let evidence = serde_json::json!({
+        "detail": {
+            "limit": {"scope": "project", "id": "test-project", "period": "day",
+                "limit_nanos": 20, "spent_nanos": 19, "resets_at_ms": 30},
+            "card_id": "test-card"
+        },
+        "request_id": "test-continuation",
+        "question": {"kind": "routing_continuation", "wall_attempt_seq": 12}
+    });
+    let mut bytes = Vec::new();
+    put_one(&mut bytes, 1, false, &"test-run".to_owned());
+    put_one(&mut bytes, 2, false, &5_u64);
+    put_one(&mut bytes, 6, true, &evidence);
+
+    let record = Record::decode(77, &bytes).unwrap();
+    let Record::Pause(pause) = &record else {
+        panic!("expected a Pause, got {record:?}");
+    };
+    assert_eq!(pause.reason.as_str(), "spend_limit");
+    assert_eq!(
+        serde_json::to_value(pause).unwrap()["spend_limit"],
+        evidence
+    );
+    assert_eq!(record.encode_body(), bytes);
+
+    // Let the old shape read the reason as an integer to check the independent guard on the
+    // evidence field. The real old decoder rejects the reason as well.
+    crate::message! {
+        @fixture
+        #[derive(Debug)]
+        struct PreviousPause {
+            1 req run_id: String,
+            2 req reason: u64,
+            3 opt ts_ms: u64,
+            4 opt error: broca_protocol::json::Json,
+            5 opt account_limit: broca_protocol::json::Json,
+        }
+    }
+    assert_eq!(
+        PreviousPause::decode(&bytes).unwrap_err().kind,
+        super::DecodeErrorKind::MustUnderstand { field: 6 }
+    );
+}
+
+#[test]
+fn spend_limit_pause_floor_is_reader_only() {
+    assert_eq!(V6, "record-fields/v6");
+    check_floor(V6);
+    assert!(!WRITTEN_RECORD_FIELDS_FEATURES.contains(&V6));
+    assert!(
+        MESSAGES
+            .iter()
+            .any(|message| message.name == "Pause"
+                && message.fields.contains(&(6, "spend_limit", V6)))
+    );
 }
 
 #[test]
