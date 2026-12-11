@@ -17,7 +17,7 @@ use broca_module_serve::{bus_events::now_ms, bus_events_nats::NatsPublisher};
 use broca_protocol::run_events::{RunEvent, RunEventDetail};
 use broca_protocol::{BindIdentity, PauseReason, RunFinishReason};
 use broca_store::{
-    bus_events::{BusPublisher, DrainResult, RunEventStore as _},
+    bus_events::{BusPublisher, DrainResult, Publication, RunEventStore as _},
     SqliteStore,
 };
 use cortexkit_bus_naming::AccountNames;
@@ -78,6 +78,12 @@ async fn provision(conn: &NatsConnection, names: &AccountNames) -> NatsPublisher
     stream
         .create_consumer(async_nats::jetstream::consumer::pull::Config {
             durable_name: Some(AccountNames::module_consumer_name("prefrontal-core").unwrap()),
+            // This test cursor decodes claim checks. Inline messages, including Broca's
+            // own revoke confirmations, don't carry the digest it needs.
+            filter_subjects: vec![
+                format!("ck.{}.event.broca.run.>", names.account()),
+                findings_subject(names),
+            ],
             ack_policy: async_nats::jetstream::consumer::AckPolicy::Explicit,
             ..Default::default()
         })
@@ -88,6 +94,16 @@ async fn provision(conn: &NatsConnection, names: &AccountNames) -> NatsPublisher
         account: names.clone(),
         connection: conn.clone(),
     }
+}
+
+fn findings_subject(names: &AccountNames) -> String {
+    names
+        .event_subject(
+            "broca",
+            broca_store::findings_events::FINDINGS_EVENT,
+            broca_store::findings_events::FINDINGS_VERSION,
+        )
+        .unwrap()
 }
 
 /// The events a store session's writer hands the outbox for one run: it started, a steer it
@@ -149,6 +165,41 @@ async fn real_bus_headers_digest_sequence_and_ack_retention() {
         return;
     };
     let bus = provision(&conn, &names).await;
+    // Both inline messages are on the stream before the first run claim check, so
+    // this exercises the run cursor's subject filter without relying on task timing.
+    async_nats::jetstream::new(conn.client())
+        .publish(
+            names
+                .event_subject_with_reader("cingulate", "grant_revoke", 1, "broca")
+                .unwrap(),
+            br#"{"revoke_id":"revoke-1","module":"broca","grant_id":"grant-1","requested_at_ms":1000}"#
+                .as_slice()
+                .into(),
+        )
+        .await
+        .unwrap()
+        .await
+        .unwrap();
+    let confirmation = bus
+        .publish(&Publication {
+            event_key: "broca:grant_revoke_applied:revoke-1".into(),
+            subject: names
+                .event_subject_with_reader("broca", "grant_revoke_applied", 1, "cingulate")
+                .unwrap(),
+            headers: Default::default(),
+            body: serde_json::to_vec(&json!({
+                "revoke_id": "revoke-1",
+                "grant_id": "grant-1",
+                "outcome": "revoked",
+                "applied_at_ms": 1001,
+            }))
+            .unwrap(),
+            digest: None,
+            inline: true,
+        })
+        .await
+        .unwrap();
+    assert!(!confirmation.duplicate());
     let temp = scratch();
     let session = BindIdentity::new("/test", "test", "events");
     let store = Arc::new(SqliteStore::open(temp.path().join("run-index.db")).unwrap());
@@ -469,17 +520,10 @@ async fn real_daemon_turn_publishes_run_started_and_run_ended() {
     }
     // A notice that belongs to no run, ahead of the turn's events, the way a `findings_changed`
     // lands when a finding appears while the rig starts. The reader below must step over it.
-    let findings = names
-        .event_subject(
-            "broca",
-            broca_store::findings_events::FINDINGS_EVENT,
-            broca_store::findings_events::FINDINGS_VERSION,
-        )
-        .unwrap();
     let receipt = publisher
         .stream
         .publish(
-            &findings,
+            &findings_subject(&names),
             "findings-before-the-turn",
             ContentDigest::of_bytes(b"{}"),
             Default::default(),
@@ -677,8 +721,8 @@ async fn real_daemon_turn_publishes_run_started_and_run_ended() {
             Ok(Ok(None)) if !remaining.is_zero() => continue,
             other => {
                 let last = match other {
-                    Err(_) | Ok(Ok(_)) => "timed out",
-                    Ok(Err(_)) => "consumer error",
+                    Err(_) | Ok(Ok(_)) => "timed out".into(),
+                    Ok(Err(error)) => format!("consumer error: {error}"),
                 };
                 let db = state_root.join("run-index.db");
                 panic!(
@@ -690,10 +734,9 @@ async fn real_daemon_turn_publishes_run_started_and_run_ended() {
                 );
             }
         };
-        // The stream binds every broca event, so a notice that belongs to no run, such as
-        // `findings_changed` when a self-diagnosis finding appears, can arrive at any time. Only
-        // this turn's run events count. A run event that lost its `run_id` header is not
-        // skipped silently: it never counts, so the deadline above fails the test.
+        // The consumer also admits `findings_changed` notices, which don't belong to a run.
+        // Only this turn's run events count. If either lifecycle event is missing its `run_id`
+        // header, it never counts and the deadline above fails the test.
         let headers = &delivery.message.headers;
         match headers.get("run_id") {
             Some(id) => {
