@@ -867,7 +867,8 @@ impl Inbox for RevokeInbox {
         {
             return Err("grant revoke delivery does not match the bound consumer".into());
         }
-        Ok(Some(Box::new(message)))
+        let sequence = info.stream_sequence;
+        Ok(Some(Box::new(RevokeDelivery { message, sequence })))
     }
 
     async fn is_empty(&self) -> Result<bool, String> {
@@ -897,16 +898,33 @@ impl Inbox for RevokeInbox {
     }
 }
 
+struct RevokeDelivery {
+    message: async_nats::jetstream::Message,
+    sequence: u64,
+}
+
 #[async_trait]
-impl Delivery for async_nats::jetstream::Message {
+impl Delivery for RevokeDelivery {
     fn body(&self) -> &[u8] {
-        &self.payload
+        &self.message.payload
+    }
+
+    fn subject_and_sequence(&self) -> (&str, u64) {
+        (self.message.subject.as_str(), self.sequence)
     }
 
     async fn ack(&self) -> Result<(), String> {
-        self.double_ack()
+        self.message
+            .double_ack()
             .await
             .map_err(|error| format!("ack grant revoke: {error}"))
+    }
+
+    async fn term(&self) -> Result<(), String> {
+        self.message
+            .double_ack_with(async_nats::jetstream::AckKind::Term)
+            .await
+            .map_err(|error| format!("terminate grant revoke: {error}"))
     }
 }
 

@@ -60,7 +60,9 @@ pub(crate) struct Applied {
 #[async_trait]
 pub(crate) trait Delivery: Send + Sync {
     fn body(&self) -> &[u8];
+    fn subject_and_sequence(&self) -> (&str, u64);
     async fn ack(&self) -> Result<(), String>;
+    async fn term(&self) -> Result<(), String>;
 }
 
 #[async_trait]
@@ -88,11 +90,39 @@ async fn poll(
         }
         return Ok(());
     };
-    let event: Revoke = serde_json::from_slice(message.body())
-        .map_err(|error| format!("invalid grant revoke payload: {error}"))?;
-    if event.module != "broca" {
-        return Err("grant revoke payload does not name broca".into());
-    }
+    let event = match serde_json::from_slice::<Revoke>(message.body()) {
+        Ok(event) if event.module == "broca" => event,
+        Ok(_) => {
+            let (subject, sequence) = message.subject_and_sequence();
+            tracing::warn!(
+                subject,
+                sequence,
+                error = "revoke module is not broca",
+                "terminating invalid grant revoke"
+            );
+            return message.term().await;
+        }
+        Err(error) => {
+            let (subject, sequence) = message.subject_and_sequence();
+            // A serde error's Display can quote the offending value. Log its category and
+            // position instead so a malformed revoke cannot put its payload in the log.
+            let reason = match error.classify() {
+                serde_json::error::Category::Io => "could not read JSON",
+                serde_json::error::Category::Syntax => "invalid JSON syntax",
+                serde_json::error::Category::Data => "invalid revoke fields",
+                serde_json::error::Category::Eof => "unexpected end of JSON",
+            };
+            tracing::warn!(
+                subject,
+                sequence,
+                error = reason,
+                line = error.line(),
+                column = error.column(),
+                "terminating invalid grant revoke"
+            );
+            return message.term().await;
+        }
+    };
     let outcome = store
         .apply_revoke(&event.grant_id, event.requested_at_ms, clock())
         .map_err(|error| error.to_string())?;
@@ -136,7 +166,10 @@ pub(crate) async fn run<F>(
 mod tests {
     use super::*;
     use broca_store::grants::{Card, CardAnswer, CardState, Decision, ScopeIdentity};
-    use std::sync::{Arc, Mutex};
+    use std::{
+        collections::VecDeque,
+        sync::{Arc, Mutex},
+    };
 
     const REVOKE: &[u8] = br#"{"revoke_id":"rvk_42","module":"broca","grant_id":"grt_02","granted_at_ms":1000000,"requested_at_ms":1500000}"#;
     const CONFIRMED: &str =
@@ -164,25 +197,41 @@ mod tests {
 
     struct Broker {
         events: Vec<String>,
-        waiting: bool,
+        waiting: VecDeque<&'static [u8]>,
         deliverable: bool,
         publishing: bool,
         online: bool,
     }
 
     struct FakeInbox(Arc<Mutex<Broker>>);
-    struct FakeDelivery(Arc<Mutex<Broker>>);
+    struct FakeDelivery(Arc<Mutex<Broker>>, &'static [u8]);
+
+    impl FakeDelivery {
+        fn finish(&self, action: &str) {
+            let mut broker = self.0.lock().unwrap();
+            broker.events.push(action.into());
+            assert_eq!(broker.waiting.pop_front(), Some(self.1));
+            broker.deliverable = true;
+        }
+    }
 
     #[async_trait]
     impl Delivery for FakeDelivery {
         fn body(&self) -> &[u8] {
-            REVOKE
+            self.1
+        }
+
+        fn subject_and_sequence(&self) -> (&str, u64) {
+            ("ck.box_test.event.cingulate.grant_revoke.v1.broca", 1)
         }
 
         async fn ack(&self) -> Result<(), String> {
-            let mut broker = self.0.lock().unwrap();
-            broker.events.push("ack".into());
-            broker.waiting = false;
+            self.finish("ack");
+            Ok(())
+        }
+
+        async fn term(&self) -> Result<(), String> {
+            self.finish("term");
             Ok(())
         }
     }
@@ -194,17 +243,16 @@ mod tests {
             if !broker.online {
                 return Err("bus unreachable".into());
             }
-            Ok(if broker.waiting && broker.deliverable {
+            if let Some(&body) = broker.waiting.front().filter(|_| broker.deliverable) {
                 broker.events.push("deliver".into());
                 broker.deliverable = false;
-                Some(Box::new(FakeDelivery(self.0.clone())))
-            } else {
-                None
-            })
+                return Ok(Some(Box::new(FakeDelivery(self.0.clone(), body))));
+            }
+            Ok(None)
         }
 
         async fn is_empty(&self) -> Result<bool, String> {
-            Ok(!self.0.lock().unwrap().waiting)
+            Ok(self.0.lock().unwrap().waiting.is_empty())
         }
 
         async fn confirm(&self, applied: &Applied) -> Result<(), String> {
@@ -219,8 +267,7 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn grant_revoke_failed_publish_redelivers_before_drain_and_outage_does_not_reset_it() {
+    fn store_with_grant() -> GrantsStore {
         let store = GrantsStore::open_in_memory().unwrap();
         let scope = ScopeIdentity {
             owner: "direct".into(),
@@ -251,9 +298,75 @@ mod tests {
                 1_200_000,
             )
             .unwrap(); // Later than granted_at_ms, but still before requested_at_ms.
+        store
+    }
+
+    #[tokio::test]
+    async fn grant_revoke_malformed_message_does_not_block_initial_drain() {
+        assert_poison_does_not_block_drain(
+            br#"{"revoke_id":"bad","module":"broca","grant_id":"grt_02","requested_at_ms":"PRIVATE_CONTENT"}"#,
+            "invalid revoke fields",
+        ).await;
+    }
+
+    #[tokio::test]
+    async fn grant_revoke_wrong_module_does_not_block_initial_drain() {
+        assert_poison_does_not_block_drain(
+            br#"{"revoke_id":"wrong","module":"cerebellum","grant_id":"grt_02","requested_at_ms":1500000}"#,
+            "revoke module is not broca",
+        ).await;
+    }
+
+    async fn assert_poison_does_not_block_drain(poison: &'static [u8], reason: &str) {
+        let store = store_with_grant();
         let broker = Arc::new(Mutex::new(Broker {
             events: vec![],
-            waiting: true,
+            waiting: [poison, REVOKE].into(),
+            deliverable: true,
+            publishing: true,
+            online: true,
+        }));
+        let drain = InitialDrain::default();
+        let inbox = FakeInbox(broker.clone());
+        let clock = || 1_500_200;
+
+        let (result, logs) =
+            broca_test_support::capture_logs(poll(&inbox, &store, &drain, &clock)).await;
+        result.expect("a poison message must not interrupt the drain");
+        let [warning] = logs.as_slice() else {
+            panic!("expected one warning, got {logs:?}");
+        };
+        assert_eq!(warning.level, tracing::Level::WARN);
+        assert_eq!(
+            warning.fields["subject"],
+            "ck.box_test.event.cingulate.grant_revoke.v1.broca"
+        );
+        assert_eq!(warning.fields["sequence"], "1");
+        assert_eq!(warning.fields["error"], reason);
+        assert!(!warning
+            .fields
+            .values()
+            .any(|value| value.contains("PRIVATE_CONTENT") || value.contains("cerebellum")));
+        assert_eq!(broker.lock().unwrap().events, ["deliver", "term"]);
+        assert_eq!(store.grants().unwrap().len(), 1);
+        assert!(!drain.is_complete());
+
+        poll(&inbox, &store, &drain, &clock).await.unwrap();
+        assert_eq!(
+            broker.lock().unwrap().events,
+            ["deliver", "term", "deliver", CONFIRMED, "ack"]
+        );
+        assert!(store.grants().unwrap().is_empty());
+        poll(&inbox, &store, &drain, &clock).await.unwrap();
+        assert!(drain.is_complete());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn grant_revoke_failed_publish_redelivers_before_drain_and_outage_does_not_reset_it() {
+        let store = store_with_grant();
+        let broker = Arc::new(Mutex::new(Broker {
+            events: vec![],
+            waiting: [REVOKE].into(),
             deliverable: true,
             publishing: false,
             online: true,

@@ -453,10 +453,20 @@ async fn real_daemon_turn_publishes_run_started_and_run_ended() {
     let stream = js.get_stream(&names.streams().event).await.unwrap();
     let revokes = bus_fixture::event_reader(&stream, &names, "m_broca_revokes").await;
     let confirmations = bus_fixture::event_reader(&stream, &names, "m_cingulate_revokes").await;
-    js.publish(
-        names.event_subject_with_reader("cingulate", "grant_revoke", 1, "broca").unwrap(),
-        (&br#"{"revoke_id":"offline-revoke","module":"broca","grant_id":"offline-grant","requested_at_ms":1500000}"#[..]).into(),
-    ).await.unwrap().await.unwrap();
+    let revoke_subject = names
+        .event_subject_with_reader("cingulate", "grant_revoke", 1, "broca")
+        .unwrap();
+    let backlog: [&[u8]; 2] = [
+        b"not JSON",
+        br#"{"revoke_id":"offline-revoke","module":"broca","grant_id":"offline-grant","requested_at_ms":1500000}"#,
+    ];
+    for body in backlog {
+        js.publish(revoke_subject.clone(), body.into())
+            .await
+            .unwrap()
+            .await
+            .unwrap();
+    }
     // A notice that belongs to no run, ahead of the turn's events, the way a `findings_changed`
     // lands when a finding appears while the rig starts. The reader below must step over it.
     let findings = names
