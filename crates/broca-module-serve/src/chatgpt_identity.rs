@@ -117,6 +117,10 @@ fn terminal_user_agent(env: &impl Fn(&str) -> Option<String>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use broca_provider::families::{
+        openai_responses_chatgpt_frozen_config, OpenAiResponsesChatgpt,
+    };
+    use broca_provider::wire::{AuthHandle, WireFamily};
 
     #[test]
     fn terminal_tokens_match_codex() {
@@ -167,10 +171,10 @@ mod tests {
         assert_eq!(first.window_id, next.window_id);
         assert_ne!(first.thread_id, first.session_id);
         assert_ne!(first.turn_id, next.turn_id);
-        assert!(first.user_agent.starts_with("codex_cli_rs/0.163.0 ("));
+        assert!(first.user_agent.starts_with("codex_cli_rs/0.177.1 ("));
         let os = os_info::get();
         let real_host_prefix = format!(
-            "codex_cli_rs/0.163.0 ({} {}; {}) ",
+            "codex_cli_rs/0.177.1 ({} {}; {}) ",
             os.os_type(),
             os.version(),
             os.architecture().unwrap_or("unknown")
@@ -234,6 +238,34 @@ mod tests {
                 .unwrap()
                 .installation_id,
             next.installation_id
+        );
+    }
+
+    #[test]
+    fn resumed_codex_0_163_run_renders_its_recorded_user_agent() {
+        let recorded_wire: serde_json::Value = serde_json::from_str(include_str!(
+            "../../broca-provider/tests/fixtures/chatgpt_codex_0_163_identity.json"
+        ))
+        .unwrap();
+        let recorded_config = serde_json::json!({"chatgpt_wire": recorded_wire});
+        let mut frozen = openai_responses_chatgpt_frozen_config("gpt-5.3-codex");
+        frozen.chatgpt_wire = for_episode(
+            Some(WireFamilyId::OpenAiResponsesChatgpt),
+            Some(&recorded_config),
+            || panic!("host discovery must not run on resume"),
+        )
+        .unwrap();
+
+        let request = OpenAiResponsesChatgpt.endpoint(&frozen, &AuthHandle::None, Vec::new());
+        let user_agents: Vec<_> = request
+            .headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+            .map(|(_, value)| value.as_bytes())
+            .collect();
+        assert_eq!(
+            user_agents,
+            [b"codex_cli_rs/0.163.0 (Mac OS 26.0.1; arm64) Apple_Terminal/455".as_slice()]
         );
     }
 
