@@ -645,6 +645,9 @@ async fn real_daemon_turn_publishes_run_started_and_run_ended() {
     })
     .await;
     assert_offline_grant_revoked(&names, &revokes, &confirmations, &grants).await;
+    // The handle keeps `grants.db` open inside the rig folder. Windows refuses to delete an open
+    // file, so close it before the rig removes the folder.
+    drop(grants);
 
     // One ordinary turn.
     let caller = broca_subc::SubcConnection::connect(&connection_file)
