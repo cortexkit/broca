@@ -32,13 +32,25 @@ pub(crate) fn json_dump_text_bytes<'a>(
     // is full of it.
     let object_or_array = |text: &str| {
         matches!(text.as_bytes().first(), Some(b'{' | b'['))
-            && serde_json::from_str::<serde_json::Value>(text).is_ok()
+            && serde_json::from_str::<serde_json::Value>(text)
+                .is_ok_and(|value| !is_provider_error_envelope(&value))
     };
     let double_encoded = || {
         text.starts_with('"')
             && serde_json::from_str::<String>(text).is_ok_and(|inner| object_or_array(inner.trim()))
     };
     (object_or_array(text) || double_encoded()).then_some(text.len())
+}
+
+/// A provider error shown as one JSON object with a non-empty string `code` and `message` (other
+/// members such as `outcome` allowed). Third-Party Harnesses shows provider errors this way on
+/// purpose, so it is readable, not a dump. Prefrontal's diagnostics collector applies the same
+/// rule (`is_provider_error_envelope`), so both programs count the same results.
+fn is_provider_error_envelope(value: &serde_json::Value) -> bool {
+    let text_member = |name: &str| value.get(name).and_then(serde_json::Value::as_str);
+    value.is_object()
+        && text_member("code").is_some_and(|code| !code.is_empty())
+        && text_member("message").is_some_and(|message| !message.trim().is_empty())
 }
 
 fn json_dump_exempt(tool_name: &str) -> bool {
@@ -228,6 +240,35 @@ pub(crate) mod tests {
     }
 
     /// JSON encoded twice, as a JSON string whose content is an object or array, is a dump.
+    #[test]
+    fn tool_result_json_dump_skips_provider_error_envelopes() {
+        let detail = "x".repeat(200);
+        let envelope =
+            json!({"code": "provider_refused", "message": "The provider refused.", "outcome": "error", "detail": detail})
+                .to_string();
+        let double_encoded = serde_json::to_string(&envelope).unwrap();
+        for text in [&envelope, &double_encoded] {
+            assert_eq!(
+                json_dump_text_bytes("search", std::iter::once(text.as_str())),
+                None,
+                "{text}"
+            );
+        }
+        // Without a non-empty string `code` and `message` the object is still a dump.
+        for object in [
+            json!({"code": "", "message": "The provider refused.", "detail": detail}),
+            json!({"code": "provider_refused", "message": "  ", "detail": detail}),
+            json!({"code": 7, "message": "The provider refused.", "detail": detail}),
+            json!({"message": "The provider refused.", "detail": detail}),
+        ] {
+            let text = object.to_string();
+            assert_eq!(
+                json_dump_text_bytes("search", std::iter::once(text.as_str())),
+                Some(text.len())
+            );
+        }
+    }
+
     #[test]
     fn tool_result_json_dump_counts_double_encoded_json() {
         for inner in [json_object(200), format!(r#"["{}"]"#, "x".repeat(196))] {
