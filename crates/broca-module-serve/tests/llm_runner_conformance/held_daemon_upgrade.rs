@@ -10,11 +10,26 @@ use tokio::net::{TcpStream, UnixListener, UnixStream};
 
 const WAIT_FOR_EXEC: Duration = Duration::from_secs(40);
 const AUTH: Duration = Duration::from_secs(2);
+const ROUTE_REFUSAL_CHECKPOINT: u8 = 3;
 const TARGET: &str = "BROCA_UPGRADE_SUBC_CORE_BIN";
 /// Set by the native release lane that names SUBC's signed test-support daemon. CI's
 /// `BROCA_REQUIRE_SUBC` can't require it: CI builds an ordinary ck-subc, and the daemon refuses an
 /// upgrade candidate signed by another team, so no CI-built daemon can stand in for it.
 const REQUIRE_TARGET: &str = "BROCA_REQUIRE_UPGRADE_SUBC";
+
+fn short_socket_root(case: char) -> PathBuf {
+    // The test sockets must fit sockaddr_un on macOS, regardless of TMPDIR.
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = PathBuf::from(format!("/tmp/bup-{}-{case}-{nonce:x}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    root
+}
 
 pub(crate) struct DaemonUpgradeRig {
     root: PathBuf,
@@ -44,16 +59,7 @@ impl DaemonUpgradeRig {
             !delay_resume_hello || cfg!(feature = "test-hooks"),
             "the missed-resume native case requires broca-module-serve --features test-hooks"
         );
-        // subc's local socket and the freeze checkpoint must fit sockaddr_un on macOS.
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = PathBuf::from(format!("/tmp/bup-{}-{case}-{nonce:x}", std::process::id()));
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&root)
-            .unwrap();
+        let root = short_socket_root(case);
         let run = root.join("data-home/cortexkit/run");
         std::fs::create_dir_all(&run).unwrap();
         std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -231,12 +237,47 @@ async fn control_on(stream: &mut TcpStream, request: Value) -> std::io::Result<(
 }
 
 async fn checkpoint(listener: &UnixListener, expected: u8) -> UnixStream {
-    let (mut stream, _) = tokio::time::timeout(WAIT_FOR_EXEC, listener.accept())
-        .await
-        .expect("daemon did not reach its upgrade checkpoint")
-        .unwrap();
-    assert_eq!(stream.read_u8().await.unwrap(), expected);
-    stream
+    tokio::time::timeout(WAIT_FOR_EXEC, async {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let phase = stream.read_u8().await.unwrap();
+            // Refusal writers use this socket too. They can stop independently of the
+            // handover task, even before it connects for its first checkpoint.
+            if phase == ROUTE_REFUSAL_CHECKPOINT {
+                stream.write_u8(0).await.unwrap();
+                continue;
+            }
+            assert_eq!(phase, expected);
+            return stream;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("daemon did not reach upgrade checkpoint {expected}"))
+}
+
+#[tokio::test]
+async fn freeze_checkpoint_accepts_refused_route_before_handover() {
+    let root = short_socket_root('c');
+    let path = root.join("freeze");
+    let freeze = UnixListener::bind(&path).unwrap();
+    tokio::time::timeout(WAIT_FOR_EXEC, async {
+        let daemon = async {
+            // Wait for each release before connecting again to force the arrival order.
+            for phase in [3, 3, 1, 3, 2] {
+                let mut stream = UnixStream::connect(&path).await.unwrap();
+                stream.write_u8(phase).await.unwrap();
+                assert_eq!(stream.read_u8().await.unwrap(), 0, "checkpoint {phase}");
+            }
+        };
+        let test = async {
+            checkpoint(&freeze, 1).await.write_u8(0).await.unwrap();
+            checkpoint(&freeze, 2).await.write_u8(0).await.unwrap();
+        };
+        tokio::join!(daemon, test);
+    })
+    .await
+    .expect("the freeze listener did not release every checkpoint");
+    broca_test_support::remove_rig_dir(&root);
 }
 
 fn turns(calls: impl IntoIterator<Item = ScriptedToolCall>) -> Script {
@@ -401,7 +442,14 @@ async fn daemon_upgrade_preserves_broca_run_feed_and_subscription_cursor() {
         loop {
             tokio::select! {
                 answer = &mut open_during_switch => break answer.unwrap(),
-                mut blocked = checkpoint(&freeze, 3) => { blocked.write_u8(0).await.unwrap(); }
+                accepted = freeze.accept() => {
+                    // While checkpoint 1 is held, only refusal writers can connect.
+                    // Finish each exchange outside select! so the probe's reply cannot
+                    // cancel a read after its connection has already been accepted.
+                    let (mut blocked, _) = accepted.unwrap();
+                    assert_eq!(blocked.read_u8().await.unwrap(), ROUTE_REFUSAL_CHECKPOINT);
+                    blocked.write_u8(0).await.unwrap();
+                }
             }
         }
     })
