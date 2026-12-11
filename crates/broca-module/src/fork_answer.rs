@@ -1146,6 +1146,17 @@ impl ForkManager {
             request: rebuilt,
             media,
         } = self.rebuild_base(&read, &base).await?;
+        let head_scope = broca_session_loop::owner::ownership(&read.view.operations.owner)
+            .map_err(|error| {
+                transient(
+                    head,
+                    None,
+                    "read the head's frozen scope",
+                    "broca could not read the scope of the session you want to fork. Try again.",
+                    error,
+                )
+            })?
+            .scope;
         drop(read);
         let applied = hint
             .as_deref()
@@ -1219,6 +1230,7 @@ impl ForkManager {
         };
         let job = ForkCallJob {
             head: head.clone(),
+            head_scope,
             fork_id: fork_id.clone(),
             ask_id: request.ask_id.clone(),
             attempt,

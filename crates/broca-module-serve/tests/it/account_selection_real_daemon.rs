@@ -30,10 +30,13 @@ use broca_session_store::record::Record;
 #[path = "../common/account_continue.rs"]
 mod account_continue;
 use account_continue::{Continuations, ContinuePlan};
+#[path = "account_selection_scopes.rs"]
+mod account_selection_scopes;
 #[path = "../common/broca_catalog_readiness.rs"]
 mod broca_catalog_readiness;
 #[path = "account_selection_vault_listing.rs"]
 mod vault_listing;
+use account_selection_scopes::RoutingScopeCapture;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -100,6 +103,7 @@ struct Routing {
     requests: Mutex<Vec<Value>>,
     /// Each admission routing chose an account for: its identity and the reply it got.
     admissions: Mutex<std::collections::HashMap<String, (Value, Vec<u8>)>>,
+    scope_capture: RoutingScopeCapture,
 }
 
 /// What makes two `route.account_for` requests the same admission to routing, as its deployed
@@ -188,12 +192,21 @@ impl std::ops::Deref for RoutingModule {
 
 #[async_trait]
 impl subc_client_rs::ModuleHandler for RoutingModule {
+    async fn on_bind(
+        &self,
+        bind: &subc_client_rs::RouteBindRequest,
+    ) -> subc_client_rs::BindDecision {
+        self.scope_capture.bind(bind);
+        subc_client_rs::BindDecision::accept()
+    }
+
     async fn handle(
         &self,
-        _ctx: subc_client_rs::RequestCtx,
+        ctx: subc_client_rs::RequestCtx,
         body: Vec<u8>,
     ) -> subc_client_rs::HandlerOutcome {
         let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        self.scope_capture.request(ctx.route_handle(), &request);
         self.requests.lock().unwrap().push(request.clone());
         if request["method"] == "role.describe" {
             return subc_client_rs::HandlerOutcome::Response(
@@ -346,13 +359,6 @@ impl subc_client_rs::ModuleHandler for RoutingModule {
                 detail: json!({ "code": "auth_required", "decision_id": "acd-login", "exclusions": [] }),
             },
         }
-    }
-
-    async fn on_bind(
-        &self,
-        _req: &subc_client_rs::RouteBindRequest,
-    ) -> subc_client_rs::BindDecision {
-        subc_client_rs::BindDecision::accept()
     }
 }
 
@@ -1049,10 +1055,13 @@ async fn register<H>(
 where
     H: subc_client_rs::ModuleHandler + 'static,
 {
-    let (_, serve) =
-        subc_client_rs::serve_with_handle(connection_file, management_manifest(id, ops), handler)
-            .await
-            .unwrap_or_else(|error| panic!("register the {id} stand-in: {error}"));
+    let mut manifest = management_manifest(id, ops);
+    if ops.contains(&"route.account_for") {
+        account_selection_scopes::declare_routing_scope_capabilities(&mut manifest);
+    }
+    let (_, serve) = subc_client_rs::serve_with_handle(connection_file, manifest, handler)
+        .await
+        .unwrap_or_else(|error| panic!("register the {id} stand-in: {error}"));
     tokio::spawn(async move {
         let _ = serve.await;
     })
@@ -1083,6 +1092,16 @@ impl Rig {
         broca_config: Value,
         routing_id: &str,
         clock_ms: Option<u64>,
+        configure: impl FnOnce(&Routing, &mut Vault, &Upstream),
+    ) -> Option<Rig> {
+        Self::start_with_owner(broca_config, routing_id, clock_ms, false, configure).await
+    }
+
+    async fn start_with_owner(
+        broca_config: Value,
+        routing_id: &str,
+        clock_ms: Option<u64>,
+        with_scope_owner: bool,
         configure: impl FnOnce(&Routing, &mut Vault, &Upstream),
     ) -> Option<Rig> {
         let daemon_bin = sibling_bin("ck-subc", "SUBC_CORE_BIN");
@@ -1222,9 +1241,7 @@ impl Rig {
         .unwrap();
         let config_path = config_home.join("cortexkit").join("subc.jsonc");
         std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
-        std::fs::write(
-            &config_path,
-            serde_json::to_vec_pretty(&json!({
+        let mut daemon_config = json!({
                 "version": 1,
                 "modules": {
                     "broca": {
@@ -1244,8 +1261,13 @@ impl Rig {
                         "enabled": true,
                     }
                 }
-            }))
-            .unwrap(),
+        });
+        if with_scope_owner {
+            account_selection_scopes::add_scope_owner(&root, &mut daemon_config);
+        }
+        std::fs::write(
+            &config_path,
+            serde_json::to_vec_pretty(&daemon_config).unwrap(),
         )
         .unwrap();
         let connection_file = runtime_dir.join("subc-connection.json");
@@ -1280,6 +1302,7 @@ impl Rig {
             }),
             requests: Mutex::new(Vec::new()),
             admissions: Mutex::new(Default::default()),
+            scope_capture: RoutingScopeCapture::default(),
         });
         let mut vault = Vault {
             continuation_accounts: Default::default(),

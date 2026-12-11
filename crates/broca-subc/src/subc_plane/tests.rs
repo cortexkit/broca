@@ -1727,6 +1727,7 @@ fn route_key(project_root: &str, harness: &str, session: &str, module_id: &str) 
         module_id: module_id.into(),
         shape: RouteShape::default(),
         held_reply_v1: false,
+        management: false,
     }
 }
 
@@ -2093,6 +2094,7 @@ fn a_sessions_routes_under_one_scope_are_read_as_one_range() {
                             ..RouteShape::default()
                         },
                         held_reply_v1,
+                        management: false,
                     },
                     RouteState {
                         handle: RouteHandle::synthetic(channel),
@@ -4592,7 +4594,13 @@ mod scope_carrier {
             answer
         }] {
             assert!(
-                matches!(read_describe(1, &answer), ScopeReading::Gone(SCOPE_ENDED)),
+                matches!(
+                    read_describe(1, &answer),
+                    ScopeReading::Gone {
+                        reason: SCOPE_ENDED,
+                        diagnostic: "scope epoch moved"
+                    }
+                ),
                 "{answer:?}"
             );
         }

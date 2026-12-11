@@ -1461,6 +1461,11 @@ impl<'a> AccountMoves<'a> {
             .unwrap()
             .entry(wall.attempt_seq)
             .or_insert_with(|| tokio::time::Instant::now() + CONTINUE_BUDGET);
+        let routing = routing.for_session(
+            &self.executor.plane,
+            &self.req.session,
+            self.req.scope.as_ref(),
+        );
         let outcome = routing.account_continue_if_served(&request, deadline).await;
         if wall.limit_window == "signed_out"
             && !matches!(
@@ -3428,7 +3433,7 @@ impl LiveLoopExecutor {
             .prior_run
             .as_ref()
             .is_some_and(|prior| prior.moved && prior.records_account_change && !prior.idle)
-            && self.routing_serves_continuation().await;
+            && self.routing_serves_continuation(req).await;
         let last_config = stored.prior_run.as_ref().map(|prior| prior.config.clone());
         if let Some(config) = &last_config {
             if let Some(account) = config
@@ -3761,8 +3766,9 @@ impl LiveLoopExecutor {
                 .as_ref()
                 .is_some_and(|catalog| catalog.serves_provider(id))
         };
+        let routing = routing.for_session(&self.plane, &req.session, req.scope.as_ref());
         broca_module_serve::account_routing::choose_account_with_reuse(
-            routing,
+            &routing,
             broca_module_serve::account_routing::ChoiceInputs {
                 catalog_serves: &catalog_serves,
                 account_route: req.account_route.as_ref(),
@@ -3801,9 +3807,14 @@ impl LiveLoopExecutor {
     /// Whether routing serves continuation: it is known to declare both `account_continue`
     /// and `account_continue_resume`. No routing, or a description that can't be read,
     /// counts as no.
-    async fn routing_serves_continuation(&self) -> bool {
+    async fn routing_serves_continuation(&self, req: &broca_core::RunRequest) -> bool {
         match self.routing.as_ref() {
-            Some(routing) => routing.answers_moved_runs_with_current_account().await,
+            Some(routing) => {
+                routing
+                    .for_session(&self.plane, &req.session, req.scope.as_ref())
+                    .answers_moved_runs_with_current_account()
+                    .await
+            }
             None => false,
         }
     }

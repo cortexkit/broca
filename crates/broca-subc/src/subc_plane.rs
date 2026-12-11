@@ -62,6 +62,8 @@ mod daemon_upgrade;
 mod held_release;
 pub use held_release::release_held_call;
 mod run_transport;
+mod scoped_management;
+pub use scoped_management::ScopedManagementRoute;
 mod tool_routes;
 
 #[cfg(all(feature = "test-route-close", not(debug_assertions)))]
@@ -127,8 +129,12 @@ pub const SCOPE_AGENT_CHANGED: &str = "scope_agent_changed";
 /// What a scoped route's close means, read from a `scope.describe` answer as current state.
 #[derive(Debug, Clone)]
 enum ScopeReading {
-    /// The scope or its parent is gone; the reason names which.
-    Gone(&'static str),
+    /// The scope or its parent is gone. Keep the public tool reason and the diagnostic separate:
+    /// a newer epoch ends the old scope, but it is not the same as a daemon reporting `Ended`.
+    Gone {
+        reason: &'static str,
+        diagnostic: &'static str,
+    },
     /// The scope is live; this is the stamp a route opened now would carry.
     Live(Box<ScopeStamp>),
     /// The owner has not synced since the daemon started: wait, as for `scope_not_synced` on
@@ -179,8 +185,14 @@ async fn describe_either_owner(
 /// Read one `scope.describe` answer for a scope a route was opened under at `opened_epoch`.
 fn read_describe(opened_epoch: u64, answer: &DescribedScope) -> ScopeReading {
     match answer.status {
-        ScopeStatus::Ended => ScopeReading::Gone(SCOPE_ENDED),
-        ScopeStatus::NotLive if answer.owner_synced => ScopeReading::Gone(SCOPE_NOT_LIVE_REASON),
+        ScopeStatus::Ended => ScopeReading::Gone {
+            reason: SCOPE_ENDED,
+            diagnostic: "scope ended",
+        },
+        ScopeStatus::NotLive if answer.owner_synced => ScopeReading::Gone {
+            reason: SCOPE_NOT_LIVE_REASON,
+            diagnostic: "scope is not live after owner sync",
+        },
         ScopeStatus::NotLive if !answer.owner_configured => ScopeReading::Unverifiable(
             "the scope's owner is not a configured module, so it will never sync".into(),
         ),
@@ -196,9 +208,15 @@ fn read_describe(opened_epoch: u64, answer: &DescribedScope) -> ScopeReading {
                     .scope_epoch
                     .is_some_and(|epoch| epoch != opened_epoch);
             if epoch_moved {
-                ScopeReading::Gone(SCOPE_ENDED)
+                ScopeReading::Gone {
+                    reason: SCOPE_ENDED,
+                    diagnostic: "scope epoch moved",
+                }
             } else if stamp.parent_state == Some(ParentState::Ended) {
-                ScopeReading::Gone(SCOPE_PARENT_ENDED)
+                ScopeReading::Gone {
+                    reason: SCOPE_PARENT_ENDED,
+                    diagnostic: "scope parent ended",
+                }
             } else {
                 ScopeReading::Live(Box::new(stamp.clone()))
             }
@@ -336,6 +354,7 @@ struct RouteKey {
     module_id: String,
     shape: RouteShape,
     held_reply_v1: bool,
+    management: bool,
 }
 
 impl RouteKey {
@@ -343,6 +362,7 @@ impl RouteKey {
         self.session == other.session
             && self.scope == other.scope
             && self.module_id == other.module_id
+            && self.management == other.management
     }
 
     fn with_handle(mut self, handle: RouteHandle) -> Self {
@@ -1676,6 +1696,7 @@ impl SubcToolPlane {
             module_id: module_id.to_string(),
             shape: RouteShape::default(),
             held_reply_v1: false,
+            management: false,
         }
     }
 
@@ -1755,6 +1776,7 @@ impl SubcToolPlane {
         let key_scope = scope_key(Some(scope));
         let cached: Vec<(String, RouteHandle)> =
             session_scope_routes(&self.routes.lock().unwrap(), &session, &key_scope)
+                .filter(|(key, _)| !key.management)
                 .map(|(key, route)| (key.module_id.clone(), route.handle))
                 .collect();
         let closed: Vec<(String, RouteHandle)> = cached
@@ -1775,7 +1797,7 @@ impl SubcToolPlane {
             .read_scope(scope, wait.token(), guard.deadline, true)
             .await
         {
-            ScopeReading::Gone(reason) => {
+            ScopeReading::Gone { reason, .. } => {
                 self.latch_gone(ctx, reason);
                 Some(reason.to_owned())
             }
@@ -1958,7 +1980,7 @@ impl SubcToolPlane {
             }
         }
         match reading {
-            ScopeReading::Gone(reason) => {
+            ScopeReading::Gone { reason, .. } => {
                 self.latch_gone(ctx, reason);
                 return drained(reason);
             }
@@ -2549,7 +2571,7 @@ impl SubcToolPlane {
         // Do not wait for an unsynced owner here: the call's outcome is already decided, and
         // waiting would only delay reporting it.
         let reason = match self.read_scope(scope, &lifecycle, None, false).await {
-            ScopeReading::Gone(reason) => {
+            ScopeReading::Gone { reason, .. } => {
                 self.latch_gone(ctx, reason);
                 reason
             }
@@ -2879,6 +2901,72 @@ impl SubcToolPlane {
                 RouteOpenError::Cancelled => cancelled(),
             });
         };
+        self.open_confirmed_scope(
+            scope,
+            cancel,
+            retry_deadline,
+            guard,
+            |selector, hold| async move {
+                let attempt = || {
+                    policy.log_retained();
+                    self.conn.route_open_dispatch(
+                        module_id,
+                        bind,
+                        Some(&selector),
+                        shape,
+                        self.held_reply_declared(),
+                        policy.aft_harness.clone(),
+                    )
+                };
+                match outage {
+                    Some(outage) => {
+                        retry_route_open_waiting_out_outage(
+                            outage,
+                            Some(hold),
+                            Some(cancel),
+                            gate_for,
+                            attempt,
+                        )
+                        .await
+                    }
+                    None => {
+                        retry_route_open_with_scope_hold(
+                            retry(),
+                            Some(hold),
+                            Some(cancel),
+                            gate_for,
+                            attempt,
+                        )
+                        .await
+                    }
+                }
+            },
+        )
+        .await
+        .map(|(handle, stamp)| (handle, Some(stamp)))
+    }
+
+    /// Confirm the same frozen scope on both sides of a scoped route open. Management and tool
+    /// routes use the same checks; the caller supplies the target-specific retry policy.
+    async fn open_confirmed_scope<F, Fut>(
+        &self,
+        scope: &SessionScope,
+        cancel: &CancellationToken,
+        retry_deadline: Option<Instant>,
+        guard: &ToolOpenGuard,
+        open: F,
+    ) -> Result<(RouteHandle, ScopeStamp), RouteEnsureError>
+    where
+        F: Fn(ScopeSelector, ScopeHold) -> Fut,
+        Fut: std::future::Future<Output = Result<RouteHandle, RouteOpenError>>,
+    {
+        let cancelled = || {
+            RouteEnsureError::Plane(ToolPlaneError::Unavailable(if guard.interrupted() {
+                "run cancelled or stopped during route open".into()
+            } else {
+                "session closed during route open".into()
+            }))
+        };
         if self.direct_carrier_scope.is_some() {
             return Err(RouteEnsureError::Plane(ToolPlaneError::ScopeRefused {
                 code: SCOPE_UNSUPPORTED.into(),
@@ -2911,11 +2999,8 @@ impl SubcToolPlane {
         for _ in 0..MAX_STAMP_BRACKET_ATTEMPTS {
             let before = match self.read_scope(scope, cancel, guard.deadline, true).await {
                 ScopeReading::Live(stamp) => stamp,
-                ScopeReading::Gone(reason) => {
-                    return Err(refused(
-                        reason,
-                        format!("scope.describe says the scope is gone ({reason})"),
-                    ))
+                ScopeReading::Gone { reason, diagnostic } => {
+                    return Err(refused(reason, format!("scope.describe: {diagnostic}")))
                 }
                 // The run was cancelled or stopped while the describe held: nothing is open yet.
                 ScopeReading::NotSynced | ScopeReading::Unverifiable(_) if guard.interrupted() => {
@@ -2934,49 +3019,18 @@ impl SubcToolPlane {
                     ))
                 }
             };
-            let attempt = || {
-                policy.log_retained();
-                self.conn.route_open_dispatch(
-                    module_id,
-                    bind,
-                    Some(&selector),
-                    shape,
-                    self.held_reply_declared(),
-                    policy.aft_harness.clone(),
-                )
-            };
-            let opened = match outage {
-                Some(outage) => {
-                    retry_route_open_waiting_out_outage(
-                        outage,
-                        Some(hold),
-                        Some(cancel),
-                        gate_for,
-                        attempt,
-                    )
-                    .await
-                }
-                None => {
-                    retry_route_open_with_scope_hold(
-                        retry(),
-                        Some(hold),
-                        Some(cancel),
-                        gate_for,
-                        attempt,
-                    )
-                    .await
-                }
-            };
-            let handle = opened.map_err(|error| match error {
-                RouteOpenError::Conn(ConnError::Rejected(message)) => {
-                    scoped_open_refusal(message, self.scope_sync_hold)
-                }
-                RouteOpenError::Conn(error) => RouteEnsureError::Connection(error),
-                RouteOpenError::Cancelled => cancelled(),
-            })?;
+            let handle = open(selector.clone(), hold)
+                .await
+                .map_err(|error| match error {
+                    RouteOpenError::Conn(ConnError::Rejected(message)) => {
+                        scoped_open_refusal(message, self.scope_sync_hold)
+                    }
+                    RouteOpenError::Conn(error) => RouteEnsureError::Connection(error),
+                    RouteOpenError::Cancelled => cancelled(),
+                })?;
             match self.read_scope(scope, cancel, guard.deadline, true).await {
                 ScopeReading::Live(after) if may_resend_under(&before, &after) => {
-                    return Ok((handle, Some(*after)));
+                    return Ok((handle, *after));
                 }
                 // The run was cancelled or stopped while the describe held: the route opened
                 // but carries nothing, so close it.
@@ -2989,12 +3043,9 @@ impl SubcToolPlane {
                     // be bound under either the earlier or the later stamp. Close it and retry.
                     let _ = self.closer.close(handle).await;
                 }
-                ScopeReading::Gone(reason) => {
+                ScopeReading::Gone { reason, diagnostic } => {
                     let _ = self.closer.close(handle).await;
-                    return Err(refused(
-                        reason,
-                        format!("scope.describe says the scope is gone ({reason})"),
-                    ));
+                    return Err(refused(reason, format!("scope.describe: {diagnostic}")));
                 }
                 ScopeReading::NotSynced => {
                     let _ = self.closer.close(handle).await;
@@ -3318,9 +3369,11 @@ impl SubcToolPlane {
             open_sessions.iter().map(Self::session_key).collect();
         let routes = self.routes.lock().unwrap();
         let mut providers = std::collections::BTreeMap::<&str, usize>::new();
+        let mut cached = 0;
         let mut closed = 0;
         let mut oldest = None::<u64>;
-        for (key, route) in routes.iter() {
+        for (key, route) in routes.iter().filter(|(key, _)| !key.management) {
+            cached += 1;
             *providers.entry(&key.module_id).or_default() += 1;
             closed += usize::from(!open.contains(&key.session));
             let age = route.last_used.elapsed().as_secs();
@@ -3328,7 +3381,7 @@ impl SubcToolPlane {
         }
         serde_json::json!({
             "open_session_actors": open.len(),
-            "cached_routes": routes.len(),
+            "cached_routes": cached,
             "cached_routes_per_provider": providers,
             "oldest_route_idle_secs": oldest,
             "routes_for_closed_sessions": closed,
@@ -4429,6 +4482,7 @@ fn session_scope_routes<'a>(
         module_id: String::new(),
         shape: RouteShape::default(),
         held_reply_v1: false,
+        management: false,
     };
     routes
         .range(first..)

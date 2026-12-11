@@ -25,16 +25,18 @@ impl LiveLoopExecutor {
             // A router declaring `account_fork_of` places the fork on the head admission's own
             // account, and on the account the head moved to if it moved. One that doesn't is
             // asked for the frozen account by name, which it may not honour.
-            let fork_of = routing
+            let admission = routing.for_fork(&self.plane, &job.head, job.head_scope.as_ref());
+            let fork_of = admission
                 .capability(cortexkit_role_routing::capabilities::ACCOUNT_FORK_OF)
                 .await
                 == broca_module_serve::routing_capabilities::CapabilitySupport::Declared;
-            let outcome = routing
+            let outcome = admission
                 .account_for_pinned(
                     fork_account_params(&job, fork_of),
                     tokio::time::Instant::now() + ADMISSION_BUDGET,
                 )
                 .await;
+            drop(admission);
             let refusal = match outcome {
                 AccountForOutcome::Chosen {
                     account_id,

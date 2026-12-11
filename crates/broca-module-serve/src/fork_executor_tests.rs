@@ -113,6 +113,7 @@ fn fork_job(root: &std::path::Path, url: &str) -> ForkCallJob {
     );
     ForkCallJob {
         head: req.session,
+        head_scope: None,
         fork_id: "fork-test".into(),
         ask_id: "ask-test".into(),
         attempt: 1,

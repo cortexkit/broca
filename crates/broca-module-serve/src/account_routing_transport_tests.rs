@@ -816,6 +816,7 @@ async fn routing_warming_retries_stop_at_the_deadline() {
         None,
         &daemon.transport.resolved_module,
         &session(),
+        None,
         broca_subc::RouteOpenRetry::within(Duration::from_millis(50), Duration::from_secs(1)),
     )
     .await

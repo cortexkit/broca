@@ -44,6 +44,7 @@
 //! never resent after possible delivery. `run_finished` also ends the run's lease in routing,
 //! so broca never sends `route.account_release`.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -52,7 +53,7 @@ use std::time::Duration;
 use broca_core::{AccountDecision, AccountSelectionRefusal, AuthSelection, RoutingUnavailable};
 use broca_protocol::{
     AttemptOutcome, BindIdentity, ErrorClass, ModelAttempt, PauseReason, ProviderError,
-    RunFinishReason,
+    RunFinishReason, SessionScope,
 };
 use broca_provider::transport::OAUTH_NOT_ALLOWED_FOR_ORGANIZATION;
 use broca_records::record::{ACCOUNT_DECISION_ROUTED, ACCOUNT_DECISION_UNREACHABLE};
@@ -61,6 +62,10 @@ use broca_subc::vault::{ScopedCredential, ScopedList};
 use cortexkit_role_routing::account::BudgetHold;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
+
+#[path = "account_routing_scope.rs"]
+mod account_routing_scope;
+use account_routing_scope::ScopedRouting;
 
 use crate::auth_routing::{AuthMethod, CredentialId};
 
@@ -306,6 +311,18 @@ pub type RoutingReply = Result<Result<Vec<u8>, Vec<u8>>, String>;
 /// Error frame's body, and `Err(cause)` means no reply arrived.
 #[async_trait::async_trait]
 pub trait RoutingTransport: Send + Sync {
+    /// Select a session scope for a transport that opens daemon routes. In-process transports
+    /// have no daemon route to select; they continue to receive the same request bodies.
+    fn for_scope(
+        &self,
+        _plane: &Arc<broca_subc::SubcToolPlane>,
+        _bind: &BindIdentity,
+        _scope: &SessionScope,
+        _existing_pool_only: bool,
+    ) -> Option<Arc<dyn RoutingTransport>> {
+        None
+    }
+
     async fn capability(&self, _name: &str) -> crate::routing_capabilities::CapabilitySupport {
         crate::routing_capabilities::CapabilitySupport::Unknown
     }
@@ -380,11 +397,11 @@ async fn open_routing_route(
     configured: Option<&str>,
     resolved: &Mutex<Option<String>>,
     identity: &BindIdentity,
+    scoped: Option<&ScopedRouting>,
     retry: broca_subc::RouteOpenRetry,
 ) -> Result<broca_subc::RouteHandle, String> {
     if let Some(module) = configured {
-        return conn
-            .route_open_management_within(module, identity, retry)
+        return open_selected_route(conn, identity, module, scoped, retry)
             .await
             .map_err(|error| format!("route.open to routing module '{module}': {error}"));
     }
@@ -400,10 +417,7 @@ async fn open_routing_route(
     // Keep disappearance refusals visible here instead of retrying an obsolete id in subc.
     let once = broca_subc::RouteOpenRetry::within(Duration::ZERO, Duration::ZERO);
     loop {
-        let error = match conn
-            .route_open_management_within(&module, identity, once)
-            .await
-        {
+        let error = match open_selected_route(conn, identity, &module, scoped, once).await {
             Ok(route) => return Ok(route),
             Err(error) => error,
         };
@@ -432,17 +446,35 @@ async fn open_routing_route(
     }
 }
 
-/// The routing module's management route over the shared subc connection. The route is opened
-/// once, in a task of its own, so a caller that stops waiting (its admission budget ran out)
-/// does not abandon the open: the next caller finds the route ready. Connection errors forget
-/// the route. Only a stale handle, which proves the request was not sent, reopens and retries
-/// once within the caller's existing budget; other failures wait for the next request.
+async fn open_selected_route(
+    conn: &broca_subc::SubcConnection,
+    identity: &BindIdentity,
+    module: &str,
+    scoped: Option<&ScopedRouting>,
+    retry: broca_subc::RouteOpenRetry,
+) -> Result<broca_subc::RouteHandle, broca_subc::ConnError> {
+    match scoped {
+        Some(scoped) => scoped.open(module, retry).await,
+        None => {
+            conn.route_open_management_within(module, identity, retry)
+                .await
+        }
+    }
+}
+
+/// A routing management transport with a process-wide unscoped route or a scoped exchange. An
+/// open runs in its own task, so an admission timeout does not abandon it. The tool plane owns
+/// scoped channels across exchanges; the slot here only coordinates work within the transport.
+/// Connection errors forget the route. Only a stale handle, which proves the request was not
+/// sent, reopens and retries once within the caller's budget; other failures wait for the next
+/// request.
 pub struct SubcRoutingTransport {
     conn: Arc<broca_subc::SubcConnection>,
     module_id: Option<String>,
     resolved_module: Arc<Mutex<Option<String>>>,
     identity: BindIdentity,
     route: Arc<Mutex<RouteSlot>>,
+    scoped: Option<ScopedRouting>,
     capability_reader: crate::routing_capabilities::RoutingCapabilities,
     #[cfg(test)]
     stale_opens_for_test: std::sync::atomic::AtomicUsize,
@@ -464,6 +496,7 @@ impl SubcRoutingTransport {
             resolved_module: Arc::new(Mutex::new(None)),
             identity,
             route: Arc::new(Mutex::new(RouteSlot::Empty)),
+            scoped: None,
             capability_reader: Default::default(),
             #[cfg(test)]
             stale_opens_for_test: std::sync::atomic::AtomicUsize::new(0),
@@ -473,6 +506,7 @@ impl SubcRoutingTransport {
     }
 
     async fn route(&self) -> Result<broca_subc::RouteHandle, String> {
+        self.request_connection()?;
         let mut opening = {
             let mut slot = self.route.lock().unwrap();
             match &*slot {
@@ -487,12 +521,14 @@ impl SubcRoutingTransport {
                     let resolved_module = Arc::clone(&self.resolved_module);
                     let identity = self.identity.clone();
                     let route = Arc::clone(&self.route);
+                    let scoped = self.scoped.clone();
                     tokio::spawn(async move {
                         let opened = open_routing_route(
                             &conn,
                             module_id.as_deref(),
                             &resolved_module,
                             &identity,
+                            scoped.as_ref(),
                             broca_subc::RouteOpenRetry::default_patience(),
                         )
                         .await;
@@ -532,6 +568,9 @@ impl SubcRoutingTransport {
     }
 
     fn forget(&self, failed: broca_subc::RouteHandle) {
+        if let Some(scoped) = &self.scoped {
+            scoped.forget(failed);
+        }
         let mut slot = self.route.lock().unwrap();
         if matches!(&*slot, RouteSlot::Ready(route) if *route == failed) {
             *slot = RouteSlot::Empty;
@@ -539,14 +578,22 @@ impl SubcRoutingTransport {
     }
 
     pub(crate) fn capability_route_is_open(&self, route: broca_subc::RouteHandle) -> bool {
-        self.conn.route_is_open(&route)
+        self.request_connection()
+            .is_ok_and(|conn| conn.route_is_open(&route))
+    }
+
+    fn request_connection(&self) -> Result<&broca_subc::SubcConnection, String> {
+        match &self.scoped {
+            Some(scoped) => scoped.consumer().map_err(|error| self.request_error(error)),
+            None => Ok(&self.conn),
+        }
     }
 
     pub(crate) async fn describe_for_capabilities(
         &self,
     ) -> Result<(broca_subc::RouteHandle, Result<Vec<u8>, Vec<u8>>), String> {
         let route = self.route().await?;
-        if !self.conn.route_is_open(&route) {
+        if !self.capability_route_is_open(route) {
             self.forget(route);
         }
         self.request_on_cached_route(
@@ -566,10 +613,11 @@ impl SubcRoutingTransport {
         let mut reopened = false;
         loop {
             let route = self.route_before(upgrade.deadline()).await?;
-            match self.conn.route_request_terminal(&route, body.clone()).await {
+            let conn = self.request_connection()?;
+            match conn.route_request_terminal(&route, body.clone()).await {
                 Ok(reply) => {
                     if let Err(refusal) = &reply {
-                        if upgrade.after_frame(refusal, &self.conn).await {
+                        if upgrade.after_frame(refusal, conn).await {
                             self.forget(route);
                             continue;
                         }
@@ -605,6 +653,28 @@ impl SubcRoutingTransport {
 
 #[async_trait::async_trait]
 impl RoutingTransport for SubcRoutingTransport {
+    fn for_scope(
+        &self,
+        plane: &Arc<broca_subc::SubcToolPlane>,
+        bind: &BindIdentity,
+        scope: &SessionScope,
+        existing_pool_only: bool,
+    ) -> Option<Arc<dyn RoutingTransport>> {
+        let mut transport = Self::new(
+            self.conn.clone(),
+            self.module_id.clone(),
+            self.identity.clone(),
+        );
+        transport.resolved_module = self.resolved_module.clone();
+        transport.scoped = Some(ScopedRouting::new(
+            plane.clone(),
+            bind,
+            scope,
+            existing_pool_only,
+        ));
+        Some(Arc::new(transport))
+    }
+
     async fn capability(&self, name: &str) -> crate::routing_capabilities::CapabilitySupport {
         self.capability_reader.read(self, name).await
     }
@@ -669,8 +739,11 @@ impl RoutingTransport for SubcRoutingTransport {
         let mut reopened = false;
         let mut upgrade = broca_subc::daemon_upgrade::Retry::default();
         loop {
-            match self
-                .conn
+            let conn = match self.request_connection() {
+                Ok(conn) => conn,
+                Err(error) => return Some(Err(error)),
+            };
+            match conn
                 .route_request_terminal_observed(&route, body.clone(), || {
                     started.store(true, Ordering::Release)
                 })
@@ -678,7 +751,7 @@ impl RoutingTransport for SubcRoutingTransport {
             {
                 Ok(Ok(reply)) => return Some(Ok(Ok(reply))),
                 Ok(Err(refusal)) => {
-                    if !upgrade.after_frame(&refusal, &self.conn).await {
+                    if !upgrade.after_frame(&refusal, conn).await {
                         return Some(Ok(Err(refusal)));
                     }
                     started.store(false, Ordering::Release);
@@ -1408,6 +1481,7 @@ pub fn account_for_params(request: &AccountForRequest<'_>) -> Value {
 // ------------------------------------------------------------------------------------------
 
 /// broca's client of the routing module.
+#[derive(Clone)]
 pub struct RoutingClient {
     transport: Arc<dyn RoutingTransport>,
     counters: Arc<Counters>,
@@ -1433,6 +1507,47 @@ pub enum RoutingCallError {
 }
 
 impl RoutingClient {
+    /// Use the session's tool-plane consumer for account selection under its daemon scope.
+    /// An unscoped session keeps the process-wide management transport unchanged.
+    pub fn for_session(
+        &self,
+        plane: &Arc<broca_subc::SubcToolPlane>,
+        bind: &BindIdentity,
+        scope: Option<&SessionScope>,
+    ) -> Cow<'_, Self> {
+        self.with_session_transport(plane, bind, scope, false)
+    }
+
+    /// A fork never opens the parent session's actor. It borrows that session's route pool if
+    /// one exists; otherwise its scoped channel is leased to this exchange alone.
+    pub fn for_fork(
+        &self,
+        plane: &Arc<broca_subc::SubcToolPlane>,
+        bind: &BindIdentity,
+        scope: Option<&SessionScope>,
+    ) -> Cow<'_, Self> {
+        self.with_session_transport(plane, bind, scope, true)
+    }
+
+    fn with_session_transport(
+        &self,
+        plane: &Arc<broca_subc::SubcToolPlane>,
+        bind: &BindIdentity,
+        scope: Option<&SessionScope>,
+        existing_pool_only: bool,
+    ) -> Cow<'_, Self> {
+        match scope.and_then(|scope| {
+            self.transport
+                .for_scope(plane, bind, scope, existing_pool_only)
+        }) {
+            Some(transport) => Cow::Owned(Self {
+                transport,
+                ..self.clone()
+            }),
+            None => Cow::Borrowed(self),
+        }
+    }
+
     /// Extend an existing account pin without selecting a different account. The caller
     /// retains the request until its answer is durable so a transport retry reuses its id.
     pub async fn renew_account(

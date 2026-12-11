@@ -12,7 +12,7 @@
 
 use std::sync::Arc;
 
-use broca_protocol::BindIdentity;
+use broca_protocol::{BindIdentity, SessionScope};
 use cortexkit_role_llm_runner::usage::RunUsage;
 use sha2::Digest as _;
 
@@ -20,6 +20,8 @@ use sha2::Digest as _;
 pub struct ForkCallJob {
     /// The head session the fork is of. Its records are read only; nothing writes them.
     pub head: BindIdentity,
+    /// The head's frozen scope, read from its ownership records, for account admission.
+    pub head_scope: Option<SessionScope>,
     /// The fork's id, as `session.fork_prepare` returned it.
     pub fork_id: String,
     /// The ask's id, as the caller sent it (1 to 256 Unicode scalar values).

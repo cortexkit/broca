@@ -50,6 +50,8 @@ include!("../role_plane_tests.rs");
 
 include!("../credential_source_guard_tests.rs");
 include!("../account_move_tests.rs");
+#[path = "../scoped_account_routing_tests.rs"]
+mod scoped_account_routing;
 mod signed_out {
     use super::*;
     include!("../signed_out_tests.rs");

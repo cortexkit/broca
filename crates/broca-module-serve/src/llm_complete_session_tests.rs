@@ -135,7 +135,8 @@ async fn llm_complete_runs_one_tool_free_run_through_the_session_runtime() {
 /// A completion's run asks routing for its account with the select's decision, so the account it
 /// is admitted on is the one its price was frozen for. A subscription route is tied to its
 /// account by the decision alone; a pooled-key route also names the pool and credential routing
-/// chose, among the API keys this broca holds.
+/// chose, among the API keys this broca holds. Even when the call arrives on a run-scoped
+/// llm-tools route, the completion's own session asks under that scope.
 #[tokio::test]
 async fn llm_complete_asks_routing_for_the_account_its_decision_priced() {
     if !run_catalog_drift_child("llm_complete_asks_routing_for_the_account_its_decision_priced") {
@@ -143,12 +144,30 @@ async fn llm_complete_asks_routing_for_the_account_its_decision_priced() {
     }
     use cortexkit_role_routing::price::{Price, RatesPerMtok};
     use cortexkit_role_routing::select::{RouteRef, RunnerAuth, RunnerRef, SelectAnswer};
+    use scoped_account_routing::{routing_socket, scope_stamp, DaemonScopes, OWNER, ROUTER};
     let _catalog = install_queued_ultrafast_catalog();
     let root = fresh_vault_root("llm-complete-account");
     let daemon = CapturingVaultDaemon::start(&root).await;
     let http = resume_http_fixture().await;
-    let routing = Arc::new(AuthHintRouting::default());
-    let live = auth_hint_executor(&root, &daemon, routing.clone(), &http.url).await;
+    let expected = scope_stamp(
+        "model-tool-run",
+        subc_protocol::scope::ScopeKind::Ephemeral,
+        serde_json::json!({"agent_id":"model-tool-agent","run_id":"model-tool-run"}),
+    )
+    .with_parent(Some(subc_protocol::scope::ScopeParent::new(
+        subc_protocol::Principal::Reserved { module_id: OWNER.into() }, "parent", 7,
+    )))
+    .with_parent_state(Some(subc_protocol::scope::ParentState::Linked));
+    let scopes = DaemonScopes(vec![expected.clone()]);
+    let (conn, requests, _, router) = routing_socket(&root, scopes.clone()).await;
+    let mut live = auth_hint_executor(&root, &daemon, Arc::new(AuthHintRouting::default()), &http.url).await;
+    live.plane = Arc::new(SubcToolPlane::new(conn.clone(), "unused"));
+    live.plane.set_scope_describer(Arc::new(scopes));
+    live.routing = Some(Arc::new(broca_module_serve::account_routing::RoutingClient::new(
+        Arc::new(broca_module_serve::account_routing::SubcRoutingTransport::new(
+            conn, Some(ROUTER.into()), BindIdentity::new(&root, "broca", "accounts"),
+        )), Default::default(),
+    )));
     let key = |id: &str, account: &str| {
         serde_json::json!({"id": id, "type": "apikey", "categories": ["llm"], "serves": ["openai"],
             "state": "active", "record_version": 1, "operations": ["read"],
@@ -190,19 +209,23 @@ async fn llm_complete_asks_routing_for_the_account_its_decision_priced() {
     };
     let scope = broca_protocol::SendScope::Stamped(broca_protocol::BindScope {
         scope: broca_protocol::SessionScope {
-            owner: basal.clone(),
+            owner: broca_protocol::BindPrincipal::Reserved { module_id: OWNER.into() },
             agent_id_frozen: false,
-            scope_ref: "flow-scope".into(),
-            scope_epoch: 1,
-            flow_id: Some("flow-1".into()),
-            sender: None,
-            agent_id: None,
-            run_id: None,
+            scope_ref: "model-tool-run".into(),
+            scope_epoch: 7,
+            flow_id: None,
+            sender: Some(basal.clone()),
+            agent_id: Some("model-tool-agent".into()),
+            run_id: Some("model-tool-run".into()),
         },
         owner_authorized: true,
-        kind: broca_protocol::ScopeKind::Head,
-        parent: None,
-        parent_state: None,
+        kind: broca_protocol::ScopeKind::Ephemeral,
+        parent: Some(Box::new(broca_protocol::ScopeParent {
+            owner: broca_protocol::BindPrincipal::Reserved { module_id: OWNER.into() },
+            scope_ref: "parent".into(),
+            scope_epoch: 7,
+        })),
+        parent_state: Some(broca_protocol::ParentState::Linked),
     });
     let arguments = serde_json::value::to_raw_value(&serde_json::json!({
         "demand": {"iq": 50}, "prompt": "Say done.", "max_output_tokens": 64,
@@ -235,14 +258,22 @@ async fn llm_complete_asks_routing_for_the_account_its_decision_priced() {
         // The stand-in routing refuses every account, so nothing reaches the provider.
         let refused = complete.answer(Some(&basal), &scope, &arguments, Some(call_key), &AnyProvider, None)
             .await;
-        assert!(refused.is_err(), "{call_key}");
+        let refusal = refused.expect_err(call_key);
+        assert!(requests.lock().unwrap().iter().any(|request| {
+            request.params["decision_id"].as_str().is_some_and(|id| {
+                id == if call_key == "k-subscription" { "decision-subscription" } else { "decision-pooled" }
+            })
+        }), "{call_key} was refused before reaching account routing: {}", String::from_utf8_lossy(&refusal));
     }
     {
-        let requests = routing.requests.lock().unwrap();
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2, "one account admission for each tool call");
+        assert!(requests.iter().all(|request| request.stamp.as_ref() == Some(&expected)),
+            "llm_complete account admissions did not carry the caller's run stamp: {requests:?}");
         let asked = |decision: &str| {
             requests
                 .iter()
-                .map(|request| &request["params"])
+                .map(|request| &request.params)
                 .find(|params| params["decision_id"] == decision)
                 .unwrap_or_else(|| panic!("no account_for named {decision}: {requests:?}"))
                 .clone()
@@ -264,6 +295,8 @@ async fn llm_complete_asks_routing_for_the_account_its_decision_priced() {
     }
     assert!(http.requests.lock().unwrap().is_empty());
     rig.close().await;
+    router.abort();
+    let _ = router.await;
     drop(daemon);
     std::fs::remove_dir_all(root).unwrap();
 }

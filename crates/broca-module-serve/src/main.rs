@@ -627,9 +627,8 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
                 tokio::time::sleep(Duration::from_secs(3)).await;
             }
         });
-        // Routing is reached over the vault's consumer connection rather than one of its own:
-        // like the vault route it is one route for the whole process, and routing authorizes
-        // a request by the module identity that connection presents, as the vault does.
+        // The vault consumer carries the shared unscoped routing route. A scoped session's
+        // account selection instead uses the session's tool-plane consumer and scope.
         let routing = Arc::new(broca_module_serve::account_routing::RoutingClient::new(
             Arc::new(
                 broca_module_serve::account_routing::SubcRoutingTransport::new(
