@@ -1,6 +1,6 @@
 {
   "kind": "consent",
-  "title": "Let the agent send private content to TypeSafe?",
+  "title": "Send what the agent read to TypeSafe?",
   "prompt": "The agent has read content from your Chrome.\n\nA program it is running now wants to make a model call with TypeSafe (Jev 1.13). The call may include some of that content.\n\nThis approval covers only TypeSafe. Another provider needs its own approval.",
   "options": [
     {"id": "allow_run", "label": "Allow for this program run", "effect": "grant"},

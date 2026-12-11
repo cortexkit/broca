@@ -63,7 +63,7 @@ pub fn private_content_card_for_project(
     options.push(json!({"id": "deny", "label": "Deny", "effect": "decline"}));
     Ok(json!({
         "kind": "consent",
-        "title": format!("Let the agent send private content to {provider}?"),
+        "title": format!("Send what the agent read to {provider}?"),
         "prompt": format!("The agent has read content from {source}.\n\nA program it is running now wants to make a model call with {provider} ({model}). The call may include some of that content.\n\nThis approval covers only {provider}. Another provider needs its own approval."),
         "options": options,
         "default": "deny", "on_expiry": "deny", "urgency": "normal",
@@ -119,10 +119,7 @@ mod tests {
         let key = "a".repeat(64);
         let card =
             private_content_card("TypeSafe", "Jev", &[SourceKind::PersonBrowser], &key).unwrap();
-        assert_eq!(
-            card["title"],
-            "Let the agent send private content to TypeSafe?"
-        );
+        assert_eq!(card["title"], "Send what the agent read to TypeSafe?");
         assert_eq!(card["prompt"], "The agent has read content from your Chrome.\n\nA program it is running now wants to make a model call with TypeSafe (Jev). The call may include some of that content.\n\nThis approval covers only TypeSafe. Another provider needs its own approval.");
         assert_eq!(
             card["options"],
