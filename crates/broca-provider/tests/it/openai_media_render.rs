@@ -1,12 +1,14 @@
+use broca_core::media_request::{MediaId, MediaLocation};
 use broca_protocol::{
-    CallOptions, ContentBlock, MediaKind, MediaRef, Message, Role, ToolCallId, ToolOutput,
-    ToolOutputPart, ToolResult,
+    media_limits::Fit, CallOptions, ContentBlock, MediaKind, MediaRef, Message, Role, ToolCallId,
+    ToolOutput, ToolOutputPart, ToolResult,
 };
 use broca_provider::{
     families::{frozen_config_for_family, OpenAiChat, OpenAiResponses, OpenAiResponsesChatgpt},
-    media_profile::{select_media_profile, MediaCarrier, MediaQuirk},
+    media_profile::{freeze_media_profile, select_media_profile, MediaCarrier, MediaQuirk},
     media_render::InlineMedia,
-    spec::{InputModalities, WireFamilyId},
+    media_request::{render_prepared, Occurrence, PrepareError, PreparedBundle, PreparedMedia},
+    spec::{AuthKind, InputModalities, ModelSpec, ProviderSpec, WireFamilyId},
     wire::{FrozenRenderConfig, WireFamily},
 };
 use serde_json::{json, Value};
@@ -90,6 +92,137 @@ fn render(
 }
 
 #[test]
+fn responses_person_audio_uses_a_data_url_and_tool_audio_is_a_marker() {
+    for (id, family) in [
+        (
+            WireFamilyId::OpenAiResponses,
+            &OpenAiResponses as &dyn WireFamily,
+        ),
+        (
+            WireFamilyId::OpenAiResponsesChatgpt,
+            &OpenAiResponsesChatgpt as &dyn WireFamily,
+        ),
+    ] {
+        let provider = ProviderSpec {
+            id: "openai".into(),
+            wire_family: WireFamilyId::OpenAiResponses,
+            base_url: String::new(),
+            auth_kind: AuthKind::Bearer,
+            static_headers: Default::default(),
+            static_options: Value::Null,
+            quirks: broca_provider::families::default_quirks(WireFamilyId::OpenAiResponses),
+            raw: Value::Null,
+        };
+        let mut frozen = frozen_config_for_family(id, "gpt-6.3-astra");
+        let mut model: ModelSpec = serde_json::from_value(json!({"id":"gpt-6.3-astra"})).unwrap();
+        model.input_modalities =
+            InputModalities::from_value(&json!(["text", "image", "pdf", "audio"]));
+        freeze_media_profile(&mut frozen, &provider, &model);
+
+        for mime in ["audio/wav", "audio/mpeg", "audio/mp4", "audio/ogg"] {
+            let media = [reference(MediaKind::Audio, mime)];
+            let body = render(family, &frozen, &request(&media, false), &media, false);
+            assert_eq!(
+                body["input"][0]["content"][1],
+                json!({
+                    "type": "input_audio", "audio_url": format!("data:{mime};base64,YWJj")
+                })
+            );
+            let tool = render(family, &frozen, &request(&media, true), &media, true);
+            let marker = tool["input"][0]["output"][1]["text"].as_str().unwrap();
+            assert!(marker.contains("reason=carrier"));
+            assert!(!tool.to_string().contains("YWJj"));
+        }
+    }
+}
+
+#[test]
+fn responses_audio_fitting_preserves_the_non_audio_budget() {
+    let family = OpenAiResponses;
+    let id = WireFamilyId::OpenAiResponses;
+    let mut frozen = frozen(id, MediaQuirk::Openai);
+    let profile = frozen.media.take().unwrap();
+    broca_provider::media_profile::set_frozen_media_profile(&mut frozen, profile);
+
+    let media = [reference(MediaKind::Audio, "audio/wav")];
+    let mut opts = request(&media, false);
+    let expected = family.render_with_media(&frozen, &opts, &payloads(&media, false));
+    let mut prepared = PreparedBundle {
+        prompt: opts.prompt.clone(),
+        media: vec![PreparedMedia {
+            id: Occurrence {
+                capture: MediaId {
+                    record: 1,
+                    message: 0,
+                    block: 1,
+                    part: None,
+                },
+                repetition: 0,
+            },
+            location: MediaLocation {
+                message: 0,
+                block: 1,
+                part: None,
+            },
+            reference: media[0].clone(),
+            carrier: MediaCarrier::Native,
+            protected: true,
+            tool: false,
+            base64: "YWJj".into(),
+        }],
+    };
+    let cap = (expected.len() - "data:audio/wav;base64,YWJj".len()) as u64;
+    for fit in [Fit::Legacy, Fit::Check] {
+        opts.media_fit = fit;
+        frozen.media.as_mut().unwrap().request_cap_bytes = cap;
+        assert_eq!(
+            render_prepared(
+                &family,
+                &frozen,
+                &opts,
+                Some(&mut prepared),
+                &<[Message]>::to_vec
+            )
+            .unwrap(),
+            expected
+        );
+        frozen.media.as_mut().unwrap().request_cap_bytes = cap - 1;
+        assert_eq!(
+            render_prepared(
+                &family,
+                &frozen,
+                &opts,
+                Some(&mut prepared),
+                &<[Message]>::to_vec
+            )
+            .unwrap_err()
+            .code(),
+            "request_too_large"
+        );
+    }
+
+    // Both turns count, even when the first user message is no longer protected.
+    let mut older = prepared.media[0].clone();
+    older.protected = false;
+    older.reference.byte_size = 32 * 1024 * 1024;
+    prepared.media[0].reference.byte_size = older.reference.byte_size + 1;
+    prepared.media.insert(0, older);
+    for fit in [Fit::Legacy, Fit::Check, Fit::LastResort] {
+        opts.media_fit = fit;
+        let error = render_prepared(
+            &family,
+            &frozen,
+            &opts,
+            Some(&mut prepared),
+            &<[Message]>::to_vec,
+        )
+        .unwrap_err();
+        assert!(matches!(error, PrepareError::AudioRequestTooLarge));
+        assert!(error.to_string().contains("audio"));
+    }
+}
+
+#[test]
 fn responses_image_and_pdf_render_in_user_and_function_output() {
     let frozen = frozen(WireFamilyId::OpenAiResponses, MediaQuirk::Openai);
     let media = [
@@ -122,10 +255,11 @@ fn responses_image_and_pdf_render_in_user_and_function_output() {
 }
 
 #[test]
-fn legacy_chatgpt_audio_flags_cannot_bypass_the_live_refusal() {
+fn legacy_chatgpt_audio_flags_do_not_change_old_render_bytes() {
     let media = [reference(MediaKind::Audio, "audio/wav")];
     for tool in [false, true] {
         let mut frozen = frozen(WireFamilyId::OpenAiResponsesChatgpt, MediaQuirk::Openai);
+        frozen.media.as_mut().unwrap().audio.user_message = MediaCarrier::Marker;
         let opts = request(&media, tool);
         let denied = render(&OpenAiResponsesChatgpt, &frozen, &opts, &media, tool);
         assert!(denied.to_string().contains("reason=carrier"));
@@ -155,29 +289,30 @@ fn legacy_chatgpt_audio_flags_cannot_bypass_the_live_refusal() {
 }
 
 #[test]
-fn chatgpt_audio_refuses_before_sending_while_images_still_render() {
+fn chatgpt_without_catalog_audio_refuses_before_sending_while_images_still_render() {
     let media = [reference(MediaKind::Audio, "audio/wav")];
     for tool in [false, true] {
         let mut frozen = frozen(WireFamilyId::OpenAiResponsesChatgpt, MediaQuirk::Openai);
         let opts = request(&media, tool);
         let profile = frozen.media.as_mut().unwrap();
+        profile.modalities = InputModalities::from_value(&json!(["text", "image"]));
         profile.live_gated.chatgpt_input_audio = true;
         profile.chatgpt_audio_mime_types = vec!["audio/wav".into(), "audio/mpeg".into()];
         for mime in ["audio/wav", "audio/mpeg"] {
             let audio = reference(MediaKind::Audio, mime);
             let refused = broca_provider::person_media::check_item(
                 frozen.media.as_ref(),
-                "gpt-6-luna",
+                "gpt-6.2-astra",
                 &audio,
             )
             .unwrap_err();
-            assert_eq!(refused.reason, broca_protocol::MediaMarkerReason::Carrier);
+            assert_eq!(refused.reason, broca_protocol::MediaMarkerReason::Modality);
             assert_eq!(refused.modality, "audio");
             assert!(refused.to_string().contains("audio"));
-            assert!(refused.to_string().contains("gpt-6-luna"));
+            assert!(refused.to_string().contains("gpt-6.2-astra"));
         }
         let denied = render(&OpenAiResponsesChatgpt, &frozen, &opts, &media, tool);
-        assert!(denied.to_string().contains("reason=carrier"));
+        assert!(denied.to_string().contains("reason=modality"));
         assert!(!denied.to_string().contains("YWJj"));
         assert!(!denied.to_string().contains("input_audio"));
         let image = [reference(MediaKind::Image, "image/png")];

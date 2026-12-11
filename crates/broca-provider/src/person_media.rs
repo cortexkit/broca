@@ -5,7 +5,9 @@
 //! would-be request, including history, tools and new media. Payload bytes alone
 //! do not establish that the wire body fits.
 
-use crate::media_profile::{base64_encoded_len, MediaCarrier, MediaProfile};
+use crate::media_profile::{
+    base64_encoded_len, MediaCarrier, MediaProfile, RESPONSES_AUDIO_DECODED_REQUEST_MAX,
+};
 use broca_protocol::content::{ContentBlock, MediaKind, MediaMarkerReason, MediaRef, Message};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,10 +64,7 @@ pub fn check_item(
     if !accepts_mime(profile, media) {
         return Err(fail(MediaMarkerReason::Mime));
     }
-    if kind
-        .max_item_bytes
-        .is_some_and(|limit| !limit.admits(media.byte_size))
-    {
+    if !profile.admits_item_bytes(media) {
         return Err(fail(MediaMarkerReason::TooLarge));
     }
     Ok(())
@@ -106,6 +105,7 @@ pub fn check_protected_payload<'a>(
     };
     let mut counts = [0u32; 4];
     let mut encoded = 0u64;
+    let mut decoded_audio = 0u64;
     for message in messages {
         for block in &message.content {
             if let ContentBlock::Media(media) = block {
@@ -116,7 +116,18 @@ pub fn check_protected_payload<'a>(
                     MediaKind::Video => 3,
                 };
                 counts[index] = counts[index].saturating_add(1);
-                encoded = encoded.saturating_add(base64_encoded_len(media.byte_size));
+                if profile.is_responses_audio(media, false) {
+                    decoded_audio = decoded_audio.saturating_add(media.byte_size);
+                    if decoded_audio > RESPONSES_AUDIO_DECODED_REQUEST_MAX {
+                        return Err(refusal(
+                            model,
+                            MediaKind::Audio,
+                            MediaMarkerReason::RequestCap,
+                        ));
+                    }
+                } else {
+                    encoded = encoded.saturating_add(base64_encoded_len(media.byte_size));
+                }
                 if profile
                     .kind(media.kind)
                     .max_count
@@ -178,6 +189,9 @@ fn accepted_mime_types(profile: &MediaProfile, kind: MediaKind) -> &'static [&'s
         },
         MediaKind::Document => &["application/pdf"],
         MediaKind::Audio => match profile.profile {
+            OpenaiResponses | OpenaiResponsesChatgpt => {
+                &["audio/wav", "audio/mpeg", "audio/mp4", "audio/ogg"]
+            }
             OpenaiChat | MetaChat | MetaResponses => &["audio/wav", "audio/mpeg"],
             Openrouter => &["audio/wav"],
             Bedrock => &[

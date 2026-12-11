@@ -51,10 +51,7 @@ impl MediaRender<'_> {
         if !crate::person_media::accepts_mime(profile, media) {
             return Err(MediaMarkerReason::Mime);
         }
-        if kind
-            .max_item_bytes
-            .is_some_and(|limit| !limit.admits(media.byte_size))
-        {
+        if !profile.admits_item_bytes(media) {
             return Err(MediaMarkerReason::TooLarge);
         }
         self.payloads

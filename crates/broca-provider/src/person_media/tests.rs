@@ -28,6 +28,103 @@ fn input(media: MediaRef) -> Message {
     Message::new(Role::User, vec![ContentBlock::Media(media)])
 }
 
+fn responses_audio_profile(family: WireFamilyId, audio: bool) -> MediaProfile {
+    let modalities: &[&str] = if audio {
+        &["text", "image", "pdf", "audio"]
+    } else {
+        &["text", "image", "pdf"]
+    };
+    select_media_profile(
+        family,
+        Some(crate::media_profile::MediaQuirk::Openai),
+        if audio {
+            "gpt-6.3-astra"
+        } else {
+            "gpt-6.2-astra"
+        },
+        InputModalities::from_value(&serde_json::json!(modalities)),
+        None,
+    )
+}
+
+const RESPONSES_FAMILIES: [WireFamilyId; 2] = [
+    WireFamilyId::OpenAiResponses,
+    WireFamilyId::OpenAiResponsesChatgpt,
+];
+
+#[test]
+fn responses_audio_admission_checks_catalog_and_mime() {
+    for family in RESPONSES_FAMILIES {
+        let profile = responses_audio_profile(family, true);
+        for mime in ["audio/wav", "audio/mpeg", "audio/mp4", "audio/ogg"] {
+            check_item(
+                Some(&profile),
+                "gpt-6.3-astra",
+                &reference(MediaKind::Audio, mime),
+            )
+            .unwrap();
+        }
+        for mime in ["audio/pcm", "audio/webm", "audio/unknown"] {
+            let refusal = check_item(
+                Some(&profile),
+                "gpt-6.3-astra",
+                &reference(MediaKind::Audio, mime),
+            )
+            .unwrap_err();
+            assert_eq!(refusal.reason, MediaMarkerReason::Mime);
+            assert_eq!(refusal.modality, "audio");
+        }
+        let old_model = responses_audio_profile(family, false);
+        let refusal = check_item(
+            Some(&old_model),
+            "gpt-6.2-astra",
+            &reference(MediaKind::Audio, "audio/wav"),
+        )
+        .unwrap_err();
+        assert_eq!(refusal.reason, MediaMarkerReason::Modality);
+        assert_eq!(refusal.model, "gpt-6.2-astra");
+        assert_eq!(refusal.modality, "audio");
+    }
+}
+
+#[test]
+fn responses_audio_item_cap_counts_the_data_url_prefix() {
+    for family in RESPONSES_FAMILIES {
+        let profile = responses_audio_profile(family, true);
+        let mut audio = reference(MediaKind::Audio, "audio/wav");
+        // 39,321,585 decoded bytes -> 52,428,780 base64 bytes + 22 prefix bytes, two over 50 MiB.
+        audio.byte_size = 39_321_582;
+        check_item(Some(&profile), "gpt-6.3-astra", &audio).unwrap();
+        check_protected_payload(Some(&profile), "gpt-6.3-astra", [&input(audio.clone())]).unwrap();
+        audio.byte_size += 1;
+        let refusal = check_item(Some(&profile), "gpt-6.3-astra", &audio).unwrap_err();
+        assert_eq!(refusal.reason, MediaMarkerReason::TooLarge);
+        assert_eq!(refusal.modality, "audio");
+    }
+}
+
+#[test]
+fn responses_audio_decoded_request_cap_includes_earlier_turns() {
+    for family in RESPONSES_FAMILIES {
+        let profile = responses_audio_profile(family, true);
+        let mut audio = reference(MediaKind::Audio, "audio/wav");
+        audio.byte_size = 32 * 1024 * 1024;
+        let earlier = input(audio.clone());
+        check_protected_payload(
+            Some(&profile),
+            "gpt-6.3-astra",
+            [&earlier, &input(audio.clone())],
+        )
+        .unwrap();
+        audio.byte_size += 1;
+        let refusal =
+            check_protected_payload(Some(&profile), "gpt-6.3-astra", [&earlier, &input(audio)])
+                .unwrap_err();
+        assert_eq!(refusal.reason, MediaMarkerReason::RequestCap);
+        assert_eq!(refusal.modality, "audio");
+    }
+}
+
 #[test]
 fn pdf_without_catalog_modality_names_pdf_model_and_reason() {
     let profile = profile(WireFamilyId::AnthropicMessages, &["text", "image"]);
@@ -47,15 +144,15 @@ fn pdf_without_catalog_modality_names_pdf_model_and_reason() {
 }
 
 #[test]
-fn chatgpt_audio_without_live_flag_is_carrier_refusal() {
-    let profile = profile(WireFamilyId::OpenAiResponsesChatgpt, &["text", "audio"]);
+fn chatgpt_audio_without_catalog_fact_is_modality_refusal() {
+    let profile = profile(WireFamilyId::OpenAiResponsesChatgpt, &["text"]);
     let error = check_item(
         Some(&profile),
         "openai/audio-model",
         &reference(MediaKind::Audio, "audio/wav"),
     )
     .unwrap_err();
-    assert_eq!(error.reason, MediaMarkerReason::Carrier);
+    assert_eq!(error.reason, MediaMarkerReason::Modality);
     assert_eq!(error.modality, "audio");
     assert_eq!(error.model, "openai/audio-model");
 }

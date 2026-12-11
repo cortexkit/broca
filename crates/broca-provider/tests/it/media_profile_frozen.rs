@@ -64,6 +64,49 @@ fn with_media(family: WireFamilyId) -> FrozenRenderConfig {
 }
 
 #[test]
+fn responses_only_audio_admissions_use_the_new_renderer_version() {
+    use broca_provider::families::reproduces_renderer_version;
+
+    for (family, old_version) in [
+        (WireFamilyId::OpenAiResponses, 6),
+        (WireFamilyId::OpenAiResponsesChatgpt, 9),
+    ] {
+        let provider = provider("openai", WireFamilyId::OpenAiResponses);
+        let mut old = frozen_config_for_family(family, "gpt-6.2-astra");
+        let request = CallOptions::new(vec![Message::new(
+            Role::User,
+            vec![ContentBlock::Text {
+                text: "hello".into(),
+            }],
+        )]);
+        let wire = wire_family(family).unwrap();
+        let old_body = wire.render(&old, &request);
+        freeze_media_profile(
+            &mut old,
+            &provider,
+            &model("gpt-6.2-astra", json!(["text", "image", "pdf"])),
+        );
+        assert_eq!(old.renderer_version, old_version);
+        assert_eq!(wire.render(&old, &request), old_body);
+        assert!(reproduces_renderer_version(family, old_version));
+
+        let mut audio = frozen_config_for_family(family, "gpt-6.3-astra");
+        freeze_media_profile(
+            &mut audio,
+            &provider,
+            &model("gpt-6.3-astra", json!(["text", "image", "pdf", "audio"])),
+        );
+        assert_eq!(audio.renderer_version, old_version + 1);
+        assert!(reproduces_renderer_version(family, audio.renderer_version));
+        let recorded = serde_json::to_value(&audio).unwrap();
+        assert_eq!(
+            serde_json::from_value::<FrozenRenderConfig>(recorded).unwrap(),
+            audio
+        );
+    }
+}
+
+#[test]
 fn a_config_without_media_omits_the_field_and_reads_back_as_absent() {
     let provider = provider("anthropic", WireFamilyId::AnthropicMessages);
     let model = model("claude", json!(["text", "image"]));

@@ -2400,7 +2400,8 @@ stored references; descriptors and history display rows expose refs rather than 
 bytes. Blocks reads include a digest of each media-bearing message and digests identifying
 each of its content parts. Default model-view reads also use not-requested text markers; explicit
 blocks mode keeps native media references. Provider rendering uses the frozen family's media profile; unsupported person input
-is refused before publication, including ChatGPT audio. Sessions holding media refuse
+is refused before publication, including audio on OpenAI models that do not list audio input.
+Sessions holding media refuse
 agent-data moves before any cut or freeze because move transport currently carries WALs
 only. The existing Engram catalog already includes `media-durable` as a portable filetree
 and excludes temporary, retained and ephemeral media stores; model-based admission needs no

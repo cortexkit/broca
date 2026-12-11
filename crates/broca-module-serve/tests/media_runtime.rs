@@ -646,13 +646,24 @@ async fn family_roundtrip(family: WireFamilyId) {
         }
         family_sample(true, family, mime, &sent, &rig);
     }
-    if family == WireFamilyId::OpenAiResponsesChatgpt {
+    if matches!(
+        family,
+        WireFamilyId::OpenAiResponses | WireFamilyId::OpenAiResponsesChatgpt
+    ) {
+        use broca_provider::media_profile::set_frozen_media_profile;
+
+        let mut without_audio = config.clone();
+        let mut profile = without_audio.media.take().unwrap();
+        profile.modalities.audio = Some(false);
+        without_audio.wire_model_id = "gpt-6.2-astra".into();
+        set_frozen_media_profile(&mut without_audio, profile);
+        *rig.script.media_frozen.lock().unwrap() = Some(without_audio);
         let bytes = include_bytes!("../../broca-provider/examples/media-live/fixtures/user.wav");
         let id = upload(&mut rig, "audio/wav", bytes).await;
         let before = rig.records().await;
         let sent = rig
             .send_with(
-                "audio",
+                "audio-unsupported",
                 "listen",
                 None,
                 json!({"content":[{"type":"upload","upload_id":id}]}),
@@ -664,6 +675,36 @@ async fn family_roundtrip(family: WireFamilyId) {
             .as_str()
             .unwrap()
             .contains("audio"));
+        family_sample(true, family, "audio/wav (model without audio)", &sent, &rig);
+
+        let mut with_audio = config;
+        let profile = with_audio.media.take().unwrap();
+        with_audio.wire_model_id = "gpt-6.3-astra".into();
+        set_frozen_media_profile(&mut with_audio, profile);
+        *rig.script.media_frozen.lock().unwrap() = Some(with_audio);
+        rig.script.push(&[Step::Text("heard")]);
+        let sent = rig
+            .send_with(
+                "audio",
+                "listen",
+                None,
+                json!({"content":[{"type":"upload","upload_id":id}]}),
+            )
+            .await;
+        result(&sent);
+        rig.wait_idle().await;
+        let rendered = rig.script.rendered.lock().unwrap().last().unwrap().clone();
+        let body: Value = serde_json::from_slice(&rendered).unwrap();
+        let expected = json!({"type":"input_audio", "audio_url":format!("data:audio/wav;base64,{}", STANDARD.encode(bytes))});
+        assert!(
+            body["input"].as_array().unwrap().iter().any(|message| {
+                message["role"] == "user"
+                    && message["content"]
+                        .as_array()
+                        .is_some_and(|parts| parts.contains(&expected))
+            }),
+            "{family:?} did not render the WAV as a user's input_audio part"
+        );
         family_sample(true, family, "audio/wav", &sent, &rig);
     }
     rig.finish().await;

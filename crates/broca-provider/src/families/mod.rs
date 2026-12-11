@@ -340,7 +340,7 @@ pub fn admit_temperature(
     policy.apply(requested)
 }
 
-/// The current render ABI version for a wire family. The catalog-resolve path needs
+/// The default renderer version for a wire family. The catalog-resolve path needs
 /// this to freeze the right `renderer_version` (the hand-written per-family helpers
 /// bake their own constant). An exhaustive match so a new family can't be added
 /// without giving it a version here.
@@ -353,6 +353,16 @@ pub fn renderer_version_for(family: WireFamilyId) -> u32 {
         WireFamilyId::BedrockConverse => BEDROCK_RENDERER_VERSION,
         WireFamilyId::GoogleCodeAssist => GOOGLE_CODEASSIST_RENDERER_VERSION,
         WireFamilyId::OpenAiResponsesChatgpt => OPENAI_RESPONSES_CHATGPT_RENDERER_VERSION,
+    }
+}
+
+/// Only admissions with a native Responses audio carrier use these versions. Keeping the
+/// default versions lets an older binary resume runs that could never render audio.
+pub(crate) fn responses_audio_renderer_version(family: WireFamilyId) -> Option<u32> {
+    match family {
+        WireFamilyId::OpenAiResponses => Some(7),
+        WireFamilyId::OpenAiResponsesChatgpt => Some(10),
+        _ => None,
     }
 }
 
@@ -534,11 +544,11 @@ pub fn earlier_renderer_versions(family: WireFamilyId) -> &'static [(u32, Earlie
     }
 }
 
-/// Whether the current renderer of `family` reproduces the request bytes of a run that recorded
-/// `recorded` as its renderer version: the current version itself, or an earlier version listed
-/// as [`EarlierRendererVersion::Reproducible`].
+/// Whether the renderer reproduces a recorded version: the default version, a supported
+/// capability-specific version, or an earlier version listed as [`EarlierRendererVersion::Reproducible`].
 pub fn reproduces_renderer_version(family: WireFamilyId, recorded: u32) -> bool {
     recorded == renderer_version_for(family)
+        || responses_audio_renderer_version(family) == Some(recorded)
         || earlier_renderer_versions(family)
             .iter()
             .any(|&(version, disposition)| {

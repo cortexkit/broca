@@ -2,32 +2,44 @@
 //! `openai-cache-breakpoint-probe --dry-run --out dry.jsonl` only renders synthetic requests.
 //! Add `--only deep-history` to run a separate four-request breakpoint comparison instead.
 //! Use `--route chatgpt --only deep-history` to target the Codex WebSocket backend.
+//! Use `--only audio` on either route to send one synthetic WAV to GPT-6.3 Astra.
 //! For a live run use `--credential apikey:openai[:label] --out live.jsonl` with a devtools handle.
 //! The ChatGPT route uses `--credential chatgpt:openai[:label]` instead.
 //! Live rows contain usage, tool-call observations and scrubbed errors, not prompts or replies.
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use broca_core::{provider::StepRuntime, Provider as _};
+use broca_core::{
+    media_request::SessionMedia,
+    media_store::{MediaBytes, MediaReadError},
+    media_validation::validate_media,
+    provider::{MediaRequestRenderer, StepRuntime},
+    Provider as _,
+};
 use broca_module_serve::{
     chatgpt_identity, vault_config::load_devtools_handle, AuthMethod, CredentialId,
 };
 use broca_protocol::{
+    media_event::{MediaEvent, MediaInput, MediaLimits, MediaMessage},
     tool_addition::{AdditionPart, ToolAddition, ToolAdditionForm, ToolDefinition},
-    BindIdentity, CallOptions, ContentBlock, Message, NormalizedEvent, ProviderControl,
+    BindIdentity, CallOptions, ContentBlock, MediaRef, Message, NormalizedEvent, ProviderControl,
     ProviderError, Role, StepId, ToolCall, ToolCallId, ToolOutput, ToolResult, Usage,
 };
 use broca_provider::{
     credential_hosts::CredentialHosts,
     families::{
-        openai_responses_chatgpt_frozen_config, openai_responses_frozen_config, OpenAiResponses,
-        OpenAiResponsesChatgpt,
+        default_quirks, openai_responses_chatgpt_frozen_config, openai_responses_frozen_config,
+        OpenAiResponses, OpenAiResponsesChatgpt,
     },
+    media_profile::freeze_media_profile,
+    media_request::{MediaAging, MediaIndex},
     policy::{ReasoningPolicy, SystemPromptPolicy},
+    spec::{AuthKind, InputModalities, ModelSpec, ProviderSpec, WireFamilyId},
     wire::{AuthHandle, FrozenRenderConfig, HttpRequest, StreamNormalizer, WireFamily},
     LiveProvider,
 };
 use clap::Parser;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     fs::{File, OpenOptions},
     io::Write as _,
@@ -40,6 +52,7 @@ use std::{
 };
 
 const MODEL: &str = "gpt-6.2-sol";
+const AUDIO_MODEL: &str = "gpt-6.3-astra";
 const BASE: &str = "https://api.openai.com/v1";
 const HOST: &str = "api.openai.com";
 const CHATGPT_BASE: &str = "https://chatgpt.com/backend-api/codex";
@@ -69,7 +82,7 @@ struct Args {
     /// OpenAI platform Responses API or the ChatGPT sign-in route.
     #[arg(long, value_enum, default_value = "api")]
     route: Route,
-    /// Run only the four-request deep-history comparison instead of the original cases.
+    /// Run only the four-request deep-history comparison or the single-request WAV check.
     #[arg(long, value_enum)]
     only: Option<Only>,
     /// JSONL output; refuses to overwrite an existing file.
@@ -80,6 +93,7 @@ struct Args {
 #[derive(Clone, Copy, clap::ValueEnum)]
 enum Only {
     DeepHistory,
+    Audio,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -111,10 +125,15 @@ impl Route {
     }
 }
 
-fn frozen(route: Route, cache_key: String, dry_run: bool) -> ProbeResult<FrozenRenderConfig> {
+fn frozen(
+    route: Route,
+    model: &str,
+    cache_key: String,
+    dry_run: bool,
+) -> ProbeResult<FrozenRenderConfig> {
     let mut frozen = match route {
-        Route::Api => openai_responses_frozen_config(MODEL),
-        Route::Chatgpt => openai_responses_chatgpt_frozen_config(MODEL),
+        Route::Api => openai_responses_frozen_config(model),
+        Route::Chatgpt => openai_responses_chatgpt_frozen_config(model),
     };
     frozen.base_url = Some(route.base().into());
     frozen.max_output_tokens = 2048;
@@ -514,6 +533,7 @@ async fn send(
     frozen: FrozenRenderConfig,
     opts: CallOptions,
     credentials: &Credentials,
+    media: Option<Arc<MediaRequestRenderer>>,
 ) -> Answer {
     let provider = LiveProvider::new(
         family,
@@ -521,6 +541,9 @@ async fn send(
         auth_handle(&credentials.token, credentials.account.as_deref()),
     )
     .with_credential_hosts(credentials.hosts.clone());
+    if let Some(renderer) = media {
+        provider.set_media_request_renderer(renderer);
+    }
     let cancel = tokio_util::sync::CancellationToken::new();
     let one_send = Arc::new(OneSend::default());
     let mut answer = Answer::default();
@@ -660,7 +683,7 @@ impl Probe {
                 }
             }
             Some(credentials) => {
-                let answer = send(family, frozen.clone(), opts, credentials).await;
+                let answer = send(family, frozen.clone(), opts, credentials, None).await;
                 if self.route == Route::Chatgpt {
                     for (key, value) in [
                         ("transport", json!(answer.transport)),
@@ -715,7 +738,7 @@ async fn run_breakpoints(
     case: BreakpointCase,
     marked: bool,
 ) -> ProbeResult<bool> {
-    let frozen = frozen(probe.route, key.into(), probe.credentials.is_none())?;
+    let frozen = frozen(probe.route, MODEL, key.into(), probe.credentials.is_none())?;
     let (steps, family) = match (case, marked) {
         (BreakpointCase::InitialDeveloper, false) => (
             ["no_breakpoint_warm", "no_breakpoint_edit"],
@@ -794,7 +817,7 @@ fn append_tool_result(prompt: &mut Vec<Message>, answer: Answer, tool: &str, val
 }
 
 async fn run_tools(probe: &mut Probe, key: &str) -> ProbeResult<bool> {
-    let frozen = frozen(probe.route, key.into(), probe.credentials.is_none())?;
+    let frozen = frozen(probe.route, MODEL, key.into(), probe.credentials.is_none())?;
     let mut prompt = vec![
         prefix(key),
         text(Role::User, format!("Call {TOOL_A} exactly once for station VEGA. After receiving its result, reply only with the status.")),
@@ -855,11 +878,163 @@ async fn run_tools(probe: &mut Probe, key: &str) -> ProbeResult<bool> {
     Ok(done.error.is_none() && done.calls().next().is_none())
 }
 
+fn tone_wav() -> Vec<u8> {
+    let sample_rate = 16_000u32;
+    let sample_count = sample_rate * 3 / 2;
+    let data_len = sample_count * 2;
+    let mut wav = b"RIFF".to_vec();
+    wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt \x10\0\0\0\x01\0\x01\0"); // PCM mono
+    wav.extend_from_slice(&sample_rate.to_le_bytes());
+    wav.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+    wav.extend_from_slice(b"\x02\0\x10\0data"); // 16-bit samples
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    for i in 0..sample_count {
+        // Two tones separated by half a second of silence.
+        let amplitude = if (sample_rate / 2..sample_rate).contains(&i) {
+            0i16
+        } else if (i / 20).is_multiple_of(2) {
+            8_000i16
+        } else {
+            -8_000i16
+        };
+        wav.extend_from_slice(&amplitude.to_le_bytes());
+    }
+    wav
+}
+
+#[derive(Debug)]
+struct ProbeRecording(MediaRef, Vec<u8>);
+
+impl MediaBytes for ProbeRecording {
+    fn read_verified(&self, reference: &MediaRef) -> Result<Vec<u8>, MediaReadError> {
+        if reference == &self.0 {
+            Ok(self.1.clone())
+        } else {
+            Err(MediaReadError::Missing(reference.sha256.clone()))
+        }
+    }
+}
+
+async fn run_audio(
+    route: Route,
+    run: &str,
+    credentials: Option<&Credentials>,
+    mut out: File,
+) -> ProbeResult<()> {
+    let key = format!("{PROBE}-{run}-audio");
+    let mut frozen = frozen(route, AUDIO_MODEL, key, credentials.is_none())?;
+    let family_id = WireFamilyId::OpenAiResponses;
+    let provider = ProviderSpec {
+        id: "openai".into(),
+        wire_family: family_id,
+        base_url: BASE.into(),
+        auth_kind: AuthKind::Bearer,
+        static_headers: Default::default(),
+        static_options: Value::Null,
+        quirks: default_quirks(family_id),
+        raw: Value::Null,
+    };
+    let mut model: ModelSpec = serde_json::from_value(json!({"id": AUDIO_MODEL}))?;
+    model.input_modalities = InputModalities::from_value(&json!(["audio", "image", "pdf", "text"]));
+    freeze_media_profile(&mut frozen, &provider, &model);
+
+    let wav = tone_wav();
+    let reference = validate_media(&wav, "audio/wav").map_err(|why| why.as_str())?;
+    let mut user = text(
+        Role::User,
+        "Count the tones in this recording. Reply ONE or TWO.",
+    );
+    user.ordinal = Some(0);
+    user.content.push(ContentBlock::Media(reference.clone()));
+    let input = MediaInput {
+        message: 0,
+        ordinal: 0,
+        skeleton: MediaMessage::of(&user),
+    };
+    let mut index = MediaIndex::new(
+        SessionMedia::new(ProbeRecording(reference.clone(), wav)),
+        MediaAging::default(),
+        None,
+        false,
+    );
+    let config = serde_json::to_value(&frozen)?;
+    index.apply(&MediaEvent::RunStart {
+        record: 1,
+        inputs: vec![input],
+        limits: Some(MediaLimits(config["media"].clone())),
+    })?;
+    let opts = CallOptions::new(vec![user]);
+    let body = index
+        .render_with_provenance(&config, &opts, false, None)
+        .map_err(|error| error.message)?;
+    let parsed: Value = serde_json::from_slice(&body)?;
+    let part = &parsed["input"][0]["content"][1];
+    let url = part["audio_url"]
+        .as_str()
+        .filter(|url| url.starts_with("data:audio/wav;base64,"))
+        .ok_or("the production renderer did not send the WAV data URL")?;
+    if part["type"] != "input_audio" {
+        return Err("the production renderer did not use an input_audio part".into());
+    }
+    let mut row = json!({
+        "dry_run": credentials.is_none(),
+        "request": 1,
+        "request_cap": 1,
+        "route": if route == Route::Api { "api" } else { "chatgpt" },
+        "model": AUDIO_MODEL,
+        "renderer_version": frozen.renderer_version,
+        "part": part["type"],
+        "field": "audio_url",
+        "mime": reference.mime,
+        "decoded_bytes": reference.byte_size,
+        "data_url_bytes": url.len(),
+        "request_body_bytes": body.len(),
+        "request_body_sha256": format!("{:x}", Sha256::digest(&body)),
+    });
+    let mut passed = true;
+    if let Some(credentials) = credentials {
+        let renderer: Arc<MediaRequestRenderer> =
+            Arc::new(move |config, opts, tagged, _, provenance| {
+                index.render_with_provenance(config, opts, tagged, provenance)
+            });
+        let family = ProbeFamily {
+            route,
+            patch: BreakpointPatch::Unmodified,
+        };
+        let answer = send(family, frozen, opts, credentials, Some(renderer)).await;
+        row["status"] = json!(answer.status);
+        row["transport"] = json!(answer.transport);
+        row["usage"] = json!(answer.usage);
+        row["error_code"] = json!(answer.error_code);
+        let heard_two = answer.reply.as_ref().is_some_and(|reply| reply.content.iter().any(|block| {
+            matches!(block, ContentBlock::Text { text } if text.as_str().trim().eq_ignore_ascii_case("two"))
+        }));
+        row["heard_two"] = json!(heard_two);
+        passed = answer.error.is_none() && heard_two;
+    }
+    serde_json::to_writer(&mut out, &row)?;
+    writeln!(out)?;
+    out.flush()?;
+    println!(
+        "{} 1",
+        if credentials.is_none() {
+            "rendered"
+        } else {
+            "measured"
+        }
+    );
+    if !passed {
+        return Err("audio probe did not recognize both tones; see the JSONL observation".into());
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> ProbeResult<()> {
     let args = Args::parse();
     if args.route == Route::Chatgpt && args.only.is_none() {
-        return Err("--route chatgpt requires --only deep-history".into());
+        return Err("--route chatgpt requires --only deep-history or --only audio".into());
     }
     let (credentials, run) = if args.dry_run {
         (None, "dry-run".into())
@@ -882,6 +1057,7 @@ async fn main() -> ProbeResult<()> {
         .open(args.out)?;
     let (case, lane, request_cap) = match args.only {
         Some(Only::DeepHistory) => (BreakpointCase::DeepHistory, "deep-", DEEP_REQUEST_CAP),
+        Some(Only::Audio) => return run_audio(args.route, &run, credentials.as_ref(), out).await,
         None => (BreakpointCase::InitialDeveloper, "", REQUEST_CAP),
     };
     let mut probe = Probe {

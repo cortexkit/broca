@@ -101,9 +101,9 @@ One route consumes all three request slots for its family; duplicate families
 are refused before credential access. Request 1 checks person PNG/PDF input where
 the profile carries it. Request 2 checks a tool PNG/PDF with different readable
 values, using the candidate follow-up user carrier where necessary. Request 3
-extends the same history to measure cache stability. ChatGPT checks only a person
-image, a distinct tool image, and the cache follow-up. Its backend rejected audio
-live, so no audio fixtures are included in that route.
+extends the same history to measure cache stability. In the checked-in plan, ChatGPT checks
+only a person image, a distinct tool image, and the cache follow-up. It uses GPT-6 Luna, which
+rejected audio. To check GPT-6.3 Astra instead, use the audio probe below.
 Fixtures are synthetic and checked in beside the example; no session data is read.
 
 Dry-run JSON lines list family, wire model, profile, carrier, media kind, MIME,
@@ -132,8 +132,7 @@ request; use `not serving` for a family not exercised):
 | pending | pending | pending | pending | pending | pending | unmeasured | keep gate unset |
 
 Record refusals as well as passes. A pass for one compatible provider or Gemini
-generation does not enable another profile. ChatGPT audio is unavailable, even
-when old frozen flags or MIME lists are present. Code Assist's current all-kind
+generation does not enable another profile. Code Assist's current all-kind
 flag must not be enabled from PNG/PDF-only evidence:
 audio/video remain unverified by those checks. Untested profiles retain markers.
 
@@ -239,8 +238,9 @@ of audio at Gemini's 32 tokens per second, and about four minutes of video at Ge
 
 A profile is chosen from the frozen `WireFamilyId`, a frozen provider quirk, and a
 per-family wire-model-pattern table for documented generation splits. Gemini 3
-versus earlier Gemini controls tool-result carriers. The separate ChatGPT backend
-profile disables audio after its measured live refusal.
+versus earlier Gemini controls tool-result carriers. OpenAI Responses and ChatGPT
+enable person audio only on catalog rows that explicitly list `audio` in their input
+modalities.
 
 Providers on `openai_chat` share one grammar, so the family entry below gives the
 grammar, and each provider profile is told apart by a frozen media quirk keyed by the
@@ -385,23 +385,30 @@ remaining." The Meta Responses profile is separately untested and its
 follow-up-user carrier remains a marker.
 
 Sources: https://developers.openai.com/api/docs/guides/images-vision ·
-https://developers.openai.com/api/docs/guides/file-inputs ·
-https://developers.openai.com/api/docs/guides/function-calling ·
-https://developers.openai.com/api/reference/resources/responses/methods/create
+ https://developers.openai.com/api/docs/guides/file-inputs ·
+ https://developers.openai.com/api/docs/guides/function-calling ·
+ https://developers.openai.com/api/docs/guides/audio-understanding.md ·
+ https://developers.openai.com/api/reference/resources/responses/methods/create
 
 | | image | document | audio | video |
 |---|---|---|---|---|
-| user-message shape | `{"type":"input_image","image_url":"data:M;base64,B64"}` | `{"type":"input_file","filename":N,"file_data":"data:application/pdf;base64,B64"}` | not supported (no `input_audio` part in the Responses reference) | not supported |
-| MIME types | png, jpeg, webp, non-animated gif | `application/pdf` (other `input_file` types are out of scope) | — | — |
+| user-message shape | `{"type":"input_image","image_url":"data:M;base64,B64"}` | `{"type":"input_file","filename":N,"file_data":"data:application/pdf;base64,B64"}` | `{"type":"input_audio","audio_url":"data:M;base64,B64"}` | not supported |
+| MIME types | png, jpeg, webp, non-animated gif | `application/pdf` (other `input_file` types are out of scope) | `audio/wav`, `audio/mpeg`, `audio/mp4` (M4A), `audio/ogg` | — |
 | tool result | native: `function_call_output.output` as an array of `input_text` / `input_image` / `input_file` parts | native: `input_file` in that array | marker | marker |
-| per-item limit | at most 30,000 32-px patches after the model's resizing; above that the API rejects the image | under 50 MB per file | — | — |
-| count limit per request | 1,500 images | all files together at most 50 MB | — | — |
+| per-item limit | at most 30,000 32-px patches after the model's resizing; above that the API rejects the image | under 50 MB per file | 50 MiB per full data URL; provider also limits recordings to 20 minutes | — |
+| request-wide media limit | 1,500 images | all files together at most 50 MB | 64 MiB decoded across all included recordings, including earlier turns | — |
 
 - **Count-dependent dimension limit:** none documented.
 - **Request cap:** the catalog states 512 MB total for covered models, and
   `limit.document_bytes_per_request` states the separate 50 MB combined file budget.
   Ordinary fitting caps at the smaller stated catalog fact when the budget is stated,
-  otherwise at most the 50 MB body cap as a proxy for that budget.
+  otherwise at most the 50 MB body cap as a proxy for that budget. Inline audio data URLs
+  do not spend this fitting budget; their encoded per-item and decoded request limits
+  apply separately. A catalog whole-body ceiling under `compaction-media-limits/v1`
+  still applies to the complete request.
+- **Audio:** GPT-6.3 Astra lists audio input; GPT-6.2 Astra does not. Tool audio stays a
+  marker. broca does not measure duration. PCM needs a sample rate broca does not
+  extract, and WebM is detected as video, so neither format is admitted as audio.
 - **Token estimate:** image: `⌈1.2 × min(⌈w/32⌉ × ⌈h/32⌉, 30,000)⌉`. OpenAI's current
   models bill 32-px patches times a 1.2 multiplier, after resizing to the model's
   detail budget (for example 2,500 patches at `high`, 10,000 at `original` on
@@ -411,15 +418,15 @@ https://developers.openai.com/api/reference/resources/responses/methods/create
   plus tokens per 512-px tile instead; `gpt-4o-mini`'s large per-tile count (5,667) can
   exceed this bound. Document: fixed
   estimate (PDF input bills extracted text plus page images, which needs a page count).
+  Audio: fixed estimate (16,000 tokens); the usage record has no audio-token split.
 - Provider `meta` (`https://api.meta.ai/v1`) is on this family. Its limits are the
   Meta Model API's (see the Meta profile under `openai_chat`), not OpenAI's.
 
 ## `openai_responses_chatgpt` (ChatGPT / Codex backend)
 
-**Live check, 2026-10-28:** `gpt-6-luna` rejected audio with HTTP 400,
-`invalid_request_error`, parameter `input`: "Audio input is not available."
-Audio is refused before publication or send, naming `audio`; stored tool audio
-renders as a marker. Legacy audio flags and MIME lists cannot enable it.
+**Live checks:** The ChatGPT Codex backend (client 0.177.1) accepted a spoken WAV using
+an `input_audio` part with `audio_url` on GPT-6.3 Astra. GPT-6 Luna previously rejected audio with
+HTTP 400, `invalid_request_error`, parameter `input`: "Audio input is not available."
 With audio removed, the person PNG passed (HTTP 200; 12,537 input tokens).
 The subsequent image-only rerun also passed the person image, tool image and
 cache follow-up, with `cache_stable: true`. PDFs were not checked live. Image
@@ -434,18 +441,33 @@ https://github.com/openai/codex/blob/ffda54f5b8d5595eb0963594de32e206f98cc77f/co
 
 | | image | document | audio | video |
 |---|---|---|---|---|
-| user-message shape | `{"type":"input_image","image_url":"data:M;base64,B64"}` | not evidenced (Codex sends no `input_file`) | not supported (live HTTP 400) | not supported |
-| MIME types | as `openai_responses` | — | — | — |
+| user-message shape | `{"type":"input_image","image_url":"data:M;base64,B64"}` | not evidenced (Codex sends no `input_file`) | as `openai_responses` | not supported |
+| MIME types | as `openai_responses` | — | as `openai_responses` | — |
 | tool result | native: `input_image` in `function_call_output.output` | marker | marker | marker |
-| per-item limit | as `openai_responses` | — | not documented | — |
-| count limit per request | as `openai_responses` | — | not documented | — |
+| per-item limit | as `openai_responses` | — | as `openai_responses` | — |
+| request-wide media limit | as `openai_responses` | — | as `openai_responses` | — |
 
-- **Audio:** a person's audio is refused (`carrier`) and a tool's audio is a
-  marker. The backend's measured refusal overrides the Codex client's unused
-  audio shape. No frozen flag or MIME entry enables audio.
+- **Audio:** as `openai_responses`. A new run must freeze a catalog profile that lists audio;
+  legacy audio flags and MIME lists do not enable it. Older binaries still read stored media
+  references but refuse to resume new audio-capable runs because they cannot reproduce the
+  renderer version. Runs without audio capability keep their previous renderer version.
 - **Count-dependent dimension limit:** none documented.
-- **Request cap:** not documented. **broca choice:** 50 MB, as `openai_responses`.
-- **Token estimate:** image: the `openai_responses` rule. Audio is not carried.
+- **Request cap:** not documented. **broca choice:** 50 MB, with the same separate audio limits
+  as `openai_responses`.
+- **Token estimate:** image and audio use the `openai_responses` rules.
+
+### GPT-6.3 Astra audio probe
+
+Each invocation renders one synthetic WAV recording with the production media renderer. The dry
+run reports the rendered part and payload sizes without credentials or network access. The
+operator can omit `--dry-run` and pass `--credential` with a temporary credential name from the
+developer handle map (`apikey:openai[:label]` or `chatgpt:openai[:label]`). Each live invocation
+attempts at most one request and does not print the model's reply.
+
+```sh
+cargo run --locked -p broca-module-serve --example openai-cache-breakpoint-probe -- --only audio --route api --dry-run --out audio-api.jsonl
+cargo run --locked -p broca-module-serve --example openai-cache-breakpoint-probe -- --only audio --route chatgpt --dry-run --out audio-chatgpt.jsonl
+```
 
 ## `openai_chat` (OpenAI Chat Completions grammar)
 

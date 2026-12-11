@@ -17,7 +17,9 @@ use broca_protocol::{
     MediaKind, MediaMarkerReason, MediaRef, Message, ToolOutput, ToolOutputPart,
 };
 
-use crate::media_profile::{MediaCarrier, MediaProfile};
+use crate::media_profile::{
+    responses_audio_url_bytes, MediaCarrier, MediaProfile, RESPONSES_AUDIO_DECODED_REQUEST_MAX,
+};
 use crate::spec::WireFamilyId;
 
 mod index;
@@ -430,6 +432,31 @@ impl PreparedBundle {
         self.media.iter().map(PreparedMedia::encoded_bytes).sum()
     }
 
+    fn responses_audio<'a>(
+        &'a self,
+        profile: &'a MediaProfile,
+    ) -> impl Iterator<Item = &'a PreparedMedia> {
+        self.media
+            .iter()
+            .filter(|media| profile.is_responses_audio(&media.reference, media.tool))
+    }
+
+    fn responses_audio_bytes(&self, profile: &MediaProfile) -> u64 {
+        self.responses_audio(profile)
+            .map(|media| responses_audio_url_bytes(&media.reference.mime, media.encoded_bytes()))
+            .sum()
+    }
+
+    fn check_responses_audio_limit(&self, profile: &MediaProfile) -> Result<(), PrepareError> {
+        let decoded = self.responses_audio(profile).fold(0u64, |total, media| {
+            total.saturating_add(media.reference.byte_size)
+        });
+        if decoded > RESPONSES_AUDIO_DECODED_REQUEST_MAX {
+            return Err(PrepareError::AudioRequestTooLarge);
+        }
+        Ok(())
+    }
+
     fn mark(&mut self, index: usize, reason: MediaMarkerReason) {
         let item = self.media.remove(index);
         mark(&mut self.prompt, item.location, &item.reference, reason);
@@ -440,6 +467,7 @@ impl PreparedBundle {
 pub enum PrepareError {
     Object(broca_core::media_store::MediaReadError),
     RequestTooLarge,
+    AudioRequestTooLarge,
     ProtectedMedia(MediaMarkerReason),
     Over(Vec<MediaOver>),
     RetryBlocked,
@@ -449,7 +477,7 @@ impl PrepareError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::Object(error) => error.code().unwrap_or("media_object_corrupt"),
-            Self::RequestTooLarge => "request_too_large",
+            Self::RequestTooLarge | Self::AudioRequestTooLarge => "request_too_large",
             Self::ProtectedMedia(MediaMarkerReason::TooLarge) => "media_too_large",
             Self::ProtectedMedia(_) => "media_unsupported",
             Self::Over(_) => "request_too_large",
@@ -463,6 +491,7 @@ impl std::fmt::Display for PrepareError {
         match self {
             Self::Object(error) => error.fmt(f),
             Self::RequestTooLarge => f.write_str("request_too_large: protected media or non-media request content still exceeds the frozen profile's limits"),
+            Self::AudioRequestTooLarge => f.write_str("request_too_large: audio exceeds the 64 MiB decoded request limit"),
             Self::ProtectedMedia(reason) => write!(f, "cannot send unanswered user media: {}", reason.as_str()),
             Self::Over(_) => f.write_str("request breaks a stated media limit"),
             Self::RetryBlocked => f.write_str("cannot render a fitting retry of the refused request"),
@@ -601,7 +630,13 @@ fn prepare_with_fit(
     }
     if matches!(fit, Fit::Legacy) {
         if let Some(profile) = profile {
-            fit_request(profile, &mut bundle, PreparedBundle::encoded_media_bytes)?;
+            fit_request(profile, &mut bundle, |bundle| {
+                bundle.encoded_media_bytes()
+                    + bundle
+                        .responses_audio(profile)
+                        .map(|media| responses_audio_url_bytes(&media.reference.mime, 0))
+                        .sum::<u64>()
+            })?;
         }
     }
     Ok(bundle)
@@ -665,10 +700,7 @@ fn eligibility(
     if !crate::person_media::accepts_mime(profile, media) {
         return Err(MediaMarkerReason::Mime);
     }
-    if kind
-        .max_item_bytes
-        .is_some_and(|limit| !limit.admits(media.byte_size))
-    {
+    if !profile.admits_item_bytes(media) {
         return Err(MediaMarkerReason::TooLarge);
     }
     Ok(())
@@ -693,7 +725,13 @@ pub fn aging_inputs(profile: &MediaProfile, bindings: &[MediaBinding]) -> Vec<Ag
             Some(AgingEvent::Show {
                 id,
                 cost: MediaCost {
-                    bytes: crate::media_profile::base64_encoded_len(binding.reference.byte_size),
+                    // Audio has its own byte budget; it must not age out earlier images just
+                    // because the document proxy is smaller than the audio limit.
+                    bytes: if profile.is_responses_audio(&binding.reference, binding.tool) {
+                        0
+                    } else {
+                        crate::media_profile::base64_encoded_len(binding.reference.byte_size)
+                    },
                     tokens: profile.media_tokens(&binding.reference),
                 },
                 protected: binding.protected,
@@ -758,13 +796,16 @@ pub(crate) fn fit_request_with_context(
     encoded_request_bytes: impl Fn(&PreparedBundle) -> u64,
     family: Option<WireFamilyId>,
 ) -> Result<(), PrepareError> {
+    bundle.check_responses_audio_limit(profile)?;
     let media_before = bundle.media.len() as u64;
     let mut bytes = encoded_request_bytes(bundle);
     let bytes_before = bytes;
     let mut first: Option<(FitRule, Option<u32>)> = None;
     let mut marked = 0u32;
     loop {
-        let broken = if bytes > profile.request_cap_bytes {
+        let broken = if bytes.saturating_sub(bundle.responses_audio_bytes(profile))
+            > profile.request_cap_bytes
+        {
             Some((FitRule::Bytes, profile.image.max_count))
         } else {
             broken_count_rule(profile, bundle)
@@ -961,7 +1002,8 @@ fn fit_to_statement(
     bundle: &mut PreparedBundle,
     render: impl Fn(&PreparedBundle) -> Vec<u8>,
 ) -> Result<(), PrepareError> {
-    let limits = profile.stated_limits();
+    bundle.check_responses_audio_limit(profile)?;
+    let stated = profile.stated_limits();
     let mut marked = 0u32;
     loop {
         let body = render(bundle);
@@ -969,6 +1011,19 @@ fn fit_to_statement(
             bundle.media.iter().map(|item| &item.reference),
             Some(body.len() as u64),
         );
+        let mut limits = stated.clone();
+        // Keep a catalog ceiling on the full body. Only the local fallback budget, which
+        // predates audio, needs a separate allowance for the inline data URLs.
+        if profile
+            .compaction_limits
+            .as_ref()
+            .and_then(|limits| limits.request_bytes)
+            .is_none()
+        {
+            limits.request_bytes = limits
+                .request_bytes
+                .map(|cap| cap.saturating_add(bundle.responses_audio_bytes(profile)));
+        }
         let over = usage.exceeded(&limits);
         if matches!(fit, Fit::Check) && !over.is_empty() {
             return Err(PrepareError::Over(over));

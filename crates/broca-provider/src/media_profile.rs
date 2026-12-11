@@ -28,6 +28,8 @@ use crate::wire::FrozenRenderConfig;
 const MB: u64 = 1_000_000;
 /// One mebibyte, the unit providers mean when they write "MiB".
 const MIB: u64 = 1_048_576;
+const RESPONSES_AUDIO_DATA_URL_MAX: u64 = 50 * MIB;
+pub(crate) const RESPONSES_AUDIO_DECODED_REQUEST_MAX: u64 = 64 * MIB;
 
 /// The context window the token aging thresholds are derived from when the catalog states none,
 /// or states one too small to be a real window. A broca choice: a common window size for current
@@ -247,8 +249,8 @@ impl std::error::Error for MediaProfileError {}
 /// falls back to markers (tool media) and `carrier` refusals (a person's media).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct LiveGates {
-    /// Retained for recorded configs. The ChatGPT backend rejects audio, so this flag
-    /// no longer enables a carrier.
+    /// Retained for recorded configs. The catalog modality and frozen carrier, not this flag,
+    /// gate audio on ChatGPT.
     #[serde(default, skip_serializing_if = "is_false")]
     pub chatgpt_input_audio: bool,
     /// Tool media carried as a follow-up user message where the tool result cannot hold it.
@@ -460,8 +462,6 @@ pub enum MediaProfileId {
 enum WireModelPattern {
     /// A Gemini model id whose major version is at least this (`gemini-3-pro`, `gemini-3.1-flash`).
     GeminiMajorAtLeast(u32),
-    /// Every wire model of the family: the split is decided by a live-gated flag, not the model.
-    AnyModel,
 }
 
 /// What a matching wire model changes in its family's profile.
@@ -469,8 +469,6 @@ enum WireModelPattern {
 enum GenerationSplit {
     /// Tool results carry images and PDFs in `functionResponse.parts`.
     GeminiFunctionResponseParts,
-    /// The ChatGPT backend's `input_audio` part, used only once its live gate is set.
-    ChatgptInputAudio,
 }
 
 /// The per-family wire-model-pattern table (`docs/media-families.md`, "Profile selection").
@@ -485,17 +483,11 @@ const WIRE_MODEL_SPLITS: &[(WireFamilyId, WireModelPattern, GenerationSplit)] = 
         WireModelPattern::GeminiMajorAtLeast(3),
         GenerationSplit::GeminiFunctionResponseParts,
     ),
-    (
-        WireFamilyId::OpenAiResponsesChatgpt,
-        WireModelPattern::AnyModel,
-        GenerationSplit::ChatgptInputAudio,
-    ),
 ];
 
 impl WireModelPattern {
     fn matches(self, wire_model_id: &str) -> bool {
         match self {
-            Self::AnyModel => true,
             Self::GeminiMajorAtLeast(min) => gemini_major(wire_model_id).is_some_and(|m| m >= min),
         }
     }
@@ -545,13 +537,34 @@ pub struct MediaProfile {
     /// The live-gated carriers that were enabled when this profile was frozen.
     #[serde(default, skip_serializing_if = "LiveGates::is_unset")]
     pub live_gated: LiveGates,
-    /// Retained for recorded configs; the live ChatGPT backend rejected audio input.
-    /// No MIME entry enables audio on this family.
+    /// Retained for recorded configs; the current audio MIME allowlist is not read from here.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chatgpt_audio_mime_types: Vec<String>,
 }
 
 impl MediaProfile {
+    pub(crate) fn has_responses_audio(&self) -> bool {
+        self.profile.is_openai_responses()
+            && self.accepts_modality(MediaKind::Audio)
+            && self.audio.user_message == MediaCarrier::Native
+    }
+
+    pub(crate) fn is_responses_audio(&self, media: &MediaRef, tool: bool) -> bool {
+        !tool && media.kind == MediaKind::Audio && self.has_responses_audio()
+    }
+
+    pub(crate) fn admits_item_bytes(&self, media: &MediaRef) -> bool {
+        self.kind(media.kind)
+            .max_item_bytes
+            .is_none_or(|limit| match limit {
+                ByteLimit::Encoded(max) if self.is_responses_audio(media, false) => {
+                    responses_audio_url_bytes(&media.mime, base64_encoded_len(media.byte_size))
+                        <= max
+                }
+                _ => limit.admits(media.byte_size),
+            })
+    }
+
     pub fn stated_limits(&self) -> broca_protocol::media_limits::MediaLimits {
         self.compaction_limits
             .as_ref()
@@ -672,6 +685,16 @@ impl MediaProfile {
         self.aging
             .validate(self.request_cap_bytes, self.context_tokens)
     }
+}
+
+impl MediaProfileId {
+    pub(crate) fn is_openai_responses(self) -> bool {
+        matches!(self, Self::OpenaiResponses | Self::OpenaiResponsesChatgpt)
+    }
+}
+
+pub(crate) fn responses_audio_url_bytes(mime: &str, base64_bytes: u64) -> u64 {
+    base64_bytes.saturating_add(("data:".len() + mime.len() + ";base64,".len()) as u64)
 }
 
 /// Everything a table entry fixes, before the catalog's modalities and the context window are
@@ -937,6 +960,16 @@ fn build_profile(
     context_tokens: Option<u64>,
 ) -> MediaProfile {
     let entry = profile_entry(id, gates, context_tokens);
+    let audio = if id.is_openai_responses() && modalities.audio == Some(true) {
+        KindProfile::new(
+            MediaCarrier::Native,
+            MediaCarrier::Marker,
+            Some(ByteLimit::Encoded(RESPONSES_AUDIO_DATA_URL_MAX)),
+            None,
+        )
+    } else {
+        entry.audio
+    };
     let window = context_tokens
         .filter(|&window| window >= MIN_CONTEXT_TOKENS)
         .unwrap_or(FALLBACK_CONTEXT_TOKENS);
@@ -945,7 +978,7 @@ fn build_profile(
         modalities,
         image: entry.image,
         document: entry.document,
-        audio: entry.audio,
+        audio,
         video: entry.video,
         dimension_limits: entry.dimension_limits.to_vec(),
         request_cap_bytes: entry.request_cap_bytes,
@@ -979,13 +1012,27 @@ pub fn freeze_media_profile_for_compaction(
     model: &ModelSpec,
     compaction_media_limits: bool,
 ) {
-    frozen.media = Some(select_provider_profile(
+    let profile = select_provider_profile(
         frozen.family_id,
         provider,
         &frozen.wire_model_id,
         model,
         compaction_media_limits,
-    ));
+    );
+    set_frozen_media_profile(frozen, profile);
+}
+
+/// Install an admission's final media profile, including when admission uses a profile it
+/// already quoted for the staged input. Never call this when restoring a recorded config.
+pub fn set_frozen_media_profile(frozen: &mut FrozenRenderConfig, profile: MediaProfile) {
+    if let Some(version) = crate::families::responses_audio_renderer_version(frozen.family_id) {
+        if profile.has_responses_audio() {
+            frozen.renderer_version = version;
+        } else if frozen.renderer_version == version {
+            frozen.renderer_version = crate::families::renderer_version_for(frozen.family_id);
+        }
+    }
+    frozen.media = Some(profile);
 }
 
 /// Select a fresh episode's profile from catalog facts and the final routed family/model.
@@ -1308,10 +1355,10 @@ mod tests {
     }
 
     #[test]
-    fn chatgpt_input_audio_stays_disabled_after_live_refusal() {
+    fn legacy_chatgpt_audio_flag_cannot_supply_a_missing_modality() {
         assert!(
             !live_gates(MediaProfileId::OpenaiResponsesChatgpt).chatgpt_input_audio,
-            "the ChatGPT backend rejected audio input"
+            "admission does not rely on the legacy flag"
         );
         let profile = select(WireFamilyId::OpenAiResponsesChatgpt, None, "gpt-5.5");
         assert_eq!(profile.audio.user_message, MediaCarrier::Marker);

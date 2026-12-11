@@ -1361,7 +1361,10 @@ fn resolve_provider_inner(
         )?;
         if opts.media {
             if let Some(profile) = opts.media_profile {
-                frozen.media = Some(profile.clone());
+                broca_provider::media_profile::set_frozen_media_profile(
+                    &mut frozen,
+                    profile.clone(),
+                );
             } else if let Some((provider, model)) =
                 catalog.model_for_serving(provider_id, catalog_model_id)
             {
@@ -1600,7 +1603,7 @@ fn resolve_provider_inner(
     }
     if opts.media {
         if let Some(profile) = opts.media_profile {
-            frozen.media = Some(profile.clone());
+            broca_provider::media_profile::set_frozen_media_profile(&mut frozen, profile.clone());
         } else {
             broca_provider::media_profile::freeze_media_profile_for_compaction(
                 &mut frozen,

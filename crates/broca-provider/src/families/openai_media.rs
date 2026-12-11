@@ -69,9 +69,26 @@ impl Grammar {
             (Self::Responses, MediaKind::Document) => {
                 Ok(json!({"type":"input_file", "filename":"document.pdf", "file_data":url}))
             }
-            (Self::Responses, MediaKind::Audio | MediaKind::Video) => {
-                Err(MediaMarkerReason::Carrier)
+            (Self::Responses, MediaKind::Audio) => {
+                if !media
+                    .frozen
+                    .media
+                    .as_ref()
+                    .is_some_and(|profile| profile.profile.is_openai_responses())
+                {
+                    return Err(MediaMarkerReason::Carrier);
+                }
+                if !super::responses_audio_renderer_version(media.frozen.family_id)
+                    .is_some_and(|version| media.frozen.renderer_version >= version)
+                {
+                    return Err(MediaMarkerReason::Mime);
+                }
+                if tool {
+                    return Err(MediaMarkerReason::Carrier);
+                }
+                Ok(json!({"type":"input_audio", "audio_url":url}))
             }
+            (Self::Responses, MediaKind::Video) => Err(MediaMarkerReason::Carrier),
         }
     }
 }

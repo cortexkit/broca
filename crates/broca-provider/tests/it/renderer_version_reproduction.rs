@@ -385,14 +385,22 @@ fn anthropic_and_bedrock_without_media_keep_their_pinned_old_version_bytes() {
     );
 }
 
-/// The table answers only for what it declares: the current version and the declared earlier
-/// versions are reproduced; every other version, including a later one, is not.
+/// The table answers only for declared versions: the default, any capability-specific version,
+/// and earlier versions marked reproducible. Unknown later versions are refused.
 #[test]
 fn only_declared_versions_are_reproduced() {
     for family in all_families() {
         let current = renderer_version_for(family);
         assert!(reproduces_renderer_version(family, current));
-        assert!(!reproduces_renderer_version(family, current + 1));
+        let audio_version = matches!(
+            family,
+            WireFamilyId::OpenAiResponses | WireFamilyId::OpenAiResponsesChatgpt
+        );
+        assert_eq!(
+            reproduces_renderer_version(family, current + 1),
+            audio_version
+        );
+        assert!(!reproduces_renderer_version(family, current + 2));
         assert!(!reproduces_renderer_version(family, 0));
         for (version, disposition) in earlier_renderer_versions(family) {
             assert_eq!(
