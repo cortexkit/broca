@@ -1,15 +1,26 @@
 //! Tests a live run's pending refresh against the last request sent to the model provider.
 //! A draft or cache warm is not the previous model step's request.
 
-use super::StoreActor;
+use std::time::Instant;
+
+use super::{
+    plan_prefix::HistoryPreview,
+    send_preview::{HistoryPhases, PreviewPhases},
+    Commands, StoreActor,
+};
 use broca_records::record::PlanManifest;
 use broca_session_loop::writer::{RidingCandidate, RidingRefresh};
 use broca_session_store::backend::SessionBackend;
 use serde_json::Value;
 
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
-    pub(super) async fn riding_refresh(&self, candidate: RidingCandidate) -> Option<RidingRefresh> {
-        match Box::pin(self.riding_refresh_inner(candidate)).await {
+    pub(super) async fn riding_refresh(
+        &mut self,
+        candidate: RidingCandidate,
+        mailbox: Option<&mut Commands>,
+        phases: &mut PreviewPhases,
+    ) -> Option<RidingRefresh> {
+        match Box::pin(self.riding_refresh_inner(candidate, mailbox, phases)).await {
             Ok(record) => record,
             Err(error) => {
                 tracing::debug!(session = %self.key.session, %error, "the mid-run refresh is still pending");
@@ -19,8 +30,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     }
 
     async fn riding_refresh_inner(
-        &self,
+        &mut self,
         candidate: RidingCandidate,
+        mailbox: Option<&mut Commands>,
+        phases: &mut PreviewPhases,
     ) -> Result<Option<RidingRefresh>, String> {
         let operations = &self.session.operations;
         let Some(start) = operations.run.as_ref().and_then(|run| run.start.as_ref()) else {
@@ -58,51 +71,25 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             return Ok(None);
         }
 
-        let Some(last) = self.last_send().await? else {
+        let generation = pending.generation;
+        let run_id = candidate.run_id.clone();
+        let step = candidate.step;
+        if !self
+            .preview_riding_refresh(candidate, mailbox, phases)
+            .await?
+        {
             return Ok(None);
-        };
-        let previous = &last.attempt;
-        if previous.run_id == candidate.run_id && previous.step_id == candidate.step {
-            return Ok(None);
-        }
-        let route_changed = route_changed_before_step(
-            &previous.run_id,
-            &last.model,
-            &candidate,
-            operations
-                .run
-                .as_ref()
-                .is_some_and(|run| run.refrozen_render.is_some()),
-        );
-        // The elapsed lifetime is a run-start rule. Inside a run it cannot prove that the
-        // provider discarded its history cache.
-        if !route_changed {
-            let digest: String = previous
-                .request_body_sha256
-                .0
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect();
-            let shape = if let Some(shape) = self.request_shapes.get(&digest) {
-                shape
-            } else {
-                let replay = self.replay_shape_request(previous, &digest).await?;
-                self.rebuild_shape(&replay).await?
-            };
-            if !shape.rides(&candidate.shape, 0) {
-                return Ok(None);
-            }
         }
         let effective = broca_fetch_plan::session_change::EffectiveState::of(
             &next,
             broca_fetch_plan::session_change::Applying {
-                generation: pending.generation,
+                generation,
                 applied_by: "fold",
             },
         )
         .applied_change();
         Ok(Some(RidingRefresh {
-            run_id: candidate.run_id,
+            run_id,
             applied: broca_session_store::record::RefreshApplied {
                 generation: effective.generation,
                 applied_by: effective.applied_by,
@@ -110,9 +97,65 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 composition_digest: effective.composition_digest,
                 absent_items: effective.absent_items,
                 reason: None,
-                at_step: Some(candidate.step),
+                at_step: Some(step),
             },
         }))
+    }
+}
+
+impl<B: SessionBackend + Send + Sync + 'static> HistoryPreview<'_, B> {
+    pub(super) async fn riding_refresh_history(
+        &self,
+        candidate: &RidingCandidate,
+        phases: &mut HistoryPhases,
+    ) -> Result<bool, String> {
+        let started = Instant::now();
+        let last = self.last_send().await;
+        phases.replay += started.elapsed();
+        let Some(last) = last? else {
+            return Ok(false);
+        };
+        let previous = &last.attempt;
+        if previous.run_id == candidate.run_id && previous.step_id == candidate.step {
+            return Ok(false);
+        }
+        let route_changed = route_changed_before_step(
+            &previous.run_id,
+            &last.model,
+            candidate,
+            self.session
+                .operations
+                .run
+                .as_ref()
+                .is_some_and(|run| run.refrozen_render.is_some()),
+        );
+        // The elapsed lifetime is a run-start rule. Inside a run it cannot prove that the
+        // provider discarded its history cache.
+        if route_changed {
+            return Ok(true);
+        }
+        let digest: String = previous
+            .request_body_sha256
+            .0
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let shape = if let Some(shape) = self.request_shapes.get(&digest) {
+            shape
+        } else {
+            let started = Instant::now();
+            let replay = self.replay_shape_request(previous, &digest).await;
+            phases.replay += started.elapsed();
+            let replay = replay?;
+            let started = Instant::now();
+            let shape = self.rebuild_shape(&replay).await;
+            phases.render += started.elapsed();
+            shape?
+        };
+        let started = Instant::now();
+        let rides = shape.rides(&candidate.shape, 0);
+        phases.render += started.elapsed();
+        Ok(rides)
     }
 }
 

@@ -473,6 +473,7 @@ async fn registry(
             notes_sends: false,
             hold: None,
             attempt_digest: None,
+            draft_shape: None,
         }),
         sent: Arc::clone(sent),
         compactor: compactor.clone(),

@@ -1071,7 +1071,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     }
                     idle_deadline = idle_after(tokio::time::Instant::now());
                 }
-                Event::Request(Some(request)) => self.serve_request(request).await,
+                Event::Request(Some(request)) => {
+                    self.serve_request_with_preview(request, Some(commands), &mut phases.preview)
+                        .await;
+                }
                 Event::Request(None) => {
                     if let Some(active) = self.run.as_mut() {
                         active.writer_gone = true;
@@ -1138,12 +1141,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         .handle_with_preview(command, Some(commands), &mut phases)
                         .await
                     {
-                        self.report_command_hold(hold, commands, &phases);
+                        self.report_event_hold(hold, commands, &phases);
                         return Exit::Idle;
                     }
                 }
             }
-            self.report_command_hold(hold, commands, &phases);
+            self.report_event_hold(hold, commands, &phases);
             // Sends that waited for a sign-in probe's decision are handled once it has made it,
             // oldest first.
             if !self.awaiting_probe.is_empty() && !self.sign_in_probing() {
@@ -1156,7 +1159,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     let closes = self
                         .handle_with_preview(command, Some(commands), &mut phases)
                         .await;
-                    self.report_command_hold(hold, commands, &phases);
+                    self.report_event_hold(hold, commands, &phases);
                     if closes {
                         return Exit::Idle;
                     }
@@ -2156,7 +2159,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         self.sign_in_open_owed = false;
         self.sign_in_open_deadline = None;
         let started = std::time::Instant::now();
-        let before = phases.preview + phases.recovery;
+        let before = phases.preview.total + phases.recovery;
         Box::pin(self.start_run_under_with_preview(
             start,
             drained,
@@ -2168,7 +2171,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         .await;
         phases.setup += started
             .elapsed()
-            .saturating_sub(phases.preview + phases.recovery - before);
+            .saturating_sub(phases.preview.total + phases.recovery - before);
         if self.run.is_none() && self.sign_in_in_flight.is_some() {
             self.finish_sign_in_check(None).await;
             self.arm_account_limit().await;

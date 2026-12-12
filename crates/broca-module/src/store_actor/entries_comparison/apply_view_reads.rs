@@ -227,6 +227,7 @@ fn spawn(
             notes_sends: false,
             hold,
             attempt_digest: None,
+            draft_shape: None,
         },
         compaction: Some(Arc::new(ReadyProvider)),
         hooks: None,

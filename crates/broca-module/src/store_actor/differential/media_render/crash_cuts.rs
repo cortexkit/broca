@@ -205,6 +205,7 @@ async fn module(
             notes_sends: false,
             hold: None,
             attempt_digest: None,
+            draft_shape: None,
         }),
         sent: Arc::clone(sent),
         stop,

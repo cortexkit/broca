@@ -62,6 +62,7 @@ impl<B: SessionBackend + Send + Sync + 'static> super::StoreActor<B> {
         self.history_preview().last_send().await
     }
 
+    #[cfg(test)]
     pub(super) async fn replay_shape_request(
         &self,
         attempt: &broca_session_store::record::Attempt,
@@ -70,13 +71,6 @@ impl<B: SessionBackend + Send + Sync + 'static> super::StoreActor<B> {
         self.history_preview()
             .replay_shape_request(attempt, digest)
             .await
-    }
-
-    pub(super) async fn rebuild_shape(
-        &self,
-        replay: &super::recorded_warm::RequestReplay,
-    ) -> Result<Arc<RequestShape>, String> {
-        self.history_preview().rebuild_shape(replay).await
     }
 }
 

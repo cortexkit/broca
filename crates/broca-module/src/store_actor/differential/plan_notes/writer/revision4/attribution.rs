@@ -239,7 +239,7 @@ async fn elapsed_ttl_does_not_prove_a_ride_inside_the_same_run() {
         true.into();
     assert!(start.declares_mid_run_apply());
     append(&mut session, &records).await;
-    let actor =
+    let mut actor =
         crate::store_actor::StoreActor::new(module.key.clone(), session, executor, Box::new(parts))
             .with_clock(Arc::new(|| 360_001));
     let sent = actor.session.operations.last_cache_send.as_ref().unwrap();
@@ -271,14 +271,18 @@ async fn elapsed_ttl_does_not_prove_a_ride_inside_the_same_run() {
     };
     assert!(
         actor
-            .riding_refresh(candidate("same history"))
+            .riding_refresh(candidate("same history"), None, &mut Default::default())
             .await
             .is_none(),
         "the elapsed lifetime is not a mid-run riding point"
     );
     assert!(
         actor
-            .riding_refresh(candidate("rewritten history"))
+            .riding_refresh(
+                candidate("rewritten history"),
+                None,
+                &mut Default::default()
+            )
             .await
             .is_some(),
         "a separately proven history ride can apply the pending change"
@@ -307,7 +311,7 @@ pub(super) async fn assert_mid_run_fallback_keeps_the_plan_waiting(
         .get_or_insert_with(|| serde_json::json!({"config":{}}))["config"]["mid_run_apply"] =
         true.into();
     append(&mut session, &records).await;
-    let actor =
+    let mut actor =
         crate::store_actor::StoreActor::new(module.key.clone(), session, executor, Box::new(parts));
     let shape = Arc::new(shape);
     actor.request_shapes.remember(
@@ -322,14 +326,17 @@ pub(super) async fn assert_mid_run_fallback_keeps_the_plan_waiting(
     };
     assert!(
         actor
-            .riding_refresh(candidate(model.clone()))
+            .riding_refresh(candidate(model.clone()), None, &mut Default::default())
             .await
             .is_none(),
         "a second send on the same legacy fallback does not lose its cache"
     );
     assert_eq!(actor.last_send().await.unwrap().unwrap().model, model);
     assert!(
-        actor.riding_refresh(candidate(primary)).await.is_some(),
+        actor
+            .riding_refresh(candidate(primary), None, &mut Default::default())
+            .await
+            .is_some(),
         "a genuine route change still applies"
     );
 }

@@ -24,13 +24,13 @@ impl Event {
 }
 
 impl<B: SessionBackend> StoreActor<B> {
-    pub(super) fn report_command_hold(
+    pub(super) fn report_event_hold(
         &self,
         hold: Option<(&'static str, Instant)>,
         commands: &Commands,
         phases: &SendPhases,
     ) {
-        let Some(("Send", started)) = hold else {
+        let Some((kind @ ("Send" | "RunRequest::RidingRefresh"), started)) = hold else {
             self.report_hold(hold, commands);
             return;
         };
@@ -39,17 +39,29 @@ impl<B: SessionBackend> StoreActor<B> {
             return;
         }
         // While the preview task runs, this actor can answer reads but mutations still wait.
-        let occupied = elapsed.saturating_sub(phases.preview_wait);
+        let preview = &phases.preview;
+        let occupied = elapsed.saturating_sub(preview.wait);
         let message = if occupied > SLOW_HOLD {
             "slow store actor hold"
-        } else {
+        } else if kind == "Send" {
             "slow send preparation"
+        } else {
+            "slow mid-run refresh preview"
         };
+        if kind == "RunRequest::RidingRefresh" {
+            tracing::warn!(target: "broca.store_actor", session_address = %self.session.address().0,
+                kind, hold_ms = millis(occupied), elapsed_ms = millis(elapsed),
+                queued_commands = commands.len(), preview_ms = millis(preview.total),
+                preview_wait_ms = millis(preview.wait), snapshot_ms = millis(preview.history.snapshot),
+                replay_ms = millis(preview.history.replay), render_ms = millis(preview.history.render),
+                "{message}");
+            return;
+        }
         tracing::warn!(target: "broca.store_actor", session_address = %self.session.address().0,
-            kind = "Send", hold_ms = millis(occupied), elapsed_ms = millis(elapsed),
-            queued_commands = commands.len(), plan_ms = millis(phases.plan), preview_ms = millis(phases.preview),
-            preview_wait_ms = millis(phases.preview_wait), snapshot_ms = millis(phases.history.snapshot),
-            replay_ms = millis(phases.history.replay), render_ms = millis(phases.history.render),
+            kind, hold_ms = millis(occupied), elapsed_ms = millis(elapsed),
+            queued_commands = commands.len(), plan_ms = millis(phases.plan), preview_ms = millis(preview.total),
+            preview_wait_ms = millis(preview.wait), snapshot_ms = millis(preview.history.snapshot),
+            replay_ms = millis(preview.history.replay), render_ms = millis(preview.history.render),
             hook_ms = millis(phases.hooks), recovery_ms = millis(phases.recovery),
             run_setup_ms = millis(phases.setup), "{message}");
     }

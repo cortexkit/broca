@@ -94,11 +94,15 @@ pub(super) struct Gated {
     /// request, as a transport records the digest of the body it sent, so a warm rebuilding that
     /// request from the records can match it.
     pub(super) attempt_digest: Option<AttemptDigest>,
+    pub(super) draft_shape: Option<DraftShape>,
 }
 
 /// The digest a real transport would record for a step's request (see [`Gated::attempt_digest`]).
 pub(super) type AttemptDigest =
     Arc<dyn Fn(&broca_protocol::request::CallOptions) -> String + Send + Sync>;
+type DraftShape = Arc<
+    dyn Fn(&broca_protocol::CallOptions) -> broca_core::request_shape::DraftedShape + Send + Sync,
+>;
 
 /// What a gated provider keeps of the call waiting at its gate (see [`Gated::hold`]).
 #[derive(Default)]
@@ -114,6 +118,13 @@ pub(super) struct Hold {
 
 #[async_trait]
 impl broca_core::provider::Provider for Gated {
+    async fn draft_request_shape(
+        &self,
+        opts: &Arc<broca_protocol::CallOptions>,
+    ) -> Option<broca_core::request_shape::DraftedShape> {
+        self.draft_shape.as_ref().map(|draft| draft(opts))
+    }
+
     fn refusal_fallback_model(&self) -> Option<broca_protocol::ModelHandle> {
         serde_json::from_value(
             self.render_config
@@ -519,6 +530,7 @@ pub(super) fn executor(
             notes_sends: false,
             hold: None,
             attempt_digest: None,
+            draft_shape: None,
         },
         drain_gate: None,
         planes: Planes::default(),

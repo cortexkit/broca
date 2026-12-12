@@ -293,6 +293,7 @@ async fn side_with_events(
         notes_sends: false,
         hold: None,
         attempt_digest: None,
+        draft_shape: None,
         inner: provider.clone(),
         gate: gate.clone(),
     };

@@ -9,7 +9,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::tests::{bind, deployment, executor, status, triple};
 use super::{
-    send_preview::{HistoryPhases, SendPhases},
+    send_preview::{HistoryPhases, PreviewPhases, SendPhases},
     Commands, LineageCmd, StoreActor,
 };
 use crate::registry::CutLockMode;
@@ -85,17 +85,19 @@ async fn slow_send_timing_names_the_phases_but_does_not_count_preview_wait_as_a_
     let capture = LogCapture::new();
     capture
         .scope_future(async {
-            actor.report_command_hold(
+            actor.report_event_hold(
                 Some(("Send", started)),
                 &commands,
                 &SendPhases {
                     plan: Duration::from_millis(1700),
-                    preview: Duration::from_millis(1650),
-                    preview_wait: Duration::from_millis(1600),
-                    history: HistoryPhases {
-                        snapshot: Duration::from_millis(50),
-                        replay: Duration::from_millis(200),
-                        render: Duration::from_millis(1300),
+                    preview: PreviewPhases {
+                        total: Duration::from_millis(1650),
+                        wait: Duration::from_millis(1600),
+                        history: HistoryPhases {
+                            snapshot: Duration::from_millis(50),
+                            replay: Duration::from_millis(200),
+                            render: Duration::from_millis(1300),
+                        },
                     },
                     hooks: Duration::from_millis(100),
                     recovery: Duration::from_millis(25),
@@ -120,6 +122,53 @@ async fn slow_send_timing_names_the_phases_but_does_not_count_preview_wait_as_a_
         ("hook_ms", "100"),
         ("recovery_ms", "25"),
         ("run_setup_ms", "75"),
+    ] {
+        assert_eq!(phase.fields[field], value, "{field}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_riding_refresh_timing_reports_the_preview_and_its_phases() {
+    let actor = timing_actor("refresh-timing").await;
+    let (_commands, receiver) = mpsc::unbounded_channel();
+    let commands = Commands::from(receiver);
+    let started = tokio::time::Instant::now();
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let capture = LogCapture::new();
+    capture
+        .scope_future(async {
+            actor.report_event_hold(
+                Some(("RunRequest::RidingRefresh", started)),
+                &commands,
+                &SendPhases {
+                    preview: PreviewPhases {
+                        total: Duration::from_millis(1600),
+                        wait: Duration::from_millis(1500),
+                        history: HistoryPhases {
+                            snapshot: Duration::from_millis(300),
+                            replay: Duration::from_millis(800),
+                            render: Duration::from_millis(400),
+                        },
+                    },
+                    ..Default::default()
+                },
+            );
+        })
+        .await;
+    let events = capture.events();
+    assert_eq!(events.len(), 1);
+    let phase = &events[0];
+    assert_eq!(phase.level, tracing::Level::WARN);
+    assert_eq!(phase.message(), "slow mid-run refresh preview");
+    for (field, value) in [
+        ("kind", "RunRequest::RidingRefresh"),
+        ("elapsed_ms", "2000"),
+        ("hold_ms", "500"),
+        ("preview_wait_ms", "1500"),
+        ("preview_ms", "1600"),
+        ("snapshot_ms", "300"),
+        ("replay_ms", "800"),
+        ("render_ms", "400"),
     ] {
         assert_eq!(phase.fields[field], value, "{field}");
     }

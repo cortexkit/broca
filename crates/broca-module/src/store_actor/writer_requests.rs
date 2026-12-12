@@ -1,4 +1,4 @@
-use super::StoreActor;
+use super::{send_preview::PreviewPhases, Commands, StoreActor};
 use broca_session_loop::shared::Request;
 use broca_session_store::backend::SessionBackend;
 
@@ -8,13 +8,26 @@ mod tests;
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// Serves one request from the active run.
     pub(super) async fn serve_request(&mut self, request: Request) {
+        self.serve_request_with_preview(request, None, &mut PreviewPhases::default())
+            .await;
+    }
+
+    pub(super) async fn serve_request_with_preview(
+        &mut self,
+        request: Request,
+        mailbox: Option<&mut Commands>,
+        phases: &mut PreviewPhases,
+    ) {
         match request {
             Request::CachePredecessor { reply } => {
                 let _ = reply.send(self.cache_predecessor().await);
                 return;
             }
             Request::RidingRefresh { candidate, reply } => {
-                let _ = reply.send(Ok(self.riding_refresh(candidate).await));
+                let _ = reply.send(Ok(Box::pin(
+                    self.riding_refresh(candidate, mailbox, phases),
+                )
+                .await));
                 return;
             }
             _ => {}

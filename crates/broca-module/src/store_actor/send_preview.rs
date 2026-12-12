@@ -1,10 +1,12 @@
-//! A send's history comparison reads one durable position without occupying a Tokio worker.
+//! History previews read one durable position without occupying a Tokio worker.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use broca_core::run::NoteRouteApply;
 use broca_diagnostics::{spawn_blocking, JobKind};
 use broca_protocol::Message;
+use broca_session_loop::writer::RidingCandidate;
 use broca_session_store::{backend::SessionBackend, record::Attempt, session::Session};
 use tokio::task::JoinHandle;
 
@@ -13,7 +15,7 @@ use super::{
 };
 
 // A replay can temporarily hold two rendered bodies and a folded view. Bound concurrent
-// replays so a burst of sends does not build every session's history at once.
+// replays so a burst of sends and refreshes does not build every session's history at once.
 static PREVIEW_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
 #[derive(Default)]
@@ -24,34 +26,43 @@ pub(super) struct HistoryPhases {
 }
 
 #[derive(Default)]
-pub(super) struct SendPhases {
+pub(super) struct PreviewPhases {
     pub(super) history: HistoryPhases,
+    pub(super) total: Duration,
+    pub(super) wait: Duration,
+}
+
+#[derive(Default)]
+pub(super) struct SendPhases {
+    pub(super) preview: PreviewPhases,
     pub(super) plan: Duration,
-    pub(super) preview: Duration,
-    pub(super) preview_wait: Duration,
     pub(super) hooks: Duration,
     pub(super) recovery: Duration,
     pub(super) setup: Duration,
 }
 
-enum Work<'a> {
-    Compare(&'a Attempt, &'a [Message]),
+#[derive(Clone)]
+enum Work {
+    Compare(Arc<(Attempt, Vec<Message>)>),
     NoteRoute,
+    RidingRefresh(Arc<RidingCandidate>),
 }
 
 enum Answer {
     Compared(bool),
     NoteRoute(NoteRouteApply),
+    RidingRefresh(Result<bool, String>),
 }
 
-impl Work<'_> {
+impl Work {
     async fn run<B: SessionBackend + Send + Sync + 'static>(
         &self,
         reader: &HistoryPreview<'_, B>,
         phases: &mut HistoryPhases,
     ) -> Answer {
         match self {
-            Self::Compare(attempt, input) => {
+            Self::Compare(comparison) => {
+                let (attempt, input) = &**comparison;
                 Answer::Compared(Box::pin(reader.history_rides(attempt, input, phases)).await)
             }
             Self::NoteRoute => {
@@ -60,6 +71,9 @@ impl Work<'_> {
                 phases.replay += started.elapsed();
                 Answer::NoteRoute(route)
             }
+            Self::RidingRefresh(candidate) => Answer::RidingRefresh(
+                Box::pin(reader.riding_refresh_history(candidate, phases)).await,
+            ),
         }
     }
 }
@@ -72,9 +86,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         mailbox: Option<&mut Commands>,
         phases: &mut SendPhases,
     ) -> bool {
-        match Box::pin(self.send_preview(Work::Compare(attempt, input), mailbox, phases)).await {
+        let work = Work::Compare(Arc::new((attempt.clone(), input.to_vec())));
+        match Box::pin(self.history_preview_work(work, mailbox, &mut phases.preview)).await {
             Answer::Compared(rides) => rides,
-            Answer::NoteRoute(_) => unreachable!("a history comparison returns a ride decision"),
+            _ => unreachable!("a history comparison returns a ride decision"),
         }
     }
 
@@ -83,17 +98,32 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         mailbox: Option<&mut Commands>,
         phases: &mut SendPhases,
     ) -> NoteRouteApply {
-        match Box::pin(self.send_preview(Work::NoteRoute, mailbox, phases)).await {
+        match Box::pin(self.history_preview_work(Work::NoteRoute, mailbox, &mut phases.preview))
+            .await
+        {
             Answer::NoteRoute(route) => route,
-            Answer::Compared(_) => unreachable!("a note preview returns a route"),
+            _ => unreachable!("a note preview returns a route"),
         }
     }
 
-    async fn send_preview(
+    pub(super) async fn preview_riding_refresh(
         &mut self,
-        work: Work<'_>,
+        candidate: RidingCandidate,
+        mailbox: Option<&mut Commands>,
+        phases: &mut PreviewPhases,
+    ) -> Result<bool, String> {
+        let work = Work::RidingRefresh(Arc::new(candidate));
+        match Box::pin(self.history_preview_work(work, mailbox, phases)).await {
+            Answer::RidingRefresh(ride) => ride,
+            _ => unreachable!("a refresh preview returns a ride decision"),
+        }
+    }
+
+    async fn history_preview_work(
+        &mut self,
+        work: Work,
         mut mailbox: Option<&mut Commands>,
-        phases: &mut SendPhases,
+        phases: &mut PreviewPhases,
     ) -> Answer {
         let started = Instant::now();
         while let (Some(readers), Some(ActorSetupStore::Configured { deployment, .. })) =
@@ -108,10 +138,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             let parts = self.parts.clone();
             let media = self.media.for_run();
             let request_shapes = self.request_shapes.clone();
-            let input = match work {
-                Work::Compare(attempt, input) => Some((attempt.clone(), input.to_vec())),
-                Work::NoteRoute => None,
-            };
+            let work = work.clone();
             let runtime = tokio::runtime::Handle::current();
             let task = tokio::spawn(async move {
                 let slot = PREVIEW_SLOTS
@@ -142,10 +169,6 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                                     media,
                                     request_shapes: &request_shapes,
                                 };
-                                let work = match &input {
-                                    Some((attempt, input)) => Work::Compare(attempt, input),
-                                    None => Work::NoteRoute,
-                                };
                                 Some(work.run(&reader, &mut phases).await)
                             }
                             Err(_) => None,
@@ -156,8 +179,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 .await
             });
             let waiting = Instant::now();
-            let result = Box::pin(self.wait_send_preview(task, mailbox.as_deref_mut())).await;
-            phases.preview_wait += waiting.elapsed();
+            let result = Box::pin(self.wait_history_preview(task, mailbox.as_deref_mut())).await;
+            phases.wait += waiting.elapsed();
             let Ok(Ok((answer, measured))) = result else {
                 break;
             };
@@ -169,7 +192,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 continue;
             }
             if let Some(answer) = answer {
-                phases.preview += started.elapsed();
+                phases.total += started.elapsed();
                 return answer;
             }
             break;
@@ -177,11 +200,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         // An in-memory test actor has no independent reader. If an on-disk read failed,
         // the writer can still have the state the original comparison needs.
         let answer = work.run(&self.history_preview(), &mut phases.history).await;
-        phases.preview += started.elapsed();
+        phases.total += started.elapsed();
         answer
     }
 
-    async fn wait_send_preview<T>(
+    async fn wait_history_preview<T>(
         &mut self,
         mut task: JoinHandle<T>,
         mailbox: Option<&mut Commands>,
