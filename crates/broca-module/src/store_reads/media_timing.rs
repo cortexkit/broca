@@ -23,11 +23,16 @@ tokio::task_local! {
     static TIMING: Cell<MediaReadTiming>;
 }
 
-pub async fn with_media_timing<F: Future>(enabled: bool, future: F) -> F::Output {
-    if enabled {
-        TIMING.scope(Cell::default(), future).await
-    } else {
-        future.await
+pub fn with_media_timing<F: Future>(enabled: bool, future: F) -> impl Future<Output = F::Output> {
+    // Both branches can carry a whole management request, even when timing is off.
+    // Box it before building the wrapper so neither branch keeps the request inline.
+    let future = Box::pin(future);
+    async move {
+        if enabled {
+            TIMING.scope(Cell::default(), future).await
+        } else {
+            future.await
+        }
     }
 }
 
@@ -90,4 +95,18 @@ fn record(update: impl FnOnce(&mut MediaReadTiming)) {
 
 fn micros(duration: Duration) -> u64 {
     duration.as_micros().min(u128::from(u64::MAX)) as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::with_media_timing;
+
+    #[test]
+    fn media_timing_wrapper_keeps_request_future_off_stack() {
+        let payload = [0_u8; 16 * 1024];
+        let request = async move { std::hint::black_box(&payload)[0] };
+        let wrapper = with_media_timing(false, request);
+        let bytes = std::mem::size_of_val(&wrapper);
+        assert!(bytes <= 256, "media timing wrapper: {bytes} bytes");
+    }
 }
