@@ -1,8 +1,8 @@
 //! Run stops derived from settled steps and tool turns, not from attempt-local state.
 
 use super::*;
-use broca_core::tool_repetition::{ConsecutiveCalls, RepetitionCheckpoint};
-use broca_protocol::{content::Role, ErrorClass};
+use broca_protocol::tool_repetition::STOP_REPEATS;
+use broca_protocol::ErrorClass;
 
 pub(super) struct CutCalls {
     pub records: Vec<Record>,
@@ -119,116 +119,55 @@ pub(super) async fn resumed_output_limit<W: Writer>(writer: &W) -> Result<bool, 
 /// Parallel siblings do not wait for one another. Check the first call at a batch boundary
 /// against settled results; a streak that crosses the limit inside a parallel batch is caught
 /// at the next boundary instead of speculating about results still in flight.
-pub(super) async fn tool_loop<W: Writer>(
+pub(super) fn tool_loop<W: Writer>(
     writer: &W,
     call: Option<&ToolCall>,
-) -> Result<bool, LoopError> {
-    let Some(candidate) =
-        call.filter(|_| run_state(writer).tool_call_count >= u64::from(ConsecutiveCalls::STOP_AT))
-    else {
-        return Ok(false);
+) -> Result<Option<usize>, LoopError> {
+    let Some(candidate) = call else {
+        return Ok(None);
     };
     let conversation = writer.conversation();
-    let Some(episode) = conversation
+    let run = run_state(writer);
+    if !conversation
         .episodes
         .last()
-        .filter(|episode| episode.run_id == run_state(writer).run_id)
-    else {
-        return Ok(false);
-    };
-    let window = conversation.window_start();
-    let first = episode
-        .first_model_answer
-        .unwrap_or(episode.start)
-        .max(window);
-    let needed = ConsecutiveCalls::STOP_AT as usize - 1;
-    let mut recent = Vec::with_capacity(needed);
-    let mut position = conversation.placed;
-    while position > first && recent.len() < needed {
-        if !conversation
-            .window_entry(position)
-            .is_some_and(|(entry, _)| entry.role() == Role::Tool)
-        {
-            position -= 1;
-            continue;
-        }
-        let assistant = writer.window_message_whole(position - 1).await?;
-        if assistant.role != Role::Assistant {
-            return Ok(false);
-        }
-        let calls: Vec<_> = assistant
-            .content
-            .iter()
-            .filter_map(|block| match block {
-                broca_protocol::ContentBlock::ToolCall(call) => Some(call),
-                _ => None,
-            })
-            .collect();
-        if calls.last().is_none_or(|call| {
-            call.tool_name != candidate.tool_name || call.input != candidate.input
-        }) {
-            return Ok(false);
-        }
-        let tool = writer.window_message_whole(position).await?;
-        let results: Vec<_> = tool
-            .content
-            .iter()
-            .filter_map(|part| match part {
-                broca_protocol::ContentBlock::ToolResult(result) => Some(result),
-                _ => None,
-            })
-            .collect();
-        if calls.len() != results.len() {
-            return Ok(false);
-        }
-        for (call, result) in calls.into_iter().zip(results).rev() {
-            if call.tool_name != candidate.tool_name || call.input != candidate.input {
-                return Ok(false);
-            }
-            recent.push(result.clone());
-            if recent.len() == needed {
-                break;
-            }
-        }
-        position -= 2;
+        .is_some_and(|episode| episode.run_id == run.run_id)
+    {
+        return Ok(None);
     }
-    let mut streak = if recent.len() < needed && episode.start < window {
-        match &conversation.window_repetition {
-            Some(seed) => {
-                let seed: RepetitionCheckpoint =
-                    serde_json::from_value(seed.clone()).map_err(|error| {
-                        LoopError::Parts(format!("stored repetition counters: {error}"))
-                    })?;
-                ConsecutiveCalls::seeded(&seed)
-            }
-            None => ConsecutiveCalls::default(),
-        }
-    } else {
-        ConsecutiveCalls::default()
-    };
-    for result in recent.iter().rev() {
-        streak.observe_result(candidate, result);
-    }
-    Ok(streak.stops(candidate))
+    conversation
+        .tool_loop_period(candidate, run.tool_call_count >= (STOP_REPEATS + 1) as u64)
+        .map_err(|error| LoopError::Parts(format!("stored repetition counters: {error}")))
+}
+
+pub(super) enum RunLimit {
+    Output,
+    ToolLoop(usize),
 }
 
 pub(super) async fn stop<W: Writer, P, T>(
     writer: &mut W,
     seams: &Seams<'_, P, T>,
     run_id: &str,
-    output_limit: bool,
+    limit: RunLimit,
 ) -> Result<Finished, LoopError> {
-    let (code, message) = if output_limit {
-        (
+    let (code, message) = match limit {
+        RunLimit::Output => (
             "output_limit",
-            "Three consecutive model steps reached the output limit.",
-        )
-    } else {
-        ("tool_loop", "The same tool call returned the same result 19 times in a row; the next call was not run.")
+            "Three consecutive model steps reached the output limit.".into(),
+        ),
+        RunLimit::ToolLoop(1) => (
+            "tool_loop",
+            "The same tool call returned the same result 19 times in a row; the next call was not run.".into(),
+        ),
+        RunLimit::ToolLoop(k) => (
+            "tool_loop",
+            format!("The same {k} tool calls returned the same results 19 times in a row, in the same order; the next call was not run."),
+        ),
     };
     let mut error = incomplete_stream();
     error.class = ErrorClass::Permanent;
     error.provider_code = Some(code.into());
-    error.message = message.into();
+    error.message = message;
     end_with_error(writer, seams, run_id, RunFinishReason::Error, &error).await
 }

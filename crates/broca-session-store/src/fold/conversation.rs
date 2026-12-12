@@ -29,6 +29,9 @@ use crate::record::{
     TurnFacts,
 };
 
+mod tool_repetition;
+use tool_repetition::{ToolRepetition, ToolRepetitionState};
+
 /// Why a record can't be folded into the conversation. Each one means the records don't
 /// describe a conversation a provider would accept, so the fold refuses rather than guess.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +47,8 @@ pub enum FoldError {
     InputInsideToolTurn,
     /// An assistant message arrived while another was still waiting for replies.
     AssistantInsideToolTurn,
+    /// The cut's repetition checkpoint did not contain readable stop counters.
+    RepetitionCheckpoint(String),
     /// Entry facts for an ordinal the conversation hasn't placed or reserved.
     FactsWithoutEntry(u64),
     /// A seal would keep more runs past the window than their declared cap.
@@ -271,6 +276,13 @@ state! {
             reset: "a read from storage",
             bound: Bound::OpenWork("one assistant message's tool calls"),
         },
+        /// Settled call digests for the latest run, rebuilt as open records fold on restart.
+        /// A cut's serialized seed lives only in `window_repetition`.
+        tool_repetition: ToolRepetitionState => {
+            owner: "run loop",
+            reset: "a run starts or ends, or a cut",
+            bound: Bound::Capped(broca_protocol::tool_repetition::WINDOW_CAP),
+        },
     }
 }
 
@@ -482,6 +494,7 @@ impl Conversation {
             joined_through: None,
             changes: WindowChanges::default(),
             open_sources: OpenSources::default(),
+            tool_repetition: ToolRepetitionState::default(),
         }
     }
 
@@ -536,6 +549,7 @@ impl Conversation {
             joined_through: self.joined_through,
             changes: WindowChanges::default(),
             open_sources: self.open_sources.clone(),
+            tool_repetition: ToolRepetitionState::default(),
         }
     }
 
@@ -545,6 +559,7 @@ impl Conversation {
         self.messages.clear();
         self.entries.clear();
         self.episodes.clear();
+        self.tool_repetition.0 = None;
         self.changes.everything();
     }
 
@@ -562,6 +577,7 @@ impl Conversation {
         self.messages.clear();
         self.entries.clear();
         self.window_repetition = None;
+        self.tool_repetition.0 = None;
         self.changes.everything();
         let episodes = std::mem::take(&mut self.episodes);
         // The run in force at the cut: the last one starting before it, unless the next run
@@ -676,6 +692,7 @@ impl Conversation {
             .last()
             .is_none_or(|episode| episode.run_id != input.run_id);
         if starts {
+            self.tool_repetition.0 = Some(Box::default());
             self.episodes.push(Episode {
                 run_id: input.run_id.clone(),
                 start: ordinal,
@@ -705,6 +722,33 @@ impl Conversation {
         self.open.as_ref().map(|turn| &*turn.assistant)
     }
 
+    fn repetition_seed(&self) -> Result<ToolRepetition, serde_json::Error> {
+        if let Some(seed) = &self.window_repetition {
+            serde::Deserialize::deserialize(seed)
+        } else {
+            Ok(ToolRepetition::default())
+        }
+    }
+
+    /// The smallest period that would make the next call repeat a settled cycle. No message
+    /// contents are needed, even if the earlier calls and results have left memory.
+    pub fn tool_loop_period(
+        &self,
+        call: &broca_protocol::ToolCall,
+        allow_single: bool,
+    ) -> Result<Option<usize>, serde_json::Error> {
+        Ok(match &self.tool_repetition.0 {
+            Some(history) => history.stop_period(call, allow_single),
+            None => self.repetition_seed()?.stop_period(call, allow_single),
+        })
+    }
+
+    /// Once the run has ended, it cannot dispatch another call. Later requests rebuild guidance
+    /// for that run from its transcript, not from its live stop window.
+    pub(crate) fn drop_tool_repetition(&mut self) {
+        self.tool_repetition.0 = None;
+    }
+
     /// A render-only view before an entry in the window. A held tool turn and everything after
     /// the cut are omitted, so rebuilding the request that produced that turn cannot include
     /// its own answer or results. The original conversation is unchanged.
@@ -721,6 +765,7 @@ impl Conversation {
         before.open = None;
         before.open_entry = None;
         before.episodes.retain(|episode| episode.start < ordinal);
+        before.tool_repetition.0 = None;
         before.changes.everything();
         Some(before)
     }
@@ -842,7 +887,7 @@ impl Conversation {
                 };
                 if turn.replies.len() == turn.calls.len() {
                     let mut turn = self.open.take().expect("checked above");
-                    let results = turn
+                    let results: Vec<_> = turn
                         .calls
                         .iter()
                         .map(|id| {
@@ -854,6 +899,26 @@ impl Conversation {
                             ContentBlock::ToolResult(turn.replies.remove(at))
                         })
                         .collect();
+                    if self.tool_repetition.0.is_none() {
+                        self.tool_repetition.0 =
+                            Some(self.repetition_seed().map(Box::new).map_err(|error| {
+                                FoldError::RepetitionCheckpoint(error.to_string())
+                            })?);
+                    }
+                    let repetition = self.tool_repetition.0.as_mut().expect("initialized above");
+                    let calls = turn
+                        .assistant
+                        .content
+                        .iter()
+                        .filter_map(|block| match block {
+                            ContentBlock::ToolCall(call) => Some(call),
+                            _ => None,
+                        });
+                    for (call, result) in calls.zip(&results) {
+                        if let ContentBlock::ToolResult(result) = result {
+                            repetition.observe(self.placed + 2, call, result);
+                        }
+                    }
                     let entry = self.open_entry.take().unwrap_or_default();
                     // Both messages of the turn come back from the same records: the assistant's
                     // record and its replies, folded again in order.
@@ -878,12 +943,22 @@ impl Conversation {
                 // after the session enrolled in the current compaction contract
                 // (`joined_through`).
                 if append.ride.is_none() && self.joins_delivered_text() {
-                    if let Some(at) = append_to_newest_result(
+                    if let Some((at, block)) = append_to_newest_result(
                         &mut self.messages,
                         &append.tool_call_id,
                         &append.text,
                     )? {
                         let ordinal = self.window_start() + at as u64;
+                        let held = self.messages[at].held().expect("just changed in place");
+                        if let (Some(repetition), ContentBlock::ToolResult(result)) =
+                            (&mut self.tool_repetition.0, &held.content[block])
+                        {
+                            repetition.replace_result(
+                                ordinal,
+                                held.content.len() - block - 1,
+                                result,
+                            );
+                        }
                         self.changes.message(ordinal);
                         match seq {
                             Some(seq) => self.messages[at].add_source(seq),
@@ -1105,7 +1180,7 @@ fn append_to_newest_result(
     messages: &mut [WindowMessage],
     id: &ToolCallId,
     text: &str,
-) -> Result<Option<usize>, FoldError> {
+) -> Result<Option<(usize, usize)>, FoldError> {
     use broca_protocol::content::{ToolOutput, ToolOutputPart};
     let Some(at) = messages.iter().rposition(|m| m.role() == Role::Tool) else {
         return Ok(None);
@@ -1138,5 +1213,5 @@ fn append_to_newest_result(
         }),
         ToolOutput::Json { .. } | ToolOutput::Denied { .. } => unreachable!("checked above"),
     }
-    Ok(Some(at))
+    Ok(Some((at, block)))
 }

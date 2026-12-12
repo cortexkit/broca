@@ -179,6 +179,88 @@ fn the_master_episode_decoder_skips_the_new_checkpoint_boundary() {
 }
 
 #[test]
+fn a_cycle_stop_reads_only_digests_after_a_cut_and_after_releasing_results() {
+    use crate::checkpoint::Checkpoint;
+    use crate::codec::Message as _;
+    use broca_protocol::tool_repetition::{CycleWindow, SettledDigest};
+
+    let pair = || {
+        let mut record = assistant(&["a", "b"]);
+        let Record::Assistant(value) = &mut record else {
+            unreachable!()
+        };
+        let message = std::sync::Arc::make_mut(&mut value.message);
+        let ContentBlock::ToolCall(b) = &mut message.content[1] else {
+            unreachable!()
+        };
+        b.input = serde_json::json!({"b": true}).into();
+        record
+    };
+    let assistant = pair();
+    let Record::Assistant(model) = &assistant else {
+        unreachable!()
+    };
+    let calls: Vec<_> = model
+        .message
+        .content
+        .iter()
+        .map(|block| match block {
+            ContentBlock::ToolCall(call) => call,
+            _ => unreachable!(),
+        })
+        .collect();
+    let reply_a = reply("a", "one");
+    let reply_b = reply("b", "two");
+    let replies = [&reply_a, &reply_b].map(|record| match record {
+        Record::ToolReply(reply) => &reply.result,
+        _ => unreachable!(),
+    });
+    let mut prefix = CycleWindow::default();
+    for _ in 0..17 {
+        for (call, result) in calls.iter().zip(replies) {
+            prefix.push(SettledDigest::new(call, result));
+        }
+    }
+    let mut conversation = fold(&[input("hi", Placement::RunInput)], false).unwrap();
+    for _ in 0..17 {
+        for record in [&assistant, &reply_b, &reply_a] {
+            conversation.apply(record).unwrap();
+        }
+    }
+    let first_kept = conversation.placed + 1;
+    conversation.seal_window(first_kept, None).unwrap();
+    let previous = serde_json::json!({"rules_version": 1, "exact_failures": [], "tool_failures": [], "no_progress": []});
+    let mut current = previous.clone();
+    current["cycle_window"] = serde_json::to_value(prefix).unwrap();
+
+    for (seed, stop) in [(current, Some(2)), (previous, None)] {
+        let mut conversation = conversation.clone();
+        conversation.window_repetition = Some(seed);
+        let checkpoint = Checkpoint {
+            covers_through: 52,
+            next_seq: 53,
+            conversation,
+            operational: Default::default(),
+            transcript_base: None,
+            ledger_base: None,
+            activity_ms: None,
+            media: None,
+        };
+        let mut resumed = Checkpoint::decode(&checkpoint.encode())
+            .unwrap()
+            .conversation;
+        let turns = [&assistant, &reply_b, &reply_a].into_iter().cycle().take(6);
+        for (n, record) in turns.enumerate() {
+            resumed.apply_at(Some(53 + n as u64), record).unwrap();
+        }
+        assert!(resumed.release(first_kept, &[0, 1]));
+        assert!(resumed.release(first_kept + 1, &[0, 1]));
+        assert_eq!(resumed.tool_loop_period(calls[0], true).unwrap(), stop);
+        assert_eq!(resumed.tool_loop_period(calls[1], true).unwrap(), None);
+    }
+}
+
+#[test]
 fn a_tool_turn_enters_once_every_call_is_answered_with_results_in_call_order() {
     let mut conversation = Conversation::new(false);
     for record in [

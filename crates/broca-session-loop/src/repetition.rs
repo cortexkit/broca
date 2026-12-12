@@ -17,6 +17,7 @@ pub(crate) fn after_input(config: &Value) -> bool {
 
 const WARNING_RULES: &str = "repetition_rules";
 const CONSECUTIVE_RULES: u64 = 2;
+const CYCLE_RULES: u64 = 3;
 
 /// Freeze the warning rules at admission. The earlier input-boundary flag predates the
 /// consecutive-call warning and cannot distinguish runs that saw it from runs that did not.
@@ -48,15 +49,14 @@ pub(crate) fn provider_config(config: &Value) -> Cow<'_, Value> {
 }
 
 pub(crate) fn warning_rules(episode: &EpisodeRenderInput) -> WarningRules {
-    if episode
+    match episode
         .frozen_config
         .get(WARNING_RULES)
         .and_then(Value::as_u64)
-        == Some(CONSECUTIVE_RULES)
     {
-        WarningRules::Consecutive
-    } else {
-        WarningRules::Legacy
+        Some(CYCLE_RULES) => WarningRules::Cycles,
+        Some(CONSECUTIVE_RULES) => WarningRules::Consecutive,
+        _ => WarningRules::Legacy,
     }
 }
 

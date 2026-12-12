@@ -67,6 +67,11 @@ exception is a schedule member that can only end a round early (`round_account`,
 the table lists it as skippable, it takes no floor name, and a reader that drops it keeps the
 round going, as builds before it did.
 
+The repetition checkpoint's optional cycle window takes no floor name. A reader that drops it
+loses only the cycle count from before the cut and starts a fresh window. In contrast, the frozen
+render config value `repetition_rules = 3` takes `record-fields/v7`: an older reader cannot
+reproduce the cycle guidance in that run's requests.
+
 The floor names a build raises regardless of which records a session holds are
 `WRITTEN_RECORD_FIELDS_FEATURES` in `broca_records::floor`, a subset of the names it knows.
 This build lists `record-fields/v1` through `record-fields/v4` there. Before appending a

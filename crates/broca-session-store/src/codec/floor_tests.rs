@@ -8,7 +8,8 @@ use crate::record::{self, PartKind, Record};
 use broca_records::floor::{
     KNOWN_FEATURES, RECORD_FIELDS_FEATURE_V1 as V1, RECORD_FIELDS_FEATURE_V2 as V2,
     RECORD_FIELDS_FEATURE_V3 as V3, RECORD_FIELDS_FEATURE_V4 as V4, RECORD_FIELDS_FEATURE_V5 as V5,
-    RECORD_FIELDS_FEATURE_V6 as V6, TOOL_ROUTES_FEATURE, WRITTEN_RECORD_FIELDS_FEATURES,
+    RECORD_FIELDS_FEATURE_V6 as V6, RECORD_FIELDS_FEATURE_V7 as V7, TOOL_ROUTES_FEATURE,
+    WRITTEN_RECORD_FIELDS_FEATURES,
 };
 use std::any::TypeId;
 use std::collections::BTreeSet;
@@ -166,6 +167,10 @@ const RENDER_CONFIG_MEMBERS: &[(&str, &str)] = &[
     ("refusal_fallback_plan", V3),
 ];
 
+// The repetition marker belongs to the runner, not the provider's FrozenRenderConfig. Earlier
+// values of the same member are still safe to read without this floor.
+const RUN_RENDER_CONFIG_VALUES: &[(&str, u64, &str)] = &[("repetition_rules", 3, V7)];
+
 // New values in the JSON stored in RunStart.keep_warm can make a later run refuse admission,
 // even though an older codec can still read the field itself.
 const KEEP_WARM_VALUES: &[(&str, &str)] = &[("tool_waits", V4)];
@@ -221,6 +226,13 @@ fn check_floor(floor: &str) {
 fn mid_run_refresh_floor_is_reader_only() {
     check_floor(V5);
     assert!(!WRITTEN_RECORD_FIELDS_FEATURES.contains(&V5));
+}
+
+#[test]
+fn cycle_warning_floor_is_reader_only() {
+    assert_eq!(V7, "record-fields/v7");
+    check_floor(V7);
+    assert!(!WRITTEN_RECORD_FIELDS_FEATURES.contains(&V7));
 }
 
 #[test]
@@ -320,6 +332,15 @@ fn codec_floor_coverage() {
         assert!(
             members.insert(member),
             "duplicate render config member {member}"
+        );
+        check_floor(floor);
+    }
+
+    let mut values = BTreeSet::new();
+    for &(member, value, floor) in RUN_RENDER_CONFIG_VALUES {
+        assert!(
+            values.insert((member, value)),
+            "duplicate render config value"
         );
         check_floor(floor);
     }

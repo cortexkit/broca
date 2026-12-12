@@ -609,6 +609,7 @@ impl<B: SessionBackend> Session<B> {
                     .map_err(SessionError::Fold)?;
             }
         }
+        super::drop_finished_repetition(&mut conversation, &settled_after);
         media.flush();
         self.backend
             .append_log(&self.addr, &change, &bytes, 0, self.version, true)

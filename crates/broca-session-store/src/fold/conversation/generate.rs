@@ -1,7 +1,10 @@
 //! Generated conversation fold states, for the checkpoint property tests. They live here because
 //! a held tool turn is private to the fold.
 
-use super::{Conversation, Delivered, EntryState, Episode, OpenSources, ToolTurn, WindowChanges};
+use super::{
+    Conversation, Delivered, EntryState, Episode, OpenSources, ToolRepetitionState, ToolTurn,
+    WindowChanges,
+};
 use crate::fuzzing::gen::fields;
 
 /// A fold's own record of its changes, which no checkpoint carries: a new one.
@@ -13,6 +16,12 @@ impl crate::fuzzing::gen::Gen for WindowChanges {
 
 /// Where a held tool turn's records were, which no checkpoint carries: not known.
 impl crate::fuzzing::gen::Gen for OpenSources {
+    fn gen(_: &mut crate::fuzzing::gen::G<'_>) -> Self {
+        Self::default()
+    }
+}
+
+impl crate::fuzzing::gen::Gen for ToolRepetitionState {
     fn gen(_: &mut crate::fuzzing::gen::G<'_>) -> Self {
         Self::default()
     }
@@ -63,4 +72,5 @@ fields!(Conversation {
     joined_through,
     changes,
     open_sources,
+    tool_repetition,
 });

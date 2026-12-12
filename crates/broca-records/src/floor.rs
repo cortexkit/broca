@@ -65,6 +65,10 @@ pub const RECORD_FIELDS_FEATURE_V5: &str = "record-fields/v5";
 /// pause reason or the evidence needed to ask for permission to continue.
 pub const RECORD_FIELDS_FEATURE_V6: &str = "record-fields/v6";
 
+/// State roots that may hold runs frozen at `repetition_rules = 3`. Older builds cannot
+/// reproduce the cycle guidance in those runs' model-facing prompts.
+pub const RECORD_FIELDS_FEATURE_V7: &str = "record-fields/v7";
+
 /// Every feature name this build knows, which `ck-broca --known-features` prints for release
 /// placement to check against the floor.
 pub const KNOWN_FEATURES: &[&str] = &[
@@ -74,6 +78,7 @@ pub const KNOWN_FEATURES: &[&str] = &[
     RECORD_FIELDS_FEATURE_V4,
     RECORD_FIELDS_FEATURE_V5,
     RECORD_FIELDS_FEATURE_V6,
+    RECORD_FIELDS_FEATURE_V7,
     SESSION_STORAGE_FEATURE,
     TOOL_ROUTES_FEATURE,
 ];

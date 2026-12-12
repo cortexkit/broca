@@ -291,6 +291,9 @@ fn fold_log(
             per_run,
         ),
     };
+    // At a seal, the checkpoint can already know the run ended while its transcript still folds
+    // from the records above the cut.
+    drop_finished_repetition(&mut folds.conversation, &folds.operations);
     if let Some(len) = checkpoint_len {
         // A view reads that frame back to serve its open log whole, rather than holding the
         // checkpoint, whose state is already folded into the view.
@@ -324,8 +327,21 @@ pub fn apply(
                 .apply_at(Some(seq), record)
                 .map_err(|e| format!("operations: {e:?}"))?;
             conversation.enrolled(operations.enrolled_through());
+            if matches!(record, Record::RunEnd(_)) {
+                drop_finished_repetition(conversation, operations);
+            }
             Ok(())
         }
+    }
+}
+
+fn drop_finished_repetition(conversation: &mut Conversation, operations: &Operations) {
+    if operations
+        .run
+        .as_ref()
+        .is_some_and(|run| run.finished.is_some())
+    {
+        conversation.drop_tool_repetition();
     }
 }
 

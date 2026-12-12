@@ -876,14 +876,16 @@ where
         (Resolution::Resume, Some(frozen)) => pending_submit(writer, &frozen).map(|s| (frozen, s)),
         _ => None,
     };
-    let output_limit = limits::resumed_output_limit(writer).await?;
-    let tool_loop = resolution == Resolution::Resume
-        && run_state(writer).open_batch.is_none()
-        && limits::tool_loop(writer, planned_calls(writer).first()).await?;
+    let run_limit = if limits::resumed_output_limit(writer).await? {
+        Some(limits::RunLimit::Output)
+    } else if resolution == Resolution::Resume && run_state(writer).open_batch.is_none() {
+        limits::tool_loop(writer, planned_calls(writer).first())?.map(limits::RunLimit::ToolLoop)
+    } else {
+        None
+    };
     let mut resumed = resumed_record(writer, &resolution);
     // A resume that ends the run instead of redoing anything records nothing to redo.
-    if output_limit
-        || tool_loop
+    if run_limit.is_some()
         || submit.is_some()
         || drift.is_some()
         || cancelling_held
@@ -948,8 +950,8 @@ where
     if cancelling_held {
         return close_held_cancelled(writer, seams, &admission).await;
     }
-    if output_limit || tool_loop {
-        return limits::stop(writer, seams, &admission.run_id, output_limit).await;
+    if let Some(limit) = run_limit {
+        return limits::stop(writer, seams, &admission.run_id, limit).await;
     }
     if let Some((frozen, pending)) = submit {
         return submitted(writer, seams, &admission.run_id, &frozen, &pending).await;
@@ -3198,8 +3200,19 @@ where
             )
             .await?;
         *live_display = false;
-        if output_limit || (!started && limits::tool_loop(writer, uncut.first()).await?) {
-            return limits::stop(writer, seams, &admission.run_id, output_limit).await;
+        if output_limit {
+            return limits::stop(writer, seams, &admission.run_id, limits::RunLimit::Output).await;
+        }
+        if !started {
+            if let Some(period) = limits::tool_loop(writer, uncut.first())? {
+                return limits::stop(
+                    writer,
+                    seams,
+                    &admission.run_id,
+                    limits::RunLimit::ToolLoop(period),
+                )
+                .await;
+            }
         }
         if let Some(ctx) = compaction {
             crate::compaction::notice_for_route(

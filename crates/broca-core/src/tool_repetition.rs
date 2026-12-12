@@ -11,6 +11,9 @@
 //!
 //! The loop checks settled results before deciding whether another batch may run.
 
+use broca_protocol::tool_repetition::{
+    arguments_digest, result_digest, CycleWindow, SettledDigest,
+};
 use broca_protocol::{canonical_json_bytes, ContentBlock, Message, Role, ToolCall, ToolOutput};
 use sha2::{Digest, Sha256};
 use std::{borrow::Cow, collections::HashMap};
@@ -113,6 +116,9 @@ pub enum RepetitionVerdict {
     IdenticalCalls {
         tool_name: String,
     },
+    Cycle {
+        period: usize,
+    },
 }
 
 impl RepetitionVerdict {
@@ -139,6 +145,12 @@ impl RepetitionVerdict {
                 "You called `{tool_name}` with the same arguments 3 times in a row. Repeating it is \
                  unlikely to help. Change your approach: use different arguments or another tool, \
                  or answer with what you have."
+            )),
+            Self::Cycle { period } => Some(format!(
+                "You made the same {period} tool calls with the same arguments in the same order 3 \
+                 times in a row, and got the same results. Repeating them is unlikely to help. \
+                 Change your approach: use different arguments or another tool, or answer with \
+                 what you have."
             )),
         }
     }
@@ -178,6 +190,7 @@ pub struct RepetitionObserver {
     /// Signature -> (digest of the last result, how many times that digest has repeated).
     no_progress: HashMap<CallSignature, (u64, u32)>,
     consecutive: ConsecutiveCalls,
+    cycle_window: CycleWindow,
 }
 
 /// Content-free identity of the last settled call and its result. The call ID is a transport
@@ -206,12 +219,16 @@ impl ConsecutiveCalls {
         self.0.as_ref().is_some_and(|last| {
             last.identical_results >= Self::STOP_AT - 1
                 && last.name == call.tool_name
-                && last.input == <[u8; 32]>::from(Sha256::digest(call.input.text().as_bytes()))
+                && last.input == arguments_digest(call)
         })
     }
 
     fn observe(&mut self, call: &ToolCall, result: [u8; 32]) -> u32 {
-        let input = Sha256::digest(call.input.text().as_bytes()).into();
+        let input = arguments_digest(call);
+        self.observe_digests(call, input, result)
+    }
+
+    fn observe_digests(&mut self, call: &ToolCall, input: [u8; 32], result: [u8; 32]) -> u32 {
         if let Some(last) = self
             .0
             .as_mut()
@@ -238,22 +255,7 @@ impl ConsecutiveCalls {
     }
 
     pub fn observe_result(&mut self, call: &ToolCall, result: &broca_protocol::ToolResult) -> u32 {
-        struct DigestWriter(Sha256);
-        impl std::io::Write for DigestWriter {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.update(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let mut digest = DigestWriter(Sha256::new());
-        digest.0.update([u8::from(result.is_error)]);
-        // Include the output kind and structured data, not only the text shown to the model,
-        // so a changed result never counts as byte-identical.
-        serde_json::to_writer(&mut digest, &result.output).expect("tool output serializes");
-        self.observe(call, digest.0.finalize().into())
+        self.observe(call, result_digest(result))
     }
 }
 
@@ -283,7 +285,11 @@ impl RepetitionObserver {
         result: &broca_protocol::ToolResult,
         rules: WarningRules,
     ) -> RepetitionVerdict {
-        let count = self.consecutive.observe_result(call, result);
+        let input = arguments_digest(call);
+        let output = result_digest(result);
+        let count = self.consecutive.observe_digests(call, input, output);
+        self.cycle_window
+            .push(SettledDigest::from_digests(&call.tool_name, input, output));
         self.with_consecutive_warning(
             call,
             result_bytes(&result.output).as_ref(),
@@ -302,11 +308,16 @@ impl RepetitionObserver {
         rules: WarningRules,
     ) -> RepetitionVerdict {
         let previous_rules = self.observe_outcome(call, result_bytes, failed);
-        if rules == WarningRules::Consecutive && count >= 3 {
+        if rules != WarningRules::Legacy && count >= 3 {
             RepetitionVerdict::IdenticalCalls {
                 tool_name: call.tool_name.clone(),
             }
         } else {
+            if rules == WarningRules::Cycles {
+                if let Some(period) = self.cycle_window.warning_period() {
+                    return RepetitionVerdict::Cycle { period };
+                }
+            }
             previous_rules
         }
     }
@@ -395,6 +406,7 @@ pub enum WarningRules {
     Legacy,
     #[default]
     Consecutive,
+    Cycles,
 }
 
 /// The episode fold shared by whole-prompt restoration and streamed store reads.
@@ -416,6 +428,8 @@ pub struct RepetitionCheckpoint {
     no_progress: Vec<(CallSignature, (u64, u32))>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     consecutive: Option<SettledCall>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cycle_window: Option<Box<CycleWindow>>,
 }
 
 pub const REPETITION_RULES_VERSION: u32 = 1;
@@ -449,6 +463,11 @@ impl RepetitionFold {
                 tool_failures: checkpoint.tool_failures.iter().cloned().collect(),
                 no_progress: checkpoint.no_progress.iter().cloned().collect(),
                 consecutive: ConsecutiveCalls::seeded(checkpoint),
+                cycle_window: checkpoint
+                    .cycle_window
+                    .as_deref()
+                    .cloned()
+                    .unwrap_or_default(),
             },
             pending_calls: None,
             rules: WarningRules::default(),
@@ -499,6 +518,8 @@ impl RepetitionFold {
                 .0
                 .clone()
                 .filter(|last| last.identical_calls >= 2),
+            cycle_window: (!self.observer.cycle_window.is_empty())
+                .then(|| Box::new(self.observer.cycle_window.clone())),
         })
     }
 
@@ -896,6 +917,54 @@ mod prompt_fold_tests {
             fold.push(message);
         }
         fold.into_observer()
+    }
+
+    #[test]
+    fn a_cycle_note_continues_from_a_checkpoint_and_rollback_starts_clean() {
+        // The pre-cycle shape of the checkpoint is also the shape written after a rollback.
+        #[derive(serde::Serialize, serde::Deserialize)]
+        struct PreviousCheckpoint {
+            rules_version: u32,
+            exact_failures: Vec<(CallSignature, u32)>,
+            tool_failures: Vec<(String, u32)>,
+            no_progress: Vec<(CallSignature, (u64, u32))>,
+            consecutive: Option<SettledCall>,
+        }
+        let pair = |n: usize| {
+            let id = format!("c{n}");
+            [
+                turn(
+                    Role::Assistant,
+                    vec![call(&id, "lookup", json!({"private": n % 5}))],
+                ),
+                turn(Role::Tool, vec![result(&id, "private output", false)]),
+            ]
+        };
+        let mut prefix = RepetitionFold::default().with_rules(WarningRules::Cycles);
+        for n in 0..14 {
+            for message in pair(n) {
+                prefix.push(&message);
+            }
+        }
+        let bytes = serde_json::to_string(&prefix.checkpoint().unwrap()).unwrap();
+        assert!(!bytes.contains("private"));
+        let checkpoint = serde_json::from_str(&bytes).unwrap();
+        let previous: PreviousCheckpoint = serde_json::from_str(&bytes).unwrap();
+        let rollback = serde_json::to_value(previous).unwrap();
+        assert!(!rollback.as_object().unwrap().contains_key("cycle_window"));
+        let rollback = serde_json::from_value(rollback).unwrap();
+
+        let [assistant, tool] = pair(14);
+        for (seed, verdict) in [
+            (checkpoint, RepetitionVerdict::Cycle { period: 5 }),
+            (rollback, RepetitionVerdict::Quiet),
+        ] {
+            let mut resumed = RepetitionFold::seeded(&seed)
+                .unwrap()
+                .with_rules(WarningRules::Cycles);
+            resumed.push(&assistant);
+            assert_eq!(resumed.push(&tool), vec![(0, verdict)]);
+        }
     }
 
     fn call(id: &str, name: &str, input: serde_json::Value) -> ContentBlock {

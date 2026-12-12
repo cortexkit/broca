@@ -2481,7 +2481,9 @@ impl Scenario {
         .expect("the shared rules admit the run");
         // Keep the recorded replay fixtures on their original warning rules. Tests of current
         // admission opt in to its frozen marker.
-        if run_limits::CURRENT_REPETITION_RULES
+        if run_limits::CYCLE_REPETITION_RULES.try_with(|()| ()).is_ok() {
+            Arc::make_mut(&mut admission.render_config)["repetition_rules"] = json!(3);
+        } else if run_limits::CURRENT_REPETITION_RULES
             .try_with(|()| ())
             .is_err()
         {

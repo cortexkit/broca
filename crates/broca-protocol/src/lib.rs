@@ -64,6 +64,7 @@ pub mod tags;
 pub mod text;
 pub mod tool_addition;
 pub mod tool_name_alias;
+pub mod tool_repetition;
 pub mod usage;
 pub mod wire_node;
 

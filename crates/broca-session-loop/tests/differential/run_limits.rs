@@ -2,6 +2,7 @@ use super::*;
 
 tokio::task_local! {
     pub(super) static CURRENT_REPETITION_RULES: ();
+    pub(super) static CYCLE_REPETITION_RULES: ();
 }
 
 fn tool_step(n: usize, name: &str, reason: FinishReason) -> Vec<NormalizedEvent> {
@@ -245,4 +246,185 @@ async fn resume_mid_loop_preserves_requests_and_stops_at_the_same_call() {
         serde_json::to_vec(&resumed.requests).unwrap(),
         serde_json::to_vec(&source.outcome.requests[10..]).unwrap()
     );
+}
+
+fn cycle(name: &str, period: usize, batches: &[usize]) -> Scenario {
+    let mut next = 0;
+    let mut steps = Vec::new();
+    for (batch, size) in batches.iter().enumerate() {
+        let calls = (0..*size)
+            .map(|_| {
+                let n = next;
+                next += 1;
+                call(&format!("c{}", n + 1), name, json!({"slot": n % period}))
+            })
+            .collect();
+        steps.push(answer(&format!("a{batch}"), calls, FinishReason::ToolCalls));
+    }
+    steps.push(text_step("last", "done"));
+    scenario(name, steps)
+}
+
+const FIVE_CALL_NOTE: &str = "\n\nTool repetition guidance: You made the same 5 tool calls with the same arguments in the same order 3 times in a row, and got the same results. Repeating them is unlikely to help. Change your approach: use different arguments or another tool, or answer with what you have.";
+
+fn tool_output(request: &CallOptions, id: &str) -> ToolOutput {
+    request
+        .prompt
+        .iter()
+        .find_map(|message| {
+            message.content.iter().find_map(|block| match block {
+                ContentBlock::ToolResult(result) if result.tool_call_id.0 == id => {
+                    Some(result.output.clone())
+                }
+                _ => None,
+            })
+        })
+        .unwrap()
+}
+
+fn assert_cycle_stop(outcome: &Outcome, period: usize, blocked: usize) {
+    assert_error(outcome, "tool_loop");
+    assert_eq!(
+        named(outcome, "RunEnd")[0]["error"]["message"],
+        format!("The same {period} tool calls returned the same results 19 times in a row, in the same order; the next call was not run.")
+    );
+    assert_eq!(
+        call_outcomes(outcome).last().unwrap(),
+        &format!("c{blocked}:Interrupted:")
+    );
+}
+
+#[tokio::test]
+async fn a_five_call_cycle_warns_at_fifteen_and_stops_before_ninety_six() {
+    let scenario = cycle("json", 5, &[1; 96]);
+    let outcome = CYCLE_REPETITION_RULES.scope((), new_loop(&scenario)).await;
+    let raw = ToolOutput::Json {
+        value: json!({"rows": 2}).into(),
+    };
+    assert_eq!(tool_output(&outcome.requests[14], "c14"), raw);
+    for n in [15, 16, 95] {
+        assert_eq!(
+            tool_output(&outcome.requests[n], &format!("c{n}")),
+            ToolOutput::Text {
+                text: format!("{{\"rows\":2}}{FIVE_CALL_NOTE}").into()
+            }
+        );
+    }
+    assert!(!serde_json::to_string(&outcome.records)
+        .unwrap()
+        .contains("Tool repetition guidance"));
+    assert_cycle_stop(&outcome, 5, 96);
+    assert_eq!(outcome.requests.len(), 96);
+    assert_eq!(named(&outcome, "ToolIntent").len(), 95);
+}
+
+#[tokio::test]
+async fn a_cycle_on_rules_two_keeps_the_original_model_facing_results() {
+    let scenario = cycle("json", 5, &[1; 96]);
+    let outcome = CURRENT_REPETITION_RULES
+        .scope((), new_loop(&scenario))
+        .await;
+    assert_cycle_stop(&outcome, 5, 96);
+    assert_eq!(
+        tool_output(&outcome.requests[95], "c15"),
+        ToolOutput::Json {
+            value: json!({"rows": 2}).into()
+        }
+    );
+    assert!(!serde_json::to_string(&outcome.requests)
+        .unwrap()
+        .contains("Tool repetition guidance"));
+}
+
+#[tokio::test]
+async fn a_cycle_counts_parallel_siblings_in_call_order_at_batch_boundaries() {
+    let mut batches = vec![4; 24];
+    batches.push(1);
+    let scenario = cycle("json", 5, &batches);
+    let outcome = CYCLE_REPETITION_RULES.scope((), new_loop(&scenario)).await;
+    assert_cycle_stop(&outcome, 5, 97);
+    assert_eq!(named(&outcome, "ToolIntent").len(), 96);
+    assert_eq!(outcome.requests.len(), 25);
+    assert!(matches!(
+        tool_output(&outcome.requests[4], "c14"),
+        ToolOutput::Json { .. }
+    ));
+    assert_eq!(
+        tool_output(&outcome.requests[4], "c15"),
+        ToolOutput::Text {
+            text: format!("{{\"rows\":2}}{FIVE_CALL_NOTE}").into()
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_cycle_with_changing_results_never_stops_or_gets_cycle_guidance() {
+    let scenario = cycle("loop_test_poll", 5, &[1; 100]);
+    let outcome = CYCLE_REPETITION_RULES.scope((), new_loop(&scenario)).await;
+    assert_eq!(run_end_reason(&outcome), "completed");
+    assert_eq!(named(&outcome, "ToolIntent").len(), 100);
+    assert!(!serde_json::to_string(&outcome.requests)
+        .unwrap()
+        .contains("Tool repetition guidance"));
+}
+
+#[tokio::test]
+async fn a_break_restarts_the_cycle_note_and_stop_counts() {
+    let mut scenario = cycle("json", 5, &[1; 146]);
+    scenario.steps[49] = answer(
+        "break",
+        vec![call("c50", "json", json!({"slot": "break"}))],
+        FinishReason::ToolCalls,
+    );
+    let outcome = CYCLE_REPETITION_RULES.scope((), new_loop(&scenario)).await;
+    assert_cycle_stop(&outcome, 5, 146);
+    assert_eq!(named(&outcome, "ToolIntent").len(), 145);
+    for n in [50, 64] {
+        assert!(matches!(
+            tool_output(&outcome.requests[n], &format!("c{n}")),
+            ToolOutput::Json { .. }
+        ));
+    }
+    assert_eq!(
+        tool_output(&outcome.requests[65], "c65"),
+        ToolOutput::Text {
+            text: format!("{{\"rows\":2}}{FIVE_CALL_NOTE}").into()
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_cycle_stops_after_reopening_the_run_or_its_pending_stop_step() {
+    let scenario = cycle("json", 5, &[1; 96]);
+    let source = CYCLE_REPETITION_RULES
+        .scope((), new_source(&scenario, None, scenario.steps.clone()))
+        .await;
+    let mid = source
+        .records
+        .iter()
+        .position(
+            |record| matches!(record, Record::BatchEnd(end) if end.batch_id.ends_with("-b42")),
+        )
+        .unwrap()
+        + 1;
+    let boundary = source
+        .records
+        .iter()
+        .position(|record| matches!(record, Record::StepEnd(end) if end.step_id == 96))
+        .unwrap()
+        + 1;
+    for (kept, steps, dispatched) in [(mid, 42, 53), (boundary, 96, 0)] {
+        let resumed = new_from(
+            &scenario,
+            Some(source.cut(kept)),
+            scenario.steps[steps..].to_vec(),
+        )
+        .await;
+        assert_cycle_stop(&resumed, 5, 96);
+        assert_eq!(named(&resumed, "ToolIntent").len(), dispatched);
+        assert_eq!(
+            serde_json::to_vec(&resumed.requests).unwrap(),
+            serde_json::to_vec(&source.outcome.requests[steps..]).unwrap()
+        );
+    }
 }
