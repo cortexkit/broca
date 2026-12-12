@@ -485,51 +485,73 @@ async fn clock_calls_run_in_the_order_the_model_made_them() {
     assert_eq!(reply_at("c4"), persistent::sleep_range_error());
 }
 
-/// The runner's shutdown never ends a sleep: the sleep gets no answer, the run pauses for the
-/// restart, and its resume sleeps only what was left and answers `Sleep completed.`.
-#[tokio::test]
-async fn a_shutdown_leaves_the_sleep_to_the_resumed_run() {
+/// A clock the test sets: milliseconds since the Unix epoch.
+#[derive(Clone)]
+struct TestClock(Arc<std::sync::atomic::AtomicU64>);
+
+impl TestClock {
+    fn at(ms: u64) -> Self {
+        Self(Arc::new(std::sync::atomic::AtomicU64::new(ms)))
+    }
+
+    fn set(&self, ms: u64) {
+        self.0.store(ms, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn now(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// When the shutdown cases start: a fixed instant, so every time they record is known.
+const T0: u64 = 1_797_000_000_000;
+
+/// What a run whose model asks for `calls` records, when the runner's shutdown comes 100 ms
+/// (real time) into it with the clock at `stop_at`: the records before the restart, and after
+/// the resumed run, which starts with the clock at `resume_at` and moves to `wake_at` 50 ms
+/// later.
+async fn shutdown_case(
+    calls: Vec<ContentBlock>,
+    stop_at: u64,
+    (resume_at, wake_at): (u64, u64),
+) -> (Vec<(u64, Record)>, Vec<(u64, Record)>) {
     let mut frozen = broca_provider::families::openai_responses_chatgpt_frozen_config("m");
     assert!(persistent::freeze(
         &mut frozen,
-        persistent::PersistentReasoning::Chatgpt(chatgpt_mode(now_ms()))
+        persistent::PersistentReasoning::Chatgpt(chatgpt_mode(T0))
     ));
+    let clock = TestClock::at(T0);
+    let now = {
+        let clock = clock.clone();
+        move || clock.now()
+    };
     let stop = tokio_util::sync::CancellationToken::new();
-    let tripped = stop.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        tripped.cancel();
+    tokio::spawn({
+        let (stop, clock) = (stop.clone(), clock.clone());
+        async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            clock.set(stop_at);
+            stop.cancel();
+        }
     });
     let mut ran = run_inner(
         frozen,
-        vec![finished(
-            vec![clock_call(
-                "s1",
-                persistent::SLEEP_TOOL,
-                serde_json::json!({"duration_ms": 600}),
-            )],
-            FinishReason::ToolCalls,
-        )],
+        vec![finished(calls, FinishReason::ToolCalls)],
         Vec::new(),
-        &now_ms,
+        &now,
         stop,
     )
     .await;
-    let replied = |records: &[(u64, Record)]| {
-        records.iter().find_map(|(_, record)| match record {
-            Record::ToolReply(reply) if reply.result.tool_call_id.0 == "s1" => {
-                Some(reply.result.output.model_text())
-            }
-            _ => None,
-        })
-    };
-    let records = ran.session.open_log_records().await.unwrap();
-    assert_eq!(replied(&records), None, "the shutdown answered the sleep");
-    assert!(records.iter().any(|(_, record)| matches!(
-        record,
-        Record::Pause(pause) if pause.reason == broca_protocol::PauseReason::Restart
-    )));
-    // The resumed run sleeps the rest, then the model finishes.
+    let before = ran.session.open_log_records().await.unwrap();
+    // The resumed run finishes what is left, then the model answers.
+    clock.set(resume_at);
+    tokio::spawn({
+        let clock = clock.clone();
+        async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            clock.set(wake_at);
+        }
+    });
     let provider = Scripted {
         steps: Mutex::new(
             vec![finished(
@@ -558,7 +580,7 @@ async fn a_shutdown_leaves_the_sleep_to_the_resumed_run() {
         held: None,
         approval: &broca_core::capability::AllowAll,
         hook_plane: None,
-        now_ms: &now_ms,
+        now_ms: &now,
         session_address: None,
         compaction_plane: None,
         compaction_session: None,
@@ -578,13 +600,186 @@ async fn a_shutdown_leaves_the_sleep_to_the_resumed_run() {
         .await
         .unwrap();
     assert_eq!(resumed.reason, RunFinishReason::Completed);
+    (before, ran.session.open_log_records().await.unwrap())
+}
+
+/// Each terminal answer recorded for `id`, in order: its outcome and the result's text.
+fn answers(records: &[(u64, Record)], id: &str) -> Vec<String> {
+    records
+        .iter()
+        .filter_map(|(_, record)| match record {
+            Record::ToolReply(reply) if reply.result.tool_call_id.0 == id => {
+                Some(reply.result.output.model_text())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The start and wake time the intent of the sleep `id` recorded.
+fn sleep_times(records: &[(u64, Record)], id: &str) -> Vec<(u64, u64)> {
+    records
+        .iter()
+        .filter_map(|(_, record)| match record {
+            Record::ToolIntent(intent) if intent.tool_call_id.0 == id => {
+                Some((intent.dispatched_at_ms?, intent.wake_at_ms?))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn paused_for_restart(records: &[(u64, Record)]) -> bool {
+    records.iter().any(|(_, record)| {
+        matches!(record, Record::Pause(pause) if pause.reason == broca_protocol::PauseReason::Restart)
+    })
+}
+
+fn sleep_call(id: &str, ms: u64) -> ContentBlock {
+    clock_call(
+        id,
+        persistent::SLEEP_TOOL,
+        serde_json::json!({"duration_ms": ms}),
+    )
+}
+
+/// The runner's shutdown never ends a sleep: the sleep and the clock call after it get no answer,
+/// the run pauses for the restart, and the resumed run keeps the sleep's original deadline and
+/// answers each call once.
+#[tokio::test]
+async fn a_shutdown_leaves_the_sleep_to_the_resumed_run() {
+    let calls = vec![
+        sleep_call("s1", 10_000),
+        clock_call("c2", persistent::CURR_TIME_TOOL, serde_json::json!({})),
+    ];
+    let (before, after) = shutdown_case(calls, T0 + 2_000, (T0 + 4_000, T0 + 10_000)).await;
+    assert_eq!(sleep_times(&before, "s1"), [(T0, T0 + 10_000)]);
+    assert!(
+        answers(&before, "s1").is_empty(),
+        "the shutdown answered the sleep"
+    );
+    assert!(answers(&before, "c2").is_empty());
+    assert!(paused_for_restart(&before));
+    // The resume slept to the original deadline, not a fresh one, and answered each call once.
+    assert_eq!(sleep_times(&after, "s1"), [(T0, T0 + 10_000)]);
+    assert_eq!(
+        answers(&after, "s1"),
+        ["Wall time: 10.0000 seconds\nSleep completed."]
+    );
+    assert_eq!(
+        answers(&after, "c2"),
+        [persistent::current_time_sentence(T0 + 10_000)]
+    );
+}
+
+/// A shutdown that comes exactly at the wake time finds the sleep over: it is answered, and the
+/// run pauses for the restart at its next boundary.
+#[tokio::test]
+async fn a_shutdown_at_the_wake_time_answers_the_sleep() {
+    let (before, after) = shutdown_case(
+        vec![sleep_call("s1", 10_000)],
+        T0 + 10_000,
+        (T0 + 10_000, T0 + 10_000),
+    )
+    .await;
+    assert_eq!(
+        answers(&before, "s1"),
+        ["Wall time: 10.0000 seconds\nSleep completed."]
+    );
+    assert!(paused_for_restart(&before));
+    assert_eq!(answers(&after, "s1").len(), 1, "answered once");
+}
+
+/// A repeat of a sleeping call's id is not answered before the restart: its error would be read
+/// back as the sleep's. After the resume each copy has its own answer.
+#[tokio::test]
+async fn a_repeated_sleep_id_is_answered_after_the_sleep() {
+    let calls = vec![sleep_call("x", 10_000), sleep_call("x", 10_000)];
+    let (before, after) = shutdown_case(calls, T0 + 2_000, (T0 + 4_000, T0 + 10_000)).await;
+    assert!(
+        answers(&before, "x").is_empty(),
+        "{:?}",
+        answers(&before, "x")
+    );
+    let answered = answers(&after, "x");
+    assert_eq!(answered.len(), 2, "{answered:?}");
+    assert_eq!(answered[0], "Wall time: 10.0000 seconds\nSleep completed.");
+    assert!(
+        answered[1].contains("duplicate tool_call_id"),
+        "{answered:?}"
+    );
+}
+
+/// Sleeps in one reply follow each other: each starts when the call before it ends, and sleeps
+/// for its full length.
+#[tokio::test]
+async fn sequential_sleeps_each_sleep_their_full_length() {
+    let mut frozen = broca_provider::families::openai_responses_chatgpt_frozen_config("m");
+    assert!(persistent::freeze(
+        &mut frozen,
+        persistent::PersistentReasoning::Chatgpt(chatgpt_mode(T0))
+    ));
+    let clock = TestClock::at(T0);
+    // Simulated time runs a thousand times faster than real time.
+    let ticker = tokio::spawn({
+        let clock = clock.clone();
+        async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                clock.set(clock.now() + 5_000);
+            }
+        }
+    });
+    let now = {
+        let clock = clock.clone();
+        move || clock.now()
+    };
+    let ran = run_inner(
+        frozen,
+        vec![
+            finished(
+                vec![
+                    sleep_call("s1", 10_000),
+                    clock_call("c2", persistent::CURR_TIME_TOOL, serde_json::json!({})),
+                    sleep_call("s3", 10_000),
+                ],
+                FinishReason::ToolCalls,
+            ),
+            finished(
+                vec![ContentBlock::Text {
+                    text: "done".into(),
+                }],
+                FinishReason::Stop,
+            ),
+        ],
+        Vec::new(),
+        &now,
+        Default::default(),
+    )
+    .await;
+    ticker.abort();
+    assert_eq!(ran.reason, RunFinishReason::Completed);
     let records = ran.session.open_log_records().await.unwrap();
-    let slept = replied(&records).expect("the resumed run answered the sleep");
-    assert!(slept.ends_with("Sleep completed."), "{slept}");
-    let seconds: f64 = slept["Wall time: ".len()..slept.find(" seconds").unwrap()]
-        .parse()
-        .unwrap();
-    assert!(seconds >= 0.6, "slept {seconds}s in all");
+    let [(s1_start, s1_wake)] = sleep_times(&records, "s1")[..] else {
+        panic!("one intent for s1")
+    };
+    let [(s3_start, s3_wake)] = sleep_times(&records, "s3")[..] else {
+        panic!("one intent for s3")
+    };
+    assert_eq!(s1_wake - s1_start, 10_000);
+    assert_eq!(s3_wake - s3_start, 10_000);
+    assert!(
+        s3_start >= s1_wake,
+        "s3 started at {s3_start}, before s1 woke at {s1_wake}"
+    );
+    let reply_order: Vec<String> = records
+        .iter()
+        .filter_map(|(_, record)| match record {
+            Record::ToolReply(reply) => Some(reply.result.tool_call_id.0.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reply_order, ["s1", "c2", "s3"]);
 }
 
 fn queued_send(delivery: Option<&str>) -> Record {

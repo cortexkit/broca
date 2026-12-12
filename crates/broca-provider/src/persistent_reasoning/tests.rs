@@ -680,6 +680,7 @@ async fn an_unreadable_endpoint_falls_back_to_the_last_answer_kept() {
         ("429 Too Many Requests", "retry-after: 7\r\n", "{}"),
         ("401 Unauthorized", "", "{}"),
         ("403 Forbidden", "", "{}"),
+        ("503 Service Unavailable", "", "{}"),
     ])
     .await;
     let stale = std::time::Instant::now()
@@ -702,6 +703,11 @@ async fn an_unreadable_endpoint_falls_back_to_the_last_answer_kept() {
         assert!(failure.auth_rejected, "{status}: {}", failure.message);
         assert!(failure.message.contains(status), "{}", failure.message);
     }
+    // The rejection dropped the kept answer: a later failure finds nothing to stand in.
+    let failure = read_chatgpt_models(&client, &url, &[], "cred", &cache)
+        .await
+        .unwrap_err();
+    assert!(failure.message.contains("503"), "{}", failure.message);
 }
 
 /// A run holding no credential never asks the endpoint.

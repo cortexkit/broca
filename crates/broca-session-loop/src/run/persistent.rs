@@ -330,18 +330,10 @@ pub(crate) fn serves_clock(admission: &Admission) -> bool {
 pub(super) fn sleep_intent(
     (run_id, batch_id): (&str, &str),
     call: &ToolCall,
-    plan: &super::call_plan::CallPlan,
+    (started_ms, wake_ms): (u64, u64),
     args_digest: &broca_session_store::codec::Digest,
     call_key: String,
 ) -> Record {
-    let super::call_plan::CallPlan::Sleep {
-        started_ms,
-        wake_ms,
-        ..
-    } = plan
-    else {
-        unreachable!("only a sleep has a sleep intent");
-    };
     Record::ToolIntent(broca_session_store::record::ToolIntent {
         run_id: run_id.into(),
         batch_id: batch_id.into(),
@@ -352,20 +344,56 @@ pub(super) fn sleep_intent(
         args: None,
         call_key: Some(call_key),
         approval_digest: None,
-        dispatched_at_ms: Some(*started_ms),
+        dispatched_at_ms: Some(started_ms),
         schema_pin: None,
         hooks: None,
         key_derived: None,
         tool_route: None,
-        wake_at_ms: Some(*wake_ms),
+        wake_at_ms: Some(wake_ms),
     })
+}
+
+/// Starts a new sleep at its turn: its intent, with the time it starts and the time it wakes
+/// (`duration_ms` from now), is durable before the wait, so a resume sleeps only what is left.
+/// `None` when the runner is shutting down: the sleep isn't started, and the resumed run starts
+/// it.
+async fn start_sleep<W: Writer, P, T>(
+    writer: &mut W,
+    seams: &Seams<'_, P, T>,
+    ids: (&str, &str),
+    call: &ToolCall,
+    duration_ms: u64,
+) -> Result<Option<(u64, u64)>, LoopError> {
+    if seams.stop.is_cancelled() {
+        return Ok(None);
+    }
+    let digest = canonical(&call.input.parse()).map_err(LoopError::Parts)?.1;
+    let session = writer.session_id();
+    let started_ms = (seams.now_ms)();
+    let wake_ms = started_ms.saturating_add(duration_ms);
+    writer
+        .append_with(
+            &mut |_, _, first_seq| {
+                vec![sleep_intent(
+                    ids,
+                    call,
+                    (started_ms, wake_ms),
+                    &digest,
+                    format!("{session}:{first_seq}"),
+                )]
+            },
+            true,
+        )
+        .await?;
+    Ok(Some((started_ms, wake_ms)))
 }
 
 /// Runs a batch's runner-owned sleeps, in the message's order, once its other calls are in, and
 /// answers each clock call that comes after a sleep once the sleeps before it end, reading the
-/// time then. Each answer is durable as soon as it is known. Returns `true` when the runner's
-/// shutdown cut a sleep short: that sleep and every call after it are left unanswered, for the
-/// run to pause and its resume to finish.
+/// time then. A new sleep starts at its turn, so sleeps in one reply follow each other, each
+/// for its full length. Each answer is durable as soon as it is known. Returns `true` when the
+/// runner's shutdown cut a sleep short, or came before one started: that sleep and every call
+/// after it are left unanswered, for the run to pause and its resume to finish.
 pub(super) async fn sleeps<W: Writer, P, T>(
     writer: &mut W,
     seams: &Seams<'_, P, T>,
@@ -380,10 +408,20 @@ pub(super) async fn sleeps<W: Writer, P, T>(
             CallPlan::Sleep {
                 started_ms,
                 wake_ms,
-                ..
+                resumed,
             } => {
                 slept = true;
-                let (result, end) = sleep(writer, seams, call, *started_ms, *wake_ms).await?;
+                // A resumed sleep keeps the times its intent recorded; a new one starts now.
+                let (started_ms, wake_ms) = if *resumed {
+                    (*started_ms, *wake_ms)
+                } else {
+                    let duration_ms = wake_ms.saturating_sub(*started_ms);
+                    match start_sleep(writer, seams, (run_id, batch_id), call, duration_ms).await? {
+                        Some(times) => times,
+                        None => return Ok(true),
+                    }
+                };
+                let (result, end) = sleep(writer, seams, call, started_ms, wake_ms).await?;
                 if end == SleepEnd::Restart {
                     return Ok(true);
                 }

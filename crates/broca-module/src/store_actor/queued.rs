@@ -397,14 +397,3 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         SendOutcome::Pending { submission_id }
     }
 }
-
-/// Whether a queued send's run was refused only because its reasoning mode needs a usable
-/// ChatGPT sign-in it doesn't hold yet. Such a send keeps its place in the queue rather than
-/// end refused, as a run paused for a sign-in holds the queue.
-pub(super) fn awaits_sign_in(error: &broca_core::RunError) -> bool {
-    matches!(
-        error,
-        broca_core::RunError::ReasoningModeRefused(refusal)
-            if refusal.kind == broca_core::run::ReasoningModeRefusalKind::AwaitingSignIn
-    )
-}

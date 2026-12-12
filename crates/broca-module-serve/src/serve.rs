@@ -3509,8 +3509,7 @@ fn refused_send_code(error: &ServeError) -> String {
         ServeError::VariantUnsupported(_) => "variant_unsupported".into(),
         ServeError::ReasoningModeRefused(refusal) => match &refusal.kind {
             broca_core::run::ReasoningModeRefusalKind::Problem(problem) => problem.code().into(),
-            broca_core::run::ReasoningModeRefusalKind::Transient { .. }
-            | broca_core::run::ReasoningModeRefusalKind::AwaitingSignIn => "transient".into(),
+            broca_core::run::ReasoningModeRefusalKind::Transient { .. } => "transient".into(),
         },
         ServeError::ToolAliasInvalid(_) => "tool_alias_invalid".into(),
         ServeError::ProviderUrlUnresolved(_) => broca_core::run::ProviderUrlUnresolved::CODE.into(),

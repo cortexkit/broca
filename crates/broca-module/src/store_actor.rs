@@ -3464,24 +3464,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 StoreRunError::Admission(error) => error.clone(),
                 StoreRunError::Loop(error) => broca_core::RunError::Config(format!("{error:?}")),
             };
-            if crate::store_actor::queued::awaits_sign_in(&error) {
-                // A persistent send that needs a usable sign-in keeps its place, as a run paused
-                // for one holds the queue: nothing is written, and it is tried again at the next
-                // drain (a send arriving, a run ending, the session opening), never in a loop.
-                tracing::info!(
-                    target: "session.send",
-                    session_ref = %self.key.session,
-                    submission_id = %submission.0,
-                    run_id = %active.run_id.0,
-                    "queued send keeps its place until a ChatGPT sign-in is usable"
-                );
-                if let Some(reply) = active.admitting {
-                    let _ = reply.send(SendOutcome::Pending {
-                        submission_id: submission.clone(),
-                    });
-                }
-                drain = false;
-            } else if let Err(error) = self
+            if let Err(error) = self
                 .end_refused_drain(submission, &active.run_id, error)
                 .await
             {

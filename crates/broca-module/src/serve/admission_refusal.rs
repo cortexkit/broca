@@ -170,10 +170,6 @@ pub fn admission_refusal(error: &ServeError) -> Option<AdmissionRefusal> {
                 }
                 ("transient", Some(detail))
             }
-            broca_core::run::ReasoningModeRefusalKind::AwaitingSignIn => (
-                "transient",
-                Some(json!({"class": "transient", "cause": "reasoning_mode_prerequisite"})),
-            ),
         },
         ServeError::ToolAliasInvalid(refusal) => (
             "tool_alias_invalid",

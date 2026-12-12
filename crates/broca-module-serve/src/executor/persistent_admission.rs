@@ -171,16 +171,14 @@ async fn chatgpt_mode(
         reason,
         kind: ReasoningModeRefusalKind::Transient { retry_after_secs },
     };
-    let awaiting_sign_in = |reason: String| ReasoningModeRefusal {
-        model: model_id.to_owned(),
-        reason,
-        kind: ReasoningModeRefusalKind::AwaitingSignIn,
-    };
+    // A sign-in that is missing or paused refuses the send as a passing failure, queued or not:
+    // the send ends, and later sends go on.
     let Some(credential) = credential else {
-        return Err(awaiting_sign_in(
+        return Err(transient(
             "reasoning_mode \"persistent\" on a ChatGPT sign-in reads the sign-in's models \
              first, and this send has no usable ChatGPT sign-in yet; sign in and send again"
                 .into(),
+            None,
         ));
     };
     let models = match first.provider.read_chatgpt_models(credential).await {
@@ -191,18 +189,16 @@ async fn chatgpt_mode(
                 error = %failure.message,
                 "persistent reasoning: the ChatGPT models endpoint can't be read"
             );
-            let reason = format!(
-                "reasoning_mode \"persistent\" needs the texts ChatGPT's models endpoint \
-                 serves, and it can't be read now: {}",
-                failure.message
-            );
-            // A rejected sign-in never falls back to an earlier answer: the run waits for the
-            // sign-in, as an ordinary send with that credential would.
-            return Err(if failure.auth_rejected {
-                awaiting_sign_in(reason)
-            } else {
-                transient(reason, failure.retry_after_secs)
-            });
+            // A rejected sign-in (401 or 403) gets no earlier answer: the read already dropped
+            // the answer it had cached for the credential.
+            return Err(transient(
+                format!(
+                    "reasoning_mode \"persistent\" needs the texts ChatGPT's models endpoint \
+                     serves, and it can't be read now: {}",
+                    failure.message
+                ),
+                failure.retry_after_secs,
+            ));
         }
         None => {
             return Err(ReasoningModeRefusal::unsupported(
@@ -346,19 +342,23 @@ mod tests {
         assert_eq!(problem(refused), ReasoningModeProblem::ToolsDisabled);
     }
 
-    /// A sign-in the endpoint rejects, or none at all, waits for a usable sign-in: the refusal
-    /// a queued send keeps its place for, never an earlier answer.
+    /// A sign-in the endpoint rejects, or none at all, refuses the send as `transient`, the same
+    /// refusal a queued send ends with; it never waits in the queue and never gets an earlier
+    /// answer.
     #[tokio::test]
-    async fn a_rejected_or_missing_sign_in_waits_for_one() {
+    async fn a_rejected_or_missing_sign_in_refuses_transient() {
         let rejected = broca_core::provider::ModelsReadFailure {
             message: "the ChatGPT models endpoint answered 401 Unauthorized".into(),
             retry_after_secs: None,
             auth_rejected: true,
         };
+        let transient = ReasoningModeRefusalKind::Transient {
+            retry_after_secs: None,
+        };
         let refused = mode_for(Some(Err(rejected)), false).await.unwrap_err();
-        assert_eq!(refused.kind, ReasoningModeRefusalKind::AwaitingSignIn);
+        assert_eq!(refused.kind, transient);
         let signed_out = mode_for(Some(Ok(json!({}))), true).await.unwrap_err();
-        assert_eq!(signed_out.kind, ReasoningModeRefusalKind::AwaitingSignIn);
+        assert_eq!(signed_out.kind, transient);
     }
 
     /// A resumed run keeps the mode its recorded config froze, and one whose record lost it is

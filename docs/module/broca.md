@@ -90,10 +90,15 @@ as usual, and a steer may name only the mode its run already has.
   instructions (only when they differ from what the session was sent last) and a fresh task
   deadline. It renews the deadline every 12 hours and adds time reminders. It serves the clock
   tools `clock.curr_time` and `clock.sleep` (up to 12 hours) itself; they show as ordinary tool
-  calls from a namespace no plan names, and run in the order the model asked for them. A
-  sleeping run stays active. A sleep survives a restart: when the runner shuts down mid-sleep,
-  the run pauses for the restart without answering the sleep, and the resumed run waits only
-  for the time that is left. Only a cancel or an interrupt ends a sleep early.
+  calls from a namespace no plan names, and run in the order the model asked for them: a sleep
+  starts when the call before it ends, so two sleeps in one reply each sleep their full length.
+  A sleeping run stays active. A sleep survives a restart: when the runner shuts down
+  mid-sleep, the run pauses for the restart without answering the sleep, and the resumed run
+  waits only for the time that is left of the original deadline.
+- **What ends a sleep early.** New input for the running run wakes it with Codex's "Sleep
+  interrupted by new input." answer: a steer, an interrupting send, or an ordered send that can
+  be delivered at a step boundary. A plain queued send waits for the run to end and doesn't wake
+  it. Separately, a cancel (or an interrupt, which cancels the run) ends the sleep with the run.
 - **How it ends.** When the deadline passes before the model finishes, the run ends `error`,
   class `permanent`, with `provider_code: "reasoning_deadline"`, and keeps the partial reply.
 
@@ -116,13 +121,12 @@ A send is refused, and nothing is recorded, when:
 - ChatGPT's models endpoint can't be read just now and no answer from the last day is kept for
   the sign-in: `transient`, with `retry_after_secs` when the endpoint asked callers to wait.
 - the ChatGPT sign-in isn't usable: it needs signing in again, routing hasn't admitted the send
-  yet, or the models endpoint rejected it (401 or 403, where no earlier answer stands in):
-  `transient`.
+  yet, or the models endpoint rejected it (401 or 403). The answer kept for a rejected sign-in
+  is dropped, so it never stands in. The refusal is `transient`.
 
-A queued persistent send is checked again when its run starts, and refused the same way if the
-model no longer takes the mode. One refused only because its ChatGPT sign-in isn't usable yet
-keeps its place in the queue, as a run paused for a sign-in holds it, and is tried again at the
-next drain: another send arriving, a run ending, or the session opening.
+A queued persistent send is checked again when its run starts, and refused the same way, ending
+with that refusal, if the model no longer takes the mode or the sign-in isn't usable. It never
+holds the queue: the sends behind it go on, and its sender sends again once the sign-in works.
 
 **Rollback.** Persistent runs are stored under the `record-fields/v8` floor, which this build
 raises in the state root before it writes a persistent run's start. Release placement then

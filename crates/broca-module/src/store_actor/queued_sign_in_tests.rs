@@ -1,5 +1,5 @@
-//! A queued persistent send whose ChatGPT sign-in isn't usable yet keeps its place in the queue,
-//! as a run paused for a sign-in holds it, and is tried again at the next drain.
+//! A queued persistent send whose ChatGPT sign-in isn't usable ends with its `transient`
+//! refusal when it drains, as a direct send is refused, and the sends behind it go on.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -12,7 +12,8 @@ use crate::session_cmd::SendOutcome;
 use broca_session_loop::writer::Writer as _;
 
 /// Runs every job on the loop executor, except that it refuses the first `refusals` runs whose
-/// send names a reasoning mode as awaiting a sign-in, before their start, as admission does.
+/// send names a reasoning mode, before their start, as admission refuses one without a usable
+/// sign-in.
 struct SignedOut {
     inner: tests::LoopExecutor,
     refusals: usize,
@@ -36,7 +37,9 @@ impl crate::executor::RunExecutor for SignedOut {
                         broca_core::run::ReasoningModeRefusal {
                             model: "openai/gpt-6.3-astra".into(),
                             reason: "no usable ChatGPT sign-in yet".into(),
-                            kind: broca_core::run::ReasoningModeRefusalKind::AwaitingSignIn,
+                            kind: broca_core::run::ReasoningModeRefusalKind::Transient {
+                                retry_after_secs: None,
+                            },
                         },
                     ),
                 )),
@@ -47,16 +50,11 @@ impl crate::executor::RunExecutor for SignedOut {
 }
 
 #[tokio::test]
-async fn a_queued_persistent_send_keeps_its_place_until_the_sign_in_works() {
+async fn a_queued_persistent_send_without_a_sign_in_ends_and_the_queue_goes_on() {
     let gate = Arc::new(Notify::new());
     let executor = Arc::new(SignedOut {
         inner: executor(
-            vec![
-                text_step("a1", "first done"),
-                text_step("a2", "persistent done"),
-                text_step("a3", "third done"),
-                text_step("a4", "fourth done"),
-            ],
+            vec![text_step("a1", "first done"), text_step("a2", "third done")],
             Some(Arc::clone(&gate)),
         ),
         refusals: 1,
@@ -107,29 +105,29 @@ async fn a_queued_persistent_send_keeps_its_place_until_the_sign_in_works() {
         }
     });
     idle(&commands).await;
-    // The first run ended; the persistent send was refused once and nothing drained past it.
-    assert_eq!(executor.tried.load(Ordering::SeqCst), 1);
-    // A new send is the next drain: the persistent send runs first, then the rest in order.
-    assert!(matches!(
-        send(&commands, "r4", "fourth").await,
-        SendOutcome::Pending { .. }
-    ));
-    idle(&commands).await;
     opener.abort();
     drop(commands);
     let session = served.await.unwrap();
+    // The persistent send ended with its refusal; the send behind it ran without waiting for
+    // another trigger.
+    assert_eq!(executor.tried.load(Ordering::SeqCst), 1);
     assert_eq!(
         texts(&session).await,
-        [
-            "first",
-            "first done",
-            "persistent",
-            "persistent done",
-            "third",
-            "third done",
-            "fourth",
-            "fourth done"
-        ]
+        ["first", "first done", "third", "third done"]
     );
+    let records = session.open_log_records().await.unwrap();
+    let ended = records
+        .iter()
+        .find_map(|(_, record)| match record {
+            broca_session_store::record::Record::Retraction(retraction)
+                if retraction.submission_id == "sub-r2" =>
+            {
+                retraction.failure.clone()
+            }
+            _ => None,
+        })
+        .expect("the persistent send ended with a retraction");
+    let ended = serde_json::to_value(ended).unwrap();
+    assert_eq!(ended["error"]["provider_code"], "transient", "{ended}");
     assert!(session.operations().queue.is_empty());
 }

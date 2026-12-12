@@ -1475,9 +1475,9 @@ In the contract's order (`SendRequest::check_reasoning_mode`):
 - `transient`, detail `{class, cause: "reasoning_mode_prerequisite", retry_after_secs?}`: on a
   ChatGPT sign-in, the models endpoint can't be read now and no answer from the last day for the
   same credential and URL is kept; or the send holds no usable sign-in (it needs signing in,
-  routing hasn't admitted it, or the endpoint answered 401 or 403, where no earlier answer
-  stands in). A queued send refused for an unusable sign-in keeps its place in the queue and
-  is tried again at the next drain trigger, without a retry loop.
+  routing hasn't admitted it, or the endpoint answered 401 or 403, which also drops the answer
+  kept for that credential). A queued send meets it when it drains and ends with it, like a
+  direct send; the queue behind it goes on.
 
 A queued send meets the admission refusals when its run starts; its terminal error carries the
 same code. Admission freezes the mode into the render config's `persistent_reasoning` member at

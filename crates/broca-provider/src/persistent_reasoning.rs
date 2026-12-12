@@ -794,6 +794,11 @@ impl ChatgptModelsCache {
         }
     }
 
+    /// Drops the answer kept under `key`: its sign-in was rejected, so it must never stand in.
+    pub fn remove(&self, key: &str) {
+        self.lock().remove(key);
+    }
+
     /// How many answers are kept.
     pub fn len(&self) -> usize {
         self.lock().len()
@@ -816,7 +821,8 @@ pub fn chatgpt_models_cache() -> &'static ChatgptModelsCache {
 /// `cache` holds for `credential` and `url`. When the endpoint can't be read (unreachable, or an
 /// error status such as a 429 or a 5xx), the last answer the cache holds stands in; with none,
 /// the failure names the endpoint and, on a 429, how long it asked callers to wait. A sign-in
-/// the endpoint rejects (401 or 403) never falls back: its failure says so.
+/// the endpoint rejects (401 or 403) never falls back, and the answer kept for it is dropped,
+/// so a later failure can't serve what was read before the rejection.
 #[cfg(feature = "live")]
 pub async fn read_chatgpt_models(
     client: &reqwest::Client,
@@ -834,7 +840,10 @@ pub async fn read_chatgpt_models(
             cache.put(&key, std::time::Instant::now(), models.clone());
             Ok(models)
         }
-        Err(failure) if failure.auth_rejected => Err(failure),
+        Err(failure) if failure.auth_rejected => {
+            cache.remove(&key);
+            Err(failure)
+        }
         Err(failure) => match cache.last(&key, std::time::Instant::now()) {
             Some(models) => {
                 tracing::warn!(

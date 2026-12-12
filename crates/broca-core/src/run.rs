@@ -265,11 +265,6 @@ pub enum ReasoningModeRefusalKind {
     /// broca's retryable `transient`, with how long the provider asked callers to wait when it
     /// said.
     Transient { retry_after_secs: Option<u64> },
-    /// The mode needs a usable ChatGPT sign-in before it can be admitted (to read the texts its
-    /// models endpoint serves), and the send holds none yet: the sign-in needs repairing, the
-    /// endpoint rejected it, or routing hasn't admitted the send. Broca's retryable
-    /// `transient`; a queued send refused for it keeps its place in the queue.
-    AwaitingSignIn,
 }
 
 impl ReasoningModeRefusal {
@@ -303,8 +298,7 @@ impl ReasoningModeRefusal {
     pub fn class(&self) -> ErrorClass {
         match self.kind {
             ReasoningModeRefusalKind::Problem(_) => ErrorClass::Permanent,
-            ReasoningModeRefusalKind::Transient { .. }
-            | ReasoningModeRefusalKind::AwaitingSignIn => ErrorClass::Transient,
+            ReasoningModeRefusalKind::Transient { .. } => ErrorClass::Transient,
         }
     }
 }

@@ -4130,15 +4130,7 @@ where
                         .dispatch_schema_pin(&ctx, &call.tool_call_id, &call.tool_name),
                 ))
             }
-            // A new sleep's intent names no module and no schema.
-            CallPlan::Sleep { resumed: false, .. } => Some((
-                canonical(&(call.input).parse())
-                    .map_err(LoopError::Parts)?
-                    .1,
-                None,
-                None,
-                None,
-            )),
+            // A new sleep's intent is written when the sleep starts (`persistent::sleeps`).
             _ => None,
         };
         prepared.push(intent);
@@ -4233,11 +4225,6 @@ where
                                 }),
                                 wake_at_ms: None,
                             }));
-                        }
-                        (sleep @ CallPlan::Sleep { resumed: false, .. }, Some((digest, ..))) => {
-                            let key = format!("{session}:{}", first_seq + records.len() as u64);
-                            let ids = (run_id, batch_id.as_str());
-                            records.push(persistent::sleep_intent(ids, call, sleep, digest, key));
                         }
                         (CallPlan::NoDispatch(reason, hooks), _) => {
                             no_dispatch(
@@ -4432,11 +4419,24 @@ where
     };
     // The answers, back in the message's order, with each synthesized terminal in its place.
     let mut records = Vec::new();
+    // A repeat of a clock call's id waits while a sleep the shutdown cut short leaves clock calls
+    // unanswered: an outcome names only its id, and reading the session back would give the
+    // repeat's error to the first copy still open.
+    let clock_ids: std::collections::HashSet<&ToolCallId> = calls
+        .iter()
+        .zip(&plans)
+        .filter(|(_, plan)| {
+            sleep_left && matches!(plan, CallPlan::Sleep { .. } | CallPlan::Clock { .. })
+        })
+        .map(|(call, _)| &call.tool_call_id)
+        .collect();
     for plan in &plans {
         match plan {
             // Its answer was appended when it arrived.
             CallPlan::Dispatch(_) => {}
-            CallPlan::Synthetic { result, .. } if still_held.contains(&result.tool_call_id) => {}
+            CallPlan::Synthetic { result, .. }
+                if still_held.contains(&result.tool_call_id)
+                    || clock_ids.contains(&result.tool_call_id) => {}
             CallPlan::Synthetic { result, reason } => terminal_with_reason(
                 &mut records,
                 run_id,
