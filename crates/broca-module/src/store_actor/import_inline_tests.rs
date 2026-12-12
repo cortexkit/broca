@@ -31,6 +31,10 @@ struct ReadFault {
 }
 
 impl SessionBackend for ReadFault {
+    fn require_features(&self, features: &[&str]) -> Result<(), BackendError> {
+        self.inner.require_features(features)
+    }
+
     async fn read_head(&self, s: &SessionAddr) -> Result<Option<(Vec<u8>, Version)>, BackendError> {
         self.inner.read_head(s).await
     }

@@ -2,7 +2,8 @@
 
 use super::*;
 use broca_records::floor::{
-    RECORD_FIELDS_FEATURE_V5, RECORD_FIELDS_FEATURE_V6, TOOL_ROUTES_FEATURE,
+    RECORD_FIELDS_FEATURE_V5, RECORD_FIELDS_FEATURE_V6, RECORD_FIELDS_FEATURE_V7,
+    TOOL_ROUTES_FEATURE,
 };
 
 pub(super) fn record_has_mid_run_apply(record: &Record) -> bool {
@@ -78,6 +79,12 @@ fn mark_required(head: &mut Head, required: &str) {
 }
 
 impl<B: SessionBackend> Session<B> {
+    /// Fence a run start whose frozen render config enables cycle guidance. Keep the floor
+    /// in the session's authenticated head as well, so it travels with the session on a move.
+    pub async fn require_cycle_guidance(&mut self) -> Result<(), SessionError> {
+        self.require_record_feature(RECORD_FIELDS_FEATURE_V7).await
+    }
+
     pub(super) async fn require_record_feature(
         &mut self,
         required: &str,
@@ -114,7 +121,11 @@ impl<B: SessionBackend> Session<B> {
             self.backend.require_features(&[TOOL_ROUTES_FEATURE])?;
             mark_required(&mut self.head, TOOL_ROUTES_FEATURE);
         }
-        for required in [RECORD_FIELDS_FEATURE_V5, RECORD_FIELDS_FEATURE_V6] {
+        for required in [
+            RECORD_FIELDS_FEATURE_V5,
+            RECORD_FIELDS_FEATURE_V6,
+            RECORD_FIELDS_FEATURE_V7,
+        ] {
             if self.head.features.iter().any(|feature| feature == required) {
                 self.backend.require_features(&[required])?;
             }

@@ -402,6 +402,10 @@ impl<'a, W: Writer> Before<'a, W> {
 }
 
 impl<W: Writer> Writer for Before<'_, W> {
+    async fn require_cycle_guidance(&mut self) -> Result<(), SessionError> {
+        Err(SessionError::OwnerGone)
+    }
+
     async fn mid_run_applies(
         &self,
         run_id: &str,

@@ -86,7 +86,7 @@ async fn reopen(
     drop(actor);
     let root = side.dir.join("resumed-store");
     let session = Session::load(
-        LocalBackend::new(&root),
+        LocalBackend::for_state_root(&root, &side.dir),
         SessionAddr(broca_core::session_addr(&bind())),
         &SessionTriple {
             project_root: "/project".into(),

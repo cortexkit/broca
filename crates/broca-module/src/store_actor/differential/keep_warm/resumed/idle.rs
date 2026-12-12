@@ -284,7 +284,7 @@ async fn idle_warm_rebuilds_after_restart_without_changing_prompt_state(cipher: 
     side.registry.handle().stop_idle_warm(&bind(), "shutdown");
     let root = side.dir.join("resumed-store");
     let session = Session::load(
-        LocalBackend::new(&root),
+        LocalBackend::for_state_root(&root, &side.dir),
         SessionAddr(broca_core::session_addr(&bind())),
         &SessionTriple {
             project_root: "/project".into(),

@@ -2085,9 +2085,10 @@ async fn a_retraction_waits_for_a_drained_runs_start() {
 #[tokio::test]
 async fn a_send_whose_start_write_fails_is_never_answered_active() {
     let (commands, served, backend) = actor(executor(vec![text_step("a1", "hello")], None)).await;
-    // The actor serves before the disk fails, so the failing write is the send's own.
+    // Let the first write save the session's requirement for a reader that knows cycle guidance.
+    // Fail the following log append, which contains RunStart.
     assert_eq!(status(&commands).await, LineageStatus::Idle);
-    backend.crash_after(Some(0));
+    backend.crash_after(Some(1));
     let outcome = send(&commands, "r1", "first").await;
     assert!(
         matches!(&outcome, SendOutcome::Error(error) if error == "broca could not start a run for your message. Retrying won't help."),

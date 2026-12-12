@@ -353,6 +353,10 @@ fn written_under(operations: &Operations) -> Option<ViewRef> {
 }
 
 impl<W: Writer> Writer for Placed<'_, W> {
+    async fn require_cycle_guidance(&mut self) -> Result<(), SessionError> {
+        self.inner.require_cycle_guidance().await
+    }
+
     async fn log_before(
         &self,
         seq: u64,

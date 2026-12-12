@@ -56,6 +56,10 @@ impl Recording {
 }
 
 impl SessionBackend for Recording {
+    fn require_features(&self, features: &[&str]) -> Result<(), BackendError> {
+        self.inner.require_features(features)
+    }
+
     async fn read_head(&self, s: &SessionAddr) -> Result<Option<(Vec<u8>, Version)>, BackendError> {
         self.inner.read_head(s).await
     }
@@ -509,7 +513,7 @@ impl Module {
     }
 
     fn backend(&self) -> LocalBackend {
-        LocalBackend::new(self.dir.join(broca_records::SESSION_STORAGE_DIR))
+        LocalBackend::for_state_root(self.dir.join(broca_records::SESSION_STORAGE_DIR), &self.dir)
     }
 
     fn addr(&self) -> SessionAddr {

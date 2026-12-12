@@ -94,6 +94,10 @@ pub struct Durable<'a, W, S> {
 }
 
 impl<W: Writer, S: PartStore> Writer for Durable<'_, W, S> {
+    async fn require_cycle_guidance(&mut self) -> Result<(), SessionError> {
+        self.writer.require_cycle_guidance().await
+    }
+
     async fn log_before(
         &self,
         seq: u64,

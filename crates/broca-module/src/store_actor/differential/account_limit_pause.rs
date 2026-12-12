@@ -826,7 +826,7 @@ async fn account_limit_timer_requires_the_durable_source_evidence() {
     let runtime = side.registry.store_runtime().unwrap();
     let class = runtime.class_of(&side.key).unwrap().unwrap();
     let session = Session::load(
-        LocalBackend::new(class.store_root(&side.dir)),
+        LocalBackend::for_state_root(class.store_root(&side.dir), &side.dir),
         SessionAddr(broca_core::session_addr(&side.key)),
         &crate::store_open::triple(&side.key),
         runtime.deployment(),

@@ -277,9 +277,14 @@ async fn reopened(
     .unwrap();
     session.append(&converted.records, true).await.unwrap();
     drop(session);
-    let session = Session::load(LocalBackend::new(&root), addr, &triple, &deployment)
-        .await
-        .unwrap();
+    let session = Session::load(
+        LocalBackend::for_state_root(&root, &side.dir),
+        addr,
+        &triple,
+        &deployment,
+    )
+    .await
+    .unwrap();
     let mut actor = StoreActor::new(
         bind(),
         session,

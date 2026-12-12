@@ -117,6 +117,10 @@ struct Counting<'s, 'b> {
 }
 
 impl Writer for Counting<'_, '_> {
+    async fn require_cycle_guidance(&mut self) -> Result<(), SessionError> {
+        self.session.require_cycle_guidance().await
+    }
+
     async fn append(&mut self, records: &[Record], barrier: bool) -> Result<u64, SessionError> {
         Writer::append(&mut *self.session, records, barrier).await
     }

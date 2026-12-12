@@ -1256,8 +1256,9 @@ impl Module {
     }
 
     async fn load(&self) -> Session<broca_session_store::backend::LocalBackend> {
-        let backend = broca_session_store::backend::LocalBackend::new(
+        let backend = broca_session_store::backend::LocalBackend::for_state_root(
             self.dir.join(broca_records::SESSION_STORAGE_DIR),
+            &self.dir,
         );
         let triple = broca_session_store::head::SessionTriple {
             project_root: self.key.project_root.display().to_string(),

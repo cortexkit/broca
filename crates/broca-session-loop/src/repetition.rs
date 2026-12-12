@@ -19,11 +19,11 @@ const WARNING_RULES: &str = "repetition_rules";
 const CONSECUTIVE_RULES: u64 = 2;
 const CYCLE_RULES: u64 = 3;
 
-/// Freeze the warning rules at admission. The earlier input-boundary flag predates the
-/// consecutive-call warning and cannot distinguish runs that saw it from runs that did not.
+/// Freeze the warnings at admission so future replays keep the bytes this run saw. The
+/// input-boundary flag does not identify a warning version.
 pub(crate) fn freeze_warning_rules(mut config: Value) -> Value {
     if let Some(config) = config.as_object_mut() {
-        config.insert(WARNING_RULES.into(), CONSECUTIVE_RULES.into());
+        config.insert(WARNING_RULES.into(), CYCLE_RULES.into());
     }
     config
 }
@@ -32,6 +32,10 @@ pub(crate) fn remove_warning_rules(config: &mut Value) {
     if let Some(config) = config.as_object_mut() {
         config.remove(WARNING_RULES);
     }
+}
+
+pub(crate) fn requires_cycle_guidance(config: &Value) -> bool {
+    warning_rules_of(config) == WarningRules::Cycles
 }
 
 /// The warning rules shape the prompt in the run loop, not in the provider renderer.
@@ -49,11 +53,11 @@ pub(crate) fn provider_config(config: &Value) -> Cow<'_, Value> {
 }
 
 pub(crate) fn warning_rules(episode: &EpisodeRenderInput) -> WarningRules {
-    match episode
-        .frozen_config
-        .get(WARNING_RULES)
-        .and_then(Value::as_u64)
-    {
+    warning_rules_of(&episode.frozen_config)
+}
+
+fn warning_rules_of(config: &Value) -> WarningRules {
+    match config.get(WARNING_RULES).and_then(Value::as_u64) {
         Some(CYCLE_RULES) => WarningRules::Cycles,
         Some(CONSECUTIVE_RULES) => WarningRules::Consecutive,
         _ => WarningRules::Legacy,
@@ -197,7 +201,7 @@ mod tests {
         legacy.repetition_after_input = true;
         let raw = serde_json::to_value(&legacy).unwrap();
         let marked = freeze_warning_rules(raw.clone());
-        assert_eq!(marked[WARNING_RULES], CONSECUTIVE_RULES);
+        assert_eq!(marked[WARNING_RULES], CYCLE_RULES);
         // Older builds use the same typed reader, without a member for the loop's warning rules.
         let read: FrozenRenderConfig = serde_json::from_value(marked.clone()).unwrap();
         assert_eq!(read, legacy);

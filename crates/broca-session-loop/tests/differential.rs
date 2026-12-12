@@ -2483,6 +2483,11 @@ impl Scenario {
         // admission opt in to its frozen marker.
         if run_limits::CYCLE_REPETITION_RULES.try_with(|()| ()).is_ok() {
             Arc::make_mut(&mut admission.render_config)["repetition_rules"] = json!(3);
+        } else if run_limits::CONSECUTIVE_REPETITION_RULES
+            .try_with(|()| ())
+            .is_ok()
+        {
+            Arc::make_mut(&mut admission.render_config)["repetition_rules"] = json!(2);
         } else if run_limits::CURRENT_REPETITION_RULES
             .try_with(|()| ())
             .is_err()
@@ -2608,6 +2613,10 @@ impl Recording<'_, '_> {
 }
 
 impl Writer for Recording<'_, '_> {
+    async fn require_cycle_guidance(&mut self) -> Result<(), SessionError> {
+        self.session.require_cycle_guidance().await
+    }
+
     async fn mid_run_applies(
         &self,
         run_id: &str,

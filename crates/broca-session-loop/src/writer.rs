@@ -60,6 +60,10 @@ impl AttemptRequests {
 /// runtime, while a session's own backend may keep futures on one thread (WebAssembly).
 #[allow(async_fn_in_trait)]
 pub trait Writer {
+    /// Before publishing a run that uses cycle guidance, require its reader feature in the
+    /// state-root floor and the authenticated session head.
+    async fn require_cycle_guidance(&mut self) -> Result<(), SessionError>;
+
     /// Appends `records` as one all-or-nothing batch and returns the first record's seq. With
     /// `barrier`, it returns only once the batch is durable.
     async fn append(&mut self, records: &[Record], barrier: bool) -> Result<u64, SessionError>;
@@ -408,6 +412,10 @@ pub trait Writer {
 }
 
 impl<B: SessionBackend> Writer for Session<B> {
+    async fn require_cycle_guidance(&mut self) -> Result<(), SessionError> {
+        Session::require_cycle_guidance(self).await
+    }
+
     async fn mid_run_applies(
         &self,
         run_id: &str,

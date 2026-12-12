@@ -162,6 +162,7 @@ pub(crate) fn run_request_kind(request: &broca_session_loop::shared::Request) ->
     match request {
         Append { .. } => "RunRequest::Append",
         Hold { .. } => "RunRequest::Hold",
+        RequireCycleGuidance { .. } => "RunRequest::RequireCycleGuidance",
         CaughtUp { .. } => "RunRequest::CaughtUp",
         SendRecords { .. } => "RunRequest::SendRecords",
         OpenLogRecords { .. } => "RunRequest::OpenLogRecords",

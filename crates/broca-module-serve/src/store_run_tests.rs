@@ -135,6 +135,7 @@ fn request_kind(request: &broca_session_loop::shared::Request) -> &'static str {
     match request {
         Request::Append { .. } => "append",
         Request::Hold { .. } => "hold",
+        Request::RequireCycleGuidance { .. } => "require cycle guidance",
         Request::CaughtUp { .. } => "caught up",
         Request::SendRecords { .. } => "send records",
         Request::OpenLogRecords { .. } => "open log records",

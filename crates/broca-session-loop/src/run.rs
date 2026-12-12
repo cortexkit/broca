@@ -3581,6 +3581,9 @@ async fn admit<W: Writer>(
         .iter()
         .position(|record| matches!(record, Record::RunStart(_)))
         .expect("the batch holds the run's start") as u64;
+    if crate::repetition::requires_cycle_guidance(&admission.render_config) {
+        writer.require_cycle_guidance().await?;
+    }
     let first = writer.append(&records, true).await?;
     Ok(first + position)
 }

@@ -229,10 +229,10 @@ fn mid_run_refresh_floor_is_reader_only() {
 }
 
 #[test]
-fn cycle_warning_floor_is_reader_only() {
+fn cycle_warning_floor_is_written() {
     assert_eq!(V7, "record-fields/v7");
     check_floor(V7);
-    assert!(!WRITTEN_RECORD_FIELDS_FEATURES.contains(&V7));
+    assert!(WRITTEN_RECORD_FIELDS_FEATURES.contains(&V7));
 }
 
 #[test]

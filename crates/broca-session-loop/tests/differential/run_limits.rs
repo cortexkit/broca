@@ -3,6 +3,7 @@ use super::*;
 tokio::task_local! {
     pub(super) static CURRENT_REPETITION_RULES: ();
     pub(super) static CYCLE_REPETITION_RULES: ();
+    pub(super) static CONSECUTIVE_REPETITION_RULES: ();
 }
 
 fn tool_step(n: usize, name: &str, reason: FinishReason) -> Vec<NormalizedEvent> {
@@ -146,7 +147,7 @@ async fn the_third_identical_call_adds_one_model_facing_note() {
         .contains(note));
     assert_eq!(
         outcome.requests[3].render_episodes[0].frozen_config["repetition_rules"],
-        json!(2)
+        json!(3)
     );
 }
 
@@ -321,7 +322,7 @@ async fn a_five_call_cycle_warns_at_fifteen_and_stops_before_ninety_six() {
 #[tokio::test]
 async fn a_cycle_on_rules_two_keeps_the_original_model_facing_results() {
     let scenario = cycle("json", 5, &[1; 96]);
-    let outcome = CURRENT_REPETITION_RULES
+    let outcome = CONSECUTIVE_REPETITION_RULES
         .scope((), new_loop(&scenario))
         .await;
     assert_cycle_stop(&outcome, 5, 96);
@@ -334,6 +335,57 @@ async fn a_cycle_on_rules_two_keeps_the_original_model_facing_results() {
     assert!(!serde_json::to_string(&outcome.requests)
         .unwrap()
         .contains("Tool repetition guidance"));
+}
+
+#[tokio::test]
+async fn fresh_cycle_guidance_is_fenced_before_the_run_start_is_durable() {
+    with_each_writer(|| async {
+        let scenario = cycle("json", 5, &[1; 15]);
+        let source = CURRENT_REPETITION_RULES
+            .scope((), new_source(&scenario, None, scenario.steps.clone()))
+            .await;
+        let requests = &source.outcome.requests;
+        assert_eq!(
+            requests[0].render_episodes[0].frozen_config["repetition_rules"],
+            json!(3)
+        );
+        assert_eq!(
+            tool_output(&requests[15], "c15"),
+            ToolOutput::Text {
+                text: format!("{{\"rows\":2}}{FIVE_CALL_NOTE}").into()
+            }
+        );
+        let start = source
+            .records
+            .iter()
+            .position(|record| matches!(record, Record::RunStart(_)))
+            .unwrap();
+        let kept = source
+            .batch_ends
+            .iter()
+            .copied()
+            .find(|end| *end > start)
+            .unwrap();
+        let backend = source.cut(kept).snapshot.unwrap();
+        let session = Session::load(
+            &backend,
+            SessionAddr("0123456789abcdef".into()),
+            &SessionTriple {
+                project_root: "/project".into(),
+                harness: "differential".into(),
+                session: "s1".into(),
+            },
+            &DeploymentKey::new(1, &[7; 32]),
+        )
+        .await
+        .unwrap();
+        assert!(session
+            .head()
+            .features
+            .iter()
+            .any(|name| name == "record-fields/v7"));
+    })
+    .await;
 }
 
 #[tokio::test]

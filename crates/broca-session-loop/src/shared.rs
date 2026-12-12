@@ -60,6 +60,9 @@ struct HeldBatch {
 
 /// One call a run's writer makes to the actor that owns the session.
 pub enum Request {
+    RequireCycleGuidance {
+        reply: Reply<()>,
+    },
     Append {
         records: Vec<Record>,
         barrier: bool,
@@ -395,6 +398,11 @@ impl ActorWriter {
 }
 
 impl Writer for ActorWriter {
+    async fn require_cycle_guidance(&mut self) -> Result<(), SessionError> {
+        self.ask(|reply| Request::RequireCycleGuidance { reply })
+            .await
+    }
+
     fn set_attempt_evidence(&self, reports: bool) {
         if let Some(evidence) = &self.attempt_evidence {
             evidence.store(reports, Ordering::Release);
@@ -765,6 +773,9 @@ impl RunLink {
     /// here: this waits for the batch that ends it, so nothing else is appended meanwhile.
     pub async fn serve<W: Writer>(&mut self, session: &mut W, request: Request) {
         match request {
+            Request::RequireCycleGuidance { reply } => {
+                let _ = reply.send(session.require_cycle_guidance().await);
+            }
             Request::Append {
                 records,
                 barrier,

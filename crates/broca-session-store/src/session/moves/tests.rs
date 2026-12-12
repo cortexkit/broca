@@ -339,7 +339,7 @@ fn tool_routes_floor_fences_deduplicated_append_checkpoint_and_move_activation()
             .unwrap();
         assert_eq!(
             std::fs::read_to_string(&floor).unwrap(),
-            "record-fields/v1\nrecord-fields/v2\nrecord-fields/v3\nrecord-fields/v4\ntool-routes/v1\n"
+            "record-fields/v1\nrecord-fields/v2\nrecord-fields/v3\nrecord-fields/v4\nrecord-fields/v7\ntool-routes/v1\n"
         );
         assert!(receiver.read_head(&addr()).await.unwrap().is_some());
     });
@@ -384,7 +384,7 @@ fn record_fields_floor_fences_a_move_without_declared_features() {
         activate().unwrap();
         assert_eq!(
             std::fs::read_to_string(&floor).unwrap(),
-            "record-fields/v1\nrecord-fields/v2\nrecord-fields/v3\nrecord-fields/v4\n"
+            "record-fields/v1\nrecord-fields/v2\nrecord-fields/v3\nrecord-fields/v4\nrecord-fields/v7\n"
         );
         let received = Session::load(&receiver, addr(), &triple(), &deployment)
             .await
