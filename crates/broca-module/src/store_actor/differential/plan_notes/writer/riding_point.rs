@@ -1,4 +1,8 @@
 use super::*;
+use broca_provider::{
+    families::AnthropicMessages,
+    wire::{CacheClass, CachePolicy, CacheTtl, FrozenRenderConfig, MarkerSyntax, WireFamily},
+};
 use broca_session_loop::Writer as _;
 
 const TTL_MS: u64 = 300_000;
@@ -15,11 +19,28 @@ async fn implicit_anthropic_history_markers_keep_the_notes_pending() {
 }
 
 async fn notes_after_anthropic_send(markers: bool) {
-    use broca_provider::{
-        families::AnthropicMessages,
-        wire::{CacheClass, CachePolicy, CacheTtl, FrozenRenderConfig, MarkerSyntax, WireFamily},
-    };
+    let (module, executor, frozen) = pending_anthropic_notes(markers).await;
+    in_place::start_with_writer(
+        &module,
+        executor.clone(),
+        module.load().await,
+        ModelHandle::new("anthropic", "claude-opus-5-5"),
+        Some(SENT_AT),
+    )
+    .await;
+    let requests = executor.provider.inner.calls();
+    let rendered = AnthropicMessages.render(&frozen.for_step(&requests[0]), &requests[0]);
+    let old = broca_provider::cache_evidence::request_shape::from_body(frozen.family_id, &rendered)
+        .unwrap();
+    assert_eq!(!old.markers.is_empty(), markers);
+    let applied = records(&module).await.iter().any(|record| matches!(record, Record::RefreshApplied(apply) if apply.generation == 1 && apply.at_step.is_none()));
+    assert_eq!(applied, !markers);
+    assert_eq!(requests[1].tools.is_empty(), !markers);
+    let next = AnthropicMessages.render(&frozen.for_step(&requests[1]), &requests[1]);
+    assert_eq!(std::str::from_utf8(&next).unwrap().contains(NOTE), markers);
+}
 
+async fn pending_anthropic_notes(markers: bool) -> (Module, Arc<LoopExecutor>, FrozenRenderConfig) {
     let plan_for = |system, tools: &[&str], name| {
         let mut plan = plan(system, tools, None, None);
         if !markers {
@@ -56,24 +77,135 @@ async fn notes_after_anthropic_send(markers: bool) {
     let (module, executor) = module_with_executor(exec, true, true).await;
     send_claude(&module, "r1", Some(&first)).await;
     refresh(&module, 1, next, Some(NOTE)).await;
-    in_place::start_with_writer(
-        &module,
+    (module, executor, frozen)
+}
+
+#[tokio::test]
+async fn ordered_idle_start_compares_once_and_records_the_same_ride_or_wait() {
+    for markers in [false, true] {
+        let reused = Box::pin(ordered_start(markers, DrainHistory::Reuse)).await;
+        let compared_twice = Box::pin(ordered_start(markers, DrainHistory::CompareAgain)).await;
+        assert_eq!(reused, compared_twice);
+    }
+}
+
+#[tokio::test]
+async fn ordered_idle_start_checks_for_new_cache_loss_before_reusing_a_verdict() {
+    Box::pin(ordered_start(true, DrainHistory::Flush)).await;
+}
+
+enum DrainHistory {
+    Reuse,
+    CompareAgain,
+    Flush,
+}
+
+async fn ordered_start(markers: bool, history: DrainHistory) -> (Vec<u8>, Vec<Vec<u8>>) {
+    use crate::store_actor::{
+        send_preview::{OrderedHistory, SendPhases},
+        Start, StoreActor,
+    };
+    let (module, executor, frozen) = pending_anthropic_notes(markers).await;
+    let session = module.load().await;
+    let runtime = module.registry.store_runtime().unwrap();
+    let storage = broca_records::session_storage::StorageClass::Ordinary;
+    let cipher = session.head().cipher();
+    let mut actor = StoreActor::new(
+        module.key.clone(),
+        session,
         executor.clone(),
-        module.load().await,
-        ModelHandle::new("anthropic", "claude-opus-5-5"),
-        Some(SENT_AT),
+        Box::new(runtime.parts_for(storage, cipher).clone()),
     )
-    .await;
+    .with_deployment_storage(
+        runtime.backend(storage),
+        runtime.deployment_shared(),
+        cipher,
+    )
+    .with_clock(Arc::new(|| SENT_AT));
+    actor.registry = Some(module.registry.handle());
+    let mut request = request("r3");
+    request.model = ModelHandle::new("anthropic", "claude-opus-5-5");
+    request.principal = Some(core());
+    request.tools = None;
+    request.policy_allowed = Default::default();
+    let start = Start {
+        request,
+        run_id: broca_protocol::RunId("r3".into()),
+        conversation_key: None,
+        one_shot: false,
+        title: None,
+        send_id: None,
+        identity: None,
+        sent_by: None,
+        manifest: None,
+        scope: None,
+        session_class: None,
+        prepared: Default::default(),
+        message_marks: None,
+    };
+    let order = serde_json::from_value(serde_json::json!({"modes":["idle_start"]})).unwrap();
+    let mut phases = SendPhases::default();
+    let (mut reply, answer) = tokio::sync::oneshot::channel();
+    if matches!(history, DrainHistory::Reuse) {
+        actor
+            .queue_ordered(start, order, None, reply, None, &mut phases)
+            .await;
+    } else {
+        let submission = actor
+            .admit_ordered(start, order, None, &mut reply, None, &mut phases)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(phases.preview.history.comparisons, 1);
+        if matches!(history, DrainHistory::CompareAgain) {
+            phases.ordered_history = OrderedHistory::Off;
+        } else {
+            assert!(matches!(phases.ordered_history, OrderedHistory::Drain(_)));
+            assert!(matches!(
+                actor
+                    .session_flush_prefix("flush-between-admission-and-drain".into())
+                    .await,
+                crate::actor::SessionFlushPrefixOutcome::Flushed { .. }
+            ));
+        }
+        actor
+            .drain_for(Some((submission, reply)), None, &mut phases)
+            .await;
+    }
+    assert_eq!(
+        phases.preview.history.comparisons,
+        if matches!(history, DrainHistory::CompareAgain) {
+            2
+        } else {
+            1
+        }
+    );
+    let (outcome, _) = tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, async {
+        tokio::join!(answer, actor.run_to_end())
+    })
+    .await
+    .unwrap();
+    assert!(matches!(outcome.unwrap(), SendOutcome::Active { .. }));
     let requests = executor.provider.inner.calls();
-    let rendered = AnthropicMessages.render(&frozen.for_step(&requests[0]), &requests[0]);
-    let old = broca_provider::cache_evidence::request_shape::from_body(frozen.family_id, &rendered)
-        .unwrap();
-    assert_eq!(!old.markers.is_empty(), markers);
-    let applied = records(&module).await.iter().any(|record| matches!(record, Record::RefreshApplied(apply) if apply.generation == 1 && apply.at_step.is_none()));
-    assert_eq!(applied, !markers);
-    assert_eq!(requests[1].tools.is_empty(), !markers);
-    let next = AnthropicMessages.render(&frozen.for_step(&requests[1]), &requests[1]);
-    assert_eq!(std::str::from_utf8(&next).unwrap().contains(NOTE), markers);
+    let body = AnthropicMessages.render(&frozen.for_step(&requests[1]), &requests[1]);
+    let records = records(&module).await;
+    let applied = records.iter().any(|record| matches!(record, Record::RefreshApplied(apply) if apply.generation == 1 && apply.at_step.is_none()));
+    assert_eq!(applied, !markers || matches!(history, DrainHistory::Flush));
+    let bytes = records
+        .iter()
+        .filter_map(|record| match record {
+            Record::Input(input) if input.run_id != "r1" => {
+                Some(serde_json::to_vec(&input.message).unwrap())
+            }
+            Record::RefreshApplied(apply) => Some(serde_json::to_vec(apply).unwrap()),
+            Record::PlanNotes(note) => Some(serde_json::to_vec(note).unwrap()),
+            Record::Attempt(attempt) if attempt.run_id != "r1" => {
+                Some(attempt.request_body_sha256.0.to_vec())
+            }
+            _ => None,
+        })
+        .collect();
+    (body, bytes)
 }
 
 enum Lifetime {

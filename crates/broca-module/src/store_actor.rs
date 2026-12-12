@@ -2759,7 +2759,14 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 || Box::pin(self.reported_cache_lapsed(last_cache.as_ref(), model, now_ms)).await;
             let rewrites_history = match last.as_ref() {
                 Some(last) if !cache_lost => {
-                    Box::pin(self.compare_send_history(last, input, mailbox, phases)).await
+                    Box::pin(self.compare_send_history(
+                        last,
+                        pending.generation,
+                        input,
+                        mailbox,
+                        phases,
+                    ))
+                    .await
                 }
                 _ => false,
             };
@@ -3762,6 +3769,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         // An interrupt is first in the queue (`Operations::queue` keeps interrupts ahead of every
         // plain send), so it drains first.
         let own_admission = waiting.as_ref().is_some_and(|(id, _)| id.0 == first);
+        if !own_admission {
+            phases.ordered_history = send_preview::OrderedHistory::Off;
+        }
         match send_phase!(
             phases,
             DrainLoad,
@@ -3775,6 +3785,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         let result = self
                             .freeze_plan(&mut start, mailbox.as_deref_mut(), phases)
                             .await;
+                        phases.ordered_history = send_preview::OrderedHistory::Off;
                         phases.plan += started.elapsed();
                         result
                     }

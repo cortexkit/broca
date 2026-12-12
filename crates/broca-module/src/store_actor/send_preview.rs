@@ -7,7 +7,11 @@ use broca_core::run::NoteRouteApply;
 use broca_diagnostics::{spawn_blocking, JobKind};
 use broca_protocol::Message;
 use broca_session_loop::writer::RidingCandidate;
-use broca_session_store::{backend::SessionBackend, session::Session};
+use broca_session_store::{
+    backend::SessionBackend,
+    record::Record,
+    session::{Position, Session},
+};
 use tokio::task::JoinHandle;
 
 use super::{
@@ -24,10 +28,49 @@ pub(super) struct HistoryPhases {
     pub(super) snapshot: Duration,
     pub(super) replay: Duration,
     pub(super) render: Duration,
+    pub(super) wire_render: Duration,
+    pub(super) shape: Duration,
+    pub(super) comparisons: usize,
+    pub(super) previous_warm: usize,
+    pub(super) previous_cold: usize,
+    pub(super) family: Option<broca_provider::spec::WireFamilyId>,
+    pub(super) candidate: BodySize,
+    pub(super) joined: BodySize,
+    pub(super) media_renders: usize,
     #[cfg(test)]
     pub(super) request_replays: usize,
     #[cfg(test)]
     pub(super) media_folds: usize,
+}
+
+#[derive(Default)]
+pub(super) struct BodySize {
+    pub(super) bytes: usize,
+    pub(super) rows: usize,
+}
+
+impl HistoryPhases {
+    fn add(&mut self, measured: Self) {
+        self.snapshot += measured.snapshot;
+        self.replay += measured.replay;
+        self.render += measured.render;
+        self.wire_render += measured.wire_render;
+        self.shape += measured.shape;
+        self.comparisons += measured.comparisons;
+        self.previous_warm += measured.previous_warm;
+        self.previous_cold += measured.previous_cold;
+        self.family = measured.family.or(self.family);
+        self.candidate.bytes += measured.candidate.bytes;
+        self.candidate.rows += measured.candidate.rows;
+        self.joined.bytes += measured.joined.bytes;
+        self.joined.rows += measured.joined.rows;
+        self.media_renders += measured.media_renders;
+        #[cfg(test)]
+        {
+            self.request_replays += measured.request_replays;
+            self.media_folds += measured.media_folds;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -46,6 +89,66 @@ pub(super) struct SendPhases {
     pub(super) hooks: Duration,
     pub(super) recovery: Duration,
     pub(super) setup: Duration,
+    pub(super) ordered_history: OrderedHistory,
+}
+
+/// A comparison can cross the ordered queue write, but not any other change to the log.
+#[derive(Default)]
+pub(super) enum OrderedHistory {
+    #[default]
+    Off,
+    Capture,
+    Compared(Box<Comparison>),
+    Drain(Box<Comparison>),
+}
+
+pub(super) struct Comparison {
+    position: Position,
+    generation: u64,
+    attempt_seq: u64,
+    replay_seq: Option<u64>,
+    input: Vec<Message>,
+    rides: bool,
+}
+
+impl OrderedHistory {
+    pub(super) fn queue_written(
+        &mut self,
+        before: Position,
+        after: Position,
+        records: &[Record],
+        staged_media: bool,
+    ) {
+        let Self::Compared(mut comparison) = std::mem::take(self) else {
+            return;
+        };
+        // These records only keep the input queued; they cannot change the prior attempt's
+        // freeze, the rendered history or its prospective view. In particular the queued
+        // message is not yet a transcript entry. Do not extend the proof to other writes.
+        if comparison.position == before
+            && before.version == after.version
+            && before.log == after.log
+            && !staged_media
+            && matches!(records, [Record::DeliveryOrdered(_), Record::QueuedSend(_)])
+        {
+            comparison.position = after;
+            *self = Self::Drain(comparison);
+        }
+    }
+}
+
+pub(super) fn same_preview_input(before: &[Message], after: &[Message]) -> bool {
+    // Message equality intentionally ignores tags, some of which the wire render reads.
+    before == after
+        && before.iter().zip(after).all(|(a, b)| {
+            let (a, b) = (&a.tags, &b.tags);
+            a.get() == b.get()
+                && a.is_rendered() == b.is_rendered()
+                && a.rides_after_results() == b.rides_after_results()
+                && a.plan_note == b.plan_note
+                && a.legacy_plan_note == b.legacy_plan_note
+                && a.delivery() == b.delivery()
+        })
 }
 
 #[derive(Clone)]
@@ -56,7 +159,7 @@ enum Work {
 }
 
 enum Answer {
-    Compared(bool),
+    Compared(Option<bool>),
     NoteRoute(NoteRouteApply),
     RidingRefresh(Result<bool, String>),
 }
@@ -92,13 +195,42 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     pub(super) async fn compare_send_history(
         &mut self,
         last: &LastSend,
+        generation: u64,
         input: &[Message],
         mailbox: Option<&mut Commands>,
         phases: &mut SendPhases,
     ) -> bool {
+        let ordered = std::mem::take(&mut phases.ordered_history);
+        if let OrderedHistory::Drain(comparison) = &ordered {
+            if comparison.position == self.session.position()
+                && comparison.generation == generation
+                && comparison.attempt_seq == last.attempt_seq
+                && comparison.replay_seq == last.replay_seq
+                && same_preview_input(&comparison.input, input)
+            {
+                return comparison.rides;
+            }
+        }
         let work = Work::Compare(Arc::new((last.clone(), input.to_vec())));
+        let media_renders = phases.preview.history.media_renders;
         match Box::pin(self.history_preview_work(work, mailbox, &mut phases.preview)).await {
-            Answer::Compared(rides) => rides,
+            Answer::Compared(rides) => {
+                if matches!(ordered, OrderedHistory::Capture)
+                    && phases.preview.history.media_renders == media_renders
+                {
+                    if let Some(rides) = rides {
+                        phases.ordered_history = OrderedHistory::Compared(Box::new(Comparison {
+                            position: self.session.position(),
+                            generation,
+                            attempt_seq: last.attempt_seq,
+                            replay_seq: last.replay_seq,
+                            input: input.to_vec(),
+                            rides,
+                        }));
+                    }
+                }
+                rides.unwrap_or(false)
+            }
             _ => unreachable!("a history comparison returns a ride decision"),
         }
     }
@@ -224,14 +356,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             let Ok(Ok((answer, measured))) = result else {
                 break;
             };
-            phases.history.snapshot += measured.snapshot;
-            phases.history.replay += measured.replay;
-            phases.history.render += measured.render;
-            #[cfg(test)]
-            {
-                phases.history.request_replays += measured.request_replays;
-                phases.history.media_folds += measured.media_folds;
-            }
+            phases.history.add(measured);
             if self.session.position() != position {
                 // A read may sync the writer; never use a preview of a different position.
                 continue;

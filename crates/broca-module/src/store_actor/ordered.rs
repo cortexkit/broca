@@ -712,7 +712,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
 
     /// [`Self::queue_ordered`] up to the reply: `Ok(Some(id))` when the queued send `id` may
     /// start its run now, `Err` with every other answer.
-    async fn admit_ordered(
+    pub(super) async fn admit_ordered(
         &mut self,
         start: Start,
         order: DeliveryOrder,
@@ -772,6 +772,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             && self.unfinished_run().is_none()
             && !self.session.operations().owner.needs_admission()
         {
+            phases.ordered_history = super::send_preview::OrderedHistory::Capture;
             let started = std::time::Instant::now();
             let result = self
                 .run_plan(
@@ -804,6 +805,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .await?;
         if let Some(provider) = prepared.refused.clone() {
             return Err(SendOutcome::PreUserUnavailable { provider });
+        }
+        if !super::send_preview::same_preview_input(&request.input, &prepared.input) {
+            phases.ordered_history = super::send_preview::OrderedHistory::Off;
         }
         request.staged_uploads = None;
         // What the send was admitted with that the session doesn't hold yet: a scope it froze or
@@ -932,7 +936,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 SendOutcome::Transient("broca could not queue your message. Try again.".into())
             })?;
         }
-        send_phase!(
+        let before_write = self.session.position();
+        let appended = send_phase!(
             phases,
             OrderedWrite,
             self.append_own_batch_with_media(&records, &staged).await
@@ -946,6 +951,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             );
             SendOutcome::Error(SAVE_SEND_FAILED.into())
         })?;
+        phases.ordered_history.queue_written(
+            before_write,
+            self.session.position(),
+            &appended,
+            !staged.is_empty(),
+        );
         if !expired && order.modes.first() == Some(&DeliveryMode::Steer) {
             let reason = self.steer_yield(
                 request.urgent_yield,

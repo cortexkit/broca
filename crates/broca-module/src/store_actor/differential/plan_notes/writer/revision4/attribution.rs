@@ -334,10 +334,10 @@ pub(super) async fn assert_mid_run_fallback_keeps_the_plan_waiting(
     let mut cached = Default::default();
     let input = &request("next").input;
     let cold = actor
-        .compare_send_history(&last, input, None, &mut replayed)
+        .compare_send_history(&last, 1, input, None, &mut replayed)
         .await;
     let warm = actor
-        .compare_send_history(&last, input, None, &mut cached)
+        .compare_send_history(&last, 1, input, None, &mut cached)
         .await;
     assert_eq!(cold, warm);
     assert_eq!(replayed.preview.history.request_replays, 1);

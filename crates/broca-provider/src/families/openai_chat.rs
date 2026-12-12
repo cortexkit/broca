@@ -20,6 +20,7 @@
 //!    tool-call argument fragments, ends with a `[DONE]` sentinel, and has no
 //!    in-band terminal event — the assembled message is emitted on `finish()`.
 
+use crate::spec::WireFamilyId;
 use broca_protocol::wire_node::Node;
 use broca_protocol::{
     content::{
@@ -325,6 +326,73 @@ fn apply_prompt_cache_hints(body: &mut Value, frozen: &FrozenRenderConfig) {
             crate::cache_hints::openai_prompt_cache_retention_wire_value(retention).to_string(),
         );
     }
+}
+
+/// Count user rows and the last row of each contiguous tool-result group strictly after the
+/// first history difference, without drawing a second body for the preview.
+/// Chat's conversion emits one row per non-tool message, and one per result for tool messages.
+/// Without native media there is no synthetic follow-up user row at the seam. Tool-name alias
+/// changes affect payloads, not these row positions. A fit check can still reject the joined
+/// request, and structured schema placement can depend on the appended messages; leave those
+/// cases to the full renderer.
+pub fn appended_endings_after(
+    frozen: &FrozenRenderConfig,
+    opts: &CallOptions,
+    input: &[Message],
+    candidate: &broca_core::request_shape::RequestShape,
+    change: &broca_core::request_shape::Difference,
+) -> Option<usize> {
+    if frozen.family_id != WireFamilyId::OpenAiChat
+        || frozen.structured_output.is_some()
+        || opts.media_fit.managed()
+        || broca_core::media_provenance::find_supplied_media(&opts.prompt).is_some()
+        || broca_core::media_provenance::find_supplied_media(input).is_some()
+    {
+        return None;
+    }
+    let rows = |message: &Message| {
+        if message.turn_system || message.tool_addition.is_some() {
+            return None;
+        }
+        let count = if message.role == Role::Tool {
+            message
+                .content
+                .iter()
+                .filter(|block| matches!(block, ContentBlock::ToolResult(_)))
+                .count()
+        } else {
+            1
+        };
+        Some(count)
+    };
+    let mut at = candidate.messages.len();
+    let mut count = change.endings_after;
+    let mut tool_end = None;
+    let mut at_seam = true;
+    for message in input {
+        let n = rows(message)?;
+        if n == 0 {
+            continue;
+        }
+        if message.role == Role::Tool {
+            if at_seam && at.checked_sub(1).is_some_and(|last| last > change.at) {
+                for tail in opts.prompt.iter().rev() {
+                    if rows(tail)? != 0 {
+                        // The final history ending moves to the last result in the new group.
+                        count = count.checked_sub(usize::from(tail.role == Role::Tool))?;
+                        break;
+                    }
+                }
+            }
+            tool_end = Some(at + n - 1);
+        } else {
+            count += usize::from(tool_end.take().is_some_and(|end| end > change.at));
+            count += usize::from(message.role == Role::User && at > change.at);
+        }
+        at += n;
+        at_seam = false;
+    }
+    Some(count + usize::from(tool_end.is_some_and(|end| end > change.at)))
 }
 
 fn convert_messages_with_provenance<'a>(

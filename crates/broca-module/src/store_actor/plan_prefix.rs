@@ -21,6 +21,7 @@ pub(super) struct LastSend {
     pub attempt: broca_session_store::record::Attempt,
     pub model: ModelHandle,
     pub replay_seq: Option<u64>,
+    pub attempt_seq: u64,
     variant: Option<String>,
     ran_on_primary: bool,
 }
@@ -177,6 +178,7 @@ impl<B: SessionBackend + Send + Sync + 'static> HistoryPreview<'_, B> {
             attempt,
             model,
             replay_seq,
+            attempt_seq: seq,
             variant,
             ran_on_primary,
         }))
@@ -188,12 +190,13 @@ impl<B: SessionBackend + Send + Sync + 'static> HistoryPreview<'_, B> {
         replay_seq: Option<u64>,
         input: &[Message],
         phases: &mut super::send_preview::HistoryPhases,
-    ) -> bool {
+    ) -> Option<bool> {
+        phases.comparisons += 1;
         match Box::pin(self.exact_history_ride(attempt, replay_seq, input, phases)).await {
-            Ok(rides) => rides,
+            Ok(rides) => Some(rides),
             Err(error) => {
                 tracing::debug!(session = %self.key.session, %error, "the previous request could not be compared");
-                false
+                None
             }
         }
     }
@@ -226,6 +229,11 @@ impl<B: SessionBackend + Send + Sync + 'static> HistoryPreview<'_, B> {
         let held = self
             .request_shapes
             .get_with_history(&digest, replay_seq.filter(|_| !current_freeze));
+        if held.is_some() {
+            phases.previous_warm += 1;
+        } else {
+            phases.previous_cold += 1;
+        }
         let cached_config = held.as_ref().and_then(|held| held.history.as_ref());
         let replay = if held.is_none() || (!current_freeze && cached_config.is_none()) {
             let started = std::time::Instant::now();
@@ -278,36 +286,67 @@ impl<B: SessionBackend + Send + Sync + 'static> HistoryPreview<'_, B> {
         )
         .await;
         phases.replay += started.elapsed();
-        let (mut opts, config, tags) =
+        let (opts, config, tags) =
             history.map_err(|error| format!("render the next request's history: {error:?}"))?;
         let frozen = render_config(&config, target.as_ref())?;
+        phases.family = Some(frozen.family_id);
         let started = std::time::Instant::now();
         // The comparison holds the previous and candidate shapes. Keep the media renderer
         // out of its state machine, including the re-render with the new input.
-        let rendered = Box::pin(self.shape_body(
+        let body = Box::pin(self.shape_body(
             &frozen,
             &opts,
             tags,
             self.session.next_seq().saturating_sub(1),
             phases,
         ))
-        .await
-        .and_then(|body| request_shape::from_body(frozen.family_id, &body));
+        .await;
+        phases.wire_render += started.elapsed();
+        let rendered = body.and_then(|body| {
+            phases.candidate.bytes += body.len();
+            let started = std::time::Instant::now();
+            let shape = request_shape::from_body(frozen.family_id, &body);
+            phases.shape += started.elapsed();
+            shape
+        });
         phases.render += started.elapsed();
         let candidate = rendered?;
+        phases.candidate.rows += candidate.messages.len();
         let started = std::time::Instant::now();
-        let rides = run_start_rides(&previous, &candidate, input, async {
-            opts.prompt.extend_from_slice(input);
-            let body = Box::pin(self.shape_body(
-                &frozen,
-                &opts,
-                tags,
-                self.session.next_seq().saturating_sub(1),
-                phases,
-            ))
-            .await?;
-            Ok(request_shape::from_body(frozen.family_id, &body)?.endings)
-        })
+        let joined_phases = &mut *phases;
+        let joined_frozen = &frozen;
+        let rides = Box::pin(run_start_rides(
+            &previous,
+            &candidate,
+            input,
+            opts,
+            |opts, change| {
+                broca_provider::families::openai_chat::appended_endings_after(
+                    &frozen, opts, input, &candidate, change,
+                )
+            },
+            |mut opts| async move {
+                opts.prompt.extend_from_slice(input);
+                let started = std::time::Instant::now();
+                let body = Box::pin(self.shape_body(
+                    joined_frozen,
+                    &opts,
+                    tags,
+                    self.session.next_seq().saturating_sub(1),
+                    joined_phases,
+                ))
+                .await;
+                joined_phases.wire_render += started.elapsed();
+                let body = body?;
+                joined_phases.joined.bytes += body.len();
+                let started = std::time::Instant::now();
+                let shape = request_shape::from_body(joined_frozen.family_id, &body);
+                joined_phases.shape += started.elapsed();
+                let shape = shape?;
+                joined_phases.joined.rows += shape.messages.len();
+                Ok(shape.endings)
+            },
+        ))
         .await;
         phases.render += started.elapsed();
         rides
@@ -360,8 +399,13 @@ impl<B: SessionBackend + Send + Sync + 'static> HistoryPreview<'_, B> {
         let (tags, through) = replay.media.as_ref().map_or((false, 0), |media| {
             (media.render_tags, media.before_attempt)
         });
-        let body = Box::pin(self.shape_body(&frozen, &request.opts, tags, through, phases)).await?;
-        let shape = request_shape::from_recorded_body(frozen.family_id, request, &body)?;
+        let started = std::time::Instant::now();
+        let body = Box::pin(self.shape_body(&frozen, &request.opts, tags, through, phases)).await;
+        phases.wire_render += started.elapsed();
+        let started = std::time::Instant::now();
+        let shape = request_shape::from_recorded_body(frozen.family_id, request, &body?);
+        phases.shape += started.elapsed();
+        let shape = shape?;
         let shape = Arc::new(shape);
         self.request_shapes
             .remember(request.request_body_sha256.clone(), Arc::clone(&shape));
@@ -383,7 +427,7 @@ impl<B: SessionBackend + Send + Sync + 'static> HistoryPreview<'_, B> {
         opts: &CallOptions,
         render_tags: bool,
         through: u64,
-        _phases: &mut super::send_preview::HistoryPhases,
+        phases: &mut super::send_preview::HistoryPhases,
     ) -> Result<Vec<u8>, String> {
         let frozen = frozen.for_step(opts);
         let config = serde_json::to_value(&*frozen).map_err(|error| error.to_string())?;
@@ -399,6 +443,7 @@ impl<B: SessionBackend + Send + Sync + 'static> HistoryPreview<'_, B> {
                 .render(&config, opts, render_tags, None)
                 .map_err(|error| error.message);
         }
+        phases.media_renders += 1;
         let reader = self
             .readers
             .as_ref()
@@ -414,7 +459,7 @@ impl<B: SessionBackend + Send + Sync + 'static> HistoryPreview<'_, B> {
         }
         #[cfg(test)]
         {
-            _phases.media_folds += 1;
+            phases.media_folds += 1;
         }
         let records = self.session.stored_records(reader());
         let history = Box::pin(records.media_history(through))
@@ -549,11 +594,13 @@ pub(super) fn routed_model(
         .map_err(|error| format!("read the last request's routed model: {error}"))
 }
 
-async fn run_start_rides(
+async fn run_start_rides<T, F: std::future::Future<Output = Result<Box<[usize]>, String>>>(
     previous: &RequestShape,
     candidate: &RequestShape,
     input: &[Message],
-    joined: impl std::future::Future<Output = Result<Box<[usize]>, String>>,
+    opts: T,
+    appended: impl FnOnce(&T, &broca_core::request_shape::Difference) -> Option<usize>,
+    joined: impl FnOnce(T) -> F,
 ) -> Result<bool, String> {
     if input.is_empty() || previous.marker_route || candidate.marker_route {
         return Ok(previous.rides(candidate, 0));
@@ -564,10 +611,13 @@ async fn run_start_rides(
     if change.at_or_before_history {
         return Ok(true);
     }
+    if let Some(endings) = appended(&opts, &change) {
+        return Ok(endings >= 20);
+    }
     // The full render counts one contiguous tool-result group across the input boundary,
     // and doesn't count any input the wire renderer omits. It cannot change the comparison
     // of the two rendered histories above.
-    let endings = joined.await?;
+    let endings = joined(opts).await?;
     Ok(endings.len() - endings.partition_point(|ending| *ending <= change.at) >= 20)
 }
 
@@ -588,6 +638,8 @@ fn render_config(
 }
 
 #[cfg(test)]
+mod joined_tests;
+#[cfg(test)]
 mod media_tests;
 
 #[cfg(test)]
@@ -596,6 +648,15 @@ mod tests {
 
     use broca_protocol::{ContentBlock, Role};
     use broca_provider::spec::WireFamilyId;
+
+    async fn legacy_joined_rides(
+        previous: &RequestShape,
+        candidate: &RequestShape,
+        input: &[Message],
+        joined: impl std::future::Future<Output = Result<Box<[usize]>, String>>,
+    ) -> Result<bool, String> {
+        run_start_rides(previous, candidate, input, (), |_, _| None, |_| joined).await
+    }
 
     #[test]
     fn exact_history_ride_future_stays_small() {
@@ -648,7 +709,7 @@ mod tests {
         joined.push(json!({"role":"tool","content":"leading input result"}));
         let input = [Message::new(Role::Tool, Vec::new())];
         assert_eq!(previous.difference(&history).unwrap().endings_after, 19);
-        assert!(!run_start_rides(&previous, &history, &input, async {
+        assert!(!legacy_joined_rides(&previous, &history, &input, async {
             Ok(shape(joined.clone()).endings)
         })
         .await
@@ -663,7 +724,7 @@ mod tests {
                 }],
             ),
         ];
-        assert!(run_start_rides(&previous, &history, &input, async {
+        assert!(legacy_joined_rides(&previous, &history, &input, async {
             Ok(shape(joined).endings)
         })
         .await
@@ -690,7 +751,7 @@ mod tests {
         let previous = render("old");
         let history = render("edited");
         let input = [Message::new(Role::User, Vec::new())];
-        assert!(!run_start_rides(&previous, &history, &input, async {
+        assert!(!legacy_joined_rides(&previous, &history, &input, async {
             Ok(history.endings.clone())
         })
         .await
@@ -780,14 +841,14 @@ mod tests {
             assert_eq!(old.difference(&edited).unwrap().endings_after, count);
             assert_eq!(old.rides(&edited, 0), count >= 20);
             assert_eq!(
-                run_start_rides(&old, &edited, &input, async {
+                legacy_joined_rides(&old, &edited, &input, async {
                     Ok(render("edited", count + 1).endings)
                 })
                 .await
                 .unwrap(),
                 count >= 19
             );
-            assert!(!run_start_rides(&old, &old, &input, async {
+            assert!(!legacy_joined_rides(&old, &old, &input, async {
                 panic!("unchanged history needs no input render")
             })
             .await

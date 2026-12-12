@@ -668,12 +668,12 @@ async fn plan_after_last_send(case: LastSend) -> bool {
         let input = &request("r3").input;
         let mut replayed = crate::store_actor::send_preview::SendPhases::default();
         let cold = actor
-            .compare_send_history(&last, input, None, &mut replayed)
+            .compare_send_history(&last, 1, input, None, &mut replayed)
             .await;
         assert_eq!(replayed.preview.history.request_replays, 1);
         let mut cached = crate::store_actor::send_preview::SendPhases::default();
         let warm = actor
-            .compare_send_history(&last, input, None, &mut cached)
+            .compare_send_history(&last, 1, input, None, &mut cached)
             .await;
         assert_eq!(cold, warm);
         assert_eq!(cached.preview.history.request_replays, 0);
@@ -802,7 +802,7 @@ async fn history_edit(
                 let mut phases = Default::default();
                 assert!(
                     !actor
-                        .compare_send_history(&last, &request("r3").input, None, &mut phases)
+                        .compare_send_history(&last, 1, &request("r3").input, None, &mut phases)
                         .await
                 );
                 assert_eq!(phases.preview.history.request_replays, 1);

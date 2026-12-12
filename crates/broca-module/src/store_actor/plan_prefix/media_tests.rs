@@ -296,7 +296,7 @@ async fn first_media_comparison_reuses_the_build_after_open_without_a_saved_inde
     let last = actor.last_send().await.unwrap().unwrap();
     let mut phases = SendPhases::default();
     let first = actor
-        .compare_send_history(&last, &[], None, &mut phases)
+        .compare_send_history(&last, 1, &[], None, &mut phases)
         .await;
     assert_eq!(phases.preview.history.request_replays, 0);
     assert_eq!(phases.preview.history.media_folds, 0);
@@ -308,7 +308,7 @@ async fn first_media_comparison_reuses_the_build_after_open_without_a_saved_inde
     };
     let mut phases = Default::default();
     assert_eq!(
-        first,
+        Some(first),
         full.history_rides(&attempt, last.replay_seq, &[], &mut phases)
             .await
     );
