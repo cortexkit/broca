@@ -171,10 +171,10 @@ mod tests {
         assert_eq!(first.window_id, next.window_id);
         assert_ne!(first.thread_id, first.session_id);
         assert_ne!(first.turn_id, next.turn_id);
-        assert!(first.user_agent.starts_with("codex_cli_rs/0.177.1 ("));
+        assert!(first.user_agent.starts_with("codex_cli_rs/0.177.4 ("));
         let os = os_info::get();
         let real_host_prefix = format!(
-            "codex_cli_rs/0.177.1 ({} {}; {}) ",
+            "codex_cli_rs/0.177.4 ({} {}; {}) ",
             os.os_type(),
             os.version(),
             os.architecture().unwrap_or("unknown")

@@ -10,7 +10,7 @@
 //!   as raw provider items in reply order and sent back unchanged; the clock is never dispatched
 //!   by Model Runner. When the latest deadline has passed, a `configuration_update` renews it.
 //! - **ChatGPT sign-ins** (the ChatGPT Responses family). The server runs no loop, so Model
-//!   Runner does what Codex `rust-v0.177.3` does: `reasoning.effort` is `"disabled"`, the
+//!   Runner does what Codex `rust-v0.177.4` does: `reasoning.effort` is `"disabled"`, the
 //!   persistent instructions and the task deadline go in as developer messages, the deadline is
 //!   renewed every `refresh_interval_seconds`, current-time reminders are added, and Model
 //!   Runner serves the `clock.curr_time` and `clock.sleep` tools itself. Every text here is
@@ -615,7 +615,7 @@ pub fn reasoning_deadline_ms(item: &str) -> Result<Option<u64>, String> {
 }
 
 /// Codex's built-in persistent-mode instructions (`codex-rs/prompts/templates/persistent_mode.md`
-/// at `rust-v0.177.3`, Apache-2.0), used when ChatGPT's models endpoint serves none.
+/// at `rust-v0.177.4`, Apache-2.0), used when ChatGPT's models endpoint serves none.
 pub const CODEX_PERSISTENT_INSTRUCTIONS: &str =
     include_str!("persistent_reasoning/codex_persistent_mode.md");
 
@@ -626,7 +626,7 @@ pub const ASYNC_MESSAGE_TOOL: &str = "functions.send_user_message_async";
 
 /// The Codex release whose models-endpoint request Model Runner makes: the endpoint serves a
 /// model's persistent texts only to clients at or after the version the model names.
-pub const CHATGPT_MODELS_CLIENT_VERSION: &str = "0.177.3";
+pub const CHATGPT_MODELS_CLIENT_VERSION: &str = "0.177.4";
 
 /// How long one sign-in's models-endpoint answer is reused: Codex's models cache lifetime.
 pub const CHATGPT_MODELS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(300);

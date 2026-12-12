@@ -576,7 +576,7 @@ fn models_endpoint_texts_are_read_as_codex_reads_them() {
     assert!(served_persistent_texts(&models, "gpt-missing").is_err());
     assert_eq!(
         chatgpt_models_url("https://chatgpt.com/backend-api/codex/"),
-        "https://chatgpt.com/backend-api/codex/models?client_version=0.177.3"
+        "https://chatgpt.com/backend-api/codex/models?client_version=0.177.4"
     );
 }
 
