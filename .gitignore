@@ -26,11 +26,12 @@
 /.alfonso
 /.prefrontal
 /.opencode
-/.agents
+# Skills are tracked in .agents/skills/ (the Agent Skills layout); anything else there is local.
+/.agents/*
+!/.agents/skills/
 # CortexKit layout: internal docs, scripts and tool state stay out of git.
 /.cortexkit/*
 !/.cortexkit/release-notes/
-!/.cortexkit/skills/
 !/.cortexkit/rules/
 !/.cortexkit/WORKER.md
 
