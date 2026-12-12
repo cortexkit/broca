@@ -16,7 +16,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::backend::SessionBackend;
-use crate::record::Record;
+use crate::record::{Record, Stream};
 
 use super::{Session, SessionError};
 
@@ -271,6 +271,20 @@ impl KeptRecords {
     /// records are whole: only transcript records are ever released.
     pub(super) fn tail(&self) -> (&[(u64, Record)], bool) {
         (&self.records, self.whole)
+    }
+
+    /// Borrows ledger records from `first`. Returns `None` when the kept suffix does not cover
+    /// the request and the caller must read the open log.
+    pub(super) fn ledger_from(&self, first: u64) -> Option<impl Iterator<Item = &(u64, Record)>> {
+        if first < self.from && !self.whole {
+            return None;
+        }
+        let start = self.records.partition_point(|(seq, _)| *seq < first);
+        Some(
+            self.records[start..]
+                .iter()
+                .filter(|(_, record)| record.stream() == Stream::Ledger),
+        )
     }
 
     /// The seq of the run start of the run `run_id`, when it is the latest run start and kept.

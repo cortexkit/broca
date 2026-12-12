@@ -12,8 +12,15 @@ impl<B: SessionBackend> Session<B> {
     ) -> Result<(), SessionError> {
         if self.place().sealed_reach(0) {
             self.storage_read()?;
-            self.visit_sealed(0, u64::MAX, |seq, record| visit(seq, &record))
-                .await?;
+            self.visit_sealed(
+                0,
+                u64::MAX,
+                &[Stream::Ledger, Stream::Transcript],
+                |seq, record| {
+                    visit(seq, &record);
+                },
+            )
+            .await?;
         }
         if let Some(records) = self.reads_kept().then(|| self.kept.whole()).flatten() {
             for (seq, record) in records {
@@ -36,6 +43,7 @@ impl<B: SessionBackend> Session<B> {
         &self,
         first: u64,
         last: u64,
+        streams: &[Stream],
         mut visit: impl FnMut(u64, Record),
     ) -> Result<(), SessionError> {
         let key = self.key.frame_key();
@@ -46,7 +54,11 @@ impl<B: SessionBackend> Session<B> {
             key: &key,
             fanout: crate::directory::FANOUT,
         };
-        for dir in [&self.head.ledger_dir, &self.head.transcript_dir] {
+        for stream in streams {
+            let dir = match stream {
+                Stream::Ledger => &self.head.ledger_dir,
+                Stream::Transcript => &self.head.transcript_dir,
+            };
             if dir.as_ref().is_none_or(|root| root.last_seq < first) {
                 continue;
             }

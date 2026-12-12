@@ -103,8 +103,9 @@ impl Timer {
         Ok(self.fold.seconds())
     }
 
-    /// Folds the records appended since the last fold. Reading the whole session instead would
-    /// cost a long session its log's length after every write.
+    /// Folds ledger records appended since the last fold. Every legacy retention event lives in
+    /// the ledger, so unreadable ledger data still refuses the decision, but unrelated sealed
+    /// transcript content does not have to be read or checked.
     async fn catch_up<B: SessionBackend>(
         &mut self,
         session: &Session<B>,
@@ -117,7 +118,7 @@ impl Timer {
         if next == self.at {
             return Ok(());
         }
-        let records = session.records_from(self.at).await?;
+        let records = session.ledger_records_from(self.at).await?;
         #[cfg(test)]
         {
             self.records_read += records.len();

@@ -27,7 +27,7 @@ use crate::backend::SessionBackend;
 use crate::directory::Pages;
 use crate::fold::conversation::{Conversation, EntryState, NotHeld};
 use crate::idindex::{self, IdKind, IndexPages, IndexRoot};
-use crate::record::Record;
+use crate::record::{Record, Stream};
 use crate::segment::SegmentLayout;
 
 use super::{EnrollmentOverlay, Session, SessionError};
@@ -1290,9 +1290,14 @@ impl<B: SessionBackend> Session<B> {
         last: u64,
     ) -> Result<BTreeMap<u64, Record>, SessionError> {
         let mut records = BTreeMap::new();
-        self.visit_sealed(first, last, |seq, record| {
-            records.insert(seq, record);
-        })
+        self.visit_sealed(
+            first,
+            last,
+            &[Stream::Ledger, Stream::Transcript],
+            |seq, record| {
+                records.insert(seq, record);
+            },
+        )
         .await?;
         Ok(records)
     }
@@ -1384,6 +1389,44 @@ impl<B: SessionBackend> Session<B> {
     /// A record a seal kept in the open log is read once.
     pub async fn records_from(&self, first: u64) -> Result<Vec<(u64, Record)>, SessionError> {
         self.records_between(first, u64::MAX).await
+    }
+
+    /// Ledger records from `first` in sequence order, without reading sealed transcript objects.
+    /// Records in the open log (from memory when covered) replace sealed copies at the same seq.
+    pub async fn ledger_records_from(
+        &self,
+        first: u64,
+    ) -> Result<Vec<(u64, Record)>, SessionError> {
+        let mut records = BTreeMap::new();
+        if self
+            .head
+            .ledger_dir
+            .as_ref()
+            .is_some_and(|root| root.last_seq >= first)
+        {
+            self.storage_read()?;
+            self.visit_sealed(first, u64::MAX, &[Stream::Ledger], |seq, record| {
+                records.insert(seq, record);
+            })
+            .await?;
+        }
+        let kept = self
+            .reads_kept()
+            .then(|| self.kept.ledger_from(first))
+            .flatten();
+        if let Some(kept) = kept {
+            records.extend(kept.cloned());
+        } else {
+            self.storage_read()?;
+            self.place()
+                .visit_open_batches(|batch| {
+                    records.extend(batch.records.into_iter().filter(|(seq, record)| {
+                        *seq >= first && record.stream() == Stream::Ledger
+                    }));
+                })
+                .await?;
+        }
+        Ok(records.into_iter().collect())
     }
 
     /// Every record of both streams from seq `first` through seq `last`, sealed or in the open

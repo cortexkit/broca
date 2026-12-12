@@ -20,7 +20,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             let frozen = self.freeze_plan(&mut start, mailbox.as_deref_mut(), phases).await;
             phases.plan += plan_started.elapsed();
             frozen?;
-            let staged = self.stage_media(&mut start.request, None).await?;
+            let staged = send_phase!(phases, Media, self.stage_media(&mut start.request, None).await)?;
             for item in &staged {
                 self.held.hold(&item.reference, Arc::clone(&item.bytes));
             }
@@ -29,7 +29,6 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 .retention
                 .map(|_| (self.now_ms)())
                 .or_else(broca_core::clock::epoch_millis);
-            let hook_started = std::time::Instant::now();
             let prepared = self
                 .transform_input(
                     start.request.input.clone(),
@@ -37,10 +36,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     start.manifest.as_deref(),
                     start.scope.as_ref(),
                     at_ms,
-                    &mut reply,
+                    (&mut reply, phases),
                 )
                 .await;
-            phases.hooks += hook_started.elapsed();
             let prepared = prepared
                 .map_err(|outcome| {
                     warn_refusal(&self.key, Some(&start.run_id.0), "input preparation failed", &outcome);
@@ -63,11 +61,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             }
         };
         if self.is_accepting_drain() {
+            phases.details.branch = Some("start_to_drain_queue");
             self.held.clear();
             let outcome = if let Some(provider) = prepared.refused.clone() {
                 SendOutcome::PreUserUnavailable { provider }
             } else {
-                self.queue_transformed(start, delivery, prepared, &staged)
+                self.queue_transformed(start, delivery, prepared, &staged, phases)
                     .await
             };
             let _ = reply.send(outcome);
@@ -120,14 +119,19 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         submission_id: String,
         error: String,
         waiting: &mut Option<(broca_protocol::SubmissionId, oneshot::Sender<SendOutcome>)>,
+        phases: &mut send_preview::SendPhases,
     ) {
         let submission = broca_protocol::SubmissionId(submission_id);
         let run_id = crate::actor::run_id_of_queued(&submission);
         let refusal = broca_core::RunError::Config(format!(
             "the queued send could not be read back to start its run: {error}"
         ));
-        match self.end_refused_drain(&submission, &run_id, refusal).await {
-            Ok(()) => Box::pin(self.drain_once(waiting)).await,
+        match send_phase!(
+            phases,
+            DrainEnd,
+            self.end_refused_drain(&submission, &run_id, refusal).await
+        ) {
+            Ok(()) => Box::pin(self.drain_once(waiting, phases)).await,
             // The send stays queued, and the queue waits for the next drain.
             Err(ended) => tracing::error!(
                 target: "broca.store_actor",
@@ -152,13 +156,22 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         mut start: Start,
         delivery: broca_protocol::Delivery,
         reply: &mut oneshot::Sender<SendOutcome>,
+        phases: &mut send_preview::SendPhases,
     ) -> SendOutcome {
-        if let Some(retry) = self.retry_of_queued_send(&start, delivery).await {
+        if let Some(retry) = send_phase!(
+            phases,
+            QueueLookup,
+            self.retry_of_queued_send(&start, delivery).await
+        ) {
             return retry;
         }
         // A send's attachments are staged into its input and checked before its input
         // transforms; the queued record keeps them.
-        let staged = match self.stage_media(&mut start.request, None).await {
+        let staged = match send_phase!(
+            phases,
+            Media,
+            self.stage_media(&mut start.request, None).await
+        ) {
             Ok(staged) => staged,
             Err(outcome) => return outcome,
         };
@@ -194,7 +207,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 },
                 self.retention_timestamp()
                     .or_else(broca_core::clock::epoch_millis),
-                reply,
+                (reply, phases),
             )
             .await
         {
@@ -204,7 +217,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         if let Some(provider) = prepared.refused.clone() {
             return SendOutcome::PreUserUnavailable { provider };
         }
-        self.queue_transformed(start, delivery, prepared, &staged)
+        self.queue_transformed(start, delivery, prepared, &staged, phases)
             .await
     }
 
@@ -266,6 +279,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         delivery: broca_protocol::Delivery,
         prepared: crate::actor::pre_user::PreparedInput,
         staged: &[crate::person_media::StagedMedia],
+        phases: &mut send_preview::SendPhases,
     ) -> SendOutcome {
         let Start {
             run_id,
@@ -362,7 +376,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             }
         };
         let batch = self.with_retention_set(record, start_prepared.retention_policy);
-        if let Err(error) = self.append_own_batch_with_media(&batch, staged).await {
+        if let Err(error) = send_phase!(
+            phases,
+            QueueWrite,
+            self.append_own_batch_with_media(&batch, staged).await
+        ) {
             warn_refusal(
                 &self.key,
                 Some(&run_id.0),

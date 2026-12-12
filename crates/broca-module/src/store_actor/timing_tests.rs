@@ -83,27 +83,33 @@ async fn slow_send_timing_names_the_phases_but_does_not_count_preview_wait_as_a_
     let started = tokio::time::Instant::now();
     tokio::time::advance(Duration::from_secs(2)).await;
     let capture = LogCapture::new();
+    let mut phases = SendPhases {
+        plan: Duration::from_millis(1700),
+        preview: PreviewPhases {
+            total: Duration::from_millis(1650),
+            wait: Duration::from_millis(1600),
+            readable_wait: Duration::from_millis(1600),
+            history: HistoryPhases {
+                snapshot: Duration::from_millis(50),
+                replay: Duration::from_millis(200),
+                render: Duration::from_millis(1300),
+            },
+        },
+        hooks: Duration::from_millis(100),
+        recovery: Duration::from_millis(25),
+        setup: Duration::from_millis(75),
+        ..Default::default()
+    };
+    phases.details.requested_delivery = Some("steer");
+    phases.details.delivery = Some("ordered");
+    phases.details.branch = Some("ordered_idle_start");
+    phases.details.note(
+        super::timing::SendPhase::Retention,
+        Duration::from_micros(500),
+    );
     capture
         .scope_future(async {
-            actor.report_event_hold(
-                Some(("Send", started)),
-                &commands,
-                &SendPhases {
-                    plan: Duration::from_millis(1700),
-                    preview: PreviewPhases {
-                        total: Duration::from_millis(1650),
-                        wait: Duration::from_millis(1600),
-                        history: HistoryPhases {
-                            snapshot: Duration::from_millis(50),
-                            replay: Duration::from_millis(200),
-                            render: Duration::from_millis(1300),
-                        },
-                    },
-                    hooks: Duration::from_millis(100),
-                    recovery: Duration::from_millis(25),
-                    setup: Duration::from_millis(75),
-                },
-            );
+            actor.report_event_hold(Some(("Send", started)), &commands, &phases);
         })
         .await;
     let events = capture.events();
@@ -113,7 +119,12 @@ async fn slow_send_timing_names_the_phases_but_does_not_count_preview_wait_as_a_
     for (field, value) in [
         ("elapsed_ms", "2000"),
         ("hold_ms", "400"),
+        ("requested_delivery", "steer"),
+        ("delivery", "ordered"),
+        ("branch", "ordered_idle_start"),
+        ("phase_us", "{\"retention\": 500}"),
         ("preview_wait_ms", "1600"),
+        ("preview_readable_ms", "1600"),
         ("plan_ms", "1700"),
         ("preview_ms", "1650"),
         ("snapshot_ms", "50"),
@@ -125,6 +136,36 @@ async fn slow_send_timing_names_the_phases_but_does_not_count_preview_wait_as_a_
     ] {
         assert_eq!(phase.fields[field], value, "{field}");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn preview_without_a_readable_mailbox_still_holds_the_send_actor() {
+    let actor = timing_actor("send-timing").await;
+    let (_commands, receiver) = mpsc::unbounded_channel();
+    let commands = Commands::from(receiver);
+    let started = tokio::time::Instant::now();
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let capture = LogCapture::new();
+    capture
+        .scope_future(async {
+            actor.report_event_hold(
+                Some(("Send", started)),
+                &commands,
+                &SendPhases {
+                    preview: PreviewPhases {
+                        total: Duration::from_secs(2),
+                        wait: Duration::from_secs(2),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+        })
+        .await;
+    let events = capture.events();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].message(), "slow store actor hold");
+    assert_eq!(events[0].fields["hold_ms"], "2000");
 }
 
 #[tokio::test(start_paused = true)]
@@ -144,6 +185,7 @@ async fn slow_riding_refresh_timing_reports_the_preview_and_its_phases() {
                     preview: PreviewPhases {
                         total: Duration::from_millis(1600),
                         wait: Duration::from_millis(1500),
+                        readable_wait: Duration::from_millis(1500),
                         history: HistoryPhases {
                             snapshot: Duration::from_millis(300),
                             replay: Duration::from_millis(800),

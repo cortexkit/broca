@@ -480,6 +480,18 @@ async fn media_built(
     }
 }
 
+macro_rules! send_phase {
+    ($phases:expr, $phase:ident, $work:expr) => {{
+        let started = std::time::Instant::now();
+        let output = $work;
+        $phases.details.note(
+            $crate::store_actor::timing::SendPhase::$phase,
+            started.elapsed(),
+        );
+        output
+    }};
+}
+
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// Serves `commands` until the session goes away: when the channel closes. Returns the
     /// session, for whoever closes it. A run still running when the channel closes is ended as a
@@ -1244,6 +1256,19 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         mailbox: Option<&mut Commands>,
         phases: &mut send_preview::SendPhases,
     ) -> bool {
+        if let LineageCmd::Send {
+            delivery, order, ..
+        } = &command
+        {
+            let delivery = if order.is_some() {
+                "ordered"
+            } else {
+                delivery.as_str()
+            };
+            phases.details.requested_delivery = Some(delivery);
+            phases.details.delivery = Some(delivery);
+            phases.details.branch = Some("admission");
+        }
         let waits_for_probe = matches!(
             &command,
             LineageCmd::Send { key, delivery, order, .. }
@@ -1251,6 +1276,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     || (order.is_none() && *delivery == broca_protocol::Delivery::Interrupt)
         );
         if waits_for_probe && self.sign_in_probing() {
+            phases.details.branch = Some("parked_probe");
             self.awaiting_probe.push(command);
             return false;
         }
@@ -1289,14 +1315,20 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     return false;
                 }
                 if self.session.operations().owner.awaiting_import_admission() {
-                    if let Err(outcome) = self
-                        .send_scope(&run_id, &request, delivery, false, false)
-                        .await
-                    {
+                    if let Err(outcome) = send_phase!(
+                        phases,
+                        Scope,
+                        self.send_scope(&run_id, &request, delivery, false, false)
+                            .await
+                    ) {
                         let _ = reply.send(outcome);
                         return false;
                     }
-                    if let Err(outcome) = self.check_move_start(&request, plan.as_deref()).await {
+                    if let Err(outcome) = send_phase!(
+                        phases,
+                        ImportReceipt,
+                        self.check_move_start(&request, plan.as_deref()).await
+                    ) {
                         let _ = reply.send(outcome);
                         return false;
                     }
@@ -1348,13 +1380,14 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         }
                     }
                 };
-                let retention = match self.send_retention(retention).await {
-                    Ok(retention) => retention,
-                    Err(outcome) => {
-                        let _ = reply.send(outcome);
-                        return false;
-                    }
-                };
+                let retention =
+                    match send_phase!(phases, Retention, self.send_retention(retention).await) {
+                        Ok(retention) => retention,
+                        Err(outcome) => {
+                            let _ = reply.send(outcome);
+                            return false;
+                        }
+                    };
                 // Checked against the principal the send came under, before a plan sender's send
                 // goes on under the session's.
                 let retention_policy = match self.admit_storage_policy(&request) {
@@ -1377,7 +1410,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 let joins_run = self.joining_run_id().is_some();
                 if let Some(structured_output) = &request.structured_output {
                     let joins_active_run = delivery == broca_protocol::Delivery::Steer && joins_run;
-                    let latest = match self.latest_admission() {
+                    let latest = match send_phase!(phases, FrozenSettings, self.latest_admission())
+                    {
                         Ok(latest) => latest,
                         Err(error) => {
                             let _ = reply.send(SendOutcome::Error(error));
@@ -1409,7 +1443,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 if order.is_none() {
                     match self.string_sender(&request, delivery) {
                         Ok(crate::actor::StringSender::Owner) => {}
-                        Ok(crate::actor::StringSender::AsOrder(as_order)) => order = Some(as_order),
+                        Ok(crate::actor::StringSender::AsOrder(as_order)) => {
+                            order = Some(as_order);
+                            phases.details.delivery = Some("ordered");
+                        }
                         Ok(crate::actor::StringSender::Interrupt(owner)) => {
                             ordered_by = request.principal.replace(owner);
                             request.scope = broca_protocol::SendScope::Internal;
@@ -1427,10 +1464,19 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 if let Some(order) = &order {
                     let admitted = match self.ordered_sender(&request, order, &key) {
                         Ok(owner) => match &order.template {
-                            Some(template) => self
-                                .ordered_template_input(&mut request, template, &run_id, &key)
+                            Some(template) => send_phase!(
+                                phases,
+                                OrderedTemplate,
+                                self.ordered_template_input(
+                                    &mut request,
+                                    template,
+                                    &run_id,
+                                    &key,
+                                    phases
+                                )
                                 .await
-                                .map(|()| owner),
+                            )
+                            .map(|()| owner),
                             None => Ok(owner),
                         },
                         Err(outcome) => Err(outcome),
@@ -1450,14 +1496,16 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 // A plan-named module's keyed send takes the run id its `send_id` derives only
                 // while no other sender's send holds it; another sender's send under the same
                 // `send_id` is a different send.
-                let run_id = match self
-                    .sender_run_id(
+                let run_id = match send_phase!(
+                    phases,
+                    SenderLookup,
+                    self.sender_run_id(
                         &run_id,
                         &key,
                         ordered_by.as_ref().or(request.principal.as_ref()),
                     )
                     .await
-                {
+                ) {
                     Ok(run_id) => run_id,
                     Err(error) => {
                         warn_refusal(
@@ -1472,30 +1520,33 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 };
                 // Whether the queue holds work that starts a run on its own, which a send that
                 // would freeze the session's scope, or start a run now, has to wait behind.
-                let queue_starts_runs = match self.queue_starts_runs().await {
-                    Ok(starts) => starts,
-                    Err(error) => {
-                        warn_refusal(
-                            &self.key,
-                            Some(&run_id.0),
-                            "check queued sends before admission",
-                            error,
-                        );
-                        let _ = reply.send(SendOutcome::Transient(
-                            "broca could not check this session's queued messages. Try again."
-                                .into(),
-                        ));
-                        return false;
-                    }
-                };
+                let queue_starts_runs =
+                    match send_phase!(phases, QueueState, self.queue_starts_runs().await) {
+                        Ok(starts) => starts,
+                        Err(error) => {
+                            warn_refusal(
+                                &self.key,
+                                Some(&run_id.0),
+                                "check queued sends before admission",
+                                error,
+                            );
+                            let _ = reply.send(SendOutcome::Transient(
+                                "broca could not check this session's queued messages. Try again."
+                                    .into(),
+                            ));
+                            return false;
+                        }
+                    };
                 // The owner and scope check comes first: a send the session's history refuses
                 // is refused before any retry is answered.
                 let planned_tools = plan
                     .as_ref()
                     .and_then(|plan| plan.manifest.as_ref())
                     .is_some_and(|manifest| !manifest.tools.is_empty());
-                let scope = match self
-                    .send_scope(
+                let scope = match send_phase!(
+                    phases,
+                    Scope,
+                    self.send_scope(
                         &run_id,
                         &request,
                         delivery,
@@ -1503,7 +1554,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         queue_starts_runs,
                     )
                     .await
-                {
+                ) {
                     Ok(scope) => scope,
                     Err(outcome) => {
                         let _ = reply.send(outcome);
@@ -1516,7 +1567,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 // `send_id` is not refused here: its payload meets the retry's identity
                 // comparison instead. An internal send keyed by run id carries the session's
                 // own tools, so it is refused only when the session's fetch plan owns them.
-                let frozen = match self.frozen_manifest() {
+                let frozen = match send_phase!(phases, FrozenSettings, self.frozen_manifest()) {
                     Ok(frozen) => frozen,
                     Err(error) => {
                         let _ = reply.send(SendOutcome::Transient(error));
@@ -1525,7 +1576,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 };
                 if request.tools.is_some() {
                     let retry = match key.send_id() {
-                        Some(send_id) => match self.recorded_send(&run_id, send_id).await {
+                        Some(send_id) => match send_phase!(
+                            phases,
+                            RecordedSend,
+                            self.recorded_send(&run_id, send_id).await
+                        ) {
                             Ok(recorded) => recorded,
                             Err(error) => {
                                 let _ = reply.send(SendOutcome::Error(error));
@@ -1635,8 +1690,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     // A keyed send arriving while a sign-in probe decided waited for that
                     // decision (`awaiting_probe`), so a retry of the paused send finds the run
                     // either still paused, and resumes it below, or running again.
-                    match self
-                        .keyed(retries::KeyedSend {
+                    match send_phase!(
+                        phases,
+                        Keyed,
+                        self.keyed(retries::KeyedSend {
                             run_id: &run_id,
                             key: &key,
                             request: &request,
@@ -1647,13 +1704,15 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                             legacy_steers: ordered_by.is_none(),
                         })
                         .await
-                    {
+                    ) {
                         Ok(Keyed::Answered(outcome)) => {
+                            phases.details.branch = Some("keyed_reply");
                             let _ = reply.send(outcome);
                             return false;
                         }
                         Ok(Keyed::Fresh(digest)) => identity = Some(digest),
                         Ok(Keyed::Resume) => {
+                            phases.details.branch = Some("resume_auth");
                             let start = Start {
                                 conversation_key,
                                 run_id: run_id.clone(),
@@ -1670,7 +1729,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                                 // The resumed run's start is already durable, with its marks.
                                 message_marks: None,
                             };
-                            let mode = self.sign_in_recheck_mode().await;
+                            let mode =
+                                send_phase!(phases, SignIn, self.sign_in_recheck_mode().await);
                             if self.is_accepting_drain() {
                                 let _ = reply.send(SendOutcome::Paused {
                                     run_id,
@@ -1678,7 +1738,15 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                                     delivered: None,
                                 });
                             } else {
-                                self.start_run(start, None, Some(reply), mode).await;
+                                self.start_run_with_preview(
+                                    start,
+                                    None,
+                                    Some(reply),
+                                    mode,
+                                    None,
+                                    phases,
+                                )
+                                .await;
                             }
                             return false;
                         }
@@ -1745,7 +1813,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 // sends name parameters in `inherit_frozen`. The fill comes after the retry
                 // lookup above, which matches the send as it arrived.
                 if !request.inherit_frozen.is_empty() {
-                    match self.latest_run_config() {
+                    match send_phase!(phases, FrozenSettings, self.latest_run_config()) {
                         Ok(Some(config)) => {
                             crate::actor::inherit_frozen_parameters(&mut request, &config)
                         }
@@ -1809,29 +1877,35 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         }
                         // The model stays left to the session, as recorded by
                         // `record_frozen_model`.
-                        None => match self.latest_admission() {
-                            Ok(Some(latest)) => {
-                                request.model = latest.model;
-                                request.variant = latest.variant;
-                            }
-                            Ok(None) => {
-                                let _ = reply.send(SendOutcome::Error(
-                                    "a send left its model to the session, which has no \
+                        None => {
+                            match send_phase!(phases, FrozenSettings, self.latest_admission()) {
+                                Ok(Some(latest)) => {
+                                    request.model = latest.model;
+                                    request.variant = latest.variant;
+                                }
+                                Ok(None) => {
+                                    let _ = reply.send(SendOutcome::Error(
+                                        "a send left its model to the session, which has no \
                                      episode to take it from"
-                                        .into(),
-                                ));
-                                return false;
+                                            .into(),
+                                    ));
+                                    return false;
+                                }
+                                Err(error) => {
+                                    let _ = reply.send(SendOutcome::Error(error));
+                                    return false;
+                                }
                             }
-                            Err(error) => {
-                                let _ = reply.send(SendOutcome::Error(error));
-                                return false;
-                            }
-                        },
+                        }
                     }
                 }
                 // A send's service tier level is admitted once its model is known, before the
                 // plan's model-bearing items are checked.
-                if let Err(outcome) = self.admit_service_tier(&mut request, manifest.as_deref()) {
+                if let Err(outcome) = send_phase!(
+                    phases,
+                    FrozenSettings,
+                    self.admit_service_tier(&mut request, manifest.as_deref())
+                ) {
                     let _ = reply.send(outcome);
                     return false;
                 }
@@ -1845,7 +1919,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         .inherit_frozen
                         .contains(&broca_protocol::request::InheritedParam::Model)
                     {
-                        match self.latest_admission() {
+                        match send_phase!(phases, FrozenSettings, self.latest_admission()) {
                             Ok(latest) => latest.map(|latest| (latest.model, latest.variant)),
                             Err(error) => {
                                 let _ = reply.send(SendOutcome::Transient(error));
@@ -1908,6 +1982,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                             _ => None,
                         };
                         if let Some(refusal) = refusal {
+                            phases.details.branch = Some("paused_refusal");
                             let _ = reply.send(refusal);
                             return false;
                         }
@@ -1935,20 +2010,30 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     message_marks,
                 };
                 if let Some(order) = order {
-                    self.queue_ordered(start, order, ordered_by, reply).await;
+                    phases.details.branch = Some("ordered_queue");
+                    self.queue_ordered(start, order, ordered_by, reply, phases)
+                        .await;
                 } else if steering && (self.run.is_some() || self.waiting_on_hold()) {
-                    let outcome = self.steer(start, stop_sequences_named, &mut reply).await;
+                    phases.details.branch = Some(if self.run.is_some() {
+                        "steer_active"
+                    } else {
+                        "steer_tool_held"
+                    });
+                    let outcome = self
+                        .steer(start, stop_sequences_named, &mut reply, phases)
+                        .await;
                     let _ = reply.send(outcome);
                 } else if interrupting && self.run.is_some() {
+                    phases.details.branch = Some("interrupt_active");
                     // The order guarantees that the interrupt's message is durable and queued
                     // ahead of every plain send before the running run is told to stop. A crash
                     // in between leaves the run unfinished with the interrupt at the queue's
                     // head, which the next open seals and drains (`recover`). The run ends
                     // `Cancelled`, and its end drains the interrupt.
-                    let outcome = self.queue(start, delivery, &mut reply).await;
+                    let outcome = self.queue(start, delivery, &mut reply, phases).await;
                     if matches!(outcome, SendOutcome::Pending { .. }) {
                         if let Some(active) = &self.run {
-                            active.cancel.cancel();
+                            send_phase!(phases, InterruptSignal, active.cancel.cancel());
                         }
                     }
                     let _ = reply.send(outcome);
@@ -1957,9 +2042,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     // Only what the pause check above lets through gets here: an interrupt behind
                     // any pause but calls a provider holds, and a steer behind a restart.
                     let outcome = if interrupting {
-                        self.interrupt_paused(start, &mut reply).await
+                        phases.details.branch = Some("interrupt_paused");
+                        self.interrupt_paused(start, &mut reply, phases).await
                     } else {
-                        self.steer_restart_paused(start, paused, &mut reply).await
+                        phases.details.branch = Some("steer_restart_paused");
+                        self.steer_restart_paused(start, paused, &mut reply, phases)
+                            .await
                     };
                     let _ = reply.send(outcome);
                 } else if self.run.is_some()
@@ -1970,20 +2058,29 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     // and `finish_run` takes it: a run started now would replace it, and the
                     // finished run's remaining work (its warm records, the queue drain, the
                     // one-shot close) would never be handled. The send waits behind it.
-                    let outcome = self.queue(start, delivery, &mut reply).await;
+                    phases.details.branch = Some(if self.run.is_some() {
+                        "queue_busy"
+                    } else if self.paused().is_some() {
+                        "queue_paused"
+                    } else {
+                        "queue_service_drain"
+                    });
+                    let outcome = self.queue(start, delivery, &mut reply, phases).await;
                     let _ = reply.send(outcome);
                 } else if queue_starts_runs {
                     // When sends that start runs wait in an idle session's queue, a send arriving
                     // meanwhile is queued behind them and answered `pending`. The queue drains
                     // at a run's end and when the session opens; work still waiting here drains
                     // now, oldest first.
-                    let outcome = self.queue(start, delivery, &mut reply).await;
+                    phases.details.branch = Some("queue_then_drain");
+                    let outcome = self.queue(start, delivery, &mut reply, phases).await;
                     let queued = matches!(outcome, SendOutcome::Pending { .. });
                     let _ = reply.send(outcome);
                     if queued {
-                        self.drain().await;
+                        self.drain_for(None, phases).await;
                     }
                 } else {
+                    phases.details.branch = Some("start");
                     self.start_or_defer_send(start, delivery, reply, mailbox, phases)
                         .await;
                 }
@@ -2122,368 +2219,6 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 false
             }
         }
-    }
-
-    /// Starts a run of `start` on the idle session: a send's own run, whose sender's `reply`
-    /// waits for the run's start to be durable or for its refusal, or one `drained` from the
-    /// queue, which no sender waits on. In any other `mode` the session's latest run goes on or
-    /// ends instead of a new one starting: its start is already durable, so the sender hears
-    /// `active` at once.
-    async fn start_run(
-        &mut self,
-        start: Start,
-        drained: Option<Drained>,
-        reply: Option<oneshot::Sender<SendOutcome>>,
-        mode: StoreRunMode,
-    ) {
-        self.start_run_with_preview(
-            start,
-            drained,
-            reply,
-            mode,
-            None,
-            &mut send_preview::SendPhases::default(),
-        )
-        .await;
-    }
-
-    async fn start_run_with_preview(
-        &mut self,
-        start: Start,
-        drained: Option<Drained>,
-        reply: Option<oneshot::Sender<SendOutcome>>,
-        mode: StoreRunMode,
-        mailbox: Option<&mut Commands>,
-        phases: &mut send_preview::SendPhases,
-    ) {
-        self.sign_in_open_owed = false;
-        self.sign_in_open_deadline = None;
-        let started = std::time::Instant::now();
-        let before = phases.preview.total + phases.recovery;
-        Box::pin(self.start_run_under_with_preview(
-            start,
-            drained,
-            reply,
-            mode,
-            CancellationToken::new(),
-            (mailbox, phases),
-        ))
-        .await;
-        phases.setup += started
-            .elapsed()
-            .saturating_sub(phases.preview.total + phases.recovery - before);
-        if self.run.is_none() && self.sign_in_in_flight.is_some() {
-            self.finish_sign_in_check(None).await;
-            self.arm_account_limit().await;
-        }
-    }
-
-    /// [`Self::start_run`], under `cancel`, which a caller's cancel trips. A token tripped before
-    /// the run starts ends a resumed paused run `Cancelled` at once (`end_paused`).
-    async fn start_run_under(
-        &mut self,
-        start: Start,
-        drained: Option<Drained>,
-        reply: Option<oneshot::Sender<SendOutcome>>,
-        mode: StoreRunMode,
-        cancel: CancellationToken,
-    ) {
-        Box::pin(self.start_run_under_with_preview(
-            start,
-            drained,
-            reply,
-            mode,
-            cancel,
-            (None, &mut send_preview::SendPhases::default()),
-        ))
-        .await;
-    }
-
-    async fn start_run_under_with_preview(
-        &mut self,
-        start: Start,
-        drained: Option<Drained>,
-        mut reply: Option<oneshot::Sender<SendOutcome>>,
-        mode: StoreRunMode,
-        cancel: CancellationToken,
-        (mailbox, phases): (Option<&mut Commands>, &mut send_preview::SendPhases),
-    ) {
-        let recovery_started = std::time::Instant::now();
-        let recovery = self.track_recovery();
-        phases.recovery += recovery_started.elapsed();
-        if let Err(error) = recovery {
-            // No run exists to store the send's staged media, so nothing holds them any longer.
-            self.held.clear();
-            if let Some(reply) = reply {
-                let _ = reply.send(SendOutcome::Error(error.clone()));
-            }
-            tracing::error!(target: "lifecycle", %error, "run refused before its recovery registration was durable");
-            return;
-        }
-        // A run is starting, so a timer armed for an account-limit pause no longer applies. A
-        // run refused above leaves it armed: the pause it was built from still stands.
-        self.account_limit_timer = None;
-        if self.warm.as_ref().is_some_and(|warm| warm.idle_auto) {
-            let pending = self.warm.as_mut().expect("idle warm exists");
-            pending.task.abort();
-            let result = (&mut pending.task).await;
-            self.finish_warm(result).await;
-        }
-        if let Some(registry) = &self.registry {
-            registry.stop_idle_warm(&self.key, "real_run");
-        }
-        let mut media = match mode {
-            StoreRunMode::Seal(_) => None,
-            _ => Some(self.run_media().await),
-        };
-        let Start {
-            run_id,
-            one_shot,
-            mut request,
-            title,
-            send_id,
-            identity,
-            conversation_key,
-            sent_by,
-            scope,
-            manifest,
-            session_class,
-            prepared,
-            message_marks,
-        } = start;
-        // The executor resolves the send's credential selection; only the result is frozen.
-        let auth = request.auth.take();
-        let run_cache = match mode {
-            StoreRunMode::Fresh => {
-                match self.run_cache(request.cache.as_ref(), manifest.as_deref()) {
-                    Ok(run_cache) => Some(run_cache),
-                    Err(error) => {
-                        self.held.clear();
-                        if let Some(reply) = reply {
-                            let _ = reply.send(SendOutcome::Error(error.clone()));
-                        }
-                        tracing::error!(target: "lifecycle", %error, "run refused: its cache policy could not be read");
-                        return;
-                    }
-                }
-            }
-            _ => None,
-        };
-        // A run whose keep-warm is not off warms the prompt cache while it waits on tool calls.
-        let fresh_warming = run_cache
-            .as_ref()
-            .and_then(|run_cache| run_cache.keep_warm.as_ref());
-        let keep_warm = self.keep_warm_for(fresh_warming, mode, &mut media).await;
-        // Every run's model steps carry a seal a graceful stop trips (`stop_for_shutdown`):
-        // keep-warm's, on which each send is noted, or a plain one. A run sealing a stopped run
-        // gets that run's seal, which holds the attempt the stop cut.
-        let seal = match (&keep_warm, mode) {
-            (_, StoreRunMode::Seal(_)) => self.stopped_seal.take(),
-            (Some((driver, _)), _) => {
-                broca_core::keep_warm_wait::KeepWarmDriver::step_seal(&**driver)
-            }
-            (None, _) => None,
-        }
-        .unwrap_or_default();
-        let (keep_warm, warming) = match keep_warm {
-            Some((driver, warming)) => (
-                Some(driver as Arc<dyn broca_core::keep_warm_wait::KeepWarmDriver<_>>),
-                Some(warming),
-            ),
-            None => (None, None),
-        };
-        // Pass along the service-tier level settled during admission for the fresh run to apply.
-        let queued_service_tier = request.service_tier_level.take();
-        let mut req = RunRequest::from_submission(
-            request,
-            run_id.clone(),
-            self.key.clone(),
-            broca_protocol::SubmissionId(String::new()),
-        );
-        match &drained {
-            // The run consumes the queued send, whose message keeps the time it was accepted.
-            Some(drained) => {
-                req.submission_id = Some(drained.submission.clone());
-                req.input_written_at_ms = drained.written_at_ms;
-            }
-            // A run started directly consumes no queued send; its input was written when it
-            // was accepted, now unless its transforms were told another time.
-            None => {
-                req.submission_id = None;
-                req.input_written_at_ms = prepared.at_ms.or_else(broca_core::clock::epoch_millis);
-            }
-        }
-        if let Some(run_cache) = run_cache {
-            req.cache = run_cache.cache;
-            req.keep_warm = run_cache.keep_warm;
-            req.inherit_frozen_cache = run_cache.inherit;
-        }
-        req.title = title;
-        req.send_id = send_id;
-        req.request_identity_digest = identity;
-        req.scope = scope;
-        req.head_turn = self.head_scoped;
-        req.session_class = session_class;
-        req.retention = prepared.retention;
-        req.retention_policy = prepared.retention_policy;
-        let step: broca_core::provider::LiveStepProgress = Arc::default();
-        let (steer_yields, steer_yields_seen) = tokio::sync::watch::channel(Default::default());
-        let note_route = if prepared.applies_refresh.is_none()
-            && self
-                .session
-                .operations()
-                .plan
-                .as_ref()
-                .and_then(|plan| plan.pending.as_ref())
-                .is_some_and(|pending| {
-                    pending.policy == broca_core::plan_notes::NOTES_UNTIL_REBUILD
-                }) {
-            Some(Box::pin(self.preview_note_route(mailbox, phases)).await)
-        } else {
-            None
-        };
-        let control = RunControl {
-            steer_yields: Some(broca_core::tool_plane::SteerYields(steer_yields_seen)),
-            clock: self.retention_clock.clone(),
-            conversation_key,
-            moved_here: self.moved_here(),
-            cancel: Some(cancel.clone()),
-            stop_requested: self
-                .registry
-                .as_ref()
-                .map(|registry| registry.stopping_signal()),
-            accepting_drain: self
-                .registry
-                .as_ref()
-                .map(|registry| registry.accepting_drain_signal()),
-            step_progress: Some(Arc::clone(&step)),
-            hook_plane: self.executor.hook_plane(),
-            provider_held_lifecycle: self.executor.provider_held_lifecycle(),
-            compaction_plane: self.executor.compaction_plane(),
-            compaction_session: Some(Arc::clone(&self.compaction_session)),
-            display_sent_by: sent_by,
-            // The send's marks, as its admission kept them or, for a drained send, as its queued
-            // record kept them; the run's start records them.
-            display_message_marks: message_marks,
-            // The version the run's plan asks for. The loop decides the session's mode from it
-            // and the session's latest run: a session on the compaction contract stays on it,
-            // and one that ran outside it moves onto it at the first run whose plan names a
-            // compaction provider (`broca_session_loop::admit::session_contract`).
-            new_log_compaction_plan_version: crate::plan_episode::plan_compaction_version(
-                manifest.as_deref(),
-            ),
-            manifest,
-            tools_were_omitted: prepared.tools_were_omitted,
-            input_hooks: prepared.hooks,
-            pre_model_error: prepared.pre_model_error,
-            applies_refresh: prepared.applies_refresh,
-            plan_notes: prepared.plan_notes,
-            note_route,
-            rebuild_point: prepared.rebuild_point,
-            shutdown_seal: Some(seal.clone()),
-            ..Default::default()
-        };
-        let tool_media = Arc::new(broca_session_loop::PendingMedia::default());
-        let window = broca_session_loop::shared::RunWindow::default();
-        let attempt_evidence = match (&self.step_exports, &self.billing, mode) {
-            (Some(exports), Some(billing), mode) if !matches!(mode, StoreRunMode::Seal(_)) => {
-                exports
-                    .start(
-                        &self.session,
-                        billing,
-                        &self.key,
-                        &self.parts,
-                        &run_id.0,
-                        mode != StoreRunMode::Fresh,
-                    )
-                    .await
-            }
-            _ => None,
-        };
-        let (writer, link) = ActorWriter::new(
-            &self.session,
-            Some(Arc::clone(&tool_media) as Arc<dyn broca_core::tool_media::MediaCapture>),
-        );
-        let writer = writer
-            .sharing_window(Arc::clone(&window))
-            .with_message_ids(self.step_message_ids.clone())
-            .with_attempt_requests(self.step_attempt_requests.clone())
-            .with_attempt_evidence(attempt_evidence)
-            .with_request_shapes(self.request_shapes.clone())
-            .with_mid_run_apply(self.admit_mid_run_apply);
-        let parts: Box<dyn Parts> = Box::new(self.parts.clone());
-        let executor = Arc::clone(&self.executor);
-        let (out, mut events) = mpsc::channel(256);
-        match &self.fanout {
-            Some(fanout) => {
-                let display = fanout.display();
-                display.0.set_run_status_source(run_id.clone(), &step);
-                crate::store_fanout::drain_display(events, display);
-            }
-            // Without subscriptions the run's output is drained so it never waits on a full
-            // channel.
-            None => {
-                tokio::spawn(async move { while events.recv().await.is_some() {} });
-            }
-        }
-        let job = StoreRunJob {
-            spend_budget: self.budget_for(&run_id),
-            req,
-            auth,
-            control,
-            writer,
-            parts,
-            mode,
-            media,
-            queued_service_tier,
-            keep_warm,
-        };
-        let resume = mode != StoreRunMode::Fresh;
-        if resume {
-            if let Some(reply) = reply.take() {
-                let _ = reply.send(SendOutcome::Active {
-                    run_id: run_id.clone(),
-                    delivered: None,
-                });
-            }
-        }
-        let restart_cancelling = resume
-            && cancel.is_cancelled()
-            && self
-                .session
-                .operations()
-                .run
-                .as_ref()
-                .is_some_and(|run| run.paused == Some(broca_protocol::PauseReason::Restart));
-        // Replacing a run whose task is still out would drop its handle, so its end would
-        // never reach `finish_run`.
-        debug_assert!(
-            self.run.is_none(),
-            "a run starts while another run's task is out"
-        );
-        let done = tokio::spawn(async move { executor.execute_on_store(job, out).await });
-        self.run = Some(ActiveRun {
-            restart_from_seq: self.restart_admitting.then(|| self.session.next_seq()),
-            restart_cancelling,
-            one_shot: one_shot || self.one_shot_runs.contains(&run_id),
-            account_limit_resume: false,
-            preserve_auth_pause: mode == StoreRunMode::ProbeSignIn,
-            run_id,
-            link,
-            writer_gone: false,
-            cancel,
-            admitting: reply,
-            started: resume,
-            history_reconcile: prepared.history_reconcile,
-            submission: drained.map(|drained| drained.submission),
-            done,
-            step,
-            tool_media,
-            warming,
-            window,
-            steer_yields,
-            seal,
-        });
     }
 
     /// Where a run starting now gets what it renders its media from (see `store_media`): the
@@ -3207,9 +2942,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         manifest: Option<&broca_records::record::PlanManifest>,
         scope: Option<&broca_protocol::SessionScope>,
         at_ms: Option<u64>,
-        reply: &mut oneshot::Sender<SendOutcome>,
+        (reply, phases): (
+            &mut oneshot::Sender<SendOutcome>,
+            &mut send_preview::SendPhases,
+        ),
     ) -> Result<crate::actor::pre_user::PreparedInput, SendOutcome> {
         use crate::actor::pre_user;
+        let started = std::time::Instant::now();
         let prepared = pre_user::PreparedInput {
             at_ms,
             input,
@@ -3223,6 +2962,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 SendOutcome::Error("broca could not use the input hooks in this session's plan. Retrying won't help.".into())
             })?
         else {
+            phases.details.note(timing::SendPhase::Hooks, started.elapsed());
             return Ok(prepared);
         };
         let scope = match scope {
@@ -3270,13 +3010,21 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             )
             .await
         };
-        self.while_serving_run(transform).await
+        let result = self.while_serving_run(transform, phases).await;
+        let elapsed = started.elapsed();
+        phases.hooks += elapsed;
+        phases.details.note(timing::SendPhase::Hooks, elapsed);
+        result
     }
 
     /// Awaits `work`, serving the running run's writes and reads meanwhile, so the run doesn't
     /// stall behind it. Nothing else is served: commands wait, and a run that ends meanwhile is
     /// seen ending only once `work` is done.
-    async fn while_serving_run<T>(&mut self, work: impl std::future::Future<Output = T>) -> T {
+    async fn while_serving_run<T>(
+        &mut self,
+        work: impl std::future::Future<Output = T>,
+        phases: &mut send_preview::SendPhases,
+    ) -> T {
         // Both futures live on the heap: inlined, they would grow every command handler that
         // transforms input by a whole request's state.
         let mut work = Box::pin(work);
@@ -3290,7 +3038,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 _ => return work.await,
             };
             match request {
-                Some(request) => Box::pin(self.serve_request(request)).await,
+                Some(request) => send_phase!(
+                    phases,
+                    HookWriter,
+                    Box::pin(self.serve_request(request)).await
+                ),
                 None => {
                     if let Some(active) = self.run.as_mut() {
                         active.writer_gone = true;
@@ -3905,17 +3657,19 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// other work. A paused run holds the queue. The run's end returns through `finish_run`,
     /// which drains again.
     async fn drain(&mut self) {
-        self.drain_for(None).await;
+        self.drain_for(None, &mut send_preview::SendPhases::default())
+            .await;
     }
 
     /// [`Self::drain`], with the sender of the queued send `waiting` waiting on it: that sender
     /// hears `active` once the run its send starts is durable, and `pending` when the drain
     /// starts no run for it.
-    pub(super) async fn drain_for(
+    async fn drain_for(
         &mut self,
         mut waiting: Option<(broca_protocol::SubmissionId, oneshot::Sender<SendOutcome>)>,
+        phases: &mut send_preview::SendPhases,
     ) {
-        Box::pin(self.drain_once(&mut waiting)).await;
+        Box::pin(self.drain_once(&mut waiting, phases)).await;
         if let Some((submission_id, reply)) = waiting {
             let _ = reply.send(SendOutcome::Pending { submission_id });
         }
@@ -3924,6 +3678,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     async fn drain_once(
         &mut self,
         waiting: &mut Option<(broca_protocol::SubmissionId, oneshot::Sender<SendOutcome>)>,
+        phases: &mut send_preview::SendPhases,
     ) {
         if self.stopping
             || self.is_accepting_drain()
@@ -3937,7 +3692,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         {
             return;
         }
-        if let Err(error) = self.expire_ordered().await {
+        if let Err(error) = send_phase!(phases, DrainExpire, self.expire_ordered().await) {
             // The sends stay queued, and the queue waits for the next drain.
             tracing::error!(
                 target: "broca.store_actor",
@@ -3947,21 +3702,31 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             );
             return;
         }
-        let first = match self.first_to_drain().await {
+        let first = match send_phase!(phases, DrainSelect, self.first_to_drain().await) {
             Ok(Some(first)) => first,
             Ok(None) => return,
-            Err((first, error)) => return self.end_unreadable_drain(first, error, waiting).await,
+            Err((first, error)) => {
+                return self
+                    .end_unreadable_drain(first, error, waiting, phases)
+                    .await
+            }
         };
         // An interrupt is first in the queue (`Operations::queue` keeps interrupts ahead of every
         // plain send), so it drains first.
         let own_admission = waiting.as_ref().is_some_and(|(id, _)| id.0 == first);
-        match self.drained_start(&first, own_admission).await {
+        match send_phase!(
+            phases,
+            DrainLoad,
+            self.drained_start(&first, own_admission).await
+        ) {
             Ok((mut start, mut drained)) => {
                 let admitted = match self.session_class(start.session_class.as_deref()) {
                     Ok(class) => {
                         start.session_class = class;
-                        self.freeze_plan(&mut start, None, &mut send_preview::SendPhases::default())
-                            .await
+                        let started = std::time::Instant::now();
+                        let result = self.freeze_plan(&mut start, None, phases).await;
+                        phases.plan += started.elapsed();
+                        result
                     }
                     Err(refusal) => Err(refusal),
                 };
@@ -3979,18 +3744,27 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                             .map(|(_, reply)| reply);
                         // The run's input points at the media the queued record stored.
                         self.held = std::mem::take(&mut drained.media);
-                        self.start_run(start, Some(drained), reply, StoreRunMode::Fresh)
-                            .await
+                        self.start_run_with_preview(
+                            start,
+                            Some(drained),
+                            reply,
+                            StoreRunMode::Fresh,
+                            None,
+                            phases,
+                        )
+                        .await
                     }
                     Err(outcome) => {
                         // The send can't start under the session's class or plan: it ends with the refusal,
                         // as a drained send refused at admission ends, and the next one is tried.
                         let error = broca_core::RunError::Config(format!("{outcome:?}"));
-                        match self
-                            .end_refused_drain(&drained.submission, &start.run_id, error)
-                            .await
-                        {
-                            Ok(()) => Box::pin(self.drain_once(waiting)).await,
+                        match send_phase!(
+                            phases,
+                            DrainEnd,
+                            self.end_refused_drain(&drained.submission, &start.run_id, error)
+                                .await
+                        ) {
+                            Ok(()) => Box::pin(self.drain_once(waiting, phases)).await,
                             Err(error) => tracing::error!(
                                 target: "broca.store_actor",
                                 session = %self.key.session,
@@ -4002,7 +3776,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     }
                 }
             }
-            Err(error) => self.end_unreadable_drain(first, error, waiting).await,
+            Err(error) => {
+                self.end_unreadable_drain(first, error, waiting, phases)
+                    .await
+            }
         }
     }
 
@@ -4859,6 +4636,7 @@ pub(crate) mod recorded_warm;
 mod restart;
 mod retention;
 mod retries;
+mod run_start;
 mod scopes;
 mod send_preview;
 mod service_tier;

@@ -331,33 +331,40 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         template: &role::TemplateUse,
         run_id: &broca_protocol::RunId,
         key: &crate::actor::SendKey,
+        phases: &mut super::send_preview::SendPhases,
     ) -> Result<(), SendOutcome> {
         if key.is_keyed() {
-            let run_id = self
-                .sender_run_id(run_id, key, request.principal.as_ref())
-                .await
-                .map_err(|error| {
-                    warn_refusal(
-                        &self.key,
-                        Some(&run_id.0),
-                        "look up a keyed ordered send's run id",
-                        error,
-                    );
-                    SendOutcome::Error(READ_SEND_FAILED.into())
-                })?;
-            let records = self
-                .session
-                .find_id(IdKind::SubmissionId, &format!("sub-{}", run_id.0))
-                .await
-                .map_err(|error| {
-                    warn_refusal(
-                        &self.key,
-                        Some(&run_id.0),
-                        "find the queued record for an ordered send",
-                        error,
-                    );
-                    SendOutcome::Error(READ_SEND_FAILED.into())
-                })?;
+            let run_id = send_phase!(
+                phases,
+                SenderLookup,
+                self.sender_run_id(run_id, key, request.principal.as_ref())
+                    .await
+            )
+            .map_err(|error| {
+                warn_refusal(
+                    &self.key,
+                    Some(&run_id.0),
+                    "look up a keyed ordered send's run id",
+                    error,
+                );
+                SendOutcome::Error(READ_SEND_FAILED.into())
+            })?;
+            let records = send_phase!(
+                phases,
+                QueueLookup,
+                self.session
+                    .find_id(IdKind::SubmissionId, &format!("sub-{}", run_id.0))
+                    .await
+            )
+            .map_err(|error| {
+                warn_refusal(
+                    &self.key,
+                    Some(&run_id.0),
+                    "find the queued record for an ordered send",
+                    error,
+                );
+                SendOutcome::Error(READ_SEND_FAILED.into())
+            })?;
             if let Some(send) = records.iter().find_map(|(_, record)| match record {
                 Record::QueuedSend(send) => Some(send),
                 _ => None,
@@ -376,7 +383,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 return Ok(());
             }
         }
-        self.render_ordered_template(request, template).await
+        self.render_ordered_template(request, template, phases)
+            .await
     }
 
     /// Renders the send's template once, at admission, from the attested sender's plan entry.
@@ -384,10 +392,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// rendering the slots again. A `part_tag` slot renders the number the session's next
     /// request shows for the part it names ([`Self::shown_numbers`]); a part that request
     /// doesn't show ends the send `template_part_gone`, naming the slot.
-    pub(super) async fn render_ordered_template(
+    async fn render_ordered_template(
         &self,
         request: &mut SubmissionRequest,
         template: &role::TemplateUse,
+        phases: &mut super::send_preview::SendPhases,
     ) -> Result<(), SendOutcome> {
         let refused = |problem: String| SendOutcome::DeliveryRefused {
             code: errors::INVALID_PARAMS,
@@ -409,7 +418,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .flat_map(|declared| declared.slots.values())
             .any(|slot| matches!(slot, role::Slot::PartTag))
         {
-            self.shown_numbers().await.map_err(SendOutcome::Error)?
+            send_phase!(phases, OrderedProjection, self.shown_numbers().await)
+                .map_err(SendOutcome::Error)?
         } else {
             Default::default()
         };
@@ -674,12 +684,16 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         order: DeliveryOrder,
         ordered_by: Option<BindPrincipal>,
         mut reply: oneshot::Sender<SendOutcome>,
+        phases: &mut super::send_preview::SendPhases,
     ) {
         match self
-            .admit_ordered(start, order, ordered_by, &mut reply)
+            .admit_ordered(start, order, ordered_by, &mut reply, phases)
             .await
         {
-            Ok(Some(submission_id)) => self.drain_for(Some((submission_id, reply))).await,
+            Ok(Some(submission_id)) => {
+                phases.details.branch = Some("ordered_idle_start");
+                self.drain_for(Some((submission_id, reply)), phases).await;
+            }
             Ok(None) => {}
             Err(outcome) => {
                 let _ = reply.send(outcome);
@@ -695,6 +709,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         order: DeliveryOrder,
         ordered_by: Option<BindPrincipal>,
         reply: &mut oneshot::Sender<SendOutcome>,
+        phases: &mut super::send_preview::SendPhases,
     ) -> Result<Option<SubmissionId>, SendOutcome> {
         let Start {
             conversation_key,
@@ -714,15 +729,16 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let submission_id = SubmissionId(format!("sub-{}", run_id.0));
         // A retry under the same key is the same send: the order is part of its identity, and a
         // send still queued answers `pending`.
-        if let Some(existing) = self
-            .queued(&submission_id.0)
-            .await
-            .map_err(SendOutcome::Error)?
+        if let Some(existing) =
+            send_phase!(phases, QueueLookup, self.queued(&submission_id.0).await)
+                .map_err(SendOutcome::Error)?
         {
-            let earlier = self
-                .queued_order(&submission_id.0)
-                .await
-                .map_err(SendOutcome::Error)?;
+            let earlier = send_phase!(
+                phases,
+                QueueLookup,
+                self.queued_order(&submission_id.0).await
+            )
+            .map_err(SendOutcome::Error)?;
             if !earlier.is_some_and(|earlier| crate::actor::same_order(&order, &earlier.order)) {
                 return Err(SendOutcome::SendIdReuse {
                     differing: "delivery",
@@ -746,18 +762,26 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             && self.unfinished_run().is_none()
             && !self.session.operations().owner.needs_admission()
         {
-            self.run_plan(
-                &request.model,
-                request.variant.as_deref(),
-                scope.is_some(),
-                &request.input,
-                None,
-                &mut super::send_preview::SendPhases::default(),
-            )
-            .await?;
+            let started = std::time::Instant::now();
+            let result = self
+                .run_plan(
+                    &request.model,
+                    request.variant.as_deref(),
+                    scope.is_some(),
+                    &request.input,
+                    None,
+                    phases,
+                )
+                .await;
+            phases.plan += started.elapsed();
+            result?;
         }
         let expired = order.expired_at(now_ms());
-        let staged = self.stage_ordered_media(&mut request, &order).await?;
+        let staged = send_phase!(
+            phases,
+            Media,
+            self.stage_ordered_media(&mut request, &order).await
+        )?;
         let prepared = self
             .transform_input(
                 request.input.clone(),
@@ -765,7 +789,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 manifest.as_deref(),
                 None,
                 broca_core::clock::epoch_millis(),
-                reply,
+                (reply, phases),
             )
             .await?;
         if let Some(provider) = prepared.refused.clone() {
@@ -792,9 +816,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         // orders back.
         let superseded = match order.dedupe_key.as_deref() {
             None => None,
-            Some(dedupe_key) => self
-                .queued_orders()
-                .await
+            Some(dedupe_key) => send_phase!(phases, QueueDedupe, self.queued_orders().await)
                 .map_err(SendOutcome::Error)?
                 .into_iter()
                 .find(|queued| {
@@ -900,17 +922,20 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 SendOutcome::Transient("broca could not queue your message. Try again.".into())
             })?;
         }
-        self.append_own_batch_with_media(&records, &staged)
-            .await
-            .map_err(|error| {
-                warn_refusal(
-                    &self.key,
-                    Some(&run_id.0),
-                    "write the ordered send records",
-                    error,
-                );
-                SendOutcome::Error(SAVE_SEND_FAILED.into())
-            })?;
+        send_phase!(
+            phases,
+            OrderedWrite,
+            self.append_own_batch_with_media(&records, &staged).await
+        )
+        .map_err(|error| {
+            warn_refusal(
+                &self.key,
+                Some(&run_id.0),
+                "write the ordered send records",
+                error,
+            );
+            SendOutcome::Error(SAVE_SEND_FAILED.into())
+        })?;
         if !expired && order.modes.first() == Some(&DeliveryMode::Steer) {
             let reason = self.steer_yield(
                 request.urgent_yield,

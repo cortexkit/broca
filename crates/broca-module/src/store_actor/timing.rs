@@ -1,8 +1,81 @@
+use std::{fmt, time::Duration};
+
 use broca_session_store::backend::SessionBackend;
 use tokio::time::Instant;
 
 use super::{send_preview::SendPhases, Commands, Event, StoreActor};
 use crate::store_timing::{actor_hold, command_kind, millis, run_request_kind, SLOW_HOLD};
+
+macro_rules! send_phases {
+    ($($phase:ident => $name:literal),+ $(,)?) => {
+        #[derive(Clone, Copy)]
+        pub(super) enum SendPhase { $($phase),+ }
+
+        const SEND_PHASES: &[(SendPhase, &str)] = &[
+            $((SendPhase::$phase, $name)),+
+        ];
+    };
+}
+
+send_phases! {
+    ImportReceipt => "import_receipt",
+    Retention => "retention",
+    Scope => "scope",
+    OrderedTemplate => "ordered_template",
+    OrderedProjection => "ordered_projection",
+    SenderLookup => "sender_lookup",
+    QueueState => "queue_state",
+    RecordedSend => "recorded_send",
+    Keyed => "keyed",
+    FrozenSettings => "frozen_settings",
+    SignIn => "sign_in",
+    Media => "media",
+    Hooks => "hooks",
+    HookWriter => "hook_writer",
+    QueueLookup => "queue_lookup",
+    QueueDedupe => "queue_dedupe",
+    QueueWrite => "queue_write",
+    SteerWrite => "steer_write",
+    OrderedWrite => "ordered_write",
+    InterruptSignal => "interrupt_signal",
+    DrainExpire => "drain_expire",
+    DrainSelect => "drain_select",
+    DrainLoad => "drain_load",
+    DrainEnd => "drain_end",
+    IdleWarmJoin => "idle_warm_join",
+    IdleWarmFinish => "idle_warm_finish",
+    RunMedia => "run_media",
+    KeepWarm => "keep_warm",
+    Exports => "exports",
+    PauseRearm => "pause_rearm",
+}
+
+#[derive(Default)]
+pub(super) struct SendDetails {
+    pub(super) requested_delivery: Option<&'static str>,
+    pub(super) delivery: Option<&'static str>,
+    pub(super) branch: Option<&'static str>,
+    times: [Option<Duration>; SEND_PHASES.len()],
+}
+
+impl SendDetails {
+    pub(super) fn note(&mut self, phase: SendPhase, elapsed: Duration) {
+        let time = &mut self.times[phase as usize];
+        *time = Some(time.unwrap_or_default() + elapsed);
+    }
+}
+
+impl fmt::Debug for SendDetails {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut map = out.debug_map();
+        for &(phase, name) in SEND_PHASES {
+            if let Some(time) = self.times[phase as usize] {
+                map.entry(&name, &time.as_micros());
+            }
+        }
+        map.finish()
+    }
+}
 
 impl Event {
     pub(super) fn hold_kind(&self) -> Option<&'static str> {
@@ -38,9 +111,10 @@ impl<B: SessionBackend> StoreActor<B> {
         if elapsed <= SLOW_HOLD {
             return;
         }
-        // While the preview task runs, this actor can answer reads but mutations still wait.
+        // A preview only frees the actor while it can accept reads. A fenced mailbox or a
+        // preview awaited from inside admission can still hold it.
         let preview = &phases.preview;
-        let occupied = elapsed.saturating_sub(preview.wait);
+        let occupied = elapsed.saturating_sub(preview.readable_wait);
         let message = if occupied > SLOW_HOLD {
             "slow store actor hold"
         } else if kind == "Send" {
@@ -59,8 +133,13 @@ impl<B: SessionBackend> StoreActor<B> {
         }
         tracing::warn!(target: "broca.store_actor", session_address = %self.session.address().0,
             kind, hold_ms = millis(occupied), elapsed_ms = millis(elapsed),
+            requested_delivery = phases.details.requested_delivery.unwrap_or("unknown"),
+            delivery = phases.details.delivery.unwrap_or("unknown"),
+            branch = phases.details.branch.unwrap_or("admission"),
+            phase_us = ?phases.details,
             queued_commands = commands.len(), plan_ms = millis(phases.plan), preview_ms = millis(preview.total),
-            preview_wait_ms = millis(preview.wait), snapshot_ms = millis(preview.history.snapshot),
+            preview_wait_ms = millis(preview.wait), preview_readable_ms = millis(preview.readable_wait),
+            snapshot_ms = millis(preview.history.snapshot),
             replay_ms = millis(preview.history.replay), render_ms = millis(preview.history.render),
             hook_ms = millis(phases.hooks), recovery_ms = millis(phases.recovery),
             run_setup_ms = millis(phases.setup), "{message}");

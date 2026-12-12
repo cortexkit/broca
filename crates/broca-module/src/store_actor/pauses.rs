@@ -10,7 +10,8 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    frozen_media, unserved, warn_refusal, Start, StoreActor, READ_RUN_FAILED, SAVE_SEND_FAILED,
+    frozen_media, send_preview::SendPhases, unserved, warn_refusal, Start, StoreActor,
+    READ_RUN_FAILED, SAVE_SEND_FAILED,
 };
 use crate::actor::SendOutcome;
 use crate::executor::StoreRunMode;
@@ -25,10 +26,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         &mut self,
         start: Start,
         reply: &mut oneshot::Sender<SendOutcome>,
+        phases: &mut SendPhases,
     ) -> SendOutcome {
-        let outcome = self.queue(start, Delivery::Interrupt, reply).await;
+        let outcome = self.queue(start, Delivery::Interrupt, reply, phases).await;
         if matches!(outcome, SendOutcome::Pending { .. }) {
-            self.end_paused().await;
+            self.end_paused_for_send(phases).await;
         }
         outcome
     }
@@ -45,6 +47,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// all it writes and no model is called. The end drains the queue (`finish_run`). A run
     /// that can't be read back stays paused, and the session's next open tries again.
     pub(super) async fn end_paused(&mut self) {
+        self.end_paused_for_send(&mut SendPhases::default()).await;
+    }
+
+    async fn end_paused_for_send(&mut self, phases: &mut SendPhases) {
         let Some(run) = self
             .session
             .operations
@@ -54,12 +60,19 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         else {
             return;
         };
-        match self.recovery_start(run) {
+        match send_phase!(phases, FrozenSettings, self.recovery_start(run)) {
             Ok(start) => {
                 let cancel = CancellationToken::new();
-                cancel.cancel();
-                self.start_run_under(start, None, None, StoreRunMode::Resume, cancel)
-                    .await;
+                send_phase!(phases, InterruptSignal, cancel.cancel());
+                self.start_run_under_timed(
+                    start,
+                    None,
+                    None,
+                    StoreRunMode::Resume,
+                    cancel,
+                    (None, phases),
+                )
+                .await;
             }
             Err(error) => tracing::error!(
                 target: "broca.store_actor",
@@ -84,6 +97,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         mut start: Start,
         paused: RunId,
         reply: &mut oneshot::Sender<SendOutcome>,
+        phases: &mut SendPhases,
     ) -> SendOutcome {
         if start
             .request
@@ -95,7 +109,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 "a steer naming an input-token cap into a run paused for a restart",
             ));
         }
-        let frozen = match self.latest_admission() {
+        let frozen = match send_phase!(phases, FrozenSettings, self.latest_admission()) {
             Ok(Some(frozen)) => frozen,
             Ok(None) => {
                 warn_refusal(
@@ -116,10 +130,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 return SendOutcome::Error(READ_RUN_FAILED.into());
             }
         };
-        let staged = match self
-            .stage_media(&mut start.request, Some(frozen_media(&frozen)))
-            .await
-        {
+        let staged = match send_phase!(
+            phases,
+            Media,
+            self.stage_media(&mut start.request, Some(frozen_media(&frozen)))
+                .await
+        ) {
             Ok(staged) => staged,
             Err(outcome) => return outcome,
         };
@@ -153,7 +169,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 None,
                 self.retention_timestamp()
                     .or_else(broca_core::clock::epoch_millis),
-                reply,
+                (reply, phases),
             )
             .await
         {
@@ -193,7 +209,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         // The storage policy the send freezes is written with its steer, as every other record
         // that takes a send writes it, so the two are durable together or not at all.
         let batch = self.with_retention_set(record, start.prepared.retention_policy);
-        if let Err(error) = self.append_own_batch_with_media(&batch, &staged).await {
+        if let Err(error) = send_phase!(
+            phases,
+            SteerWrite,
+            self.append_own_batch_with_media(&batch, &staged).await
+        ) {
             warn_refusal(
                 &self.key,
                 Some(&paused.0),

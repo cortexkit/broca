@@ -30,10 +30,12 @@ pub(super) struct PreviewPhases {
     pub(super) history: HistoryPhases,
     pub(super) total: Duration,
     pub(super) wait: Duration,
+    pub(super) readable_wait: Duration,
 }
 
 #[derive(Default)]
 pub(super) struct SendPhases {
+    pub(super) details: super::timing::SendDetails,
     pub(super) preview: PreviewPhases,
     pub(super) plan: Duration,
     pub(super) hooks: Duration,
@@ -179,7 +181,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 .await
             });
             let waiting = Instant::now();
-            let result = Box::pin(self.wait_history_preview(task, mailbox.as_deref_mut())).await;
+            let result = Box::pin(self.wait_history_preview(
+                task,
+                mailbox.as_deref_mut(),
+                &mut phases.readable_wait,
+            ))
+            .await;
             phases.wait += waiting.elapsed();
             let Ok(Ok((answer, measured))) = result else {
                 break;
@@ -208,31 +215,40 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         &mut self,
         mut task: JoinHandle<T>,
         mailbox: Option<&mut Commands>,
+        readable_wait: &mut Duration,
     ) -> Result<T, tokio::task::JoinError> {
         let Some(mailbox) = mailbox else {
             return task.await;
         };
         while mailbox.deferred.is_none() {
-            tokio::select! {
+            let started = Instant::now();
+            let command = tokio::select! {
                 biased;
-                result = &mut task => return result,
-                command = mailbox.recv() => match command {
-                    Some(LineageCmd::StoreRead { request, reply }) => {
-                        let _ = reply.send(Box::pin(self.store_read(&request)).await);
-                    }
-                    Some(LineageCmd::Status { reply }) => {
-                        let _ = reply.send(self.lineage_status());
-                    }
-                    Some(LineageCmd::MemoryReport { reply }) => {
-                        let _ = reply.send(crate::memory_report::MemoryAnswer::Store(Box::new(self.memory())));
-                    }
-                    other => {
-                        // The first mutation fences even later reads. Put it back in front of
-                        // the mailbox so every operation after that mutation sees its result.
-                        mailbox.deferred = other;
-                        break;
-                    }
-                },
+                result = &mut task => {
+                    *readable_wait += started.elapsed();
+                    return result;
+                }
+                command = mailbox.recv() => command,
+            };
+            *readable_wait += started.elapsed();
+            match command {
+                Some(LineageCmd::StoreRead { request, reply }) => {
+                    let _ = reply.send(Box::pin(self.store_read(&request)).await);
+                }
+                Some(LineageCmd::Status { reply }) => {
+                    let _ = reply.send(self.lineage_status());
+                }
+                Some(LineageCmd::MemoryReport { reply }) => {
+                    let _ = reply.send(crate::memory_report::MemoryAnswer::Store(Box::new(
+                        self.memory(),
+                    )));
+                }
+                other => {
+                    // The first mutation fences even later reads. Put it back in front of
+                    // the mailbox so every operation after that mutation sees its result.
+                    mailbox.deferred = other;
+                    break;
+                }
             }
         }
         task.await

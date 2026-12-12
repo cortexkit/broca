@@ -15,6 +15,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         start: Start,
         stop_sequences_named: bool,
         reply: &mut oneshot::Sender<SendOutcome>,
+        phases: &mut send_preview::SendPhases,
     ) -> SendOutcome {
         let run = self.session.operations().run.as_ref();
         let Some(active) = self
@@ -29,8 +30,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             return SendOutcome::Error("a steer needs a running run".into());
         };
         if run.is_some_and(|run| run.finished.is_some()) {
+            phases.details.branch = Some("steer_to_queue");
             return self
-                .queue(start, broca_protocol::Delivery::Steer, reply)
+                .queue(start, broca_protocol::Delivery::Steer, reply, phases)
                 .await;
         }
         let Some(run_start) = run.and_then(|run| run.start.as_ref()) else {
@@ -46,7 +48,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         // run's `AuthRefrozen` (a move to another account at a quota wall, or a resume on the
         // account routing gave it) replaces the start's, so a steer's auth pin is checked against
         // the account the run sends on now.
-        let frozen = match broca_session_loop::run::admission_of_start(run_start, &self.parts) {
+        let frozen = match send_phase!(
+            phases,
+            FrozenSettings,
+            broca_session_loop::run::admission_of_start(run_start, &self.parts)
+        ) {
             Ok(frozen) => frozen,
             Err(error) => {
                 warn_refusal(
@@ -106,10 +112,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         // The attachments are checked against the media supported by the running run's model,
         // as frozen at its start.
         let mut start = start;
-        let staged = match self
-            .stage_media(&mut start.request, Some(frozen_media(&frozen)))
-            .await
-        {
+        let staged = match send_phase!(
+            phases,
+            Media,
+            self.stage_media(&mut start.request, Some(frozen_media(&frozen)))
+                .await
+        ) {
             Ok(staged) => staged,
             Err(outcome) => return outcome,
         };
@@ -143,7 +151,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 None,
                 self.retention_timestamp()
                     .or_else(broca_core::clock::epoch_millis),
-                reply,
+                (reply, phases),
             )
             .await
         {
@@ -162,8 +170,15 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .as_ref()
             .is_some_and(|run| run.finished.is_some())
         {
+            phases.details.branch = Some("steer_to_queue");
             return self
-                .queue_transformed(start, broca_protocol::Delivery::Steer, prepared, &staged)
+                .queue_transformed(
+                    start,
+                    broca_protocol::Delivery::Steer,
+                    prepared,
+                    &staged,
+                    phases,
+                )
                 .await;
         }
         let hand_back = self.steer_yield(
@@ -194,7 +209,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             }
         };
         let batch = self.with_retention_set(record, start.prepared.retention_policy);
-        if let Err(error) = self.append_own_batch_with_media(&batch, &staged).await {
+        if let Err(error) = send_phase!(
+            phases,
+            SteerWrite,
+            self.append_own_batch_with_media(&batch, &staged).await
+        ) {
             warn_refusal(&self.key, Some(&active.0), "write the steer record", error);
             return SendOutcome::Error(SAVE_SEND_FAILED.into());
         }

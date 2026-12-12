@@ -1,0 +1,394 @@
+//! Preparing a run on the session actor before spawning its executor.
+
+use super::*;
+
+impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
+    /// Starts a run of `start` on the idle session: a send's own run, whose sender's `reply`
+    /// waits for the run's start to be durable or for its refusal, or one `drained` from the
+    /// queue, which no sender waits on. In any other `mode` the session's latest run goes on or
+    /// ends instead of a new one starting: its start is already durable, so the sender hears
+    /// `active` at once.
+    pub(super) async fn start_run(
+        &mut self,
+        start: Start,
+        drained: Option<Drained>,
+        reply: Option<oneshot::Sender<SendOutcome>>,
+        mode: StoreRunMode,
+    ) {
+        self.start_run_with_preview(
+            start,
+            drained,
+            reply,
+            mode,
+            None,
+            &mut send_preview::SendPhases::default(),
+        )
+        .await;
+    }
+
+    pub(super) async fn start_run_with_preview(
+        &mut self,
+        start: Start,
+        drained: Option<Drained>,
+        reply: Option<oneshot::Sender<SendOutcome>>,
+        mode: StoreRunMode,
+        mailbox: Option<&mut Commands>,
+        phases: &mut send_preview::SendPhases,
+    ) {
+        self.sign_in_open_owed = false;
+        self.sign_in_open_deadline = None;
+        self.start_run_under_timed(
+            start,
+            drained,
+            reply,
+            mode,
+            CancellationToken::new(),
+            (mailbox, phases),
+        )
+        .await;
+        if self.run.is_none() && self.sign_in_in_flight.is_some() {
+            send_phase!(phases, PauseRearm, self.finish_sign_in_check(None).await);
+            send_phase!(phases, PauseRearm, self.arm_account_limit().await);
+        }
+    }
+
+    pub(super) async fn start_run_under_timed(
+        &mut self,
+        start: Start,
+        drained: Option<Drained>,
+        reply: Option<oneshot::Sender<SendOutcome>>,
+        mode: StoreRunMode,
+        cancel: CancellationToken,
+        (mailbox, phases): (Option<&mut Commands>, &mut send_preview::SendPhases),
+    ) {
+        let started = std::time::Instant::now();
+        let before = phases.preview.total + phases.recovery;
+        Box::pin(self.start_run_under_with_preview(
+            start,
+            drained,
+            reply,
+            mode,
+            cancel,
+            (mailbox, phases),
+        ))
+        .await;
+        phases.setup += started
+            .elapsed()
+            .saturating_sub(phases.preview.total + phases.recovery - before);
+    }
+
+    /// [`Self::start_run`], under `cancel`, which a caller's cancel trips. A token tripped before
+    /// the run starts ends a resumed paused run `Cancelled` at once (`end_paused`).
+    pub(super) async fn start_run_under(
+        &mut self,
+        start: Start,
+        drained: Option<Drained>,
+        reply: Option<oneshot::Sender<SendOutcome>>,
+        mode: StoreRunMode,
+        cancel: CancellationToken,
+    ) {
+        Box::pin(self.start_run_under_with_preview(
+            start,
+            drained,
+            reply,
+            mode,
+            cancel,
+            (None, &mut send_preview::SendPhases::default()),
+        ))
+        .await;
+    }
+
+    async fn start_run_under_with_preview(
+        &mut self,
+        start: Start,
+        drained: Option<Drained>,
+        mut reply: Option<oneshot::Sender<SendOutcome>>,
+        mode: StoreRunMode,
+        cancel: CancellationToken,
+        (mailbox, phases): (Option<&mut Commands>, &mut send_preview::SendPhases),
+    ) {
+        let recovery_started = std::time::Instant::now();
+        let recovery = self.track_recovery();
+        phases.recovery += recovery_started.elapsed();
+        if let Err(error) = recovery {
+            // No run exists to store the send's staged media, so nothing holds them any longer.
+            self.held.clear();
+            if let Some(reply) = reply {
+                let _ = reply.send(SendOutcome::Error(error.clone()));
+            }
+            tracing::error!(target: "lifecycle", %error, "run refused before its recovery registration was durable");
+            return;
+        }
+        // A run is starting, so a timer armed for an account-limit pause no longer applies. A
+        // run refused above leaves it armed: the pause it was built from still stands.
+        self.account_limit_timer = None;
+        if self.warm.as_ref().is_some_and(|warm| warm.idle_auto) {
+            let pending = self.warm.as_mut().expect("idle warm exists");
+            pending.task.abort();
+            let result = send_phase!(phases, IdleWarmJoin, (&mut pending.task).await);
+            send_phase!(phases, IdleWarmFinish, self.finish_warm(result).await);
+        }
+        if let Some(registry) = &self.registry {
+            registry.stop_idle_warm(&self.key, "real_run");
+        }
+        let mut media = match mode {
+            StoreRunMode::Seal(_) => None,
+            _ => Some(send_phase!(phases, RunMedia, self.run_media().await)),
+        };
+        let Start {
+            run_id,
+            one_shot,
+            mut request,
+            title,
+            send_id,
+            identity,
+            conversation_key,
+            sent_by,
+            scope,
+            manifest,
+            session_class,
+            prepared,
+            message_marks,
+        } = start;
+        // The executor resolves the send's credential selection; only the result is frozen.
+        let auth = request.auth.take();
+        let run_cache = match mode {
+            StoreRunMode::Fresh => {
+                match self.run_cache(request.cache.as_ref(), manifest.as_deref()) {
+                    Ok(run_cache) => Some(run_cache),
+                    Err(error) => {
+                        self.held.clear();
+                        if let Some(reply) = reply {
+                            let _ = reply.send(SendOutcome::Error(error.clone()));
+                        }
+                        tracing::error!(target: "lifecycle", %error, "run refused: its cache policy could not be read");
+                        return;
+                    }
+                }
+            }
+            _ => None,
+        };
+        // Fresh runs take the selected cache policy; resumed runs use their recorded policy.
+        let fresh_warming = run_cache
+            .as_ref()
+            .and_then(|run_cache| run_cache.keep_warm.as_ref());
+        let keep_warm = send_phase!(
+            phases,
+            KeepWarm,
+            self.keep_warm_for(fresh_warming, mode, &mut media).await
+        );
+        // Every run's model steps carry a seal a graceful stop trips (`stop_for_shutdown`):
+        // keep-warm's, on which each send is noted, or a plain one. A run sealing a stopped run
+        // gets that run's seal, which holds the attempt the stop cut.
+        let seal = match (&keep_warm, mode) {
+            (_, StoreRunMode::Seal(_)) => self.stopped_seal.take(),
+            (Some((driver, _)), _) => {
+                broca_core::keep_warm_wait::KeepWarmDriver::step_seal(&**driver)
+            }
+            (None, _) => None,
+        }
+        .unwrap_or_default();
+        let (keep_warm, warming) = match keep_warm {
+            Some((driver, warming)) => (
+                Some(driver as Arc<dyn broca_core::keep_warm_wait::KeepWarmDriver<_>>),
+                Some(warming),
+            ),
+            None => (None, None),
+        };
+        let queued_service_tier = request.service_tier_level.take();
+        let mut req = RunRequest::from_submission(
+            request,
+            run_id.clone(),
+            self.key.clone(),
+            broca_protocol::SubmissionId(String::new()),
+        );
+        match &drained {
+            // The run consumes the queued send, whose message keeps the time it was accepted.
+            Some(drained) => {
+                req.submission_id = Some(drained.submission.clone());
+                req.input_written_at_ms = drained.written_at_ms;
+            }
+            // A run started directly consumes no queued send; its input was written when it
+            // was accepted, now unless its transforms were told another time.
+            None => {
+                req.submission_id = None;
+                req.input_written_at_ms = prepared.at_ms.or_else(broca_core::clock::epoch_millis);
+            }
+        }
+        if let Some(run_cache) = run_cache {
+            req.cache = run_cache.cache;
+            req.keep_warm = run_cache.keep_warm;
+            req.inherit_frozen_cache = run_cache.inherit;
+        }
+        req.title = title;
+        req.send_id = send_id;
+        req.request_identity_digest = identity;
+        req.scope = scope;
+        req.head_turn = self.head_scoped;
+        req.session_class = session_class;
+        req.retention = prepared.retention;
+        req.retention_policy = prepared.retention_policy;
+        let step: broca_core::provider::LiveStepProgress = Arc::default();
+        let (steer_yields, steer_yields_seen) = tokio::sync::watch::channel(Default::default());
+        let note_route = if prepared.applies_refresh.is_none()
+            && self
+                .session
+                .operations()
+                .plan
+                .as_ref()
+                .and_then(|plan| plan.pending.as_ref())
+                .is_some_and(|pending| {
+                    pending.policy == broca_core::plan_notes::NOTES_UNTIL_REBUILD
+                }) {
+            Some(Box::pin(self.preview_note_route(mailbox, phases)).await)
+        } else {
+            None
+        };
+        let control = RunControl {
+            steer_yields: Some(broca_core::tool_plane::SteerYields(steer_yields_seen)),
+            clock: self.retention_clock.clone(),
+            conversation_key,
+            moved_here: self.moved_here(),
+            cancel: Some(cancel.clone()),
+            stop_requested: self
+                .registry
+                .as_ref()
+                .map(|registry| registry.stopping_signal()),
+            accepting_drain: self
+                .registry
+                .as_ref()
+                .map(|registry| registry.accepting_drain_signal()),
+            step_progress: Some(Arc::clone(&step)),
+            hook_plane: self.executor.hook_plane(),
+            provider_held_lifecycle: self.executor.provider_held_lifecycle(),
+            compaction_plane: self.executor.compaction_plane(),
+            compaction_session: Some(Arc::clone(&self.compaction_session)),
+            display_sent_by: sent_by,
+            // The send's marks, as its admission kept them or, for a drained send, as its queued
+            // record kept them; the run's start records them.
+            display_message_marks: message_marks,
+            // The version the run's plan asks for. The loop decides the session's mode from it
+            // and the session's latest run: a session on the compaction contract stays on it,
+            // and one that ran outside it moves onto it at the first run whose plan names a
+            // compaction provider (`broca_session_loop::admit::session_contract`).
+            new_log_compaction_plan_version: crate::plan_episode::plan_compaction_version(
+                manifest.as_deref(),
+            ),
+            manifest,
+            tools_were_omitted: prepared.tools_were_omitted,
+            input_hooks: prepared.hooks,
+            pre_model_error: prepared.pre_model_error,
+            applies_refresh: prepared.applies_refresh,
+            plan_notes: prepared.plan_notes,
+            note_route,
+            rebuild_point: prepared.rebuild_point,
+            shutdown_seal: Some(seal.clone()),
+            ..Default::default()
+        };
+        let tool_media = Arc::new(broca_session_loop::PendingMedia::default());
+        let window = broca_session_loop::shared::RunWindow::default();
+        let attempt_evidence = match (&self.step_exports, &self.billing, mode) {
+            (Some(exports), Some(billing), mode) if !matches!(mode, StoreRunMode::Seal(_)) => {
+                send_phase!(
+                    phases,
+                    Exports,
+                    exports
+                        .start(
+                            &self.session,
+                            billing,
+                            &self.key,
+                            &self.parts,
+                            &run_id.0,
+                            mode != StoreRunMode::Fresh,
+                        )
+                        .await
+                )
+            }
+            _ => None,
+        };
+        let (writer, link) = ActorWriter::new(
+            &self.session,
+            Some(Arc::clone(&tool_media) as Arc<dyn broca_core::tool_media::MediaCapture>),
+        );
+        let writer = writer
+            .sharing_window(Arc::clone(&window))
+            .with_message_ids(self.step_message_ids.clone())
+            .with_attempt_requests(self.step_attempt_requests.clone())
+            .with_attempt_evidence(attempt_evidence)
+            .with_request_shapes(self.request_shapes.clone())
+            .with_mid_run_apply(self.admit_mid_run_apply);
+        let parts: Box<dyn Parts> = Box::new(self.parts.clone());
+        let executor = Arc::clone(&self.executor);
+        let (out, mut events) = mpsc::channel(256);
+        match &self.fanout {
+            Some(fanout) => {
+                let display = fanout.display();
+                display.0.set_run_status_source(run_id.clone(), &step);
+                crate::store_fanout::drain_display(events, display);
+            }
+            // Without subscriptions the run's output is drained so it never waits on a full
+            // channel.
+            None => {
+                tokio::spawn(async move { while events.recv().await.is_some() {} });
+            }
+        }
+        let job = StoreRunJob {
+            spend_budget: self.budget_for(&run_id),
+            req,
+            auth,
+            control,
+            writer,
+            parts,
+            mode,
+            media,
+            queued_service_tier,
+            keep_warm,
+        };
+        let resume = mode != StoreRunMode::Fresh;
+        if resume {
+            if let Some(reply) = reply.take() {
+                let _ = reply.send(SendOutcome::Active {
+                    run_id: run_id.clone(),
+                    delivered: None,
+                });
+            }
+        }
+        let restart_cancelling = resume
+            && cancel.is_cancelled()
+            && self
+                .session
+                .operations()
+                .run
+                .as_ref()
+                .is_some_and(|run| run.paused == Some(broca_protocol::PauseReason::Restart));
+        // Replacing a run whose task is still out would drop its handle, so its end would
+        // never reach `finish_run`.
+        debug_assert!(
+            self.run.is_none(),
+            "a run starts while another run's task is out"
+        );
+        let done = tokio::spawn(async move { executor.execute_on_store(job, out).await });
+        self.run = Some(ActiveRun {
+            restart_from_seq: self.restart_admitting.then(|| self.session.next_seq()),
+            restart_cancelling,
+            one_shot: one_shot || self.one_shot_runs.contains(&run_id),
+            account_limit_resume: false,
+            preserve_auth_pause: mode == StoreRunMode::ProbeSignIn,
+            run_id,
+            link,
+            writer_gone: false,
+            cancel,
+            admitting: reply,
+            started: resume,
+            history_reconcile: prepared.history_reconcile,
+            submission: drained.map(|drained| drained.submission),
+            done,
+            step,
+            tool_media,
+            warming,
+            window,
+            steer_yields,
+            seal,
+        });
+    }
+}
