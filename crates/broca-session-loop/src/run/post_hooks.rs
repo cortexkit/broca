@@ -1,5 +1,8 @@
 use super::*;
 
+#[cfg(test)]
+mod tests;
+
 pub(super) async fn post_assistant(
     runtime: &broca_core::hooks::HookRuntime<'_>,
     step_id: u64,

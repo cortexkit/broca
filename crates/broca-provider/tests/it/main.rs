@@ -64,6 +64,7 @@ mod mixed_family_concurrency_e2e;
 mod moonshot_schema_types;
 mod native_media_render;
 mod normalize_fixture;
+mod openai_chat_arrival_order;
 #[cfg(feature = "live")]
 mod openai_chat_e2e;
 mod openai_chat_golden;
