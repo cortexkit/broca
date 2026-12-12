@@ -20,6 +20,7 @@ cipher_tests!(
     the_events_of_a_load_continue_the_saved_index_mid_run_and_between_runs,
     a_seal_names_the_same_index_until_media_change_and_cleanup_deletes_the_old_one,
     a_session_without_media_keeps_its_step_counter_across_a_seal_without_an_index,
+    media_history_reads_the_open_log_only_once_across_a_seal,
     a_missing_damaged_or_unknown_index_is_its_own_answer,
     restore_treats_the_named_index_as_part_of_the_session,
     an_undo_cuts_the_index_at_the_message_it_returns_to,
@@ -573,6 +574,35 @@ fn a_session_without_media_keeps_its_step_counter_across_a_seal_without_an_index
         assert!(history.items.is_empty());
         let start = history.start.expect("a history hands over its scalars");
         assert_eq!((start.steps, start.step_open), (1, false));
+    });
+}
+
+fn media_history_reads_the_open_log_only_once_across_a_seal(cipher: Cipher) {
+    let backend = MemoryBackend::default();
+    block_on(async {
+        let mut session = Session::create(&backend, addr(), triple(), &deployment(cipher), false)
+            .await
+            .unwrap();
+        session.feed_media().await.unwrap();
+        let mut writer = Writer::new(session, StoredMediaIndex::default(), 0).await;
+        plain_run(&mut writer).await;
+        writer.seal().await;
+        photo_run_until_a_steer(&mut writer).await;
+
+        let through = writer.session.next_seq() - 1;
+        let reads = backend.log_reads();
+        let history = writer
+            .session
+            .stored_records(&backend)
+            .media_history(through)
+            .await
+            .unwrap();
+        assert_eq!(history.start.unwrap().steps, 1);
+        assert_eq!(
+            backend.log_reads() - reads,
+            1,
+            "loading the checkpoint must not decode the open log's records again"
+        );
     });
 }
 

@@ -482,6 +482,16 @@ impl<B: SessionBackend> Place<'_, B> {
         Ok(records)
     }
 
+    /// The checkpoint of the log holding `seq`, without fetching its records again if the
+    /// open-log map is already available.
+    pub(super) async fn log_start(&self, seq: u64) -> Result<Checkpoint, SessionError> {
+        let (open, _) = self.open_records(|_| None).await?;
+        if open.checkpoint.covers_through < seq {
+            return Ok(open.checkpoint.clone());
+        }
+        self.sealed_log_start(seq).await
+    }
+
     /// The checkpoint of the sealed log holding `seq`: the newest log start that covers less
     /// than `seq`. Each ledger segment carries the start of the log after the one it sealed, in
     /// its index; the session's first log started from empty state.
@@ -774,12 +784,7 @@ impl<R: SessionBackend> StoredRecords<R> {
     /// a reader that replays them a part at a time with [`Self::replay_between`] from
     /// [`replay_start`].
     pub async fn log_start(&self, seq: u64) -> Result<Checkpoint, SessionError> {
-        let place = self.place();
-        let (open, _) = place.open_records(|_| None).await?;
-        if open.checkpoint.covers_through < seq {
-            return Ok(open.checkpoint.clone());
-        }
-        place.sealed_log_start(seq).await
+        self.place().log_start(seq).await
     }
 
     /// The part from seq `first` through seq `last` of the records [`Self::from_log_holding`]

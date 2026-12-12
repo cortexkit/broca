@@ -619,10 +619,9 @@ async fn media_history_in<B: SessionBackend>(
     };
     for (seq, record) in &records {
         if operations.open_change.is_some() && !matches!(record, Record::ChangeAborted(_)) {
-            operations = super::stored::from_log_holding(place, *seq, *seq)
-                .await?
-                .checkpoint
-                .operational;
+            // The full range was already read and validated above; only the next log's
+            // operational checkpoint is needed to continue the fold.
+            operations = place.log_start(*seq).await?.operational;
         }
         fold.apply(*seq, record, &conversation, &operations, &mut feed);
         super::apply(&mut conversation, &mut operations, *seq, record).map_err(|error| {
