@@ -8,7 +8,7 @@ use broca_protocol::spend_budget::{self as wire, ReleaseReply, ReleaseRequest, V
 use broca_protocol::{BindIdentity, SessionScope};
 use broca_session_loop::spend_limit::{BudgetOwner, BudgetReply, Question};
 use broca_subc::{CatalogEntry, RouteHandle, RouteOpenRetry, ScopeDescriber, SubcConnection};
-use serde::{de::DeserializeOwned, Serialize};
+use serde::Serialize;
 
 const BOUND: Duration = Duration::from_millis(300);
 static OUTAGE: Mutex<bool> = Mutex::new(false);
@@ -118,11 +118,12 @@ impl Client {
         request.project_id = stamp.project_id;
     }
 
-    async fn call<T: DeserializeOwned>(
+    async fn call<T>(
         &self,
         module: &str,
         method: &str,
         params: impl Serialize,
+        decode: fn(&[u8]) -> Result<T, Unanswered>,
     ) -> Result<T, Unanswered> {
         let route = self.route(module).await?;
         let body = serde_json::to_vec(&serde_json::json!({"method": method, "params": params}))
@@ -133,7 +134,7 @@ impl Client {
             .await
             .map_err(unavailable)?
             .map_err(|error| unavailable(error.code))?;
-        decode_reply(&reply)
+        decode(&reply)
     }
 }
 
@@ -159,16 +160,21 @@ fn unavailable(error: impl std::fmt::Display) -> Unanswered {
     Unanswered::Unavailable(error.to_string())
 }
 
-/// Decode one budget-owner reply, unwrapping the `result` envelope the owner answers under.
-fn decode_reply<T: DeserializeOwned>(reply: &[u8]) -> Result<T, Unanswered> {
-    let body: serde_json::Value = serde_json::from_slice(reply).map_err(unavailable)?;
-    match body {
-        serde_json::Value::Object(mut members) if members.contains_key("result") => {
-            serde_json::from_value(members.remove("result").expect("present result"))
-        }
-        body => serde_json::from_value(body),
+fn decode_verdict_reply(reply: &[u8]) -> Result<wire::Verdict, Unanswered> {
+    wire::decode_verdict_reply(reply).map_err(reply_unavailable)
+}
+
+fn decode_release_reply(reply: &[u8]) -> Result<ReleaseReply, Unanswered> {
+    wire::decode_release_reply(reply).map_err(reply_unavailable)
+}
+
+fn reply_unavailable(error: wire::ReplyDecodeError) -> Unanswered {
+    match error {
+        // An owner refusal means no verdict was issued; fail soft and log its code.
+        wire::ReplyDecodeError::Refused { code, .. } => unavailable(code),
+        wire::ReplyDecodeError::Unreadable(error) => unavailable(error),
+        error => unavailable(error),
     }
-    .map_err(unavailable)
 }
 
 fn outage(state: &Mutex<bool>, reachable: bool, reason: &str) {
@@ -233,7 +239,8 @@ impl BudgetOwner for Client {
             async {
                 let module = self.owner_module().await?;
                 self.attribute(session, scope, &mut request, deadline).await;
-                self.call(&module, wire::VERDICT, request).await
+                self.call(&module, wire::VERDICT, request, decode_verdict_reply)
+                    .await
             },
             question,
             &OUTAGE,
@@ -249,8 +256,13 @@ impl BudgetOwner for Client {
     async fn release(&self, run_id: &str, hold_id: String) -> bool {
         let result = tokio::time::timeout(BOUND, async {
             let module = self.owner_module().await?;
-            self.call::<ReleaseReply>(&module, wire::RELEASE, ReleaseRequest::new(hold_id))
-                .await
+            self.call(
+                &module,
+                wire::RELEASE,
+                ReleaseRequest::new(hold_id),
+                decode_release_reply,
+            )
+            .await
         })
         .await;
         match result {
@@ -372,6 +384,57 @@ mod tests {
         );
     }
 
+    #[test]
+    fn spend_limit_budget_typed_owner_refusal_is_unavailable_by_code() {
+        let body = br#"{"code":"not_permitted","message":"reserved principal required"}"#;
+        assert!(matches!(
+            decode_verdict_reply(body),
+            Err(Unanswered::Unavailable(code)) if code == "not_permitted"
+        ));
+        assert!(matches!(
+            decode_release_reply(body),
+            Err(Unanswered::Unavailable(code)) if code == "not_permitted"
+        ));
+    }
+
+    #[tokio::test]
+    async fn spend_limit_budget_unreadable_verdicts_count_as_no_answer() {
+        for body in [
+            "not JSON",
+            r#"{"decision":"allow","hold_id":"example-hold"}"#,
+            r#"{"result":{"decision":"allow"},"extra":true}"#,
+            r#"{"result":null,"result":{"decision":"allow"}}"#,
+        ] {
+            let state = Mutex::new(false);
+            let reply = bounded_verdict(
+                std::future::ready(decode_verdict_reply(body.as_bytes())),
+                Question::Dispatch,
+                &state,
+                Instant::now() + BOUND,
+            )
+            .await;
+            assert!(matches!(reply, BudgetReply::Unavailable), "{body}");
+            assert!(*state.lock().unwrap(), "{body} starts an outage");
+        }
+    }
+
+    #[test]
+    fn spend_limit_budget_unreadable_releases_count_as_no_answer() {
+        for body in [
+            r#"{"result":{"released":"yes"}}"#,
+            r#"{"released":true}"#,
+            r#"{"result":[true]}"#,
+        ] {
+            assert!(
+                matches!(
+                    decode_release_reply(body.as_bytes()),
+                    Err(Unanswered::Unavailable(_))
+                ),
+                "{body}"
+            );
+        }
+    }
+
     /// The owner's sample replies decode through the same `result`-unwrapping path production
     /// uses, so a bare-body reader cannot pass these fixtures while misreading live answers.
     #[test]
@@ -391,7 +454,7 @@ mod tests {
         const RELEASE: &[u8] =
             include_bytes!("../tests/fixtures/budget-owner-v1/release.reply.json");
 
-        let verdict: wire::Verdict = decode_reply(ALLOW_NO_HOLD)
+        let verdict: wire::Verdict = decode_verdict_reply(ALLOW_NO_HOLD)
             .unwrap_or_else(|_: Unanswered| panic!("allow-no-hold decodes"));
         assert!(matches!(
             verdict,
@@ -405,8 +468,8 @@ mod tests {
             ("extend", EXTEND, 1_767_270_602_000_u64),
             ("retry-no-hold", RETRY_NO_HOLD, 1_767_270_600_000_u64),
         ] {
-            let verdict: wire::Verdict =
-                decode_reply(bytes).unwrap_or_else(|_: Unanswered| panic!("{name} decodes"));
+            let verdict: wire::Verdict = decode_verdict_reply(bytes)
+                .unwrap_or_else(|_: Unanswered| panic!("{name} decodes"));
             match verdict {
                 wire::Verdict::Allow {
                     hold_id,
@@ -420,7 +483,7 @@ mod tests {
         }
 
         let verdict: wire::Verdict =
-            decode_reply(REFUSE).unwrap_or_else(|_: Unanswered| panic!("refuse decodes"));
+            decode_verdict_reply(REFUSE).unwrap_or_else(|_: Unanswered| panic!("refuse decodes"));
         match verdict {
             wire::Verdict::Refuse { limit } => {
                 assert_eq!(limit.scope, wire::Scope::Overall);
@@ -433,8 +496,8 @@ mod tests {
         }
 
         for (name, bytes) in [("pending", PENDING), ("repeat-pending", REPEAT_PENDING)] {
-            let verdict: wire::Verdict =
-                decode_reply(bytes).unwrap_or_else(|_: Unanswered| panic!("{name} decodes"));
+            let verdict: wire::Verdict = decode_verdict_reply(bytes)
+                .unwrap_or_else(|_: Unanswered| panic!("{name} decodes"));
             match verdict {
                 wire::Verdict::Pending { limit, card_id } => {
                     assert_eq!(card_id, "example-card", "{name} card");
@@ -448,9 +511,8 @@ mod tests {
             }
         }
 
-        // The release reply travels the same production path (`call::<ReleaseReply>`).
         let reply: wire::ReleaseReply =
-            decode_reply(RELEASE).unwrap_or_else(|_: Unanswered| panic!("release decodes"));
+            decode_release_reply(RELEASE).unwrap_or_else(|_: Unanswered| panic!("release decodes"));
         assert!(reply.released);
     }
 }

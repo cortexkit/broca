@@ -86,7 +86,7 @@ cortexkit-role-harness = "=0.1.0"
 cortexkit-role-tool-provider = "=0.15.30"
 cortexkit-llm-tools = "=0.4.0"
 cortexkit-role-tool-provider-conformance = "=0.15.34"
-cortexkit-role-budget = "=0.1.1"
+cortexkit-role-budget = "=0.1.2"
 cortexkit-role-llm-runner = "=0.10.22"
 # Recorded v1 requests must keep the exact tag-rendering bytes of their original contract.
 cortexkit-role-llm-runner-v1 = { package = "cortexkit-role-llm-runner", version = "=0.7.48" }
