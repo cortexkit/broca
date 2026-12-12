@@ -49,6 +49,7 @@ impl<B: SessionBackend + Send + Sync + 'static> super::StoreActor<B> {
             parts: &self.parts,
             readers: self.readers.as_ref(),
             media: self.media.for_run(),
+            media_snapshot: self.media.pin(&self.session),
             request_shapes: &self.request_shapes,
         }
     }
@@ -80,6 +81,7 @@ pub(super) struct HistoryPreview<'a, B: SessionBackend> {
     pub(super) parts: &'a broca_session_loop::parts::SharedParts,
     pub(super) readers: Option<&'a Arc<dyn Fn() -> B + Send + Sync>>,
     pub(super) media: crate::store_media::RunMedia,
+    pub(super) media_snapshot: Option<crate::store_media::MediaSnapshot>,
     pub(super) request_shapes: &'a broca_core::request_shape::RequestShapes,
 }
 
@@ -340,6 +342,15 @@ impl<B: SessionBackend + Send + Sync + 'static> HistoryPreview<'_, B> {
             .readers
             .as_ref()
             .ok_or("the request's stored media cannot be read")?;
+        if let Some(index) = self
+            .media_snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.index_at(self.session, through, reader.as_ref()))
+        {
+            return index
+                .render_with_provenance(&config, opts, render_tags, None)
+                .map_err(|error| error.message);
+        }
         let history = self
             .session
             .stored_records(reader())
@@ -512,6 +523,9 @@ fn render_config(
         Ok(frozen)
     }
 }
+
+#[cfg(test)]
+mod media_tests;
 
 #[cfg(test)]
 mod tests {

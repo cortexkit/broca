@@ -28,7 +28,7 @@
 //! is when the session has no way to read its media objects. It is never sent without its media.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use broca_core::media_request::SessionMedia;
 use broca_core::media_store::{MediaBytes, MediaReadError};
@@ -40,8 +40,8 @@ use broca_session_store::backend::SessionBackend;
 use broca_session_store::fold::media::{limits_in, LimitsSource, MediaFeed, MediaItem, MediaStart};
 use broca_session_store::record::{MediaObject, PartRef, Record};
 use broca_session_store::session::{
-    LoadedMedia, MediaError, MediaIndexSave, MediaObjects, SavedIndex, Session, SessionError,
-    StoredMediaIndex,
+    LoadedMedia, MediaError, MediaIndexSave, MediaObjects, Position, SavedIndex, Session,
+    SessionError, StoredMediaIndex,
 };
 
 /// What renders read of the index, and the actor changes.
@@ -60,7 +60,8 @@ struct Slot {
 
 /// Where each medium's bytes are stored, by digest: the object the first record naming the
 /// digest names. Kept apart from the index, since the engine reads bytes through it.
-type Objects = Arc<Mutex<BTreeMap<Digest, MediaObject>>>;
+type ObjectMap = BTreeMap<Digest, MediaObject>;
+type Objects = Arc<Mutex<Arc<ObjectMap>>>;
 
 /// A digest as [`Objects`] keys it: the 32 bytes a SHA-256 in lowercase hex names, held in
 /// a quarter of its text's size, or any other text as it is. Keys order as their texts do, so
@@ -195,7 +196,7 @@ impl SessionIndex {
         let (bytes, unreadable): (Arc<dyn MediaBytes>, _) = match reader {
             Some(reader) => (
                 Arc::new(StoreMediaBytes {
-                    objects: Arc::clone(&objects),
+                    objects: ObjectLookup::Live(Arc::clone(&objects)),
                     reader: std::panic::AssertUnwindSafe(session.media_objects(reader)),
                 }),
                 None,
@@ -268,6 +269,22 @@ impl SessionIndex {
     /// Whether the index applied everything the session handed over, so runs can read it.
     pub fn ready(&self) -> bool {
         matches!(self.phase, Phase::Current)
+    }
+
+    /// Pin the render state and object bindings only when the index covers this writer's tip.
+    pub(crate) fn pin<B: SessionBackend>(&self, session: &Session<B>) -> Option<MediaSnapshot> {
+        let through = session.next_seq().saturating_sub(1);
+        let slot = self.slot();
+        if !slot.current || slot.through != through || slot.broken.is_some() {
+            return None;
+        }
+        Some(MediaSnapshot {
+            position: session.position(),
+            through,
+            index: Arc::clone(slot.index.as_ref()?),
+            objects: Arc::clone(&locked(&self.objects)),
+            reader_index: OnceLock::new(),
+        })
     }
 
     /// Starts feeding `session`'s media to the index, from what its open hands back: the saved
@@ -350,9 +367,12 @@ impl SessionIndex {
         let session = SessionMedia::from_index_state(stored.media, Arc::clone(&self.bytes))?;
         let aging = MediaAging::from_state(stored.aging)?;
         let profile = stored.limits.as_ref().map(media_profile).transpose()?;
-        let mut objects = locked(&self.objects);
-        for (digest, object) in stored.objects {
-            objects.entry(Digest::of(&digest)).or_insert(object);
+        if !stored.objects.is_empty() {
+            let mut objects = locked(&self.objects);
+            let objects = Arc::make_mut(&mut objects);
+            for (digest, object) in stored.objects {
+                objects.entry(Digest::of(&digest)).or_insert(object);
+            }
         }
         Ok(MediaIndex::new(session, aging, profile, stored.step_open))
     }
@@ -376,8 +396,9 @@ impl SessionIndex {
     /// Applies `feed`, which the records through `last` handed over after those the index
     /// applied. A feed the index can't take breaks it.
     fn apply(&mut self, feed: MediaFeed, last: u64, parts: &dyn Parts) {
-        {
+        if !feed.objects.is_empty() {
             let mut objects = locked(&self.objects);
+            let objects = Arc::make_mut(&mut objects);
             for (digest, object) in &feed.objects {
                 objects
                     .entry(Digest::of(digest))
@@ -437,7 +458,7 @@ impl SessionIndex {
                         .collect()
                 })
                 .unwrap_or_default();
-            locked(&self.objects).retain(|digest, _| held.contains(digest));
+            Arc::make_mut(&mut locked(&self.objects)).retain(|digest, _| held.contains(digest));
         }
         Ok(())
     }
@@ -515,7 +536,9 @@ impl SessionIndex {
         let arc = 2 * size_of::<usize>();
         arc + size_of::<Mutex<Slot>>()
             + arc
-            + size_of::<Mutex<BTreeMap<String, MediaObject>>>()
+            + size_of::<Mutex<Arc<ObjectMap>>>()
+            + arc
+            + size_of::<ObjectMap>()
             + arc
             + size_of_val(&*self.bytes)
             + self.unreadable.as_ref().map_or(0, String::capacity)
@@ -547,7 +570,7 @@ impl SessionIndex {
         }
         parts.push(("broken", slot.broken.heap_bytes()));
         drop(slot);
-        parts.push(("objects", locked(&self.objects).heap_bytes()));
+        parts.push(("objects", locked(&self.objects).as_ref().heap_bytes()));
         let waiting = match &self.phase {
             Phase::Unbuilt { feeds, .. } | Phase::Building { feeds } => {
                 feeds.capacity() * std::mem::size_of::<MediaFeed>()
@@ -618,6 +641,35 @@ fn limits_of(parts: &dyn Parts, part: &PartRef) -> Result<Option<MediaLimits>, S
 pub struct RunMedia {
     slot: Arc<Mutex<Slot>>,
     unreadable: Option<String>,
+}
+
+/// A preview must read the capture state and the object names from the same position, even
+/// if the live index later drops or rebinds a digest.
+pub(crate) struct MediaSnapshot {
+    position: Position,
+    through: u64,
+    index: Arc<MediaIndex>,
+    objects: Arc<ObjectMap>,
+    reader_index: OnceLock<MediaIndex>,
+}
+
+impl MediaSnapshot {
+    pub(crate) fn index_at<B: SessionBackend, R: SessionBackend + Send + Sync + 'static>(
+        &self,
+        session: &Session<B>,
+        through: u64,
+        reader: impl FnOnce() -> R,
+    ) -> Option<&MediaIndex> {
+        if self.through != through || self.position != session.position() {
+            return None;
+        }
+        Some(self.reader_index.get_or_init(|| {
+            (*self.index).clone().with_store(StoreMediaBytes {
+                objects: ObjectLookup::Pinned(Arc::clone(&self.objects)),
+                reader: std::panic::AssertUnwindSafe(session.media_objects(reader())),
+            })
+        }))
+    }
 }
 
 impl RunMedia {
@@ -800,9 +852,14 @@ impl MediaBytes for Unavailable {
 /// A session's media objects as a render reads them: by the object the session's records name
 /// for the digest, checked against the reference.
 struct StoreMediaBytes<R> {
-    objects: Objects,
+    objects: ObjectLookup,
     /// Only reads: a read that panics leaves the storage handle as it found it.
     reader: std::panic::AssertUnwindSafe<MediaObjects<R>>,
+}
+
+enum ObjectLookup {
+    Live(Objects),
+    Pinned(Arc<ObjectMap>),
 }
 
 impl<R> std::fmt::Debug for StoreMediaBytes<R> {
@@ -815,10 +872,12 @@ impl<R: SessionBackend + Send + Sync> MediaBytes for StoreMediaBytes<R> {
     fn read_verified(&self, reference: &MediaRef) -> Result<Vec<u8>, MediaReadError> {
         use futures::FutureExt as _;
         let digest = || reference.sha256.clone();
-        let object = locked(&self.objects)
-            .get(&Digest::of(&reference.sha256))
-            .cloned()
-            .ok_or_else(|| MediaReadError::Missing(digest()))?;
+        let key = Digest::of(&reference.sha256);
+        let object = match &self.objects {
+            ObjectLookup::Live(objects) => locked(objects).get(&key).cloned(),
+            ObjectLookup::Pinned(objects) => objects.get(&key).cloned(),
+        }
+        .ok_or_else(|| MediaReadError::Missing(digest()))?;
         // A render runs inside a provider call and can't wait. The storage backends answer an
         // object read without waiting, so a read that would wait is refused rather than blocked.
         let read = self

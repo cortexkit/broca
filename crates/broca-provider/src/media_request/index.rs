@@ -36,6 +36,12 @@ pub fn media_profile(limits: &MediaLimits) -> Result<MediaProfile, String> {
 }
 
 impl MediaIndex {
+    /// Read bytes from a different source without changing the state used to render them.
+    pub fn with_store(mut self, store: impl broca_core::media_store::MediaBytes + 'static) -> Self {
+        self.session.set_store(store);
+        self
+    }
+
     /// An index over `session` and `aging`, with `profile` in force.
     pub fn new(
         session: SessionMedia,

@@ -128,6 +128,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         phases: &mut PreviewPhases,
     ) -> Answer {
         let started = Instant::now();
+        if matches!(&work, Work::Compare(_)) && self.media.ready() {
+            self.absorb_media();
+        }
         while let (Some(readers), Some(ActorSetupStore::Configured { deployment, .. })) =
             (&self.readers, &self.storage)
         {
@@ -139,6 +142,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             let key = self.key.clone();
             let parts = self.parts.clone();
             let media = self.media.for_run();
+            let media_snapshot = self.media.pin(&self.session);
             let request_shapes = self.request_shapes.clone();
             let work = work.clone();
             let runtime = tokio::runtime::Handle::current();
@@ -169,6 +173,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                                     parts: &parts,
                                     readers: Some(&readers),
                                     media,
+                                    media_snapshot,
                                     request_shapes: &request_shapes,
                                 };
                                 Some(work.run(&reader, &mut phases).await)

@@ -236,6 +236,11 @@ impl SessionMedia {
         Self::metadata(Some(std::sync::Arc::new(store)))
     }
 
+    /// Change where bytes are read without changing captured references or their placement.
+    pub fn set_store(&mut self, store: impl MediaBytes + 'static) {
+        self.store = Some(std::sync::Arc::new(store));
+    }
+
     fn metadata(store: Option<std::sync::Arc<dyn MediaBytes>>) -> Self {
         Self {
             store,
