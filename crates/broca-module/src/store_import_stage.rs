@@ -191,7 +191,7 @@ impl ImportStaging<LocalBackend> for FsImportStaging {
         triple: &SessionTriple,
     ) -> Result<Session<LocalBackend>, SessionError> {
         Session::load(
-            LocalBackend::new(&self.store),
+            LocalBackend::for_state_root(&self.store, &self.state_root),
             addr,
             triple,
             &self.deployment,

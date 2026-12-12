@@ -73,6 +73,74 @@ impl Module {
     }
 }
 
+#[tokio::test]
+async fn a_live_writer_reloaded_after_import_can_publish_a_spend_limit_pause() {
+    use crate::store_import_stage::ImportStaging;
+    use broca_session_store::record::{Pause, SpendLimitPause, SpendLimitQuestion};
+
+    let source = Source::new("post-import-floor");
+    let dir = source.dir.join("state");
+    let module = module(&dir, Cipher::None).await;
+    imported(module.import(&source, "imp-1").await);
+    assert!(module.registry.stop_and_seal().await);
+    let staging = FsImportStaging::new(
+        &dir,
+        StorageClass::Durable.store_root(&dir),
+        module.runtime.deployment_shared(),
+    );
+    let mut writer = staging
+        .load(address(), &crate::store_open::triple(&bind()))
+        .await
+        .unwrap();
+    let mut start = writer
+        .operations()
+        .run
+        .as_ref()
+        .unwrap()
+        .start
+        .clone()
+        .unwrap();
+    start.run_id = "after-import".into();
+    start.seeded = None;
+    writer
+        .append(&[Record::RunStart(Box::new(start))], true)
+        .await
+        .unwrap();
+
+    let vectors: Value = serde_json::from_str(
+        cortexkit_role_llm_runner::vectors::file("spend-limit-pause.json").unwrap(),
+    )
+    .unwrap();
+    let detail = serde_json::from_value(vectors["status"]["spend_limit"].clone()).unwrap();
+    let feature = broca_records::floor::RECORD_FIELDS_FEATURE_V6;
+    let floor = dir.join(broca_records::floor::FEATURE_FLOOR_FILENAME);
+    assert!(!broca_records::floor::read_floor(&floor)
+        .unwrap()
+        .contains(feature));
+    writer
+        .append(
+            &[Record::Pause(Pause {
+                run_id: "after-import".into(),
+                reason: broca_protocol::PauseReason::SpendLimit,
+                ts_ms: Some(9_000),
+                error: None,
+                account_limit: None,
+                spend_limit: Some(Box::new(SpendLimitPause {
+                    detail,
+                    request_id: "after-import:step-1".into(),
+                    question: SpendLimitQuestion::BudgetOwner,
+                })),
+            })],
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(broca_records::floor::read_floor(&floor)
+        .unwrap()
+        .contains(feature));
+    assert!(writer.head().features.iter().any(|name| name == feature));
+}
+
 /// A head of `exchanges` question-and-answer pairs imports whole though its records fill more
 /// than one log batch, and the session reads back what the source held.
 #[tokio::test]
