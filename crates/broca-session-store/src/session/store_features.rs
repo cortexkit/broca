@@ -105,6 +105,13 @@ impl<B: SessionBackend> Session<B> {
         self.require_record_feature(RECORD_FIELDS_FEATURE_V7).await
     }
 
+    /// Fence a run start whose frozen render config holds a persistent-reasoning mode, the same
+    /// way: the floor in the state root, and in the session's authenticated head.
+    pub async fn require_persistent_reasoning(&mut self) -> Result<(), SessionError> {
+        self.require_record_feature(PERSISTENT_REASONING_FEATURE)
+            .await
+    }
+
     pub(super) async fn require_record_feature(
         &mut self,
         required: &str,

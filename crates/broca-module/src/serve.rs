@@ -1562,6 +1562,8 @@ pub enum ServeError {
     /// Refused for its storage policy, or because the session was released.
     RetentionRefused(crate::retention::policy::Refusal),
     VariantUnsupported(broca_core::run::VariantRefusal),
+    /// A reasoning mode the run can't be admitted with; nothing was written.
+    ReasoningModeRefused(broca_core::run::ReasoningModeRefusal),
     ToolAliasInvalid(broca_core::run::ToolAliasInvalid),
     ProviderUrlUnresolved(broca_core::run::ProviderUrlUnresolved),
     ServiceTierInvalid {
@@ -1733,6 +1735,7 @@ impl std::fmt::Display for ServeError {
             ServeError::RetentionRefused(refusal) => write!(f, "{refusal}"),
             ServeError::SessionHeld(s) => write!(f, "session '{s}' held by a live writer"),
             ServeError::VariantUnsupported(e) => write!(f, "open failed: run resolution failed: {e}"),
+            ServeError::ReasoningModeRefused(e) => write!(f, "open failed: run resolution failed: {e}"),
             ServeError::ToolAliasInvalid(e) => write!(f, "{e}"),
             ServeError::ProviderUrlUnresolved(e) => write!(f, "{e}"),
             ServeError::ServiceTierInvalid { message, .. } => f.write_str(message),
@@ -3274,6 +3277,7 @@ impl ServeHandler for crate::LineageRegistry {
                 message: format!("joining steer cannot change the active run's frozen {field}"),
             }),
             SendOutcome::VariantUnsupported(e) => Err(ServeError::VariantUnsupported(e)),
+            SendOutcome::ReasoningModeRefused(e) => Err(ServeError::ReasoningModeRefused(e)),
             SendOutcome::ToolAliasInvalid(e) => Err(ServeError::ToolAliasInvalid(e)),
             SendOutcome::ProviderUrlUnresolved(e) => Err(ServeError::ProviderUrlUnresolved(e)),
             SendOutcome::RouteDecisionFixed => Err(ServeError::InvalidParams {

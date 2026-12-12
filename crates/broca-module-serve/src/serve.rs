@@ -3507,6 +3507,11 @@ fn refused_send_code(error: &ServeError) -> String {
         }
         ServeError::RetentionRefused(refusal) => refusal.code().into(),
         ServeError::VariantUnsupported(_) => "variant_unsupported".into(),
+        ServeError::ReasoningModeRefused(refusal) => match &refusal.kind {
+            broca_core::run::ReasoningModeRefusalKind::Problem(problem) => problem.code().into(),
+            broca_core::run::ReasoningModeRefusalKind::Transient { .. }
+            | broca_core::run::ReasoningModeRefusalKind::AwaitingSignIn => "transient".into(),
+        },
         ServeError::ToolAliasInvalid(_) => "tool_alias_invalid".into(),
         ServeError::ProviderUrlUnresolved(_) => broca_core::run::ProviderUrlUnresolved::CODE.into(),
         ServeError::ServiceTierInvalid { .. } => "invalid_params".into(),
@@ -3791,6 +3796,7 @@ async fn send_serve_error(
         | ServeError::CredentialAmbiguous { .. }
         | ServeError::Open(_, _)
         | ServeError::VariantUnsupported(_)
+        | ServeError::ReasoningModeRefused(_)
         | ServeError::ToolAliasInvalid(_)
         | ServeError::ProviderUrlUnresolved(_)
         | ServeError::DeliveryRefused { .. }

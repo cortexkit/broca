@@ -63,6 +63,9 @@ pub enum Request {
     RequireCycleGuidance {
         reply: Reply<()>,
     },
+    RequirePersistentReasoning {
+        reply: Reply<()>,
+    },
     Append {
         records: Vec<Record>,
         barrier: bool,
@@ -400,6 +403,11 @@ impl ActorWriter {
 impl Writer for ActorWriter {
     async fn require_cycle_guidance(&mut self) -> Result<(), SessionError> {
         self.ask(|reply| Request::RequireCycleGuidance { reply })
+            .await
+    }
+
+    async fn require_persistent_reasoning(&mut self) -> Result<(), SessionError> {
+        self.ask(|reply| Request::RequirePersistentReasoning { reply })
             .await
     }
 
@@ -775,6 +783,9 @@ impl RunLink {
         match request {
             Request::RequireCycleGuidance { reply } => {
                 let _ = reply.send(session.require_cycle_guidance().await);
+            }
+            Request::RequirePersistentReasoning { reply } => {
+                let _ = reply.send(session.require_persistent_reasoning().await);
             }
             Request::Append {
                 records,

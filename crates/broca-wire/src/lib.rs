@@ -14,6 +14,8 @@ pub mod request_dump;
 mod result_frame;
 pub use result_frame::*;
 pub mod role;
+mod run_parameters;
+pub use run_parameters::check_run_parameters;
 pub mod session_delete;
 pub use role::*;
 pub mod tag_map;
@@ -211,6 +213,12 @@ pub struct SendParams {
         deserialize_with = "deserialize_service_tier"
     )]
     pub service_tier: Option<broca_protocol::request::ServiceTier>,
+    /// The reasoning mode this send's run asks for, in place of an effort (llm-runner 0.10.23;
+    /// see `broca_protocol::reasoning_mode`). Every string decodes; admission refuses a mode the
+    /// served model and its route don't offer (`reasoning_mode_unsupported`). A send also naming
+    /// an effort, or asking for no tools for a model that takes the mode, is `invalid_params`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_mode: Option<broca_protocol::reasoning_mode::ReasoningMode>,
     /// Explicitly marks a send as single-turn so its transcript need not be projected into the
     /// materialized session store. The log remains authoritative and available to `session.read`.
     ///
@@ -280,40 +288,6 @@ pub struct SendParams {
     /// run identity.
     #[serde(default)]
     pub append_episode: bool,
-}
-
-/// Check the shared run parameters before broca's legacy parameter decoder can lose a
-/// nested field name. Legacy stop-condition lists remain accepted beside the role object.
-pub fn check_run_parameters(params: &serde_json::Value) -> Result<(), String> {
-    if params.get("yield").is_some_and(|value| !value.is_boolean()) {
-        return Err("yield".into());
-    }
-    if let Some(route) = params.get("account_route") {
-        serde_json::from_value::<cortexkit_role_llm_runner::send::AccountRoute>(route.clone())
-            .map_err(|_| "account_route".to_owned())?;
-        if params
-            .pointer("/auth/method")
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|method| broca_protocol::AuthMethod::from_token(method).is_none())
-        {
-            return Err("account_route".into());
-        }
-    }
-    let mut request = cortexkit_role_llm_runner::send::SendRequest::new("", "");
-    for field in ["stop_when", "generation", "tools", "directives"] {
-        if let Some(value) = params.get(field) {
-            if field == "stop_when" && value.is_array() || field == "tools" && value.is_null() {
-                continue;
-            }
-            request.runner_params.insert(field.into(), value.clone());
-        }
-    }
-    request.max_steps()?;
-    request.max_output_tokens()?;
-    request.temperature()?;
-    request.no_tools()?;
-    request.directives()?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -4294,6 +4268,7 @@ mod tests {
                 "work_class",
                 "context_management",
                 "service_tier",
+                "reasoning_mode",
                 "one_shot",
                 "delivery",
                 "yield",

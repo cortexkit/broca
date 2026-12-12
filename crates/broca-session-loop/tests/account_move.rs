@@ -574,6 +574,10 @@ impl Writer for Logging<'_, '_> {
         self.session.require_cycle_guidance().await
     }
 
+    async fn require_persistent_reasoning(&mut self) -> Result<(), SessionError> {
+        self.session.require_persistent_reasoning().await
+    }
+
     async fn append(&mut self, records: &[Record], barrier: bool) -> Result<u64, SessionError> {
         if self.refuse_moves
             && records

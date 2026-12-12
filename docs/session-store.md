@@ -74,9 +74,15 @@ reproduce the cycle guidance in that run's requests.
 New runs freeze that value. Before publishing their start, the store raises the name in the
 state root and adds it to the authenticated session head, which carries it on a move.
 
+A persistent-reasoning run (the render config member `persistent_reasoning`, its notes, a
+runner-owned sleep's wake time and `provider_item` content) takes `record-fields/v8`. Before
+publishing such a run's start, the store raises the name in the state root and the session head
+the same way; the first note, sleep intent or provider item of a session raises it too.
+
 The floor names a build raises regardless of which records a session holds are
 `WRITTEN_RECORD_FIELDS_FEATURES` in `broca_records::floor`, a subset of the names it knows.
-This build lists `record-fields/v1` through `record-fields/v4`, and `record-fields/v7`, there.
+This build lists `record-fields/v1` through `record-fields/v4`, `record-fields/v7` and
+`record-fields/v8` there.
 Before appending a mid-run `RefreshApplied` with `at_step`, it also raises
 `record-fields/v5` on the state root and adds it to the session head. Declaring `mid_run_apply`
 at a run start does not by itself raise `record-fields/v5`.

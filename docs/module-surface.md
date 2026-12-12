@@ -1442,6 +1442,61 @@ guessed when those route facts are missing.
 variants select the corresponding native tier ids. Argon tiers use uppercase `thinkingLevel`
 (`LOW`, `MEDIUM`, `HIGH`) with `includeThoughts: true`, no `thinkingBudget`, and no `toolConfig`.
 
+**`session.send.reasoning_mode`** (llm-runner 0.10.23 §9.3.7, capability group `persistent_reasoning`)
+is an OPTIONAL top-level string naming a reasoning mode in place of an effort. The one mode is
+`"persistent"`; any other string decodes and is refused at admission. It is per run: it travels
+through the queue in the queued request, is part of the send's identity (a reused `send_id`
+with another mode is `send_id_reuse` naming `reasoning_mode`), is never inherited by a later
+send, and a steer or interrupt that names the mode but omits the model takes the session's model
+without its variant. A joining steer may name only the mode its run has (`invalid_params`, field
+`reasoning_mode`, otherwise). `broca_protocol::reasoning_mode` re-exports the contract's
+`ReasoningMode` and `ReasoningModeProblem` and its code and capability constants.
+
+Refusals, all before any record is written and before any provider request:
+
+In the contract's order (`SendRequest::check_reasoning_mode`):
+
+- `invalid_params` with `detail.field: "reasoning_mode"`, checked on the raw params before
+  decoding: the mode is not a string, or the send also sets an effort parameter, which is
+  `model.variant` (the one broca reads) or any of `model.effort`, `model.reasoning_effort`,
+  `effort`, `reasoning_effort` and `reasoning`. Admission refuses a variant beside the mode
+  the same way, for a request that reached it without this check.
+- `reasoning_mode_unsupported`, class `permanent`, detail `{class, reasoning_mode}` (the
+  contract's `ReasoningModeProblem::Unsupported`), the model named in the message: a
+  mode broca doesn't know; a model whose catalog row doesn't state
+  `capability.persistent_reasoning: true` (absent and `false` alike, and a model reached through
+  an endpoint override, which has no row); a route other than the OpenAI Responses family (API
+  key) or the ChatGPT Responses family (sign-in); and, on a ChatGPT sign-in, a models-endpoint
+  answer without `persistent_turn_budget` for the model or not listing it.
+- `invalid_params` with `detail.field: "reasoning_mode"`: the model and route take the mode
+  but the send asks for no tools (`RunControl::send_disabled_tools`): it carries `tools: []`,
+  or, on a planless session, leaves its tools out after a latest run that was itself sent
+  `tools: []`. The mode needs its clock tools. A plan that offers no tools is admitted.
+- `transient`, detail `{class, cause: "reasoning_mode_prerequisite", retry_after_secs?}`: on a
+  ChatGPT sign-in, the models endpoint can't be read now and no answer from the last day for the
+  same credential and URL is kept; or the send holds no usable sign-in (it needs signing in,
+  routing hasn't admitted it, or the endpoint answered 401 or 403, where no earlier answer
+  stands in). A queued send refused for an unusable sign-in keeps its place in the queue and
+  is tried again at the next drain trigger, without a retry loop.
+
+A queued send meets the admission refusals when its run starts; its terminal error carries the
+same code. Admission freezes the mode into the render config's `persistent_reasoning` member at
+the persistent renderer version (OpenAI Responses 8, ChatGPT Responses 11), with no effort and no
+catalog default effort; a ChatGPT run freezes the texts the models endpoint served
+(`{base}/models?client_version=0.177.3`, read with the run's own headers and checked against
+the credential's hosts, never without a credential, cached 5 minutes per resolved credential
+id and URL, at most 64 answers, least recently used dropped first) and its budget start. A
+resumed run whose request names a mode its recorded config lacks is refused
+`reasoning_mode_unsupported` rather than resumed without it. Before the
+run's start record, the store raises `record-fields/v8` in the state root and the session head.
+
+On the wire of a run: the runner-owned `clock.curr_time` and `clock.sleep` calls are ordinary
+`tool_call`/`tool_result` parts named in the `clock` namespace, which no plan declares; they are
+never dispatched to a tool module. A sleeping run stays `active`. An API key's timing items
+(`reasoning_deadline`, `current_time_reminder`, `clock_call`, `clock_call_output`) are
+`provider_item` parts carrying the provider's item. A run cut off by its deadline ends
+`error`, class `permanent`, `provider_code: "reasoning_deadline"`, keeping the partial reply.
+
 ### 4b. `classifier/v1`: System One decision models
 
 broca also serves the `classifier/v1` role (`cortexkit-role-classifier`, with the

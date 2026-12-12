@@ -36,9 +36,12 @@ pub use broca_provider::wire::{
 pub use broca_protocol::AuthMethod;
 
 mod client_plan;
+mod reasoning_mode;
 mod service_tier;
 mod unresolved_endpoint;
 use client_plan::freeze_client_fallback_plan;
+use reasoning_mode::apply_reasoning_mode;
+pub use reasoning_mode::ReasoningModeAdmission;
 pub use service_tier::check_service_tier_level;
 use service_tier::{apply_service_tier, TierModes};
 pub use unresolved_endpoint::direct_url_placeholder;
@@ -152,6 +155,11 @@ pub struct ResolveOptions<'a> {
     /// [`freeze_client_fallback_plan`]). False, and for every other episode, freezes nothing, so
     /// the episode's config and request bytes are exactly what they would be without it.
     pub refusal_fallback_client: bool,
+    /// The reasoning mode a fresh episode asks for. Checked against the catalog's
+    /// `capability.persistent_reasoning` for the served model and against the route, then frozen
+    /// (see [`apply_reasoning_mode`]). `None` admits the episode exactly as before; a resume
+    /// renders the mode its recorded config froze.
+    pub reasoning_mode: Option<ReasoningModeAdmission<'a>>,
 }
 
 fn freeze_tool_aliases(
@@ -258,6 +266,7 @@ pub enum ResolutionError {
     ProviderUrlUnresolved(broca_core::run::ProviderUrlUnresolved),
     ToolAliasInvalid(broca_core::run::ToolAliasInvalid),
     VariantUnsupported(broca_provider::variant::VariantRefusal),
+    ReasoningModeRefused(broca_core::run::ReasoningModeRefusal),
 }
 impl From<String> for ResolutionError {
     fn from(value: String) -> Self {
@@ -276,6 +285,7 @@ impl std::fmt::Display for ResolutionError {
             Self::ProviderUrlUnresolved(e) => e.fmt(f),
             Self::ToolAliasInvalid(e) => e.fmt(f),
             Self::VariantUnsupported(e) => e.fmt(f),
+            Self::ReasoningModeRefused(e) => e.fmt(f),
         }
     }
 }
@@ -311,6 +321,7 @@ impl From<ResolutionError> for broca_core::RunError {
             ResolutionError::ProviderUrlUnresolved(e) => Self::ProviderUrlUnresolved(e),
             ResolutionError::ToolAliasInvalid(e) => Self::ToolAliasInvalid(e),
             ResolutionError::VariantUnsupported(e) => Self::VariantUnsupported(e),
+            ResolutionError::ReasoningModeRefused(e) => Self::ReasoningModeRefused(e),
         }
     }
 }
@@ -969,6 +980,7 @@ fn resolve_provider_inner(
         catalog_base_url,
         episode_render,
     } = context;
+    reasoning_mode::refuse_effort(model, opts)?;
     if let Some(recorded) = episode_render.recorded_config {
         let model_provider = model
             .split_once('/')
@@ -1097,6 +1109,7 @@ fn resolve_provider_inner(
             "openai-compatible",
             opts.auth_method,
         )?;
+        reasoning_mode::refuse_without_catalog(model, opts)?;
         // The override endpoint has no catalog row, so it has no reasoning options either.
         apply_variant(
             &mut frozen,
@@ -1332,7 +1345,8 @@ fn resolve_provider_inner(
             catalog.output_limit(provider_id, catalog_model_id),
             options_spec
                 .as_ref()
-                .and_then(|spec| spec.reasoning_default_effort.as_deref()),
+                .and_then(|spec| spec.reasoning_default_effort.as_deref())
+                .filter(|_| opts.reasoning_mode.is_none()),
         )?;
         // Priced against the same catalog row the variant resolves against.
         apply_service_tier(
@@ -1377,7 +1391,15 @@ fn resolve_provider_inner(
             }
             gate_media_profile(&mut frozen, opts);
         }
-        let frozen = freeze_tool_aliases(episode_render.apply(frozen), opts)?;
+        let mut frozen = episode_render.apply(frozen);
+        apply_reasoning_mode(
+            &mut frozen,
+            opts.reasoning_mode,
+            &format!("{provider_id}/{model_id}"),
+            catalog.persistent_reasoning(provider_id, catalog_model_id),
+            opts.variant,
+        )?;
+        let frozen = freeze_tool_aliases(frozen, opts)?;
         let resolved_base_url = frozen
             .base_url
             .clone()
@@ -1547,7 +1569,11 @@ fn resolve_provider_inner(
         None,
         Some(&model_spec.reasoning_options),
         model_spec.limits.max_output,
-        model_spec.reasoning_default_effort.as_deref(),
+        // A reasoning mode replaces the effort, so it takes no default one either.
+        model_spec
+            .reasoning_default_effort
+            .as_deref()
+            .filter(|_| opts.reasoning_mode.is_none()),
     )?;
     apply_service_tier(
         &mut frozen,
@@ -1614,7 +1640,15 @@ fn resolve_provider_inner(
         }
         gate_media_profile(&mut frozen, opts);
     }
-    let mut frozen = freeze_tool_aliases(episode_render.apply(frozen), opts)?;
+    let mut frozen = episode_render.apply(frozen);
+    apply_reasoning_mode(
+        &mut frozen,
+        opts.reasoning_mode,
+        &format!("{provider_id}/{model_id}"),
+        model_spec.persistent_reasoning,
+        opts.variant,
+    )?;
+    let mut frozen = freeze_tool_aliases(frozen, opts)?;
     if let Some(fallback_model) = opts.refusal_fallback_model {
         match freeze_refusal_fallback(
             &frozen,
@@ -2089,7 +2123,6 @@ fn apply_variant(
     .map_err(ResolutionError::VariantUnsupported)?;
     freeze_variant(frozen, variant).map_err(ResolutionError::Config)
 }
-
 /// A fresh episode that names no variant sends the effort its vendor documents as the model's
 /// default (`default_effort`), explicitly, so the effort a run used is known rather than left to
 /// the provider. Only where a variant of that effort sends the effort and nothing else: the

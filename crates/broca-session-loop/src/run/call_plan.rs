@@ -31,6 +31,11 @@ pub(super) enum CallPlan {
         wake_ms: u64,
         resumed: bool,
     },
+    /// A runner-owned clock call answered without waiting: `clock.curr_time`, or a
+    /// `clock.sleep` whose input is out of range. It runs at its place in the message: with
+    /// the batch's start when no sleep comes before it, otherwise right after the sleeps before
+    /// it end, so its answer and its start follow the model's order.
+    Clock { result: ToolResult },
 }
 
 /// The plan for a call to one of the clock tools a ChatGPT persistent run serves itself, at
@@ -38,7 +43,7 @@ pub(super) enum CallPlan {
 /// sleeps, or, when its input is out of range, is answered with Codex's error.
 pub(super) fn clock_plan(call: &ToolCall, known: &[Known], now_ms: u64) -> Option<CallPlan> {
     use broca_provider::persistent_reasoning as persistent;
-    let answer = |text: String, is_error: bool| CallPlan::Synthetic {
+    let answer = |text: String, is_error: bool| CallPlan::Clock {
         result: ToolResult {
             tool_call_id: call.tool_call_id.clone(),
             output: if is_error {
@@ -48,7 +53,6 @@ pub(super) fn clock_plan(call: &ToolCall, known: &[Known], now_ms: u64) -> Optio
             },
             is_error,
         },
-        reason: None,
     };
     match call.tool_name.as_str() {
         persistent::CURR_TIME_TOOL => {

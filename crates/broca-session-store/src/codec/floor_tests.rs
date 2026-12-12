@@ -411,12 +411,12 @@ fn codec_floor_coverage() {
     );
 }
 
-/// Persistent-reasoning runs are understood but never written yet: no admission produces one
-/// until a later release, one ahead of any writer.
+/// Persistent-reasoning runs are written now, one release after the reader that first knew
+/// them: the floor is written, and raised before the first record that needs it.
 #[test]
-fn persistent_reasoning_floor_is_reader_only() {
+fn persistent_reasoning_floor_is_written() {
     check_floor(V8);
-    assert!(!WRITTEN_RECORD_FIELDS_FEATURES.contains(&V8));
+    assert!(WRITTEN_RECORD_FIELDS_FEATURES.contains(&V8));
     assert!(KINDS.contains(&(10, "PersistentNote", V8)));
     assert!(RENDER_CONFIG_MEMBERS.contains(&("persistent_reasoning", V8)));
 }

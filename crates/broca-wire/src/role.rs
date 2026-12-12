@@ -586,6 +586,9 @@ pub fn broca_role_describe_with_writers(
         // (`broca_provider::effort_change::answer_effort`).
         capabilities.push(cortexkit_role_llm_runner::capabilities::FORK_EFFORT.into());
     }
+    // `session.send` takes `reasoning_mode: "persistent"` where the catalog states the served
+    // model takes it (`broca_protocol::reasoning_mode`).
+    capabilities.push(broca_protocol::reasoning_mode::CAPABILITY.into());
     let mut describe = cortexkit_role_llm_runner::describe::RoleDescribe::new(
         vec![Major {
             version: LLM_RUNNER_V1.into(),
@@ -1617,7 +1620,7 @@ mod pinned_reply_bytes {
         assert_golden(
             broca_role_describe("0.0.0-reader-golden"),
             "role_describe_reader.json",
-            "4ce621e560c8a9a2bd161abc9e0c21db0633b7eacdfd52e25d52feb90acdeeac",
+            "860c74b96cd850998b8c1dd9ea13079d74dec71b0ab81e8154981d4a7233c077",
         );
     }
 
@@ -1818,7 +1821,7 @@ mod pinned_reply_bytes {
     const SEND_REPLY_PENDING_SHA256: &str =
         "64757351eb175035f70b80cb349f0ecc17f83549bd912d17a739a5351f628772";
     const ROLE_DESCRIBE_SHA256: &str =
-        "22a1f697877643291f6409469c2b65e2098ea93447c5c9e6be0d120d72835fdc";
+        "63bbde84bbd40bb89e19f297a166171936f82fac62cd2aa6e44720f7e14ef3ea";
     const RUN_TOOL_CALLS_PAGE_SHA256: &str =
         "6978763bd48c30edffbf61a4b4a0966d7efdfc146b94023f4a36cca4bda0881d";
     const DELIVERED_STEP_SHA256: &str =

@@ -553,6 +553,7 @@ fn models_endpoint_texts_are_read_as_codex_reads_them() {
         {"slug": "gpt-other", "model_messages": {}}
     ]});
     let texts = served_persistent_texts(&models, "gpt-6.3-astra").unwrap();
+    assert!(!texts.vendored_instructions);
     let frozen = texts.freeze(5_000);
     assert_eq!(frozen.instructions, "Follow up.");
     assert_eq!(frozen.turn_budget.refresh_interval_seconds(), Some(43_200));
@@ -563,6 +564,7 @@ fn models_endpoint_texts_are_read_as_codex_reads_them() {
         built_in.instructions_template,
         CODEX_PERSISTENT_INSTRUCTIONS
     );
+    assert!(built_in.vendored_instructions);
     assert!(built_in
         .freeze(0)
         .instructions
@@ -579,17 +581,147 @@ fn models_endpoint_texts_are_read_as_codex_reads_them() {
 }
 
 #[test]
-fn the_models_cache_keeps_an_answer_per_account_for_five_minutes() {
+fn the_models_cache_keeps_an_answer_per_sign_in_for_five_minutes() {
     let cache = ChatgptModelsCache::default();
     let now = std::time::Instant::now();
-    cache.put("acct-1", now, json!({"models": []}));
+    cache.put("cred-1", now, json!({"models": []}));
     assert!(cache
-        .get("acct-1", now + std::time::Duration::from_secs(299))
+        .get("cred-1", now + std::time::Duration::from_secs(299))
         .is_some());
-    assert!(cache.get("acct-2", now).is_none());
+    assert!(cache.get("cred-2", now).is_none());
     assert!(cache
-        .get("acct-1", now + CHATGPT_MODELS_CACHE_TTL)
+        .get("cred-1", now + CHATGPT_MODELS_CACHE_TTL)
         .is_none());
+    // An expired answer still stands in for up to a day, never longer.
+    assert_eq!(
+        cache.last("cred-1", now + CHATGPT_MODELS_CACHE_TTL),
+        Some(json!({"models": []}))
+    );
+    assert_eq!(cache.last("cred-1", now + CHATGPT_MODELS_STALE_AFTER), None);
+    assert_ne!(
+        chatgpt_models_cache_key("cred-1", "https://a.invalid/models"),
+        chatgpt_models_cache_key("cred-1", "https://b.invalid/models")
+    );
+    // Two sign-ins never share an answer, even on one account.
+    assert_ne!(
+        chatgpt_models_cache_key("chatgpt:openai/one", "https://a.invalid/models"),
+        chatgpt_models_cache_key("chatgpt:openai/two", "https://a.invalid/models")
+    );
+}
+
+/// The cache holds at most its bound, dropping the least recently used answer, and drops
+/// answers older than a day when it keeps a new one.
+#[test]
+fn the_models_cache_is_bounded() {
+    let cache = ChatgptModelsCache::default();
+    let start = std::time::Instant::now();
+    let at = |seconds: u64| start + std::time::Duration::from_secs(seconds);
+    for n in 0..CHATGPT_MODELS_CACHE_ENTRIES as u64 {
+        cache.put(&format!("cred-{n}"), at(n), json!(n));
+    }
+    // The oldest entry was used last, so the second oldest goes when one more is kept.
+    assert!(cache.get("cred-0", at(100)).is_some());
+    cache.put("cred-new", at(101), json!("new"));
+    assert_eq!(cache.len(), CHATGPT_MODELS_CACHE_ENTRIES);
+    assert!(cache.last("cred-0", at(102)).is_some());
+    assert!(cache.last("cred-1", at(102)).is_none());
+    // A day later, keeping one answer drops every older one.
+    cache.put(
+        "cred-late",
+        at(101) + CHATGPT_MODELS_STALE_AFTER,
+        json!("late"),
+    );
+    assert_eq!(cache.len(), 1);
+}
+
+/// A turn budget that doesn't read is refused without quoting what the endpoint sent.
+#[test]
+fn a_malformed_budget_is_refused_without_echoing_it() {
+    let models = json!({"models": [{"slug": "gpt-6.3-astra", "model_messages": {
+        "persistent_turn_budget": {"instructions": "x", "deadline_template": "y",
+                                   "budget_seconds": "SENTINEL-7f3a"}
+    }}]});
+    let refusal = served_persistent_texts(&models, "gpt-6.3-astra").unwrap_err();
+    assert!(!refusal.contains("SENTINEL"), "{refusal}");
+    assert!(refusal.contains("persistent_turn_budget"), "{refusal}");
+}
+
+/// Serves one HTTP answer per connection, each `(status line, extra headers, body)` in turn.
+#[cfg(feature = "live")]
+async fn answering(answers: Vec<(&'static str, &'static str, &'static str)>) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        for (status, headers, body) in answers {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = vec![0; 4096];
+            let _ = socket.read(&mut request).await;
+            let reply = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(reply.as_bytes()).await.unwrap();
+        }
+    });
+    format!("http://{address}/models")
+}
+
+/// A read that fails falls back to the last answer kept for the same sign-in and URL, up to a
+/// day old; with none, the failure says how long a 429 asked callers to wait. A sign-in the
+/// endpoint rejects never falls back.
+#[cfg(feature = "live")]
+#[tokio::test]
+async fn an_unreadable_endpoint_falls_back_to_the_last_answer_kept() {
+    let client = crate::build_provider_http_client().for_host(false).clone();
+    let cache = ChatgptModelsCache::default();
+    let url = answering(vec![
+        ("503 Service Unavailable", "", "{}"),
+        ("429 Too Many Requests", "retry-after: 7\r\n", "{}"),
+        ("401 Unauthorized", "", "{}"),
+        ("403 Forbidden", "", "{}"),
+    ])
+    .await;
+    let stale = std::time::Instant::now()
+        .checked_sub(CHATGPT_MODELS_CACHE_TTL * 2)
+        .unwrap();
+    let kept = json!({"models": [{"slug": "kept"}]});
+    cache.put(&chatgpt_models_cache_key("cred", &url), stale, kept.clone());
+    let answer = read_chatgpt_models(&client, &url, &[], "cred", &cache).await;
+    assert_eq!(answer, Ok(kept));
+    let failure = read_chatgpt_models(&client, &url, &[], "other", &cache)
+        .await
+        .unwrap_err();
+    assert_eq!(failure.retry_after_secs, Some(7));
+    assert!(failure.message.contains("429"), "{}", failure.message);
+    assert!(!failure.auth_rejected);
+    for status in ["401", "403"] {
+        let failure = read_chatgpt_models(&client, &url, &[], "cred", &cache)
+            .await
+            .unwrap_err();
+        assert!(failure.auth_rejected, "{status}: {}", failure.message);
+        assert!(failure.message.contains(status), "{}", failure.message);
+    }
+}
+
+/// A run holding no credential never asks the endpoint.
+#[cfg(feature = "live")]
+#[tokio::test]
+async fn a_run_without_a_credential_reads_nothing() {
+    let client = crate::build_provider_http_client().for_host(false).clone();
+    let frozen = crate::families::openai_responses_chatgpt_frozen_config("gpt-6.3-astra");
+    let signed_in =
+        crate::wire::AuthHandle::Headers(vec![("authorization".into(), "Bearer t".into())]);
+    for (auth, credential) in [
+        (crate::wire::AuthHandle::Headers(Vec::new()), "cred"),
+        (signed_in, ""),
+    ] {
+        let failure = read_for_run(&frozen, &auth, &Default::default(), &client, credential)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(failure.auth_rejected, "{}", failure.message);
+    }
 }
 
 fn stream(
@@ -684,6 +816,71 @@ fn api_timing_items_are_stored_in_reply_order_and_replayed_unchanged() {
         .content
         .iter()
         .any(|block| matches!(block, ContentBlock::ProviderItem { .. })));
+}
+
+/// A timing item takes its place among the reply's live display parts, as opaque reasoning
+/// does, so a part streamed after it carries the index it has in the stored content. A timing
+/// item that arrives only at its end, after a later part streamed, resets the live parts and
+/// streams them again at their stored indices.
+#[test]
+fn timing_items_hold_their_live_display_slot() {
+    use broca_protocol::provider::NormalizedEvent;
+    use broca_protocol::DisplayEvent;
+    let added = |index: u64, item: &str| {
+        format!(r#"{{"type":"response.output_item.added","output_index":{index},"item":{item}}}"#)
+    };
+    let message = r#"{"type":"message","id":"msg_1","role":"assistant","content":[]}"#;
+    let text_delta = r#"{"type":"response.output_text.delta","item_id":"msg_1","output_index":1,"content_index":0,"delta":"done"}"#;
+    let message_done = r#"{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"done","annotations":[]}]}"#;
+    let completed =
+        r#"{"type":"response.completed","response":{"id":"resp_1","status":"completed"}}"#;
+    let family = crate::families::openai_responses::OpenAiResponses;
+    let run = |events: &[String]| {
+        let mut normalizer = family.normalizer(&api_frozen(), broca_protocol::StepId(1));
+        let out = stream(normalizer.as_mut(), events);
+        let stored = assistant(&out)
+            .content
+            .iter()
+            .position(|block| matches!(block, ContentBlock::Text { .. }))
+            .expect("the reply's text") as u64;
+        // The text's live part as a reader ends up with it: the last one sent for it, after
+        // any reset.
+        let live: Vec<Option<u64>> = out
+            .iter()
+            .filter_map(|event| match event {
+                NormalizedEvent::Display(DisplayEvent::TextDelta { part, .. }) => Some(*part),
+                _ => None,
+            })
+            .collect();
+        let resets = out
+            .iter()
+            .filter(|event| matches!(event, NormalizedEvent::Display(DisplayEvent::DisplayReset)))
+            .count();
+        (stored, live, resets)
+    };
+    // Announced before the text: the text streams at its stored index, with no reset.
+    let (stored, live, resets) = run(&[
+        added(0, GUIDE_DEADLINE),
+        done(0, GUIDE_DEADLINE),
+        added(1, message),
+        text_delta.into(),
+        done(1, message_done),
+        completed.into(),
+    ]);
+    assert_eq!(stored, 1);
+    assert_eq!(live, [Some(1)]);
+    assert_eq!(resets, 0);
+    // Seen only at its end, after the text streamed: the text streams again at its index.
+    let (stored, live, resets) = run(&[
+        added(1, message),
+        text_delta.into(),
+        done(0, GUIDE_DEADLINE),
+        done(1, message_done),
+        completed.into(),
+    ]);
+    assert_eq!(stored, 1);
+    assert_eq!(live.last(), Some(&Some(1)), "{live:?}");
+    assert_eq!(resets, 1);
 }
 
 /// A ChatGPT persistent reply's call in the `clock` namespace is stored under its namespaced

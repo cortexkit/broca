@@ -357,6 +357,10 @@ impl<W: Writer> Writer for Placed<'_, W> {
         self.inner.require_cycle_guidance().await
     }
 
+    async fn require_persistent_reasoning(&mut self) -> Result<(), SessionError> {
+        self.inner.require_persistent_reasoning().await
+    }
+
     async fn log_before(
         &self,
         seq: u64,

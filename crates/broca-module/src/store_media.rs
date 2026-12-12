@@ -926,6 +926,10 @@ impl<B: SessionBackend> broca_session_loop::Writer for RunAppends<'_, B> {
         self.session.require_cycle_guidance().await
     }
 
+    async fn require_persistent_reasoning(&mut self) -> Result<(), SessionError> {
+        self.session.require_persistent_reasoning().await
+    }
+
     async fn log_before(
         &self,
         seq: u64,

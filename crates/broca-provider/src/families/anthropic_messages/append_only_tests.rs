@@ -185,6 +185,7 @@ fn request(dir: &std::path::Path, run: &str, model: &str, user: Message) -> RunR
         work_class: None,
         context_management: None,
         variant: None,
+        reasoning_mode: None,
         service_tier: None,
         inherit_frozen_cache: false,
         structured_output: None,

@@ -20,8 +20,8 @@
 //! `PersistentNote` before the request that carries it, and requests replay the recorded notes
 //! (see [`notes_view`]), so a resumed run sends exactly the bytes it sent before.
 //!
-//! No admission path produces a persistent run yet: this build only reads, renders and resumes
-//! one, so that a later build that writes them can be rolled back to this one.
+//! A send asks for the mode with `reasoning_mode: "persistent"` (`broca_protocol::reasoning_mode`);
+//! admission freezes it with [`freeze`] where the catalog says the served model takes it.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -639,6 +639,9 @@ pub struct ServedPersistentTexts {
     /// disables the `<persistent_mode>` message, as in Codex.
     pub instructions_template: String,
     pub turn_budget: TurnBudget,
+    /// Whether the endpoint served no instructions, so `instructions_template` is Codex's
+    /// built-in text ([`CODEX_PERSISTENT_INSTRUCTIONS`]).
+    pub vendored_instructions: bool,
 }
 
 /// The models-endpoint URL for ChatGPT's codex backend at `base_url`
@@ -672,15 +675,17 @@ pub fn served_persistent_texts(
             format!("the models endpoint serves no persistent_turn_budget for {slug}")
         })?;
     let turn_budget: TurnBudget = serde_json::from_value(budget.clone())
-        .map_err(|error| format!("{slug}'s persistent_turn_budget does not read: {error}"))?;
-    let instructions_template = match messages.get("persistent_instructions") {
-        None | Some(Value::Null) => CODEX_PERSISTENT_INSTRUCTIONS.to_owned(),
-        Some(Value::String(text)) => text.clone(),
-        Some(_) => return Err(format!("{slug}'s persistent_instructions is not a string")),
-    };
+        .map_err(|_| format!("{slug}'s persistent_turn_budget is not a valid turn budget"))?;
+    let (instructions_template, vendored_instructions) =
+        match messages.get("persistent_instructions") {
+            None | Some(Value::Null) => (CODEX_PERSISTENT_INSTRUCTIONS.to_owned(), true),
+            Some(Value::String(text)) => (text.clone(), false),
+            Some(_) => return Err(format!("{slug}'s persistent_instructions is not a string")),
+        };
     Ok(ServedPersistentTexts {
         instructions_template,
         turn_budget,
+        vendored_instructions,
     })
 }
 
@@ -697,73 +702,241 @@ impl ServedPersistentTexts {
     }
 }
 
-/// One sign-in's models-endpoint answers, each kept for [`CHATGPT_MODELS_CACHE_TTL`], keyed by
-/// the ChatGPT account the answer was read with: a sign-in sees only its own account's models.
+/// Models-endpoint answers, keyed by the sign-in's credential and the endpoint URL they were
+/// read from (see [`chatgpt_models_cache_key`]): a sign-in sees only its own models, and the
+/// URL carries the base and the client version. An answer is reused for
+/// [`CHATGPT_MODELS_CACHE_TTL`]; after that it is read again, and the last answer stands in only
+/// while the endpoint can't be read, for at most [`CHATGPT_MODELS_STALE_AFTER`]. At most
+/// [`CHATGPT_MODELS_CACHE_ENTRIES`] answers are kept: the least recently used goes first.
 #[derive(Default)]
 pub struct ChatgptModelsCache {
-    entries: std::sync::Mutex<std::collections::HashMap<String, (std::time::Instant, Value)>>,
+    entries: std::sync::Mutex<std::collections::HashMap<String, CachedModels>>,
+}
+
+struct CachedModels {
+    read_at: std::time::Instant,
+    used_at: std::time::Instant,
+    models: Value,
+}
+
+/// The most answers [`ChatgptModelsCache`] keeps: one per sign-in in use, with room to spare.
+pub const CHATGPT_MODELS_CACHE_ENTRIES: usize = 64;
+
+/// How long an answer may stand in while the endpoint can't be read. Older answers are dropped.
+pub const CHATGPT_MODELS_STALE_AFTER: std::time::Duration =
+    std::time::Duration::from_secs(24 * 60 * 60);
+
+/// The cache key of the answer `url` gives the sign-in whose credential is `credential` (its
+/// resolved credential id: stable across token refreshes, and distinct for each sign-in).
+pub fn chatgpt_models_cache_key(credential: &str, url: &str) -> String {
+    format!("{credential} {url}")
 }
 
 impl ChatgptModelsCache {
-    /// The answer read for `account` less than the cache lifetime before `now`.
-    pub fn get(&self, account: &str, now: std::time::Instant) -> Option<Value> {
-        let entries = self
-            .entries
+    fn lock(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, CachedModels>> {
+        self.entries
             .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        entries
-            .get(account)
-            .filter(|(read_at, _)| {
-                now.saturating_duration_since(*read_at) < CHATGPT_MODELS_CACHE_TTL
-            })
-            .map(|(_, models)| models.clone())
+            .unwrap_or_else(|error| error.into_inner())
     }
 
-    /// Keeps `models`, read for `account` at `now`.
-    pub fn put(&self, account: &str, now: std::time::Instant, models: Value) {
-        let mut entries = self
-            .entries
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        entries.retain(|_, (read_at, _)| {
-            now.saturating_duration_since(*read_at) < CHATGPT_MODELS_CACHE_TTL
-        });
-        entries.insert(account.to_owned(), (now, models));
+    /// The answer kept under `key` when it was read less than `within` before `now`, marked used.
+    fn read(
+        &self,
+        key: &str,
+        now: std::time::Instant,
+        within: std::time::Duration,
+    ) -> Option<Value> {
+        let mut entries = self.lock();
+        let entry = entries
+            .get_mut(key)
+            .filter(|entry| now.saturating_duration_since(entry.read_at) < within)?;
+        entry.used_at = now;
+        Some(entry.models.clone())
     }
+
+    /// The answer kept under `key` when it was read less than the cache lifetime before `now`.
+    pub fn get(&self, key: &str, now: std::time::Instant) -> Option<Value> {
+        self.read(key, now, CHATGPT_MODELS_CACHE_TTL)
+    }
+
+    /// The last answer kept under `key`, when it was read less than a day before `now`: what
+    /// stands in while the endpoint can't be read.
+    pub fn last(&self, key: &str, now: std::time::Instant) -> Option<Value> {
+        self.read(key, now, CHATGPT_MODELS_STALE_AFTER)
+    }
+
+    /// Keeps `models`, read under `key` at `now`, in place of the answer kept before. Answers
+    /// older than a day are dropped, and past [`CHATGPT_MODELS_CACHE_ENTRIES`] the least recently
+    /// used one goes.
+    pub fn put(&self, key: &str, now: std::time::Instant, models: Value) {
+        let mut entries = self.lock();
+        entries.retain(|_, entry| {
+            now.saturating_duration_since(entry.read_at) < CHATGPT_MODELS_STALE_AFTER
+        });
+        entries.insert(
+            key.to_owned(),
+            CachedModels {
+                read_at: now,
+                used_at: now,
+                models,
+            },
+        );
+        while entries.len() > CHATGPT_MODELS_CACHE_ENTRIES {
+            let Some(oldest) = entries
+                .iter()
+                .filter(|(kept, _)| kept.as_str() != key)
+                .min_by_key(|(_, entry)| entry.used_at)
+                .map(|(kept, _)| kept.clone())
+            else {
+                break;
+            };
+            entries.remove(&oldest);
+        }
+    }
+
+    /// How many answers are kept.
+    pub fn len(&self) -> usize {
+        self.lock().len()
+    }
+
+    /// Whether no answer is kept.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// The process's models-endpoint cache.
+pub fn chatgpt_models_cache() -> &'static ChatgptModelsCache {
+    static CACHE: std::sync::OnceLock<ChatgptModelsCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(ChatgptModelsCache::default)
 }
 
 /// Reads the models endpoint at `url` with the run's own sign-in headers (`Authorization` and
 /// `ChatGPT-Account-Id`, as the codex backend's requests carry them), reusing an answer
-/// `cache` holds for `account`.
+/// `cache` holds for `credential` and `url`. When the endpoint can't be read (unreachable, or an
+/// error status such as a 429 or a 5xx), the last answer the cache holds stands in; with none,
+/// the failure names the endpoint and, on a 429, how long it asked callers to wait. A sign-in
+/// the endpoint rejects (401 or 403) never falls back: its failure says so.
 #[cfg(feature = "live")]
 pub async fn read_chatgpt_models(
     client: &reqwest::Client,
     url: &str,
     headers: &[(String, String)],
-    account: &str,
+    credential: &str,
     cache: &ChatgptModelsCache,
-) -> Result<Value, String> {
-    if let Some(models) = cache.get(account, std::time::Instant::now()) {
+) -> Result<Value, broca_core::provider::ModelsReadFailure> {
+    let key = chatgpt_models_cache_key(credential, url);
+    if let Some(models) = cache.get(&key, std::time::Instant::now()) {
         return Ok(models);
     }
+    match fetch_chatgpt_models(client, url, headers).await {
+        Ok(models) => {
+            cache.put(&key, std::time::Instant::now(), models.clone());
+            Ok(models)
+        }
+        Err(failure) if failure.auth_rejected => Err(failure),
+        Err(failure) => match cache.last(&key, std::time::Instant::now()) {
+            Some(models) => {
+                tracing::warn!(
+                    error = %failure.message,
+                    "persistent reasoning: using the last ChatGPT models answer read for this \
+                     sign-in, since the endpoint can't be read now"
+                );
+                Ok(models)
+            }
+            None => Err(failure),
+        },
+    }
+}
+
+/// The models list of the ChatGPT sign-in a run with `frozen` holds (`auth`, whose record lists
+/// `hosts`, and whose resolved credential id is `credential`), read from the run's own base
+/// through the process's models cache. `None` for a run on any other route. A run holding no
+/// credential reads nothing: the endpoint is never asked anonymously.
+#[cfg(feature = "live")]
+pub(crate) async fn read_for_run(
+    frozen: &FrozenRenderConfig,
+    auth: &crate::wire::AuthHandle,
+    hosts: &crate::credential_hosts::CredentialHosts,
+    client: &reqwest::Client,
+    credential: &str,
+) -> Option<Result<Value, broca_core::provider::ModelsReadFailure>> {
+    use crate::wire::AuthHandle;
+    if frozen.family_id != WireFamilyId::OpenAiResponsesChatgpt {
+        return None;
+    }
+    let base = frozen
+        .base_url
+        .as_deref()
+        .unwrap_or(crate::families::openai_responses_chatgpt::DEFAULT_BASE);
+    let url = chatgpt_models_url(base);
+    let headers = match auth {
+        AuthHandle::Headers(headers) => headers.clone(),
+        AuthHandle::Bearer(token) => vec![("authorization".into(), format!("Bearer {token}"))],
+        _ => Vec::new(),
+    };
+    let signed_in = headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("authorization"));
+    if credential.trim().is_empty() || !signed_in {
+        return Some(Err(broca_core::provider::ModelsReadFailure {
+            message: "the run holds no ChatGPT sign-in to read the models endpoint with".into(),
+            retry_after_secs: None,
+            auth_rejected: true,
+        }));
+    }
+    // The credential goes only to a host its record lists, as on every request a run sends.
+    if let Err(error) = hosts.check(auth, &url) {
+        return Some(Err(broca_core::provider::ModelsReadFailure {
+            message: error.message,
+            retry_after_secs: None,
+            auth_rejected: false,
+        }));
+    }
+    Some(read_chatgpt_models(client, &url, &headers, credential, chatgpt_models_cache()).await)
+}
+
+#[cfg(feature = "live")]
+async fn fetch_chatgpt_models(
+    client: &reqwest::Client,
+    url: &str,
+    headers: &[(String, String)],
+) -> Result<Value, broca_core::provider::ModelsReadFailure> {
+    use broca_core::provider::ModelsReadFailure;
+    let failed = |message: String| ModelsReadFailure {
+        message,
+        retry_after_secs: None,
+        auth_rejected: false,
+    };
     let mut request = client.get(url);
     for (name, value) in headers {
         request = request.header(name, value);
     }
-    let response = request
-        .send()
-        .await
-        .map_err(|error| format!("the ChatGPT models endpoint is unreachable: {error}"))?;
+    let response = request.send().await.map_err(|error| {
+        failed(format!(
+            "the ChatGPT models endpoint is unreachable: {error}"
+        ))
+    })?;
     let status = response.status();
     if !status.is_success() {
-        return Err(format!("the ChatGPT models endpoint answered {status}"));
+        let retry_after_secs = (status == reqwest::StatusCode::TOO_MANY_REQUESTS)
+            .then(|| crate::transport::retry_after::parse_retry_after_header(response.headers()))
+            .flatten()
+            .map(|seconds| seconds.ceil() as u64);
+        return Err(ModelsReadFailure {
+            message: format!("the ChatGPT models endpoint answered {status}"),
+            retry_after_secs,
+            auth_rejected: matches!(
+                status,
+                reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN
+            ),
+        });
     }
-    let models: Value = response
+    // A decode error can quote the answer, so only the fact is kept.
+    response
         .json()
         .await
-        .map_err(|error| format!("the ChatGPT models endpoint's answer does not read: {error}"))?;
-    cache.put(account, std::time::Instant::now(), models.clone());
-    Ok(models)
+        .map_err(|_| failed("the ChatGPT models endpoint's answer is not JSON".into()))
 }
 
 fn days_in_month(year: i64, month: u32) -> i64 {

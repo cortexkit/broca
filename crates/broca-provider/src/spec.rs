@@ -185,7 +185,7 @@ pub struct ModelSpec {
     /// `capability.persistent_reasoning`: the served model takes a time budget in place of a
     /// reasoning effort (OpenAI's persistent reasoning). `None` when the catalog states nothing,
     /// which is unknown, never a claim either way; a value that is not a boolean also reads as
-    /// `None`. No admission reads it yet.
+    /// `None`. Admission takes `reasoning_mode: "persistent"` only where it is `Some(true)`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persistent_reasoning: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

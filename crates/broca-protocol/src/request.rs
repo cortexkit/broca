@@ -771,6 +771,12 @@ pub struct SubmissionRequest {
     /// resume compares stays unchanged. Recorded at admission; not yet applied to the request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub variant: Option<String>,
+    /// The reasoning mode the send asked for (top-level `reasoning_mode` on `session.send`), in
+    /// place of an effort: see [`crate::reasoning_mode`]. Per run, never inherited from the
+    /// session. Checked against the catalog and the route, then frozen into the run's render
+    /// config, when the run is admitted. Absent costs no bytes on a queued record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_mode: Option<crate::reasoning_mode::ReasoningMode>,
     /// The caller's requested service tier (top-level `service_tier` on `session.send`).
     /// Checked against what the model's provider family and catalog offer, then frozen, when
     /// the run is admitted. Absent costs no bytes on a queued record.
@@ -1112,6 +1118,7 @@ mod tests {
             work_class: None,
             context_management: None,
             variant: None,
+            reasoning_mode: None,
             service_tier: None,
             inherit_frozen: Default::default(),
             structured_output: None,
@@ -1200,6 +1207,7 @@ mod budget_compat_tests {
             context_limit: None,
             work_class: None,
             variant: None,
+            reasoning_mode: None,
             service_tier: None,
             stop_when: Vec::new(),
             context_management: None,

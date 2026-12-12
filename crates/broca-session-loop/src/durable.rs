@@ -98,6 +98,10 @@ impl<W: Writer, S: PartStore> Writer for Durable<'_, W, S> {
         self.writer.require_cycle_guidance().await
     }
 
+    async fn require_persistent_reasoning(&mut self) -> Result<(), SessionError> {
+        self.writer.require_persistent_reasoning().await
+    }
+
     async fn log_before(
         &self,
         seq: u64,

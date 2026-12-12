@@ -1215,6 +1215,10 @@ impl Writer for Unsealed<'_> {
         self.0.require_cycle_guidance().await
     }
 
+    async fn require_persistent_reasoning(&mut self) -> Result<(), SessionError> {
+        self.0.require_persistent_reasoning().await
+    }
+
     async fn append(&mut self, records: &[Record], barrier: bool) -> Result<u64, SessionError> {
         Writer::append(&mut *self.0, records, barrier).await
     }

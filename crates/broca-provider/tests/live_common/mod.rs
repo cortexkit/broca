@@ -388,6 +388,7 @@ pub async fn run_live<F: WireFamily + 'static>(
         work_class: None,
         context_management: None,
         variant: None,
+        reasoning_mode: None,
         service_tier: None,
         inherit_frozen_cache: false,
         structured_output: None,

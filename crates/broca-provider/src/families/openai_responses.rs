@@ -1450,6 +1450,12 @@ impl OpenAiResponsesNormalizer {
         })
     }
 
+    /// Whether `kind` is a persistent-reasoning timing item this run stores: only an API-key
+    /// persistent run keeps them.
+    fn is_timing_item(&self, kind: &str) -> bool {
+        self.persistent_items && crate::persistent_reasoning::API_TIMING_ITEM_TYPES.contains(&kind)
+    }
+
     fn capture_text_state(&mut self, index: u64, item: &Value) {
         if self.provider_text_state
             && item.get("type").and_then(Value::as_str) == Some("message")
@@ -1691,6 +1697,9 @@ impl OpenAiResponsesNormalizer {
                     if let Some(kind) = match item.get("type").and_then(Value::as_str) {
                         Some("reasoning") => Some(0),
                         Some("function_call") => Some(3),
+                        // A stored timing item sits among the reply's parts like opaque
+                        // reasoning, so it holds its live slot too.
+                        Some(kind) if self.is_timing_item(kind) => Some(0),
                         _ => None,
                     } {
                         let index = v.get("output_index").and_then(Value::as_u64).unwrap_or(0);
@@ -1928,15 +1937,16 @@ impl OpenAiResponsesNormalizer {
                 };
                 self.reasoning_items.insert(idx, raw_item);
             }
-            Some(kind)
-                if self.persistent_items
-                    && crate::persistent_reasoning::API_TIMING_ITEM_TYPES.contains(&kind) =>
-            {
+            Some(kind) if self.is_timing_item(kind) => {
                 // Kept whole, as the provider sent it, and sent back unchanged in reply order.
                 let raw_item = match raw {
                     RawItem::Envelope(payload) => raw_output_item(payload)?,
                     RawItem::Item(item) => item.to_owned(),
                 };
+                // Its live slot, when no `output_item.added` announced it: a part already
+                // streamed after it is streamed again at its stored index.
+                self.display_parts
+                    .reserve((idx, 0), "openai_responses", self.step_id, out);
                 if raw_item.len() > crate::persistent_reasoning::MAX_PROVIDER_ITEM_BYTES {
                     out.push(NormalizedEvent::Control(ProviderControl::Error {
                         error: crate::persistent_reasoning::oversized_item_error(

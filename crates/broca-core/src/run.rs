@@ -103,6 +103,10 @@ pub struct RunRequest {
     pub work_class: Option<String>,
     /// The caller's requested reasoning variant, recorded on RunStarted at admission.
     pub variant: Option<String>,
+    /// The reasoning mode the caller's send asked for (`broca_protocol::reasoning_mode`). The
+    /// module checks it and freezes it into the render config when it resolves a fresh run's
+    /// provider; a resume renders from the frozen config and ignores it.
+    pub reasoning_mode: Option<broca_protocol::reasoning_mode::ReasoningMode>,
     /// The caller's requested service tier, already checked against what the model offers.
     /// A fresh or appended episode freezes it onto `RunStarted`; a resume keeps the frozen one.
     pub service_tier: Option<broca_protocol::request::ServiceTier>,
@@ -189,6 +193,7 @@ impl RunRequest {
             context_limit: req.context_limit,
             work_class: req.work_class,
             variant: req.variant,
+            reasoning_mode: req.reasoning_mode,
             service_tier: req.service_tier,
             stop_when: req.stop_when,
             context_management: req.context_management,
@@ -237,6 +242,80 @@ impl std::fmt::Display for VariantRefusal {
 }
 
 impl std::error::Error for VariantRefusal {}
+
+/// A reasoning mode (`broca_protocol::reasoning_mode`) a fresh run can't be admitted with,
+/// refused before anything durable is written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReasoningModeRefusal {
+    /// The model as the send named it (`provider/model`).
+    pub model: String,
+    /// What the caller reads: why the mode can't run here.
+    pub reason: String,
+    pub kind: ReasoningModeRefusalKind,
+}
+
+/// Which refusal a [`ReasoningModeRefusal`] is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReasoningModeRefusalKind {
+    /// One the contract defines, which gives its code and detail: the mode beside an effort or
+    /// a run left no tools (`invalid_params`), or a mode the model, its route or this runner
+    /// can't run (`reasoning_mode_unsupported`). All permanent.
+    Problem(broca_protocol::reasoning_mode::ReasoningModeProblem),
+    /// Something the mode needs, such as ChatGPT's models endpoint, couldn't be read just now:
+    /// broca's retryable `transient`, with how long the provider asked callers to wait when it
+    /// said.
+    Transient { retry_after_secs: Option<u64> },
+    /// The mode needs a usable ChatGPT sign-in before it can be admitted (to read the texts its
+    /// models endpoint serves), and the send holds none yet: the sign-in needs repairing, the
+    /// endpoint rejected it, or routing hasn't admitted the send. Broca's retryable
+    /// `transient`; a queued send refused for it keeps its place in the queue.
+    AwaitingSignIn,
+}
+
+impl ReasoningModeRefusal {
+    /// A permanent refusal: `mode` can't run on this model and route.
+    pub fn unsupported(
+        model: impl Into<String>,
+        mode: &broca_protocol::reasoning_mode::ReasoningMode,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self::problem(
+            model,
+            broca_protocol::reasoning_mode::ReasoningModeProblem::Unsupported(mode.clone()),
+            reason,
+        )
+    }
+
+    /// The contract's refusal `problem`.
+    pub fn problem(
+        model: impl Into<String>,
+        problem: broca_protocol::reasoning_mode::ReasoningModeProblem,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self {
+            model: model.into(),
+            reason: reason.into(),
+            kind: ReasoningModeRefusalKind::Problem(problem),
+        }
+    }
+
+    /// Whether a retry of the same send may be admitted.
+    pub fn class(&self) -> ErrorClass {
+        match self.kind {
+            ReasoningModeRefusalKind::Problem(_) => ErrorClass::Permanent,
+            ReasoningModeRefusalKind::Transient { .. }
+            | ReasoningModeRefusalKind::AwaitingSignIn => ErrorClass::Transient,
+        }
+    }
+}
+
+impl std::fmt::Display for ReasoningModeRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+impl std::error::Error for ReasoningModeRefusal {}
 
 /// An operator alias cannot be used for the declared tool on the selected provider wire.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -291,6 +370,8 @@ pub enum RunError {
     Upload(crate::media_uploads::UploadError),
     /// Unsupported reasoning variant, refused before durable admission.
     VariantUnsupported(VariantRefusal),
+    /// A reasoning mode the run can't be admitted with, refused before durable admission.
+    ReasoningModeRefused(ReasoningModeRefusal),
     ToolAliasInvalid(ToolAliasInvalid),
     /// Admission failed because a required dependency is temporarily unavailable. Nothing
     /// durable was written, so callers may retry the same send through their standard
@@ -455,6 +536,7 @@ impl RunError {
             | Self::Transient(_)
             | Self::RoutingUnavailable(_) => ErrorClass::Transient,
             Self::AccountSelectionRefused(refusal) => refusal.class,
+            Self::ReasoningModeRefused(refusal) => refusal.class(),
         }
     }
 }
@@ -470,6 +552,7 @@ impl std::fmt::Display for RunError {
             RunError::Panicked => write!(f, "run task panicked before producing a terminal"),
             RunError::TagNumbering(overflow) => write!(f, "{overflow}"),
             RunError::VariantUnsupported(s) => write!(f, "run resolution failed: {s}"),
+            RunError::ReasoningModeRefused(s) => write!(f, "run resolution failed: {s}"),
             RunError::ToolAliasInvalid(s) => write!(f, "{s}"),
             RunError::ProviderUrlUnresolved(s) => write!(f, "{s}"),
             RunError::Config(s) => write!(f, "run resolution failed: {s}"),

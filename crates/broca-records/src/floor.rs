@@ -119,6 +119,7 @@ pub const WRITTEN_RECORD_FIELDS_FEATURES: &[&str] = &[
     RECORD_FIELDS_FEATURE_V3,
     RECORD_FIELDS_FEATURE_V4,
     RECORD_FIELDS_FEATURE_V7,
+    PERSISTENT_REASONING_FEATURE,
 ];
 
 /// The newest record-fields floor name this build writes (the last of

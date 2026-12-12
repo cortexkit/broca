@@ -768,6 +768,7 @@ async fn admit_chatgpt_resume(
                 spend_budget: Some(&broca_session_loop::spend_limit::RunBudget::new(Arc::new(NoVerdicts), req.session.clone())),
                 recheck_spend_admission: false,
                 moved_here: false,
+                send_disabled_tools: false,
             },
             &history,
         )
@@ -1323,6 +1324,7 @@ async fn a_fresh_run_after_chatgpt_a(label: &str, moved_here: bool) -> serde_jso
                 spend_budget: None,
                 recheck_spend_admission: false,
                 moved_here,
+                send_disabled_tools: false,
             },
             &history,
         )

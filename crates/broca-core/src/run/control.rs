@@ -104,6 +104,11 @@ pub struct RunControl {
     /// Admission identity bit for the optional tool surface. It is frozen in `RunConfig` but
     /// never supplied to a provider renderer.
     pub tools_were_omitted: bool,
+    /// Whether the send leaves its run no tools by asking for none: it carried `tools: []`,
+    /// or, on a session without a plan, it left its tools out and the session's latest run
+    /// had been sent `tools: []` itself. A plan that offers no tools doesn't count. A
+    /// persistent-reasoning send is refused for it (llm-runner `ReasoningModeProblem::ToolsDisabled`).
+    pub send_disabled_tools: bool,
     /// The module's shutdown stop signal for this run, handed to the provider transport with
     /// each model step, so a graceful stop can collect the attempt in flight (see
     /// [`crate::ShutdownSeal`]). Deliberately separate from `cancel`: tripping it never makes
@@ -207,6 +212,7 @@ impl Default for RunControl {
             admitted_context_limit: None,
             served_provider: None,
             tools_were_omitted: false,
+            send_disabled_tools: false,
             shutdown_seal: None,
             stop_requested: None,
             accepting_drain: None,

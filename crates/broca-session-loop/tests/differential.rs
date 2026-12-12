@@ -2446,6 +2446,7 @@ impl Scenario {
             work_class: None,
             context_management: None,
             variant: None,
+            reasoning_mode: None,
             service_tier: None,
             inherit_frozen_cache: false,
             structured_output: None,
@@ -2615,6 +2616,10 @@ impl Recording<'_, '_> {
 impl Writer for Recording<'_, '_> {
     async fn require_cycle_guidance(&mut self) -> Result<(), SessionError> {
         self.session.require_cycle_guidance().await
+    }
+
+    async fn require_persistent_reasoning(&mut self) -> Result<(), SessionError> {
+        self.session.require_persistent_reasoning().await
     }
 
     async fn mid_run_applies(

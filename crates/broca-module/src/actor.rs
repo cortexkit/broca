@@ -120,7 +120,11 @@ pub(crate) fn inherit_frozen_parameters(
         match param {
             InheritedParam::Model => {
                 request.model = frozen.model.clone();
-                request.variant.clone_from(&frozen.variant);
+                // A send naming a reasoning mode takes the session's model but not its effort:
+                // the mode replaces the effort.
+                if request.reasoning_mode.is_none() {
+                    request.variant.clone_from(&frozen.variant);
+                }
             }
             InheritedParam::ToolChoice => request.tool_choice = frozen.tool_choice.clone(),
             InheritedParam::Generation => request.generation = frozen.generation.clone(),
@@ -149,6 +153,15 @@ pub(crate) struct SteerFrozen<'a> {
     pub stop_when: &'a [broca_protocol::request::StopCondition],
     pub directives: Option<&'a [broca_protocol::request::DirectiveName]>,
     pub auth_selection: Option<&'a broca_records::record::AuthSelection>,
+    /// Whether the running run was admitted in persistent reasoning mode.
+    pub persistent: bool,
+}
+
+/// Whether a run's frozen render config holds a persistent-reasoning mode.
+pub(crate) fn frozen_persistent(render_config: &serde_json::Value) -> bool {
+    render_config
+        .get(broca_provider::wire::FrozenRenderConfig::PERSISTENT_REASONING_MEMBER)
+        .is_some_and(|mode| !mode.is_null())
 }
 
 impl<'a> From<&'a broca_records::record::RunConfig> for SteerFrozen<'a> {
@@ -161,6 +174,7 @@ impl<'a> From<&'a broca_records::record::RunConfig> for SteerFrozen<'a> {
             stop_when: &config.stop_when,
             directives: config.turn_directives_v1.as_deref(),
             auth_selection: config.auth_selection.as_ref(),
+            persistent: frozen_persistent(&config.frozen_render_config),
         }
     }
 }
@@ -178,6 +192,12 @@ pub(crate) fn steer_settings_conflict(
     }
     if request.variant.is_some() && request.variant.as_deref() != frozen.variant {
         return Some("model.variant");
+    }
+    // A steer may name the mode its run already runs in, never another one.
+    if request.reasoning_mode.as_ref().is_some_and(|mode| {
+        *mode != broca_protocol::reasoning_mode::ReasoningMode::Persistent || !frozen.persistent
+    }) {
+        return Some(broca_protocol::reasoning_mode::FIELD);
     }
     let generation = &request.generation;
     let frozen_generation = &frozen.generation;
@@ -320,6 +340,7 @@ pub(crate) fn admission_refusal_outcome(
         }
         RunError::SendIdReuse { differing } => SendOutcome::SendIdReuse { differing },
         RunError::VariantUnsupported(e) => SendOutcome::VariantUnsupported(e),
+        RunError::ReasoningModeRefused(e) => SendOutcome::ReasoningModeRefused(e),
         RunError::ToolAliasInvalid(e) => SendOutcome::ToolAliasInvalid(e),
         RunError::ProviderUrlUnresolved(e) => SendOutcome::ProviderUrlUnresolved(e),
         error @ RunError::CompactionContextLimitMissing => SendOutcome::DeliveryRefused {
@@ -374,3 +395,63 @@ pub(crate) fn same_order(
 }
 
 pub(crate) use crate::session_cmd::pre_user;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A joining steer may name the mode its run runs in, never another one or a mode on a run
+    /// that has none; one that names no mode joins either.
+    #[test]
+    fn a_steer_naming_a_reasoning_mode_must_match_the_run() {
+        let request = |mode: Option<&str>| -> SubmissionRequest {
+            let mut request: SubmissionRequest = serde_json::from_value(serde_json::json!({
+                "model": {"provider_module_id": "openai", "model_id": "gpt-6.3-astra"},
+                "input": [],
+            }))
+            .unwrap();
+            request.reasoning_mode = mode
+                .map(|mode| broca_protocol::reasoning_mode::ReasoningMode::from(mode.to_owned()));
+            request
+        };
+        let model = request(None).model;
+        let generation = broca_protocol::request::GenerationConfig::default();
+        let frozen = |persistent| SteerFrozen {
+            model: &model,
+            variant: None,
+            generation: &generation,
+            joining_temperature: None,
+            stop_when: &[],
+            directives: None,
+            auth_selection: None,
+            persistent,
+        };
+        for (mode, persistent, conflict) in [
+            (None, false, None),
+            (None, true, None),
+            (Some("persistent"), true, None),
+            (Some("persistent"), false, Some("reasoning_mode")),
+            (Some("quantum"), true, Some("reasoning_mode")),
+        ] {
+            assert_eq!(
+                steer_settings_conflict(&request(mode), frozen(persistent), false),
+                conflict,
+                "{mode:?} into a run persistent={persistent}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_present_mode_member_marks_a_frozen_config_persistent() {
+        for (config, persistent) in [
+            (serde_json::json!({}), false),
+            (serde_json::json!({"persistent_reasoning": null}), false),
+            (
+                serde_json::json!({"persistent_reasoning": {"route": "api", "deadline": "24h"}}),
+                true,
+            ),
+        ] {
+            assert_eq!(frozen_persistent(&config), persistent, "{config}");
+        }
+    }
+}

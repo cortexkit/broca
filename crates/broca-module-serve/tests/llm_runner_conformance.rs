@@ -3912,6 +3912,9 @@ impl LlmRunnerSubject for BrocaSubject {
             // role.describe declares notice_keep. Its cases send marked notices from the owner
             // and a stranger stamp on ordinary routes.
             Capability::NoticeKeep,
+            // role.describe declares persistent_reasoning (llm-runner 0.10.23). The kit checks the
+            // group's one op, session.send; it has no cases that drive the mode.
+            Capability::PersistentReasoning,
         ]
         .into_iter()
         .collect();
@@ -8450,6 +8453,24 @@ async fn conformance_subject_declares_the_served_send_ids_group() {
         .iter()
         .any(|group| group == cortexkit_role_llm_runner::capabilities::SEND_IDS));
     assert!(subject.capabilities().contains(&Capability::SendIds));
+}
+
+/// The runner declares `persistent_reasoning` (llm-runner 0.10.23 §9.3.7), and the kit's
+/// describe-group check, which now knows the group and its one op (`session.send`), accepts
+/// the answer.
+#[tokio::test]
+async fn conformance_subject_declares_persistent_reasoning() {
+    let scratch = broca_test_support::scratch_root().join("persistent-reasoning-declaration");
+    let subject = BrocaSubject::new(&scratch).await;
+    assert!(subject
+        .capabilities()
+        .contains(&Capability::PersistentReasoning));
+    let describe = broca_wire::broca_role_describe_with_writers("test", true, true, true);
+    let checked = cortexkit_role_llm_runner::describe::check_describe(
+        &serde_json::to_value(&describe).unwrap(),
+    )
+    .unwrap();
+    assert!(checked.declares(cortexkit_role_llm_runner::capabilities::PERSISTENT_REASONING));
 }
 
 #[tokio::test]

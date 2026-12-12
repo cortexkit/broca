@@ -113,8 +113,8 @@ pub(crate) const MID_CONVERSATION_SYSTEM_FACT: &str = "capability.mid_conversati
 pub(crate) const EFFORT_CHANGE_CACHE_FACT: &str = "capability.effort_change_cache";
 const PRESERVED_REASONING_FACT: &str = "capability.preserved_reasoning";
 /// Whether the served model takes OpenAI's persistent reasoning (a time budget in place of an
-/// effort). Absent, null or not a boolean is unknown. Carried on the resolved model only: no
-/// admission path reads it yet.
+/// effort). Absent, null or not a boolean is unknown. Admission takes a `reasoning_mode` only
+/// where it is `true`.
 pub(crate) const PERSISTENT_REASONING_FACT: &str = "capability.persistent_reasoning";
 const MODEL_CANONICAL_ID_FACT: &str = "model.canonical_id";
 
@@ -782,7 +782,8 @@ impl CatalogSnapshot {
 
     /// The catalog's `capability.persistent_reasoning` for this model: `Some(true)` when the
     /// served model takes a persistent-reasoning time budget, `None` when the catalog does not
-    /// say or does not list the model. Nothing admits a persistent run on it yet.
+    /// say or does not list the model. Admission takes `reasoning_mode: "persistent"` only where
+    /// it is `Some(true)`.
     pub fn persistent_reasoning(&self, provider_id: &str, model_id: &str) -> Option<bool> {
         self.0
             .catalog

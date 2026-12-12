@@ -176,11 +176,12 @@ fn preserved_reasoning_admission_and_resume_render_identical_bytes_after_catalog
     }
 }
 
-/// No admission path produces a persistent run yet: a model the catalog says takes persistent
-/// reasoning resolves exactly as it did before the fact existed, and asking for the mode by
-/// variant is refused as any variant the model doesn't define is.
+/// A send that names no reasoning mode is unchanged by the fact: a model the catalog says takes
+/// persistent reasoning resolves exactly as it did before the fact existed, and asking for the
+/// mode by variant is refused as any variant the model doesn't define is (the mode has its own
+/// member, `reasoning_mode`).
 #[test]
-fn a_persistent_reasoning_model_still_admits_only_ordinary_runs() {
+fn a_persistent_reasoning_model_resolves_a_send_without_the_mode_as_before() {
     let _held = crate::test_catalog_lock()
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -217,5 +218,252 @@ fn a_persistent_reasoning_model_still_admits_only_ordinary_runs() {
         matches!(refused, Err(ResolutionError::VariantUnsupported(_))),
         "{:?}",
         refused.map(|_| ())
+    );
+}
+
+/// A catalog row for a persistent-reasoning test: an OpenAI Responses model with an effort list
+/// and a default effort, stating `capability.persistent_reasoning` as `fact` (absent for `None`).
+fn persistent_row(npm: &str, fact: Option<bool>) -> Value {
+    let mut row = row(npm, None, None);
+    row["capability.reasoning_options"] =
+        json!([{"type": "effort", "values": ["low", "medium", "high"]}]);
+    row["capability.reasoning_default"] = json!({"type": "effort", "value": "medium"});
+    if let Some(fact) = fact {
+        row["capability.persistent_reasoning"] = json!(fact);
+    }
+    row
+}
+
+fn resolve_mode(
+    model: &str,
+    mode: &broca_protocol::reasoning_mode::ReasoningMode,
+    variant: Option<&str>,
+) -> Result<ProviderResolution, ResolutionError> {
+    resolve_catalog_episode_with_client(
+        model,
+        Some(2048),
+        &AuthMode::Secret("test-secret".to_string()),
+        &ResolveOptions {
+            variant,
+            reasoning_mode: Some(ReasoningModeAdmission {
+                mode,
+                chatgpt: None,
+            }),
+            ..Default::default()
+        },
+        broca_provider::build_provider_http_client(),
+        EpisodeRenderConfig::default(),
+    )
+}
+
+fn refusal(
+    result: Result<ProviderResolution, ResolutionError>,
+) -> broca_core::run::ReasoningModeRefusal {
+    match result {
+        Err(ResolutionError::ReasoningModeRefused(refusal)) => refusal,
+        other => panic!(
+            "expected a reasoning-mode refusal, got {:?}",
+            other.map(|_| ())
+        ),
+    }
+}
+
+/// On an API key, a model the catalog says takes the mode freezes OpenAI's 24-hour deadline at
+/// the persistent renderer version, with no effort: not the caller's (none may be named) and not
+/// the model's default one, which an ordinary send of the same model takes.
+#[test]
+fn an_api_key_run_freezes_the_deadline_and_no_effort() {
+    use broca_protocol::reasoning_mode::ReasoningMode;
+    let _held = crate::test_catalog_lock()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let model = "openai/gpt-test";
+    install(json!({ (model): persistent_row("@ai-sdk/openai", Some(true)) }));
+    let ordinary = resolve(model, None).provider.render_config_blob();
+    assert_eq!(ordinary["variant"]["name"], "medium", "{ordinary}");
+    let resolved = resolve_mode(model, &ReasoningMode::Persistent, None).unwrap();
+    let frozen = resolved.provider.render_config_blob();
+    assert_eq!(
+        frozen["persistent_reasoning"],
+        json!({"route": "api", "deadline": "24h"})
+    );
+    assert_eq!(
+        frozen["renderer_version"],
+        broca_provider::persistent_reasoning::RESPONSES_PERSISTENT_RENDERER_VERSION
+    );
+    assert!(frozen.get("variant").is_none_or(Value::is_null), "{frozen}");
+    let body: Value =
+        serde_json::from_slice(&resolved.provider.render_request(&CallOptions::new(vec![
+            Message::new(
+                Role::User,
+                vec![ContentBlock::Text {
+                    text: "work until done".into(),
+                }],
+            ),
+        ])))
+        .unwrap();
+    assert_eq!(
+        body["reasoning"]["experimental"],
+        json!({"persistent": {"deadline": "24h"}})
+    );
+    assert!(body["reasoning"].get("effort").is_none(), "{body}");
+    assert!(body["tools"]
+        .as_array()
+        .unwrap()
+        .contains(&json!({"type": "clock"})));
+}
+
+/// The mode is refused by name, before anything is frozen, when the catalog doesn't state the
+/// fact as true for the served model, when the route can't carry it, when the send names an
+/// effort too, or when the mode is one this build doesn't know.
+#[test]
+fn a_mode_the_model_or_route_cannot_run_is_refused_by_name() {
+    use broca_protocol::reasoning_mode::{ReasoningMode, ReasoningModeProblem};
+    let _held = crate::test_catalog_lock()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    install(json!({
+        "openai/gpt-unstated": persistent_row("@ai-sdk/openai", None),
+        "openai/gpt-false": persistent_row("@ai-sdk/openai", Some(false)),
+        "openai/gpt-test": persistent_row("@ai-sdk/openai", Some(true)),
+        "anthropic/claude-test": persistent_row("@ai-sdk/anthropic", Some(true)),
+    }));
+    let quantum = ReasoningMode::Other("quantum".into());
+    let unsupported = |mode: &ReasoningMode| ReasoningModeProblem::Unsupported(mode.clone());
+    for (model, mode, variant, problem, says) in [
+        (
+            "openai/gpt-unstated",
+            ReasoningMode::Persistent,
+            None,
+            unsupported(&ReasoningMode::Persistent),
+            "does not state capability.persistent_reasoning",
+        ),
+        (
+            "openai/gpt-false",
+            ReasoningMode::Persistent,
+            None,
+            unsupported(&ReasoningMode::Persistent),
+            "states capability.persistent_reasoning: false",
+        ),
+        (
+            "anthropic/claude-test",
+            ReasoningMode::Persistent,
+            None,
+            unsupported(&ReasoningMode::Persistent),
+            "AnthropicMessages route",
+        ),
+        (
+            "openai/gpt-test",
+            ReasoningMode::Persistent,
+            Some("high"),
+            ReasoningModeProblem::WithEffort,
+            "variant 'high'",
+        ),
+        // The effort comes first in the contract's order, even on a model without the mode.
+        (
+            "openai/gpt-unstated",
+            ReasoningMode::Persistent,
+            Some("high"),
+            ReasoningModeProblem::WithEffort,
+            "variant 'high'",
+        ),
+        (
+            "openai/gpt-test",
+            quantum.clone(),
+            None,
+            unsupported(&quantum),
+            "\"quantum\" is not a mode",
+        ),
+    ] {
+        let refused = refusal(resolve_mode(model, &mode, variant));
+        assert_eq!(refused.class(), broca_protocol::ErrorClass::Permanent);
+        assert_eq!(refused.model, model);
+        assert_eq!(
+            refused.kind,
+            broca_core::run::ReasoningModeRefusalKind::Problem(problem),
+            "{model}"
+        );
+        assert!(refused.reason.contains(says), "{model}: {}", refused.reason);
+    }
+}
+
+/// A ChatGPT sign-in freezes the mode only with the texts its models endpoint served: a first
+/// resolution without them checks the model and freezes nothing, and one with them freezes the
+/// texts, the budget start and the `disabled` effort at the ChatGPT persistent renderer version.
+#[test]
+fn a_chatgpt_run_freezes_the_texts_it_is_given() {
+    use broca_protocol::reasoning_mode::ReasoningMode;
+    use broca_provider::persistent_reasoning as persistent;
+    let _held = crate::test_catalog_lock()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    install(json!({ "openai/gpt-test": persistent_row("@ai-sdk/openai", Some(true)) }));
+    let chatgpt = persistent::ChatgptPersistent {
+        instructions: "Keep working.".into(),
+        turn_budget: persistent::TurnBudget {
+            instructions: "Check the clock.".into(),
+            deadline_template: "Finish by {{ deadline }}.".into(),
+            budget_seconds: 86_400,
+            refresh_interval_seconds: Some(43_200),
+        },
+        reminder_interval_seconds: 1,
+        budget_start_ms: 1_000,
+    };
+    let resolve = |texts: Option<&persistent::ChatgptPersistent>| {
+        resolve_chatgpt_pause_episode_with_client(
+            "openai/gpt-test",
+            None,
+            &ResolveOptions {
+                family_override: Some(WireFamilyId::OpenAiResponsesChatgpt),
+                reasoning_mode: Some(ReasoningModeAdmission {
+                    mode: &ReasoningMode::Persistent,
+                    chatgpt: texts,
+                }),
+                ..Default::default()
+            },
+            broca_provider::build_provider_http_client(),
+            EpisodeRenderConfig::default(),
+        )
+        .unwrap()
+        .provider
+        .render_config_blob()
+    };
+    let unread = resolve(None);
+    assert!(unread.get("persistent_reasoning").is_none(), "{unread}");
+    let frozen = resolve(Some(&chatgpt));
+    assert_eq!(
+        frozen["persistent_reasoning"],
+        serde_json::to_value(persistent::PersistentReasoning::Chatgpt(chatgpt)).unwrap()
+    );
+    assert_eq!(frozen["reasoning_effort"], "disabled");
+    assert_eq!(
+        frozen["renderer_version"],
+        persistent::CHATGPT_PERSISTENT_RENDERER_VERSION
+    );
+}
+
+/// A variant beside the mode is the contract's first refusal (`invalid_params` on
+/// `reasoning_mode`) on every resolution path, including an endpoint override with no catalog
+/// row, where the variant could not be checked at all.
+#[test]
+fn a_variant_beside_the_mode_is_refused_first_on_an_endpoint_override() {
+    use broca_protocol::reasoning_mode::{ReasoningMode, ReasoningModeProblem};
+    let refused = refusal(crate::live::resolve_provider(
+        "openai/not-in-the-catalog",
+        Some("http://127.0.0.1:9/v1"),
+        2048,
+        &AuthMode::Secret("test-secret".to_string()),
+        &ResolveOptions {
+            variant: Some("no-such-level"),
+            reasoning_mode: Some(ReasoningModeAdmission {
+                mode: &ReasoningMode::Persistent,
+                chatgpt: None,
+            }),
+            ..Default::default()
+        },
+    ));
+    assert_eq!(
+        refused.kind,
+        broca_core::run::ReasoningModeRefusalKind::Problem(ReasoningModeProblem::WithEffort)
     );
 }

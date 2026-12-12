@@ -110,6 +110,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             stop_when: &frozen.stop_when,
             directives: frozen.directives.as_deref(),
             auth_selection: current_auth.as_ref(),
+            persistent: crate::actor::frozen_persistent(&frozen.render_config),
         };
         if let Some(field) =
             crate::actor::steer_settings_conflict(&start.request, settings, stop_sequences_named)

@@ -47,6 +47,14 @@ pub(crate) fn run_route(admission: &Admission) -> Option<Route> {
     }
 }
 
+/// Whether `admission`'s run was admitted with a persistent-reasoning mode, on either route.
+pub(crate) fn holds_mode(admission: &Admission) -> bool {
+    admission
+        .render_config
+        .get(broca_provider::wire::FrozenRenderConfig::PERSISTENT_REASONING_MEMBER)
+        .is_some_and(|mode| !mode.is_null())
+}
+
 /// The input item a note sends.
 pub fn note_item(note: &PersistentNote) -> serde_json::Value {
     match note.kind {
@@ -82,6 +90,7 @@ pub(crate) fn due<W: Writer>(writer: &W, admission: &Admission, now_ms: u64) -> 
     };
     let conversation = writer.conversation();
     let notes = &conversation.persistent_notes;
+    let mut due = run_start_due(admission, mode, notes, now_ms);
     // The budget runs from this run's first budget message or latest renewal (a compaction cut
     // carries both forward), else from the run's start.
     let budget_start_ms = notes
@@ -100,33 +109,84 @@ pub(crate) fn due<W: Writer>(writer: &W, admission: &Admission, now_ms: u64) -> 
         .iter()
         .rev()
         .find(|note| note.kind == PersistentNoteKind::TimeReminder);
-    persistent::chatgpt_due(
-        mode,
-        budget_start_ms,
-        last_reminder.map(|note| note.at_ms),
-        now_ms,
-    )
-    .into_iter()
-    .filter_map(|message| match message {
-        // A request sent again before any new message (a retry at a new step) reuses the
-        // reminder already in place rather than adding another.
-        persistent::DueMessage::TimeReminder(_)
-            if last_reminder.is_some_and(|note| note.anchor == conversation.placed) =>
-        {
-            None
-        }
-        persistent::DueMessage::TimeReminder(text) => Some(Due {
-            kind: PersistentNoteKind::TimeReminder,
-            text: Some(text),
-            at_ms: now_ms,
+    due.extend(
+        persistent::chatgpt_due(
+            mode,
+            budget_start_ms,
+            last_reminder.map(|note| note.at_ms),
+            now_ms,
+        )
+        .into_iter()
+        .filter_map(|message| match message {
+            // A request sent again before any new message (a retry at a new step) reuses the
+            // reminder already in place rather than adding another.
+            persistent::DueMessage::TimeReminder(_)
+                if last_reminder.is_some_and(|note| note.anchor == conversation.placed) =>
+            {
+                None
+            }
+            persistent::DueMessage::TimeReminder(text) => Some(Due {
+                kind: PersistentNoteKind::TimeReminder,
+                text: Some(text),
+                at_ms: now_ms,
+            }),
+            persistent::DueMessage::DeadlineRenewal(text) => Some(Due {
+                kind: PersistentNoteKind::DeadlineRenewal,
+                text: Some(text),
+                at_ms: now_ms,
+            }),
         }),
-        persistent::DueMessage::DeadlineRenewal(text) => Some(Due {
-            kind: PersistentNoteKind::DeadlineRenewal,
-            text: Some(text),
+    );
+    due
+}
+
+/// The notes a ChatGPT persistent run records before its first request, in Codex's order: the
+/// `<persistent_mode>` instructions, when the session hasn't sent these instructions before
+/// (with Codex's replacement notice when it sent others), then a fresh task budget, whose
+/// deadline counts from the run's start. Empty once the run has recorded its budget. Empty
+/// instructions send no `<persistent_mode>` message, as in Codex.
+fn run_start_due(
+    admission: &Admission,
+    mode: &persistent::ChatgptPersistent,
+    notes: &[PersistentNote],
+    now_ms: u64,
+) -> Vec<Due> {
+    if notes
+        .iter()
+        .any(|note| note.run_id == admission.run_id && note.kind == PersistentNoteKind::TurnBudget)
+    {
+        return Vec::new();
+    }
+    let mut due = Vec::new();
+    let sent = notes
+        .iter()
+        .rev()
+        .find(|note| note.kind == PersistentNoteKind::ModeInstructions)
+        .map(|note| note.text.as_deref().unwrap_or_default());
+    let unchanged = sent.is_some_and(|text| {
+        [false, true].iter().any(|replaces| {
+            text == persistent::mode_instructions_text(&mode.instructions, *replaces)
+        })
+    });
+    if !mode.instructions.is_empty() && !unchanged {
+        due.push(Due {
+            kind: PersistentNoteKind::ModeInstructions,
+            text: Some(persistent::mode_instructions_text(
+                &mode.instructions,
+                sent.is_some(),
+            )),
             at_ms: now_ms,
-        }),
-    })
-    .collect()
+        });
+    }
+    due.push(Due {
+        kind: PersistentNoteKind::TurnBudget,
+        text: Some(persistent::turn_budget_text(
+            &mode.turn_budget,
+            mode.budget_start_ms,
+        )),
+        at_ms: mode.budget_start_ms,
+    });
+    due
 }
 
 /// The next request's prompt off the compaction contract, as the run loop builds it.
@@ -301,42 +361,64 @@ pub(super) fn sleep_intent(
     })
 }
 
-/// Runs a batch's runner-owned sleeps, in the message's order, once its other calls are in.
-/// Each answer is durable as soon as its sleep ends.
+/// Runs a batch's runner-owned sleeps, in the message's order, once its other calls are in, and
+/// answers each clock call that comes after a sleep once the sleeps before it end, reading the
+/// time then. Each answer is durable as soon as it is known. Returns `true` when the runner's
+/// shutdown cut a sleep short: that sleep and every call after it are left unanswered, for the
+/// run to pause and its resume to finish.
 pub(super) async fn sleeps<W: Writer, P, T>(
     writer: &mut W,
     seams: &Seams<'_, P, T>,
     (run_id, batch_id): (&str, &str),
     calls: &[ToolCall],
     plans: &[super::call_plan::CallPlan],
-) -> Result<(), LoopError> {
+) -> Result<bool, LoopError> {
+    use super::call_plan::CallPlan;
+    let mut slept = false;
     for (call, plan) in calls.iter().zip(plans) {
-        let super::call_plan::CallPlan::Sleep {
-            started_ms,
-            wake_ms,
-            ..
-        } = plan
-        else {
-            continue;
+        let (result, outcome) = match plan {
+            CallPlan::Sleep {
+                started_ms,
+                wake_ms,
+                ..
+            } => {
+                slept = true;
+                let (result, end) = sleep(writer, seams, call, *started_ms, *wake_ms).await?;
+                if end == SleepEnd::Restart {
+                    return Ok(true);
+                }
+                let outcome = if end == SleepEnd::Stopped {
+                    broca_session_store::record::CallOutcome::Interrupted
+                } else {
+                    broca_session_store::record::CallOutcome::Completed
+                };
+                (result, outcome)
+            }
+            // A clock call before every sleep was answered with the batch's start.
+            CallPlan::Clock { result } if slept => {
+                let mut result = result.clone();
+                if call.tool_name == persistent::CURR_TIME_TOOL {
+                    result.output = ToolOutput::Text {
+                        text: persistent::current_time_sentence((seams.now_ms)()).into(),
+                    };
+                }
+                (result, broca_session_store::record::CallOutcome::Completed)
+            }
+            _ => continue,
         };
-        let (result, end) = sleep(writer, seams, call, *started_ms, *wake_ms).await?;
         let mut answer = Vec::new();
         terminal_with_reason(
             &mut answer,
             run_id,
             batch_id,
             result,
-            if end == SleepEnd::Stopped {
-                broca_session_store::record::CallOutcome::Interrupted
-            } else {
-                broca_session_store::record::CallOutcome::Completed
-            },
+            outcome,
             None,
             Some((seams.now_ms)()),
         );
         writer.append(&answer, true).await?;
     }
-    Ok(())
+    Ok(false)
 }
 
 /// How often a sleep looks for new input.
@@ -349,9 +431,12 @@ pub(crate) enum SleepEnd {
     Completed,
     /// Input joined the run: a steer, or a queued send the run takes in before it ends.
     NewInput,
-    /// The run was cancelled. A restart leaves the sleep to the resumed run, which sleeps what
-    /// is left.
+    /// The run was cancelled: a cancel or an interrupt asked for it, the only causes that trip
+    /// the run's cancel signal.
     Stopped,
+    /// The runner is shutting down (the run's stop signal). The sleep gets no answer: the run
+    /// pauses for the restart, and its resume sleeps only what is left, as after a crash.
+    Restart,
 }
 
 /// Whether input waits to join the running run: a steer, an interrupting send, or an ordered
@@ -415,17 +500,21 @@ pub(crate) async fn sleep<W: Writer, P, T>(
         if input_joins_run(writer, &mut read, now).await? {
             break SleepEnd::NewInput;
         }
+        if seams.stop.is_cancelled() {
+            break SleepEnd::Restart;
+        }
         let wait = std::time::Duration::from_millis(wake_ms - now).min(SLEEP_POLL);
         tokio::select! {
             _ = tokio::time::sleep(wait) => {}
             _ = seams.cancel.cancelled() => {}
+            _ = seams.stop.cancelled() => {}
         }
     };
     let elapsed_ms = (seams.now_ms)().saturating_sub(started_ms);
     let text = match end {
         SleepEnd::Completed => persistent::sleep_output(elapsed_ms, false),
         SleepEnd::NewInput => persistent::sleep_output(elapsed_ms, true),
-        SleepEnd::Stopped => persistent::sleep_stopped_output(elapsed_ms),
+        SleepEnd::Stopped | SleepEnd::Restart => persistent::sleep_stopped_output(elapsed_ms),
     };
     Ok((
         broca_protocol::ToolResult {

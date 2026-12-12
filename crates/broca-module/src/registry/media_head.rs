@@ -74,6 +74,7 @@ fn quote_request(model: &HeadModel) -> SubmissionRequest {
         context_limit: None,
         work_class: None,
         variant: model.variant.clone(),
+        reasoning_mode: None,
         service_tier: None,
         stop_when: Vec::new(),
         context_management: None,

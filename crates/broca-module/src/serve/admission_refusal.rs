@@ -155,6 +155,26 @@ pub fn admission_refusal(error: &ServeError) -> Option<AdmissionRefusal> {
                 "class": "permanent",
             })),
         ),
+        // A mode the model and route rule out is permanent; one whose prerequisites couldn't be
+        // read just now (ChatGPT's models endpoint) is broca's ordinary retryable refusal.
+        ServeError::ReasoningModeRefused(refusal) => match &refusal.kind {
+            // The contract's own refusals keep its code and detail exactly.
+            broca_core::run::ReasoningModeRefusalKind::Problem(problem) => {
+                (problem.code(), Some(problem.detail()))
+            }
+            broca_core::run::ReasoningModeRefusalKind::Transient { retry_after_secs } => {
+                let mut detail =
+                    json!({"class": "transient", "cause": "reasoning_mode_prerequisite"});
+                if let Some(seconds) = retry_after_secs {
+                    detail["retry_after_secs"] = json!(seconds);
+                }
+                ("transient", Some(detail))
+            }
+            broca_core::run::ReasoningModeRefusalKind::AwaitingSignIn => (
+                "transient",
+                Some(json!({"class": "transient", "cause": "reasoning_mode_prerequisite"})),
+            ),
+        },
         ServeError::ToolAliasInvalid(refusal) => (
             "tool_alias_invalid",
             Some(json!({"tool": refusal.tool, "class": "permanent"})),
@@ -219,6 +239,7 @@ pub fn send_field_of(differing: &str) -> Option<&'static str> {
         "conversation_key" => "conversation_key",
         "model" => "model",
         "variant" => "model.variant",
+        "reasoning_mode" => "reasoning_mode",
         "tool_choice" => "tool_choice",
         "generation" => "generation",
         "cache" => "cache",
@@ -253,6 +274,7 @@ pub(crate) fn queued_admission_error(error: RunError) -> (ProviderError, Option<
             candidate_ids,
         },
         RunError::VariantUnsupported(refusal) => ServeError::VariantUnsupported(refusal),
+        RunError::ReasoningModeRefused(refusal) => ServeError::ReasoningModeRefused(refusal),
         RunError::ToolAliasInvalid(refusal) => ServeError::ToolAliasInvalid(refusal),
         RunError::ProviderUrlUnresolved(refusal) => ServeError::ProviderUrlUnresolved(refusal),
         RunError::AccountSelectionRefused(refusal) => ServeError::AccountSelectionRefused(refusal),
@@ -400,6 +422,65 @@ mod tests {
              storage reads but can't continue; start a new session",
             "{body}"
         );
+    }
+
+    /// The contract's reasoning-mode refusals keep its code and detail exactly
+    /// (`ReasoningModeProblem`): `reasoning_mode_unsupported`, permanent, naming the mode, and
+    /// `invalid_params` naming `reasoning_mode` for a run left no tools, for a direct send and a
+    /// queued one alike; a mode whose prerequisite couldn't be read just now is the retryable
+    /// `transient`, with the wait the provider asked for.
+    #[test]
+    fn reasoning_mode_refusals_keep_their_codes_and_classes() {
+        use broca_core::run::{ReasoningModeRefusal, ReasoningModeRefusalKind};
+        use broca_protocol::reasoning_mode::{ReasoningMode, ReasoningModeProblem};
+        let unsupported = ReasoningModeRefusal::unsupported(
+            "anthropic/claude-test",
+            &ReasoningMode::Persistent,
+            "the catalog does not state capability.persistent_reasoning",
+        );
+        let no_tools = ReasoningModeRefusal::problem(
+            "openai/gpt-6.3-astra",
+            ReasoningModeProblem::ToolsDisabled,
+            "the run has no tools",
+        );
+        let transient = ReasoningModeRefusal {
+            kind: ReasoningModeRefusalKind::Transient {
+                retry_after_secs: Some(30),
+            },
+            ..unsupported.clone()
+        };
+        for (refusal, code, detail, class) in [
+            (
+                &unsupported,
+                "reasoning_mode_unsupported",
+                json!({"class": "permanent", "reasoning_mode": "persistent"}),
+                ErrorClass::Permanent,
+            ),
+            (
+                &no_tools,
+                "invalid_params",
+                json!({"field": "reasoning_mode"}),
+                ErrorClass::Permanent,
+            ),
+            (
+                &transient,
+                "transient",
+                json!({"class": "transient", "cause": "reasoning_mode_prerequisite",
+                       "retry_after_secs": 30}),
+                ErrorClass::Transient,
+            ),
+        ] {
+            let body = serde_json::to_value(
+                admission_refusal(&ServeError::ReasoningModeRefused(refusal.clone())).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(body["code"], code, "{body}");
+            assert_eq!(body["detail"], detail, "{body}");
+            let (queued, _) =
+                queued_admission_error(RunError::ReasoningModeRefused(refusal.clone()));
+            assert_eq!(queued.provider_code.as_deref(), Some(code));
+            assert_eq!(queued.class, class);
+        }
     }
 
     #[test]

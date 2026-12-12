@@ -3,6 +3,13 @@
 //! Add `--only deep-history` to run a separate four-request breakpoint comparison instead.
 //! Use `--route chatgpt --only deep-history` to target the Codex WebSocket backend.
 //! Use `--only audio` on either route to send one synthetic WAV to GPT-6.3 Astra.
+//! Use `--only persistent` on either route for one persistent-reasoning run of GPT-6.3 Astra, at
+//! most three requests, built as Model Runner builds them: on `api`, the deadline request with
+//! OpenAI's clock tool, its timing items (the `reasoning_deadline` item, clock calls) and, after a
+//! tool round trip, the `configuration_update` renewal; on `chatgpt`, the texts read from the
+//! sign-in's models endpoint, the instructions, budget and time reminder, a `clock.curr_time`
+//! round trip answered as the runner answers it, and the 12-hour budget renewal. A dry run
+//! reads nothing and uses synthetic texts.
 //! For a live run use `--credential apikey:openai[:label] --out live.jsonl` with a devtools handle.
 //! The ChatGPT route uses `--credential chatgpt:openai[:label]` instead.
 //! Live rows contain usage, tool-call observations and scrubbed errors, not prompts or replies.
@@ -94,6 +101,8 @@ struct Args {
 enum Only {
     DeepHistory,
     Audio,
+    /// One persistent-reasoning run on the chosen route, at most three requests.
+    Persistent,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -326,6 +335,8 @@ impl WireFamily for ProbeFamily {
 }
 
 struct Credentials {
+    /// The credential id the probe was given, which models answers are cached under.
+    id: String,
     token: String,
     account: Option<String>,
     hosts: CredentialHosts,
@@ -364,6 +375,7 @@ fn auth_handle(token: &str, account: Option<&str>) -> AuthHandle {
 
 impl Credentials {
     async fn load(route: Route, id: &str) -> ProbeResult<Self> {
+        let raw_id = id.to_owned();
         let id = CredentialId::parse(id).ok_or("invalid credential id")?;
         let (method, credential_kind) = match route {
             Route::Api => (AuthMethod::ApiKey, "apikey:openai"),
@@ -423,6 +435,7 @@ impl Credentials {
             None
         };
         Ok(Self {
+            id: raw_id,
             token: secret.token,
             account,
             hosts: CredentialHosts::from_record(Some(&[route.host().into()])),
@@ -1030,11 +1043,330 @@ async fn run_audio(
     Ok(())
 }
 
+/// The persistent-reasoning texts a dry run uses in place of ChatGPT's models endpoint.
+fn synthetic_models() -> Value {
+    json!({"models": [{"slug": AUDIO_MODEL, "model_messages": {
+        "persistent_turn_budget": {
+            "instructions": "Synthetic budget instructions.",
+            "deadline_template": "The task deadline is {{ deadline }}.",
+            "budget_seconds": 86400,
+            "refresh_interval_seconds": 43200
+        }
+    }}]})
+}
+
+/// The persistent-reasoning input item types and tool calls in `reply`.
+fn persistent_observations(reply: Option<&Message>) -> Value {
+    let mut items = Vec::new();
+    let mut calls = Vec::new();
+    for block in reply.iter().flat_map(|reply| &reply.content) {
+        match block {
+            ContentBlock::ProviderItem { data, .. } => items.push(
+                serde_json::from_str::<Value>(data)
+                    .ok()
+                    .and_then(|item| item["type"].as_str().map(str::to_owned))
+                    .unwrap_or_else(|| "unreadable".into()),
+            ),
+            ContentBlock::ToolCall(call) => calls.push(call.tool_name.clone()),
+            _ => {}
+        }
+    }
+    json!({"provider_items": items, "tool_calls": calls})
+}
+
+/// One request of the persistent probe, `(step, number)`, as a JSONL row and its answer: the
+/// rendered body on a dry run, what came back on a live one.
+async fn persistent_request(
+    route: Route,
+    (step, number): (&str, usize),
+    frozen: &FrozenRenderConfig,
+    opts: CallOptions,
+    credentials: Option<&Credentials>,
+) -> ProbeResult<(Value, Answer)> {
+    let family = ProbeFamily {
+        route,
+        patch: BreakpointPatch::Unmodified,
+    };
+    let mut row = json!({
+        "dry_run": credentials.is_none(),
+        "request": number,
+        "request_cap": 2,
+        "step": step,
+        "route": if route == Route::Api { "api" } else { "chatgpt" },
+        "model": AUDIO_MODEL,
+        "renderer_version": frozen.renderer_version,
+    });
+    let answer = match credentials {
+        None => {
+            row["request_body"] = serde_json::from_slice(&family.render(frozen, &opts))?;
+            Answer::default()
+        }
+        Some(credentials) => {
+            let answer = send(family, frozen.clone(), opts, credentials, None).await;
+            row["status"] = json!(answer.status);
+            row["transport"] = json!(answer.transport);
+            row["usage"] = json!(answer.usage);
+            row["error_code"] = json!(answer.error_code);
+            row["error"] = json!(answer.error);
+            row["reply"] = persistent_observations(answer.reply.as_ref());
+            answer
+        }
+    };
+    Ok((row, answer))
+}
+
+/// One persistent-reasoning run of GPT-6.3 Astra on `route`, as Model Runner renders it: at most
+/// three requests, each written as one JSONL row (the request body on a dry run; status, usage,
+/// the reply's timing item types and tool calls on a live one).
+async fn run_persistent(
+    route: Route,
+    run: &str,
+    credentials: Option<&Credentials>,
+    mut out: File,
+) -> ProbeResult<()> {
+    use broca_provider::persistent_reasoning as persistent;
+    let mut frozen = frozen(
+        route,
+        AUDIO_MODEL,
+        format!("{PROBE}-{run}-persistent"),
+        credentials.is_none(),
+    )?;
+    let now_ms = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_millis() as u64)
+    };
+    let start_ms = if credentials.is_none() { 0 } else { now_ms() };
+    let mode = match route {
+        Route::Api => persistent::PersistentReasoning::Api {
+            deadline: persistent::API_DEADLINE.into(),
+        },
+        Route::Chatgpt => {
+            // The texts come from the sign-in's own models endpoint, read as admission reads
+            // them: with the run's credential, checked against its hosts.
+            let models = match credentials {
+                None => synthetic_models(),
+                Some(credentials) => {
+                    let reader = LiveProvider::new(
+                        OpenAiResponsesChatgpt,
+                        frozen.clone(),
+                        auth_handle(&credentials.token, credentials.account.as_deref()),
+                    )
+                    .with_credential_hosts(credentials.hosts.clone());
+                    // Answers are cached under the credential the probe was given.
+                    let credential = credentials.id.as_str();
+                    match reader.read_chatgpt_models(credential).await {
+                        Some(Ok(models)) => models,
+                        Some(Err(failure)) => {
+                            return Err(credentials.scrub(&failure.message).into())
+                        }
+                        None => return Err("the ChatGPT provider read no models".into()),
+                    }
+                }
+            };
+            let texts = persistent::served_persistent_texts(&models, AUDIO_MODEL)?;
+            let row = json!({"step": "models_endpoint", "route": "chatgpt",
+                "vendored_instructions": texts.vendored_instructions,
+                "budget_seconds": texts.turn_budget.budget_seconds,
+                "refresh_interval_seconds": texts.turn_budget.refresh_interval_seconds});
+            serde_json::to_writer(&mut out, &row)?;
+            writeln!(out)?;
+            persistent::PersistentReasoning::Chatgpt(texts.freeze(start_ms))
+        }
+    };
+    if !persistent::freeze(&mut frozen, mode) {
+        return Err("the route does not serve persistent reasoning".into());
+    }
+    let family_id = frozen.family_id;
+    let mut requests = 0;
+    let mut user = text(
+        Role::User,
+        match route {
+            Route::Api => {
+                "Check the current time with your clock, then call lookup_station_status for \
+                 station ALPHA once, and reply with one word."
+            }
+            Route::Chatgpt => "Call clock.curr_time once, then reply with the word DONE.",
+        },
+    );
+    user.ordinal = Some(0);
+    // A ChatGPT run's first request carries the instructions, the budget and a reminder, right
+    // after the run's input, as the runner records them.
+    let mut notes: Vec<(u64, Value)> = Vec::new();
+    if let Some(chatgpt) = persistent::chatgpt(&frozen) {
+        if !chatgpt.instructions.is_empty() {
+            notes.push((
+                1,
+                persistent::developer_message(&persistent::mode_instructions_text(
+                    &chatgpt.instructions,
+                    false,
+                )),
+            ));
+        }
+        notes.push((
+            1,
+            persistent::developer_message(&persistent::turn_budget_text(
+                &chatgpt.turn_budget,
+                chatgpt.budget_start_ms,
+            )),
+        ));
+        notes.push((
+            1,
+            persistent::developer_message(&persistent::time_reminder_text(start_ms)),
+        ));
+    }
+    let with_notes = |prompt: Vec<Message>, notes: &[(u64, Value)]| {
+        let mut opts = CallOptions::new(prompt);
+        if route == Route::Api {
+            opts.tools =
+                vec![tool(TOOL_A, "Look up a station's operational status.").as_tool()].into();
+        }
+        persistent::notes_view(&opts, notes.iter().cloned(), family_id).unwrap_or(opts)
+    };
+    requests += 1;
+    let (row, first) = persistent_request(
+        route,
+        ("persistent_start", requests),
+        &frozen,
+        with_notes(vec![user.clone()], &notes),
+        credentials,
+    )
+    .await?;
+    serde_json::to_writer(&mut out, &row)?;
+    writeln!(out)?;
+    out.flush()?;
+    // The tool round trip: the model's call answered, then the renewal after the result.
+    let wanted = match route {
+        Route::Api => TOOL_A,
+        Route::Chatgpt => persistent::CURR_TIME_TOOL,
+    };
+    let reply = match continue_from(&first, credentials.is_some(), wanted) {
+        Ok(reply) => reply,
+        Err(why) => {
+            println!("stopped: {why}; nothing more was sent");
+            return Err("the persistent probe stopped; see the JSONL observation".into());
+        }
+    };
+    let Some(call) = reply.content.iter().find_map(|block| match block {
+        ContentBlock::ToolCall(call) if call.tool_name == wanted => Some(call.clone()),
+        _ => None,
+    }) else {
+        unreachable!("continue_from returns a reply with the wanted call");
+    };
+    let output = match route {
+        Route::Api => "Station ALPHA is operational.".to_owned(),
+        Route::Chatgpt => persistent::current_time_sentence(now_ms()),
+    };
+    let mut answered = reply;
+    answered.ordinal = Some(1);
+    let mut result = Message::new(
+        Role::Tool,
+        vec![ContentBlock::ToolResult(ToolResult {
+            tool_call_id: call.tool_call_id.clone(),
+            output: ToolOutput::Text {
+                text: output.into(),
+            },
+            is_error: false,
+        })],
+    );
+    result.ordinal = Some(2);
+    let renewal = match persistent::chatgpt(&frozen) {
+        None => persistent::api_renewal_item(persistent::API_DEADLINE),
+        Some(chatgpt) => {
+            persistent::developer_message(&persistent::renewal_text(&chatgpt.turn_budget, now_ms()))
+        }
+    };
+    notes.push((3, renewal));
+    requests += 1;
+    let (row, second) = persistent_request(
+        route,
+        ("persistent_renewal", requests),
+        &frozen,
+        with_notes(vec![user, answered, result], &notes),
+        credentials,
+    )
+    .await?;
+    serde_json::to_writer(&mut out, &row)?;
+    writeln!(out)?;
+    out.flush()?;
+    println!(
+        "{} {requests}",
+        if credentials.is_none() {
+            "rendered"
+        } else {
+            "measured"
+        }
+    );
+    if credentials.is_some() && (first.error.is_some() || second.error.is_some()) {
+        return Err("a persistent request was refused; see the JSONL observations".into());
+    }
+    Ok(())
+}
+
+/// The reply the probe's second request continues from: the first request's reply when it
+/// made the `wanted` call. A live request that failed, answered nothing or made no such call
+/// stops the probe, so a second paid request follows only a real call; only a dry run (`live`
+/// false, nothing sent) continues with the call the model would make.
+fn continue_from(first: &Answer, live: bool, wanted: &str) -> Result<Message, &'static str> {
+    if live && first.error.is_some() {
+        return Err("the first persistent request failed");
+    }
+    let reply = match (&first.reply, live) {
+        (Some(reply), _) => reply.clone(),
+        (None, true) => return Err("the first persistent request had no reply"),
+        (None, false) => Message::new(
+            Role::Assistant,
+            vec![ContentBlock::ToolCall(ToolCall {
+                tool_call_id: ToolCallId("call_dry_run".into()),
+                tool_name: wanted.into(),
+                input: json!({}).into(),
+                thought_signature: None,
+                provider_state: None,
+            })],
+        ),
+    };
+    let made_call = reply
+        .content
+        .iter()
+        .any(|block| matches!(block, ContentBlock::ToolCall(call) if call.tool_name == wanted));
+    if made_call {
+        Ok(reply)
+    } else {
+        Err("the model made no call to the tool the probe asked for")
+    }
+}
+
+#[cfg(test)]
+mod persistent_probe_tests {
+    use super::*;
+
+    /// A live first request that failed or answered nothing never leads to a second one; a dry
+    /// run continues with the call the model would make.
+    #[test]
+    fn a_failed_live_request_stops_the_probe() {
+        let failed = Answer {
+            error: Some("401".into()),
+            ..Answer::default()
+        };
+        assert!(continue_from(&failed, true, TOOL_A).is_err());
+        assert!(continue_from(&Answer::default(), true, TOOL_A).is_err());
+        let text_only = Answer {
+            reply: Some(text(Role::Assistant, "no call")),
+            ..Answer::default()
+        };
+        assert!(continue_from(&text_only, true, TOOL_A).is_err());
+        let dry = continue_from(&Answer::default(), false, TOOL_A).unwrap();
+        assert!(
+            matches!(&dry.content[0], ContentBlock::ToolCall(call) if call.tool_name == TOOL_A)
+        );
+    }
+}
+
 #[tokio::main]
 async fn main() -> ProbeResult<()> {
     let args = Args::parse();
     if args.route == Route::Chatgpt && args.only.is_none() {
-        return Err("--route chatgpt requires --only deep-history or --only audio".into());
+        return Err("--route chatgpt requires --only deep-history, audio or persistent".into());
     }
     let (credentials, run) = if args.dry_run {
         (None, "dry-run".into())
@@ -1058,6 +1390,9 @@ async fn main() -> ProbeResult<()> {
     let (case, lane, request_cap) = match args.only {
         Some(Only::DeepHistory) => (BreakpointCase::DeepHistory, "deep-", DEEP_REQUEST_CAP),
         Some(Only::Audio) => return run_audio(args.route, &run, credentials.as_ref(), out).await,
+        Some(Only::Persistent) => {
+            return run_persistent(args.route, &run, credentials.as_ref(), out).await
+        }
         None => (BreakpointCase::InitialDeveloper, "", REQUEST_CAP),
     };
     let mut probe = Probe {

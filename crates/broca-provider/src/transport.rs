@@ -37,7 +37,7 @@ use std::{
 
 use async_trait::async_trait;
 use broca_core::ShutdownSeal;
-use broca_core::{clock::Clock, provider::Provider};
+use broca_core::{clock::Clock, provider::ModelsReadFailure, provider::Provider};
 use broca_protocol::{
     display::DisplayEvent,
     error::{
@@ -66,6 +66,7 @@ use crate::{
     credential_refresh::CredentialRefresher,
     families::fresh_admission_config_error,
     normalize::classify_error_with_status_defaults,
+    persistent_reasoning,
     wire::{
         AuthHandle, FrozenRenderConfig, HttpRequest, NormalizeError, StreamNormalizer, WireFamily,
     },
@@ -131,6 +132,11 @@ mod completion;
 mod content_gaps;
 #[path = "transport/network_retry.rs"]
 mod network_retry;
+#[path = "transport/retry_after.rs"]
+pub(crate) mod retry_after;
+use retry_after::parse_retry_after_header;
+#[cfg(test)]
+use retry_after::parse_retry_after_value;
 #[path = "transport/retry_wait.rs"]
 mod retry_wait;
 use completion::{
@@ -1621,6 +1627,12 @@ impl<F: WireFamily + 'static> Provider for LiveProvider<F> {
             .unwrap_or_else(|poison| poison.into_inner())
             .definite_auth_failure
             .is_some_and(|(step, _)| step == step_id)
+    }
+
+    async fn read_chatgpt_models(&self, cred: &str) -> Option<Result<Value, ModelsReadFailure>> {
+        let (served, client) = (self.current_auth(), self.client.for_host(false));
+        persistent_reasoning::read_for_run(&self.frozen, &served.auth, &served.hosts, client, cred)
+            .await
     }
 
     /// One attempt with the credential this provider currently holds, after checking, as a step
@@ -4844,52 +4856,6 @@ fn stream_limit_error(message: &str) -> ProviderError {
         account_continue: None,
         media_failure: None,
     }
-}
-
-/// Parse `Retry-After` in either delay-seconds or HTTP-date form.
-/// Read a retry delay from the response headers.
-///
-/// `retry-after-ms` is checked first. It is non-standard, but Anthropic and OpenAI both send
-/// it and both official SDKs prefer it, because whole-second `Retry-After` cannot express a
-/// sub-second delay and rounds a 300 ms hint up to a full second of idle waiting.
-///
-/// Deliberately NOT read here: the `x-ratelimit-*` and `anthropic-ratelimit-*` families. Those
-/// carry quota telemetry (limit, remaining, and a reset instant for a window) rather than a
-/// delay for THIS request, and their reset instant is when the window refills, not when a
-/// retry would succeed. Treating one as a retry delay would park a run until a window boundary
-/// that has no relationship to the refusal.
-fn parse_retry_after_header(headers: &reqwest::header::HeaderMap) -> Option<f64> {
-    if let Some(milliseconds) = headers
-        .get("retry-after-ms")
-        .and_then(|value| value.to_str().ok())
-        .map(str::trim)
-        .and_then(|value| value.parse::<f64>().ok())
-        .filter(|milliseconds| milliseconds.is_finite() && *milliseconds >= 0.0)
-    {
-        return Some(milliseconds / 1_000.0);
-    }
-
-    let value = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
-    parse_retry_after_value(value, SystemTime::now())
-}
-
-fn parse_retry_after_value(value: &str, now: SystemTime) -> Option<f64> {
-    let value = value.trim();
-    if let Some(seconds) = value
-        .parse::<f64>()
-        .ok()
-        .filter(|&seconds| seconds.is_finite() && seconds >= 0.0)
-    {
-        return Some(seconds);
-    }
-
-    let retry_at = httpdate::parse_http_date(value).ok()?;
-    Some(
-        retry_at
-            .duration_since(now)
-            .unwrap_or_default()
-            .as_secs_f64(),
-    )
 }
 
 /// Classify one non-2xx provider answer the way a live step does: the provider-code and status

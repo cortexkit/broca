@@ -1,8 +1,8 @@
 //! A ChatGPT persistent run's runner-owned clock: `clock.curr_time` answered at once,
 //! `clock.sleep` recorded with its wake time before it waits, and ended early by new input; the
-//! reminders and renewals recorded before the requests that carry them. Nothing admits such a
-//! run yet, so each test freezes the mode into the admission by hand, as a later build's
-//! admission would.
+//! instructions, budget, reminders and renewals recorded before the requests that carry them.
+//! Each test freezes the mode into the admission by hand, as the module's admission freezes it
+//! for a model the catalog says takes the mode.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -61,9 +61,12 @@ fn clock_call(id: &str, name: &str, input: serde_json::Value) -> ContentBlock {
 }
 
 /// Answers each model call with the next scripted step and keeps what each call was asked.
+/// `frozen`, when set, is the render config and renderer version it serves, as a resume's
+/// provider is built from what the run recorded.
 struct Scripted {
     steps: Mutex<VecDeque<Vec<NormalizedEvent>>>,
     asked: Mutex<Vec<CallOptions>>,
+    frozen: Option<(serde_json::Value, u32)>,
 }
 
 #[async_trait]
@@ -76,6 +79,20 @@ impl broca_core::provider::Provider for Scripted {
             tx.try_send(event).unwrap();
         }
         rx
+    }
+
+    fn renderer_version(&self) -> u32 {
+        self.frozen.as_ref().map_or(
+            broca_core::render::CANONICAL_RENDERER_VERSION,
+            |(_, version)| *version,
+        )
+    }
+
+    fn render_config_blob(&self) -> serde_json::Value {
+        self.frozen.as_ref().map_or_else(
+            || serde_json::json!({"render_config": "stateless"}),
+            |(blob, _)| blob.clone(),
+        )
     }
 }
 
@@ -107,6 +124,7 @@ pub(crate) struct Ran {
     pub(crate) asked: Vec<CallOptions>,
     pub(crate) reason: RunFinishReason,
     pub(crate) admission: crate::run::Admission,
+    pub(crate) parts: MemoryParts,
 }
 
 /// Runs a ChatGPT persistent run whose model answers with `steps`, after `before` is appended.
@@ -135,14 +153,16 @@ async fn run_frozen_at(
     before: Vec<Record>,
     now: &(dyn Fn() -> u64 + Sync),
 ) -> Ran {
-    run_inner(frozen, steps, before, now).await
+    run_inner(frozen, steps, before, now, Default::default()).await
 }
 
+/// Runs a run frozen with `frozen`, with `stop` as the runner's shutdown signal.
 async fn run_inner(
     frozen: broca_provider::wire::FrozenRenderConfig,
     steps: Vec<Vec<NormalizedEvent>>,
     before: Vec<Record>,
     now: &(dyn Fn() -> u64 + Sync),
+    stop: tokio_util::sync::CancellationToken,
 ) -> Ran {
     let backend: &'static MemoryBackend = Box::leak(Box::default());
     let triple = SessionTriple {
@@ -167,6 +187,7 @@ async fn run_inner(
     let provider = Scripted {
         steps: Mutex::new(steps.into()),
         asked: Mutex::new(Vec::new()),
+        frozen: None,
     };
     let request: SubmissionRequest = serde_json::from_value(serde_json::json!({
         "model": {"provider_module_id": "stub", "model_id": "m"},
@@ -202,7 +223,7 @@ async fn run_inner(
         bind,
         out: None,
         cancel: Default::default(),
-        stop: Default::default(),
+        stop,
         held: None,
         approval: &broca_core::capability::AllowAll,
         hook_plane: None,
@@ -234,6 +255,7 @@ async fn run_inner(
         asked,
         reason: finished.reason,
         admission: admitted,
+        parts,
     }
 }
 
@@ -344,22 +366,27 @@ async fn the_clock_is_served_by_the_runner_and_a_sleep_records_its_wake_time_fir
     let reminders: Vec<_> = records
         .iter()
         .filter_map(|(_, record)| match record {
-            Record::PersistentNote(note) => Some(note),
+            Record::PersistentNote(note) if note.kind == PersistentNoteKind::TimeReminder => {
+                Some(note)
+            }
             _ => None,
         })
         .collect();
     assert_eq!(reminders.len(), 2);
-    assert!(reminders
-        .iter()
-        .all(|note| note.kind == PersistentNoteKind::TimeReminder));
     assert_eq!(reminders[0].anchor, 1, "after the run's input");
     assert_eq!(reminders[1].anchor, 3, "after the tool results");
+    let reminders_in = |opts: &CallOptions| -> Vec<String> {
+        notes_in(opts)
+            .into_iter()
+            .filter(|text| text.starts_with("<current_time_reminder>"))
+            .collect()
+    };
     assert_eq!(
-        notes_in(&ran.asked[0]),
+        reminders_in(&ran.asked[0]),
         [persistent::time_reminder_text(reminders[0].at_ms)]
     );
     assert_eq!(
-        notes_in(second),
+        reminders_in(second),
         [
             persistent::time_reminder_text(reminders[0].at_ms),
             persistent::time_reminder_text(reminders[1].at_ms),
@@ -394,6 +421,170 @@ async fn the_clock_is_served_by_the_runner_and_a_sleep_records_its_wake_time_fir
         })
         .collect();
     assert_eq!(items, sent);
+}
+
+/// The runner's clock calls run in the model's order: a `clock.curr_time` before a sleep is
+/// answered with the batch's start, before the sleep starts; one after it once the sleep ends.
+#[tokio::test]
+async fn clock_calls_run_in_the_order_the_model_made_them() {
+    let ran = run_persistent(
+        vec![
+            finished(
+                vec![
+                    clock_call("c1", persistent::CURR_TIME_TOOL, serde_json::json!({})),
+                    clock_call(
+                        "c2",
+                        persistent::SLEEP_TOOL,
+                        serde_json::json!({"duration_ms": 60}),
+                    ),
+                    clock_call("c3", persistent::CURR_TIME_TOOL, serde_json::json!({})),
+                    clock_call(
+                        "c4",
+                        persistent::SLEEP_TOOL,
+                        serde_json::json!({"duration_ms": 0}),
+                    ),
+                ],
+                FinishReason::ToolCalls,
+            ),
+            finished(
+                vec![ContentBlock::Text {
+                    text: "done".into(),
+                }],
+                FinishReason::Stop,
+            ),
+        ],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(ran.reason, RunFinishReason::Completed);
+    let records = ran.session.open_log_records().await.unwrap();
+    let at = |id: &str, intent: bool| {
+        records
+            .iter()
+            .position(|(_, record)| match record {
+                Record::ToolIntent(started) => intent && started.tool_call_id.0 == id,
+                Record::ToolReply(reply) => !intent && reply.result.tool_call_id.0 == id,
+                _ => false,
+            })
+            .unwrap_or_else(|| panic!("no record for {id}"))
+    };
+    // Each call starts after the one before it: the first answer is in before the sleep's
+    // intent, and the calls after the sleep are answered after it, in order.
+    assert!(
+        at("c1", false) < at("c2", true),
+        "curr_time ran after the sleep started"
+    );
+    assert!(at("c2", true) < at("c2", false));
+    assert!(at("c2", false) < at("c3", false));
+    assert!(at("c3", false) < at("c4", false));
+    let reply_at = |id: &str| match &records[at(id, false)].1 {
+        Record::ToolReply(reply) => reply.result.output.model_text(),
+        _ => unreachable!(),
+    };
+    assert!(reply_at("c3").starts_with("It is "));
+    assert_eq!(reply_at("c4"), persistent::sleep_range_error());
+}
+
+/// The runner's shutdown never ends a sleep: the sleep gets no answer, the run pauses for the
+/// restart, and its resume sleeps only what was left and answers `Sleep completed.`.
+#[tokio::test]
+async fn a_shutdown_leaves_the_sleep_to_the_resumed_run() {
+    let mut frozen = broca_provider::families::openai_responses_chatgpt_frozen_config("m");
+    assert!(persistent::freeze(
+        &mut frozen,
+        persistent::PersistentReasoning::Chatgpt(chatgpt_mode(now_ms()))
+    ));
+    let stop = tokio_util::sync::CancellationToken::new();
+    let tripped = stop.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        tripped.cancel();
+    });
+    let mut ran = run_inner(
+        frozen,
+        vec![finished(
+            vec![clock_call(
+                "s1",
+                persistent::SLEEP_TOOL,
+                serde_json::json!({"duration_ms": 600}),
+            )],
+            FinishReason::ToolCalls,
+        )],
+        Vec::new(),
+        &now_ms,
+        stop,
+    )
+    .await;
+    let replied = |records: &[(u64, Record)]| {
+        records.iter().find_map(|(_, record)| match record {
+            Record::ToolReply(reply) if reply.result.tool_call_id.0 == "s1" => {
+                Some(reply.result.output.model_text())
+            }
+            _ => None,
+        })
+    };
+    let records = ran.session.open_log_records().await.unwrap();
+    assert_eq!(replied(&records), None, "the shutdown answered the sleep");
+    assert!(records.iter().any(|(_, record)| matches!(
+        record,
+        Record::Pause(pause) if pause.reason == broca_protocol::PauseReason::Restart
+    )));
+    // The resumed run sleeps the rest, then the model finishes.
+    let provider = Scripted {
+        steps: Mutex::new(
+            vec![finished(
+                vec![ContentBlock::Text {
+                    text: "done".into(),
+                }],
+                FinishReason::Stop,
+            )]
+            .into(),
+        ),
+        asked: Mutex::new(Vec::new()),
+        frozen: Some((
+            ran.admission.render_config.as_ref().clone(),
+            ran.admission.renderer_version,
+        )),
+    };
+    let tools = StubToolPlane::new();
+    let seams = Seams {
+        steer_yields: None,
+        provider: &provider,
+        tools: &tools,
+        bind: BindIdentity::new("/synthetic", "persistent", "s1"),
+        out: None,
+        cancel: Default::default(),
+        stop: Default::default(),
+        held: None,
+        approval: &broca_core::capability::AllowAll,
+        hook_plane: None,
+        now_ms: &now_ms,
+        session_address: None,
+        compaction_plane: None,
+        compaction_session: None,
+        compaction_changes: false,
+        keep_warm: None,
+        account_reports: None,
+        max_same_account_wait: Default::default(),
+        auth_selection: None,
+        step_progress: None,
+        accepting_drain: None,
+        model_call_ready: None,
+        shutdown_seal: None,
+        pause_for_auth_at_start: None,
+        account_continue: None,
+    };
+    let resumed = crate::run::resume(&mut ran.session, &ran.parts, &seams)
+        .await
+        .unwrap();
+    assert_eq!(resumed.reason, RunFinishReason::Completed);
+    let records = ran.session.open_log_records().await.unwrap();
+    let slept = replied(&records).expect("the resumed run answered the sleep");
+    assert!(slept.ends_with("Sleep completed."), "{slept}");
+    let seconds: f64 = slept["Wall time: ".len()..slept.find(" seconds").unwrap()]
+        .parse()
+        .unwrap();
+    assert!(seconds >= 0.6, "slept {seconds}s in all");
 }
 
 fn queued_send(delivery: Option<&str>) -> Record {
@@ -763,7 +954,21 @@ async fn notes_a_cut_carried_render_before_the_window() {
     ran.session.seal(Some(reply), now_ms()).await.unwrap();
     let conversation = ran.session.conversation();
     assert_eq!(conversation.window_start(), 2, "the input is below the cut");
-    assert_eq!(conversation.persistent_notes.len(), 1);
+    // The instructions the session sent before carry over; this run's budget is carried too,
+    // and its reminder, anchored after the input, left with it. The run sent no instructions of
+    // its own: the session had sent the same ones.
+    let kinds: Vec<_> = conversation
+        .persistent_notes
+        .iter()
+        .map(|note| (note.kind, note.run_id.as_str()))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            (PersistentNoteKind::ModeInstructions, "r0"),
+            (PersistentNoteKind::TurnBudget, "persistent"),
+        ]
+    );
     let opts = crate::run::persistent::prompt_for_test(&ran.session, &ran.admission).unwrap();
     let (first, none) = carried_before_cut(&opts.prompt);
     assert_eq!(none, None);
@@ -849,4 +1054,151 @@ async fn a_step_started_again_keeps_its_first_notes_decision() {
         .await
         .unwrap();
     assert!(rerun.is_empty(), "step 2 decided its notes again");
+}
+
+/// A ChatGPT run's first request carries, in Codex's order, the `<persistent_mode>`
+/// instructions, a fresh task budget counted from the run's start, and a time reminder, each
+/// recorded before the request. A later step of the run adds no second budget.
+#[tokio::test]
+async fn a_chatgpt_run_starts_with_its_instructions_and_a_fresh_budget() {
+    let ran = run_persistent(sleep_then_done(1), Vec::new()).await;
+    assert_eq!(ran.reason, RunFinishReason::Completed);
+    let frozen: broca_provider::wire::FrozenRenderConfig =
+        serde_json::from_value(ran.admission.render_config.as_ref().clone()).unwrap();
+    let mode = persistent::chatgpt(&frozen).unwrap();
+    let records = ran.session.open_log_records().await.unwrap();
+    let notes: Vec<_> = records
+        .iter()
+        .filter_map(|(_, record)| match record {
+            Record::PersistentNote(note) => Some(note),
+            _ => None,
+        })
+        .collect();
+    let kinds: Vec<_> = notes.iter().map(|note| note.kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            PersistentNoteKind::ModeInstructions,
+            PersistentNoteKind::TurnBudget,
+            PersistentNoteKind::TimeReminder,
+            PersistentNoteKind::TimeReminder,
+        ]
+    );
+    assert_eq!(
+        notes[1].at_ms, mode.budget_start_ms,
+        "the budget counts from the start"
+    );
+    let first = notes_in(&ran.asked[0]);
+    assert_eq!(
+        first,
+        [
+            persistent::mode_instructions_text(&mode.instructions, false),
+            persistent::turn_budget_text(&mode.turn_budget, mode.budget_start_ms),
+            persistent::time_reminder_text(notes[2].at_ms),
+        ]
+    );
+    // The second request replays them where they were recorded.
+    assert_eq!(notes_in(&ran.asked[1])[..3], first[..]);
+}
+
+/// A later run of the session sends the `<persistent_mode>` instructions again only when they
+/// changed, then with Codex's replacement notice; every run starts its own budget.
+#[tokio::test]
+async fn a_later_run_resends_the_instructions_only_when_they_changed() {
+    let earlier = |text: String| {
+        Record::PersistentNote(broca_session_store::record::PersistentNote {
+            run_id: "earlier".into(),
+            anchor: 0,
+            kind: PersistentNoteKind::ModeInstructions,
+            text: Some(text),
+            at_ms: 1,
+        })
+    };
+    let done = || {
+        vec![finished(
+            vec![ContentBlock::Text {
+                text: "done".into(),
+            }],
+            FinishReason::Stop,
+        )]
+    };
+    let instructions = chatgpt_mode(0).instructions;
+    let added = |ran: &Ran| -> Vec<(PersistentNoteKind, Option<String>)> {
+        Writer::conversation(&ran.session)
+            .persistent_notes
+            .iter()
+            .filter(|note| note.run_id == "persistent")
+            .map(|note| (note.kind, note.text.clone()))
+            .filter(|(kind, _)| *kind != PersistentNoteKind::TimeReminder)
+            .collect()
+    };
+    for replaced in [false, true] {
+        let same = run_persistent(
+            done(),
+            vec![earlier(persistent::mode_instructions_text(
+                &instructions,
+                replaced,
+            ))],
+        )
+        .await;
+        let kinds: Vec<_> = added(&same).into_iter().map(|(kind, _)| kind).collect();
+        assert_eq!(
+            kinds,
+            [PersistentNoteKind::TurnBudget],
+            "replaced {replaced}"
+        );
+    }
+    let changed = run_persistent(
+        done(),
+        vec![earlier(persistent::mode_instructions_text(
+            "Older instructions.",
+            false,
+        ))],
+    )
+    .await;
+    let notes = added(&changed);
+    assert_eq!(notes.len(), 2);
+    assert_eq!(
+        notes[0],
+        (
+            PersistentNoteKind::ModeInstructions,
+            Some(persistent::mode_instructions_text(&instructions, true)),
+        )
+    );
+    assert_eq!(notes[1].0, PersistentNoteKind::TurnBudget);
+}
+
+/// A persistent run's start raises the session's `record-fields/v8` floor even when nothing
+/// else it writes needs it (an API-key reply with no timing items): the mode in its render
+/// config does. An ordinary run raises nothing.
+#[tokio::test]
+async fn a_persistent_run_start_requires_the_v8_floor() {
+    let done = || {
+        vec![finished(
+            vec![ContentBlock::Text {
+                text: "done".into(),
+            }],
+            FinishReason::Stop,
+        )]
+    };
+    let has_v8 = |ran: &Ran| {
+        ran.session
+            .head()
+            .features
+            .iter()
+            .any(|feature| feature == broca_records::floor::PERSISTENT_REASONING_FEATURE)
+    };
+    let api = run_frozen(api_frozen(), done(), Vec::new()).await;
+    let records = api.session.open_log_records().await.unwrap();
+    assert!(!records
+        .iter()
+        .any(|(_, record)| matches!(record, Record::PersistentNote(_))));
+    assert!(has_v8(&api));
+    let plain = run_frozen(
+        broca_provider::families::openai_responses_frozen_config("m"),
+        done(),
+        Vec::new(),
+    )
+    .await;
+    assert!(!has_v8(&plain));
 }

@@ -398,6 +398,8 @@ struct Prepared {
     /// Whether the send named no tools of its own, before a plan filled them in. The run's
     /// start records it.
     tools_were_omitted: bool,
+    /// Whether the send asked for no tools (`RunControl::send_disabled_tools`).
+    send_disabled_tools: bool,
     /// When a fresh run's input was accepted: the time its `pre_user` transforms were told, and
     /// the one its message keeps. `None` takes the time the run starts.
     at_ms: Option<u64>,
@@ -2923,6 +2925,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         // Whether the send named tools as it arrived, before its plan's tools fill them in.
         let tools_were_omitted = start.request.tools.is_none();
         start.prepared.tools_were_omitted = tools_were_omitted;
+        start.prepared.send_disabled_tools =
+            start.request.tools.as_ref().is_some_and(Vec::is_empty);
         let first_run = self.session.operations().owner.needs_admission();
         if !first_run {
             let (manifest, applies, rebuild_point, plan_notes, history_reconcile) = self
@@ -2950,14 +2954,19 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             // Without a plan, a send that leaves its tools out runs on the latest run's. The
             // session's first run has none to take, so it runs with none.
             if tools_were_omitted {
-                let inherited = if first_run {
-                    Vec::new()
+                let latest = if first_run {
+                    None
                 } else {
-                    self.latest_admission()
-                        .map_err(SendOutcome::Transient)?
-                        .map(|latest| Arc::unwrap_or_clone(latest.tools))
-                        .unwrap_or_default()
+                    self.latest_admission().map_err(SendOutcome::Transient)?
                 };
+                // The latest run's own `tools: []` carries over to a send that leaves its tools
+                // out; a first run that runs with none because it named none doesn't.
+                start.prepared.send_disabled_tools = latest
+                    .as_ref()
+                    .is_some_and(|latest| !latest.tools_were_omitted && latest.tools.is_empty());
+                let inherited = latest
+                    .map(|latest| Arc::unwrap_or_clone(latest.tools))
+                    .unwrap_or_default();
                 start.request.policy_allowed =
                     inherited.iter().map(|tool| tool.name.clone()).collect();
                 start.request.tools = Some(inherited);
@@ -3455,7 +3464,24 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 StoreRunError::Admission(error) => error.clone(),
                 StoreRunError::Loop(error) => broca_core::RunError::Config(format!("{error:?}")),
             };
-            if let Err(error) = self
+            if crate::store_actor::queued::awaits_sign_in(&error) {
+                // A persistent send that needs a usable sign-in keeps its place, as a run paused
+                // for one holds the queue: nothing is written, and it is tried again at the next
+                // drain (a send arriving, a run ending, the session opening), never in a loop.
+                tracing::info!(
+                    target: "session.send",
+                    session_ref = %self.key.session,
+                    submission_id = %submission.0,
+                    run_id = %active.run_id.0,
+                    "queued send keeps its place until a ChatGPT sign-in is usable"
+                );
+                if let Some(reply) = active.admitting {
+                    let _ = reply.send(SendOutcome::Pending {
+                        submission_id: submission.clone(),
+                    });
+                }
+                drain = false;
+            } else if let Err(error) = self
                 .end_refused_drain(submission, &active.run_id, error)
                 .await
             {
@@ -4748,12 +4774,16 @@ mod pauses_tests;
 #[cfg(test)]
 mod plan_view_tests;
 #[cfg(test)]
+mod queued_sign_in_tests;
+#[cfg(test)]
 mod read_cost;
 mod reads;
 #[cfg(test)]
 mod reads_tests;
 #[cfg(test)]
 mod run_events_tests;
+#[cfg(test)]
+mod send_disabled_tools_tests;
 #[cfg(test)]
 mod sign_in_probe_tests;
 #[cfg(all(test, feature = "test-clock"))]

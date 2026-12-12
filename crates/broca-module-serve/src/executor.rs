@@ -23,6 +23,7 @@ use broca_module_serve::account_routing::{AccountChoice, RoutingClient, SPEND_LI
 use broca_module_serve::{AuthMethod, CacheTtlTable};
 
 mod move_setup;
+mod persistent_admission;
 mod plan_selection;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -948,6 +949,8 @@ struct EpisodeJob<'a> {
     recheck_spend_admission: bool,
     /// The session's first run since it moved here (see `RunControl::moved_here`).
     moved_here: bool,
+    /// Whether the send asked for no tools (see `RunControl::send_disabled_tools`).
+    send_disabled_tools: bool,
 }
 
 /// What a run's admission reads from the session's history.
@@ -1776,6 +1779,7 @@ impl broca_session_loop::account_move::AccountContinue<Box<dyn broca_core::provi
                     spend_budget: None,
                     recheck_spend_admission: false,
                     moved_here: false,
+                    send_disabled_tools: false,
                 },
                 &history,
             )
@@ -3052,6 +3056,7 @@ impl LiveLoopExecutor {
                 .map(|refresh| refresh.refresher.clone()),
             credential_hosts: resolution.credential_hosts.clone(),
             structured_output: job.req.structured_output.as_ref().filter(|_| fresh_episode),
+            reasoning_mode: persistent_admission::requested(job.req, fresh_episode),
             // `anthropic_fallbacks.mode`: `server` lets Anthropic hand a refusal on itself, and
             // `client` (the default) freezes a fresh episode's fallback plan when its model has
             // one; the catalog decides whether the episode is eligible. A resume keeps what its
@@ -3119,6 +3124,10 @@ impl LiveLoopExecutor {
             },
             other => other,
         };
+        if let Some(Ok(recorded)) = &recorded_render_config {
+            persistent_admission::check_resumed(job.req, fresh_episode, Some(recorded))
+                .map_err(RunError::ReasoningModeRefused)?;
+        }
         // A refused resume keeps its frozen config and cannot build an authenticated provider.
         let inert =
             || unverifiable_recorded_resolution(&model_id, resolution.method, family_override);
@@ -3153,29 +3162,20 @@ impl LiveLoopExecutor {
                 },
                 ..Default::default()
             };
-            if still_waiting_admission
-                && family_override == Some(WireFamilyId::OpenAiResponsesChatgpt)
-            {
-                // No token may be read or sent while routing still refuses admission. As for an
-                // auth pause, keep a provider that cannot send until admission has succeeded.
-                broca_catalog::live::resolve_chatgpt_pause_episode_with_client(
-                    &model_id,
-                    max_output,
-                    &resolve_options,
-                    self.provider_client.clone(),
-                    render,
-                )
-            } else {
-                resolve_provider_for_episode(
-                    &model_id,
-                    self.provider_base_url.as_deref(),
-                    max_output,
-                    &resolution,
-                    &resolve_options,
-                    self.provider_client.clone(),
-                    render,
-                )
-            }
+            // While routing still refuses admission, no token may be read or sent.
+            let pause_only = still_waiting_admission
+                && family_override == Some(WireFamilyId::OpenAiResponsesChatgpt);
+            Box::pin(persistent_admission::resolve(
+                &model_id,
+                self.provider_base_url.as_deref(),
+                max_output,
+                &resolution,
+                &resolve_options,
+                self.provider_client.clone(),
+                render,
+                (pause_only, job.send_disabled_tools),
+            ))
+            .await
         } {
             Ok(r) => r,
             Err(e) => {
@@ -3605,6 +3605,7 @@ impl LiveLoopExecutor {
                     spend_budget: spend_budget.as_deref(),
                     recheck_spend_admission,
                     moved_here: control.moved_here,
+                    send_disabled_tools: control.send_disabled_tools,
                 },
                 &history,
             )

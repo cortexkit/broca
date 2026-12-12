@@ -63,6 +63,7 @@ pub fn submission_difference(
         context_limit: existing_context_limit,
         work_class: _,
         variant: existing_variant,
+        reasoning_mode: existing_reasoning_mode,
         service_tier: existing_service_tier,
         service_tier_level: existing_service_tier_level,
         stop_when: existing_stop_when,
@@ -98,6 +99,7 @@ pub fn submission_difference(
         context_limit: requested_context_limit,
         work_class: _,
         variant: requested_variant,
+        reasoning_mode: requested_reasoning_mode,
         service_tier: requested_service_tier,
         service_tier_level: requested_service_tier_level,
         stop_when: requested_stop_when,
@@ -139,6 +141,10 @@ pub fn submission_difference(
             "context_limit",
         ),
         (existing_variant != requested_variant, "variant"),
+        (
+            existing_reasoning_mode != requested_reasoning_mode,
+            "reasoning_mode",
+        ),
         (
             existing_service_tier != requested_service_tier,
             "service_tier",
@@ -208,6 +214,10 @@ struct SubmissionIdentityDigestV1 {
     /// still compares equal to the same request today.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     variant: Option<String>,
+    /// The send's reasoning mode, as its wire spelling. Omitted when the send named none, for
+    /// the same reason as `variant`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reasoning_mode: Option<String>,
     /// Omitted when the send carried no service tier, for the same reason as `variant`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     service_tier: Option<String>,
@@ -316,6 +326,7 @@ fn identity_digest_v1(
         context_limit,
         work_class: _,
         variant,
+        reasoning_mode,
         service_tier,
         service_tier_level,
         stop_when,
@@ -355,6 +366,7 @@ fn identity_digest_v1(
         variant: variant
             .as_ref()
             .map(|variant| digest_json(serde_json::json!(variant))),
+        reasoning_mode: reasoning_mode.as_ref().map(|mode| mode.as_str().to_owned()),
         service_tier: service_tier.map(|tier| digest_json(serde_json::json!(tier))),
         service_tier_level: service_tier_level.clone(),
         stop_when: digest_json(serde_json::json!(stop_when)),
@@ -464,6 +476,10 @@ pub fn send_identity_difference_with_conversation_key(
             "context_limit",
         ),
         (stored.variant != requested.variant, "variant"),
+        (
+            stored.reasoning_mode != requested.reasoning_mode,
+            "reasoning_mode",
+        ),
         (
             stored.service_tier != requested.service_tier,
             "service_tier",
@@ -809,6 +825,7 @@ mod tests {
             context_limit: None,
             work_class: None,
             variant: None,
+            reasoning_mode: None,
             service_tier: None,
             stop_when: Vec::new(),
             context_management: None,
@@ -863,6 +880,39 @@ mod tests {
             submission_identity_digest(&unclassified),
             submission_identity_digest(&classified)
         );
+    }
+
+    /// The reasoning mode is part of a send's identity, so a retry naming another mode is
+    /// refused naming it; a send without one keeps the digest it had before the member existed
+    /// (pinned by `legacy_send_identity_bytes_are_pinned`).
+    #[test]
+    fn a_reasoning_mode_is_part_of_send_identity() {
+        let plain = request("same");
+        let mut persistent = plain.clone();
+        persistent.reasoning_mode = Some(broca_protocol::reasoning_mode::ReasoningMode::Persistent);
+        assert_eq!(
+            submission_difference(&plain, &persistent),
+            Some("reasoning_mode")
+        );
+        let stored = submission_identity_digest(&persistent);
+        assert!(
+            stored.contains(r#""reasoning_mode":"persistent""#),
+            "{stored}"
+        );
+        assert_eq!(
+            send_identity_difference_with_conversation_key(&stored, &plain, Delivery::Queue, None),
+            Some("reasoning_mode")
+        );
+        assert_eq!(
+            send_identity_difference_with_conversation_key(
+                &stored,
+                &persistent,
+                Delivery::Queue,
+                None
+            ),
+            None
+        );
+        assert!(!submission_identity_digest(&plain).contains("reasoning_mode"));
     }
 }
 

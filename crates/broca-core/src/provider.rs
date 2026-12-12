@@ -104,6 +104,19 @@ pub struct StepRuntime {
     pub attempt_hook: Option<Arc<dyn crate::run::AttemptHook>>,
 }
 
+/// Why ChatGPT's models endpoint couldn't be read ([`Provider::read_chatgpt_models`]): it was
+/// unreachable or answered with an error. A caller may retry later.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelsReadFailure {
+    /// What went wrong, naming the endpoint and never the credential.
+    pub message: String,
+    /// How long the endpoint asked callers to wait (`Retry-After` on a 429), when it said.
+    pub retry_after_secs: Option<u64>,
+    /// The sign-in is missing or the endpoint rejected it (401 or 403): no earlier answer
+    /// stands in, and the run waits for a usable sign-in.
+    pub auth_rejected: bool,
+}
+
 #[async_trait]
 pub trait Provider: Send + Sync {
     /// Whether template text can be delivered at system authority at this boundary.
@@ -452,6 +465,17 @@ pub trait Provider: Send + Sync {
         ))
     }
 
+    /// What ChatGPT's models endpoint answers this provider's sign-in, read with the run's own
+    /// credential and address (persistent reasoning freezes the texts it serves); `credential`
+    /// is the sign-in's resolved credential id, which answers are cached under. `None` for a
+    /// provider that isn't a ChatGPT sign-in; the default reads nothing.
+    async fn read_chatgpt_models(
+        &self,
+        _credential: &str,
+    ) -> Option<Result<serde_json::Value, ModelsReadFailure>> {
+        None
+    }
+
     /// A billing-aware warm must reserve every physical send. Providers without that seam
     /// refuse before sending; legacy callers continue through `warm` without a hook.
     async fn warm_with_hook(
@@ -736,6 +760,13 @@ impl Provider for Box<dyn Provider> {
 
     async fn warm(&self, base: &[u8]) -> Result<crate::WarmSent, crate::WarmFailure> {
         (**self).warm(base).await
+    }
+
+    async fn read_chatgpt_models(
+        &self,
+        credential: &str,
+    ) -> Option<Result<serde_json::Value, ModelsReadFailure>> {
+        (**self).read_chatgpt_models(credential).await
     }
 
     async fn warm_with_hook(

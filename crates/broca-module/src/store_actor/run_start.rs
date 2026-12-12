@@ -276,6 +276,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             ),
             manifest,
             tools_were_omitted: prepared.tools_were_omitted,
+            send_disabled_tools: prepared.send_disabled_tools,
             input_hooks: prepared.hooks,
             pre_model_error: prepared.pre_model_error,
             applies_refresh: prepared.applies_refresh,

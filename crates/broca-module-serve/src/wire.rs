@@ -140,6 +140,7 @@ impl SendParamsExt for SendParams {
             work_class,
             context_management,
             service_tier,
+            reasoning_mode,
             one_shot,
             delivery,
             urgent_yield,
@@ -251,6 +252,7 @@ impl SendParamsExt for SendParams {
             // model identity resume compares, and a variant is a per-send request option.
             model: ModelHandle::new(model.provider, model.model),
             variant: model.variant,
+            reasoning_mode,
             service_tier,
             input,
             tools,
@@ -426,6 +428,7 @@ mod tests {
             retention_policy: None,
             conversation_key: None,
             service_tier: None,
+            reasoning_mode: None,
             prompt: prompt.to_string(),
             prompt_blocks: None,
             system,

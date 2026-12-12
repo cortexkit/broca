@@ -34,7 +34,7 @@ use broca_protocol::wire_node::Node;
 /// The ChatGPT codex backend base. A `base_url` override replaces only the base (e.g. a mock
 /// in tests); the `/responses` path is appended. base_url lives in the endpoint, not the
 /// rendered body, so overriding it never changes a golden.
-const DEFAULT_BASE: &str = "https://chatgpt.com/backend-api/codex";
+pub(crate) const DEFAULT_BASE: &str = "https://chatgpt.com/backend-api/codex";
 
 pub struct OpenAiResponsesChatgpt;
 

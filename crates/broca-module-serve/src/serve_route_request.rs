@@ -246,6 +246,21 @@ where
                 )
                 .await;
             }
+            // A reasoning mode replaces the effort, so a send that also names one is refused
+            // before anything is written. Admission refuses a send asking for no tools, once it
+            // knows the model takes the mode.
+            if let Err(message) = broca_protocol::reasoning_mode::check_send(&req.params) {
+                return send_invalid_params(
+                    writer,
+                    ver,
+                    channel,
+                    epoch,
+                    corr,
+                    Some(broca_protocol::reasoning_mode::FIELD.into()),
+                    &message,
+                )
+                .await;
+            }
             let mut send_params = req.params.clone();
             let service_tier_level = if broca_protocol::service_tier_enabled() {
                 match cortexkit_role_llm_runner::service_tier::parse_request(

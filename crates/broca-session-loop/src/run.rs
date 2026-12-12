@@ -3605,6 +3605,11 @@ async fn admit<W: Writer>(
     if crate::repetition::requires_cycle_guidance(&admission.render_config) {
         writer.require_cycle_guidance().await?;
     }
+    // A persistent run's start carries the mode in its render config, which only a build that
+    // reads `record-fields/v8` resumes as it ran.
+    if persistent::holds_mode(admission) {
+        writer.require_persistent_reasoning().await?;
+    }
     let first = writer.append(&records, true).await?;
     Ok(first + position)
 }
@@ -4141,6 +4146,16 @@ where
     let dispatching = plans
         .iter()
         .any(|plan| matches!(plan, CallPlan::Dispatch(_) | CallPlan::Sleep { .. }));
+    // A runner-owned clock answer with no sleep before it in the message runs with the batch's
+    // start; one after a sleep waits for it (`persistent::sleeps`).
+    let mut slept = false;
+    let clock_now: Vec<bool> = plans
+        .iter()
+        .map(|plan| {
+            slept |= matches!(plan, CallPlan::Sleep { .. });
+            !slept && matches!(plan, CallPlan::Clock { .. })
+        })
+        .collect();
     // A batch that sends nothing closes in this barrier, and delivers queued sends with its
     // results there; one that sends reads them again when its answers are in.
     let ordered = if dispatching {
@@ -4173,8 +4188,19 @@ where
                         shown_tags: shown_tags.to_vec(),
                     }));
                 }
-                for ((call, plan), intent) in calls.iter().zip(&plans).zip(&prepared) {
+                for (((call, plan), intent), clock_now) in
+                    calls.iter().zip(&plans).zip(&prepared).zip(&clock_now)
+                {
                     match (plan, intent) {
+                        (CallPlan::Clock { result }, _) if *clock_now => terminal_with_reason(
+                            &mut records,
+                            run_id,
+                            &batch_id,
+                            result.clone(),
+                            CallOutcome::Completed,
+                            None,
+                            Some(now),
+                        ),
                         (
                             CallPlan::Dispatch(hooks),
                             Some((digest, args, module_id, schema_pin)),
@@ -4383,7 +4409,8 @@ where
         spend,
     )
     .await?;
-    persistent::sleeps(writer, seams, (run_id, &batch_id), calls, &plans).await?;
+    // A sleep the runner's shutdown cut short is left open, for the resumed run to finish.
+    let sleep_left = persistent::sleeps(writer, seams, (run_id, &batch_id), calls, &plans).await?;
     // Calls a provider still holds. A synthesized terminal for a repeat of one of their ids
     // waits until the held call's own result is stored: an outcome names only its id, and
     // reading the session back gives it to the first copy still open, which would be the held
@@ -4419,24 +4446,26 @@ where
                 reason.clone(),
                 Some((seams.now_ms)()),
             ),
-            CallPlan::NoDispatch(..) | CallPlan::HookTerminal { .. } | CallPlan::Sleep { .. } => {}
+            CallPlan::NoDispatch(..)
+            | CallPlan::HookTerminal { .. }
+            | CallPlan::Sleep { .. }
+            | CallPlan::Clock { .. } => {}
         }
     }
-    if !still_held.is_empty() {
+    if !still_held.is_empty() || sleep_left {
         // The answers that came in are durable before the run pauses; the batch stays open.
         if !records.is_empty() {
             writer.append(&records, true).await?;
         }
-        let finished = pause(
-            writer,
-            seams,
-            run_id,
-            PauseReason::ToolHeld,
-            None,
-            None,
-            Some(&ctx),
-        )
-        .await?;
+        let (reason, held_ctx) = if still_held.is_empty() {
+            // Only the sleep is left: the plane's calls are done, and the run pauses for the
+            // restart, whose resume sleeps what is left.
+            let _ = seams.tools.batch_finished(&ctx).await;
+            (PauseReason::Restart, None)
+        } else {
+            (PauseReason::ToolHeld, Some(&ctx))
+        };
+        let finished = pause(writer, seams, run_id, reason, None, None, held_ctx).await?;
         return Ok(BatchOutcome::Held(finished));
     }
     // A batch that closed held calls isn't finished on the plane: the provider still holds them
