@@ -1310,42 +1310,54 @@ impl LocalBackend {
     /// Create a directory and persist its name and its ancestors before using it. A directory
     /// inherited from another writer may be visible even though its parent was never synced.
     fn create_dir_durably(&self, dir: &Path) -> io::Result<()> {
-        debug_assert!(dir.starts_with(&self.root));
+        self.create_dirs_durably(&[dir])
+    }
+
+    /// Create every directory before syncing their parents, so siblings share a barrier.
+    fn create_dirs_durably(&self, dirs: &[&Path]) -> io::Result<()> {
         let mut durable = self.durable_dirs.lock().unwrap();
-        if durable.contains(dir) {
-            return Ok(());
-        }
-        let existing = dir
-            .ancestors()
-            .find(|path| path.as_os_str().is_empty() || path.exists());
-        // Include the store root's own entry, and any directories created above the store root.
-        let mut stop = match (self.root.parent(), existing) {
-            (Some(parent), Some(existing)) if parent.starts_with(existing) => Some(existing),
-            (parent, _) => parent,
-        };
-        if existing != Some(dir) {
-            broca_owner_only::create_dir_all(dir)?;
-            #[cfg(test)]
-            crate::session::after_creation_path_io("mkdir", dir);
-            // A new child under a known ancestor needs the barrier for its own name, but the
-            // known ancestor's name has already been made durable.
-            if let Some(known) = dir.ancestors().skip(1).find(|path| durable.contains(*path)) {
-                stop = Some(known);
+        let mut parents = Vec::new();
+        let mut entries = Vec::new();
+        for &dir in dirs {
+            debug_assert!(dir.starts_with(&self.root));
+            if durable.contains(dir) {
+                continue;
             }
+            let existing = dir
+                .ancestors()
+                .find(|path| path.as_os_str().is_empty() || path.exists());
+            // Include the store root's name and any ancestors created above it.
+            let mut stop = match (self.root.parent(), existing) {
+                (Some(parent), Some(existing)) if parent.starts_with(existing) => Some(existing),
+                (parent, _) => parent,
+            };
+            if existing != Some(dir) {
+                broca_owner_only::create_dir_all(dir)?;
+                #[cfg(test)]
+                crate::session::after_creation_path_io("mkdir", dir);
+                // The known ancestor's own name is durable, but not the new child inside it.
+                if let Some(known) = dir.ancestors().skip(1).find(|path| durable.contains(*path)) {
+                    stop = Some(known);
+                }
+            }
+            for parent in dir.ancestors().skip(1) {
+                if !parents.contains(&parent) {
+                    parents.push(parent);
+                }
+                if Some(parent) == stop {
+                    break;
+                }
+            }
+            // A directory sync covers its children's names, not its own name.
+            entries.extend(
+                dir.ancestors()
+                    .take_while(|path| Some(*path) != stop && path.starts_with(&self.root)),
+            );
         }
-        for parent in dir.ancestors().skip(1) {
+        for parent in parents {
             sync_dir(parent)?;
-            if Some(parent) == stop {
-                break;
-            }
         }
-        // Syncing a folder persists its children, not its own name. Only remember entries
-        // below the last folder synced, and only after all of their barriers succeeded.
-        durable.extend(
-            dir.ancestors()
-                .take_while(|path| Some(*path) != stop && path.starts_with(&self.root))
-                .map(Path::to_owned),
-        );
+        durable.extend(entries.into_iter().map(Path::to_owned));
         Ok(())
     }
 
@@ -1528,8 +1540,15 @@ impl SessionBackend for LocalBackend {
         }
         let dir = self.head_dir(s);
         let versions = dir.join(VERSIONS_DIR);
+        let residence = crate::head::stored_residence(head);
         probe.time("head_mkdir_owner_only", || {
-            self.create_dir_durably(&versions)
+            if expected.is_none() && matches!(residence, Ok(crate::head::Residence::Creating(_))) {
+                // Make the two top-level names durable together, but leave the session's
+                // draft log to be created only after its Creating head is durable.
+                self.create_dirs_durably(&[&versions, &self.root.join("logs")])
+            } else {
+                self.create_dir_durably(&versions)
+            }
         })?;
         // The version's own file first, so `head` never names a version that isn't kept.
         write_head_file(
@@ -1549,7 +1568,7 @@ impl SessionBackend for LocalBackend {
         // A move pins a pre-freeze head version. Even an old version must survive every
         // residence update until the move has aborted or the retained source is collected.
         if !matches!(
-            crate::head::stored_residence(head),
+            residence,
             Ok(crate::head::Residence::Moving(_)
                 | crate::head::Residence::Moved(_)
                 | crate::head::Residence::Archived(_))

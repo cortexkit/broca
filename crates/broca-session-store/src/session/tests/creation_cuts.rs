@@ -29,6 +29,7 @@ struct Cut {
 thread_local! {
     static CUT: RefCell<Option<Cut>> = const { RefCell::new(None) };
     static FILE_SYNC_KIND: Cell<Option<&'static str>> = const { Cell::new(None) };
+    static SYNC_COUNTS: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
 }
 
 /// Stop the child at the selected boundary without handling another store operation.
@@ -52,6 +53,10 @@ pub(crate) fn after_creation_io(kind: &'static str) {
 }
 
 pub(crate) fn after_creation_path_io(kind: &'static str, path: &Path) {
+    if kind == "directory sync" {
+        let (files, dirs) = SYNC_COUNTS.get();
+        SYNC_COUNTS.set((files, dirs + 1));
+    }
     after_boundary(|root| {
         let relative = path.strip_prefix(root).unwrap_or(path);
         let path = relative
@@ -71,6 +76,8 @@ pub(crate) fn with_creation_sync_kind<T>(kind: &'static str, action: impl FnOnce
 }
 
 pub(crate) fn after_creation_file_sync() {
+    let (files, dirs) = SYNC_COUNTS.get();
+    SYNC_COUNTS.set((files + 1, dirs));
     after_boundary(|_| format!("file sync: {}", FILE_SYNC_KIND.get().unwrap_or("unknown")));
 }
 
@@ -150,8 +157,8 @@ fn cut_child(root: &Path, boundary: usize, torn: bool) -> String {
 enum AtCut {
     Missing,
     Creating,
-    LocalBeforeWriterOpened,
-    LocalWithWriterOpened,
+    CreatingWithWriterOpened,
+    Local,
 }
 
 /// Read the surviving head before reopening, then check the log survives and the reopened
@@ -161,21 +168,49 @@ async fn assert_reopens(backend: &impl SessionBackend, at: AtCut) {
 
     let deployment = deployment(Cipher::XChaCha20Poly1305);
     let stored = backend.read_head(&addr()).await.unwrap();
+    let mut draft_generation = None;
     let (prior_head, prior_log) = match (at, stored) {
         (Missing, None) => (None, None),
-        (Creating, Some((bytes, 1))) => {
-            let (head, _) = head::open(&bytes, &deployment).unwrap();
+        (Creating | CreatingWithWriterOpened, Some((bytes, 1))) => {
+            let (head, key) = head::open(&bytes, &deployment).unwrap();
             let Residence::Creating(log) = head.residence else {
                 panic!("the draft log must have a Creating marker");
             };
+            assert!(matches!(
+                Session::view(backend, addr(), &triple(), &deployment).await,
+                Err(crate::session::SessionError::Missing)
+            ));
+            if at == CreatingWithWriterOpened {
+                let end = backend.log_end(&addr(), &log).await.unwrap();
+                let bytes = backend.read_log(&addr(), &log, 0..end).await.unwrap();
+                let draft = crate::log::read(
+                    &bytes,
+                    &key.frame_key(),
+                    &crate::session::log_bind(&head.session_id, &log),
+                    0,
+                    |_| Ok(crate::log::ChainBase::default()),
+                )
+                .unwrap();
+                let [(1, Record::WriterOpened(opened))] = draft.records.as_slice() else {
+                    panic!("the draft must contain only the first writer announcement");
+                };
+                draft_generation = Some(opened.generation);
+            }
             (Some(head), Some(log))
         }
-        (LocalBeforeWriterOpened | LocalWithWriterOpened, Some((bytes, 2))) => {
+        (Local, Some((bytes, 2))) => {
             let (head, _) = head::open(&bytes, &deployment).unwrap();
             assert!(matches!(head.residence, Residence::Local(())));
             let open = head.open_log.as_ref().unwrap();
-            assert!(open.synced_len > 0);
             let log = open.change;
+            assert_eq!(
+                open.synced_len,
+                backend.log_end(&addr(), &log).await.unwrap()
+            );
+            let view = Session::view(backend, addr(), &triple(), &deployment)
+                .await
+                .unwrap();
+            assert_eq!(opened_generations(&view).await, [(1, head.generation)]);
             (Some(head), Some(log))
         }
         (_, stored) => panic!("at {at:?}, found head version {:?}", stored.map(|(_, v)| v)),
@@ -187,6 +222,11 @@ async fn assert_reopens(backend: &impl SessionBackend, at: AtCut) {
     }
     .unwrap();
     let generation = session.head().generation;
+    assert_ne!(
+        Some(generation),
+        draft_generation,
+        "a retry opens a new writer"
+    );
     if let Some(log) = prior_log {
         assert_eq!(session.open_log().0, log, "reopen must use the named log");
     }
@@ -194,16 +234,24 @@ async fn assert_reopens(backend: &impl SessionBackend, at: AtCut) {
         assert_ne!(generation, head.generation, "a generation cannot be reused");
     }
     let mut expected = Vec::new();
-    if at == LocalWithWriterOpened {
+    if at == Local {
         expected.push((1, prior_head.unwrap().generation));
     }
     expected.push((expected.len() as u64 + 1, generation));
+    assert_eq!(opened_generations(&session).await, expected);
+}
+
+async fn opened_generations(
+    session: &Session<impl SessionBackend>,
+) -> Vec<(u64, crate::codec::Id128)> {
     let records = session.open_log_records().await.unwrap();
-    let opened = records.into_iter().map(|(seq, record)| match record {
-        Record::WriterOpened(opened) => (seq, opened.generation),
-        other => panic!("unexpected record in initial log: {other:?}"),
-    });
-    assert_eq!(opened.collect::<Vec<_>>(), expected);
+    records
+        .into_iter()
+        .map(|(seq, record)| match record {
+            Record::WriterOpened(opened) => (seq, opened.generation),
+            other => panic!("unexpected record in initial log: {other:?}"),
+        })
+        .collect()
 }
 
 fn io(kind: &str, path: &str, state: AtCut) -> (String, AtCut) {
@@ -248,26 +296,25 @@ fn creation_boundaries() -> Vec<(String, AtCut)> {
     // Pin the I/O order as well as reopening every prefix. Killing a process cannot tell whether
     // the still-running kernel had flushed a write. An omitted or moved barrier must fail even
     // when the write survives in that kernel's cache.
-    [io("mkdir", &format!("{head}/v"), Missing)]
-        .into_iter()
-        .chain(head_ancestors.map(|dir| directory_io(dir, Missing)))
-        .chain(head_io(&head, 1, Missing, Creating))
-        .chain([
-            io("mkdir", &log_dir, Creating),
-            directory_io("store/logs", Creating),
-            directory_io("store", Creating),
-            io("draft log open", &log_dir, Creating),
-            directory_io(&log_dir, Creating),
-            ("checkpoint write".into(), Creating),
-            io("file sync", "checkpoint_sync", Creating),
-        ])
-        .chain(head_io(&head, 2, Creating, LocalBeforeWriterOpened))
-        .chain([
-            ("log append write".into(), LocalWithWriterOpened),
-            io("file sync", "log_append_sync", LocalWithWriterOpened),
-            ("creation returned".into(), LocalWithWriterOpened),
-        ])
-        .collect()
+    [
+        io("mkdir", &format!("{head}/v"), Missing),
+        io("mkdir", "store/logs", Missing),
+    ]
+    .into_iter()
+    .chain(head_ancestors.map(|dir| directory_io(dir, Missing)))
+    .chain(head_io(&head, 1, Missing, Creating))
+    .chain([
+        io("mkdir", &log_dir, Creating),
+        directory_io("store/logs", Creating),
+        io("draft log open", &log_dir, Creating),
+        directory_io(&log_dir, Creating),
+        ("checkpoint write".into(), Creating),
+        ("log append write".into(), CreatingWithWriterOpened),
+        io("file sync", "log_append_sync", CreatingWithWriterOpened),
+    ])
+    .chain(head_io(&head, 2, CreatingWithWriterOpened, Local))
+    .chain([("creation returned".into(), Local)])
+    .collect()
 }
 
 fn scratch_root(label: &str) -> PathBuf {
@@ -277,34 +324,56 @@ fn scratch_root(label: &str) -> PathBuf {
     ))
 }
 
+#[cfg(any(unix, windows))]
+#[test]
+fn first_open_syncs_five_files_and_ten_directories() {
+    let root = scratch_root("sync-count");
+    fs::create_dir_all(&root).unwrap();
+    SYNC_COUNTS.set((0, 0));
+    block_on(Session::create(
+        LocalBackend::new(root.join("store")),
+        addr(),
+        triple(),
+        &deployment(Cipher::XChaCha20Poly1305),
+        false,
+    ))
+    .unwrap();
+    let counts = SYNC_COUNTS.get();
+    fs::remove_dir_all(root).unwrap();
+    assert_eq!(counts, (5, 10), "file and directory sync calls");
+}
+
 #[test]
 fn every_creation_write_and_barrier_survives_a_process_cut() {
     let root = scratch_root("cuts");
     for (index, (step, state)) in creation_boundaries().into_iter().enumerate() {
         let boundary = index + 1;
         let case = root.join(boundary.to_string());
+        let log_dir = case.join("store/logs").join(addr().0);
         assert_eq!(
             cut_child(&case, boundary, false),
             step,
             "boundary {boundary}"
         );
         if state == AtCut::Missing {
-            assert!(
-                !case.join("store/logs").exists(),
-                "a draft must have a head"
-            );
+            assert!(!log_dir.exists(), "a draft must have a head");
         }
         block_on(assert_reopens(
             &LocalBackend::new(case.join("store")),
             state,
         ));
+        assert_eq!(
+            fs::read_dir(log_dir).unwrap().count(),
+            1,
+            "boundary {boundary}"
+        );
         fs::remove_dir_all(case).unwrap();
     }
     fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
-fn reopening_cuts_a_torn_first_writer_opened_frame_after_local_head() {
+fn reopening_recreates_a_draft_with_a_torn_first_writer_opened_frame() {
     let root = scratch_root("torn-writer-opened");
     let boundary = creation_boundaries()
         .iter()
@@ -317,16 +386,19 @@ fn reopening_cuts_a_torn_first_writer_opened_frame_after_local_head() {
         let backend = LocalBackend::new(root.join("store"));
         let deployment = deployment(Cipher::XChaCha20Poly1305);
         let (bytes, version) = backend.read_head(&addr()).await.unwrap().unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, 1);
         let (head, _) = head::open(&bytes, &deployment).unwrap();
-        assert!(matches!(head.residence, Residence::Local(())));
-        let open = head.open_log.unwrap();
+        let Residence::Creating(log) = head.residence else {
+            panic!("a torn writer announcement must be private to the draft");
+        };
+        let length = backend.read_log(&addr(), &log, 0..4).await.unwrap();
+        let checkpoint_len = 4 + u64::from(u32::from_le_bytes(length.try_into().unwrap()));
         assert_eq!(
-            backend.log_end(&addr(), &open.change).await.unwrap(),
-            open.synced_len + TORN_PREFIX as u64,
-            "only the first writer frame's prefix may follow the synced checkpoint"
+            backend.log_end(&addr(), &log).await.unwrap(),
+            checkpoint_len + TORN_PREFIX as u64,
+            "only the first writer frame's prefix may follow the draft checkpoint"
         );
-        assert_reopens(&backend, AtCut::LocalBeforeWriterOpened).await;
+        assert_reopens(&backend, AtCut::Creating).await;
     });
     fs::remove_dir_all(root).unwrap();
 }
@@ -337,14 +409,15 @@ fn creation_uses_two_head_commits_and_preserves_syncs_after_power_loss() {
 
     block_on(async {
         let deployment = deployment(Cipher::XChaCha20Poly1305);
-        // After each committed backend operation: Creating, draft, checkpoint, Local, WriterOpened.
+        // After each operation: Creating, empty draft, unsynced checkpoint, synced draft,
+        // Local. Losing power before Local must not publish the writer even if its log survived.
         let cuts = [
             Missing,
             Creating,
             Creating,
             Creating,
-            LocalBeforeWriterOpened,
-            LocalWithWriterOpened,
+            CreatingWithWriterOpened,
+            Local,
         ];
         for (cut, state) in cuts.into_iter().enumerate() {
             let backend = MemoryBackend::default();

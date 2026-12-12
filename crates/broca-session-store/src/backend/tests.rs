@@ -425,7 +425,12 @@ mod namespace_barriers {
         use crate::keys::DeploymentKey;
         use crate::session::Session;
 
-        for interrupted_at in ["logs/0123456789abcdef", "heads/0123456789abcdef", ""] {
+        for interrupted_at in [
+            "logs/0123456789abcdef",
+            "heads/0123456789abcdef",
+            "logs",
+            "",
+        ] {
             let fixture = root();
             let store = fixture.join("store");
             // These names are visible after the first process died in mkdir, but they have not

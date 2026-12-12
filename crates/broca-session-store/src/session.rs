@@ -1,10 +1,9 @@
 //! A session's writer: creating a session, loading it, and appending to its open log.
 //!
 //! **Creating** writes the head first, naming the log it is about to create, then creates that
-//! log with its checkpoint, syncs it, and commits the first writer's generation in the head that
-//! makes the session local. A crash before that commit leaves a head in `Creating`, and the next
-//! load finishes exactly that log, so no log ever exists that no head names. The writer then syncs
-//! `WriterOpened` before it can mint any identities, as an established writer does on reopen.
+//! log and syncs its checkpoint and `WriterOpened` together before committing the new generation
+//! in the head that makes the session local. While the head is `Creating`, the log is only a
+//! draft: a retry recreates the same log, and no writer can mint identities before the commit.
 //!
 //! **Loading** reads the head, then the whole open log, and decides how the log ends before
 //! writing anything. A clean log or a torn tail (an append that never finished) opens. A torn
@@ -605,7 +604,7 @@ impl<B: SessionBackend> Session<B> {
         .await
     }
 
-    /// Syncs the new log's checkpoint before publishing the local head and its writer generation.
+    /// Syncs the checkpoint and writer announcement before publishing the local head.
     /// A retry from `Creating` names the same draft log, but has never had a writer to resume.
     async fn finish_creation(
         backend: B,
@@ -640,24 +639,11 @@ impl<B: SessionBackend> Session<B> {
         };
         let encoded = encoder.checkpoint(&checkpoint.encode())?;
         backend
-            .append_log(&addr, &log, &encoded.bytes, 0, version, true)
+            .append_log(&addr, &log, &encoded.bytes, 0, version, false)
             .await?;
         encoder.written(&encoded);
-        encoder.synced();
-        // The head is already being committed to publish the checkpoint. Fence the new writer
-        // in that commit, before any record can use its generation, rather than rewriting the head.
         head.generation = random_id();
-        head.next_seq = encoder.next_seq();
-        head.cold_since_ms = None;
-        head.residence = Residence::Local(());
-        head.open_log = Some(OpenLog {
-            change: log,
-            synced_len: encoder.offset(),
-        });
-        let version = backend
-            .write_head(&addr, &head::seal(&head, key), Some(version), version + 1)
-            .await?;
-        let head_next_seq = head.next_seq;
+        let next_seq = encoder.next_seq();
         let opened = Record::WriterOpened(WriterOpened {
             generation: head.generation,
         });
@@ -678,7 +664,7 @@ impl<B: SessionBackend> Session<B> {
             enrollment: Default::default(),
             sealed_entries: Default::default(),
             observer: None,
-            kept: kept::KeptRecords::from_next(head_next_seq, true),
+            kept: kept::KeptRecords::from_next(next_seq, true),
             request_history: Default::default(),
             media: Default::default(),
             memory_only: Default::default(),
@@ -687,7 +673,25 @@ impl<B: SessionBackend> Session<B> {
             interner: Default::default(),
             reply_fallbacks: Default::default(),
         };
+        // The draft has no readers or writer yet. One barrier covers both writes before a
+        // Local head can name them, and a retry from Creating discards even a complete draft.
         session.append(&[opened], true).await?;
+        session.head.next_seq = session.encoder.next_seq();
+        session.head.cold_since_ms = None;
+        session.head.residence = Residence::Local(());
+        session.head.open_log = Some(OpenLog {
+            change: log,
+            synced_len: session.encoder.synced_through(),
+        });
+        session.version = session
+            .backend
+            .write_head(
+                &session.addr,
+                &head::seal(&session.head, key),
+                Some(version),
+                version + 1,
+            )
+            .await?;
         Ok(session)
     }
 

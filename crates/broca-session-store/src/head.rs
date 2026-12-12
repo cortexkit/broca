@@ -253,8 +253,8 @@ pub fn stored_pending(bytes: &[u8]) -> Result<Vec<PendingDeletion>, HeadError> {
     Ok(Head::decode(body).map_err(HeadError::Decode)?.pending)
 }
 
-/// The unverified residence, used only to conservatively retain old version files. Serving a
-/// session always authenticates the whole head with [`open`].
+/// The unverified residence, used to prepare directories and retain old head versions. Serving
+/// a session always authenticates the whole head with [`open`].
 pub(crate) fn stored_residence(bytes: &[u8]) -> Result<Residence, HeadError> {
     let body = bytes.get(TAG_LEN..).ok_or(HeadError::Malformed)?;
     Ok(Head::decode(body).map_err(HeadError::Decode)?.residence)
