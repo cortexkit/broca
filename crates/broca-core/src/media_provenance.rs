@@ -90,6 +90,7 @@ fn supplied_media_in_block(block: &ContentBlock) -> Option<Option<usize>> {
         | ContentBlock::Reasoning { .. }
         | ContentBlock::RedactedReasoning { .. }
         | ContentBlock::ProviderFallback { .. }
+        | ContentBlock::ProviderItem { .. }
         | ContentBlock::ToolCall(_) => None,
     }
 }

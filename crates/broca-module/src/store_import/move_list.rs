@@ -494,6 +494,7 @@ fn destination(
             ContentBlock::Media(_) => ("file", None, false),
             ContentBlock::ToolResult(_) => ("tool_result", None, false),
             ContentBlock::ProviderFallback { .. } => ("provider_fallback", None, false),
+            ContentBlock::ProviderItem { .. } => ("provider_item", None, false),
         };
         parts.push(DestinationPart {
             part: served.map_or_else(|| index.to_string(), |part| part.id.clone()),

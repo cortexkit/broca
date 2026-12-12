@@ -75,6 +75,7 @@ pub const FUSIFORM_FACT_PREFIXES: &[&str] = &[
     "capability.mid_conversation_system",
     "capability.effort_change_cache",
     PRESERVED_REASONING_FACT,
+    PERSISTENT_REASONING_FACT,
     "capability.reasoning",
     "capability.reasoning_options",
     "capability.server_side_fallback",
@@ -111,6 +112,10 @@ pub(crate) const MID_CONVERSATION_SYSTEM_FACT: &str = "capability.mid_conversati
 /// provider's cached prefix, when sent in the provider's cache-keeping form (llm-runner §9.3.6).
 pub(crate) const EFFORT_CHANGE_CACHE_FACT: &str = "capability.effort_change_cache";
 const PRESERVED_REASONING_FACT: &str = "capability.preserved_reasoning";
+/// Whether the served model takes OpenAI's persistent reasoning (a time budget in place of an
+/// effort). Absent, null or not a boolean is unknown. Carried on the resolved model only: no
+/// admission path reads it yet.
+pub(crate) const PERSISTENT_REASONING_FACT: &str = "capability.persistent_reasoning";
 const MODEL_CANONICAL_ID_FACT: &str = "model.canonical_id";
 
 /// The successful `catalog.get` response persisted as the last-known-good document.
@@ -252,6 +257,8 @@ struct ServingModel {
     effort_change_cache: Option<bool>,
     /// An absent or unreadable vendor fact is unknown, not false.
     preserved_reasoning: Option<bool>,
+    /// `capability.persistent_reasoning`; absent or unreadable is unknown.
+    persistent_reasoning: Option<bool>,
     canonical_id: Option<String>,
     /// Upstream mode names (`fast`, `priority`, ...) for which fusiform serves BOTH a priced
     /// input and a priced output rate, sorted. A mode missing either side is unpriced and is
@@ -293,6 +300,7 @@ impl Default for ServingModel {
             mid_conversation_system: None,
             effort_change_cache: None,
             preserved_reasoning: None,
+            persistent_reasoning: None,
             canonical_id: None,
             priced_modes: Vec::new(),
             mode_wire_ids: BTreeMap::new(),
@@ -341,6 +349,7 @@ impl ServingModel {
             mid_conversation_system: model.mid_conversation_system,
             effort_change_cache: model.effort_change_cache,
             preserved_reasoning: None,
+            persistent_reasoning: model.persistent_reasoning,
             canonical_id: None,
             // The legacy snapshot path carries no fusiform mode rates, so it offers no tier
             // that needs one.
@@ -386,6 +395,7 @@ impl ServingModel {
             server_side_fallback: self.server_side_fallback,
             mid_conversation_system: self.mid_conversation_system,
             effort_change_cache: self.effort_change_cache,
+            persistent_reasoning: self.persistent_reasoning,
             release_date: None,
             status: None,
             overlay: Overlay::default(),
@@ -768,6 +778,16 @@ impl CatalogSnapshot {
             .catalog
             .provider_and_model(provider_id, model_id)
             .is_some_and(|(_, model)| model.effort_change_cache == Some(true))
+    }
+
+    /// The catalog's `capability.persistent_reasoning` for this model: `Some(true)` when the
+    /// served model takes a persistent-reasoning time budget, `None` when the catalog does not
+    /// say or does not list the model. Nothing admits a persistent run on it yet.
+    pub fn persistent_reasoning(&self, provider_id: &str, model_id: &str) -> Option<bool> {
+        self.0
+            .catalog
+            .provider_and_model(provider_id, model_id)
+            .and_then(|(_, model)| model.persistent_reasoning)
     }
 
     /// The catalog's `capability.preserved_reasoning` for this route: the served model's own
@@ -1631,6 +1651,9 @@ fn serving_model_from_facts(
             .and_then(Value::as_bool),
         effort_change_cache: facts.get(EFFORT_CHANGE_CACHE_FACT).and_then(Value::as_bool),
         preserved_reasoning: facts.get(PRESERVED_REASONING_FACT).and_then(Value::as_bool),
+        persistent_reasoning: facts
+            .get(PERSISTENT_REASONING_FACT)
+            .and_then(Value::as_bool),
         canonical_id: facts
             .get(MODEL_CANONICAL_ID_FACT)
             .and_then(Value::as_str)

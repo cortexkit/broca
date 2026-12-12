@@ -1405,6 +1405,47 @@ fn mid_conversation_system_fact_is_optional_and_frozen_without_name_inference() 
     );
 }
 
+/// `capability.persistent_reasoning` is fetched and carried on the resolved model as the catalog
+/// states it: a boolean, or unknown when absent or not a boolean.
+#[test]
+fn the_persistent_reasoning_fact_is_carried_as_stated() {
+    assert!(FUSIFORM_FACT_PREFIXES.contains(&PERSISTENT_REASONING_FACT));
+    assert_eq!(PERSISTENT_REASONING_FACT, "capability.persistent_reasoning");
+    for (value, expected) in [
+        (None, None),
+        (Some(Value::Bool(false)), Some(false)),
+        (Some(Value::Bool(true)), Some(true)),
+        (Some(Value::String("true".into())), None),
+    ] {
+        let mut page = response(100);
+        if let Some(value) = value {
+            page.models
+                .get_mut("anthropic/claude-sonnet-4-5")
+                .unwrap()
+                .insert(PERSISTENT_REASONING_FACT.into(), value);
+        }
+        let cache = CatalogCache::empty();
+        cache.refresh(page).unwrap();
+        let snapshot = cache.snapshot().unwrap();
+        assert_eq!(
+            snapshot.persistent_reasoning("anthropic", "claude-sonnet-4-5"),
+            expected
+        );
+        assert_eq!(
+            snapshot
+                .model_for_serving("anthropic", "claude-sonnet-4-5")
+                .unwrap()
+                .1
+                .persistent_reasoning,
+            expected
+        );
+        assert_eq!(
+            snapshot.persistent_reasoning("anthropic", "not-a-model"),
+            None
+        );
+    }
+}
+
 /// The snapshot reports a model's effort fact as true only when the catalog says so, and false
 /// for an absent fact or a model it does not list.
 #[test]

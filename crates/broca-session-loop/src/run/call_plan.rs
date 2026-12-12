@@ -23,6 +23,60 @@ pub(super) enum CallPlan {
         result: ToolResult,
         reason: Option<String>,
     },
+    /// A runner-owned `clock.sleep` on a ChatGPT persistent run: never sent to a tool module.
+    /// Its intent records when it wakes before the wait starts; a resumed sleep (`resumed`)
+    /// already has that intent and waits only for what is left.
+    Sleep {
+        started_ms: u64,
+        wake_ms: u64,
+        resumed: bool,
+    },
+}
+
+/// The plan for a call to one of the clock tools a ChatGPT persistent run serves itself, at
+/// `now_ms`; `None` for any other call. `clock.curr_time` is answered at once; `clock.sleep`
+/// sleeps, or, when its input is out of range, is answered with Codex's error.
+pub(super) fn clock_plan(call: &ToolCall, known: &[Known], now_ms: u64) -> Option<CallPlan> {
+    use broca_provider::persistent_reasoning as persistent;
+    let answer = |text: String, is_error: bool| CallPlan::Synthetic {
+        result: ToolResult {
+            tool_call_id: call.tool_call_id.clone(),
+            output: if is_error {
+                ToolOutput::error(text)
+            } else {
+                ToolOutput::Text { text: text.into() }
+            },
+            is_error,
+        },
+        reason: None,
+    };
+    match call.tool_name.as_str() {
+        persistent::CURR_TIME_TOOL => {
+            Some(answer(persistent::current_time_sentence(now_ms), false))
+        }
+        persistent::SLEEP_TOOL => {
+            if let Some((started_ms, wake_ms)) = known
+                .iter()
+                .find(|known| known.id == call.tool_call_id)
+                .and_then(|known| known.sleep)
+            {
+                return Some(CallPlan::Sleep {
+                    started_ms,
+                    wake_ms,
+                    resumed: true,
+                });
+            }
+            Some(match persistent::sleep_duration_ms(&call.input.parse()) {
+                Some(duration_ms) => CallPlan::Sleep {
+                    started_ms: now_ms,
+                    wake_ms: now_ms.saturating_add(duration_ms),
+                    resumed: false,
+                },
+                None => answer(persistent::sleep_range_error(), true),
+            })
+        }
+        _ => None,
+    }
 }
 
 /// Decides each call's plan in the message's order, or `None` when a stop or the caller's
@@ -45,11 +99,21 @@ pub(super) async fn plan_calls(
     // Ids whose first planned copy already has its result, so every copy of them planned here is
     // a repeat.
     answered_first: &std::collections::HashSet<ToolCallId>,
+    // On a ChatGPT persistent run, the time its clock tools answer with.
+    clock_now_ms: Option<u64>,
 ) -> Result<Option<Vec<CallPlan>>, LoopError> {
     let mut seen = answered_first.clone();
     let mut plans = Vec::with_capacity(calls.len());
     for call in calls.iter_mut() {
         let first = seen.insert(call.tool_call_id.clone());
+        // The clock tools never reach a tool module, hooks or the approval policy.
+        if let Some(plan) = clock_now_ms
+            .filter(|_| first)
+            .and_then(|now_ms| clock_plan(call, known, now_ms))
+        {
+            plans.push(plan);
+            continue;
+        }
         let plan = match gate_call(call, first, known, refusal, manifest, removed) {
             Some(plan) => plan,
             None => match gate_hooked(call, manifest, approval, hooks, step_id).await? {

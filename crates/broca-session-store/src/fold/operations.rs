@@ -72,6 +72,12 @@ crate::message! {
         7 opt args: broca_protocol::json::Json,
         /// The intent selected a different provider through the plan's routing argument.
         8 req routed: bool,
+        /// For a runner-owned `clock.sleep` call: when its intent says it wakes, in milliseconds
+        /// since the Unix epoch. A resume sleeps only the time left instead of settling it as an
+        /// unknown outcome, so a reader that doesn't know it must refuse the state.
+        9 opt [must] wake_at_ms: u64,
+        /// When the sleep started: its intent's dispatch time.
+        10 opt [must] slept_from_ms: u64,
     }
 }
 
@@ -82,6 +88,9 @@ pub enum CallState {
     Terminated,
     /// It may have run: an intent and no outcome.
     Dispatched,
+    /// A runner-owned sleep that started and has no outcome: a pure wait with no side effect,
+    /// so a resume finishes it rather than settling it as unknown.
+    Sleeping,
     /// A provider holds it and will answer later.
     ProviderHeld,
     /// It waits behind a sequential held call and was never sent.
@@ -180,9 +189,17 @@ impl OpenBatch {
             });
         if behind_held {
             CallState::HeldSuccessor
+        } else if call.wake_at_ms.is_some() {
+            CallState::Sleeping
         } else {
             CallState::Dispatched
         }
+    }
+
+    /// When the sleeping call at `position` started and wakes, if it is a runner-owned sleep.
+    pub fn sleep(&self, position: usize) -> Option<(u64, u64)> {
+        let call = &self.calls[position];
+        Some((call.slept_from_ms?, call.wake_at_ms?))
     }
 
     /// Calls that may have run without a recorded result.
@@ -758,6 +775,11 @@ crate::message! {
 }
 
 impl Pending {
+    /// Whether an interrupting send queued it: it drains ahead of every plain send.
+    pub fn interrupts(&self) -> bool {
+        self.interrupt
+    }
+
     /// An expired ordered send can no longer be delivered, even before a drain ends it.
     pub fn expired_at(&self, now_ms: u64) -> bool {
         self.ordered && self.expires_at_ms.is_some_and(|expires| expires <= now_ms)
@@ -2317,6 +2339,8 @@ impl Operations {
                             args: None,
                             routed: false,
                             terminal: None,
+                            wake_at_ms: None,
+                            slept_from_ms: None,
                         })
                         .collect(),
                 });
@@ -2331,6 +2355,8 @@ impl Operations {
                         call.intent = true;
                         call.key = intent.call_key.clone();
                         call.args = intent.args.clone();
+                        call.wake_at_ms = intent.wake_at_ms;
+                        call.slept_from_ms = intent.wake_at_ms.and(intent.dispatched_at_ms);
                         if intent.tool_route.is_some() {
                             call.routed = true;
                             break;

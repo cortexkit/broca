@@ -2394,6 +2394,7 @@ mod open_calls_tests {
             hooks: None,
             key_derived: None,
             tool_route: None,
+            wake_at_ms: None,
         })
     }
 

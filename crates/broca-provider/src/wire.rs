@@ -435,6 +435,13 @@ pub struct FrozenRenderConfig {
     /// target's config never carries a plan of its own, so a fallback cannot chain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal_fallback_plan: Option<Box<RefusalFallbackPlan>>,
+    /// The persistent-reasoning mode the run was admitted with (see
+    /// `crate::persistent_reasoning`), rendered only at the family's persistent renderer
+    /// version. Absent on every other config, which then serializes and renders exactly as
+    /// before the member existed. A build that doesn't know the member drops it on decode and
+    /// refuses the resume as `frozen_render_config_drift`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persistent_reasoning: Option<crate::persistent_reasoning::PersistentReasoning>,
 }
 
 /// A `client`-mode episode's fallback targets (see
@@ -522,6 +529,8 @@ impl FrozenRenderConfig {
     /// [`FrozenRenderConfig::refusal_fallback_plan`].
     pub const REFUSAL_FALLBACK_MODE_MEMBER: &'static str = "refusal_fallback_mode";
     pub const REFUSAL_FALLBACK_PLAN_MEMBER: &'static str = "refusal_fallback_plan";
+    /// The serialized member that holds [`FrozenRenderConfig::persistent_reasoning`].
+    pub const PERSISTENT_REASONING_MEMBER: &'static str = "persistent_reasoning";
 
     /// Whether a run under this config leaves out the reasoning made before the latest change
     /// to what came before it (a tool set, route, system text or earlier message change).

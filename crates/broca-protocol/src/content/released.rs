@@ -49,6 +49,13 @@ impl ContentBlock {
                 data: released_text(data)?,
                 provider_format: *provider_format,
             },
+            Self::ProviderItem {
+                data,
+                provider_format,
+            } => Self::ProviderItem {
+                data: released_text(data)?,
+                provider_format: *provider_format,
+            },
             Self::ToolCall(call) => {
                 // `{}` is the shortest input there is; releasing it frees nothing.
                 if call.input.text().len() <= 2 {
@@ -76,7 +83,9 @@ impl ContentBlock {
             Self::Reasoning { text, signature } => {
                 text.is_released() || signature.as_ref().is_some_and(Text::is_released)
             }
-            Self::RedactedReasoning { data, .. } => data.is_released(),
+            Self::RedactedReasoning { data, .. } | Self::ProviderItem { data, .. } => {
+                data.is_released()
+            }
             Self::ToolCall(call) => call.input.is_released(),
             Self::ToolResult(result) => result.output.holds_released(),
         }

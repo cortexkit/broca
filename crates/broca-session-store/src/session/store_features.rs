@@ -2,8 +2,8 @@
 
 use super::*;
 use broca_records::floor::{
-    RECORD_FIELDS_FEATURE_V5, RECORD_FIELDS_FEATURE_V6, RECORD_FIELDS_FEATURE_V7,
-    TOOL_ROUTES_FEATURE,
+    PERSISTENT_REASONING_FEATURE, RECORD_FIELDS_FEATURE_V5, RECORD_FIELDS_FEATURE_V6,
+    RECORD_FIELDS_FEATURE_V7, TOOL_ROUTES_FEATURE,
 };
 
 pub(super) fn record_has_mid_run_apply(record: &Record) -> bool {
@@ -12,6 +12,26 @@ pub(super) fn record_has_mid_run_apply(record: &Record) -> bool {
 
 pub(super) fn record_has_spend_limit(record: &Record) -> bool {
     matches!(record, Record::Pause(pause) if pause.spend_limit.is_some())
+}
+
+/// Whether `record` holds a persistent-reasoning shape an older reader can't read: a note, a
+/// runner-owned sleep's intent, or a provider item in a message.
+pub(super) fn record_has_persistent_reasoning(record: &Record) -> bool {
+    let holds_item = |message: &broca_protocol::content::Message| {
+        message.content.iter().any(|block| {
+            matches!(
+                block,
+                broca_protocol::content::ContentBlock::ProviderItem { .. }
+            )
+        })
+    };
+    match record {
+        Record::PersistentNote(_) => true,
+        Record::ToolIntent(intent) => intent.wake_at_ms.is_some(),
+        Record::Assistant(assistant) => holds_item(&assistant.message),
+        Record::Input(input) => holds_item(&input.message),
+        _ => false,
+    }
 }
 
 pub(super) fn record_has_routes(record: &Record) -> bool {
@@ -125,11 +145,79 @@ impl<B: SessionBackend> Session<B> {
             RECORD_FIELDS_FEATURE_V5,
             RECORD_FIELDS_FEATURE_V6,
             RECORD_FIELDS_FEATURE_V7,
+            PERSISTENT_REASONING_FEATURE,
         ] {
             if self.head.features.iter().any(|feature| feature == required) {
                 self.backend.require_features(&[required])?;
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::MemoryBackend;
+    use crate::head::SessionTriple;
+    use crate::keys::{Cipher, DeploymentKey};
+
+    /// The first persistent-reasoning record raises the session's floor before it is written,
+    /// so a build that can't read it refuses the session; an ordinary record raises nothing.
+    #[test]
+    fn a_persistent_reasoning_record_raises_the_floor_before_it_is_written() {
+        futures::executor::block_on(async {
+            let backend = MemoryBackend::default();
+            let deployment = DeploymentKey::new(1, &[7; 32]).creating(Cipher::None);
+            let mut session = Session::create(
+                &backend,
+                SessionAddr("5e55105e55105e55".into()),
+                SessionTriple {
+                    project_root: "/synthetic".into(),
+                    harness: "floor".into(),
+                    session: "s1".into(),
+                },
+                &deployment,
+                false,
+            )
+            .await
+            .unwrap();
+            let has_v8 = |session: &Session<&MemoryBackend>| {
+                session
+                    .head()
+                    .features
+                    .iter()
+                    .any(|feature| feature == PERSISTENT_REASONING_FEATURE)
+            };
+            session
+                .append(
+                    &[Record::Marker(crate::record::Marker {
+                        view_version: 1,
+                        first_kept_mid: "m".into(),
+                        first_kept_ordinal: 0,
+                        checkpoint: 0,
+                        harness: None,
+                        session: None,
+                    })],
+                    true,
+                )
+                .await
+                .unwrap();
+            assert!(!has_v8(&session));
+            session
+                .append(
+                    &[Record::PersistentNote(crate::record::PersistentNote {
+                        run_id: "r".into(),
+                        anchor: 0,
+                        kind: crate::record::PersistentNoteKind::ApiRenewal,
+                        text: None,
+                        at_ms: 1,
+                    })],
+                    true,
+                )
+                .await
+                .unwrap();
+            assert!(has_v8(&session));
+        });
     }
 }

@@ -17,6 +17,7 @@ fn fixture(held: bool) -> (StoredLineage, RegistrationRow, LateEntry) {
         hooks: None,
         key_derived: None,
         tool_route: None,
+        wake_at_ms: None,
     });
     let mut records = vec![(1, intent)];
     if held {

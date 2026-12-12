@@ -403,6 +403,10 @@ impl HeldBytes for ContentBlock {
             ContentBlock::RedactedReasoning {
                 data,
                 provider_format: _,
+            }
+            | ContentBlock::ProviderItem {
+                data,
+                provider_format: _,
             } => data.heap_bytes(),
             ContentBlock::ToolCall(call) => call.heap_bytes(),
             ContentBlock::ToolResult(result) => result.heap_bytes(),
@@ -425,7 +429,9 @@ pub fn shared_leaf_bytes(block: &ContentBlock) -> usize {
         ContentBlock::Reasoning { text, signature } => {
             shared_text(text) + signature.as_ref().map_or(0, shared_text)
         }
-        ContentBlock::RedactedReasoning { data, .. } => shared_text(data),
+        ContentBlock::RedactedReasoning { data, .. } | ContentBlock::ProviderItem { data, .. } => {
+            shared_text(data)
+        }
         ContentBlock::ToolCall(call) => shared_json(&call.input),
         ContentBlock::ToolResult(result) => shared_output_bytes(&result.output),
         ContentBlock::Media(_) | ContentBlock::ProviderFallback { .. } => 0,

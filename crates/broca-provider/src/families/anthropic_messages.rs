@@ -1497,6 +1497,8 @@ fn convert_content<'a>(
                 raw,
             } => echo_fallback
                 .then(|| Node::value(raw_fallback::shape(from_model, to_model, raw.as_deref()))),
+            // OpenAI's persistent-reasoning timing items mean nothing to this API: dropped.
+            ContentBlock::ProviderItem { .. } => None,
         })
         .collect()
 }

@@ -66,6 +66,7 @@ fn frozen() -> FrozenRenderConfig {
         preserved_reasoning: None,
         refusal_fallback_mode: None,
         refusal_fallback_plan: None,
+        persistent_reasoning: None,
     }
 }
 

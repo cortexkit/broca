@@ -494,6 +494,18 @@ pub enum ContentBlock {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         raw: Option<String>,
     },
+    /// An output item a provider requires back unchanged on every later request, kept in reply
+    /// order beside the message's other blocks: OpenAI's persistent-reasoning timing items
+    /// (`reasoning_deadline`, `current_time_reminder`, `clock_call`, `clock_call_output`).
+    /// `data` is the complete item JSON exactly as received, including its `id` and `call_id`.
+    /// It is neither reasoning nor a tool call: no tool dispatch, ledger or tool view reads it.
+    /// Only a request of `provider_format` sends it back; every other renderer drops it. A log
+    /// record holding one needs the record-fields floor name that introduced it, because an
+    /// older build's closed content decoder cannot read it.
+    ProviderItem {
+        data: crate::text::Text,
+        provider_format: EncryptedReasoningFormat,
+    },
 }
 
 #[cfg(test)]

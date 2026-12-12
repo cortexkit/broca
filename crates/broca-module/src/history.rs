@@ -127,6 +127,10 @@ pub fn project(entry: &SessionReadMessage, limits: Option<&Limits>) -> DisplayRo
                 ContentBlock::ProviderFallback { .. } => {
                     DisplayPart::Other(OtherPart::new(key, "provider_fallback"))
                 }
+                // A persistent-reasoning timing item, kept in place the same way.
+                ContentBlock::ProviderItem { .. } => {
+                    DisplayPart::Other(OtherPart::new(key, "provider_item"))
+                }
                 ContentBlock::Media(value) => DisplayPart::File(FilePart::media(key, media(value))),
                 ContentBlock::ToolCall(call) => {
                     let mut part = ToolCallPart::new(

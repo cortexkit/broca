@@ -123,6 +123,7 @@ fn responses_spec() -> (ProviderSpec, ModelSpec) {
         server_side_fallback: None,
         mid_conversation_system: None,
         effort_change_cache: None,
+        persistent_reasoning: None,
         input_modalities: Default::default(),
         release_date: None,
         status: None,

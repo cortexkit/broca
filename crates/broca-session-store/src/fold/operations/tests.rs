@@ -107,6 +107,7 @@ fn intent(id: &str) -> Record {
         hooks: None,
         key_derived: None,
         tool_route: None,
+        wake_at_ms: None,
     })
 }
 
@@ -1101,4 +1102,36 @@ fn only_a_client_step_counts_its_source_warms() {
         }
         assert_eq!(ops.run.as_ref().unwrap().warms.len(), counted);
     }
+}
+
+/// A runner-owned sleep whose intent recorded when it wakes is a pure wait: a resume finishes it
+/// rather than settling the run as interrupted by a call that may have run.
+#[test]
+fn a_sleep_with_its_wake_time_resumes_instead_of_interrupting() {
+    let sleeping = Record::ToolIntent(match intent("a") {
+        Record::ToolIntent(intent) => ToolIntent {
+            dispatched_at_ms: Some(1_000),
+            wake_at_ms: Some(6_000),
+            ..intent
+        },
+        _ => unreachable!(),
+    });
+    let records = [
+        start(),
+        step_start(),
+        step_end(1, false),
+        batch(&["a"]),
+        sleeping,
+    ];
+    assert_eq!(resolution(&records), Resolution::Resume);
+    let operations = fold(&records).unwrap();
+    let batch = operations
+        .run
+        .as_ref()
+        .unwrap()
+        .open_batch
+        .as_ref()
+        .unwrap();
+    assert_eq!(batch.state(0), super::CallState::Sleeping);
+    assert_eq!(batch.sleep(0), Some((1_000, 6_000)));
 }

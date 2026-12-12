@@ -253,6 +253,27 @@ pub(super) fn open_batch_close_out<W: Writer>(
                     CallOutcome::Interrupted,
                     None,
                 ),
+                // A runner-owned sleep has no side effect: it ends as interrupted by the run's stop,
+                // with the time it slept.
+                Some(CallState::Sleeping) => {
+                    let started = position
+                        .and_then(|at| batch.sleep(at))
+                        .map_or(now, |(started, _)| started);
+                    (
+                        ToolResult {
+                            tool_call_id: id.clone(),
+                            output: ToolOutput::Text {
+                                text: broca_provider::persistent_reasoning::sleep_stopped_output(
+                                    now.saturating_sub(started),
+                                )
+                                .into(),
+                            },
+                            is_error: false,
+                        },
+                        CallOutcome::Interrupted,
+                        None,
+                    )
+                }
                 Some(CallState::ProviderHeld) => {
                     let (result, _, code) =
                         broca_core::tool_results::provider_held_close_result(id, reason);

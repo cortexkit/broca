@@ -436,6 +436,7 @@ impl Writer {
                 hooks: None,
                 key_derived: None,
                 tool_route: None,
+                wake_at_ms: None,
             }));
             answers.push(Record::ToolReply(ToolReply {
                 run_id: run_id.to_owned(),

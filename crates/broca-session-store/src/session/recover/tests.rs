@@ -186,6 +186,7 @@ fn dispatched_at(run: &str, id: &str, step_id: u64, batch_id: &str) -> [Record; 
             hooks: None,
             key_derived: None,
             tool_route: None,
+            wake_at_ms: None,
         }),
     ]
 }

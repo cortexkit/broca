@@ -185,6 +185,7 @@ impl WireFamily for OpenAiResponses {
         Box::new(
             OpenAiResponsesNormalizer::new(step_id)
                 .with_text_state(frozen.provider_text_state)
+                .with_persistent(frozen)
                 // The body renders `max_output_tokens` from this same value.
                 .with_max_output_tokens(frozen.max_output_tokens),
         )
@@ -239,7 +240,10 @@ fn with_platform_body<R>(
             finish_platform_body(frozen, &mut body.rest);
             // A session whose effort changed sends the first run's effort here; the later runs'
             // efforts went into the input as configuration updates.
-            if let Some(anchor) = prepared.effort_anchor {
+            if let Some(anchor) = prepared
+                .effort_anchor
+                .filter(|_| crate::persistent_reasoning::api_deadline(frozen).is_none())
+            {
                 if body.rest["reasoning"].is_object() {
                     body.rest["reasoning"]["effort"] = Value::String(anchor);
                 }
@@ -358,6 +362,7 @@ fn render_prepared_body<'a>(
             provider_text_state: frozen.provider_text_state,
             stateless: frozen.static_options.get("store") == Some(&Value::Bool(false)),
             removed_reasoning: Some(&opts.render_episodes.removed_responses_reasoning),
+            clock_tools: crate::persistent_reasoning::chatgpt(frozen).is_some(),
         },
         media,
         provenance.as_deref_mut(),
@@ -385,7 +390,19 @@ fn render_prepared_body<'a>(
         None => {}
     }
 
-    if let ReasoningPolicy::OpenAiResponsesReasoning { effort, summary } = &frozen.reasoning {
+    if let Some(deadline) = crate::persistent_reasoning::api_deadline(frozen) {
+        // A persistent run asks for its deadline instead of an effort, whatever its policy.
+        let mut reasoning = crate::persistent_reasoning::api_reasoning(deadline);
+        if let ReasoningPolicy::OpenAiResponsesReasoning {
+            summary: Some(summary),
+            ..
+        } = &frozen.reasoning
+        {
+            reasoning["summary"] = Value::String(summary.clone());
+        }
+        body["reasoning"] = reasoning;
+    } else if let ReasoningPolicy::OpenAiResponsesReasoning { effort, summary } = &frozen.reasoning
+    {
         let mut reasoning = Map::new();
         reasoning.insert("effort".into(), Value::String(effort.clone()));
         if let Some(s) = summary {
@@ -403,8 +420,9 @@ fn render_prepared_body<'a>(
     if matches!(
         &frozen.reasoning,
         ReasoningPolicy::OpenAiResponsesReasoning { .. }
-    ) || (frozen.family_id == WireFamilyId::OpenAiResponsesChatgpt
-        && frozen.reasoning_effort.is_some())
+    ) || crate::persistent_reasoning::api_deadline(frozen).is_some()
+        || (frozen.family_id == WireFamilyId::OpenAiResponsesChatgpt
+            && frozen.reasoning_effort.is_some())
     {
         body["include"] = json!(["reasoning.encrypted_content"]);
     }
@@ -454,6 +472,24 @@ fn render_prepared_body<'a>(
     // An explicit static replacement takes precedence over the rendered declarations.
     if body.get("tools").is_some() {
         tools.clear();
+    }
+    // A persistent run never goes out without its clock: OpenAI's hosted tool on an API key,
+    // the clock namespace Model Runner serves on a ChatGPT sign-in. It follows every other tool,
+    // including a static replacement list.
+    let clock = if crate::persistent_reasoning::api_deadline(frozen).is_some() {
+        Some(crate::persistent_reasoning::api_clock_tool())
+    } else {
+        crate::persistent_reasoning::chatgpt(frozen)
+            .map(|_| crate::persistent_reasoning::chatgpt_clock_tools())
+    };
+    if let Some(clock) = clock {
+        match body.get_mut("tools").and_then(Value::as_array_mut) {
+            Some(listed) => listed.push(clock),
+            None => tools.push(Node::value(clock)),
+        }
+        if body.get("tool_choice").is_none() {
+            body["tool_choice"] = convert_tool_choice(&opts.tool_choice, name_map);
+        }
     }
     ResponsesBody {
         rest: body,
@@ -517,6 +553,9 @@ struct ReplayPolicy<'a> {
     provider_text_state: bool,
     stateless: bool,
     removed_reasoning: Option<&'a std::collections::HashSet<String>>,
+    /// A ChatGPT persistent run: its `clock.*` calls go back as Codex sends them, a namespaced
+    /// call and a `curr_time` answer as a content list.
+    clock_tools: bool,
 }
 
 /// Convert a completed assistant message into the same input items used by full-history
@@ -540,6 +579,7 @@ pub(crate) fn completed_output_as_input(
             provider_text_state: frozen.provider_text_state,
             stateless,
             removed_reasoning: None,
+            clock_tools: crate::persistent_reasoning::chatgpt(frozen).is_some(),
         },
     )
     .iter()
@@ -566,6 +606,9 @@ fn convert_input_items_with_provenance<'a>(
         SystemPromptPolicy::InstructionsField | SystemPromptPolicy::DeveloperMessage
     );
     let mut out = Vec::new();
+    // The `clock.curr_time` calls seen so far, whose answers a ChatGPT persistent run sends as
+    // content lists.
+    let mut curr_time_calls = std::collections::HashSet::new();
     let answer_update = updates.answer;
     let mut updates = updates.per_run.iter().peekable();
     let projected_notes = crate::effort_change::has_plan_notes(opts);
@@ -600,6 +643,19 @@ fn convert_input_items_with_provenance<'a>(
                 }
             }
         }
+        if message.role == Role::System && !message.turn_system {
+            // A persistent run's recorded notes (renewals, reminders, its instructions and
+            // budget) reach the request as a system message holding only provider items, each
+            // the input item to send as it is.
+            if let Some(items) = note_items(message, replay.target_family) {
+                let start = provenance.as_ref().map(|_| out.len());
+                out.extend(items);
+                if let Some((sink, start)) = provenance.as_deref_mut().zip(start) {
+                    sink.record_messages(start, out.len(), None);
+                }
+                continue;
+            }
+        }
         if skip_system && message.role == Role::System && !message.turn_system {
             continue;
         }
@@ -619,8 +675,23 @@ fn convert_input_items_with_provenance<'a>(
                 ))
             }
             Role::System | Role::User => out.push(convert_easy_message(message, media)),
-            Role::Assistant => out.extend(convert_assistant_items(message, name_map, replay)),
-            Role::Tool => out.extend(convert_tool_output_items(message, media)),
+            Role::Assistant => {
+                if replay.clock_tools {
+                    curr_time_calls.extend(message.content.iter().filter_map(
+                        |block| match block {
+                            ContentBlock::ToolCall(call)
+                                if call.tool_name
+                                    == crate::persistent_reasoning::CURR_TIME_TOOL =>
+                            {
+                                Some(call.tool_call_id.0.as_str())
+                            }
+                            _ => None,
+                        },
+                    ));
+                }
+                out.extend(convert_assistant_items(message, name_map, replay))
+            }
+            Role::Tool => out.extend(convert_tool_output_items(message, media, &curr_time_calls)),
         }
         if let Some((sink, start)) = provenance.as_deref_mut().zip(start) {
             sink.record_messages(start, out.len(), message.ordinal);
@@ -634,6 +705,29 @@ fn convert_input_items_with_provenance<'a>(
         }
     }
     out
+}
+
+/// The input items of a persistent run's note message (see `crate::persistent_reasoning`): a
+/// system message whose every block is a provider item of the request's own format. `None` for
+/// any other message.
+fn note_items<'a>(message: &Message, family: WireFamilyId) -> Option<Vec<Node<'a>>> {
+    if message.content.is_empty() {
+        return None;
+    }
+    message
+        .content
+        .iter()
+        .map(|block| match block {
+            ContentBlock::ProviderItem {
+                data,
+                provider_format,
+            } if reasoning_format_matches_family(*provider_format, family) => {
+                crate::persistent_reasoning::raw_item(data)
+                    .map(|item| Node::Raw(Cow::Owned(item.to_owned())))
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// The effort updates a request's input carries: one per run whose effort changed while
@@ -739,7 +833,9 @@ fn user_text_content<'a>(
                     | ContentBlock::ToolCall(_)
                     | ContentBlock::ToolResult(_) => None,
                     // Anthropic's server-side fallback handoff means nothing to this family's API: dropped.
-                    ContentBlock::ProviderFallback { .. } => None,
+                    ContentBlock::ProviderFallback { .. } | ContentBlock::ProviderItem { .. } => {
+                        None
+                    }
                 })
                 .collect(),
         );
@@ -875,15 +971,25 @@ fn convert_assistant_items<'a>(
                 flush_text(&mut out, &mut text);
                 // The arguments are the input's JSON text: the text `Json` holds is what
                 // serializing the input writes.
+                let wire_name = replay
+                    .clock_tools
+                    .then(|| crate::persistent_reasoning::clock_wire_name(&call.tool_name))
+                    .flatten();
                 let mut item = Node::object([
                     ("type", Node::str("function_call")),
                     ("call_id", Node::str(&call.tool_call_id.0)),
                     (
                         "name",
-                        Node::string(name_map.wire_name(&call.tool_name).to_owned()),
+                        Node::string(match wire_name {
+                            Some((name, _)) => name.to_owned(),
+                            None => name_map.wire_name(&call.tool_name).to_owned(),
+                        }),
                     ),
                     ("arguments", Node::str(call.input.text())),
                 ]);
+                if let Some((_, namespace)) = wire_name {
+                    item.insert("namespace", Node::str(namespace));
+                }
                 if replay.provider_text_state {
                     replay_call_state(&mut item, message, call, replay);
                 }
@@ -892,6 +998,21 @@ fn convert_assistant_items<'a>(
             ContentBlock::Reasoning { .. }
             | ContentBlock::RedactedReasoning { .. }
             | ContentBlock::ToolResult(_) => {}
+            // A persistent-reasoning timing item (`reasoning_deadline`, `current_time_reminder`,
+            // `clock_call`, `clock_call_output`) goes back exactly as the provider sent it, in
+            // reply order, to the model and request format that wrote it.
+            ContentBlock::ProviderItem {
+                data,
+                provider_format,
+            } if echo_safe
+                && reasoning_format_matches_family(*provider_format, replay.target_family) =>
+            {
+                flush_text(&mut out, &mut text);
+                if let Some(item) = crate::persistent_reasoning::raw_item(data) {
+                    out.push(Node::Raw(Cow::Borrowed(item)));
+                }
+            }
+            ContentBlock::ProviderItem { .. } => {}
             // Anthropic's server-side fallback handoff means nothing to this family's API: dropped.
             ContentBlock::ProviderFallback { .. } => {}
         }
@@ -944,14 +1065,24 @@ fn replay_call_state<'a>(
 fn convert_tool_output_items<'a>(
     m: &'a Message,
     media: Option<&crate::media_render::MediaRender<'_>>,
+    curr_time_calls: &std::collections::HashSet<&str>,
 ) -> Vec<Node<'a>> {
     let mut out = Vec::new();
     for b in &m.content {
         if let ContentBlock::ToolResult(tr) = b {
+            let output = match &tr.output {
+                // Codex answers `clock.curr_time` with a one-part content list.
+                ToolOutput::Text { text }
+                    if curr_time_calls.contains(tr.tool_call_id.0.as_str()) =>
+                {
+                    Node::value(crate::persistent_reasoning::curr_time_wire_output(text))
+                }
+                output => tool_output_content(output, media),
+            };
             out.push(Node::object([
                 ("type", Node::str("function_call_output")),
                 ("call_id", Node::str(&tr.tool_call_id.0)),
-                ("output", tool_output_content(&tr.output, media)),
+                ("output", output),
             ]));
         }
     }
@@ -1168,6 +1299,12 @@ pub struct OpenAiResponsesNormalizer {
     refusal_output_index: Option<u64>,
     saw_refusal: bool,
     reasoning_items: BTreeMap<u64, String>,
+    /// A persistent API-key run's timing items, raw and by output index (see
+    /// `crate::persistent_reasoning`). Collected only when `persistent_items` is set.
+    provider_items: BTreeMap<u64, String>,
+    persistent_items: bool,
+    /// A ChatGPT persistent run: a call in the `clock` namespace is stored as `clock.<name>`.
+    clock_namespace: bool,
     /// The (output_index, summary_index) of the last reasoning-summary part shown on the display
     /// lane, so the first delta of the next part starts after a blank line instead of running on.
     last_summary_part: Option<(u64, u64)>,
@@ -1223,6 +1360,9 @@ impl OpenAiResponsesNormalizer {
             refusal_output_index: None,
             saw_refusal: false,
             reasoning_items: BTreeMap::new(),
+            provider_items: BTreeMap::new(),
+            persistent_items: false,
+            clock_namespace: false,
             last_summary_part: None,
             tool_calls: BTreeMap::new(),
             usage: Usage::default(),
@@ -1268,6 +1408,14 @@ impl OpenAiResponsesNormalizer {
 
     pub(crate) fn with_text_state(mut self, enabled: bool) -> Self {
         self.provider_text_state = enabled;
+        self
+    }
+
+    /// Reads a persistent run's output as its frozen mode says: an API-key run keeps its timing
+    /// items, a ChatGPT run names its clock calls by namespace.
+    pub(crate) fn with_persistent(mut self, frozen: &FrozenRenderConfig) -> Self {
+        self.persistent_items = crate::persistent_reasoning::api_deadline(frozen).is_some();
+        self.clock_namespace = crate::persistent_reasoning::chatgpt(frozen).is_some();
         self
     }
 
@@ -1735,7 +1883,15 @@ impl OpenAiResponsesNormalizer {
                     buf.call_id = id.to_owned();
                 }
                 if let Some(name) = item.get("name").and_then(Value::as_str) {
-                    buf.name = name.to_owned();
+                    buf.name = match item.get("namespace").and_then(Value::as_str) {
+                        Some(namespace)
+                            if self.clock_namespace
+                                && namespace == crate::persistent_reasoning::CLOCK_NAMESPACE =>
+                        {
+                            format!("{namespace}.{name}")
+                        }
+                        _ => name.to_owned(),
+                    };
                 }
                 buf.incomplete = item.get("status").and_then(Value::as_str) == Some("incomplete");
                 // Presence is authoritative even when the final value is empty:
@@ -1771,6 +1927,27 @@ impl OpenAiResponsesNormalizer {
                     RawItem::Item(item) => item.to_owned(),
                 };
                 self.reasoning_items.insert(idx, raw_item);
+            }
+            Some(kind)
+                if self.persistent_items
+                    && crate::persistent_reasoning::API_TIMING_ITEM_TYPES.contains(&kind) =>
+            {
+                // Kept whole, as the provider sent it, and sent back unchanged in reply order.
+                let raw_item = match raw {
+                    RawItem::Envelope(payload) => raw_output_item(payload)?,
+                    RawItem::Item(item) => item.to_owned(),
+                };
+                if raw_item.len() > crate::persistent_reasoning::MAX_PROVIDER_ITEM_BYTES {
+                    out.push(NormalizedEvent::Control(ProviderControl::Error {
+                        error: crate::persistent_reasoning::oversized_item_error(
+                            kind,
+                            raw_item.len(),
+                        ),
+                        retries_used: 0,
+                    }));
+                } else {
+                    self.provider_items.insert(idx, raw_item);
+                }
             }
             _ => {
                 self.complete_text(idx, message_item_output_text_parts(item));
@@ -2028,6 +2205,16 @@ impl OpenAiResponsesNormalizer {
                 ContentBlock::RedactedReasoning {
                     data: raw_item.into(),
                     provider_format: Some(self.reasoning_format),
+                },
+            ));
+        }
+        for (index, raw_item) in std::mem::take(&mut self.provider_items) {
+            ordered.push((
+                index,
+                0,
+                ContentBlock::ProviderItem {
+                    data: raw_item.into(),
+                    provider_format: self.reasoning_format,
                 },
             ));
         }

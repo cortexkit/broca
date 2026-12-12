@@ -101,6 +101,7 @@ mod spend_limit;
 use pause::{pause, restart_pause, sign_in_at_start, sign_in_refused, take_deposited};
 pub mod plan_notes;
 use plan_notes::{removed_tools, with_plan_system};
+pub mod persistent;
 mod resolved;
 use resolved::{resolve, Resolved};
 mod stops;
@@ -116,7 +117,7 @@ mod setup;
 use setup::{store_setup, Setup};
 mod ordered_sends;
 mod start_config;
-use ordered_sends::{ordered_sends, OrderedSend, OrderedSendsRead};
+use ordered_sends::{ordered_sends, tool_batch_deliveries, OrderedSend, OrderedSendsRead};
 use start_config::differs_only_in_persona;
 mod tag_numbering;
 pub use start_config::{
@@ -878,6 +879,8 @@ where
     };
     let run_limit = if limits::resumed_output_limit(writer).await? {
         Some(limits::RunLimit::Output)
+    } else if limits::resumed_reasoning_deadline(writer, &admission.render_config).await? {
+        Some(limits::RunLimit::ReasoningDeadline)
     } else if resolution == Resolution::Resume && run_state(writer).open_batch.is_none() {
         limits::tool_loop(writer, planned_calls(writer).first())?.map(limits::RunLimit::ToolLoop)
     } else {
@@ -1104,7 +1107,10 @@ fn unsent_calls<W: Writer>(writer: &W) -> Option<Vec<ToolCall>> {
                     matches!(
                         position.map(|position| batch.state(position)),
                         Some(
-                            CallState::NotSent | CallState::ProviderHeld | CallState::HeldSuccessor
+                            CallState::NotSent
+                                | CallState::ProviderHeld
+                                | CallState::HeldSuccessor
+                                | CallState::Sleeping
                         )
                     )
                 })
@@ -2214,6 +2220,12 @@ where
             }
             _ => {}
         }
+        // A persistent run's renewal or time reminder, recorded after the messages the step's
+        // start placed and before the request that carries it.
+        if next_boundary {
+            let due = persistent::boundary_due(writer, admission, step_id, now).await?;
+            persistent::record_due(writer, &due, &run_id).await?;
+        }
         let mut request_timing = broca_session_store::metrics::Phase::RequestPrepare
             .start()
             .with_session(|| Some(broca_core::session_addr(&seams.bind)));
@@ -2372,7 +2384,11 @@ where
         let opts = with_plan_system(writer, admission, &durable_system, opts);
         let mut fallback_opts = plan_notes::for_fallback(writer, admission, seams.provider, &opts)?;
         let opts = if call_ready {
-            plan_notes::project(writer, admission, opts)?
+            persistent::project(
+                writer,
+                admission,
+                plan_notes::project(writer, admission, opts)?,
+            )
         } else {
             opts
         };
@@ -3200,6 +3216,11 @@ where
             )
             .await?;
         *live_display = false;
+        let raw = step.served.raw_finish_reason.as_deref();
+        if limits::reasoning_deadline_exceeded(&admission.render_config, raw) {
+            let limit = limits::RunLimit::ReasoningDeadline;
+            return limits::stop(writer, seams, &admission.run_id, limit).await;
+        }
         if output_limit {
             return limits::stop(writer, seams, &admission.run_id, limits::RunLimit::Output).await;
         }
@@ -4046,6 +4067,7 @@ where
         .unwrap_or_default();
     let mut removed = removed_tools(writer.operations());
     removed.extend(admission.mid_run.removed_tools.iter().cloned());
+    let clock_now_ms = persistent::serves_clock(admission).then(|| (seams.now_ms)());
     let Some(plans) = plan_calls(
         &mut calls,
         known,
@@ -4056,6 +4078,7 @@ where
         step_id,
         &removed,
         &answered_first,
+        clock_now_ms,
     )
     .await?
     else {
@@ -4102,13 +4125,22 @@ where
                         .dispatch_schema_pin(&ctx, &call.tool_call_id, &call.tool_name),
                 ))
             }
+            // A new sleep's intent names no module and no schema.
+            CallPlan::Sleep { resumed: false, .. } => Some((
+                canonical(&(call.input).parse())
+                    .map_err(LoopError::Parts)?
+                    .1,
+                None,
+                None,
+                None,
+            )),
             _ => None,
         };
         prepared.push(intent);
     }
     let dispatching = plans
         .iter()
-        .any(|plan| matches!(plan, CallPlan::Dispatch(_)));
+        .any(|plan| matches!(plan, CallPlan::Dispatch(_) | CallPlan::Sleep { .. }));
     // A batch that sends nothing closes in this barrier, and delivers queued sends with its
     // results there; one that sends reads them again when its answers are in.
     let ordered = if dispatching {
@@ -4173,7 +4205,13 @@ where
                                         .expect("route fact serializes")
                                         .into()
                                 }),
+                                wake_at_ms: None,
                             }));
+                        }
+                        (sleep @ CallPlan::Sleep { resumed: false, .. }, Some((digest, ..))) => {
+                            let key = format!("{session}:{}", first_seq + records.len() as u64);
+                            let ids = (run_id, batch_id.as_str());
+                            records.push(persistent::sleep_intent(ids, call, sleep, digest, key));
                         }
                         (CallPlan::NoDispatch(reason, hooks), _) => {
                             no_dispatch(
@@ -4345,6 +4383,7 @@ where
         spend,
     )
     .await?;
+    persistent::sleeps(writer, seams, (run_id, &batch_id), calls, &plans).await?;
     // Calls a provider still holds. A synthesized terminal for a repeat of one of their ids
     // waits until the held call's own result is stored: an outcome names only its id, and
     // reading the session back gives it to the first copy still open, which would be the held
@@ -4380,7 +4419,7 @@ where
                 reason.clone(),
                 Some((seams.now_ms)()),
             ),
-            CallPlan::NoDispatch(..) | CallPlan::HookTerminal { .. } => {}
+            CallPlan::NoDispatch(..) | CallPlan::HookTerminal { .. } | CallPlan::Sleep { .. } => {}
         }
     }
     if !still_held.is_empty() {
@@ -4722,143 +4761,6 @@ async fn submitted<W: Writer, P, T>(
     records.push(run_end(writer, run_id, RunFinishReason::Completed, now));
     append_end(writer, run_id, records).await?;
     Ok(finished(writer, RunFinishReason::Completed))
-}
-
-/// The records that deliver queued sends at the close of a tool batch: an expired send ends, and
-/// one whose first possible mode here is `tool_result` rides on the batch's carrier result
-/// (`ResultAppend` with its envelope, then `Delivery`), in queue order. Every other send waits for
-/// the next boundary. `batch` is the closing batch so far, whose replies place the turn's results
-/// unless an earlier batch placed them; `system_after_results` is whether the run's route would
-/// take a turn-scoped system message right after them, which a send listing `turn_system` first
-/// waits for. On the compaction contract the carrier is the batch's last result, whatever it
-/// holds; off it, the last text or error result.
-#[allow(clippy::too_many_arguments)]
-fn tool_batch_deliveries(
-    conversation: &broca_session_store::fold::conversation::Conversation,
-    operations: &Operations,
-    batch: &[Record],
-    ordered: &std::collections::BTreeMap<String, Arc<OrderedSend>>,
-    run_id: &str,
-    contract: bool,
-    system_after_results: bool,
-    now: u64,
-) -> Vec<Record> {
-    use broca_session_store::record::{RideEnvelope, RideForm};
-    let pending: Vec<&OrderedSend> = operations
-        .queue
-        .iter()
-        .filter(|pending| pending.ordered)
-        .filter_map(|pending| ordered.get(&pending.submission_id))
-        .map(Arc::as_ref)
-        .collect();
-    if pending.is_empty() {
-        return Vec::new();
-    }
-    // The batch's results in planned order: the results message its replies place, or the one an
-    // earlier batch placed when every reply was already durable.
-    // A record the fold refuses here is refused again when the batch is appended, which
-    // reports it; until then it places nothing.
-    let mut placing = conversation.without_window();
-    for record in batch
-        .iter()
-        .filter(|record| record.stream() == broca_session_store::record::Stream::Transcript)
-    {
-        let _ = placing.apply(record);
-    }
-    let results: Vec<&ToolResult> = placing
-        .newest()
-        .or(conversation.newest())
-        .filter(|message| message.role == Role::Tool)
-        .map(|message| {
-            message
-                .content
-                .iter()
-                .filter_map(|block| match block {
-                    broca_protocol::content::ContentBlock::ToolResult(result) => Some(result),
-                    _ => None,
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    let carrier = if contract {
-        broca_core::delivery_order::carrier_mode3(results.iter().copied())
-    } else {
-        broca_core::delivery_order::carrier(results.iter().copied())
-    }
-    .cloned();
-    let boundary = Boundary {
-        turn_system: system_after_results,
-        ..Boundary::tool_batch(carrier.is_some())
-    };
-    let mut records = Vec::new();
-    for pending in operations.queue.iter().filter(|pending| pending.ordered) {
-        let Some(send) = ordered.get(&pending.submission_id) else {
-            continue;
-        };
-        if send.order.expired_at(now) {
-            records.push(Record::SendEnded(SendEnded {
-                submission_id: pending.submission_id.clone(),
-                reason: Some(json!({"kind": "expired"})),
-            }));
-            continue;
-        }
-        let text = appended_text(&send.input);
-        let (Some(DeliveryMode::ToolResult), Some(carrier), Some(text)) = (
-            choose_mode(&send.order, boundary, text.is_some()),
-            &carrier,
-            text,
-        ) else {
-            continue;
-        };
-        records.push(Record::ResultAppend(ResultAppend {
-            run_id: run_id.into(),
-            tool_call_id: carrier.clone(),
-            text: text.clone(),
-            // Who the text came from is an entry fact of the compaction contract; outside the
-            // contract, the envelope alone names the sender.
-            notice: contract.then(|| send.notice.clone()),
-            written_at_ms: send.written_at_ms,
-            send_id: Some(send.send_id.clone()),
-            ride: Some(RideEnvelope {
-                // The carrier's key is known once the batch's records are placed: the entry
-                // facts writer fills it in from the call's intent, or from its outcome.
-                call_key: String::new(),
-                sender: send.ride_sender.clone(),
-                forms: send
-                    .order
-                    .modes
-                    .iter()
-                    .filter_map(|mode| match mode {
-                        DeliveryMode::ToolResult => Some("tool_result".to_owned()),
-                        DeliveryMode::TurnSystem => Some("turn_system".to_owned()),
-                        _ => None,
-                    })
-                    .collect(),
-                form: RideForm::Append,
-                // The agent its module spoke for, according to the queued send's marks.
-                speaks_for: pending
-                    .message_marks
-                    .as_ref()
-                    .and_then(|marks| marks.get("speaks_for"))
-                    .cloned(),
-                named_speaker: broca_session_store::record::marks_name_speaker(
-                    pending.message_marks.as_ref(),
-                ),
-            }),
-        }));
-        records.push(Record::Delivery(Delivery {
-            submission_id: pending.submission_id.clone(),
-            run_id: run_id.into(),
-            mode: "tool_result".into(),
-            input: Vec::new(),
-            tool_call_id: Some(carrier.clone()),
-            appended_text: Some(text),
-            written_at_ms: send.written_at_ms,
-            tags_v1: None,
-            input_listed: None,
-        }));
-    }
-    records
 }
 
 /// Whether the run's route would take a turn-scoped system message right after a tool batch's

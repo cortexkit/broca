@@ -551,6 +551,7 @@ pub fn earlier_renderer_versions(family: WireFamilyId) -> &'static [(u32, Earlie
 pub fn reproduces_renderer_version(family: WireFamilyId, recorded: u32) -> bool {
     recorded == renderer_version_for(family)
         || responses_audio_renderer_version(family) == Some(recorded)
+        || crate::persistent_reasoning::renderer_version(family) == Some(recorded)
         || earlier_renderer_versions(family)
             .iter()
             .any(|&(version, disposition)| {
@@ -739,6 +740,7 @@ pub fn resolve_frozen(
         preserved_reasoning: None,
         refusal_fallback_mode: None,
         refusal_fallback_plan: None,
+        persistent_reasoning: None,
     })
 }
 
@@ -845,6 +847,7 @@ fn frozen_from_family_defaults(
         preserved_reasoning: None,
         refusal_fallback_mode: None,
         refusal_fallback_plan: None,
+        persistent_reasoning: None,
     }
 }
 

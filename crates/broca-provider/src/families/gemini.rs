@@ -702,7 +702,7 @@ fn convert_model_parts<'a>(
             }
             ContentBlock::ToolResult(_) => {}
             // Anthropic's server-side fallback handoff means nothing to this family's API: dropped.
-            ContentBlock::ProviderFallback { .. } => {}
+            ContentBlock::ProviderFallback { .. } | ContentBlock::ProviderItem { .. } => {}
         }
     }
     if mark_unsigned_step && !signed_call {

@@ -902,3 +902,210 @@ mod fallback_reasoning {
         assert_eq!(read.facts, written_before.facts);
     }
 }
+
+fn note(anchor: u64, text: &str) -> Record {
+    Record::PersistentNote(crate::record::PersistentNote {
+        run_id: "r1".into(),
+        anchor,
+        kind: crate::record::PersistentNoteKind::TimeReminder,
+        text: Some(text.into()),
+        at_ms: 1,
+    })
+}
+
+#[test]
+fn persistent_notes_follow_placed_messages_and_leave_with_the_window() {
+    let records = [
+        input("hi", Placement::RunInput),
+        note(1, "a"),
+        assistant(&["c1"]),
+        reply("c1", "ok"),
+        note(3, "b"),
+    ];
+    let mut conversation = fold(&records, false).unwrap();
+    let anchors: Vec<_> = conversation
+        .persistent_notes
+        .iter()
+        .map(|note| (note.anchor, note.text.clone().unwrap()))
+        .collect();
+    assert_eq!(anchors, [(1, "a".to_owned()), (3, "b".to_owned())]);
+    // The view before a message holds only the notes that came before it.
+    let before = conversation.before_entry(2).unwrap();
+    assert_eq!(before.persistent_notes.len(), 1);
+    // A note after a message not yet placed is out of order.
+    assert!(matches!(
+        fold(&[input("hi", Placement::RunInput), note(2, "x")], false),
+        Err(FoldError::FactsWithoutEntry(2))
+    ));
+    // A seal empties them with the window; the open log's records bring back those above it.
+    conversation.seal_window(4, None).unwrap();
+    assert!(conversation.persistent_notes.is_empty());
+}
+
+fn typed_note(anchor: u64, kind: crate::record::PersistentNoteKind, text: &str) -> Record {
+    Record::PersistentNote(crate::record::PersistentNote {
+        run_id: "r1".into(),
+        anchor,
+        kind,
+        text: Some(text.into()),
+        at_ms: anchor,
+    })
+}
+
+/// A compaction cut keeps a long persistent run's standing instructions and deadline: the
+/// latest instructions, budget and renewal after it move to the new window's start; reminders
+/// don't, so the new window gets a fresh one. An API renewal with no deadline it renewed isn't
+/// carried.
+#[test]
+fn a_cut_carries_the_latest_instructions_budget_and_renewals_forward() {
+    use crate::record::PersistentNoteKind as Kind;
+    let records = [
+        input("hi", Placement::RunInput),
+        typed_note(1, Kind::ModeInstructions, "mode"),
+        typed_note(1, Kind::TurnBudget, "budget"),
+        typed_note(1, Kind::TimeReminder, "time 1"),
+        assistant(&["c1"]),
+        reply("c1", "ok"),
+        typed_note(3, Kind::DeadlineRenewal, "renewal"),
+        typed_note(3, Kind::ApiRenewal, ""),
+        assistant(&["c2"]),
+        reply("c2", "ok"),
+        typed_note(5, Kind::TimeReminder, "time 2"),
+    ];
+    let mut conversation = fold(&records, false).unwrap();
+    conversation.seal_window(5, None).unwrap();
+    let carried: Vec<_> = conversation
+        .persistent_notes
+        .iter()
+        .map(|note| (note.anchor, note.kind, note.text.clone().unwrap()))
+        .collect();
+    assert_eq!(
+        carried,
+        [
+            (4, Kind::ModeInstructions, "mode".to_owned()),
+            (4, Kind::TurnBudget, "budget".to_owned()),
+            (4, Kind::DeadlineRenewal, "renewal".to_owned()),
+        ]
+    );
+    // A renewal from before the latest budget isn't carried.
+    let later_budget = [
+        input("hi", Placement::RunInput),
+        typed_note(1, Kind::DeadlineRenewal, "old renewal"),
+        typed_note(1, Kind::TurnBudget, "budget"),
+        assistant(&[]),
+    ];
+    let mut conversation = fold(&later_budget, false).unwrap();
+    conversation.seal_window(3, None).unwrap();
+    assert_eq!(conversation.persistent_notes.len(), 1);
+    assert_eq!(conversation.persistent_notes[0].kind, Kind::TurnBudget);
+}
+
+/// The newest `reasoning_deadline` a reply carried is kept, across a cut, for renewals.
+#[test]
+fn the_latest_deadline_outlives_the_message_that_carried_it() {
+    let deadline = |id: &str, at: &str| ContentBlock::ProviderItem {
+        data: format!(r#"{{"type":"reasoning_deadline","id":"{id}","deadline":"{at}"}}"#).into(),
+        provider_format: broca_protocol::content::EncryptedReasoningFormat::OpenAiResponses,
+    };
+    let reply_with = |block: ContentBlock| {
+        let Record::Assistant(mut assistant) = assistant(&[]) else {
+            unreachable!()
+        };
+        let mut message = (*assistant.message).clone();
+        message.content.insert(0, block);
+        assistant.message = std::sync::Arc::new(message);
+        Record::Assistant(assistant)
+    };
+    let records = [
+        input("hi", Placement::RunInput),
+        reply_with(deadline("rd_1", "2026-12-08T14:00:00Z")),
+        input("more", Placement::RunInput),
+        reply_with(deadline("rd_2", "2026-12-09T14:00:00Z")),
+    ];
+    let mut conversation = fold(&records, false).unwrap();
+    let latest = conversation.latest_deadline.clone().unwrap();
+    assert_eq!((latest.ordinal, latest.item_id.as_str()), (4, "rd_2"));
+    assert_eq!(latest.deadline.as_deref(), Some("2026-12-09T14:00:00Z"));
+    conversation.seal_window(5, None).unwrap();
+    assert_eq!(conversation.latest_deadline, Some(latest));
+}
+
+/// An API renewal of an older deadline is not carried past a cut: moved to the window's start
+/// it would read as renewing the newer deadline. A renewal of the newest one is carried.
+#[test]
+fn a_cut_carries_only_a_renewal_of_the_newest_deadline() {
+    use crate::record::PersistentNoteKind as Kind;
+    let deadline = |id: &str| ContentBlock::ProviderItem {
+        data: format!(
+            r#"{{"type":"reasoning_deadline","id":"{id}","deadline":"2026-12-08T14:00:00Z"}}"#
+        )
+        .into(),
+        provider_format: broca_protocol::content::EncryptedReasoningFormat::OpenAiResponses,
+    };
+    let with = |record: Record, block: ContentBlock| {
+        let Record::Assistant(mut assistant) = record else {
+            unreachable!()
+        };
+        let mut message = (*assistant.message).clone();
+        message.content.insert(0, block);
+        assistant.message = std::sync::Arc::new(message);
+        Record::Assistant(assistant)
+    };
+    // Deadline A at 2, its renewal anchored at 3, newer deadline B at 4, cut at 6.
+    let records = vec![
+        input("hi", Placement::RunInput),
+        with(assistant(&["c1"]), deadline("rd_a")),
+        reply("c1", "ok"),
+        typed_note(3, Kind::ApiRenewal, ""),
+        with(assistant(&[]), deadline("rd_b")),
+        input("more", Placement::RunInput),
+        assistant(&[]),
+    ];
+    let mut conversation = fold(&records, false).unwrap();
+    assert_eq!(conversation.latest_deadline.as_ref().unwrap().ordinal, 4);
+    conversation.seal_window(6, None).unwrap();
+    assert!(conversation.persistent_notes.is_empty());
+
+    // A renewal after B is carried, and still follows B's ordinal.
+    let mut renewed = records.clone();
+    renewed.insert(5, typed_note(4, Kind::ApiRenewal, ""));
+    let mut conversation = fold(&renewed, false).unwrap();
+    conversation.seal_window(6, None).unwrap();
+    let carried: Vec<_> = conversation
+        .persistent_notes
+        .iter()
+        .map(|note| (note.anchor, note.kind))
+        .collect();
+    assert_eq!(carried, [(5, Kind::ApiRenewal)]);
+}
+
+/// A window rebuilt after a cut (a revert into sealed history reloads the window from the log)
+/// keeps the notes the cut carried, which no record places again, and folds each record's note
+/// once.
+#[test]
+fn a_rebuilt_window_keeps_the_notes_a_cut_carried() {
+    use crate::record::PersistentNoteKind as Kind;
+    let below = [
+        input("hi", Placement::RunInput),
+        typed_note(1, Kind::ModeInstructions, "mode"),
+        assistant(&[]),
+    ];
+    let window = [
+        input("more", Placement::RunInput),
+        typed_note(3, Kind::TimeReminder, "time"),
+        assistant(&[]),
+    ];
+    let mut conversation = fold(&below, false).unwrap();
+    conversation.seal_window(3, None).unwrap();
+    for record in &window {
+        conversation.apply(record).unwrap();
+    }
+    let notes = conversation.persistent_notes.clone();
+    assert_eq!(notes.len(), 2);
+    let mut rebuilt = conversation.clone();
+    rebuilt.clear_window();
+    for record in &window {
+        rebuilt.apply(record).unwrap();
+    }
+    assert_eq!(rebuilt.persistent_notes, notes);
+}

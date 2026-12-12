@@ -757,6 +757,7 @@ fn tool_step(run: &str, step: u64, ordinal: &mut u64) -> Vec<Vec<Record>> {
                 hooks: None,
                 key_derived: None,
                 tool_route: None,
+                wake_at_ms: None,
             }),
             event(&format!("{run}-dispatched-{step}")),
         ],

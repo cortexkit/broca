@@ -811,6 +811,9 @@ fn map_model(model_id: &str, entry: &Value, raw_policy: RawPolicy) -> ModelSpec 
             .get("mid_conversation_system")
             .and_then(Value::as_bool),
         effort_change_cache: entry.get("effort_change_cache").and_then(Value::as_bool),
+        // The snapshot spelling of fusiform's `capability.persistent_reasoning`, read the same
+        // way: anything but a boolean is unknown.
+        persistent_reasoning: entry.get("persistent_reasoning").and_then(Value::as_bool),
         release_date: entry
             .get("release_date")
             .and_then(Value::as_str)

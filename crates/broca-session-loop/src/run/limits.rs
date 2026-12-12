@@ -143,6 +143,8 @@ pub(super) fn tool_loop<W: Writer>(
 pub(super) enum RunLimit {
     Output,
     ToolLoop(usize),
+    /// A persistent-reasoning run's deadline passed before the model finished.
+    ReasoningDeadline,
 }
 
 pub(super) async fn stop<W: Writer, P, T>(
@@ -164,10 +166,64 @@ pub(super) async fn stop<W: Writer, P, T>(
             "tool_loop",
             format!("The same {k} tool calls returned the same results 19 times in a row, in the same order; the next call was not run."),
         ),
+        RunLimit::ReasoningDeadline => (
+            broca_provider::persistent_reasoning::REASONING_DEADLINE_PROVIDER_CODE,
+            "The model's reasoning deadline passed before it finished.".into(),
+        ),
     };
     let mut error = incomplete_stream();
     error.class = ErrorClass::Permanent;
     error.provider_code = Some(code.into());
     error.message = message;
     end_with_error(writer, seams, run_id, RunFinishReason::Error, &error).await
+}
+
+/// Whether a persistent-reasoning run's step was cut off because its deadline passed: the
+/// Responses reply ended `incomplete` with `reasoning_deadline_exceeded`. Only a run frozen
+/// with the mode can see it, so every other run's steps never match.
+pub(super) fn reasoning_deadline_exceeded(
+    render_config: &serde_json::Value,
+    raw_finish_reason: Option<&str>,
+) -> bool {
+    render_config
+        .get(broca_provider::wire::FrozenRenderConfig::PERSISTENT_REASONING_MEMBER)
+        .is_some()
+        && broca_provider::persistent_reasoning::deadline_exceeded(raw_finish_reason)
+}
+
+/// Whether the run's last recorded step was cut off by its reasoning deadline and its end was
+/// never written: a crash came between the step's end and the run's. The step's end keeps the
+/// provider's terminal token (`StepEnd::fallback`), so a resume ends the run as the live path
+/// would have.
+pub(super) async fn resumed_reasoning_deadline<W: Writer>(
+    writer: &W,
+    render_config: &serde_json::Value,
+) -> Result<bool, LoopError> {
+    let run = run_state(writer);
+    if run.last_finish_reason != Some(FinishReason::Other)
+        || render_config
+            .get(broca_provider::wire::FrozenRenderConfig::PERSISTENT_REASONING_MEMBER)
+            .is_none()
+    {
+        return Ok(false);
+    }
+    let mut records = writer.open_run_tail(&run.run_id, 0).await?;
+    if records.is_empty() {
+        records = writer.open_log_records().await?;
+    }
+    Ok(records
+        .iter()
+        .rev()
+        .find_map(|(_, record)| match record {
+            Record::StepEnd(end) if end.run_id == run.run_id => Some(end),
+            _ => None,
+        })
+        .filter(|end| end.step_id == run.completed_steps)
+        .and_then(|end| end.fallback.as_ref())
+        .is_some_and(|fallback| {
+            reasoning_deadline_exceeded(
+                render_config,
+                fallback.parse()["raw_finish_reason"].as_str(),
+            )
+        }))
 }

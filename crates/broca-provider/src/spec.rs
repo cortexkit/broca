@@ -182,6 +182,12 @@ pub struct ModelSpec {
     /// `false`: most providers lose the cache on an effort change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort_change_cache: Option<bool>,
+    /// `capability.persistent_reasoning`: the served model takes a time budget in place of a
+    /// reasoning effort (OpenAI's persistent reasoning). `None` when the catalog states nothing,
+    /// which is unknown, never a claim either way; a value that is not a boolean also reads as
+    /// `None`. No admission reads it yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persistent_reasoning: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_date: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -45,7 +45,8 @@ pub(super) fn original_input<'a>(
 }
 
 /// The open batch's calls that already have intents and are still to be answered: a call a
-/// provider holds, with its held reply, and a call queued behind one, never sent.
+/// provider holds, with its held reply, a call queued behind one, never sent, and a runner-owned
+/// sleep that a resume finishes.
 pub(super) fn known_calls<W: Writer>(writer: &W) -> Vec<Known> {
     let Some(batch) = run_state(writer).open_batch.as_ref() else {
         return Vec::new();
@@ -54,10 +55,11 @@ pub(super) fn known_calls<W: Writer>(writer: &W) -> Vec<Known> {
         .filter(|position| {
             matches!(
                 batch.state(*position),
-                CallState::ProviderHeld | CallState::HeldSuccessor
+                CallState::ProviderHeld | CallState::HeldSuccessor | CallState::Sleeping
             )
         })
         .map(|position| Known {
+            sleep: batch.sleep(position),
             id: batch.id(position).clone(),
             routed: batch.calls[position].routed,
             key: batch.key(position).map(str::to_owned),
@@ -88,6 +90,8 @@ pub(crate) struct Known {
     /// The input its intent recorded when a hook, an approval or a routing selection changed the
     /// model's call; sent instead of the model's.
     pub args: Option<serde_json::Value>,
+    /// A runner-owned sleep that started: when it started and when it wakes.
+    pub sleep: Option<(u64, u64)>,
 }
 
 /// A resumed successor may send for the first time, but only to the module its intent named.
@@ -156,6 +160,7 @@ async fn tool_routes_durable_provenance_without_a_rebuilt_fact_blocks_resume() {
         held: None,
         held_sequential: false,
         args: None,
+        sleep: None,
     };
     let targets = recorded_targets(&writer, &[known], &HashMap::new(), false, false)
         .await

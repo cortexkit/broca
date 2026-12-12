@@ -63,6 +63,7 @@ fn tool_routes_unsent_interrupted_call_keeps_result_bytes_and_clears_target() {
             hooks: None,
             key_derived: None,
             tool_route: Some(json!({"argument":"machine","value":"laptop"}).into()),
+            wake_at_ms: None,
         }),
         Record::ToolReply(ToolReply {
             run_id: "run".into(),

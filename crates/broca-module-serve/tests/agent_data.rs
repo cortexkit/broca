@@ -1216,6 +1216,7 @@ async fn a_session_with_a_held_call_is_busy_before_prepare() {
             hooks: None,
             key_derived: None,
             tool_route: None,
+            wake_at_ms: None,
         }),
         Record::ToolHeld(ToolHeld {
             batch_id: "approval-batch".into(),

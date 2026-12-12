@@ -2,8 +2,8 @@
 //! a held tool turn is private to the fold.
 
 use super::{
-    Conversation, Delivered, EntryState, Episode, OpenSources, ToolRepetitionState, ToolTurn,
-    WindowChanges,
+    Conversation, Delivered, EntryState, Episode, OpenSources, PersistentDeadline,
+    ToolRepetitionState, ToolTurn, WindowChanges,
 };
 use crate::fuzzing::gen::fields;
 
@@ -70,7 +70,15 @@ fields!(Conversation {
     first_protocol_compaction,
     human_prompts,
     joined_through,
+    persistent_notes,
+    latest_deadline,
     changes,
     open_sources,
     tool_repetition,
+});
+
+fields!(PersistentDeadline {
+    ordinal,
+    item_id,
+    deadline
 });

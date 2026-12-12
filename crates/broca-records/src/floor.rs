@@ -69,6 +69,14 @@ pub const RECORD_FIELDS_FEATURE_V6: &str = "record-fields/v6";
 /// reproduce the cycle guidance in those runs' model-facing prompts.
 pub const RECORD_FIELDS_FEATURE_V7: &str = "record-fields/v7";
 
+/// State roots that may hold a persistent-reasoning run: the frozen `persistent_reasoning`
+/// member of its render config, the provider timing items its replies carry (a
+/// `ProviderItem` content block), the deadline renewals and time reminders recorded before the
+/// requests that carry them (`PersistentNote`), and a runner-owned sleep's wake time
+/// (`ToolIntent.wake_at_ms`). A build that doesn't know them would resume such a run with
+/// different requests, or wake a sleeping run as an unknown outcome.
+pub const PERSISTENT_REASONING_FEATURE: &str = "record-fields/v8";
+
 /// Every feature name this build knows, which `ck-broca --known-features` prints for release
 /// placement to check against the floor.
 pub const KNOWN_FEATURES: &[&str] = &[
@@ -79,6 +87,7 @@ pub const KNOWN_FEATURES: &[&str] = &[
     RECORD_FIELDS_FEATURE_V5,
     RECORD_FIELDS_FEATURE_V6,
     RECORD_FIELDS_FEATURE_V7,
+    PERSISTENT_REASONING_FEATURE,
     SESSION_STORAGE_FEATURE,
     TOOL_ROUTES_FEATURE,
 ];

@@ -682,7 +682,7 @@ fn convert_content<'a>(
             )])),
             ContentBlock::Reasoning { .. } | ContentBlock::RedactedReasoning { .. } => None,
             // Anthropic's server-side fallback handoff means nothing to this family's API: dropped.
-            ContentBlock::ProviderFallback { .. } => None,
+            ContentBlock::ProviderFallback { .. } | ContentBlock::ProviderItem { .. } => None,
         })
         .collect()
 }

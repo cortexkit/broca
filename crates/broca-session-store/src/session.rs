@@ -1070,6 +1070,13 @@ impl<B: SessionBackend> Session<B> {
             self.require_record_feature(broca_records::floor::RECORD_FIELDS_FEATURE_V6)
                 .await?;
         }
+        if records
+            .iter()
+            .any(store_features::record_has_persistent_reasoning)
+        {
+            self.require_record_feature(broca_records::floor::PERSISTENT_REASONING_FEATURE)
+                .await?;
+        }
         let timing = crate::metrics::Phase::Append
             .start()
             .with_session(|| Some(self.addr.0.clone()));

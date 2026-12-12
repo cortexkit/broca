@@ -645,6 +645,8 @@ fn write_node(out: &mut Vec<u8>, node: &Node<'_>, order: Option<&[&str]>) {
                 write_value_bytes(out, &json.parse(), order);
             }
         }
+        // A provider's own item goes out as the provider spelled it.
+        Node::Raw(text) => out.extend_from_slice(text.as_bytes()),
         Node::Array(items) => {
             out.push(b'[');
             for (index, item) in items.iter().enumerate() {

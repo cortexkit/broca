@@ -82,6 +82,7 @@ pub enum BlockKind {
     ToolCall,
     ToolResult,
     ProviderFallback,
+    ProviderItem,
 }
 
 impl BlockKind {
@@ -95,6 +96,7 @@ impl BlockKind {
             ContentBlock::ToolCall(_) => Self::ToolCall,
             ContentBlock::ToolResult(_) => Self::ToolResult,
             ContentBlock::ProviderFallback { .. } => Self::ProviderFallback,
+            ContentBlock::ProviderItem { .. } => Self::ProviderItem,
         }
     }
 }

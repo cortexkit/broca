@@ -1324,7 +1324,12 @@ fn close_open_batch<B: SessionBackend>(
     for id in calls {
         let unknown = match batch.state_of(id) {
             Some(CallState::Dispatched) => true,
-            Some(CallState::NotSent | CallState::HeldSuccessor | CallState::ProviderHeld) => false,
+            Some(
+                CallState::NotSent
+                | CallState::HeldSuccessor
+                | CallState::ProviderHeld
+                | CallState::Sleeping,
+            ) => false,
             Some(CallState::Terminated) | None => continue,
         };
         walk.indeterminate.record_dispatch_terminal(id, unknown);

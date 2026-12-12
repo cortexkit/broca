@@ -1089,6 +1089,13 @@ message! {
         /// already say what was dispatched, and the transcript stores the call as asked.
         #[serde(skip_serializing_if = "Option::is_none")]
         14 opt tool_route: broca_protocol::json::Json,
+        /// For a runner-owned `clock.sleep` call only: when the sleep ends, in milliseconds since
+        /// the Unix epoch, recorded before the wait starts (`dispatched_at_ms` is its start). A
+        /// sleep has no side effect, so a run resumed before it settled sleeps only the time
+        /// left rather than settling the call as an unknown outcome. A reader that doesn't know
+        /// the field would settle it that way and stop the run, so it is must-understand.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        15 opt [must] wake_at_ms: u64,
     }
 }
 
@@ -1465,6 +1472,49 @@ impl PlanNotes {
             }
         }
         refused
+    }
+}
+
+values! {
+    /// What a [`PersistentNote`] adds to a persistent-reasoning run's requests.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+    pub enum PersistentNoteKind {
+        /// An OpenAI API-key run's deadline renewal: the `configuration_update` input item that
+        /// asks for a new 24-hour deadline, sent after the tool results once the latest stored
+        /// `reasoning_deadline` has passed. It has no text: the item is fixed.
+        1 ApiRenewal,
+        /// A ChatGPT run's 12-hour budget renewal: the developer message naming the new task
+        /// deadline, which replaces the previous one.
+        2 DeadlineRenewal,
+        /// A ChatGPT run's `<current_time_reminder>` developer message.
+        3 TimeReminder,
+        /// A ChatGPT run's `<persistent_mode>` developer message, written at the run's start
+        /// when the session has not sent the same instructions before.
+        4 ModeInstructions,
+        /// A ChatGPT run's first budget message (`<developer_instructions>` and the deadline),
+        /// written at the run's start.
+        5 TurnBudget,
+    }
+}
+
+message! {
+    /// Input a persistent-reasoning run adds to its requests, recorded durably before the first
+    /// request that carries it, so a resumed run sends the same bytes. It renders right after
+    /// the conversation message whose ordinal is `anchor` (the newest message placed when the
+    /// note was written; 0 renders it before every message), in every later request of the
+    /// session, after any earlier note at the same anchor. A transcript record because the
+    /// model sees it: it leaves the window with the message it follows, at a compaction cut or a
+    /// revert. It is not a message, so reads, history and step counts never see it.
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+    pub struct PersistentNote {
+        1 req run_id: String,
+        2 req anchor: u64,
+        3 req kind: PersistentNoteKind,
+        /// The developer message's exact text; absent for an API renewal.
+        4 opt text: String,
+        /// When the note was decided, in milliseconds since the Unix epoch: the start of the
+        /// budget it names for a budget or renewal, the time it names for a reminder.
+        5 req at_ms: u64,
     }
 }
 
@@ -2370,6 +2420,7 @@ records! {
         // The conversation fold keeps each message's facts, and shares them with these records.
         8 EntryFacts shared,
         9 TurnFacts shared,
+        10 PersistentNote,
     }
     ledger {
         // One per run, and much larger than the rest.

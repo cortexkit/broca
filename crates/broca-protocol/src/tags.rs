@@ -449,6 +449,8 @@ pub fn part_kind(role: Role, block: &ContentBlock, clean: bool) -> Option<PartKi
         // A server-side fallback handoff is provider bookkeeping, not text the model wrote, so
         // it never shows a number.
         ContentBlock::ProviderFallback { .. } => return None,
+        // Persistent-reasoning timing items are provider bookkeeping too: never numbered.
+        ContentBlock::ProviderItem { .. } => return None,
         ContentBlock::Text { text } | ContentBlock::TextWithState { text, .. } => match role {
             Role::System => PartKind::TurnSystem,
             Role::Assistant => text_kind(&exposed_model_text(clean, text), PartKind::AssistantText),

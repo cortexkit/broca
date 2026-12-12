@@ -927,6 +927,15 @@ impl Value for ContentBlock {
                 put_req(inner, 2, false, to_model);
                 put_opt(inner, 3, false, raw);
             }),
+            // The item is small and must replay whole, so it is written as plain text rather
+            // than as an opaque payload that leaving the open log may prune.
+            ContentBlock::ProviderItem {
+                data,
+                provider_format,
+            } => put_nested(out, 9, false, |inner| {
+                put_req(inner, 1, false, data);
+                crate::codec::put_one(inner, 2, false, provider_format);
+            }),
         }
     }
     fn read(raw: Raw<'_>) -> Result<Self, DecodeError> {
@@ -993,6 +1002,18 @@ impl Value for ContentBlock {
                     from_model: finish_req(from, AT)?,
                     to_model: finish_req(to, AT)?,
                     raw: fallback_raw,
+                })
+            }
+            9 => {
+                let (mut data, mut format) = (None, None);
+                read_fields(raw, AT, |f| match f.number {
+                    1 => take_req(&mut data, f, AT),
+                    2 => take_one(&mut format, f, AT),
+                    _ => skip_unknown(f, AT),
+                })?;
+                Ok(ContentBlock::ProviderItem {
+                    data: finish_req(data, AT)?,
+                    provider_format: finish_req(format, AT)?,
                 })
             }
             other => Err(DecodeError::new(

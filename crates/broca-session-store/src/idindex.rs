@@ -179,6 +179,8 @@ pub fn record_ids(record: &Record) -> Vec<(IdKind, String)> {
         Record::Retention(_) => {}
         // The operational fold keeps the notes since the latest apply; nothing looks one up by id.
         Record::PlanNotes(_) => {}
+        // The operational fold keeps a persistent run's notes; nothing looks one up by id.
+        Record::PersistentNote(_) => {}
         // A steer's send id is part of its receipt, which the queue owns.
         Record::Steer(steer) => {
             let receipt = steer

@@ -299,6 +299,14 @@ pub fn project(
                     }
                     (PartBody::Opaque(opaque), Seal::None)
                 }
+                // A persistent-reasoning timing item is provider bookkeeping the compaction
+                // provider can see but not read, like the fallback handoff.
+                ContentBlock::ProviderItem { data, .. } => (
+                    PartBody::Opaque(
+                        Opaque::new("openai.persistent_item").with_size(data.len() as u64),
+                    ),
+                    Seal::None,
+                ),
             };
             parts.push(Part::new(index.to_string(), body).with_seal(seal));
         }

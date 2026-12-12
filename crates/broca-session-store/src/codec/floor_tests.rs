@@ -6,10 +6,10 @@ use crate::fold::operations::{Operations, Pending, PendingInput, Plan};
 use crate::head::Head;
 use crate::record::{self, PartKind, Record};
 use broca_records::floor::{
-    KNOWN_FEATURES, RECORD_FIELDS_FEATURE_V1 as V1, RECORD_FIELDS_FEATURE_V2 as V2,
-    RECORD_FIELDS_FEATURE_V3 as V3, RECORD_FIELDS_FEATURE_V4 as V4, RECORD_FIELDS_FEATURE_V5 as V5,
-    RECORD_FIELDS_FEATURE_V6 as V6, RECORD_FIELDS_FEATURE_V7 as V7, TOOL_ROUTES_FEATURE,
-    WRITTEN_RECORD_FIELDS_FEATURES,
+    KNOWN_FEATURES, PERSISTENT_REASONING_FEATURE as V8, RECORD_FIELDS_FEATURE_V1 as V1,
+    RECORD_FIELDS_FEATURE_V2 as V2, RECORD_FIELDS_FEATURE_V3 as V3, RECORD_FIELDS_FEATURE_V4 as V4,
+    RECORD_FIELDS_FEATURE_V5 as V5, RECORD_FIELDS_FEATURE_V6 as V6, RECORD_FIELDS_FEATURE_V7 as V7,
+    TOOL_ROUTES_FEATURE, WRITTEN_RECORD_FIELDS_FEATURES,
 };
 use std::any::TypeId;
 use std::collections::BTreeSet;
@@ -48,6 +48,7 @@ const MESSAGES: &[MessageCoverage] = &[
         (32, "render_identity", V1),
     ]),
     message::<record::StepEnd>(&[(15, "by_model", V1)]),
+    message::<record::ToolIntent>(&[(15, "wake_at_ms", V8)]),
     message::<record::Pause>(&[(6, "spend_limit", V6)]),
     message::<record::View>(&[
         (4, "built_through", V1),
@@ -91,6 +92,11 @@ const MESSAGES: &[MessageCoverage] = &[
         (34, "released_at_ms", V1),
     ]),
     message::<Plan>(&[(13, "notes", V1)]),
+    message::<crate::fold::operations::Call>(&[(9, "wake_at_ms", V8), (10, "slept_from_ms", V8)]),
+    message::<crate::fold::conversation::Conversation>(&[
+        (17, "persistent_notes", V8),
+        (18, "latest_deadline", V8),
+    ]),
 ];
 
 const KINDS: &[FloorRow] = &[
@@ -104,6 +110,7 @@ const KINDS: &[FloorRow] = &[
     (7, "Marker", V1),
     (8, "EntryFacts", V1),
     (9, "TurnFacts", V1),
+    (10, "PersistentNote", V8),
     // Ledger
     (64, "RunStart", V1),
     (65, "RunEnd", V1),
@@ -165,6 +172,7 @@ const RENDER_CONFIG_MEMBERS: &[(&str, &str)] = &[
     ("preserved_reasoning", V2),
     ("refusal_fallback_mode", V3),
     ("refusal_fallback_plan", V3),
+    ("persistent_reasoning", V8),
 ];
 
 // The repetition marker belongs to the runner, not the provider's FrozenRenderConfig. Earlier
@@ -400,5 +408,126 @@ fn codec_floor_coverage() {
             .collect::<BTreeSet<_>>(),
         listed.union(&skippable).copied().collect::<BTreeSet<_>>(),
         "update the refusal schedule member feature-floor coverage table",
+    );
+}
+
+/// Persistent-reasoning runs are understood but never written yet: no admission produces one
+/// until a later release, one ahead of any writer.
+#[test]
+fn persistent_reasoning_floor_is_reader_only() {
+    check_floor(V8);
+    assert!(!WRITTEN_RECORD_FIELDS_FEATURES.contains(&V8));
+    assert!(KINDS.contains(&(10, "PersistentNote", V8)));
+    assert!(RENDER_CONFIG_MEMBERS.contains(&("persistent_reasoning", V8)));
+}
+
+/// A build from before persistent reasoning refuses a sleeping call's intent and the fold state
+/// holding it, rather than settle the sleep as a call that may have run.
+#[test]
+fn an_older_reader_refuses_a_sleep_intent_and_its_fold_state() {
+    use super::put_one;
+
+    let intent = record::ToolIntent {
+        run_id: "run".into(),
+        batch_id: "run-b1".into(),
+        tool_call_id: broca_protocol::ids::ToolCallId("call_1".into()),
+        tool_name: Some("clock.sleep".into()),
+        module_id: None,
+        args_digest: super::Digest([7; 32]),
+        args: None,
+        call_key: Some("s:4".into()),
+        approval_digest: None,
+        dispatched_at_ms: Some(1_000),
+        schema_pin: None,
+        hooks: None,
+        key_derived: None,
+        tool_route: None,
+        wake_at_ms: Some(6_000),
+    };
+    let record = Record::ToolIntent(intent.clone());
+    let bytes = record.encode_body();
+    assert_eq!(Record::decode(71, &bytes).unwrap(), record);
+    crate::message! {
+        @fixture
+        #[derive(Debug)]
+        struct PreviousToolIntent {
+            1 req run_id: String,
+            2 req batch_id: String,
+            3 req tool_call_id: broca_protocol::ids::ToolCallId,
+            4 opt tool_name: String,
+            5 opt module_id: String,
+            6 req args_digest: super::Digest,
+            7 opt args: broca_protocol::json::Json,
+            8 opt call_key: String,
+            9 opt approval_digest: String,
+            10 opt dispatched_at_ms: u64,
+            11 opt schema_pin: broca_protocol::json::Json,
+            12 opt hooks: broca_protocol::json::Json,
+            13 opt key_derived: bool,
+            14 opt tool_route: broca_protocol::json::Json,
+        }
+    }
+    assert_eq!(
+        PreviousToolIntent::decode(&bytes).unwrap_err().kind,
+        super::DecodeErrorKind::MustUnderstand { field: 15 }
+    );
+    // An ordinary intent keeps the bytes an older reader takes.
+    let plain = Record::ToolIntent(record::ToolIntent {
+        wake_at_ms: None,
+        ..intent
+    });
+    assert!(PreviousToolIntent::decode(&plain.encode_body()).is_ok());
+
+    let mut call = Vec::new();
+    put_one(
+        &mut call,
+        1,
+        false,
+        &broca_protocol::ids::ToolCallId("call_1".into()),
+    );
+    put_one(&mut call, 2, false, &true);
+    put_one(&mut call, 9, true, &6_000_u64);
+    put_one(&mut call, 10, true, &1_000_u64);
+    crate::message! {
+        @fixture
+        #[derive(Debug)]
+        struct PreviousCall {
+            1 req id: broca_protocol::ids::ToolCallId,
+            2 req intent: bool,
+            3 opt held: bool,
+            4 opt terminal: record::CallOutcome,
+            5 opt key: String,
+            6 opt held_reply: record::ToolHeld,
+            7 opt args: broca_protocol::json::Json,
+            8 req routed: bool,
+        }
+    }
+    assert_eq!(
+        PreviousCall::decode(&call).unwrap_err().kind,
+        super::DecodeErrorKind::MustUnderstand { field: 9 }
+    );
+}
+
+/// The stored provider item is a content block an older build can't read, so it refuses the
+/// whole message rather than drop the item and send different bytes.
+#[test]
+fn provider_items_round_trip_and_an_unknown_block_is_refused() {
+    use broca_protocol::content::{ContentBlock, EncryptedReasoningFormat};
+    let block = ContentBlock::ProviderItem {
+        data: r#"{"type":"reasoning_deadline","id":"rd_1","deadline":"2026-12-08T14:00:00Z","reason":"activated"}"#.into(),
+        provider_format: EncryptedReasoningFormat::OpenAiResponses,
+    };
+    let mut bytes = Vec::new();
+    block.write(&mut bytes);
+    assert_eq!(ContentBlock::read(Raw::Len(&bytes)).unwrap(), block);
+    // The same block under a variant number this build doesn't know, as an older build sees
+    // variant 9.
+    let mut unknown = bytes.clone();
+    // The variant's key comes first: field 9, length-delimited, as a two-byte varint.
+    assert_eq!(unknown[..2], [0x92, 0x01]);
+    unknown[0] = 0xf2;
+    assert_eq!(
+        ContentBlock::read(Raw::Len(&unknown)).unwrap_err().kind,
+        super::DecodeErrorKind::UnknownVariant(15)
     );
 }

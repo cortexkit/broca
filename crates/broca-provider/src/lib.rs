@@ -36,6 +36,7 @@ pub mod media_render;
 pub mod media_request;
 pub mod normalize;
 mod opencode_go;
+pub mod persistent_reasoning;
 pub mod person_media;
 pub mod policy;
 pub mod reasoning;

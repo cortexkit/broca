@@ -258,6 +258,24 @@ state! {
             reset: "never",
             bound: Bound::Fixed,
         },
+        /// A persistent-reasoning run's renewals and time reminders whose records are in the
+        /// window, in record order. A request renders each right after the message it is
+        /// anchored to. A seal empties them with the window, whose records are folded again,
+        /// and carries forward the latest instructions, budget and renewals from below the cut
+        /// (see [`Conversation::seal_window`]).
+        17 rep pub [must] persistent_notes: crate::record::PersistentNote => {
+            owner: "run loop",
+            reset: "never",
+            bound: Bound::Window,
+        },
+        /// The newest `reasoning_deadline` item an assistant message stored, which a persistent
+        /// API-key run renews against. Kept across a compaction cut, which can remove the
+        /// message that carried it.
+        18 opt pub [must] latest_deadline: PersistentDeadline => {
+            owner: "run loop",
+            reset: "never",
+            bound: Bound::Fixed,
+        },
     }
     runtime {
         /// Which placed window messages changed after they were placed, for a reader that keeps
@@ -473,6 +491,83 @@ impl WindowChanges {
 /// The most change points [`Conversation::sealed_episodes`] keeps besides the session's first run.
 pub const SEALED_EPISODES_CAP: usize = 64;
 
+crate::message! {
+    /// The newest `reasoning_deadline` item a persistent API-key run's replies carried: where it
+    /// is, its id, and the deadline as the provider wrote it (RFC 3339), absent when the item
+    /// had none. The run loop reads the deadline; the store only keeps it.
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+    pub struct PersistentDeadline {
+        /// The ordinal of the assistant message that carried it.
+        1 req ordinal: u64,
+        2 req item_id: String,
+        3 opt deadline: String,
+    }
+}
+
+impl PersistentDeadline {
+    /// The last `reasoning_deadline` provider item in `message`, placed at `ordinal`.
+    fn newest_in(message: &Message, ordinal: u64) -> Option<Self> {
+        message.content.iter().rev().find_map(|block| {
+            let ContentBlock::ProviderItem { data, .. } = block else {
+                return None;
+            };
+            let item: serde_json::Value = serde_json::from_str(data).ok()?;
+            (item.get("type")?.as_str()? == "reasoning_deadline").then(|| Self {
+                ordinal,
+                item_id: item
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                deadline: item
+                    .get("deadline")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned),
+            })
+        })
+    }
+}
+
+/// The notes a compaction cut at `first_kept` carries into the new window, anchored before its
+/// first message: the latest persistent-mode instructions, the latest budget and the renewal
+/// after it, and the latest API-key renewal when it renewed the newest deadline (the one at
+/// `deadline_at`), so a long persistent run keeps its instructions and deadline. A renewal of an
+/// older deadline is dropped: moved to the window's start it would read as renewing the newest
+/// one. Reminders are not carried: a new window gets a fresh one, as in Codex. Notes at or above
+/// the cut are left out, since the open log's records place them again.
+fn carried_notes(
+    notes: &[crate::record::PersistentNote],
+    first_kept: u64,
+    deadline_at: Option<u64>,
+) -> Vec<crate::record::PersistentNote> {
+    use crate::record::PersistentNoteKind as Kind;
+    let below: Vec<_> = notes
+        .iter()
+        .filter(|note| note.anchor < first_kept)
+        .collect();
+    let latest = |kinds: &[Kind]| below.iter().rposition(|note| kinds.contains(&note.kind));
+    let budget = latest(&[Kind::TurnBudget]);
+    let renewal =
+        latest(&[Kind::DeadlineRenewal]).filter(|at| budget.is_none_or(|budget| *at > budget));
+    let mut keep: Vec<usize> = [
+        latest(&[Kind::ModeInstructions]),
+        budget,
+        renewal,
+        latest(&[Kind::ApiRenewal])
+            .filter(|at| deadline_at.is_some_and(|deadline| below[*at].anchor >= deadline)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    keep.sort_unstable();
+    keep.into_iter()
+        .map(|at| crate::record::PersistentNote {
+            anchor: first_kept.saturating_sub(1),
+            ..below[at].clone()
+        })
+        .collect()
+}
+
 impl Conversation {
     pub fn new(appends_in_conversation: bool) -> Self {
         Self {
@@ -492,6 +587,8 @@ impl Conversation {
             first_protocol_compaction: false,
             human_prompts: 0,
             joined_through: None,
+            persistent_notes: Vec::new(),
+            latest_deadline: None,
             changes: WindowChanges::default(),
             open_sources: OpenSources::default(),
             tool_repetition: ToolRepetitionState::default(),
@@ -547,6 +644,8 @@ impl Conversation {
             first_protocol_compaction: self.first_protocol_compaction,
             human_prompts: self.human_prompts,
             joined_through: self.joined_through,
+            persistent_notes: Vec::new(),
+            latest_deadline: self.latest_deadline.clone(),
             changes: WindowChanges::default(),
             open_sources: self.open_sources.clone(),
             tool_repetition: ToolRepetitionState::default(),
@@ -554,11 +653,16 @@ impl Conversation {
     }
 
     /// Empties the window, keeping the count of placed messages and any held tool turn. A
-    /// checkpoint carries no window: it's rebuilt from the log's own records.
+    /// checkpoint carries no window: it's rebuilt from the log's own records. Persistent notes
+    /// a compaction cut carried to the window's start (anchored before its first message) are
+    /// kept, as no record of the log places them again.
     pub fn clear_window(&mut self) {
         self.messages.clear();
         self.entries.clear();
         self.episodes.clear();
+        let window_start = self.window_start();
+        self.persistent_notes
+            .retain(|note| note.anchor < window_start);
         self.tool_repetition.0 = None;
         self.changes.everything();
     }
@@ -576,6 +680,13 @@ impl Conversation {
     ) -> Result<(), FoldError> {
         self.messages.clear();
         self.entries.clear();
+        self.persistent_notes = carried_notes(
+            &self.persistent_notes,
+            first_kept,
+            self.latest_deadline
+                .as_ref()
+                .map(|deadline| deadline.ordinal),
+        );
         self.window_repetition = None;
         self.tool_repetition.0 = None;
         self.changes.everything();
@@ -766,6 +877,7 @@ impl Conversation {
         before.open_entry = None;
         before.episodes.retain(|episode| episode.start < ordinal);
         before.tool_repetition.0 = None;
+        before.persistent_notes.retain(|note| note.anchor < ordinal);
         before.changes.everything();
         Some(before)
     }
@@ -801,6 +913,11 @@ impl Conversation {
                 self.place(Arc::clone(&input.message), EntryState::default(), sources());
             }
             Record::Assistant(assistant) => {
+                if let Some(deadline) =
+                    PersistentDeadline::newest_in(&assistant.message, self.placed + 1)
+                {
+                    self.latest_deadline = Some(deadline);
+                }
                 if let Some(episode) = self
                     .episodes
                     .last_mut()
@@ -1004,6 +1121,17 @@ impl Conversation {
                 }
             }
             Record::Marker(marker) => self.marker = Some(marker.clone()),
+            // A note follows the newest message placed when it was written, so a note anchored
+            // after a message the conversation hasn't placed is a record out of order.
+            Record::PersistentNote(note) => {
+                if note.anchor > self.placed {
+                    return Err(FoldError::FactsWithoutEntry(note.anchor));
+                }
+                // A note kept across a window rebuild is folded once.
+                if !self.persistent_notes.contains(note) {
+                    self.persistent_notes.push(note.clone());
+                }
+            }
             Record::SetupStub(stub) => {
                 self.render_config = stub
                     .parts

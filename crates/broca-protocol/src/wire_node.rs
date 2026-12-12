@@ -28,6 +28,10 @@ pub enum Node<'a> {
     /// A JSON value held as its canonical text, such as a tool input schema or call input. The
     /// canonical writer copies the text directly.
     Json(&'a Json),
+    /// A JSON value exactly as a provider spelled it (its key order, whitespace and escapes),
+    /// written byte for byte: a provider item the request must send back unchanged. The caller
+    /// has checked that the text is one JSON value.
+    Raw(Cow<'a, str>),
     Array(Vec<Node<'a>>),
     /// An object's members. The writer orders them, so their order here is free. A key appears
     /// at most once: [`Node::insert`] replaces an existing member.
@@ -166,6 +170,7 @@ impl<'a> Node<'a> {
             Node::Value(_) => 16,
             Node::Str(text) => text.len() + 2,
             Node::Json(json) => json.text().len(),
+            Node::Raw(text) => text.len(),
             Node::Array(items) => 2 + items.iter().map(|item| item.len_hint() + 1).sum::<usize>(),
             Node::Object(members) => {
                 2 + members
@@ -202,6 +207,7 @@ impl<'a> Node<'a> {
             Node::Str(text) => serde_json::to_writer(&mut *out, text.as_ref())
                 .expect("writing a string to memory never fails"),
             Node::Json(json) => put(out, json.text().as_bytes()),
+            Node::Raw(text) => put(out, text.as_bytes()),
             Node::Array(items) => {
                 put(out, b"[");
                 for (index, item) in items.iter().enumerate() {
@@ -255,6 +261,7 @@ impl<'a> Node<'a> {
             Node::Value(value) => value.as_ref().clone(),
             Node::Str(text) => Value::String(text.to_string()),
             Node::Json(json) => json.parse(),
+            Node::Raw(text) => serde_json::from_str(text).unwrap_or(Value::Null),
             Node::Array(items) => Value::Array(items.iter().map(Node::to_value).collect()),
             Node::Object(members) => Value::Object(
                 members
@@ -330,7 +337,9 @@ mod tests {
                 }
                 put(out, b"}");
             }
-            Node::Value(_) | Node::Str(_) | Node::Json(_) => node.write_canonical(out),
+            Node::Value(_) | Node::Str(_) | Node::Json(_) | Node::Raw(_) => {
+                node.write_canonical(out)
+            }
         }
     }
 

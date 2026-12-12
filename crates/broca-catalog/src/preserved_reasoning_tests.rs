@@ -175,3 +175,47 @@ fn preserved_reasoning_admission_and_resume_render_identical_bytes_after_catalog
         assert_ne!(resolve(model, None).provider.render_request(&call), body);
     }
 }
+
+/// No admission path produces a persistent run yet: a model the catalog says takes persistent
+/// reasoning resolves exactly as it did before the fact existed, and asking for the mode by
+/// variant is refused as any variant the model doesn't define is.
+#[test]
+fn a_persistent_reasoning_model_still_admits_only_ordinary_runs() {
+    let _held = crate::test_catalog_lock()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let model = "openai/gpt-test";
+    let fact = |value: Option<bool>| {
+        let mut row = row("@ai-sdk/openai", Some(true), None);
+        if let Some(value) = value {
+            row["capability.persistent_reasoning"] = json!(value);
+        }
+        row
+    };
+    install(json!({ (model): fact(None) }));
+    let before = resolve(model, None).provider.render_config_blob();
+    install(json!({ (model): fact(Some(true)) }));
+    let after = resolve(model, None).provider.render_config_blob();
+    assert_eq!(after, before);
+    assert!(after.get("persistent_reasoning").is_none());
+    assert_eq!(
+        after["renderer_version"],
+        broca_provider::families::renderer_version_for(WireFamilyId::OpenAiResponses)
+    );
+    let refused = resolve_catalog_episode_with_client(
+        model,
+        Some(2048),
+        &AuthMode::Secret("test-secret".to_string()),
+        &ResolveOptions {
+            variant: Some("persistent"),
+            ..Default::default()
+        },
+        broca_provider::build_provider_http_client(),
+        EpisodeRenderConfig::default(),
+    );
+    assert!(
+        matches!(refused, Err(ResolutionError::VariantUnsupported(_))),
+        "{:?}",
+        refused.map(|_| ())
+    );
+}

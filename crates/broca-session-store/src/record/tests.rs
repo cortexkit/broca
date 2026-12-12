@@ -276,6 +276,7 @@ fn one_of_each() -> Vec<Record> {
             hooks: None,
             key_derived: None,
             tool_route: None,
+            wake_at_ms: None,
         }),
         Record::ToolOutcome(ToolOutcome {
             yielded_by: None,
@@ -915,4 +916,34 @@ fn client_mode_records_keep_the_bytes_an_older_reader_was_checked_on() {
         std::fs::write(path, &text).unwrap();
     }
     assert_eq!(text, include_str!("rollback_fixture.txt"));
+}
+
+#[test]
+fn persistent_notes_keep_their_kind_number_and_bytes() {
+    // A persistent run's notes render byte for byte in every later request, including after a
+    // restart, so the kind number and encoding are pinned. A transcript record: the model sees
+    // what it adds.
+    let record = Record::PersistentNote(PersistentNote {
+        run_id: "r".into(),
+        anchor: 7,
+        kind: PersistentNoteKind::TimeReminder,
+        text: Some("t".into()),
+        at_ms: 300,
+    });
+    assert_eq!(record.kind(), 10);
+    assert_eq!(record.stream(), Stream::Transcript);
+    let body = record.encode_body();
+    assert_eq!(
+        crate::codec::hex(&body),
+        concat!("120172", "2007", "3003", "420174", "50ac02")
+    );
+    assert_eq!(Record::decode(10, &body).unwrap(), record);
+    let renewal = Record::PersistentNote(PersistentNote {
+        run_id: "r".into(),
+        anchor: 7,
+        kind: PersistentNoteKind::ApiRenewal,
+        text: None,
+        at_ms: 300,
+    });
+    assert_eq!(Record::decode(10, &renewal.encode_body()).unwrap(), renewal);
 }

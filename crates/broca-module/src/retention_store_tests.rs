@@ -1969,6 +1969,7 @@ async fn a_deletion_withdraws_the_calls_a_provider_still_holds_first() {
             hooks: None,
             key_derived: None,
             tool_route: None,
+            wake_at_ms: None,
         })
     };
     let held = |id: &str| {

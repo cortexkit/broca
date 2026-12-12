@@ -111,7 +111,8 @@ fn legacy_verbatim_ids(prompt: &[Message]) -> (String, String) {
                     })),
                     ContentBlock::Reasoning { .. }
                     | ContentBlock::RedactedReasoning { .. }
-                    | ContentBlock::ProviderFallback { .. } => None,
+                    | ContentBlock::ProviderFallback { .. }
+                    | ContentBlock::ProviderItem { .. } => None,
                 })
                 .collect::<Vec<_>>();
             json!({

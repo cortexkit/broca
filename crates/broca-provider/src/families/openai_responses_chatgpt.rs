@@ -449,7 +449,8 @@ impl WireFamily for OpenAiResponsesChatgpt {
                 EncryptedReasoningFormat::OpenAiResponsesChatgpt,
             )
             .without_service_tier_reporting()
-            .with_text_state(frozen.provider_text_state),
+            .with_text_state(frozen.provider_text_state)
+            .with_persistent(frozen),
         })
     }
 }
