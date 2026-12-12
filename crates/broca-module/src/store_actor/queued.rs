@@ -12,9 +12,14 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         mut start: Start,
         delivery: broca_protocol::Delivery,
         mut reply: oneshot::Sender<SendOutcome>,
+        mut mailbox: Option<&mut Commands>,
+        phases: &mut send_preview::SendPhases,
     ) {
         let outcome = async {
-            self.freeze_plan(&mut start).await?;
+            let plan_started = std::time::Instant::now();
+            let frozen = self.freeze_plan(&mut start, mailbox.as_deref_mut(), phases).await;
+            phases.plan += plan_started.elapsed();
+            frozen?;
             let staged = self.stage_media(&mut start.request, None).await?;
             for item in &staged {
                 self.held.hold(&item.reference, Arc::clone(&item.bytes));
@@ -24,6 +29,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 .retention
                 .map(|_| (self.now_ms)())
                 .or_else(broca_core::clock::epoch_millis);
+            let hook_started = std::time::Instant::now();
             let prepared = self
                 .transform_input(
                     start.request.input.clone(),
@@ -33,7 +39,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     at_ms,
                     &mut reply,
                 )
-                .await
+                .await;
+            phases.hooks += hook_started.elapsed();
+            let prepared = prepared
                 .map_err(|outcome| {
                     warn_refusal(&self.key, Some(&start.run_id.0), "input preparation failed", &outcome);
                     match outcome {
@@ -74,8 +82,15 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .map(|_| crate::actor::pre_user::refusal_error());
         start.request.input = prepared.input;
         start.prepared.hooks = prepared.hooks;
-        self.start_run(start, None, Some(reply), StoreRunMode::Fresh)
-            .await;
+        self.start_run_with_preview(
+            start,
+            None,
+            Some(reply),
+            StoreRunMode::Fresh,
+            mailbox,
+            phases,
+        )
+        .await;
     }
 
     /// The submission id of the first queued send that starts a run on an idle session: a plain

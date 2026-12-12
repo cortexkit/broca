@@ -42,6 +42,54 @@ pub(super) fn report_reconcile(key: &broca_protocol::BindIdentity, generation: O
 }
 
 impl<B: SessionBackend + Send + Sync + 'static> super::StoreActor<B> {
+    pub(super) fn history_preview(&self) -> HistoryPreview<'_, B> {
+        HistoryPreview {
+            session: &self.session,
+            key: &self.key,
+            parts: &self.parts,
+            readers: self.readers.as_ref(),
+            media: self.media.for_run(),
+            request_shapes: &self.request_shapes,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) async fn late_note_apply(&self) -> broca_core::run::NoteRouteApply {
+        self.history_preview().late_note_apply().await
+    }
+
+    pub(super) async fn last_send(&self) -> Result<Option<LastSend>, String> {
+        self.history_preview().last_send().await
+    }
+
+    pub(super) async fn replay_shape_request(
+        &self,
+        attempt: &broca_session_store::record::Attempt,
+        digest: &str,
+    ) -> Result<super::recorded_warm::RequestReplay, String> {
+        self.history_preview()
+            .replay_shape_request(attempt, digest)
+            .await
+    }
+
+    pub(super) async fn rebuild_shape(
+        &self,
+        replay: &super::recorded_warm::RequestReplay,
+    ) -> Result<Arc<RequestShape>, String> {
+        self.history_preview().rebuild_shape(replay).await
+    }
+}
+
+pub(super) struct HistoryPreview<'a, B: SessionBackend> {
+    pub(super) session: &'a broca_session_store::session::Session<B>,
+    pub(super) key: &'a broca_protocol::BindIdentity,
+    pub(super) parts: &'a broca_session_loop::parts::SharedParts,
+    pub(super) readers: Option<&'a Arc<dyn Fn() -> B + Send + Sync>>,
+    pub(super) media: crate::store_media::RunMedia,
+    pub(super) request_shapes: &'a broca_core::request_shape::RequestShapes,
+}
+
+impl<B: SessionBackend + Send + Sync + 'static> HistoryPreview<'_, B> {
     pub(super) async fn late_note_apply(&self) -> broca_core::run::NoteRouteApply {
         let route = async {
             let last = self.last_send().await.ok()??;
@@ -102,7 +150,7 @@ impl<B: SessionBackend + Send + Sync + 'static> super::StoreActor<B> {
                 .as_ref()
                 .is_some_and(|telemetry| telemetry.parse()["sent_on_primary"] == true)
         {
-            let config = broca_session_loop::run::run_config_of_start(&start, &self.parts)
+            let config = broca_session_loop::run::run_config_of_start(&start, self.parts)
                 .map_err(|error| format!("read last sending run's render config: {error:?}"))?;
             let configured_fallback = ["refusal_fallback", "refusal_fallback_plan"]
                 .into_iter()
@@ -132,8 +180,9 @@ impl<B: SessionBackend + Send + Sync + 'static> super::StoreActor<B> {
         &self,
         attempt: &broca_session_store::record::Attempt,
         input: &[Message],
+        phases: &mut super::send_preview::HistoryPhases,
     ) -> bool {
-        match Box::pin(self.exact_history_ride(attempt, input)).await {
+        match Box::pin(self.exact_history_ride(attempt, input, phases)).await {
             Ok(rides) => rides,
             Err(error) => {
                 tracing::debug!(session = %self.key.session, %error, "the previous request could not be compared");
@@ -146,6 +195,7 @@ impl<B: SessionBackend + Send + Sync + 'static> super::StoreActor<B> {
         &self,
         attempt: &broca_session_store::record::Attempt,
         input: &[Message],
+        phases: &mut super::send_preview::HistoryPhases,
     ) -> Result<bool, String> {
         let current_freeze = self.session.operations().run.as_ref().is_some_and(|run| {
             run.run_id == attempt.run_id
@@ -167,36 +217,51 @@ impl<B: SessionBackend + Send + Sync + 'static> super::StoreActor<B> {
         // A run can start without sending anything, or refreeze after a send. In either case
         // the current freeze can differ from the one that built the last actual request.
         let replay = if held.is_none() || !current_freeze {
-            Some(self.replay_shape_request(attempt, &digest).await?)
+            let started = std::time::Instant::now();
+            let replay = self.replay_shape_request(attempt, &digest).await;
+            phases.replay += started.elapsed();
+            Some(replay?)
         } else {
             None
         };
         let previous = match (held, replay.as_ref()) {
             (Some(shape), _) => shape,
-            (None, Some(replay)) => self.rebuild_shape(replay).await?,
+            (None, Some(replay)) => {
+                let started = std::time::Instant::now();
+                let rebuilt = self.rebuild_shape(replay).await;
+                phases.render += started.elapsed();
+                rebuilt?
+            }
             (None, None) => unreachable!("a cache miss needs a replay"),
         };
         let previous_config = replay.as_ref().map(|replay| &replay.request);
-        let (mut opts, config, tags) = broca_session_loop::run::next_history_request(
-            &self.session,
-            &self.parts,
-            &self.key,
+        let started = std::time::Instant::now();
+        let history = broca_session_loop::run::next_history_request(
+            self.session,
+            self.parts,
+            self.key,
             target.as_ref(),
             previous_config,
         )
-        .await
-        .map_err(|error| format!("render the next request's history: {error:?}"))?;
+        .await;
+        phases.replay += started.elapsed();
+        let (mut opts, config, tags) =
+            history.map_err(|error| format!("render the next request's history: {error:?}"))?;
         let frozen = render_config(&config, target.as_ref())?;
-        let body = self
+        let started = std::time::Instant::now();
+        let rendered = self
             .shape_body(
                 &frozen,
                 &opts,
                 tags,
                 self.session.next_seq().saturating_sub(1),
             )
-            .await?;
-        let candidate = request_shape::from_body(frozen.family_id, &body)?;
-        run_start_rides(&previous, &candidate, input, async {
+            .await
+            .and_then(|body| request_shape::from_body(frozen.family_id, &body));
+        phases.render += started.elapsed();
+        let candidate = rendered?;
+        let started = std::time::Instant::now();
+        let rides = run_start_rides(&previous, &candidate, input, async {
             opts.prompt.extend_from_slice(input);
             let body = self
                 .shape_body(
@@ -208,7 +273,9 @@ impl<B: SessionBackend + Send + Sync + 'static> super::StoreActor<B> {
                 .await?;
             Ok(request_shape::from_body(frozen.family_id, &body)?.endings)
         })
-        .await
+        .await;
+        phases.render += started.elapsed();
+        rides
     }
 
     pub(super) async fn replay_shape_request(
@@ -217,10 +284,10 @@ impl<B: SessionBackend + Send + Sync + 'static> super::StoreActor<B> {
         digest: &str,
     ) -> Result<super::recorded_warm::RequestReplay, String> {
         let replay = super::recorded_warm::recorded_request(
-            &self.session,
-            self.readers.as_ref().map(|readers| readers()),
-            &self.parts,
-            &self.key,
+            self.session,
+            self.readers.map(|readers| readers()),
+            self.parts,
+            self.key,
             &attempt.run_id,
             Some(attempt.step_id),
             super::recorded_warm::Through::Request,
@@ -272,7 +339,6 @@ impl<B: SessionBackend + Send + Sync + 'static> super::StoreActor<B> {
             // the request-byte limits a plain wire render would not check.
             return self
                 .media
-                .for_run()
                 .render(&config, opts, render_tags, None)
                 .map_err(|error| error.message);
         }
@@ -287,18 +353,20 @@ impl<B: SessionBackend + Send + Sync + 'static> super::StoreActor<B> {
             .await
             .map_err(|error| format!("read the request's media history: {error:?}"))?;
         let index = crate::store_media::SessionIndex::from_history(
-            &self.session,
+            self.session,
             reader(),
             history,
             through,
-            &self.parts,
+            self.parts,
         );
         index
             .for_run()
             .render(&config, opts, render_tags, None)
             .map_err(|error| error.message)
     }
+}
 
+impl<B: SessionBackend + Send + Sync + 'static> super::StoreActor<B> {
     pub(super) async fn reported_cache_lapsed(
         &self,
         send: Option<&CacheSend>,
@@ -582,6 +650,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             actor
+                .history_preview()
                 .shape_body(&frozen, &opts, false, 0)
                 .await
                 .unwrap_err(),

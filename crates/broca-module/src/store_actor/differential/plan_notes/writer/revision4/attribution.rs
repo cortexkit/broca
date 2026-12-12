@@ -63,7 +63,7 @@ pub(super) async fn assert_unknown_route_keeps_the_plan_waiting(
         .unwrap();
     remove_telemetry_member(attempt, "routed_model");
     append(&mut session, &records).await;
-    let actor = crate::store_actor::StoreActor::new(
+    let mut actor = crate::store_actor::StoreActor::new(
         module.key.clone(),
         session,
         executor.clone(),
@@ -71,7 +71,14 @@ pub(super) async fn assert_unknown_route_keeps_the_plan_waiting(
     )
     .with_clock(Arc::new(|| 10));
     assert!(actor
-        .run_plan(model, None, false, &request("r2").input)
+        .run_plan(
+            model,
+            None,
+            false,
+            &request("r2").input,
+            None,
+            &mut crate::store_actor::send_preview::SendPhases::default()
+        )
         .await
         .unwrap()
         .1

@@ -1,17 +1,8 @@
 use broca_session_store::backend::SessionBackend;
 use tokio::time::Instant;
 
-use super::{Commands, Event, StoreActor};
-use crate::store_timing::{actor_hold, command_kind, run_request_kind};
-
-impl Commands {
-    fn len(&self) -> usize {
-        match self {
-            Self::Bounded(commands) => commands.len(),
-            Self::Unbounded(commands) => commands.len(),
-        }
-    }
-}
+use super::{send_preview::SendPhases, Commands, Event, StoreActor};
+use crate::store_timing::{actor_hold, command_kind, millis, run_request_kind, SLOW_HOLD};
 
 impl Event {
     pub(super) fn hold_kind(&self) -> Option<&'static str> {
@@ -33,6 +24,36 @@ impl Event {
 }
 
 impl<B: SessionBackend> StoreActor<B> {
+    pub(super) fn report_command_hold(
+        &self,
+        hold: Option<(&'static str, Instant)>,
+        commands: &Commands,
+        phases: &SendPhases,
+    ) {
+        let Some(("Send", started)) = hold else {
+            self.report_hold(hold, commands);
+            return;
+        };
+        let elapsed = started.elapsed();
+        if elapsed <= SLOW_HOLD {
+            return;
+        }
+        // While the preview task runs, this actor can answer reads but mutations still wait.
+        let occupied = elapsed.saturating_sub(phases.preview_wait);
+        let message = if occupied > SLOW_HOLD {
+            "slow store actor hold"
+        } else {
+            "slow send preparation"
+        };
+        tracing::warn!(target: "broca.store_actor", session_address = %self.session.address().0,
+            kind = "Send", hold_ms = millis(occupied), elapsed_ms = millis(elapsed),
+            queued_commands = commands.len(), plan_ms = millis(phases.plan), preview_ms = millis(phases.preview),
+            preview_wait_ms = millis(phases.preview_wait), snapshot_ms = millis(phases.history.snapshot),
+            replay_ms = millis(phases.history.replay), render_ms = millis(phases.history.render),
+            hook_ms = millis(phases.hooks), recovery_ms = millis(phases.recovery),
+            run_setup_ms = millis(phases.setup), "{message}");
+    }
+
     /// Sample the mailbox only for slow handlers. Time spent selecting a new command, or
     /// waiting to retry a deferred one, does not occupy this handler.
     pub(super) fn report_hold(&self, hold: Option<(&'static str, Instant)>, commands: &Commands) {

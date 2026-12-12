@@ -8,7 +8,10 @@ use broca_test_support::LogCapture;
 use tokio::sync::{mpsc, oneshot};
 
 use super::tests::{bind, deployment, executor, status, triple};
-use super::{LineageCmd, StoreActor};
+use super::{
+    send_preview::{HistoryPhases, SendPhases},
+    Commands, LineageCmd, StoreActor,
+};
 use crate::registry::CutLockMode;
 use crate::store_import::{ApplyViewCommand, StoreCommand, StoreOutcome};
 
@@ -70,6 +73,56 @@ async fn actor_hold_timing_logs_once_after_one_second_and_samples_queued_command
     assert_eq!(hold.fields["kind"], "CutLock");
     assert_eq!(hold.fields["hold_ms"], "1001");
     assert_eq!(hold.fields["queued_commands"], "1");
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_send_timing_names_the_phases_but_does_not_count_preview_wait_as_a_hold() {
+    let actor = timing_actor("send-timing").await;
+    let (_commands, receiver) = mpsc::unbounded_channel();
+    let commands = Commands::from(receiver);
+    let started = tokio::time::Instant::now();
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let capture = LogCapture::new();
+    capture
+        .scope_future(async {
+            actor.report_command_hold(
+                Some(("Send", started)),
+                &commands,
+                &SendPhases {
+                    plan: Duration::from_millis(1700),
+                    preview: Duration::from_millis(1650),
+                    preview_wait: Duration::from_millis(1600),
+                    history: HistoryPhases {
+                        snapshot: Duration::from_millis(50),
+                        replay: Duration::from_millis(200),
+                        render: Duration::from_millis(1300),
+                    },
+                    hooks: Duration::from_millis(100),
+                    recovery: Duration::from_millis(25),
+                    setup: Duration::from_millis(75),
+                },
+            );
+        })
+        .await;
+    let events = capture.events();
+    assert_eq!(events.len(), 1);
+    let phase = &events[0];
+    assert_eq!(phase.message(), "slow send preparation");
+    for (field, value) in [
+        ("elapsed_ms", "2000"),
+        ("hold_ms", "400"),
+        ("preview_wait_ms", "1600"),
+        ("plan_ms", "1700"),
+        ("preview_ms", "1650"),
+        ("snapshot_ms", "50"),
+        ("replay_ms", "200"),
+        ("render_ms", "1300"),
+        ("hook_ms", "100"),
+        ("recovery_ms", "25"),
+        ("run_setup_ms", "75"),
+    ] {
+        assert_eq!(phase.fields[field], value, "{field}");
+    }
 }
 
 #[tokio::test(start_paused = true)]

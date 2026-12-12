@@ -299,40 +299,8 @@ pub struct Lifecycle {
     pub run_in_flight: Arc<std::sync::atomic::AtomicU64>,
 }
 
-/// Where the actor's commands arrive: the registry's bounded channel in a module, an unbounded
-/// one in tests.
-pub enum Commands {
-    Bounded(mpsc::Receiver<LineageCmd>),
-    Unbounded(mpsc::UnboundedReceiver<LineageCmd>),
-}
-
-impl Commands {
-    async fn recv(&mut self) -> Option<LineageCmd> {
-        match self {
-            Self::Bounded(commands) => commands.recv().await,
-            Self::Unbounded(commands) => commands.recv().await,
-        }
-    }
-
-    fn try_recv(&mut self) -> Option<LineageCmd> {
-        match self {
-            Self::Bounded(commands) => commands.try_recv().ok(),
-            Self::Unbounded(commands) => commands.try_recv().ok(),
-        }
-    }
-}
-
-impl From<mpsc::Receiver<LineageCmd>> for Commands {
-    fn from(commands: mpsc::Receiver<LineageCmd>) -> Self {
-        Self::Bounded(commands)
-    }
-}
-
-impl From<mpsc::UnboundedReceiver<LineageCmd>> for Commands {
-    fn from(commands: mpsc::UnboundedReceiver<LineageCmd>) -> Self {
-        Self::Unbounded(commands)
-    }
-}
+mod commands;
+pub use commands::Commands;
 
 /// Why the actor stopped serving commands.
 enum Exit {
@@ -533,10 +501,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
 
     async fn serve_with_idle(
         mut self,
-        commands: mpsc::UnboundedReceiver<LineageCmd>,
+        commands: impl Into<Commands>,
         idle_ttl: Option<std::time::Duration>,
     ) -> Session<B> {
-        let mut commands = Commands::from(commands);
+        let mut commands = commands.into();
         let exit = self
             .serve_until_exit(&mut commands, None, idle_ttl, None, None)
             .await;
@@ -1095,6 +1063,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             let hold = event
                 .hold_kind()
                 .map(|kind| (kind, tokio::time::Instant::now()));
+            let mut phases = send_preview::SendPhases::default();
             match event {
                 Event::IdleDeadline => {
                     if let Some(exit) = self.at_idle_deadline(idle_since.elapsed()).await {
@@ -1165,13 +1134,16 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         idle_since = tokio::time::Instant::now();
                         continue;
                     }
-                    if self.handle(command).await {
-                        self.report_hold(hold, commands);
+                    if self
+                        .handle_with_preview(command, Some(commands), &mut phases)
+                        .await
+                    {
+                        self.report_command_hold(hold, commands, &phases);
                         return Exit::Idle;
                     }
                 }
             }
-            self.report_hold(hold, commands);
+            self.report_command_hold(hold, commands, &phases);
             // Sends that waited for a sign-in probe's decision are handled once it has made it,
             // oldest first.
             if !self.awaiting_probe.is_empty() && !self.sign_in_probing() {
@@ -1180,8 +1152,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         crate::store_timing::command_kind(&command),
                         tokio::time::Instant::now(),
                     ));
-                    let closes = self.handle(command).await;
-                    self.report_hold(hold, commands);
+                    let mut phases = send_preview::SendPhases::default();
+                    let closes = self
+                        .handle_with_preview(command, Some(commands), &mut phases)
+                        .await;
+                    self.report_command_hold(hold, commands, &phases);
                     if closes {
                         return Exit::Idle;
                     }
@@ -1253,8 +1228,19 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
     }
 
-    /// Handles one command. Returns whether the actor should go away.
+    #[cfg(test)]
     async fn handle(&mut self, command: LineageCmd) -> bool {
+        self.handle_with_preview(command, None, &mut send_preview::SendPhases::default())
+            .await
+    }
+
+    /// Handles one command. Returns whether the actor should go away.
+    async fn handle_with_preview(
+        &mut self,
+        command: LineageCmd,
+        mailbox: Option<&mut Commands>,
+        phases: &mut send_preview::SendPhases,
+    ) -> bool {
         let waits_for_probe = matches!(
             &command,
             LineageCmd::Send { key, delivery, order, .. }
@@ -1995,7 +1981,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         self.drain().await;
                     }
                 } else {
-                    self.start_or_defer_send(start, delivery, reply).await;
+                    self.start_or_defer_send(start, delivery, reply, mailbox, phases)
+                        .await;
                 }
                 false
             }
@@ -2006,20 +1993,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 false
             }
             LineageCmd::Status { reply } => {
-                let status = match &self.run {
-                    Some(_) if self.sign_in_probing() => LineageStatus::Probing,
-                    Some(active) => LineageStatus::Active {
-                        run_id: active.run_id.clone(),
-                        step: self
-                            .session
-                            .operations()
-                            .run
-                            .as_ref()
-                            .map_or(0, |run| run.completed_steps),
-                    },
-                    _ => LineageStatus::Idle,
-                };
-                let _ = reply.send(status);
+                let _ = reply.send(self.lineage_status());
                 false
             }
             LineageCmd::ResumeHeld { reply } => {
@@ -2159,10 +2133,42 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         reply: Option<oneshot::Sender<SendOutcome>>,
         mode: StoreRunMode,
     ) {
+        self.start_run_with_preview(
+            start,
+            drained,
+            reply,
+            mode,
+            None,
+            &mut send_preview::SendPhases::default(),
+        )
+        .await;
+    }
+
+    async fn start_run_with_preview(
+        &mut self,
+        start: Start,
+        drained: Option<Drained>,
+        reply: Option<oneshot::Sender<SendOutcome>>,
+        mode: StoreRunMode,
+        mailbox: Option<&mut Commands>,
+        phases: &mut send_preview::SendPhases,
+    ) {
         self.sign_in_open_owed = false;
         self.sign_in_open_deadline = None;
-        self.start_run_under(start, drained, reply, mode, CancellationToken::new())
-            .await;
+        let started = std::time::Instant::now();
+        let before = phases.preview + phases.recovery;
+        Box::pin(self.start_run_under_with_preview(
+            start,
+            drained,
+            reply,
+            mode,
+            CancellationToken::new(),
+            (mailbox, phases),
+        ))
+        .await;
+        phases.setup += started
+            .elapsed()
+            .saturating_sub(phases.preview + phases.recovery - before);
         if self.run.is_none() && self.sign_in_in_flight.is_some() {
             self.finish_sign_in_check(None).await;
             self.arm_account_limit().await;
@@ -2175,11 +2181,34 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         &mut self,
         start: Start,
         drained: Option<Drained>,
-        mut reply: Option<oneshot::Sender<SendOutcome>>,
+        reply: Option<oneshot::Sender<SendOutcome>>,
         mode: StoreRunMode,
         cancel: CancellationToken,
     ) {
-        if let Err(error) = self.track_recovery() {
+        Box::pin(self.start_run_under_with_preview(
+            start,
+            drained,
+            reply,
+            mode,
+            cancel,
+            (None, &mut send_preview::SendPhases::default()),
+        ))
+        .await;
+    }
+
+    async fn start_run_under_with_preview(
+        &mut self,
+        start: Start,
+        drained: Option<Drained>,
+        mut reply: Option<oneshot::Sender<SendOutcome>>,
+        mode: StoreRunMode,
+        cancel: CancellationToken,
+        (mailbox, phases): (Option<&mut Commands>, &mut send_preview::SendPhases),
+    ) {
+        let recovery_started = std::time::Instant::now();
+        let recovery = self.track_recovery();
+        phases.recovery += recovery_started.elapsed();
+        if let Err(error) = recovery {
             // No run exists to store the send's staged media, so nothing holds them any longer.
             self.held.clear();
             if let Some(reply) = reply {
@@ -2306,7 +2335,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 .is_some_and(|pending| {
                     pending.policy == broca_core::plan_notes::NOTES_UNTIL_REBUILD
                 }) {
-            Some(Box::pin(self.late_note_apply()).await)
+            Some(Box::pin(self.preview_note_route(mailbox, phases)).await)
         } else {
             None
         };
@@ -2800,17 +2829,18 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// pending refresh's manifest is used, the run start also records that it applied the
     /// refresh.
     async fn run_plan(
-        &self,
+        &mut self,
         model: &broca_protocol::ModelHandle,
         variant: Option<&str>,
         scoped: bool,
         input: &[broca_protocol::Message],
+        mailbox: Option<&mut Commands>,
+        phases: &mut send_preview::SendPhases,
     ) -> Result<crate::plan_change::RunPlan, SendOutcome> {
         use broca_fetch_plan::session_change::{
             applies_at_run_start, model_key, Applying, EffectiveState, PendingState,
         };
-        let default = broca_session_store::fold::operations::Plan::default();
-        let plan = self.session.operations().plan.as_ref().unwrap_or(&default);
+        let plan = self.session.operations().plan.clone().unwrap_or_default();
         let stored = |manifest| {
             broca_session_loop::run::stored_manifest(manifest, &self.parts).map_err(|error| {
                 warn_refusal(
@@ -2874,13 +2904,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             current.as_deref(),
             pending.as_ref(),
         );
-        let last_cache = self.session.operations().last_cache_send.as_ref();
+        let last_cache = self.session.operations().last_cache_send.clone();
         let now_ms = (self.now_ms)();
         let rebuild = effort_rebuild
             || crate::plan_change::prefix_rebuilt(
                 plan.rebuild_since_accept,
                 adds_compaction,
-                last_cache,
+                last_cache.as_ref(),
                 now_ms,
             );
         // A change waiting under `notes_until_rebuild` (llm-runner `plan_notes`) follows rules of
@@ -2949,10 +2979,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 || sent_effort_rebuild
                 || last_model.is_some_and(|previous| model_key(previous) != model_key(model))
                 || adds_compaction
-                || Box::pin(self.reported_cache_lapsed(last_cache, model, now_ms)).await;
+                || Box::pin(self.reported_cache_lapsed(last_cache.as_ref(), model, now_ms)).await;
             let rewrites_history = match last.as_ref() {
                 Some(last) if !cache_lost => {
-                    Box::pin(self.history_rides(&last.attempt, input)).await
+                    Box::pin(self.compare_send_history(&last.attempt, input, mailbox, phases)).await
                 }
                 _ => false,
             };
@@ -3100,7 +3130,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// takes the manifest selected by [`Self::run_plan`]. Returns the refusal sent to the
     /// sender when freezing fails. Whether the send named tools of its own is noted first, for
     /// the run's start to record.
-    async fn freeze_plan(&self, start: &mut Start) -> Result<(), SendOutcome> {
+    async fn freeze_plan(
+        &mut self,
+        start: &mut Start,
+        mailbox: Option<&mut Commands>,
+        phases: &mut send_preview::SendPhases,
+    ) -> Result<(), SendOutcome> {
         // Whether the send named tools as it arrived, before its plan's tools fill them in.
         let tools_were_omitted = start.request.tools.is_none();
         start.prepared.tools_were_omitted = tools_were_omitted;
@@ -3112,6 +3147,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     start.request.variant.as_deref(),
                     start.scope.is_some(),
                     &start.request.input,
+                    mailbox,
+                    phases,
                 )
                 .await?;
             start.manifest = manifest;
@@ -3920,7 +3957,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 let admitted = match self.session_class(start.session_class.as_deref()) {
                     Ok(class) => {
                         start.session_class = class;
-                        self.freeze_plan(&mut start).await
+                        self.freeze_plan(&mut start, None, &mut send_preview::SendPhases::default())
+                            .await
                     }
                     Err(refusal) => Err(refusal),
                 };
@@ -4819,6 +4857,7 @@ mod restart;
 mod retention;
 mod retries;
 mod scopes;
+mod send_preview;
 mod service_tier;
 mod shutdown;
 mod spend_limit_pause;

@@ -57,6 +57,197 @@ async fn unchanged_history_keeps_the_pending_plan_waiting() {
 }
 
 #[tokio::test]
+async fn history_preview_serves_reads_but_keeps_later_mutations_behind_the_send() {
+    let inline = send_with_pending_preview(false).await;
+    let off_actor = send_with_pending_preview(true).await;
+    assert_eq!(
+        off_actor, inline,
+        "the pinned reader preserves the provider body and apply decision"
+    );
+}
+
+async fn send_with_pending_preview(off_actor: bool) -> (Vec<u8>, Option<(u64, String)>) {
+    use broca_records::session_storage::StorageClass;
+    use tokio::sync::{mpsc, oneshot};
+
+    use crate::actor::{LineageCmd, SendKey, SessionFlushPrefixOutcome};
+    use crate::store_reads::{StoreReadOutcome, StoreReadReply, StoreReadRequest};
+
+    let first = manifest(&plan("before", &["read"], None, None), "plan-1");
+    let pending = manifest(&plan("after", &["read"], None, None), "plan-2");
+    let mut exec = claude(vec![
+        confirmed(text_step("a1", "ready")),
+        confirmed(text_step("a2", "done")),
+    ]);
+    let frozen: broca_provider::wire::FrozenRenderConfig =
+        serde_json::from_value(exec.provider.render_config.clone().unwrap()).unwrap();
+    let recorded = frozen.clone();
+    exec.provider.attempt_digest = Some(Arc::new(move |opts| {
+        broca_core::render::request_digest_hex(
+            &AnthropicMessages.render(&recorded.for_step(opts), opts),
+        )
+    }));
+    let (module, executor) = module_with_executor(exec, true, false).await;
+    send_claude(&module, "seed", Some(&first)).await;
+    refresh(&module, 1, pending, Some(NOTE)).await;
+    module.closed().await;
+    let session = module.load().await;
+    let cipher = session.head().cipher();
+    let runtime = module.registry.store_runtime().unwrap();
+    let class = StorageClass::Ordinary;
+    let root = class.store_root(&module.dir);
+    let mut actor = crate::store_actor::StoreActor::new(
+        module.key.clone(),
+        session,
+        executor.clone(),
+        Box::new(runtime.parts_for(class, cipher).clone()),
+    )
+    .with_deployment_storage(runtime.backend(class), runtime.deployment_shared(), cipher);
+    actor.registry = Some(module.registry.handle());
+
+    let gate = off_actor.then(|| {
+        let (entered, waiting) = oneshot::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let gate = std::sync::Mutex::new(Some((entered, held)));
+        actor.readers = Some(Arc::new(move || {
+            let gate = gate.lock().unwrap().take();
+            if let Some((entered, held)) = gate {
+                let _ = entered.send(());
+                // Dropping the release sender also frees the worker if a test assertion fails.
+                let _ = held.recv();
+            }
+            broca_session_store::backend::LocalBackend::new(root.clone())
+        }));
+        (waiting, release)
+    });
+
+    let (commands, receiver) = mpsc::channel(1);
+    let serving = tokio::spawn(actor.serve_with_idle(receiver, None));
+    let mut next = request("next");
+    next.model = ModelHandle::new("anthropic", "claude-opus-5-5");
+    next.principal = Some(core());
+    next.tools = None;
+    next.policy_allowed = Default::default();
+    let (reply, mut send) = oneshot::channel();
+    assert!(commands
+        .try_send(LineageCmd::Send {
+            session_class: None,
+            retention: None,
+            stop_sequences_named: false,
+            conversation_key: None,
+            title: None,
+            run_id: broca_protocol::RunId("next".into()),
+            request: Box::new(next),
+            kind: crate::RunKind::FreshOrResume,
+            key: SendKey::Minted,
+            skip_materialization: false,
+            delivery: broca_protocol::Delivery::Queue,
+            plan: None,
+            order: None,
+            reply,
+        })
+        .is_ok());
+    if let Some((waiting, release)) = gate {
+        tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, waiting)
+            .await
+            .expect("the preview reaches the pinned reader")
+            .unwrap();
+        let (reply, head) = oneshot::channel();
+        assert!(commands
+            .try_send(LineageCmd::StoreRead {
+                request: Box::new(StoreReadRequest::Head),
+                reply,
+            })
+            .is_ok());
+        let head = tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, head)
+            .await
+            .expect("the head read answers while the preview is still held")
+            .unwrap();
+        let StoreReadOutcome::Served(head) = head else {
+            panic!("expected a head")
+        };
+        let StoreReadReply::Head(Ok(head)) = *head else {
+            panic!("expected the durable head")
+        };
+        assert_eq!(head.reply.last_run_state.unwrap().run_id, "seed");
+        assert!(matches!(
+            send.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+
+        let (reply, mut flush) = oneshot::channel();
+        assert!(commands
+            .try_send(LineageCmd::SessionFlushPrefix {
+                send_id: "after-next".into(),
+                reply
+            })
+            .is_ok());
+        let (reply, mut after_flush) = oneshot::channel();
+        // The channel has one slot: admitting this status proves the actor took the flush.
+        tokio::time::timeout(
+            broca_test_support::EVENT_HANG_GUARD,
+            commands.send(LineageCmd::Status { reply }),
+        )
+        .await
+        .expect("the actor takes the later mutation from its mailbox")
+        .expect("the actor is still open");
+        assert!(matches!(
+            flush.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            after_flush.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        release.send(()).unwrap();
+        let outcome = tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, flush)
+            .await
+            .expect("the actor drains the deferred mutation")
+            .unwrap();
+        assert!(
+            matches!(outcome, SessionFlushPrefixOutcome::Flushed { .. }),
+            "{outcome:?}"
+        );
+        assert!(matches!(send.try_recv(), Ok(SendOutcome::Active { .. })));
+    } else {
+        let outcome = tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, send)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(outcome, SendOutcome::Active { .. }), "{outcome:?}");
+    }
+    broca_test_support::wait_until("the fresh run renders", || async {
+        (executor.provider.inner.calls().len() == 2)
+            .then_some(())
+            .ok_or_else(|| "no fresh request".into())
+    })
+    .await;
+    let calls = executor.provider.inner.calls();
+    let bytes = AnthropicMessages.render(&frozen.for_step(&calls[1]), &calls[1]);
+
+    drop(commands);
+    let session = serving.await.unwrap();
+    let records = session.open_log_records().await.unwrap();
+    let start = records
+        .iter()
+        .find(|(_, record)| matches!(record, Record::RunStart(start) if start.run_id == "next"))
+        .unwrap()
+        .0;
+    if off_actor {
+        let flush = records.iter().find(|(_, record)| matches!(record, Record::PrefixFlush(flush) if flush.send_id == "after-next")).unwrap().0;
+        assert!(
+            start < flush,
+            "RunStart must be durable before the later prefix flush"
+        );
+    }
+    let applied = records.into_iter().find_map(|(_, record)| match record {
+        Record::RefreshApplied(applied) => Some((applied.generation, applied.applied_by)),
+        _ => None,
+    });
+    (bytes, applied)
+}
+
+#[tokio::test]
 async fn run_start_rides_a_later_history_edit_on_its_first_marker() {
     history_edit_with_marker(Some("r2"), false, Some(2)).await;
 }
@@ -349,7 +540,7 @@ async fn plan_after_last_send(case: LastSend) -> bool {
     .await
     .unwrap();
     copied.append(&records, true).await.unwrap();
-    let actor =
+    let mut actor =
         crate::store_actor::StoreActor::new(module.key.clone(), copied, executor, Box::new(parts))
             .with_clock(Arc::new(|| 10));
     if matches!(case, LastSend::LateWire) {
@@ -378,7 +569,14 @@ async fn plan_after_last_send(case: LastSend) -> bool {
         actor.request_shapes.remember(digest, Arc::new(shape));
     }
     actor
-        .run_plan(&model, None, false, &request("r3").input)
+        .run_plan(
+            &model,
+            None,
+            false,
+            &request("r3").input,
+            None,
+            &mut crate::store_actor::send_preview::SendPhases::default(),
+        )
         .await
         .unwrap()
         .1

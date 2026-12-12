@@ -751,6 +751,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 request.variant.as_deref(),
                 scope.is_some(),
                 &request.input,
+                None,
+                &mut super::send_preview::SendPhases::default(),
             )
             .await?;
         }
