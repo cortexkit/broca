@@ -7,11 +7,12 @@ use broca_core::run::NoteRouteApply;
 use broca_diagnostics::{spawn_blocking, JobKind};
 use broca_protocol::Message;
 use broca_session_loop::writer::RidingCandidate;
-use broca_session_store::{backend::SessionBackend, record::Attempt, session::Session};
+use broca_session_store::{backend::SessionBackend, session::Session};
 use tokio::task::JoinHandle;
 
 use super::{
-    plan_prefix::HistoryPreview, ActorSetupStore, Commands, LineageCmd, LineageStatus, StoreActor,
+    plan_prefix::{HistoryPreview, LastSend},
+    ActorSetupStore, Commands, LineageCmd, LineageStatus, StoreActor,
 };
 
 // A replay can temporarily hold two rendered bodies and a folded view. Bound concurrent
@@ -23,6 +24,10 @@ pub(super) struct HistoryPhases {
     pub(super) snapshot: Duration,
     pub(super) replay: Duration,
     pub(super) render: Duration,
+    #[cfg(test)]
+    pub(super) request_replays: usize,
+    #[cfg(test)]
+    pub(super) media_folds: usize,
 }
 
 #[derive(Default)]
@@ -45,7 +50,7 @@ pub(super) struct SendPhases {
 
 #[derive(Clone)]
 enum Work {
-    Compare(Arc<(Attempt, Vec<Message>)>),
+    Compare(Arc<(LastSend, Vec<Message>)>),
     NoteRoute,
     RidingRefresh(Arc<RidingCandidate>),
 }
@@ -64,8 +69,11 @@ impl Work {
     ) -> Answer {
         match self {
             Self::Compare(comparison) => {
-                let (attempt, input) = &**comparison;
-                Answer::Compared(Box::pin(reader.history_rides(attempt, input, phases)).await)
+                let (last, input) = &**comparison;
+                Answer::Compared(
+                    Box::pin(reader.history_rides(&last.attempt, last.replay_seq, input, phases))
+                        .await,
+                )
             }
             Self::NoteRoute => {
                 let started = Instant::now();
@@ -83,12 +91,12 @@ impl Work {
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     pub(super) async fn compare_send_history(
         &mut self,
-        attempt: &Attempt,
+        last: &LastSend,
         input: &[Message],
         mailbox: Option<&mut Commands>,
         phases: &mut SendPhases,
     ) -> bool {
-        let work = Work::Compare(Arc::new((attempt.clone(), input.to_vec())));
+        let work = Work::Compare(Arc::new((last.clone(), input.to_vec())));
         match Box::pin(self.history_preview_work(work, mailbox, &mut phases.preview)).await {
             Answer::Compared(rides) => rides,
             _ => unreachable!("a history comparison returns a ride decision"),
@@ -128,8 +136,26 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         phases: &mut PreviewPhases,
     ) -> Answer {
         let started = Instant::now();
-        if matches!(&work, Work::Compare(_)) && self.media.ready() {
+        if matches!(&work, Work::Compare(_)) {
+            self.media_open().await;
             self.absorb_media();
+            // If the checkpoint has no usable index, retain the build the next run would need
+            // anyway. The comparison can reuse it once it covers the same log position as the
+            // candidate history.
+            if self.media_build.is_none() {
+                self.build_media();
+            }
+            if let Some(task) = self.media_build.take() {
+                let waiting = Instant::now();
+                let built = Box::pin(self.wait_history_preview(
+                    task,
+                    mailbox.as_deref_mut(),
+                    &mut phases.readable_wait,
+                ))
+                .await;
+                phases.wait += waiting.elapsed();
+                self.media_built(built).await;
+            }
         }
         while let (Some(readers), Some(ActorSetupStore::Configured { deployment, .. })) =
             (&self.readers, &self.storage)
@@ -199,6 +225,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             phases.history.snapshot += measured.snapshot;
             phases.history.replay += measured.replay;
             phases.history.render += measured.render;
+            #[cfg(test)]
+            {
+                phases.history.request_replays += measured.request_replays;
+                phases.history.media_folds += measured.media_folds;
+            }
             if self.session.position() != position {
                 // A read may sync the writer; never use a preview of a different position.
                 continue;

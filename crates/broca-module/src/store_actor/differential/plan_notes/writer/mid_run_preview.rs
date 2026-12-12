@@ -288,6 +288,28 @@ async fn run_with_pending_preview(
             reopened.request_shapes.get(&prior).as_deref(),
             Some(&previous)
         );
+        let last = reopened.last_send().await.unwrap().unwrap();
+        assert_eq!(last.attempt.step_id, 2);
+        let warm = reopened.history_preview();
+        let mut cached = Default::default();
+        let actual = warm
+            .history_rides(&last.attempt, last.replay_seq, &[], &mut cached)
+            .await;
+        assert_eq!(
+            cached.request_replays, 0,
+            "the live send recorded the replay settings"
+        );
+        let empty = Default::default();
+        let cold = crate::store_actor::plan_prefix::HistoryPreview {
+            request_shapes: &empty,
+            ..warm
+        };
+        let mut replayed = Default::default();
+        let expected = cold
+            .history_rides(&last.attempt, last.replay_seq, &[], &mut replayed)
+            .await;
+        assert_eq!(replayed.request_replays, 1);
+        assert_eq!(actual, expected);
     }
     (applied, body, preview_readers)
 }

@@ -8,6 +8,7 @@ use super::*;
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn model_step<W: Writer, P: Provider, T>(
     writer: &mut W,
+    parts: Option<&dyn Parts>,
     seams: &Seams<'_, P, T>,
     run_id: &str,
     step_id: u64,
@@ -78,6 +79,9 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
     // A cancel drops the call while it hasn't returned its stream, so a call slow to answer
     // never holds the run's end back.
     let retrying = retry.is_some();
+    // The provider may edit a credited retry's body. The frozen config cannot reproduce those
+    // edits, so a credited retry cannot stand in for the request rebuilt from the log.
+    let history_parts = parts.filter(|_| !retrying);
     let mut events = match retry {
         None => tokio::select! {
             biased;
@@ -223,6 +227,7 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
                 });
                 limited = record_attempt(
                     writer,
+                    history_parts,
                     seams,
                     run_id,
                     step_id,
@@ -264,6 +269,7 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
                     {
                         record_attempt(
                             writer,
+                            history_parts,
                             seams,
                             run_id,
                             step_id,

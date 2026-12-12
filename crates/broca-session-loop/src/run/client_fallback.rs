@@ -308,6 +308,7 @@ impl<W: Writer, P: Provider, T> AfterRefusal<'_, '_, '_, W, P, T> {
                 );
                 let outcome = model_step(
                     &mut *self.writer,
+                    None,
                     self.seams,
                     &self.admission.run_id,
                     self.step_id,

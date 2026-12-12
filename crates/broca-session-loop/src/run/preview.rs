@@ -82,6 +82,24 @@ pub async fn offline_next_media_request<W: Writer>(
     Ok(opts)
 }
 
+/// The previous attempt's settings needed to build the next history, without its prompt.
+#[derive(Clone, Copy)]
+pub struct HistoryRequestConfig<'a> {
+    pub run_id: &'a str,
+    pub step_id: u64,
+    pub render_config: &'a Value,
+}
+
+impl<'a> From<&'a broca_core::RecordedRequest> for HistoryRequestConfig<'a> {
+    fn from(request: &'a broca_core::RecordedRequest) -> Self {
+        Self {
+            run_id: &request.run_id.0,
+            step_id: request.step_id.0,
+            render_config: &request.config.frozen_render_config,
+        }
+    }
+}
+
 /// Render the history a new run would take from the prospective view, using the previous run's
 /// frozen model, system and tools. The new input has not been placed in the transcript yet.
 pub async fn next_history_request<W: Writer>(
@@ -89,7 +107,7 @@ pub async fn next_history_request<W: Writer>(
     parts: &dyn Parts,
     bind: &BindIdentity,
     target: Option<&ModelHandle>,
-    previous: Option<&broca_core::RecordedRequest>,
+    previous: Option<HistoryRequestConfig<'_>>,
 ) -> Result<(CallOptions, Arc<Value>, bool), LoopError> {
     let step = writer
         .operations()
@@ -199,7 +217,7 @@ fn project_step<W: Writer>(
 enum RoutePreview<'a> {
     Frozen,
     Note(Option<(&'a ModelHandle, &'a Value)>),
-    History(&'a broca_core::RecordedRequest),
+    History(HistoryRequestConfig<'a>),
 }
 
 pub(super) async fn historical_fallback_allowed<W: Writer, P: Provider>(
@@ -238,8 +256,8 @@ async fn base_request<W: Writer>(
         .as_ref()
         .ok_or(LoopError::Unsupported("a session with no run"))?;
     let mut admission = if let RoutePreview::History(previous) = route {
-        let run_id = &previous.run_id.0;
-        let step = previous.step_id.0;
+        let run_id = previous.run_id;
+        let step = previous.step_id;
         let start = writer
             .run_start(run_id)
             .await?
@@ -256,7 +274,7 @@ async fn base_request<W: Writer>(
         )
         .await?
         .overlay(&mut admission, step);
-        admission.render_config = Arc::new(previous.config.frozen_render_config.clone());
+        admission.render_config = Arc::new(previous.render_config.clone());
         admission
     } else {
         let mut admission = frozen_admission(run, parts)?;
@@ -335,7 +353,7 @@ async fn base_request<W: Writer>(
     drop(whole);
     if crate::responses_reasoning::ResponsesReasoningRemovals::applies(&admission.render_config) {
         let removals_step = match route {
-            RoutePreview::History(previous) => previous.step_id.0 + 1,
+            RoutePreview::History(previous) => previous.step_id + 1,
             _ => step_id,
         };
         writer

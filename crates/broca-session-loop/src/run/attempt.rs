@@ -10,8 +10,8 @@ use broca_session_store::codec::Digest;
 use broca_session_store::record::{Attempt, Record};
 use serde_json::{json, Value};
 
-use crate::responses_reasoning::ResponsesReasoningRemovals;
 use crate::writer::Writer;
+use crate::{parts::Parts, responses_reasoning::ResponsesReasoningRemovals};
 
 use super::{event_id, FailedAccountLimitAttempt, LoopError, Seams};
 
@@ -24,6 +24,7 @@ use super::{event_id, FailedAccountLimitAttempt, LoopError, Seams};
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn record_attempt<W: Writer, P: Provider, T>(
     writer: &mut W,
+    history_parts: Option<&dyn Parts>,
     seams: &Seams<'_, P, T>,
     run_id: &str,
     step_id: u64,
@@ -53,6 +54,9 @@ pub(super) async fn record_attempt<W: Writer, P: Provider, T>(
     let record = attempt_record(run_id, step_id, attempt.clone(), context)?;
     stage_request(writer, &record, &context.request.sent);
     let seq = writer.append(&[record], durable).await?;
+    if let Some(parts) = history_parts.filter(|_| attempt.sent_at_ms.is_some()) {
+        remember_history(writer, parts, run_id, seq, &attempt.request_body_sha256);
+    }
     seams
         .provider
         .cache_attempt_recorded(Some(event_id(writer, seq)));
@@ -64,6 +68,29 @@ pub(super) async fn record_attempt<W: Writer, P: Provider, T>(
         .limit
         .is_some()
         .then(|| Box::new(FailedAccountLimitAttempt { seq, attempt })))
+}
+
+fn remember_history(writer: &impl Writer, parts: &dyn Parts, run_id: &str, seq: u64, digest: &str) {
+    let Some(shapes) = writer
+        .request_shapes()
+        .filter(|shapes| shapes.get(digest).is_some())
+    else {
+        return;
+    };
+    let Some(run) = writer
+        .operations()
+        .run
+        .as_ref()
+        .filter(|run| run.run_id == run_id)
+    else {
+        return;
+    };
+    if let Ok(config) = crate::recorded_request::run_config_for_attempt(run, parts) {
+        // Replay rejects old Anthropic thinking settings that no longer render the same way.
+        if !broca_core::provider_errors::legacy_anthropic_echo(&config.frozen_render_config) {
+            shapes.remember_history(digest, seq, &config.frozen_render_config);
+        }
+    }
 }
 
 /// One HTTP attempt's record, from the provider's evidence. Billing and the session's folded

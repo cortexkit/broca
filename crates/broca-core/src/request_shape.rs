@@ -5,6 +5,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use serde_json::{value::RawValue, Value};
+
 pub type Digest = [u8; 32];
 
 #[derive(Debug, PartialEq, Eq)]
@@ -101,7 +103,24 @@ struct Entries {
 
 struct CachedShape {
     shape: Arc<RequestShape>,
+    history: Option<Arc<HistoryConfig>>,
     bytes: usize,
+}
+
+pub struct HeldRequestShape {
+    pub shape: Arc<RequestShape>,
+    pub history: Option<Arc<HistoryConfig>>,
+}
+
+pub struct HistoryConfig {
+    attempt_seq: u64,
+    pub render_config: Box<RawValue>,
+}
+
+impl HistoryConfig {
+    fn owned_bytes(&self) -> usize {
+        size_of::<Self>() + self.render_config.get().len()
+    }
 }
 
 impl Default for RequestShapeCache {
@@ -147,35 +166,97 @@ impl RequestShapes {
         // The map and eviction queue each own a key, sharing the digest allocation.
         let bytes =
             shape.owned_bytes() + 2 * size_of::<Key>() + size_of::<CachedShape>() + digest.len();
-        if bytes > self.max_bytes {
-            return;
-        }
         let key = (self.incarnation, Arc::from(digest));
         let mut entries = self.entries.lock().unwrap();
-        if let Some(replaced) = entries.shapes.remove(&key) {
-            entries.bytes -= replaced.bytes;
-            entries.order.retain(|queued| queued != &key);
+        entries.replace(
+            key,
+            CachedShape {
+                shape,
+                history: None,
+                bytes,
+            },
+            self.max_bytes,
+        );
+    }
+
+    /// Two attempts can send identical bytes with different frozen settings. Associate the
+    /// config with the attempt's ledger sequence as well as the body's digest.
+    pub fn remember_history(&self, digest: &str, attempt_seq: u64, render_config: &Value) {
+        // Keep only the frozen render configuration, in a form whose owned bytes are bounded.
+        let Ok(config) = serde_json::value::to_raw_value(render_config) else {
+            return;
+        };
+        let history = HistoryConfig {
+            attempt_seq,
+            render_config: config,
+        };
+        let key = (self.incarnation, Arc::from(digest));
+        let mut entries = self.entries.lock().unwrap();
+        let Some(cached) = entries.shapes.get(&key) else {
+            return;
+        };
+        let bytes = cached.bytes
+            - cached
+                .history
+                .as_deref()
+                .map_or(0, HistoryConfig::owned_bytes)
+            + history.owned_bytes();
+        let shape = Arc::clone(&cached.shape);
+        entries.replace(
+            key,
+            CachedShape {
+                shape,
+                history: Some(Arc::new(history)),
+                bytes,
+            },
+            self.max_bytes,
+        );
+    }
+
+    pub fn get(&self, digest: &str) -> Option<Arc<RequestShape>> {
+        self.get_with_history(digest, None).map(|held| held.shape)
+    }
+
+    pub fn get_with_history(
+        &self,
+        digest: &str,
+        attempt_seq: Option<u64>,
+    ) -> Option<HeldRequestShape> {
+        let key = (self.incarnation, Arc::from(digest));
+        let entries = self.entries.lock().unwrap();
+        let cached = entries.shapes.get(&key)?;
+        let history = cached
+            .history
+            .as_ref()
+            .filter(|history| Some(history.attempt_seq) == attempt_seq)
+            .cloned();
+        Some(HeldRequestShape {
+            shape: Arc::clone(&cached.shape),
+            history,
+        })
+    }
+}
+
+impl Entries {
+    fn replace(&mut self, key: Key, cached: CachedShape, max_bytes: usize) {
+        if cached.bytes > max_bytes {
+            return;
         }
-        while bytes > self.max_bytes - entries.bytes {
-            let oldest = entries.order.pop_front().expect("counted cache entry");
-            entries.bytes -= entries
+        if let Some(replaced) = self.shapes.remove(&key) {
+            self.bytes -= replaced.bytes;
+            self.order.retain(|queued| queued != &key);
+        }
+        while cached.bytes > max_bytes - self.bytes {
+            let oldest = self.order.pop_front().expect("counted cache entry");
+            self.bytes -= self
                 .shapes
                 .remove(&oldest)
                 .expect("queued cache entry")
                 .bytes;
         }
-        entries.bytes += bytes;
-        entries.order.push_back(key.clone());
-        entries.shapes.insert(key, CachedShape { shape, bytes });
-    }
-
-    pub fn get(&self, digest: &str) -> Option<Arc<RequestShape>> {
-        let key = (self.incarnation, Arc::from(digest));
-        let entries = self.entries.lock().unwrap();
-        entries
-            .shapes
-            .get(&key)
-            .map(|cached| Arc::clone(&cached.shape))
+        self.bytes += cached.bytes;
+        self.order.push_back(key.clone());
+        self.shapes.insert(key, cached);
     }
 }
 
@@ -231,5 +312,32 @@ mod tests {
         assert!(other.get(&b).is_none());
         assert_eq!(first.get(&a), Some(shape(7)));
         assert_eq!(other.get(&c), Some(shape(8)));
+    }
+
+    #[test]
+    fn request_shape_cache_matches_history_to_the_attempt_and_counts_its_config() {
+        let cache = RequestShapeCache::new(1_024);
+        let first = cache.for_session([1; 16]);
+        let other = cache.for_session([2; 16]);
+        first.remember("digest".into(), shape(4));
+        other.remember("digest".into(), shape(4));
+        let config = serde_json::json!({"model": "sent", "schema": "x".repeat(500)});
+        first.remember_history("digest", 7, &config);
+        let read = |seq| first.get_with_history("digest", Some(seq)).unwrap().history;
+        assert_eq!(
+            serde_json::from_str::<Value>(read(7).unwrap().render_config.get()).unwrap(),
+            config
+        );
+        assert!(read(8).is_none());
+        assert!(
+            other.get("digest").is_none(),
+            "the render config counts toward eviction"
+        );
+
+        first.remember("digest".into(), shape(4));
+        assert!(read(7).is_none());
+        first.remember_history("digest", 8, &Value::String("x".repeat(1_024)));
+        assert!(read(8).is_none());
+        assert_eq!(first.get("digest"), Some(shape(4)));
     }
 }

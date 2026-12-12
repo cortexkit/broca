@@ -318,6 +318,30 @@ pub(super) async fn assert_mid_run_fallback_keeps_the_plan_waiting(
         broca_core::render::request_digest_hex(body),
         Arc::clone(&shape),
     );
+    let last = actor.last_send().await.unwrap().unwrap();
+    assert_eq!(last.model, model);
+    let digest = broca_core::render::request_digest_hex(body);
+    let replay = actor
+        .replay_shape_request(&last.attempt, &digest)
+        .await
+        .unwrap();
+    assert_eq!(replay.request.route.as_ref().unwrap().model, model);
+    assert_eq!(
+        &broca_provider::cache_evidence::request_shape::from_recorded(&replay.request).unwrap(),
+        shape.as_ref()
+    );
+    let mut replayed = Default::default();
+    let mut cached = Default::default();
+    let input = &request("next").input;
+    let cold = actor
+        .compare_send_history(&last, input, None, &mut replayed)
+        .await;
+    let warm = actor
+        .compare_send_history(&last, input, None, &mut cached)
+        .await;
+    assert_eq!(cold, warm);
+    assert_eq!(replayed.preview.history.request_replays, 1);
+    assert_eq!(cached.preview.history.request_replays, 0);
     let candidate = |model| broca_session_loop::writer::RidingCandidate {
         run_id: "r1".into(),
         step: 2,
@@ -331,7 +355,6 @@ pub(super) async fn assert_mid_run_fallback_keeps_the_plan_waiting(
             .is_none(),
         "a second send on the same legacy fallback does not lose its cache"
     );
-    assert_eq!(actor.last_send().await.unwrap().unwrap().model, model);
     assert!(
         actor
             .riding_refresh(candidate(primary), None, &mut Default::default())

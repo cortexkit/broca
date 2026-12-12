@@ -93,6 +93,7 @@ async fn slow_send_timing_names_the_phases_but_does_not_count_preview_wait_as_a_
                 snapshot: Duration::from_millis(50),
                 replay: Duration::from_millis(200),
                 render: Duration::from_millis(1300),
+                ..Default::default()
             },
         },
         hooks: Duration::from_millis(100),
@@ -190,6 +191,7 @@ async fn slow_riding_refresh_timing_reports_the_preview_and_its_phases() {
                             snapshot: Duration::from_millis(300),
                             replay: Duration::from_millis(800),
                             render: Duration::from_millis(400),
+                            ..Default::default()
                         },
                     },
                     ..Default::default()

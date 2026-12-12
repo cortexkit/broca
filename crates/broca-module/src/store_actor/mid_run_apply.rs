@@ -144,11 +144,13 @@ impl<B: SessionBackend + Send + Sync + 'static> HistoryPreview<'_, B> {
             shape
         } else {
             let started = Instant::now();
-            let replay = self.replay_shape_request(previous, &digest).await;
+            let replay = self
+                .replay_shape_request_measured(previous, &digest, phases)
+                .await;
             phases.replay += started.elapsed();
             let replay = replay?;
             let started = Instant::now();
-            let shape = self.rebuild_shape(&replay).await;
+            let shape = self.rebuild_shape(&replay, phases).await;
             phases.render += started.elapsed();
             shape?
         };

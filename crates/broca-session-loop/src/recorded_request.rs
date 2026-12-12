@@ -238,13 +238,8 @@ pub async fn rebuild_at<W: Writer>(
         .run
         .as_ref()
         .ok_or("the recorded step has no run")?;
-    let mut config = crate::run::run_config_of_run(run, parts)
+    let config = run_config_for_attempt(run, parts)
         .map_err(|error| format!("the recorded run's config: {error:?}"))?;
-    if run.structured_downgraded {
-        broca_protocol::structured_output::FrozenStructuredOutput::downgrade_render_config(
-            &mut config.frozen_render_config,
-        );
-    }
     let mut opts = crate::run::offline_media_request(&before, parts, bind, step)
         .await
         .map_err(|error| match error {
@@ -287,6 +282,19 @@ pub async fn rebuild_at<W: Writer>(
             .collect(),
         route,
     })
+}
+
+pub(crate) fn run_config_for_attempt(
+    run: &broca_session_store::fold::operations::Run,
+    parts: &dyn Parts,
+) -> Result<broca_records::record::RunConfig, crate::run::LoopError> {
+    let mut config = crate::run::run_config_of_run(run, parts)?;
+    if run.structured_downgraded {
+        broca_protocol::structured_output::FrozenStructuredOutput::downgrade_render_config(
+            &mut config.frozen_render_config,
+        );
+    }
+    Ok(config)
 }
 
 /// Offline rendering reads the snapshot's conversation and the session's durable lookups. No

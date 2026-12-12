@@ -90,10 +90,17 @@ fn digest_of(message: &Message) -> String {
 
 impl Fixture {
     async fn new() -> Self {
+        Self::with_saved_index(true).await
+    }
+
+    async fn with_saved_index(save: bool) -> Self {
         let mut store = Store::new().await;
         let hidden = photo("hidden screenshot", 0);
         let kept = photo("visible screenshot", 1);
         let hidden_mid = store.run("first", hidden.clone(), Some(0)).await;
+        if !save {
+            store.session.set_media_index_source(Box::new(|| None));
+        }
         store.seal().await;
         store.run("second", kept.clone(), Some(1)).await;
         compacted_preview(&mut store, vec![hidden_mid]).await;
@@ -164,7 +171,7 @@ async fn media_candidate_does_not_reread_the_log_at_the_pinned_position() {
     let before = fixture.backend.log_reads();
     fixture
         .preview()
-        .shape_body(&config, &opts, tags, through)
+        .shape_body(&config, &opts, tags, through, &mut Default::default())
         .await
         .unwrap();
     assert_eq!(
@@ -208,11 +215,11 @@ async fn pinned_candidate_media_matches_the_full_fold_at_the_same_position() {
     joined.prompt.push(said("new input"));
     for opts in [&opts, &joined] {
         let expected = replayed
-            .shape_body(&config, opts, tags, through)
+            .shape_body(&config, opts, tags, through, &mut Default::default())
             .await
             .unwrap();
         let actual = pinned
-            .shape_body(&config, opts, tags, through)
+            .shape_body(&config, opts, tags, through, &mut Default::default())
             .await
             .unwrap();
         assert_eq!(actual, expected);
@@ -225,14 +232,94 @@ async fn pinned_candidate_media_matches_the_full_fold_at_the_same_position() {
 
     let before = fixture.backend.log_reads();
     let historical = pinned
-        .shape_body(&config, &opts, tags, through - 1)
+        .shape_body(&config, &opts, tags, through - 1, &mut Default::default())
         .await
         .unwrap();
     assert!(fixture.backend.log_reads() > before);
     assert_eq!(
         historical,
         replayed
-            .shape_body(&config, &opts, tags, through - 1)
+            .shape_body(&config, &opts, tags, through - 1, &mut Default::default())
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn first_media_comparison_reuses_the_build_after_open_without_a_saved_index() {
+    use crate::store_actor::{send_preview::SendPhases, tests::executor, StoreActor};
+    use broca_session_store::codec::Digest;
+    use sha2::Digest as _;
+
+    let fixture = Fixture::with_saved_index(false).await;
+    let (opts, config, tags) = fixture.request().await;
+    let through = fixture.session.next_seq() - 1;
+    let body = fixture
+        .preview()
+        .shape_body(&config, &opts, tags, through, &mut Default::default())
+        .await
+        .unwrap();
+    let sent = request_shape::from_body(config.family_id, &body).unwrap();
+    let Record::Attempt(mut attempt) = crate::store_media::tests::attempt("compacted", 1) else {
+        unreachable!();
+    };
+    attempt.sent_at_ms = Some(1);
+    attempt.request_body_sha256 = Digest(sha2::Sha256::digest(&body).into());
+    attempt.telemetry = Some(json!({"sent_on_primary": true}).into());
+
+    let mut session = Session::load(fixture.backend, addr(), &triple(), &deployment())
+        .await
+        .unwrap();
+    session
+        .append(&[Record::Attempt(attempt.clone())], true)
+        .await
+        .unwrap();
+    drop(session);
+    let backend = fixture.backend;
+    let session = Session::load(backend, addr(), &triple(), &deployment())
+        .await
+        .unwrap();
+    let mut actor = StoreActor::new(
+        fixture.key,
+        session,
+        Arc::new(executor(vec![], None)),
+        Box::new(fixture.parts),
+    )
+    .with_readers(Arc::new(move || backend));
+    actor.media_open().await;
+    assert!(actor.media.unbuilt());
+    actor.request_shapes.remember(
+        broca_core::render::request_digest_hex(&body),
+        Arc::new(sent),
+    );
+
+    let last = actor.last_send().await.unwrap().unwrap();
+    let mut phases = SendPhases::default();
+    let first = actor
+        .compare_send_history(&last, &[], None, &mut phases)
+        .await;
+    assert_eq!(phases.preview.history.request_replays, 0);
+    assert_eq!(phases.preview.history.media_folds, 0);
+    let pinned = actor.history_preview();
+    assert!(pinned.media_snapshot.is_some());
+    let full = HistoryPreview {
+        media_snapshot: None,
+        ..actor.history_preview()
+    };
+    let mut phases = Default::default();
+    assert_eq!(
+        first,
+        full.history_rides(&attempt, last.replay_seq, &[], &mut phases)
+            .await
+    );
+    assert_eq!(phases.media_folds, 1);
+    let through = actor.session.next_seq() - 1;
+    assert_eq!(
+        pinned
+            .shape_body(&config, &opts, tags, through, &mut Default::default())
+            .await
+            .unwrap(),
+        full.shape_body(&config, &opts, tags, through, &mut Default::default())
             .await
             .unwrap()
     );

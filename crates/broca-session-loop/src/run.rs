@@ -1612,7 +1612,7 @@ mod preview;
 use compaction_setup::{compaction_ctx, compaction_unavailable};
 pub use preview::{
     next_history_request, next_note_anchors, next_note_anchors_for, offline_media_request,
-    offline_next_media_request, offline_request,
+    offline_next_media_request, offline_request, HistoryRequestConfig,
 };
 
 /// Model steps and tool batches from the run's current state until a decision ends the run.
@@ -2522,6 +2522,7 @@ where
             }
             let outcome = model_step(
                 writer,
+                Some(parts),
                 seams,
                 &admission.run_id,
                 step_id,

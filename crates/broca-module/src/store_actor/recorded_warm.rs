@@ -25,6 +25,7 @@ pub(crate) async fn request<W: Writer>(
 
 pub(crate) struct RequestReplay {
     pub request: RecordedRequest,
+    pub attempt_seq: u64,
     pub media: Option<MediaReplay>,
 }
 
@@ -160,26 +161,26 @@ where
         session, &records, parts, bind, run_id, step, through, checkpoint,
     ))
     .await?;
+    let attempt_seq = records
+        .iter()
+        .rev()
+        .find_map(|(seq, record)| match record {
+            Record::Attempt(attempt)
+                if broca_session_loop::writer::is_cut_attempt(record)
+                    && attempt.run_id == run_id
+                    && attempt.step_id == request.step_id.0 =>
+            {
+                Some(*seq)
+            }
+            _ => None,
+        })
+        .ok_or("the recorded request has no attempt")?;
     let media = if request
         .opts
         .prompt
         .iter()
         .any(|message| !broca_session_store::session::message_media(message).is_empty())
     {
-        let before_attempt = records
-            .iter()
-            .rev()
-            .find_map(|(seq, record)| match record {
-                Record::Attempt(attempt)
-                    if broca_session_loop::writer::is_cut_attempt(record)
-                        && attempt.run_id == run_id
-                        && attempt.step_id == request.step_id.0 =>
-                {
-                    Some(seq.saturating_sub(1))
-                }
-                _ => None,
-            })
-            .ok_or("the recorded media request has no attempt")?;
         let start = start
             .as_ref()
             .or_else(|| {
@@ -195,13 +196,17 @@ where
                 .as_deref()
                 .is_some_and(broca_core::tags::plan_renders_tags);
         Some(MediaReplay {
-            before_attempt,
+            before_attempt: attempt_seq.saturating_sub(1),
             render_tags,
         })
     } else {
         None
     };
-    Ok(RequestReplay { request, media })
+    Ok(RequestReplay {
+        request,
+        attempt_seq,
+        media,
+    })
 }
 
 impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> super::StoreActor<B> {

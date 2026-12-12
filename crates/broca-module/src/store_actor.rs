@@ -2284,6 +2284,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     pub(super) async fn reopen_media(&mut self) {
         self.media_build = None;
         self.media = self.fresh_media_index();
+        self.request_shapes = REQUEST_SHAPES.for_session(self.session.head().incarnation.0);
         self.media_open().await;
     }
 
@@ -2733,7 +2734,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 || Box::pin(self.reported_cache_lapsed(last_cache.as_ref(), model, now_ms)).await;
             let rewrites_history = match last.as_ref() {
                 Some(last) if !cache_lost => {
-                    Box::pin(self.compare_send_history(&last.attempt, input, mailbox, phases)).await
+                    Box::pin(self.compare_send_history(last, input, mailbox, phases)).await
                 }
                 _ => false,
             };
