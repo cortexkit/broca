@@ -114,10 +114,17 @@ pub(super) struct Hold {
     /// The options of the latest call, held weakly: a test checks they are freed after the call.
     pub(super) options:
         std::sync::Mutex<Option<std::sync::Weak<broca_protocol::request::CallOptions>>>,
+    pub(super) request_shapes: std::sync::Mutex<Option<broca_core::request_shape::RequestShapes>>,
 }
 
 #[async_trait]
 impl broca_core::provider::Provider for Gated {
+    fn set_request_shapes(&self, shapes: Option<&broca_core::request_shape::RequestShapes>) {
+        if let Some(hold) = &self.hold {
+            *hold.request_shapes.lock().unwrap() = shapes.cloned();
+        }
+    }
+
     async fn draft_request_shape(
         &self,
         opts: &Arc<broca_protocol::CallOptions>,

@@ -1,12 +1,13 @@
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     Mutex,
 };
 
 use broca_core::request_shape::DraftedShape;
 use broca_provider::{
-    cache_evidence::request_shape, families::AnthropicMessages, wire::FrozenRenderConfig,
-    wire::WireFamily,
+    cache_evidence::request_shape,
+    families::AnthropicMessages,
+    wire::{CacheClass, CachePolicy, CacheTtl, FrozenRenderConfig, MarkerSyntax, WireFamily},
 };
 use broca_records::session_storage::StorageClass;
 use broca_session_store::{
@@ -24,8 +25,8 @@ use crate::store_reads::{StoreReadOutcome, StoreReadReply, StoreReadRequest};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn riding_refresh_serves_reads_but_keeps_later_mutations_behind_the_preview() {
-    let inline = run_with_pending_preview(6_001, false).await;
-    let off_actor = run_with_pending_preview(6_001, true).await;
+    let inline = run_with_pending_preview(6_001, Preview::Inline, false).await;
+    let off_actor = run_with_pending_preview(6_001, Preview::WithReads, false).await;
     assert_eq!(off_actor.0, inline.0, "the step apply record changed");
     assert!(
         off_actor.1 == inline.1,
@@ -33,7 +34,40 @@ async fn riding_refresh_serves_reads_but_keeps_later_mutations_behind_the_previe
     );
 }
 
-async fn run_with_pending_preview(entries: u64, off_actor: bool) -> (Vec<u8>, Vec<u8>) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn riding_refresh_reuses_the_sent_request_shape() {
+    for markers in [false, true] {
+        let uncached =
+            run_with_pending_preview(601, Preview::CountReaders { capture: false }, markers).await;
+        let cached =
+            run_with_pending_preview(601, Preview::CountReaders { capture: true }, markers).await;
+        assert_eq!(
+            uncached.2, 2,
+            "the pinned view and the old request replay each open a reader"
+        );
+        assert_eq!(
+            cached.2, 1,
+            "the previous request was sent by this run and should not be replayed"
+        );
+        assert_eq!(cached.0, uncached.0, "caching changed the refresh decision");
+        assert!(
+            cached.1 == uncached.1,
+            "caching changed the provider request bytes"
+        );
+    }
+}
+
+enum Preview {
+    Inline,
+    WithReads,
+    CountReaders { capture: bool },
+}
+
+async fn run_with_pending_preview(
+    entries: u64,
+    preview: Preview,
+    markers: bool,
+) -> (Option<Vec<u8>>, Vec<u8>, usize) {
     let first = manifest(&plan("before", &["read"], None, None), "plan-1");
     let pending = manifest(&plan("after", &[], None, None), "plan-2");
     let (module, _) =
@@ -59,16 +93,47 @@ async fn run_with_pending_preview(entries: u64, off_actor: bool) -> (Vec<u8>, Ve
         confirmed(read_step("a2")),
         confirmed(text_step("a3", "done")),
     ]);
-    let frozen: FrozenRenderConfig =
+    let mut frozen: FrozenRenderConfig =
         serde_json::from_value(exec.provider.render_config.clone().unwrap()).unwrap();
+    if markers {
+        frozen.cache = Some(CachePolicy {
+            version: 1,
+            class: CacheClass::Markers {
+                syntax: MarkerSyntax::AnthropicCacheControl,
+                ttl: CacheTtl::FiveMinutes,
+                max_breakpoints: 4,
+                lookback_blocks: 20,
+                tail: None,
+                omit_ttl: true,
+            },
+        });
+        exec.provider.render_config = Some(serde_json::to_value(&frozen).unwrap());
+    }
     let family = frozen.family_id;
     let render = move |opts: &broca_protocol::CallOptions| {
         AnthropicMessages.render(&frozen.for_step(opts), opts)
     };
     let armed = Arc::new(AtomicBool::new(false));
+    let hold = Arc::new(Hold::default());
+    let sent_cache = Arc::clone(&hold);
+    let capture = matches!(preview, Preview::CountReaders { capture: true });
     let sent = render.clone();
     exec.provider.attempt_digest = Some(Arc::new(move |opts| {
-        broca_core::render::request_digest_hex(&sent(opts))
+        let body = sent(opts);
+        let digest = broca_core::render::request_digest_hex(&body);
+        if let Some(cache) = sent_cache
+            .request_shapes
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|_| capture)
+        {
+            cache.remember(
+                digest.clone(),
+                Arc::new(request_shape::from_body(family, &body).unwrap()),
+            );
+        }
+        digest
     }));
     let arm_reader = Arc::clone(&armed);
     let draft = render.clone();
@@ -81,7 +146,6 @@ async fn run_with_pending_preview(entries: u64, off_actor: bool) -> (Vec<u8>, Ve
         }
     }));
     let provider_gate = Arc::new(Notify::new());
-    let hold = Arc::new(Hold::default());
     exec.provider.gate = Some(Arc::clone(&provider_gate));
     exec.provider.hold = Some(Arc::clone(&hold));
     let executor = Arc::new(exec);
@@ -100,12 +164,18 @@ async fn run_with_pending_preview(entries: u64, off_actor: bool) -> (Vec<u8>, Ve
         cipher,
     );
     actor.registry = Some(module.registry.handle());
-    let gate = off_actor.then(|| {
+    let readers = Arc::new(AtomicUsize::new(0));
+    let gate = if matches!(preview, Preview::Inline) {
+        None
+    } else {
         let (entered, waiting) = oneshot::channel();
         let (release, held) = std::sync::mpsc::channel::<()>();
-        let gate = Mutex::new(Some((entered, held)));
+        let with_reads = matches!(preview, Preview::WithReads);
+        let gate = Mutex::new(with_reads.then_some((entered, held)));
+        let readers = Arc::clone(&readers);
         actor.readers = Some(Arc::new(move || {
-            if armed.swap(false, Ordering::AcqRel) {
+            if armed.load(Ordering::Acquire) {
+                readers.fetch_add(1, Ordering::Relaxed);
                 let gate = gate.lock().unwrap().take();
                 if let Some((entered, held)) = gate {
                     let _ = entered.send(());
@@ -115,8 +185,8 @@ async fn run_with_pending_preview(entries: u64, off_actor: bool) -> (Vec<u8>, Ve
             }
             LocalBackend::new(&root)
         }));
-        (waiting, release)
-    });
+        with_reads.then_some((waiting, release))
+    };
 
     let (commands, receiver) = mpsc::channel(1);
     let serving = tokio::spawn(actor.serve_with_idle(receiver, None));
@@ -149,6 +219,7 @@ async fn run_with_pending_preview(entries: u64, off_actor: bool) -> (Vec<u8>, Ve
         read_during_preview(&commands, release).await;
     }
     guarded(hold.reached.notified(), "step two reaches the provider").await;
+    let preview_readers = readers.load(Ordering::Relaxed);
     assert_eq!(executor.provider.inner.calls().len(), 1);
     provider_gate.notify_one();
     broca_test_support::wait_until("the run finishes", || async {
@@ -162,8 +233,11 @@ async fn run_with_pending_preview(entries: u64, off_actor: bool) -> (Vec<u8>, Ve
 
     let requests = executor.provider.inner.calls();
     assert_eq!(names(&requests[0]), ["read"]);
-    assert!(names(&requests[1]).is_empty());
-    let prior = broca_core::render::request_digest_hex(&render(&requests[0]));
+    assert_eq!(names(&requests[1]).is_empty(), !markers);
+    let prior_body = render(&requests[0]);
+    let previous = request_shape::from_body(family, &prior_body).unwrap();
+    assert_eq!(!previous.markers.is_empty(), markers);
+    let prior = broca_core::render::request_digest_hex(&prior_body);
     let body = render(&requests[1]);
     drop(commands);
     let session = guarded(serving, "the actor returns its session")
@@ -175,16 +249,11 @@ async fn run_with_pending_preview(entries: u64, off_actor: bool) -> (Vec<u8>, Ve
             && attempt.sent_at_ms.is_some()
             && broca_session_store::codec::hex(&attempt.request_body_sha256.0) == prior
     )));
-    let (applied_at, applied) = records
-        .iter()
-        .find_map(|(seq, record)| match record {
-            Record::RefreshApplied(apply) => Some((*seq, apply)),
-            _ => None,
-        })
-        .expect("the unmarked prior request allows the pending change to ride");
-    assert_eq!(applied.at_step, Some(2));
-    assert_eq!(applied.generation, 1);
-    assert_eq!(applied.applied_by, "fold");
+    let applied = records.iter().find_map(|(seq, record)| match record {
+        Record::RefreshApplied(apply) => Some((*seq, apply)),
+        _ => None,
+    });
+    assert_eq!(applied.is_some(), !markers);
     let sent_at = records
         .iter()
         .find_map(|(seq, record)| match record {
@@ -198,11 +267,29 @@ async fn run_with_pending_preview(entries: u64, off_actor: bool) -> (Vec<u8>, Ve
             _ => None,
         })
         .unwrap();
-    assert!(
-        applied_at < sent_at,
-        "the refresh is durable before the request it changes"
-    );
-    (serde_json::to_vec(applied).unwrap(), body)
+    let applied = applied.map(|(applied_at, applied)| {
+        assert_eq!(applied.at_step, Some(2));
+        assert_eq!(applied.generation, 1);
+        assert_eq!(applied.applied_by, "fold");
+        assert!(
+            applied_at < sent_at,
+            "the refresh is durable before the request it changes"
+        );
+        serde_json::to_vec(applied).unwrap()
+    });
+    if capture {
+        let reopened = StoreActor::new(
+            module.key.clone(),
+            session,
+            executor,
+            Box::new(runtime.parts_for(storage, cipher).clone()),
+        );
+        assert_eq!(
+            reopened.request_shapes.get(&prior).as_deref(),
+            Some(&previous)
+        );
+    }
+    (applied, body, preview_readers)
 }
 
 async fn start_run(commands: &mpsc::Sender<LineageCmd>) {

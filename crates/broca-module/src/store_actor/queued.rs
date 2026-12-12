@@ -36,7 +36,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     start.manifest.as_deref(),
                     start.scope.as_ref(),
                     at_ms,
-                    (&mut reply, phases),
+                    (&mut reply, mailbox.as_deref_mut(), phases),
                 )
                 .await;
             let prepared = prepared
@@ -119,6 +119,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         submission_id: String,
         error: String,
         waiting: &mut Option<(broca_protocol::SubmissionId, oneshot::Sender<SendOutcome>)>,
+        mailbox: Option<&mut Commands>,
         phases: &mut send_preview::SendPhases,
     ) {
         let submission = broca_protocol::SubmissionId(submission_id);
@@ -131,7 +132,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             DrainEnd,
             self.end_refused_drain(&submission, &run_id, refusal).await
         ) {
-            Ok(()) => Box::pin(self.drain_once(waiting, phases)).await,
+            Ok(()) => Box::pin(self.drain_once(waiting, mailbox, phases)).await,
             // The send stays queued, and the queue waits for the next drain.
             Err(ended) => tracing::error!(
                 target: "broca.store_actor",
@@ -156,6 +157,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         mut start: Start,
         delivery: broca_protocol::Delivery,
         reply: &mut oneshot::Sender<SendOutcome>,
+        mailbox: Option<&mut Commands>,
         phases: &mut send_preview::SendPhases,
     ) -> SendOutcome {
         if let Some(retry) = send_phase!(
@@ -207,7 +209,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 },
                 self.retention_timestamp()
                     .or_else(broca_core::clock::epoch_millis),
-                (reply, phases),
+                (reply, mailbox, phases),
             )
             .await
         {

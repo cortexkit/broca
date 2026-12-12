@@ -49,8 +49,9 @@
 //! refused by name with nothing written. The rules move into shared functions as each one is
 //! added here.
 
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
+use broca_core::request_shape::RequestShapeCache;
 use broca_core::{RunControl, RunRequest};
 use broca_protocol::{BindIdentity, RunId, SubmissionRequest};
 use broca_session_loop::durable::{PartStore, SetupParts};
@@ -84,6 +85,9 @@ const READ_PLAN_RETRY: &str = "broca could not read this session's plan. Try aga
 const READ_SEND_FAILED: &str = "broca could not read the record of this send. Retrying won't help.";
 const SAVE_SEND_FAILED: &str = "broca could not save your message. Retrying won't help.";
 const READ_RUN_FAILED: &str = "broca could not read this run's settings. Retrying won't help.";
+
+// Reopening an idle session can still compare with a request the previous actor sent.
+static REQUEST_SHAPES: LazyLock<RequestShapeCache> = LazyLock::new(RequestShapeCache::default);
 
 fn warn_refusal(
     session: &BindIdentity,
@@ -536,6 +540,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         parts: Box<dyn Parts>,
     ) -> Self {
         let media = crate::store_media::SessionIndex::new::<B, B>(&session, None);
+        let request_shapes = REQUEST_SHAPES.for_session(session.head().incarnation.0);
         Self {
             key,
             session,
@@ -590,7 +595,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             step_event_warm_requests: Default::default(),
             step_message_ids: None,
             step_attempt_requests: None,
-            request_shapes: Default::default(),
+            request_shapes,
             admit_mid_run_apply: true,
             ordered_starts: Default::default(),
             created: None,
@@ -1743,7 +1748,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                                     None,
                                     Some(reply),
                                     mode,
-                                    None,
+                                    mailbox,
                                     phases,
                                 )
                                 .await;
@@ -2011,7 +2016,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 };
                 if let Some(order) = order {
                     phases.details.branch = Some("ordered_queue");
-                    self.queue_ordered(start, order, ordered_by, reply, phases)
+                    self.queue_ordered(start, order, ordered_by, reply, mailbox, phases)
                         .await;
                 } else if steering && (self.run.is_some() || self.waiting_on_hold()) {
                     phases.details.branch = Some(if self.run.is_some() {
@@ -2020,7 +2025,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         "steer_tool_held"
                     });
                     let outcome = self
-                        .steer(start, stop_sequences_named, &mut reply, phases)
+                        .steer(start, stop_sequences_named, &mut reply, mailbox, phases)
                         .await;
                     let _ = reply.send(outcome);
                 } else if interrupting && self.run.is_some() {
@@ -2030,7 +2035,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     // in between leaves the run unfinished with the interrupt at the queue's
                     // head, which the next open seals and drains (`recover`). The run ends
                     // `Cancelled`, and its end drains the interrupt.
-                    let outcome = self.queue(start, delivery, &mut reply, phases).await;
+                    let outcome = self
+                        .queue(start, delivery, &mut reply, mailbox, phases)
+                        .await;
                     if matches!(outcome, SendOutcome::Pending { .. }) {
                         if let Some(active) = &self.run {
                             send_phase!(phases, InterruptSignal, active.cancel.cancel());
@@ -2043,10 +2050,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     // any pause but calls a provider holds, and a steer behind a restart.
                     let outcome = if interrupting {
                         phases.details.branch = Some("interrupt_paused");
-                        self.interrupt_paused(start, &mut reply, phases).await
+                        self.interrupt_paused(start, &mut reply, mailbox, phases)
+                            .await
                     } else {
                         phases.details.branch = Some("steer_restart_paused");
-                        self.steer_restart_paused(start, paused, &mut reply, phases)
+                        self.steer_restart_paused(start, paused, &mut reply, mailbox, phases)
                             .await
                     };
                     let _ = reply.send(outcome);
@@ -2065,7 +2073,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     } else {
                         "queue_service_drain"
                     });
-                    let outcome = self.queue(start, delivery, &mut reply, phases).await;
+                    let outcome = self
+                        .queue(start, delivery, &mut reply, mailbox, phases)
+                        .await;
                     let _ = reply.send(outcome);
                 } else if queue_starts_runs {
                     // When sends that start runs wait in an idle session's queue, a send arriving
@@ -2073,11 +2083,14 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     // at a run's end and when the session opens; work still waiting here drains
                     // now, oldest first.
                     phases.details.branch = Some("queue_then_drain");
-                    let outcome = self.queue(start, delivery, &mut reply, phases).await;
+                    let mut mailbox = mailbox;
+                    let outcome = self
+                        .queue(start, delivery, &mut reply, mailbox.as_deref_mut(), phases)
+                        .await;
                     let queued = matches!(outcome, SendOutcome::Pending { .. });
                     let _ = reply.send(outcome);
                     if queued {
-                        self.drain_for(None, phases).await;
+                        self.drain_for(None, mailbox, phases).await;
                     }
                 } else {
                     phases.details.branch = Some("start");
@@ -2942,8 +2955,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         manifest: Option<&broca_records::record::PlanManifest>,
         scope: Option<&broca_protocol::SessionScope>,
         at_ms: Option<u64>,
-        (reply, phases): (
+        (reply, mailbox, phases): (
             &mut oneshot::Sender<SendOutcome>,
+            Option<&mut Commands>,
             &mut send_preview::SendPhases,
         ),
     ) -> Result<crate::actor::pre_user::PreparedInput, SendOutcome> {
@@ -3010,7 +3024,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             )
             .await
         };
-        let result = self.while_serving_run(transform, phases).await;
+        let result = self.while_serving_run(transform, mailbox, phases).await;
         let elapsed = started.elapsed();
         phases.hooks += elapsed;
         phases.details.note(timing::SendPhase::Hooks, elapsed);
@@ -3018,11 +3032,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     }
 
     /// Awaits `work`, serving the running run's writes and reads meanwhile, so the run doesn't
-    /// stall behind it. Nothing else is served: commands wait, and a run that ends meanwhile is
-    /// seen ending only once `work` is done.
+    /// stall behind it. Commands wait except for reads during a writer's off-actor preview.
+    /// A run that ends meanwhile is seen ending only once `work` is done.
     async fn while_serving_run<T>(
         &mut self,
         work: impl std::future::Future<Output = T>,
+        mut mailbox: Option<&mut Commands>,
         phases: &mut send_preview::SendPhases,
     ) -> T {
         // Both futures live on the heap: inlined, they would grow every command handler that
@@ -3041,7 +3056,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 Some(request) => send_phase!(
                     phases,
                     HookWriter,
-                    Box::pin(self.serve_request(request)).await
+                    Box::pin(self.serve_request_with_preview(
+                        request,
+                        mailbox.as_deref_mut(),
+                        &mut phases.preview,
+                    ))
+                    .await
                 ),
                 None => {
                     if let Some(active) = self.run.as_mut() {
@@ -3657,7 +3677,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// other work. A paused run holds the queue. The run's end returns through `finish_run`,
     /// which drains again.
     async fn drain(&mut self) {
-        self.drain_for(None, &mut send_preview::SendPhases::default())
+        self.drain_for(None, None, &mut send_preview::SendPhases::default())
             .await;
     }
 
@@ -3667,9 +3687,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     async fn drain_for(
         &mut self,
         mut waiting: Option<(broca_protocol::SubmissionId, oneshot::Sender<SendOutcome>)>,
+        mailbox: Option<&mut Commands>,
         phases: &mut send_preview::SendPhases,
     ) {
-        Box::pin(self.drain_once(&mut waiting, phases)).await;
+        Box::pin(self.drain_once(&mut waiting, mailbox, phases)).await;
         if let Some((submission_id, reply)) = waiting {
             let _ = reply.send(SendOutcome::Pending { submission_id });
         }
@@ -3678,6 +3699,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     async fn drain_once(
         &mut self,
         waiting: &mut Option<(broca_protocol::SubmissionId, oneshot::Sender<SendOutcome>)>,
+        mut mailbox: Option<&mut Commands>,
         phases: &mut send_preview::SendPhases,
     ) {
         if self.stopping
@@ -3707,7 +3729,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             Ok(None) => return,
             Err((first, error)) => {
                 return self
-                    .end_unreadable_drain(first, error, waiting, phases)
+                    .end_unreadable_drain(first, error, waiting, mailbox, phases)
                     .await
             }
         };
@@ -3724,7 +3746,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     Ok(class) => {
                         start.session_class = class;
                         let started = std::time::Instant::now();
-                        let result = self.freeze_plan(&mut start, None, phases).await;
+                        let result = self
+                            .freeze_plan(&mut start, mailbox.as_deref_mut(), phases)
+                            .await;
                         phases.plan += started.elapsed();
                         result
                     }
@@ -3749,7 +3773,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                             Some(drained),
                             reply,
                             StoreRunMode::Fresh,
-                            None,
+                            mailbox,
                             phases,
                         )
                         .await
@@ -3764,7 +3788,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                             self.end_refused_drain(&drained.submission, &start.run_id, error)
                                 .await
                         ) {
-                            Ok(()) => Box::pin(self.drain_once(waiting, phases)).await,
+                            Ok(()) => Box::pin(self.drain_once(waiting, mailbox, phases)).await,
                             Err(error) => tracing::error!(
                                 target: "broca.store_actor",
                                 session = %self.key.session,
@@ -3777,7 +3801,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 }
             }
             Err(error) => {
-                self.end_unreadable_drain(first, error, waiting, phases)
+                self.end_unreadable_drain(first, error, waiting, mailbox, phases)
                     .await
             }
         }

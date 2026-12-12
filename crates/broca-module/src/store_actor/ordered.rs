@@ -684,15 +684,24 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         order: DeliveryOrder,
         ordered_by: Option<BindPrincipal>,
         mut reply: oneshot::Sender<SendOutcome>,
+        mut mailbox: Option<&mut super::Commands>,
         phases: &mut super::send_preview::SendPhases,
     ) {
         match self
-            .admit_ordered(start, order, ordered_by, &mut reply, phases)
+            .admit_ordered(
+                start,
+                order,
+                ordered_by,
+                &mut reply,
+                mailbox.as_deref_mut(),
+                phases,
+            )
             .await
         {
             Ok(Some(submission_id)) => {
                 phases.details.branch = Some("ordered_idle_start");
-                self.drain_for(Some((submission_id, reply)), phases).await;
+                self.drain_for(Some((submission_id, reply)), mailbox, phases)
+                    .await;
             }
             Ok(None) => {}
             Err(outcome) => {
@@ -709,6 +718,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         order: DeliveryOrder,
         ordered_by: Option<BindPrincipal>,
         reply: &mut oneshot::Sender<SendOutcome>,
+        mut mailbox: Option<&mut super::Commands>,
         phases: &mut super::send_preview::SendPhases,
     ) -> Result<Option<SubmissionId>, SendOutcome> {
         let Start {
@@ -769,7 +779,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     request.variant.as_deref(),
                     scope.is_some(),
                     &request.input,
-                    None,
+                    mailbox.as_deref_mut(),
                     phases,
                 )
                 .await;
@@ -789,7 +799,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 manifest.as_deref(),
                 None,
                 broca_core::clock::epoch_millis(),
-                (reply, phases),
+                (reply, mailbox, phases),
             )
             .await?;
         if let Some(provider) = prepared.refused.clone() {

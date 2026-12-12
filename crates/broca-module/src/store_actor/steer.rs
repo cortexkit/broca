@@ -15,6 +15,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         start: Start,
         stop_sequences_named: bool,
         reply: &mut oneshot::Sender<SendOutcome>,
+        mailbox: Option<&mut Commands>,
         phases: &mut send_preview::SendPhases,
     ) -> SendOutcome {
         let run = self.session.operations().run.as_ref();
@@ -32,7 +33,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         if run.is_some_and(|run| run.finished.is_some()) {
             phases.details.branch = Some("steer_to_queue");
             return self
-                .queue(start, broca_protocol::Delivery::Steer, reply, phases)
+                .queue(
+                    start,
+                    broca_protocol::Delivery::Steer,
+                    reply,
+                    mailbox,
+                    phases,
+                )
                 .await;
         }
         let Some(run_start) = run.and_then(|run| run.start.as_ref()) else {
@@ -151,7 +158,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 None,
                 self.retention_timestamp()
                     .or_else(broca_core::clock::epoch_millis),
-                (reply, phases),
+                (reply, mailbox, phases),
             )
             .await
         {

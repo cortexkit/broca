@@ -1,6 +1,9 @@
 //! In-memory facts about the canonical provider request, without retaining its body.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Mutex},
+};
 
 pub type Digest = [u8; 32];
 
@@ -81,28 +84,152 @@ impl RequestShape {
     }
 }
 
-/// A session only keeps the last render. A caller must name the durable attempt's body digest,
-/// since an error can prevent a new render from reaching the provider or being recorded.
-#[derive(Clone, Default)]
-pub struct RequestShapes(Arc<Mutex<Option<CachedShape>>>);
+/// A byte-bounded cache of request shapes, shared across sessions without keeping request bodies.
+pub struct RequestShapeCache {
+    max_bytes: usize,
+    entries: Arc<Mutex<Entries>>,
+}
+
+type Key = ([u8; 16], Arc<str>);
+
+#[derive(Default)]
+struct Entries {
+    shapes: HashMap<Key, CachedShape>,
+    order: VecDeque<Key>,
+    bytes: usize,
+}
 
 struct CachedShape {
-    digest: String,
     shape: Arc<RequestShape>,
+    bytes: usize,
+}
+
+impl Default for RequestShapeCache {
+    fn default() -> Self {
+        Self::new(32 * 1024 * 1024)
+    }
+}
+
+impl RequestShapeCache {
+    pub fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            entries: Arc::default(),
+        }
+    }
+
+    pub fn for_session(&self, incarnation: [u8; 16]) -> RequestShapes {
+        RequestShapes {
+            incarnation,
+            max_bytes: self.max_bytes,
+            entries: Arc::clone(&self.entries),
+        }
+    }
+}
+
+/// A session's handle into the process cache. A caller must name the durable attempt's body
+/// digest: a render can fail to reach the provider or to be recorded.
+#[derive(Clone)]
+pub struct RequestShapes {
+    incarnation: [u8; 16],
+    max_bytes: usize,
+    entries: Arc<Mutex<Entries>>,
+}
+
+impl Default for RequestShapes {
+    fn default() -> Self {
+        RequestShapeCache::default().for_session([0; 16])
+    }
 }
 
 impl RequestShapes {
-    pub fn clear(&self) {
-        *self.0.lock().unwrap() = None;
-    }
-
     pub fn remember(&self, digest: String, shape: Arc<RequestShape>) {
-        *self.0.lock().unwrap() = Some(CachedShape { digest, shape });
+        // The map and eviction queue each own a key, sharing the digest allocation.
+        let bytes =
+            shape.owned_bytes() + 2 * size_of::<Key>() + size_of::<CachedShape>() + digest.len();
+        if bytes > self.max_bytes {
+            return;
+        }
+        let key = (self.incarnation, Arc::from(digest));
+        let mut entries = self.entries.lock().unwrap();
+        if let Some(replaced) = entries.shapes.remove(&key) {
+            entries.bytes -= replaced.bytes;
+            entries.order.retain(|queued| queued != &key);
+        }
+        while bytes > self.max_bytes - entries.bytes {
+            let oldest = entries.order.pop_front().expect("counted cache entry");
+            entries.bytes -= entries
+                .shapes
+                .remove(&oldest)
+                .expect("queued cache entry")
+                .bytes;
+        }
+        entries.bytes += bytes;
+        entries.order.push_back(key.clone());
+        entries.shapes.insert(key, CachedShape { shape, bytes });
     }
 
     pub fn get(&self, digest: &str) -> Option<Arc<RequestShape>> {
-        let entry = self.0.lock().unwrap();
-        let cached = entry.as_ref()?;
-        (cached.digest == digest).then(|| Arc::clone(&cached.shape))
+        let key = (self.incarnation, Arc::from(digest));
+        let entries = self.entries.lock().unwrap();
+        entries
+            .shapes
+            .get(&key)
+            .map(|cached| Arc::clone(&cached.shape))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shape(rows: usize) -> Arc<RequestShape> {
+        Arc::new(RequestShape {
+            leading: [0; 32],
+            messages: vec![[0; 32]; rows].into_boxed_slice(),
+            first_history: 0,
+            markers: Box::default(),
+            endings: Box::default(),
+            marker_route: false,
+        })
+    }
+
+    #[test]
+    fn request_shape_cache_isolates_sessions_and_survives_handle_drop() {
+        let cache = RequestShapeCache::default();
+        let first = cache.for_session([1; 16]);
+        let other = cache.for_session([2; 16]);
+        first.remember("same body digest".into(), shape(1));
+        first.remember("another body digest".into(), shape(2));
+        assert!(other.get("same body digest").is_none());
+        drop(first);
+
+        let reopened = cache.for_session([1; 16]);
+        assert_eq!(reopened.get("same body digest"), Some(shape(1)));
+        assert_eq!(reopened.get("another body digest"), Some(shape(2)));
+        assert!(reopened.get("unrecorded digest").is_none());
+    }
+
+    #[test]
+    fn request_shape_cache_evicts_across_sessions_and_skips_oversized_shapes() {
+        let cache = RequestShapeCache::new(1_024);
+        let first = cache.for_session([1; 16]);
+        let other = cache.for_session([2; 16]);
+        let a = "1".repeat(64);
+        let b = "2".repeat(64);
+        let c = "3".repeat(64);
+        first.remember(a.clone(), shape(8));
+        other.remember(b.clone(), shape(8));
+        assert_eq!(first.get(&a), Some(shape(8)));
+        first.remember(a.clone(), shape(7));
+        other.remember(c.clone(), shape(8));
+        assert_eq!(first.get(&a), Some(shape(7)));
+        assert!(other.get(&b).is_none());
+        assert_eq!(other.get(&c), Some(shape(8)));
+
+        other.remember(b.clone(), shape(32));
+        assert!(other.get(&b).is_none());
+        assert_eq!(first.get(&a), Some(shape(7)));
+        assert_eq!(other.get(&c), Some(shape(8)));
     }
 }

@@ -10,7 +10,7 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    frozen_media, send_preview::SendPhases, unserved, warn_refusal, Start, StoreActor,
+    frozen_media, send_preview::SendPhases, unserved, warn_refusal, Commands, Start, StoreActor,
     READ_RUN_FAILED, SAVE_SEND_FAILED,
 };
 use crate::actor::SendOutcome;
@@ -26,11 +26,20 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         &mut self,
         start: Start,
         reply: &mut oneshot::Sender<SendOutcome>,
+        mut mailbox: Option<&mut Commands>,
         phases: &mut SendPhases,
     ) -> SendOutcome {
-        let outcome = self.queue(start, Delivery::Interrupt, reply, phases).await;
+        let outcome = self
+            .queue(
+                start,
+                Delivery::Interrupt,
+                reply,
+                mailbox.as_deref_mut(),
+                phases,
+            )
+            .await;
         if matches!(outcome, SendOutcome::Pending { .. }) {
-            self.end_paused_for_send(phases).await;
+            self.end_paused_for_send(mailbox, phases).await;
         }
         outcome
     }
@@ -47,10 +56,15 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// all it writes and no model is called. The end drains the queue (`finish_run`). A run
     /// that can't be read back stays paused, and the session's next open tries again.
     pub(super) async fn end_paused(&mut self) {
-        self.end_paused_for_send(&mut SendPhases::default()).await;
+        self.end_paused_for_send(None, &mut SendPhases::default())
+            .await;
     }
 
-    async fn end_paused_for_send(&mut self, phases: &mut SendPhases) {
+    async fn end_paused_for_send(
+        &mut self,
+        mailbox: Option<&mut Commands>,
+        phases: &mut SendPhases,
+    ) {
         let Some(run) = self
             .session
             .operations
@@ -70,7 +84,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     None,
                     StoreRunMode::Resume,
                     cancel,
-                    (None, phases),
+                    (mailbox, phases),
                 )
                 .await;
             }
@@ -97,6 +111,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         mut start: Start,
         paused: RunId,
         reply: &mut oneshot::Sender<SendOutcome>,
+        mailbox: Option<&mut Commands>,
         phases: &mut SendPhases,
     ) -> SendOutcome {
         if start
@@ -169,7 +184,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 None,
                 self.retention_timestamp()
                     .or_else(broca_core::clock::epoch_millis),
-                (reply, phases),
+                (reply, mailbox, phases),
             )
             .await
         {

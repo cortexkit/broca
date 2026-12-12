@@ -58,15 +58,28 @@ async fn unchanged_history_keeps_the_pending_plan_waiting() {
 
 #[tokio::test]
 async fn history_preview_serves_reads_but_keeps_later_mutations_behind_the_send() {
-    let inline = send_with_pending_preview(false).await;
-    let off_actor = send_with_pending_preview(true).await;
+    let inline = send_with_pending_preview(false, false).await;
+    let off_actor = send_with_pending_preview(true, false).await;
     assert_eq!(
         off_actor, inline,
         "the pinned reader preserves the provider body and apply decision"
     );
 }
 
-async fn send_with_pending_preview(off_actor: bool) -> (Vec<u8>, Option<(u64, String)>) {
+#[tokio::test]
+async fn ordered_idle_start_preview_serves_reads_before_admission() {
+    let inline = send_with_pending_preview(false, true).await;
+    let off_actor = send_with_pending_preview(true, true).await;
+    assert_eq!(
+        off_actor, inline,
+        "the pinned reader preserves the provider body and apply decision"
+    );
+}
+
+async fn send_with_pending_preview(
+    off_actor: bool,
+    ordered_idle_start: bool,
+) -> (Vec<u8>, Option<(u64, String)>) {
     use broca_records::session_storage::StorageClass;
     use tokio::sync::{mpsc, oneshot};
 
@@ -143,7 +156,14 @@ async fn send_with_pending_preview(off_actor: bool) -> (Vec<u8>, Option<(u64, St
             skip_materialization: false,
             delivery: broca_protocol::Delivery::Queue,
             plan: None,
-            order: None,
+            order: ordered_idle_start.then(|| {
+                Box::new(broca_protocol::DeliveryOrder {
+                    modes: vec![broca_protocol::DeliveryMode::IdleStart],
+                    dedupe_key: None,
+                    expires_at_ms: None,
+                    template: None,
+                })
+            }),
             reply,
         })
         .is_ok());
