@@ -137,7 +137,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     ) -> Answer {
         let started = Instant::now();
         if matches!(&work, Work::Compare(_)) {
-            self.media_open().await;
+            // Opening the media index reads the store. Its future need not sit inline in the
+            // comparison that will later render against the index.
+            Box::pin(self.media_open()).await;
             self.absorb_media();
             // If the checkpoint has no usable index, retain the build the next run would need
             // anyway. The comparison can reuse it once it covers the same log position as the

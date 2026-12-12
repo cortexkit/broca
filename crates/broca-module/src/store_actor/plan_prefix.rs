@@ -125,9 +125,9 @@ impl<B: SessionBackend + Send + Sync + 'static> HistoryPreview<'_, B> {
             matches!(record, Record::Attempt(attempt) if attempt.sent_at_ms.is_some())
                 && broca_session_loop::writer::is_cut_attempt(record)
         };
-        let mut tail = self
-            .session
-            .ledger_tail_until(is_real)
+        // Both preview paths scan the ledger for the last send. Box the scan so neither
+        // preview reserves its space on the polling thread's stack.
+        let mut tail = Box::pin(self.session.ledger_tail_until(is_real))
             .await
             .map_err(|error| format!("read last sent attempt: {error:?}"))?;
         let Some((seq, Record::Attempt(attempt))) =
@@ -282,30 +282,30 @@ impl<B: SessionBackend + Send + Sync + 'static> HistoryPreview<'_, B> {
             history.map_err(|error| format!("render the next request's history: {error:?}"))?;
         let frozen = render_config(&config, target.as_ref())?;
         let started = std::time::Instant::now();
-        let rendered = self
-            .shape_body(
-                &frozen,
-                &opts,
-                tags,
-                self.session.next_seq().saturating_sub(1),
-                phases,
-            )
-            .await
-            .and_then(|body| request_shape::from_body(frozen.family_id, &body));
+        // The comparison holds the previous and candidate shapes. Keep the media renderer
+        // out of its state machine, including the re-render with the new input.
+        let rendered = Box::pin(self.shape_body(
+            &frozen,
+            &opts,
+            tags,
+            self.session.next_seq().saturating_sub(1),
+            phases,
+        ))
+        .await
+        .and_then(|body| request_shape::from_body(frozen.family_id, &body));
         phases.render += started.elapsed();
         let candidate = rendered?;
         let started = std::time::Instant::now();
         let rides = run_start_rides(&previous, &candidate, input, async {
             opts.prompt.extend_from_slice(input);
-            let body = self
-                .shape_body(
-                    &frozen,
-                    &opts,
-                    tags,
-                    self.session.next_seq().saturating_sub(1),
-                    phases,
-                )
-                .await?;
+            let body = Box::pin(self.shape_body(
+                &frozen,
+                &opts,
+                tags,
+                self.session.next_seq().saturating_sub(1),
+                phases,
+            ))
+            .await?;
             Ok(request_shape::from_body(frozen.family_id, &body)?.endings)
         })
         .await;
@@ -360,9 +360,7 @@ impl<B: SessionBackend + Send + Sync + 'static> HistoryPreview<'_, B> {
         let (tags, through) = replay.media.as_ref().map_or((false, 0), |media| {
             (media.render_tags, media.before_attempt)
         });
-        let body = self
-            .shape_body(&frozen, &request.opts, tags, through, phases)
-            .await?;
+        let body = Box::pin(self.shape_body(&frozen, &request.opts, tags, through, phases)).await?;
         let shape = request_shape::from_recorded_body(frozen.family_id, request, &body)?;
         let shape = Arc::new(shape);
         self.request_shapes
@@ -418,10 +416,8 @@ impl<B: SessionBackend + Send + Sync + 'static> HistoryPreview<'_, B> {
         {
             _phases.media_folds += 1;
         }
-        let history = self
-            .session
-            .stored_records(reader())
-            .media_history(through)
+        let records = self.session.stored_records(reader());
+        let history = Box::pin(records.media_history(through))
             .await
             .map_err(|error| format!("read the request's media history: {error:?}"))?;
         let index = crate::store_media::SessionIndex::from_history(
@@ -600,6 +596,30 @@ mod tests {
 
     use broca_protocol::{ContentBlock, Role};
     use broca_provider::spec::WireFamilyId;
+
+    #[test]
+    fn exact_history_ride_future_stays_small() {
+        use crate::store_actor::send_preview::HistoryPhases;
+        use broca_session_store::{backend::LocalBackend, record::Attempt};
+
+        fn size<'a, F>(
+            _: impl FnOnce(
+                &'a HistoryPreview<'a, LocalBackend>,
+                &'a Attempt,
+                &'a mut HistoryPhases,
+            ) -> F,
+        ) -> usize {
+            std::mem::size_of::<F>()
+        }
+        let bytes =
+            size(|reader, attempt, phases| reader.exact_history_ride(attempt, None, &[], phases));
+        // The outer history preview already boxes this future. Guard the body so constructing
+        // and polling it cannot put the projection and media fold back on the caller's stack.
+        assert!(
+            bytes <= 16 * 1024,
+            "exact history ride carries {bytes} bytes"
+        );
+    }
 
     #[tokio::test]
     async fn nineteen_endings_do_not_count_a_tool_run_twice_at_the_input_seam() {

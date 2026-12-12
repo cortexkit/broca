@@ -151,9 +151,8 @@ where
         || records.first().is_none_or(|(seq, _)| *seq != 1)
     {
         let readers = readers.ok_or("the recorded request's sealed history cannot be read")?;
-        records = session
-            .stored_records(readers)
-            .records_between(1, session.next_seq().saturating_sub(1))
+        let history = session.stored_records(readers);
+        records = Box::pin(history.records_between(1, session.next_seq().saturating_sub(1)))
             .await
             .map_err(|error| format!("read the recorded request's history: {error:?}"))?;
     }

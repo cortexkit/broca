@@ -114,7 +114,8 @@ pub async fn next_history_request<W: Writer>(
         .run
         .as_ref()
         .map_or(1, |run| run.completed_steps + 1);
-    let (opts, admission) = base_request(
+    // Keep the projection's state out of the exact history comparison.
+    let (opts, admission) = Box::pin(base_request(
         writer,
         parts,
         bind,
@@ -122,7 +123,7 @@ pub async fn next_history_request<W: Writer>(
         true,
         true,
         previous.map_or(RoutePreview::Frozen, RoutePreview::History),
-    )
+    ))
     .await?;
     let opts = plan_notes::project_for(writer, &admission, opts, target)?;
     let render_tags = frozen_render_tags(&admission);
@@ -158,7 +159,9 @@ async fn offline_request_for<W: Writer>(
     step_id: u64,
     defer_media_tags: bool,
 ) -> Result<CallOptions, LoopError> {
-    let (opts, admission) = base_request(
+    // A replay keeps the session state as it stood at the recorded attempt. Box the request
+    // projection so its future does not add to the replay's inline state.
+    let (opts, admission) = Box::pin(base_request(
         writer,
         parts,
         bind,
@@ -166,7 +169,7 @@ async fn offline_request_for<W: Writer>(
         defer_media_tags,
         false,
         RoutePreview::Frozen,
-    )
+    ))
     .await?;
     let opts = project_step(writer, &admission, step_id, opts)?;
     let route = broca_core::provider_errors::recorded_render_route(

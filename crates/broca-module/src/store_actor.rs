@@ -1261,6 +1261,17 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         mailbox: Option<&mut Commands>,
         phases: &mut send_preview::SendPhases,
     ) -> bool {
+        // A send can replay the previous provider request before starting a run. Keep the
+        // dispatch body off the actor loop's stack while that check is running.
+        Box::pin(self.dispatch_with_preview(command, mailbox, phases)).await
+    }
+
+    async fn dispatch_with_preview(
+        &mut self,
+        command: LineageCmd,
+        mailbox: Option<&mut Commands>,
+        phases: &mut send_preview::SendPhases,
+    ) -> bool {
         if let LineageCmd::Send {
             delivery, order, ..
         } = &command
@@ -2581,6 +2592,20 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// pending refresh's manifest is used, the run start also records that it applied the
     /// refresh.
     async fn run_plan(
+        &mut self,
+        model: &broca_protocol::ModelHandle,
+        variant: Option<&str>,
+        scoped: bool,
+        input: &[broca_protocol::Message],
+        mailbox: Option<&mut Commands>,
+        phases: &mut send_preview::SendPhases,
+    ) -> Result<crate::plan_change::RunPlan, SendOutcome> {
+        // A send awaits this inside command dispatch. Keep the plan and its history preview
+        // out of the dispatcher's state machine, including on the ordered and queued paths.
+        Box::pin(self.run_plan_inner(model, variant, scoped, input, mailbox, phases)).await
+    }
+
+    async fn run_plan_inner(
         &mut self,
         model: &broca_protocol::ModelHandle,
         variant: Option<&str>,
