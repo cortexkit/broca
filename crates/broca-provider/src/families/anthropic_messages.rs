@@ -949,10 +949,12 @@ fn render_placed<R>(
         }
     }
 
+    let reduce_tool_schemas = frozen.renderer_version
+        >= broca_protocol::anthropic_tool_schema::ROOT_COMBINATOR_RENDERER_VERSION;
     let mut tools: Vec<_> = opts
         .tools
         .iter()
-        .map(|tool| convert_tool(tool, name_map))
+        .map(|tool| convert_tool(tool, name_map, reduce_tool_schemas))
         .collect();
     if !tools.is_empty()
         || (*opts.tool_choice == ToolChoice::None
@@ -1243,11 +1245,22 @@ fn set_anthropic_cache_control(block: &mut Node<'_>, ttl: Option<CacheTtl>) {
     }
 }
 
-fn convert_tool<'a>(t: &'a Tool, name_map: &'a crate::tool_name_alias::ToolNameMap) -> Node<'a> {
+fn convert_tool<'a>(
+    t: &'a Tool,
+    name_map: &'a crate::tool_name_alias::ToolNameMap,
+    reduce_schema: bool,
+) -> Node<'a> {
+    let mut input_schema = Node::Json(&t.input_schema);
+    if reduce_schema {
+        let mut schema = t.input_schema.parse();
+        if broca_protocol::anthropic_tool_schema::reduce_root(&mut schema) {
+            input_schema = Node::value(schema);
+        }
+    }
     Node::object([
         ("name", Node::str(name_map.wire_name(&t.name))),
         ("description", Node::str(&t.description)),
-        ("input_schema", Node::Json(&t.input_schema)),
+        ("input_schema", input_schema),
     ])
 }
 

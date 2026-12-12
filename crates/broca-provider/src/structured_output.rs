@@ -133,7 +133,7 @@ fn route(family: WireFamilyId, provider_id: &str, base_url: Option<&str>) -> Rou
     }
 }
 
-/// Decide, at admission, how a run's structured output reaches the provider and what it
+/// Decide, at fresh admission, how a run's structured output reaches the provider and what it
 /// reports. `enforced` needs all three: the catalog says the route supports schemas, the
 /// family has an encoding for the requested mode, and the schema fits the family's profile.
 ///
@@ -156,9 +156,16 @@ pub fn decide(
         Mode::SubmitTool => route.submit_tool,
         _ => false,
     };
-    let fits = route
-        .profile
-        .is_some_and(|profile| fits_profile(profile, &request.schema));
+    // Anthropic's current renderer removes some root constraints from tool schemas. Even
+    // when the grammar compiler could enforce the rest, the provider cannot enforce the
+    // original schema. Keep that schema for local validation and offer the tool non-strictly.
+    let reduced_submit = family == WireFamilyId::AnthropicMessages
+        && request.mode == Mode::SubmitTool
+        && broca_protocol::anthropic_tool_schema::needs_root_reduction(&request.schema);
+    let fits = !reduced_submit
+        && route
+            .profile
+            .is_some_and(|profile| fits_profile(profile, &request.schema));
     let (reason, delivery) = if route.profile.is_none() {
         (
             Some(reasons::ROUTE_UNSUPPORTED),

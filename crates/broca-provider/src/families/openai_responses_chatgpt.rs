@@ -82,8 +82,9 @@ pub fn episode_render_key(frozen_config: &serde_json::Value) -> serde_json::Valu
         "effort": effort,
         "chatgpt_effort_updates": config.chatgpt_effort_updates,
     });
+    // The floor starts at v4, regardless of the current Anthropic renderer version.
     if config.family_id == crate::spec::WireFamilyId::AnthropicMessages
-        && config.renderer_version >= crate::families::ANTHROPIC_RENDERER_VERSION
+        && config.renderer_version >= 4
     {
         key["anthropic_history_floors"] = serde_json::Value::Bool(true);
     }

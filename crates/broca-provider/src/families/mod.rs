@@ -402,6 +402,8 @@ pub fn earlier_renderer_versions(family: WireFamilyId) -> &'static [(u32, Earlie
             (2, Reproducible),
             // v4 uses additional history floors only for runs frozen at v4 or later.
             (3, Reproducible),
+            // v5 reduces tool schemas only for runs frozen at v5 or later.
+            (4, Reproducible),
         ],
         WireFamilyId::OpenAiChat => &[
             (
@@ -750,7 +752,9 @@ pub fn resolve_frozen(
 /// v4: a fresh run can drop earlier signatures when it applies a pending plan or leaves
 /// last-assistant-only echo behind. v2 and v3 stay reproducible unless the particular attempt
 /// used the retired last-assistant echo mode.
-pub const ANTHROPIC_RENDERER_VERSION: u32 = 4;
+/// v5: omit unsupported root combinators from tool schemas with their own object parameters.
+pub const ANTHROPIC_RENDERER_VERSION: u32 =
+    broca_protocol::anthropic_tool_schema::ROOT_COMBINATOR_RENDERER_VERSION;
 
 /// The original Anthropic ABI choice used by fixtures and historical config builders.
 /// Live catalog admission freezes the current version independently of fallback.

@@ -16,6 +16,7 @@ use std::collections::BTreeSet;
 use broca_protocol::{
     content::{ContentBlock, Message, Role},
     request::Tool,
+    structured_output::{self, enforcement, validation, Mode, SchemaDelivery, StructuredOutput},
     CallOptions,
 };
 use broca_provider::{
@@ -24,12 +25,15 @@ use broca_provider::{
         AnthropicMessages, BedrockConverse, EarlierRendererVersion, Gemini, GoogleCodeAssist,
         OpenAiChat, OpenAiResponses, OpenAiResponsesChatgpt,
     },
-    spec::WireFamilyId,
+    spec::{CapabilityFlag, WireFamilyId},
     wire::{FrozenRenderConfig, WireFamily},
 };
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::provider_state_legacy::{legacy_call_options, LEGACY_PINS};
+
+const ANTHROPIC_V4_ROOT_COMBINATORS: &str =
+    include_str!("../fixtures/anthropic_v4_root_tool_combinators.json");
 
 /// Every wire family. The match keeps this list complete: a new family does not compile until
 /// it is added here, and so until its renderer-version history is checked.
@@ -250,6 +254,11 @@ fn every_reproducible_declaration_renders_its_pinned_old_bytes() {
         ))
         .expect("Anthropic v3 pins are JSON"),
     );
+    // v4 still sends the original schema for both the ordinary and strict submit tools.
+    pins.extend(
+        serde_json::from_str::<Vec<Value>>(ANTHROPIC_V4_ROOT_COMBINATORS)
+            .expect("Anthropic v4 pins are JSON"),
+    );
     let legacy_opts = legacy_call_options();
     let chat_v4_opts = openai_chat_v4_call_options();
     let mut proven = BTreeSet::new();
@@ -331,6 +340,72 @@ fn every_reproducible_declaration_renders_its_pinned_old_bytes() {
         !proven.is_empty(),
         "no reproducible declaration was checked"
     );
+}
+
+#[test]
+fn anthropic_v5_reduces_both_tool_schemas_but_validates_the_original_submit() {
+    let pins: Vec<Value> = serde_json::from_str(ANTHROPIC_V4_ROOT_COMBINATORS).unwrap();
+    let pin = &pins[0];
+    let mut frozen: FrozenRenderConfig = serde_json::from_value(pin["frozen"].clone()).unwrap();
+    let mut opts = legacy_call_options();
+    opts.tools = serde_json::from_value::<Vec<Tool>>(pin["tools"].clone())
+        .unwrap()
+        .into();
+    let original = frozen.structured_output.as_ref().unwrap().schema();
+    let request = StructuredOutput::new(Mode::SubmitTool, original.clone());
+    frozen.renderer_version = renderer_version_for(WireFamilyId::AnthropicMessages);
+    let submit = broca_provider::structured_output::decide(
+        frozen.family_id,
+        "anthropic",
+        None,
+        CapabilityFlag::Known(true),
+        &request,
+    )
+    .unwrap();
+    frozen.structured_output = Some(submit.clone());
+
+    crate::render_golden_support::assert_matches_or_requires_bump(
+        &AnthropicMessages.render(&frozen, &opts),
+        include_bytes!("../fixtures/anthropic_root_tool_combinators_render_golden.json"),
+        include_str!("../fixtures/anthropic_root_tool_combinators_render_golden.json.version"),
+        frozen.renderer_version,
+        "Anthropic root tool combinators",
+    );
+    assert_eq!(submit.enforcement, enforcement::BEST_EFFORT);
+    assert_eq!(submit.delivery, SchemaDelivery::NonStrict);
+    assert_eq!(submit.schema(), original);
+    // An empty input fits the wire tool's relaxed schema, but not the original anyOf.
+    let invalid = structured_output::result(&submit, true, Some(&json!({})), None, vec![]);
+    assert_eq!(invalid.validation, validation::FAILED);
+    let valid = structured_output::result(
+        &submit,
+        true,
+        Some(&json!({"report": "read"})),
+        None,
+        vec![],
+    );
+    assert_eq!(valid.validation, validation::PASSED);
+}
+
+#[test]
+fn anthropic_v5_keeps_unaffected_tool_request_bytes() {
+    let pins: Vec<Value> = serde_json::from_str(ANTHROPIC_V4_ROOT_COMBINATORS).unwrap();
+    let pin = &pins[0];
+    let mut frozen: FrozenRenderConfig = serde_json::from_value(pin["frozen"].clone()).unwrap();
+    let mut opts = legacy_call_options();
+    let mut tools: Vec<Tool> = serde_json::from_value(pin["tools"].clone()).unwrap();
+    tools[0].input_schema = json!({
+        "type": "object",
+        "properties": {"tag": {"anyOf": [{"type": "integer"}, {"type": "string"}]}},
+        "required": ["tag"],
+        "additionalProperties": false,
+    })
+    .into();
+    frozen.structured_output.as_mut().unwrap().schema_jcs = tools[0].input_schema.text().to_owned();
+    opts.tools = tools.into();
+    let v4 = AnthropicMessages.render(&frozen, &opts);
+    frozen.renderer_version = renderer_version_for(WireFamilyId::AnthropicMessages);
+    assert_eq!(AnthropicMessages.render(&frozen, &opts), v4);
 }
 
 /// Preparing native media must not change existing runs before media admission is enabled.

@@ -681,14 +681,26 @@ pub(super) fn drops_reasoning(config: &Value) -> bool {
 }
 
 /// Whether the refrozen render config `config`, recorded with renderer version `version`,
-/// renders by the renderer the cut was computed for: version 4 on Anthropic Messages, and on
-/// any other family the version the config itself names.
+/// can be used to compute the cut. Version 4 on Anthropic Messages is the first version that
+/// records the floor; keep accepting its historical refreezes. Later versions must agree with
+/// the config that will actually render the request, as on other families.
 fn refrozen_renderer_matches(version: Option<u64>, config: &Value) -> bool {
+    let same_version = version.is_some() && version == config["renderer_version"].as_u64();
     if config["family_id"] == "anthropic_messages" {
-        version == Some(4)
+        let first = u64::from(broca_core::signed_floor::ANTHROPIC_SIGNED_FLOOR_VERSION);
+        version == Some(first) || (same_version && version.is_some_and(|version| version > first))
     } else {
-        version.is_some() && version == config["renderer_version"].as_u64()
+        same_version
     }
+}
+
+#[test]
+fn anthropic_refreezes_keep_their_recorded_floor_version() {
+    let legacy = serde_json::json!({"family_id": "anthropic_messages"});
+    assert!(refrozen_renderer_matches(Some(4), &legacy));
+    let current = serde_json::json!({"family_id": "anthropic_messages", "renderer_version": 5});
+    assert!(refrozen_renderer_matches(Some(5), &current));
+    assert!(!refrozen_renderer_matches(Some(6), &current));
 }
 
 fn refrozen_drops_reasoning(version: Option<u64>, config: &Value) -> bool {

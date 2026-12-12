@@ -3289,7 +3289,10 @@ mod tests {
             );
             assert!(frozen.server_side_fallback);
             assert_eq!(body["fallbacks"], "default");
-            assert_eq!(frozen.renderer_version, 4);
+            assert_eq!(
+                frozen.renderer_version,
+                renderer_version_for(frozen.family_id)
+            );
 
             // The control: the same episode with the switch off renders exactly the bytes it
             // did before the field existed, and records no flag.
@@ -3300,7 +3303,7 @@ mod tests {
                 fresh(),
             );
             assert!(!off.server_side_fallback);
-            assert_eq!(off.renderer_version, 4);
+            assert_eq!(off.renderer_version, frozen.renderer_version);
             assert!(serde_json::to_value(&off)
                 .unwrap()
                 .get("server_side_fallback")
@@ -3750,7 +3753,7 @@ mod tests {
         assert_eq!(frozen.prompt_cache_key, source.prompt_cache_key);
         assert_eq!(frozen.base_url, source.base_url);
         assert_eq!(frozen.structured_output, source.structured_output);
-        assert_eq!(frozen.renderer_version, 4);
+        assert_eq!(frozen.renderer_version, source.renderer_version);
         assert!(!frozen.server_side_fallback);
         // A fallback never carries a fallback of its own.
         assert!(frozen.refusal_fallback.is_none());

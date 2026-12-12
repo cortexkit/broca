@@ -15,6 +15,7 @@
 //! Both run loops fold their run starts through [`SignedFloor::observe_run`], and the floor is
 //! read from [`SignedFloor::floor`] alone.
 
+use broca_protocol::anthropic_tool_schema::{reduce_root, ROOT_COMBINATOR_RENDERER_VERSION};
 use broca_protocol::request::Tool;
 use broca_protocol::structured_output::{
     FrozenStructuredOutput, Mode, SchemaDelivery, SUBMIT_RESULT_DESCRIPTION, SUBMIT_RESULT_TOOL,
@@ -22,22 +23,30 @@ use broca_protocol::structured_output::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// The first Anthropic renderer that drops signed reasoning from before the recorded history cut.
+pub const ANTHROPIC_SIGNED_FLOOR_VERSION: u32 = 4;
+
 /// The SHA-256 (lowercase hex) of the tools a run offers the model, as the model provider sees
 /// them: each tool's model-visible name, description and input schema, as a set.
 ///
 /// The set is sorted, so the order the caller declared the tools in (which the request keeps)
 /// doesn't count, and a duplicate counts once. Broca-side metadata (the tool's module, execution
 /// mode and reply deadline) is never sent, so it doesn't count either. From the run's frozen
-/// render config come the two things that change what the provider sees: an operator alias
+/// render config come options that change what the provider sees: an operator alias
 /// renames a tool on the wire, and a run admitted with a `submit_tool` structured output offers
 /// the `submit_result` tool besides its own, marked `strict` when its schema is delivered
 /// strictly. Each run's admission decides that delivery from the model catalog's
 /// `capability.structured_output` fact for the route: strict only when the fact says the route
 /// enforces schemas. A catalog update between two runs can change the fact, so two runs of one
-/// session with the same schema can still offer different submit tools. Each tool is compared by its canonical JSON (RFC
-/// 8785), so two storages that hold the same schema with its keys in another order agree.
+/// session with the same schema can still offer different submit tools. The Anthropic renderer
+/// version also decides which schema keys are sent. Each tool is compared by its canonical JSON
+/// (RFC 8785), so two storages that hold the same schema with its keys in another order agree.
 pub fn tool_set_digest(tools: &[Tool], frozen_render_config: &Value) -> String {
     use sha2::Digest as _;
+    let reduce_schema = frozen_render_config["family_id"] == "anthropic_messages"
+        && frozen_render_config["renderer_version"]
+            .as_u64()
+            .is_some_and(|version| version >= u64::from(ROOT_COMBINATOR_RENDERER_VERSION));
     let aliases = frozen_render_config
         .get("tool_name_aliases")
         .and_then(Value::as_object);
@@ -69,7 +78,10 @@ pub fn tool_set_digest(tools: &[Tool], frozen_render_config: &Value) -> String {
             )
         })
         .chain(submit)
-        .map(|(name, description, schema, strict)| {
+        .map(|(name, description, mut schema, strict)| {
+            if reduce_schema {
+                reduce_root(&mut schema);
+            }
             let mut shown = serde_json::json!({
                 "name": wire_name(name),
                 "description": description,
@@ -104,7 +116,7 @@ pub fn drops_reasoning_before_change(config: &Value) -> bool {
     let anthropic_v4 = family == Some("anthropic_messages")
         && config["renderer_version"]
             .as_u64()
-            .is_some_and(|version| version >= 4);
+            .is_some_and(|version| version >= u64::from(ANTHROPIC_SIGNED_FLOOR_VERSION));
     match config["preserved_reasoning"].as_bool() {
         Some(false) => false,
         Some(true) => {
@@ -315,6 +327,43 @@ mod tests {
         assert_eq!(
             tool_set_digest(&[read.clone(), grep.clone()], &unconstrained),
             tool_set_digest(&[read, grep], &non_strict)
+        );
+    }
+
+    #[test]
+    fn anthropic_v5_digests_the_schemas_the_model_sees() {
+        let legacy = json!({"family_id": "anthropic_messages", "renderer_version": 4});
+        let current = json!({"family_id": "anthropic_messages", "renderer_version": 5});
+        let read = tool("read", "Read a file.");
+        let mut composed = read.clone();
+        composed.input_schema = json!({
+            "type": "object",
+            "properties": {"path": {"type": "string"}},
+            "anyOf": [{"required": ["path"]}],
+        })
+        .into();
+
+        let unchanged = tool_set_digest(std::slice::from_ref(&read), &legacy);
+        assert_eq!(tool_set_digest(&[read], &current), unchanged);
+        assert_ne!(
+            tool_set_digest(std::slice::from_ref(&composed), &legacy),
+            unchanged
+        );
+        assert_eq!(tool_set_digest(&[composed], &current), unchanged);
+
+        let mut reduced_submit = current;
+        reduced_submit["structured_output"] = json!({
+            "mode": "submit_tool", "name": "result",
+            "schema_jcs": "{\"anyOf\":[{\"required\":[\"path\"]}],\"properties\":{\"path\":{\"type\":\"string\"}},\"type\":\"object\"}",
+            "enforcement": "best_effort", "delivery": "non_strict",
+        });
+        let mut plain_submit = reduced_submit.clone();
+        plain_submit["renderer_version"] = json!(4);
+        plain_submit["structured_output"]["schema_jcs"] =
+            json!("{\"properties\":{\"path\":{\"type\":\"string\"}},\"type\":\"object\"}");
+        assert_eq!(
+            tool_set_digest(&[], &reduced_submit),
+            tool_set_digest(&[], &plain_submit)
         );
     }
 

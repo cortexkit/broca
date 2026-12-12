@@ -38,6 +38,7 @@ pub fn serialized_json_bytes(value: &impl serde::Serialize) -> u64 {
     serde_json::to_writer(&mut count, value).map_or(u64::MAX, |()| count.0)
 }
 
+pub mod anthropic_tool_schema;
 pub mod approval;
 pub mod auth_method;
 pub mod caller;
