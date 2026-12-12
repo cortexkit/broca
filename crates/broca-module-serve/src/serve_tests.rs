@@ -576,6 +576,39 @@ async fn slow_management_request_warns_at_default_level() {
     assert_eq!(logs.len(), 1, "{logs:?}");
     assert_eq!(logs[0].level, tracing::Level::WARN);
     assert_eq!(logs[0].fields["elapsed_ms"], "2001");
+    assert!(!logs[0].fields.contains_key("media_lookup_us"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_media_request_logs_phase_timings_without_parameters() {
+    use broca_module::store_reads::media_timing::Phase;
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::prelude::*;
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let subscriber = tracing_subscriber::registry()
+        .with(tracing_subscriber::EnvFilter::new("info"))
+        .with(RequestLogCapture(events.clone()));
+    let session = BrocaBindIdentity::new("/private/project", "runner", "private-media-session");
+    log_served_request(
+        cortexkit_role_llm_runner::ops::SESSION_MEDIA_READ,
+        &session,
+        Some("occipital"),
+        "reply",
+        async {
+            let _lookup = Phase::Lookup.start();
+            tokio::time::advance(std::time::Duration::from_millis(2001)).await;
+        },
+    )
+    .with_subscriber(subscriber)
+    .await;
+
+    let logs = events.lock().unwrap();
+    assert_eq!(logs.len(), 1);
+    assert_eq!(logs[0].level, tracing::Level::WARN);
+    assert_eq!(logs[0].fields["media_lookup_us"], "2001000");
+    assert_eq!(logs[0].fields["media_object_verify_us"], "0");
+    assert!(!format!("{logs:?}").contains("private-media-session"));
 }
 
 #[tokio::test]

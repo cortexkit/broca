@@ -35,6 +35,7 @@ use crate::serve::ServeError;
 use crate::store_status::SettledRuns;
 
 pub(crate) mod media_index;
+pub mod media_timing;
 
 /// A read of a session kept in the session store.
 #[derive(Debug, Clone)]
@@ -584,6 +585,8 @@ async fn stored_media<B: SessionBackend>(
     settled: Option<(&SettledRuns, &str)>,
     from_store: bool,
 ) -> Result<Option<StoredMedia>, ServeError> {
+    let lookup = media_timing::Phase::Lookup.start();
+    let position = session.position();
     let key = settled.map(|(_, addr)| {
         (
             addr.to_owned(),
@@ -594,9 +597,12 @@ async fn stored_media<B: SessionBackend>(
     });
     let kept = settled
         .zip(key.as_ref())
-        .and_then(|((settled, _), key)| settled.medium(key));
+        .and_then(|((settled, _), key)| settled.medium(key, position));
     let (medium, bytes) = match kept {
-        Some((medium, Some(bytes))) => (medium, Ok(bytes)),
+        Some((medium, Some(bytes))) => {
+            drop(lookup);
+            (medium, Ok(bytes))
+        }
         found => {
             let medium = match found {
                 Some((medium, None)) => medium,
@@ -617,15 +623,23 @@ async fn stored_media<B: SessionBackend>(
                     }
                 }
             };
+            drop(lookup);
+            let (mut io, mut verify) = Default::default();
             let bytes = session
-                .named_media_bytes(&medium)
+                .named_media_bytes_timed(
+                    &medium,
+                    media_timing::current()
+                        .is_some()
+                        .then_some((&mut io, &mut verify)),
+                )
                 .await
                 .map(Arc::new)
                 .map_err(|error| format!("{error:?}"));
+            media_timing::object(io, verify);
             // Only a medium a record stored is kept: a later record may yet store one named
             // without its bytes, and the read then serves that one.
             if let (Some((settled, _)), Some(key), true) = (settled, key, medium.stored()) {
-                settled.keep_medium(key, medium.clone(), bytes.as_ref().ok().cloned());
+                settled.keep_medium(key, position, medium.clone(), bytes.as_ref().ok().cloned());
             }
             (medium, bytes)
         }

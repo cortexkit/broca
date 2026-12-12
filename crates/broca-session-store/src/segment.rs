@@ -440,6 +440,19 @@ impl SegmentLayout {
         key: &FrameKey,
         name: &[u8],
     ) -> Result<Vec<(u64, Record)>, SegmentError> {
+        self.selected_block(position, sealed, key, name, |_| true)
+    }
+
+    /// Authenticates the whole block, then decodes only records of interest. Unknown kinds
+    /// still go through the decoder and refuse as they do for a full block read.
+    pub(crate) fn selected_block(
+        &self,
+        position: usize,
+        sealed: &[u8],
+        key: &FrameKey,
+        name: &[u8],
+        select: fn(u32) -> bool,
+    ) -> Result<Vec<(u64, Record)>, SegmentError> {
         let entry = self
             .index
             .blocks
@@ -478,6 +491,9 @@ impl SegmentLayout {
         }
         body.records
             .into_iter()
+            .filter(|stored| {
+                select(stored.kind) || crate::record::kind_stream(stored.kind).is_none()
+            })
             .map(|stored| {
                 Record::decode(stored.kind, &stored.body.0)
                     .map(|record| (stored.seq, record))

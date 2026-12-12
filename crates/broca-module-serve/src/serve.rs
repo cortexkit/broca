@@ -167,8 +167,9 @@ async fn log_served_request<F: std::future::Future>(
     future: F,
 ) -> F::Output {
     let started = tokio::time::Instant::now();
-    REQUEST_OUTCOME
-        .scope(std::cell::RefCell::new(None), async {
+    broca_module::store_reads::media_timing::with_media_timing(
+        operation == cortexkit_role_llm_runner::ops::SESSION_MEDIA_READ,
+        REQUEST_OUTCOME.scope(std::cell::RefCell::new(None), async {
             let (output, actor_opened) =
                 broca_module::registry::with_request_actor_opened(catch_panic(future)).await;
             if output.is_err()
@@ -197,8 +198,9 @@ async fn log_served_request<F: std::future::Future>(
                 });
             }
             output.unwrap_or_else(|()| std::panic::resume_unwind(Box::new(())))
-        })
-        .await
+        }),
+    )
+    .await
 }
 
 fn emit_request_log(
@@ -211,10 +213,30 @@ fn emit_request_log(
     elapsed_us: u64,
 ) {
     let elapsed_ms = elapsed_us / 1000;
+    let media = broca_module::store_reads::media_timing::current();
+    macro_rules! served {
+        ($level:ident) => {
+            tracing::$level!(
+                target: "requests", operation, session, caller_module_id, outcome, phase,
+                actor_opened, elapsed_us, elapsed_ms,
+                media_wait_us = media.map(|t| t.wait_us),
+                media_authorize_us = media.map(|t| t.authorize_us),
+                media_migration_us = media.map(|t| t.migration_us),
+                media_expiry_us = media.map(|t| t.expiry_us),
+                media_view_us = media.map(|t| t.view_us),
+                media_actor_us = media.map(|t| t.actor_us),
+                media_lookup_us = media.map(|t| t.lookup_us),
+                media_object_io_us = media.map(|t| t.object_io_us),
+                media_object_verify_us = media.map(|t| t.object_verify_us),
+                media_reply_us = media.map(|t| t.reply_us),
+                "served management request"
+            )
+        };
+    }
     if is_slow_request(phase, elapsed_us) {
-        tracing::warn!(target: "requests", operation, session, caller_module_id, outcome, phase, actor_opened, elapsed_us, elapsed_ms, "served management request");
+        served!(warn);
     } else {
-        tracing::debug!(target: "requests", operation, session, caller_module_id, outcome, phase, actor_opened, elapsed_us, elapsed_ms, "served management request");
+        served!(debug);
     }
 }
 
@@ -2651,6 +2673,8 @@ where
         };
         let phase = if method == OP_SUBSCRIBE { "open" } else { "reply" };
         log_served_request(&operation, &session, caller_module(&bind), phase, async {
+        use broca_module::store_reads::media_timing::Phase;
+        let wait_timing = Phase::Wait.start();
         // Authorization can read durable history, and permits can be held by slow calls.
         // Neither wait belongs on the frame reader: it must still answer PING and GOODBYE.
         let turn = dispatch_ticket.wait().await;
@@ -2660,6 +2684,7 @@ where
         let _turn = (!fork_operation).then_some(turn);
         let _permit = request_slots.acquire_owned().await
             .map_err(|_| ServeIoError("request concurrency limiter closed".into()))?;
+        drop(wait_timing);
         if describe {
             trace_describe("permit_acquired", channel, epoch, corr);
         }
@@ -2689,7 +2714,11 @@ where
             )
             .await;
         }
-        if let Err(error) = authorize_route_request(handler.as_ref(), &session, &bind, method, params).await {
+        let authorization = {
+            let _timing = Phase::Authorize.start();
+            authorize_route_request(handler.as_ref(), &session, &bind, method, params).await
+        };
+        if let Err(error) = authorization {
             return send_serve_error(&writer, ver, channel, epoch, corr, &error).await;
         }
         let write = matches!(
@@ -2700,10 +2729,13 @@ where
         let session_read = matches!(method, OP_READ | OP_HEAD | OP_RUN_RESULT | OP_RUN_TOOL_CALLS | OP_RUN_EVENT_GET | OP_STATUS | OP_RUN_ADMISSION | OP_SUBSCRIBE | OP_BASELINE | OP_TAG_MAP | OP_REQUEST_DUMP | broca_wire::plan_view::OP_SESSION_PLAN_VIEW | "session.upload_status" | cortexkit_role_llm_runner::ops::SESSION_HISTORY | cortexkit_role_llm_runner::ops::SESSION_OUTPUT_REFS | cortexkit_role_llm_runner::ops::SESSION_OUTPUT_REF_READ)
             || method == cortexkit_role_llm_runner::ops::SESSION_MEDIA_READ;
         if write || session_read {
-            let migration = if method == OP_RELEASE {
-                handler.check_release_migration(&session).await
-            } else {
-                handler.check_migration(&session, write).await
+            let migration = {
+                let _timing = Phase::Migration.start();
+                if method == OP_RELEASE {
+                    handler.check_release_migration(&session).await
+                } else {
+                    handler.check_migration(&session, write).await
+                }
             };
             if let Err(error) = migration {
                 return send_serve_error(&writer, ver, channel, epoch, corr, &error).await;

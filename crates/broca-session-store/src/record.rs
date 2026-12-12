@@ -2203,6 +2203,9 @@ macro_rules! records {
 
         const _: () = assert!(crate::codec::ascending(&[$($tnum,)* $($lnum,)*]));
 
+        $( impl $tvar { pub(crate) const KIND: u32 = $tnum; } )*
+        $( impl $lvar { pub(crate) const KIND: u32 = $lnum; } )*
+
         impl Record {
             #[cfg(test)]
             pub(crate) const KINDS: &'static [(u32, &'static str)] = &[
@@ -2213,8 +2216,8 @@ macro_rules! records {
             /// The record's kind number, as stored in its frame header.
             pub fn kind(&self) -> u32 {
                 match self {
-                    $( Record::$tvar(_) => $tnum, )*
-                    $( Record::$lvar(_) => $lnum, )*
+                    $( Record::$tvar(_) => $tvar::KIND, )*
+                    $( Record::$lvar(_) => $lvar::KIND, )*
                 }
             }
 

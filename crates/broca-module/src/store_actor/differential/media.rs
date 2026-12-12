@@ -22,6 +22,7 @@ use crate::registry::LineageRegistry;
 use crate::serve::ServeHandler;
 
 mod album;
+mod cold_read;
 
 cipher_tests!(
     uploads_and_media_reads_answer_alike,

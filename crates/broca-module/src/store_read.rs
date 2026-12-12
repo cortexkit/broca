@@ -495,7 +495,7 @@ async fn serve_view_with_head<B: SessionBackend>(
 /// An immutable stored position and its control-stream head share one cache lifetime.
 pub struct StoredView<B: SessionBackend> {
     view: Box<broca_session_store::session::SessionView<B>>,
-    stream_head: ViewHead,
+    stream_head: tokio::sync::OnceCell<ViewHead>,
     position: broca_session_store::session::Position,
 }
 
@@ -517,15 +517,20 @@ impl<B: SessionBackend> StoredView<B> {
         position: broca_session_store::session::Position,
         known: Option<Option<broca_core::Cursor>>,
     ) -> Self {
-        let stream_head = match known {
-            Some(head) => ViewHead(Ok(head)),
-            // Head projection walks records through several large folds. Keep that future off
-            // the caller's stack while a stored read is also loading its view.
-            None => Box::pin(ViewHead::new(&view)).await,
-        };
+        let view = Self::lazy(view, position, known);
+        let _ = view.stream_head().await;
+        view
+    }
+
+    /// Keep the cursor projection lazy for stored reads that don't serve a subscribe cursor.
+    pub(crate) fn lazy(
+        view: Box<broca_session_store::session::SessionView<B>>,
+        position: broca_session_store::session::Position,
+        known: Option<Option<broca_core::Cursor>>,
+    ) -> Self {
         Self {
             view,
-            stream_head,
+            stream_head: tokio::sync::OnceCell::new_with(known.map(|head| ViewHead(Ok(head)))),
             position,
         }
     }
@@ -535,10 +540,14 @@ impl<B: SessionBackend> StoredView<B> {
         self.position
     }
 
-    pub(crate) fn stream_head(
+    pub(crate) async fn stream_head(
         &self,
     ) -> Result<Option<broca_core::Cursor>, crate::serve::ServeError> {
-        self.stream_head.get()
+        // Keep the projection's large folds off the caller's stack.
+        self.stream_head
+            .get_or_init(|| Box::pin(ViewHead::new(&self.view)))
+            .await
+            .get()
     }
 
     /// Serve a page using the snapshot's already-computed stream head.
@@ -547,7 +556,7 @@ impl<B: SessionBackend> StoredView<B> {
         parts: &dyn Parts,
         req: &crate::serve::SessionReadRequest,
     ) -> Result<broca_wire::SessionReadResponse, crate::serve::ServeError> {
-        serve_view_with_head(self, parts, req, Some(self.stream_head()?)).await
+        serve_view_with_head(self, parts, req, Some(self.stream_head().await?)).await
     }
 }
 

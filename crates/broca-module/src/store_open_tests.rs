@@ -1024,7 +1024,7 @@ async fn a_failed_cached_head_does_not_hide_a_stale_history_version() {
     session.close().await.unwrap();
     let view = runtime.current_view(&key).await.unwrap().unwrap();
     assert!(matches!(
-        view.stream_head(),
+        view.stream_head().await,
         Err(ServeError::Open(
             _,
             Some(broca_protocol::ErrorClass::Permanent)

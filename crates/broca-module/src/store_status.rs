@@ -186,12 +186,11 @@ pub struct SettledRuns {
 /// bytes once read and checked against it. A client reads a medium in chunks, and each chunk
 /// used to find the medium among every record of the session and read, open and hash its whole
 /// object to serve a slice of it; an object is sealed and checked whole, so no part of it can be
-/// read alone. A medium a record stored under a history version stays the first stored under it,
-/// since records are only appended until the version moves, and its object never changes. Oldest
-/// first in `order`.
+/// read alone. Reuse a hit only at or after the position that proved it, and only while that same
+/// log and head version still hold the prefix. Oldest first in `order`.
 #[derive(Default)]
 struct KeptMedia {
-    media: HashMap<SettledKey, KeptMedium>,
+    media: HashMap<SettledKey, (broca_session_store::session::Position, KeptMedium)>,
     order: VecDeque<SettledKey>,
     /// The bytes of every medium kept.
     bytes: usize,
@@ -370,9 +369,20 @@ impl SettledRuns {
     }
 
     /// The medium kept under `key` (see [`KeptMedia`]), now the most recently used.
-    pub(crate) fn medium(&self, key: &SettledKey) -> Option<KeptMedium> {
+    pub(crate) fn medium(
+        &self,
+        key: &SettledKey,
+        position: broca_session_store::session::Position,
+    ) -> Option<KeptMedium> {
         let mut kept = self.media.lock().ok()?;
-        let medium = kept.media.get(key)?.clone();
+        let (proved, medium) = kept.media.get(key)?;
+        if proved.version != position.version
+            || proved.log != position.log
+            || proved.len > position.len
+        {
+            return None;
+        }
+        let medium = medium.clone();
         if let Some(at) = kept.order.iter().position(|kept| kept == key) {
             if let Some(used) = kept.order.remove(at) {
                 kept.order.push_back(used);
@@ -386,6 +396,7 @@ impl SettledRuns {
     pub(crate) fn keep_medium(
         &self,
         key: SettledKey,
+        position: broca_session_store::session::Position,
         medium: broca_session_store::session::NamedMedium,
         bytes: Option<Arc<Vec<u8>>>,
     ) {
@@ -394,15 +405,15 @@ impl SettledRuns {
         };
         let bytes = bytes.filter(|bytes| bytes.len() <= MEDIA_MAX_BYTES);
         kept.bytes += bytes.as_ref().map_or(0, |bytes| bytes.len());
-        match kept.media.insert(key.clone(), (medium, bytes)) {
-            Some((_, replaced)) => kept.bytes -= replaced.map_or(0, |bytes| bytes.len()),
+        match kept.media.insert(key.clone(), (position, (medium, bytes))) {
+            Some((_, (_, replaced))) => kept.bytes -= replaced.map_or(0, |bytes| bytes.len()),
             None => kept.order.push_back(key),
         }
         while kept.order.len() > MEDIA_KEPT || kept.bytes > MEDIA_MAX_BYTES {
             let Some(oldest) = kept.order.pop_front() else {
                 break;
             };
-            if let Some((_, dropped)) = kept.media.remove(&oldest) {
+            if let Some((_, (_, dropped))) = kept.media.remove(&oldest) {
                 kept.bytes -= dropped.map_or(0, |bytes| bytes.len());
             }
         }

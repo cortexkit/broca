@@ -239,7 +239,7 @@ impl NamedMedium {
 }
 
 /// The preferred naming record for each digest, with no media bytes.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct NamedMediaIndex(HashMap<String, (u64, NamedMedium)>);
 
 impl NamedMediaIndex {
@@ -259,6 +259,27 @@ impl NamedMediaIndex {
                         + medium.reference.mime.capacity()
                 })
                 .sum::<usize>()
+    }
+
+    fn note(&mut self, seq: u64, record: &Record) {
+        visit_named_in(record, None, |reference, stored| {
+            let picked = || {
+                (
+                    seq,
+                    NamedMedium {
+                        reference: reference.clone(),
+                        stored,
+                    },
+                )
+            };
+            match self.0.get_mut(&reference.sha256) {
+                Some(old) if prefer(seq, stored, old) => *old = picked(),
+                Some(_) => {}
+                None => {
+                    self.0.insert(reference.sha256.clone(), picked());
+                }
+            }
+        });
     }
 }
 
@@ -354,6 +375,14 @@ fn visit_named_in(
     }
 }
 
+fn may_name_media(kind: u32) -> bool {
+    use crate::record::{Assistant, Input, QueuedSend, Steer, ToolReply};
+    matches!(
+        kind,
+        Input::KIND | Assistant::KIND | ToolReply::KIND | QueuedSend::KIND | Steer::KIND
+    )
+}
+
 pub(crate) fn matches(media: &MediaRef, bytes: &[u8]) -> bool {
     media.byte_size == bytes.len() as u64 && media.sha256 == hex(&Sha256::digest(bytes))
 }
@@ -388,11 +417,28 @@ async fn read_object<B: SessionBackend>(
     key: &crate::keys::DataKey,
     name: String,
     reference: &MediaRef,
+    timing: Option<(&mut std::time::Duration, &mut std::time::Duration)>,
 ) -> Result<Vec<u8>, SessionError> {
-    let sealed = backend
-        .get_object(addr, &name)
-        .await?
-        .ok_or_else(|| SessionError::Media(MediaError::Missing(name.clone())))?;
+    let started = timing.as_ref().map(|_| std::time::Instant::now());
+    let sealed = backend.get_object(addr, &name).await;
+    let measure_verify = timing.zip(started).map(|((io, verify), started)| {
+        *io = started.elapsed();
+        (verify, std::time::Instant::now())
+    });
+    let result = verify_object(key, name, reference, sealed?);
+    if let Some((verify, started)) = measure_verify {
+        *verify = started.elapsed();
+    }
+    result
+}
+
+fn verify_object(
+    key: &crate::keys::DataKey,
+    name: String,
+    reference: &MediaRef,
+    sealed: Option<Vec<u8>>,
+) -> Result<Vec<u8>, SessionError> {
+    let sealed = sealed.ok_or_else(|| SessionError::Media(MediaError::Missing(name.clone())))?;
     let bytes = key
         .frame_key()
         .open_unit(name.as_bytes(), &sealed)
@@ -426,7 +472,7 @@ impl<R: SessionBackend> MediaObjects<R> {
             object.seq,
             &reference.sha256,
         );
-        read_object(&self.backend, &self.addr, &self.key, name, reference).await
+        read_object(&self.backend, &self.addr, &self.key, name, reference, None).await
     }
 }
 
@@ -742,33 +788,23 @@ impl<B: SessionBackend> Session<B> {
     /// would. Reads no media objects.
     pub async fn named_media_index(&self) -> Result<NamedMediaIndex, SessionError> {
         let mut index = NamedMediaIndex::default();
-        self.visit_records(|seq, record| {
-            visit_named_in(record, None, |reference, stored| {
-                let picked = || {
-                    (
-                        seq,
-                        NamedMedium {
-                            reference: reference.clone(),
-                            stored,
-                        },
-                    )
-                };
-                match index.0.get_mut(&reference.sha256) {
-                    Some(old) if prefer(seq, stored, old) => *old = picked(),
-                    Some(_) => {}
-                    None => {
-                        index.0.insert(reference.sha256.clone(), picked());
-                    }
-                }
-            });
-        })
-        .await?;
+        self.visit_selected_records(Some(may_name_media), |seq, record| index.note(seq, record))
+            .await?;
         Ok(index)
     }
 
     /// The bytes of `medium`, checked against its reference: `Missing` when no record stored
     /// them. Reading them touches storage, so a session answering from memory only refuses.
     pub async fn named_media_bytes(&self, medium: &NamedMedium) -> Result<Vec<u8>, SessionError> {
+        self.named_media_bytes_timed(medium, None).await
+    }
+
+    /// Reads the same verified bytes, optionally timing the object fetch and verification.
+    pub async fn named_media_bytes_timed(
+        &self,
+        medium: &NamedMedium,
+        timing: Option<(&mut std::time::Duration, &mut std::time::Duration)>,
+    ) -> Result<Vec<u8>, SessionError> {
         let Some((log, generation, seq)) = &medium.stored else {
             return Err(SessionError::Media(MediaError::Missing(
                 medium.reference.sha256.clone(),
@@ -776,7 +812,15 @@ impl<B: SessionBackend> Session<B> {
         };
         self.storage_read()?;
         let name = self.media_name_at(log, generation, *seq, &medium.reference.sha256);
-        self.read_named_media(name, &medium.reference).await
+        read_object(
+            &self.backend,
+            &self.addr,
+            &self.key,
+            name,
+            &medium.reference,
+            timing,
+        )
+        .await
     }
 
     async fn read_named_media(
@@ -784,7 +828,7 @@ impl<B: SessionBackend> Session<B> {
         name: String,
         reference: &MediaRef,
     ) -> Result<Vec<u8>, SessionError> {
-        read_object(&self.backend, &self.addr, &self.key, name, reference).await
+        read_object(&self.backend, &self.addr, &self.key, name, reference, None).await
     }
 
     /// The name of the object the open log stores `reference`'s bytes under. Tests only.
@@ -794,6 +838,24 @@ impl<B: SessionBackend> Session<B> {
             .media
             .get(&reference.sha256)
             .map(|object| self.media_name(object, &reference.sha256))
+    }
+}
+
+impl<B: SessionBackend> Session<B> {
+    /// Extends an index of an earlier view after the caller has verified that only the open log
+    /// grew. The view already decoded and authenticated the newly appended records. Returns
+    /// `false` without changing the index when the view doesn't hold the full open log.
+    pub fn extend_named_media_index(&self, index: &mut NamedMediaIndex, first: u64) -> bool {
+        let Some(records) = self.reads_kept().then(|| self.kept.whole()).flatten() else {
+            return false;
+        };
+        let start = records.partition_point(|(seq, _)| *seq < first);
+        for (seq, record) in &records[start..] {
+            if may_name_media(record.kind()) {
+                index.note(*seq, record);
+            }
+        }
+        true
     }
 }
 

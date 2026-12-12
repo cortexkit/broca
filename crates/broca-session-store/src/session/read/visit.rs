@@ -6,16 +6,22 @@ impl<B: SessionBackend> Session<B> {
     /// Visits the kept records of the ledger segments, transcript segments, then the open log.
     /// Sequence numbers can interleave between these streams. A visitor must not publish its
     /// results until the read succeeds: later blocks can still fail integrity checks.
-    pub async fn visit_records(
+    pub async fn visit_records(&self, visit: impl FnMut(u64, &Record)) -> Result<(), SessionError> {
+        self.visit_selected_records(None, visit).await
+    }
+
+    pub(in crate::session) async fn visit_selected_records(
         &self,
+        select: Option<fn(u32) -> bool>,
         mut visit: impl FnMut(u64, &Record),
     ) -> Result<(), SessionError> {
         if self.place().sealed_reach(0) {
             self.storage_read()?;
-            self.visit_sealed(
+            self.visit_sealed_with(
                 0,
                 u64::MAX,
                 &[Stream::Ledger, Stream::Transcript],
+                select,
                 |seq, record| {
                     visit(seq, &record);
                 },
@@ -24,14 +30,18 @@ impl<B: SessionBackend> Session<B> {
         }
         if let Some(records) = self.reads_kept().then(|| self.kept.whole()).flatten() {
             for (seq, record) in records {
-                visit(*seq, record);
+                if select.is_none_or(|select| select(record.kind())) {
+                    visit(*seq, record);
+                }
             }
         } else {
             self.storage_read()?;
             self.place()
                 .visit_open_batches(|batch| {
                     for (seq, record) in &batch.records {
-                        visit(*seq, record);
+                        if select.is_none_or(|select| select(record.kind())) {
+                            visit(*seq, record);
+                        }
                     }
                 })
                 .await?;
@@ -44,6 +54,18 @@ impl<B: SessionBackend> Session<B> {
         first: u64,
         last: u64,
         streams: &[Stream],
+        visit: impl FnMut(u64, Record),
+    ) -> Result<(), SessionError> {
+        self.visit_sealed_with(first, last, streams, None, visit)
+            .await
+    }
+
+    async fn visit_sealed_with(
+        &self,
+        first: u64,
+        last: u64,
+        streams: &[Stream],
+        select: Option<fn(u32) -> bool>,
         mut visit: impl FnMut(u64, Record),
     ) -> Result<(), SessionError> {
         let key = self.key.frame_key();
@@ -87,10 +109,33 @@ impl<B: SessionBackend> Session<B> {
                     {
                         continue;
                     }
-                    for (seq, record) in self
-                        .sealed_block(&entry.object, &layout, position, &key)
-                        .await?
-                    {
+                    let records = if let Some(select) = select {
+                        let (offset, len) =
+                            layout.block_span(position).map_err(SessionError::Segment)?;
+                        let sealed = self
+                            .backend
+                            .get_object_range(&self.addr, &entry.object, offset..offset + len)
+                            .await?
+                            .ok_or_else(|| {
+                                SessionError::Fold(format!(
+                                    "sealed segment {} is missing",
+                                    entry.object
+                                ))
+                            })?;
+                        layout
+                            .selected_block(
+                                position,
+                                &sealed,
+                                &key,
+                                entry.object.as_bytes(),
+                                select,
+                            )
+                            .map_err(SessionError::Segment)?
+                    } else {
+                        self.sealed_block(&entry.object, &layout, position, &key)
+                            .await?
+                    };
+                    for (seq, record) in records {
                         if (first..=last).contains(&seq) && entry.keeps(seq) {
                             visit(seq, record);
                         }

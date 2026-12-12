@@ -188,6 +188,7 @@ async fn store_media_read(
             None,
         )
     })?;
+    let _reply = crate::store_reads::media_timing::Phase::Reply.start();
     media_reply(request, media.reference, &bytes)
 }
 

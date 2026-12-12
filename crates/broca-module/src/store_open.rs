@@ -706,7 +706,7 @@ impl StoreRuntime {
         match Session::view(backend, addr, &triple(key), self.deployment()).await {
             Ok(view) => {
                 let position = view.position();
-                let view = crate::store_read::StoredView::new(Box::new(view), position).await;
+                let view = crate::store_read::StoredView::lazy(Box::new(view), position, None);
                 self.views.count_unkept(&view.address().0, reason, &view);
                 Ok(Some(Arc::new(view)))
             }
@@ -796,10 +796,11 @@ impl StoreRuntime {
             &position,
         )
         .await?;
-        Ok(
-            crate::store_read::StoredView::with_stream_head(Box::new(view), position, stream_head)
-                .await,
-        )
+        Ok(crate::store_read::StoredView::lazy(
+            Box::new(view),
+            position,
+            stream_head,
+        ))
     }
 
     /// The session `key`, kept in the root of `class`, as it stands now: at `position` when the
@@ -918,6 +919,7 @@ impl StoreRuntime {
         Option<(crate::store_reads::StoreReadReply, Option<Position>)>,
         crate::serve::ServeError,
     > {
+        use crate::store_reads::media_timing::Phase;
         use crate::store_reads::StoreReadRequest;
         let head = matches!(&request, StoreReadRequest::Head);
         let run = match &request {
@@ -935,9 +937,11 @@ impl StoreRuntime {
             None => self.class_of(key)?,
         };
         let mut position = probe.map(|(_, position)| position);
+        let expiry_timing = Phase::Expiry.start();
         let expiry = registry
             .check_expired_with_view(key, run, Some(class))
             .await?;
+        drop(expiry_timing);
         let mut probed = expiry.view;
         let Some(class) = class else {
             return Ok(None);
@@ -979,6 +983,7 @@ impl StoreRuntime {
         }
         if !request.is_authorization() && (!head || no_actor) && registry.open_handle(key).is_none()
         {
+            let view_timing = Phase::View.start();
             let current = match probed.take() {
                 Some(view) => Ok(Some(view)),
                 None => {
@@ -991,6 +996,7 @@ impl StoreRuntime {
                     .await
                 }
             };
+            drop(view_timing);
             let needs_actor = match current {
                 Ok(Some(view)) => {
                     let needs_actor = recovery_changes_reads(&view);
@@ -1006,6 +1012,7 @@ impl StoreRuntime {
             if needs_actor {
                 // The background inventory is only a liveness aid. This session's actor
                 // must recover before any read can observe state that recovery would change.
+                let _actor = Phase::Actor.start();
                 Box::pin(registry.actor_for_mode(key, None, None, true)).await?;
             }
         }
@@ -1068,6 +1075,7 @@ impl StoreRuntime {
                 }
             }
         }
+        let view_timing = Phase::View.start();
         let current = match probed {
             Some(view) => Some(view),
             None => self
@@ -1080,6 +1088,7 @@ impl StoreRuntime {
                 .await
                 .map_err(|error| view_error(key, error))?,
         };
+        drop(view_timing);
         let Some(view) = current else {
             return Ok(None);
         };
@@ -1233,10 +1242,12 @@ impl StoreRuntime {
             };
             let wait = crate::store_timing::read_operation(request)
                 .map(|operation| (operation, tokio::time::Instant::now()));
+            let actor_timing = crate::store_reads::media_timing::Phase::Actor.start();
             let outcome = match handle.send(command).await {
                 Ok(()) => answer.await.ok(),
                 Err(_) => None,
             };
+            drop(actor_timing);
             if let (
                 Some(
                     StoreReadOutcome::Served(_)
@@ -1275,6 +1286,7 @@ impl StoreRuntime {
                         crate::store_reads::StoreReadRequest::Head => "session.head.actor_stored",
                         _ => request.name(),
                     };
+                    let view_timing = crate::store_reads::media_timing::Phase::View.start();
                     let view = if let Some(view) = probed.filter(|view| view.position() == position)
                     {
                         Ok(Arc::clone(view))
@@ -1299,6 +1311,7 @@ impl StoreRuntime {
                             ),
                         }
                     };
+                    drop(view_timing);
                     match view {
                         Ok(view) => {
                             let kept_counts = self.views.token_counts(&addr);
@@ -1306,7 +1319,8 @@ impl StoreRuntime {
                                 Some(compaction) => &compaction.runtime.tokens,
                                 None => &*kept_counts,
                             };
-                            let mut context = self.read_context(key, &addr, class, &view);
+                            let mut context =
+                                self.read_context(key, &addr, class, &view, request).await;
                             context.held = true;
                             context.open = true;
                             context.live_step = live_step.as_ref();
@@ -1340,7 +1354,7 @@ impl StoreRuntime {
     ) -> crate::store_reads::StoreReadReply {
         let addr = broca_core::session_addr(key);
         let counts = self.views.token_counts(&addr);
-        let mut context = self.read_context(key, &addr, class, view);
+        let mut context = self.read_context(key, &addr, class, view, request).await;
         context.held = slot.is_some();
         context.open = slot == Some("open");
         context.token_counts = Some(&counts);
@@ -1349,13 +1363,19 @@ impl StoreRuntime {
 
     /// What a read of `view`, the session `key` at address `addr` in the root of `class`, needs
     /// besides the session, as no actor holds it: the caller sets what an actor knows.
-    fn read_context<'a>(
+    async fn read_context<'a>(
         &'a self,
         key: &'a BindIdentity,
         addr: &'a str,
         class: StorageClass,
         view: &crate::store_read::StoredView<LocalBackend>,
+        request: &crate::store_reads::StoreReadRequest,
     ) -> crate::store_reads::ReadContext<'a> {
+        use crate::store_reads::StoreReadRequest;
+        let stream_head = match request {
+            StoreReadRequest::Head | StoreReadRequest::Page(_) => view.stream_head().await.ok(),
+            _ => None,
+        };
         crate::store_reads::ReadContext {
             labels: crate::store_awaits::Labels(Some(self.executor.clone())),
             token_counts: None,
@@ -1368,7 +1388,7 @@ impl StoreRuntime {
             live_step: None,
             // A stream head the view couldn't project is left for the page to project again, so
             // that failure refuses the page, after its request and facts checks.
-            stream_head: view.stream_head().ok(),
+            stream_head,
             // No actor answered, so none holds a Setup: a compaction read asks the catalog.
             entry_speaks_for: crate::store_entries::EntryAttribution::Catalog(
                 self.executor.compaction_plane(),
