@@ -97,8 +97,7 @@ async fn seed_queued_send(side: &Side) {
             &broca_session_loop::queue::Receipt::default(),
             broca_session_loop::queue::Queued {
                 written_at_ms: Some(1),
-                ts_ms: None,
-                delivery: None,
+                ..Default::default()
             },
             None,
             &mut parts,

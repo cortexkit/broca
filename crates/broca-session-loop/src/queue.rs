@@ -60,6 +60,8 @@ pub struct Queued {
     pub ts_ms: Option<u64>,
     /// `None` for a plain queued send, whose record names no mode.
     pub delivery: Option<broca_protocol::Delivery>,
+    /// Keep a planless creating send's cache policy when an accepting drain deferred it.
+    pub keep_creating_cache: bool,
 }
 
 /// The record for `request`, queued as `submission_id`, with the display marks its admission
@@ -77,6 +79,11 @@ pub fn queued_send(
     let Value::Object(mut rest) = serde_json::to_value(request).map_err(json)? else {
         return Err("a queued send's request does not serialize as an object".into());
     };
+    if let Some(cache) = request.cache.as_ref().filter(|_| at.keep_creating_cache) {
+        // An older reader can still open this record, but will use its default policy if
+        // rolled back before the deferred send starts. Ordinary queued request bytes stay the same.
+        rest.insert("cache".into(), serde_json::to_value(cache).map_err(json)?);
+    }
     let input = match rest.remove("input") {
         Some(input) => serde_json::from_value(input).map_err(json)?,
         None => Vec::new(),
@@ -140,7 +147,15 @@ pub fn request_of(send: &QueuedSend, parts: &dyn Parts) -> Result<SubmissionRequ
             other => return Err(format!("a queued send names a {other:?} part")),
         }
     }
-    serde_json::from_value(Value::Object(request)).map_err(json)
+    let cache = request
+        .remove("cache")
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(json)?;
+    let mut request: SubmissionRequest =
+        serde_json::from_value(Value::Object(request)).map_err(json)?;
+    request.cache = cache;
+    Ok(request)
 }
 
 /// The `Steered` record's fields beside its messages, time and part numbers, under the same

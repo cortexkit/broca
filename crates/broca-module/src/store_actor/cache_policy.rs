@@ -3,8 +3,8 @@
 //! A planned session's policy is its plan's `cache`, read from the plan each fresh run starts
 //! under, so every run follows it whoever sent the run's message: an app's message and a
 //! module's notice keep the same cache lifetime as the owner's own sends. A planless session
-//! takes its policy from its creating send and keeps it for life. A send carrying `cache` to a
-//! session that already ran is refused before anything is written.
+//! takes its policy from its creating send and keeps it for life. A later send carrying `cache`
+//! is refused before anything is written; a retry of the creating key reaches keyed replay.
 
 use broca_protocol::request::KeepWarm;
 use broca_session_loop::writer::Writer as _;
@@ -29,9 +29,25 @@ pub(super) const CACHE_ON_EXISTING_SESSION: &str =
      plan.cache, and this session already ran";
 
 impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> super::StoreActor<B> {
-    /// Whether a send may carry `cache`: only the creating send of a session that never ran.
-    pub(super) fn admits_send_cache(&self, cache: Option<&Cache>) -> bool {
-        cache.is_none() || self.session.operations().owner.first_start.is_none()
+    /// Only the creating send sets `cache`. A send repeating that run's key still goes through
+    /// owner admission and keyed replay, which compares the policy with the original payload.
+    pub(super) fn admits_send_cache(
+        &self,
+        cache: Option<&Cache>,
+        run_id: &broca_protocol::RunId,
+        send_id: Option<&str>,
+    ) -> bool {
+        cache.is_none()
+            || self
+                .session
+                .operations()
+                .owner
+                .first_start
+                .as_ref()
+                .is_none_or(|first| {
+                    first.run_id == run_id.0
+                        && send_id.is_some_and(|id| first.send_id.as_deref() == Some(id))
+                })
     }
 
     /// The cache policy a fresh run starts with. A planned session's comes from the plan the

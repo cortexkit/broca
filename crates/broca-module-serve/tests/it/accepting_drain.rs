@@ -234,6 +234,312 @@ async fn accepting_drain_retries_an_unstamped_first_send() {
     rig.finish().await;
 }
 
+fn cached_first_send() -> Value {
+    json!({
+        "cache": {"key": "drain-classify", "ttl": "long", "keep_warm": "tool_waits"},
+        "system": "Return a classification.",
+        "session_class": "classification",
+    })
+}
+
+async fn restart_after_drain(mut rig: Rig) -> Rig {
+    rig.script.hold_model(false);
+    let ready = rig.drain_ready().await;
+    rig.drain_frame(FrameType::Response, ready.header.corr, ready.body)
+        .await;
+    rig.drain_frame(FrameType::Goodbye, 0, Vec::new()).await;
+    assert!(rig.registry().stop_and_seal().await);
+    rig.restart().await
+}
+
+async fn send_status(rig: &mut Rig, send_id: &str) -> Frame {
+    rig.request(
+        7,
+        json!({"method":"session.send_status", "params":{"send_id":send_id}}),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn accepting_drain_recovers_a_planless_creating_send_with_its_cache() {
+    let mut direct = Rig::start_with_retention("direct-planless-cache").await;
+    let mut extra = cached_first_send();
+    extra["retention"] = json!(3600);
+    let now = direct
+        .send_with("classify", "a message", Some("queue"), extra.clone())
+        .await;
+    assert_eq!(result(&now)["state"], "active");
+    direct.wait_for_finished(1).await;
+    let direct_cache = direct.script.run_caches.lock().unwrap()[0].clone();
+    let direct_admission = direct.admissions().await.remove(0);
+    assert_eq!(
+        direct_cache.cache,
+        Some(serde_json::from_value(extra["cache"].clone()).unwrap())
+    );
+
+    let mut rig = Rig::start_with_retention("drain-planless-cache").await;
+    begin_drain_with_work_in_flight(&mut rig).await;
+    let first = rig
+        .send_with("classify", "a message", Some("queue"), extra.clone())
+        .await;
+    let pending = result(&first);
+    assert_eq!(pending["state"], "pending", "{pending}");
+    let submission = pending["submission_id"].as_str().unwrap();
+    let records = rig.records().await;
+    assert!(records
+        .iter()
+        .any(|r| matches!(r, Record::QueuedSend(send) if send.submission_id == submission)));
+    assert!(!records.iter().any(|r| matches!(r, Record::RunStart(_))));
+
+    let mut rig = restart_after_drain(rig).await;
+    rig.enable_retention();
+    rig.registry().enable_restart_resumes();
+    let sweep = rig.registry().recover_store_crash_orphans().await.unwrap();
+    assert!(sweep.failed.is_empty(), "{sweep:?}");
+    assert_eq!(sweep.opened_for.get("queued_sends"), Some(&1), "{sweep:?}");
+    rig.wait_for_finished(1).await;
+    let status = send_status(&mut rig, "classify").await;
+    let ended = result(&status);
+    assert_eq!(ended["state"], "finished", "{ended}");
+    assert_eq!(ended["run_id"].as_str(), submission.strip_prefix("sub-"));
+    assert_eq!(*rig.script.run_caches.lock().unwrap(), [direct_cache]);
+    let recovered = rig.admissions().await.remove(0);
+    assert_eq!(recovered.tools, direct_admission.tools);
+    assert_eq!(recovered.global_system, direct_admission.global_system);
+    assert_eq!(recovered.input, direct_admission.input);
+    for (records, expected_submission) in [
+        (direct.records().await, None),
+        (rig.records().await, Some(submission)),
+    ] {
+        let start = records
+            .iter()
+            .find_map(|r| match r {
+                Record::RunStart(start) => Some(start),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(start.submission_id.as_deref(), expected_submission);
+        assert_eq!(start.keep_warm, Some(json!("tool_waits")));
+        assert_eq!(start.session_class.as_deref(), Some("classification"));
+        assert_eq!(start.retention_secs, Some(3600));
+    }
+    let direct_retry = direct
+        .send_with("classify", "a message", Some("queue"), extra)
+        .await;
+    assert_eq!(result(&direct_retry)["state"], ended["state"]);
+    rig.finish().await;
+    direct.finish().await;
+}
+
+fn sample_deferred_reply(name: &str, frame: &Frame) {
+    if std::env::var_os("BROCA_CAPTURE_SAMPLES").is_some() {
+        println!(
+            "BROCA_SAMPLE {name} {}",
+            std::str::from_utf8(&frame.body).unwrap()
+        );
+    }
+}
+
+#[tokio::test]
+async fn accepting_drain_retries_the_cached_creating_send() {
+    let mut rig = Rig::start("drain-retry-cache").await;
+    begin_drain_with_work_in_flight(&mut rig).await;
+    let extra = cached_first_send();
+    let first = rig
+        .send_with("classify", "a message", Some("queue"), extra.clone())
+        .await;
+    let pending = result(&first);
+    assert_eq!(pending["state"], "pending", "{pending}");
+    let before = rig.records().await;
+    let retry = rig
+        .send_with("classify", "a message", Some("queue"), extra.clone())
+        .await;
+    assert_eq!(result(&retry), pending);
+    assert_eq!(retry.body, first.body);
+    sample_deferred_reply("first-send.json", &first);
+    sample_deferred_reply("retry.json", &retry);
+    let mut changed = extra.clone();
+    changed["cache"]["ttl"] = json!("short");
+    let mismatch = rig
+        .send_with("classify", "a message", Some("queue"), changed.clone())
+        .await;
+    assert_send_refused(&mismatch, "send_id_reuse");
+    assert_eq!(rig.records().await, before, "retries must not write again");
+
+    let mut rig = restart_after_drain(rig).await;
+    rig.registry().enable_restart_resumes();
+    let sweep = rig.registry().recover_store_crash_orphans().await.unwrap();
+    assert!(sweep.failed.is_empty(), "{sweep:?}");
+    rig.wait_for_finished(1).await;
+    let status = send_status(&mut rig, "classify").await;
+    assert_eq!(result(&status)["state"], "finished");
+    sample_deferred_reply("send-status.json", &status);
+    let retry = rig
+        .send_with("classify", "a message", Some("queue"), extra)
+        .await;
+    let ended = result(&retry);
+    assert_eq!(ended["state"], "finished", "{ended}");
+    let mismatch = rig
+        .send_with("classify", "a message", Some("queue"), changed)
+        .await;
+    assert_send_refused(&mismatch, "send_id_reuse");
+    let later = rig
+        .send_with(
+            "another",
+            "a different message",
+            Some("queue"),
+            json!({"cache":{"ttl":"long"}}),
+        )
+        .await;
+    assert_send_refused(&later, "invalid_params");
+    let body: Value = serde_json::from_slice(&later.body).unwrap();
+    assert_eq!(body["detail"]["field"], "cache", "{body}");
+    rig.finish().await;
+}
+
+async fn retract_deferred(rig: &mut Rig, channel: u16, submission: &str) -> Frame {
+    rig.request(
+        channel,
+        json!({"method":"session.retract", "params":{"submission_id":submission}}),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn accepting_drain_retracts_a_deferred_first_send_and_reports_when_too_late() {
+    let mut rig = Rig::start("drain-retract-first").await;
+    begin_drain_with_work_in_flight(&mut rig).await;
+    let first = rig
+        .send_with(
+            "withdrawn",
+            "never mind",
+            Some("queue"),
+            cached_first_send(),
+        )
+        .await;
+    let pending = result(&first);
+    assert_eq!(pending["state"], "pending");
+    let withdrawn = pending["submission_id"].as_str().unwrap();
+    assert_eq!(
+        result(&retract_deferred(&mut rig, 7, withdrawn).await),
+        "retracted"
+    );
+    assert!(rig.records().await.iter().any(|r| matches!(r, Record::Retraction(end) if end.submission_id == withdrawn && end.failure.is_none())));
+
+    rig.bind_session(8, "too-late-to-retract").await;
+    let second = queue_send(&mut rig, 8, "too-late", "run after restart").await;
+    let pending = result(&second);
+    assert_eq!(pending["state"], "pending");
+    let too_late = pending["submission_id"].as_str().unwrap().to_owned();
+    let logs = broca_test_support::LogCapture::observe({
+        let too_late = too_late.clone();
+        move |event| {
+            event.target == "session.retract"
+                && event.fields.get("submission_id") == Some(&too_late)
+        }
+    });
+    let mut rig = restart_after_drain(rig).await;
+    let active = rig.bind_session(8, "too-late-to-retract").await;
+    rig.registry().enable_restart_resumes();
+    let sweep = rig.registry().recover_store_crash_orphans().await.unwrap();
+    assert!(sweep.failed.is_empty(), "{sweep:?}");
+    broca_test_support::wait_until("the deferred send has finished", || async {
+        let records = rig.records_for(&active).await;
+        if records.iter().any(|r| matches!(r, Record::RunEnd(end) if Some(end.run_id.as_str()) == too_late.strip_prefix("sub-"))) {
+            Ok(())
+        } else {
+            Err(format!("{records:?}"))
+        }
+    }).await;
+    assert_send_refused(&send_status(&mut rig, "withdrawn").await, "send_retracted");
+    assert!(!rig
+        .records()
+        .await
+        .iter()
+        .any(|r| matches!(r, Record::RunStart(_))));
+    assert_eq!(
+        result(&retract_deferred(&mut rig, 8, &too_late).await),
+        "already_started"
+    );
+    let events = logs.events();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!(events[0].fields["refusal_code"], "already_started");
+    rig.finish().await;
+}
+
+struct InvalidFrozenCache;
+
+#[async_trait::async_trait]
+impl broca_fetch_plan::PlanAdmitter for InvalidFrozenCache {
+    async fn admit(
+        &self,
+        plan: &broca_fetch_plan::Plan,
+        session: &broca_protocol::BindIdentity,
+        scope: Option<&SessionScope>,
+    ) -> Result<broca_fetch_plan::Admitted, broca_fetch_plan::Refusal> {
+        let mut admitted = CountingAdmitter::default()
+            .admit(plan, session, scope)
+            .await?;
+        // Supply a damaged frozen plan while the request's own plan passes validation.
+        let mut frozen: Value =
+            serde_json::from_str(admitted.manifest.plan.as_json_text()).unwrap();
+        frozen["cache"] = json!({"ttl": "unknown"});
+        admitted.manifest.plan =
+            broca_records::record::OpaqueJson::from_json_text(frozen.to_string()).unwrap();
+        Ok(admitted)
+    }
+}
+
+#[tokio::test]
+async fn accepting_drain_ends_a_deferred_send_whose_frozen_cache_cannot_be_read() {
+    let mut rig = Rig::start_with_scopes("drain-invalid-frozen-cache").await;
+    bind_drain_scope(&mut rig, 7, 1).await;
+    rig.registry()
+        .set_plan_admitter(Arc::new(InvalidFrozenCache));
+    begin_drain_with_work_in_flight(&mut rig).await;
+    let first = rig.request(7, json!({"method":"session.send", "params":{
+        "send_id":"unstartable", "prompt":"never reaches the model", "delivery":"queue",
+        "plan": vector("plans/broca-head-no-compaction.json"), "model":{"provider":"fake","model":"fake"}
+    }})).await;
+    let pending = result(&first);
+    assert_eq!(pending["state"], "pending");
+    let submission = pending["submission_id"].as_str().unwrap().to_owned();
+    let run_id = submission.strip_prefix("sub-").unwrap();
+    let logs = broca_test_support::LogCapture::observe({
+        let submission = submission.clone();
+        move |event| {
+            event.target == "session.send" && event.fields.get("submission_id") == Some(&submission)
+        }
+    });
+    let mut rig = restart_after_drain(rig).await;
+    bind_drain_scope(&mut rig, 7, 1).await;
+    rig.registry().enable_restart_resumes();
+    let sweep = rig.registry().recover_store_crash_orphans().await.unwrap();
+    assert!(sweep.failed.is_empty(), "{sweep:?}");
+    let status = result(&send_status(&mut rig, "unstartable").await);
+    assert_eq!(status["state"], "finished", "{status}");
+    assert_eq!(status["reason"], "error");
+    assert_eq!(status["run_id"], run_id);
+    let run = result(
+        &rig.request(
+            7,
+            json!({"method":"run.status", "params":{"run_id":run_id}}),
+        )
+        .await,
+    );
+    assert!(
+        run["error"]["message"].as_str().unwrap().contains("cache"),
+        "{run}"
+    );
+    assert_eq!(logs.events().len(), 1);
+    assert!(!rig
+        .records()
+        .await
+        .iter()
+        .any(|r| matches!(r, Record::RunStart(_))));
+    rig.finish().await;
+}
+
 #[tokio::test]
 async fn accepting_drain_retries_a_scoped_first_send() {
     let mut rig = Rig::start_with_scopes("drain-retry-scoped").await;

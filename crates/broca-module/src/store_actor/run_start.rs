@@ -111,12 +111,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let recovery = self.track_recovery();
         phases.recovery += recovery_started.elapsed();
         if let Err(error) = recovery {
-            // No run exists to store the send's staged media, so nothing holds them any longer.
-            self.held.clear();
-            if let Some(reply) = reply {
-                let _ = reply.send(SendOutcome::Error(error.clone()));
-            }
-            tracing::error!(target: "lifecycle", %error, "run refused before its recovery registration was durable");
+            self.refuse_run_preparation(&start.run_id, drained.as_ref(), reply, error)
+                .await;
             return;
         }
         // A run is starting, so a timer armed for an account-limit pause no longer applies. A
@@ -157,11 +153,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 match self.run_cache(request.cache.as_ref(), manifest.as_deref()) {
                     Ok(run_cache) => Some(run_cache),
                     Err(error) => {
-                        self.held.clear();
-                        if let Some(reply) = reply {
-                            let _ = reply.send(SendOutcome::Error(error.clone()));
-                        }
-                        tracing::error!(target: "lifecycle", %error, "run refused: its cache policy could not be read");
+                        let error = format!("the run's cache policy could not be read: {error}");
+                        self.refuse_run_preparation(&run_id, drained.as_ref(), reply, error)
+                            .await;
                         return;
                     }
                 }
@@ -391,5 +385,43 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             steer_yields,
             seal,
         });
+    }
+
+    /// Preparation can fail before the executor task exists to end a refused queued send.
+    async fn refuse_run_preparation(
+        &mut self,
+        run_id: &RunId,
+        drained: Option<&Drained>,
+        reply: Option<oneshot::Sender<SendOutcome>>,
+        error: String,
+    ) {
+        self.held.clear();
+        let outcome = if let Some(drained) = drained {
+            let refusal = broca_core::RunError::Config(error);
+            match self
+                .end_refused_drain(&drained.submission, run_id, refusal)
+                .await
+            {
+                Ok(()) => SendOutcome::Pending {
+                    submission_id: drained.submission.clone(),
+                },
+                Err(error) => {
+                    tracing::error!(
+                        target: "broca.store_actor",
+                        session = %self.key.session,
+                        submission_id = %drained.submission.0,
+                        %error,
+                        "a queued send refused during run preparation could not be ended",
+                    );
+                    SendOutcome::Error(SAVE_SEND_FAILED.into())
+                }
+            }
+        } else {
+            tracing::error!(target: "lifecycle", run_id = %run_id.0, %error, "run refused before its preparation finished");
+            SendOutcome::Error(error)
+        };
+        if let Some(reply) = reply {
+            let _ = reply.send(outcome);
+        }
     }
 }

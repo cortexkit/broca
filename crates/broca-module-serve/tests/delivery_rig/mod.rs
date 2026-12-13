@@ -970,14 +970,19 @@ impl Rig {
     #[allow(dead_code)]
     pub async fn start_with_retention(tag: &str) -> Self {
         let rig = Self::start(tag).await;
-        rig.registry.set_retention_service(Arc::new(
+        rig.enable_retention();
+        rig
+    }
+
+    #[allow(dead_code)]
+    pub fn enable_retention(&self) {
+        self.registry.set_retention_service(Arc::new(
             broca_module::retention::RetentionService::new(
-                &rig.dir,
-                Arc::new(FileLeaseStore::new(rig.dir.join("leases"))),
+                &self.dir,
+                Arc::new(FileLeaseStore::new(self.dir.join("leases"))),
             )
             .unwrap(),
         ));
-        rig
     }
 
     async fn start_fresh(tag: &str, idle_ttl: Duration, daemon_scopes: bool) -> Self {

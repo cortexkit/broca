@@ -522,8 +522,8 @@ impl Side {
         let request = request("stop and do this");
         let at = Queued {
             written_at_ms: Some(1),
-            ts_ms: None,
             delivery: Some(broca_protocol::Delivery::Interrupt),
+            ..Default::default()
         };
         {
             let runtime = self.registry.store_runtime().unwrap();

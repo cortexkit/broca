@@ -1331,7 +1331,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 // not the string `delivery` beside it. An interrupt is also admitted below.
                 // Import already fixed the owner and scope. Its first owner send applies the
                 // plan through ordinary admission, without replacing that recorded ownership.
-                if !self.admits_send_cache(request.cache.as_ref()) {
+                if !self.admits_send_cache(request.cache.as_ref(), &run_id, key.send_id()) {
                     let _ = reply.send(SendOutcome::DeliveryRefused {
                         code: "invalid_params",
                         field: "cache",
@@ -3834,10 +3834,22 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                             Some(drained),
                             reply,
                             StoreRunMode::Fresh,
-                            mailbox,
+                            mailbox.as_deref_mut(),
                             phases,
                         )
-                        .await
+                        .await;
+                        // Preparation can end this send before spawning a run. Keep draining
+                        // only when the refusal was durable; a failed write leaves it queued.
+                        if self.run.is_none()
+                            && !self
+                                .session
+                                .operations()
+                                .queue
+                                .iter()
+                                .any(|pending| pending.submission_id == first)
+                        {
+                            Box::pin(self.drain_once(waiting, mailbox, phases)).await;
+                        }
                     }
                     Err(outcome) => {
                         // The send can't start under the session's class or plan: it ends with the refusal,

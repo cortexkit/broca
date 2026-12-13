@@ -2719,6 +2719,9 @@ where
             authorize_route_request(handler.as_ref(), &session, &bind, method, params).await
         };
         if let Err(error) = authorization {
+            if method == OP_RETRACT {
+                log_refused_retract(&session, retract_submission_id(params), &refused_send_code(&error));
+            }
             return send_serve_error(&writer, ver, channel, epoch, corr, &error).await;
         }
         let write = matches!(
@@ -2738,6 +2741,9 @@ where
                 }
             };
             if let Err(error) = migration {
+                if method == OP_RETRACT {
+                    log_refused_retract(&session, retract_submission_id(params), &refused_send_code(&error));
+                }
                 return send_serve_error(&writer, ver, channel, epoch, corr, &error).await;
             }
         }
@@ -2828,9 +2834,7 @@ async fn authorize_route_request<H: ServeHandler>(
                 session,
                 bind.principal.as_ref(),
                 &bind.scope,
-                params
-                    .get("submission_id")
-                    .and_then(serde_json::Value::as_str),
+                retract_submission_id(params),
             )
             .await
     } else if method == OP_CANCEL {
@@ -2850,6 +2854,26 @@ async fn authorize_route_request<H: ServeHandler>(
             .authorize_session(session, bind.principal.as_ref())
             .await
     }
+}
+
+fn retract_submission_id(params: &serde_json::Value) -> Option<&str> {
+    params
+        .get("submission_id")
+        .and_then(serde_json::Value::as_str)
+}
+
+fn log_refused_retract(
+    session: &BrocaBindIdentity,
+    submission_id: Option<&str>,
+    refusal_code: &str,
+) {
+    tracing::info!(
+        target: "session.retract",
+        session_ref = %session.session,
+        submission_id = submission_id.unwrap_or(""),
+        refusal_code,
+        "session.retract refused"
+    );
 }
 
 fn read_access(

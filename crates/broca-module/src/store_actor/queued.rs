@@ -304,6 +304,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         // Save the new scope so the replacement opens tool routes under the admitted epoch.
         let accepting_drain = self.is_accepting_drain();
         let first_deferred = accepting_drain && self.session.operations().owner.needs_admission();
+        let planless_creating = first_deferred && manifest.is_none();
+        if planless_creating && start_prepared.tools_were_omitted {
+            // An immediate send can cross into the drain after freeze_plan filled in empty
+            // tools. Keep their omission so replay does not treat them as explicitly disabled.
+            request.tools = None;
+        }
         let scope = match scope {
             scope if first_deferred => scope,
             Some(scope) if accepting_drain => match self.ownership() {
@@ -377,6 +383,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             written_at_ms: prepared.at_ms,
             ts_ms: self.retention_timestamp(),
             delivery: (delivery != broca_protocol::Delivery::Queue).then_some(delivery),
+            keep_creating_cache: planless_creating,
         };
         let record = match queue::queued_send(
             &submission_id.0,

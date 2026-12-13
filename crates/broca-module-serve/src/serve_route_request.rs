@@ -1241,6 +1241,7 @@ where
             let params: RetractParams = match serde_json::from_value(req.params) {
                 Ok(p) => p,
                 Err(e) => {
+                    log_refused_retract(session, None, "invalid_params");
                     return send_error(
                         writer,
                         ver,
@@ -1250,13 +1251,25 @@ where
                         "invalid_params",
                         &e.to_string(),
                     )
-                    .await
+                    .await;
                 }
             };
             let sid = broca_protocol::SubmissionId(params.submission_id);
-            match handler.retract(session, sid).await {
+            let outcome = handler.retract(session, sid.clone()).await;
+            let code = match &outcome {
+                Ok(broca_module::serve::RetractResponse::Retracted) => None,
+                Ok(broca_module::serve::RetractResponse::AlreadyStarted) => {
+                    Some("already_started".into())
+                }
+                Ok(broca_module::serve::RetractResponse::NotPending) => Some("not_pending".into()),
+                Err(error) => Some(refused_send_code(error)),
+            };
+            if let Some(code) = code {
+                log_refused_retract(session, Some(&sid.0), &code);
+            }
+            match outcome {
                 Ok(resp) => send_json_response(writer, ver, channel, epoch, corr, &resp).await,
-                Err(e) => send_serve_error(writer, ver, channel, epoch, corr, &e).await,
+                Err(error) => send_serve_error(writer, ver, channel, epoch, corr, &error).await,
             }
         }
         OP_CANCEL => {
