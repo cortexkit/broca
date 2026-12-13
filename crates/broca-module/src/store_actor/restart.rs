@@ -144,7 +144,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .is_some_and(|registry| registry.is_accepting_drain())
     }
 
-    pub(super) fn finish_restart_waiters(&mut self, result: Result<(), String>) {
+    pub(super) fn finish_restart_waiters(&mut self, result: Result<RestartRecovery, String>) {
         self.restart_admitting = false;
         for reply in std::mem::take(&mut self.restart_waiters) {
             let _ = reply.send(result.clone());
@@ -160,14 +160,22 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 .is_some_and(|registry| registry.stopping_signal().is_cancelled())
     }
 
-    pub(super) async fn resume_restart_pause(&mut self) -> Result<(), String> {
+    pub(super) fn restart_recovery(&self) -> RestartRecovery {
+        if self.restart_continued {
+            RestartRecovery::Continued
+        } else {
+            RestartRecovery::NotResumed
+        }
+    }
+
+    pub(super) async fn resume_restart_pause(&mut self) -> Result<RestartRecovery, String> {
         if self.run.is_some() || self.is_accepting_drain() {
-            return Ok(());
+            return Ok(self.restart_recovery());
         }
         let Some(run) = self.session.operations().run.as_ref().filter(|run| {
             run.finished.is_none() && run.paused == Some(broca_protocol::PauseReason::Restart)
         }) else {
-            return Ok(());
+            return Ok(self.restart_recovery());
         };
         let cancelled = run.cancel.is_some();
         let run_id = RunId(run.run_id.clone());
@@ -175,7 +183,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         // Caller intent still ends a pause; readiness gates only automatic continuation.
         if self.interrupt_waits_on_pause() {
             self.end_paused().await;
-            return Ok(());
+            return Ok(RestartRecovery::NotResumed);
         }
         // An old pause ends here whether or not the run's dependencies have registered: it
         // needs none of them. A cancelled run skips this and ends Cancelled below, as its
@@ -195,11 +203,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 self.end_restart_interrupted(&run_id, "restart_resume_expired", message, false)
                     .await?;
                 Box::pin(self.drain()).await;
-                return Ok(());
+                return Ok(RestartRecovery::NotResumed);
             }
         }
         if !cancelled && !self.restart_resumes_ready() {
-            return Ok(());
+            return Ok(RestartRecovery::PendingRoutes);
         }
         if self.restart_stopping() {
             return Err("shutdown interrupted restart admission".into());
@@ -212,7 +220,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 }
                 self.end_restart_refused(&run_id, error, false).await?;
                 Box::pin(self.drain()).await;
-                return Ok(());
+                return Ok(RestartRecovery::NotResumed);
             }
         };
         if let Err(error) = self.track_recovery() {
@@ -221,23 +229,24 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             }
             self.end_restart_refused(&run_id, error, false).await?;
             Box::pin(self.drain()).await;
-            return Ok(());
+            return Ok(RestartRecovery::NotResumed);
         }
         if cancelled {
             let cancel = CancellationToken::new();
             cancel.cancel();
             self.start_run_under(start, None, None, StoreRunMode::Resume, cancel)
                 .await;
-            return Ok(());
+            return Ok(RestartRecovery::NotResumed);
         }
         self.restart_admitting = true;
+        self.restart_continued = false;
         self.start_run(start, None, None, StoreRunMode::Resume)
             .await;
         if self.run.is_none() {
             self.finish_restart_waiters(Err("restart resume did not start".into()));
             return Err("restart resume did not start".into());
         }
-        Ok(())
+        Ok(RestartRecovery::NotResumed)
     }
 
     /// When the session's unfinished run `run_id` paused for a restart, read from its pause

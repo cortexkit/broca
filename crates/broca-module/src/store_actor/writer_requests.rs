@@ -45,6 +45,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             tool_media: &active.tool_media,
             index: &mut self.media,
             parts: &parts,
+            restart_continued: self
+                .restart_admitting
+                .then_some(&mut self.restart_continued),
         };
         let mut writer = broca_session_loop::durable::Durable {
             writer: &mut appends,

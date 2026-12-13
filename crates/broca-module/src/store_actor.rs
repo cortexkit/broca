@@ -74,6 +74,7 @@ use crate::actor::{CancelOutcome, LineageCmd, LineageStatus, RetractOutcome, Sen
 use crate::executor::{
     RunExecutor, RunKind, StoreRunEnd, StoreRunError, StoreRunJob, StoreRunMode,
 };
+use crate::session_cmd::RestartRecovery;
 
 /// The refusal every unserved command and send gets: what it was, and that this storage doesn't
 /// serve it yet.
@@ -170,7 +171,9 @@ pub struct StoreActor<B: SessionBackend> {
     /// A late result raced the task's held pause; resume after its terminal is processed.
     held_resume_owed: bool,
     restart_admitting: bool,
-    restart_waiters: Vec<oneshot::Sender<Result<(), String>>>,
+    /// The live run wrote its resume before the boot sweep could ask for its outcome.
+    restart_continued: bool,
+    restart_waiters: Vec<oneshot::Sender<Result<RestartRecovery, String>>>,
     account_limit_timer: Option<account_limit_pause::TimedPause>,
     spend_limit_timer: Option<spend_limit_pause::Timer>,
     #[cfg(all(test, feature = "test-clock"))]
@@ -558,6 +561,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             close_when_idle: false,
             held_resume_owed: false,
             restart_admitting: false,
+            restart_continued: false,
             restart_waiters: Vec::new(),
             account_limit_timer: None,
             spend_limit_timer: None,
@@ -2236,7 +2240,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             }
             LineageCmd::ResumeRestart { reply } => {
                 let result = if self.restart_admitting {
-                    Ok(())
+                    Ok(RestartRecovery::NotResumed)
                 } else {
                     Box::pin(self.resume_restart_pause()).await
                 };
@@ -3357,7 +3361,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             tracing::info!(target: "lifecycle", session = %broca_core::session_addr(&self.key),
                 run_id = %active.run_id.0, outcome = "continued",
                 "store restart resume outcome");
-            self.finish_restart_waiters(Ok(()));
+            self.finish_restart_waiters(Ok(self.restart_recovery()));
         }
     }
 
@@ -3557,7 +3561,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             // Routing may decline even a resume's admission. A new spend pause stays parked;
             // a malformed refusal leaves the prior pause intact for another admission.
             self.finish_restart_waiters(if spend_paused {
-                Ok(())
+                Ok(RestartRecovery::NotResumed)
             } else {
                 Err(restart_error
                     .unwrap_or_else(|| "routing returned an unusable spend refusal".into()))
@@ -3593,7 +3597,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             if let Err(error) = &result {
                 tracing::warn!(target: "lifecycle", %error, "restart resume could not be sealed");
             }
-            self.finish_restart_waiters(result);
+            self.finish_restart_waiters(result.map(|()| RestartRecovery::NotResumed));
         }
         if let Some(message) = loop_failed {
             self.end_failed_run(&active.run_id, message).await;
@@ -4556,7 +4560,10 @@ fn unserved_request(kind: RunKind, _retention: bool, ran: bool) -> Option<&'stat
 fn reopen(command: LineageCmd) {
     const CLOSING: &str = "session actor is closing";
     match command {
-        LineageCmd::RepairRetention { reply } | LineageCmd::ResumeRestart { reply } => {
+        LineageCmd::RepairRetention { reply } => {
+            let _ = reply.send(Err(CLOSING.into()));
+        }
+        LineageCmd::ResumeRestart { reply } => {
             let _ = reply.send(Err(CLOSING.into()));
         }
         // Dropped unanswered, as the registry reads a reply the actor never sent: it opens the

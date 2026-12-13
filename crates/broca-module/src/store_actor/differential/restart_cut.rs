@@ -30,6 +30,7 @@ struct Cutting {
     on_seal: OnSeal,
     /// The ordinal each call's first attempt is recorded with (`StepRuntime::first_attempt`).
     first_attempts: Arc<std::sync::Mutex<Vec<u32>>>,
+    sent_at_ms: u64,
 }
 
 /// What a cut call does with its step's shutdown seal.
@@ -57,6 +58,7 @@ impl Cutting {
             hung: Arc::default(),
             on_seal: OnSeal::Ignores,
             first_attempts: Arc::default(),
+            sent_at_ms: 1_000,
         }
     }
 
@@ -104,6 +106,7 @@ impl Cutting {
             .filter(|_| self.on_seal != OnSeal::Ignores)
             .map(|seal| seal.with_routed_model(routed_model));
         let hands_over = self.on_seal == OnSeal::HandsOver;
+        let sent_at_ms = self.sent_at_ms;
         tokio::spawn(async move {
             if seal.as_ref().is_some_and(|seal| !seal.begin_attempt()) {
                 tx.closed().await;
@@ -118,7 +121,9 @@ impl Cutting {
             if let Some(seal) = seal.filter(|_| hands_over) {
                 tokio::select! {
                     () = seal.tripped() => {
-                        seal.hand_over(step_id, cut_attempt(&digest, "sealed_in_flight"));
+                        let mut attempt = cut_attempt(&digest, "sealed_in_flight");
+                        attempt.sent_at_ms = Some(sent_at_ms);
+                        seal.hand_over(step_id, attempt);
                     }
                     () = cancel.cancelled() => {
                         let attempt = cut_attempt(&digest, "cancelled");
@@ -133,6 +138,59 @@ impl Cutting {
             tx.closed().await;
         });
         Some(rx)
+    }
+}
+
+#[tokio::test]
+async fn startup_request_shape_warm_skips_a_run_continued_after_restart() {
+    let mut provider = Cutting::new(1, Vec::new(), Vec::new()).on_seal(OnSeal::HandsOver);
+    provider.sent_at_ms = crate::actor::epoch_ms();
+    let original = Rig::new(provider).await;
+    original.send_and_hang(request("hello")).await;
+    original.stop().await;
+    for ready in [true, false] {
+        let reboot = original
+            .restarted_unready(Cutting::new(0, Vec::new(), whole_answer()))
+            .await;
+        if ready {
+            reboot.registry.enable_restart_resumes();
+        }
+        let mut sweep = reboot.registry.recover_store_crash_orphans().await.unwrap();
+        assert!(sweep.failed.is_empty(), "{sweep:?}");
+        if ready {
+            reboot.ended().await;
+            assert_eq!(reboot.provider.sent().len(), 1);
+            assert!(reboot.story().await.iter().any(|entry| entry == "resumed"));
+        } else {
+            assert!(reboot.provider.sent().is_empty());
+        }
+        let capture = broca_test_support::LogCapture::new();
+        let pass = capture
+            .in_scope(|| reboot.registry.start_recovery_shape_warm(&mut sweep))
+            .unwrap();
+        tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, pass)
+            .await
+            .unwrap()
+            .unwrap();
+        let events = capture.events();
+        let event = events
+            .iter()
+            .find(|event| event.message() == "startup request shape warm pass finished")
+            .unwrap();
+        assert_eq!(
+            event.fields["eligible"], "0",
+            "the live run supplies its shape"
+        );
+        assert_eq!(event.fields["chosen"], "[]");
+        assert_eq!(
+            event.fields["skipped_resumed"],
+            if ready { "1" } else { "0" }
+        );
+        assert_eq!(
+            event.fields["skipped_pending_routes"],
+            if ready { "0" } else { "1" }
+        );
+        reboot.stop().await;
     }
 }
 

@@ -27,6 +27,8 @@ use crate::cache::{CacheDeclaration, CacheDeclarer};
 use crate::executor::{RunExecutor, RunKind, StoreRunEnd, StoreRunJob, WarmError, WarmJob};
 use crate::registry::LineageRegistry;
 
+mod startup_shapes;
+
 cipher_tests!(
     warm_refusals_answer_alike,
     a_warm_resends_the_next_request_and_dates_the_cache,

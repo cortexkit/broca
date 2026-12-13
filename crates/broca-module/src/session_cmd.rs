@@ -94,9 +94,10 @@ pub enum LineageCmd {
     RepairRetention {
         reply: oneshot::Sender<Result<(), String>>,
     },
-    /// Boot recovery after the serving connection and its dependency routes are registered.
+    /// Boot recovery. A run paused for the restart may still be waiting for the modules it
+    /// depends on (its tool providers, routing, the vault) to register again before it continues.
     ResumeRestart {
-        reply: oneshot::Sender<Result<(), String>>,
+        reply: oneshot::Sender<Result<RestartRecovery, String>>,
     },
     /// A late result for one of this session's provider-held calls was deposited in its
     /// waiting slot. A run paused on held calls is resumed into its original batch so it can
@@ -256,6 +257,14 @@ pub enum LineageCmd {
     /// Test-only: panic inside the actor task (exercises `ActorExitGuard`).
     #[cfg(test)]
     PanicInActor,
+}
+
+/// Whether startup can leave request-shape preparation to a restarted run.
+#[derive(Clone, Copy, Debug)]
+pub enum RestartRecovery {
+    NotResumed,
+    PendingRoutes,
+    Continued,
 }
 
 #[derive(Debug, Clone, PartialEq)]

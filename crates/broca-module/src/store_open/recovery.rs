@@ -228,6 +228,8 @@ pub struct StoreRecoverySweep {
     /// The pass after the key loads takes only these: the rest are done.
     pub unfinished: Vec<(StorageClass, SessionAddr)>,
     shape_candidates: Vec<crate::store_actor::preview_warm::Candidate>,
+    shape_skipped_resumed: usize,
+    shape_skipped_pending_routes: usize,
 }
 
 fn now_ms() -> u64 {
@@ -396,6 +398,7 @@ impl crate::registry::LineageRegistry {
                     // nothing for an open to do. A registration only says a session might owe
                     // something; when it owes nothing the registration is retired here, without
                     // opening the session.
+                    let before_shapes = sweep.shape_candidates.len();
                     let mut warm_due = None;
                     let owed = match Session::view(
                         runtime.backend(class),
@@ -489,17 +492,35 @@ impl crate::registry::LineageRegistry {
                             .send(crate::actor::LineageCmd::ResumeRestart { reply })
                             .await
                             .map_err(|_| OpenError::Open("restart recovery actor closed".into()))?;
-                        response
+                        let restart = response
                             .await
                             .map_err(|_| OpenError::Open("restart recovery reply lost".into()))?
                             .map_err(OpenError::Open)?;
-                        Ok::<_, OpenError>(())
+                        Ok::<_, OpenError>(restart)
                     }
                     .await;
                     match recovered {
-                        Ok(_) => {
+                        Ok(restart) => {
                             sweep.recovered += 1;
                             *sweep.opened_for.entry(opened_for).or_default() += 1;
+                            use crate::session_cmd::RestartRecovery;
+                            // A resumed run caches the shape of the request it sends. Other work
+                            // owed by an unfinished session may never send a request.
+                            if sweep.shape_candidates.len() != before_shapes {
+                                let skipped = match restart {
+                                    RestartRecovery::Continued => {
+                                        Some(&mut sweep.shape_skipped_resumed)
+                                    }
+                                    RestartRecovery::PendingRoutes => {
+                                        Some(&mut sweep.shape_skipped_pending_routes)
+                                    }
+                                    RestartRecovery::NotResumed => None,
+                                };
+                                if let Some(skipped) = skipped {
+                                    *skipped += 1;
+                                    sweep.shape_candidates.pop();
+                                }
+                            }
                         }
                         Err(OpenError::LeaseHeld(_)) => sweep.lease_held += 1,
                         Err(error) => return Err(format!("open recovery: {error}")),

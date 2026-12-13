@@ -10,6 +10,7 @@ use broca_session_store::{
     head::SessionTriple,
     session::{Position, Session},
 };
+use tokio::{sync::SemaphorePermit, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 use crate::store_open::StoreRuntime;
@@ -35,15 +36,31 @@ pub(crate) struct Ranked {
     pub(crate) sent_at_ms: u64,
 }
 
+impl Ranked {
+    pub(crate) fn address(&self) -> &str {
+        &self.candidate.addr.0
+    }
+}
+
+/// Bound the wait for low-priority admission, not the blocking work once it has started.
+/// Dropping that work's join handle would let another pass overlap a still-running replay.
+async fn slot(deadline: Instant, stopping: &CancellationToken) -> Option<SemaphorePermit<'static>> {
+    let permit = tokio::time::timeout_at(deadline, super::send_preview::background_slot(stopping))
+        .await
+        .ok()??;
+    (Instant::now() < deadline && !stopping.is_cancelled()).then_some(permit)
+}
+
 /// Verify the age against the actual attempt, not the recovery prefilter (which might name a
 /// newer cache-only warm or a run started without sending). Keep no open views in the list.
 pub(crate) async fn rank(
     runtime: Arc<StoreRuntime>,
     candidate: Candidate,
     oldest_ms: u64,
+    deadline: Instant,
     stopping: &CancellationToken,
 ) -> Option<Ranked> {
-    let slot = super::send_preview::background_slot(stopping).await?;
+    let slot = slot(deadline, stopping).await?;
     let handle = tokio::runtime::Handle::current();
     spawn_blocking(JobKind::Projection, move || {
         let _slot = slot;
@@ -79,13 +96,12 @@ pub(crate) async fn rank(
 pub(crate) async fn prepare(
     runtime: Arc<StoreRuntime>,
     ranked: Ranked,
+    deadline: Instant,
     stopping: &CancellationToken,
-) -> bool {
-    let Some(slot) = super::send_preview::background_slot(stopping).await else {
-        return false;
-    };
+) -> Option<bool> {
+    let slot = slot(deadline, stopping).await?;
     let handle = tokio::runtime::Handle::current();
-    spawn_blocking(JobKind::Projection, move || {
+    let prepared = spawn_blocking(JobKind::Projection, move || {
         let _slot = slot;
         handle.block_on(async {
             let Ranked {
@@ -127,7 +143,8 @@ pub(crate) async fn prepare(
         })
     })
     .await
-    .unwrap_or(false)
+    .unwrap_or(false);
+    Some(prepared)
 }
 
 async fn reader<T>(
@@ -158,4 +175,15 @@ async fn reader<T>(
         request_shapes: &request_shapes,
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    #[tokio::test]
+    async fn startup_request_shape_warm_does_not_take_a_slot_at_the_deadline() {
+        let stopping = super::CancellationToken::new();
+        assert!(super::slot(super::Instant::now(), &stopping)
+            .await
+            .is_none());
+    }
 }

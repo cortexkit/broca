@@ -1,8 +1,9 @@
 use std::cmp::Reverse;
-use std::time::Instant;
+use std::time::Duration;
 
 use broca_session_store::fold::operations::Operations;
-use tokio::{sync::Mutex, task::JoinHandle};
+use tokio::{sync::Mutex, task::JoinHandle, time::Instant};
+use tracing::Instrument as _;
 
 use super::{now_ms, StoreRecoverySweep};
 use crate::{store_actor::preview_warm, LineageRegistry};
@@ -10,13 +11,32 @@ use crate::{store_actor::preview_warm, LineageRegistry};
 // Prefer heads likely to receive another send soon. A cold media replay reads the historical
 // archive, so warming every idle head would compete with boot recovery for CPU and memory.
 const RECENCY_MS: u64 = 6 * 60 * 60 * 1000;
-const MAX_BOOT_SHAPES: usize = 8;
+const MAX_BOOT_SHAPES: usize = 24;
+const MAX_BOOT_WORK: Duration = Duration::from_secs(60);
 
-pub(in crate::store_open) struct StartupShapes(Mutex<usize>);
+pub(in crate::store_open) struct StartupShapes(Mutex<Budget>);
+
+struct Budget {
+    heads: usize,
+    work: Duration,
+}
+
+impl Budget {
+    fn deadline(&self, started: Instant) -> Instant {
+        started + self.work
+    }
+
+    fn charge(&mut self, work: Duration) {
+        self.work = self.work.saturating_sub(work);
+    }
+}
 
 impl Default for StartupShapes {
     fn default() -> Self {
-        Self(Mutex::new(MAX_BOOT_SHAPES))
+        Self(Mutex::new(Budget {
+            heads: MAX_BOOT_SHAPES,
+            work: MAX_BOOT_WORK,
+        }))
     }
 }
 
@@ -44,48 +64,87 @@ impl LineageRegistry {
     ) -> Option<JoinHandle<()>> {
         let runtime = self.store_runtime()?;
         let candidates = std::mem::take(&mut sweep.shape_candidates);
-        if candidates.is_empty() {
+        let skipped_resumed = std::mem::take(&mut sweep.shape_skipped_resumed);
+        let skipped_pending_routes = std::mem::take(&mut sweep.shape_skipped_pending_routes);
+        if candidates.is_empty() && skipped_resumed + skipped_pending_routes == 0 {
             return None;
         }
         let stopping = self.stopping_signal();
-        Some(tokio::spawn(async move {
-            let mut remaining = tokio::select! {
+        let pass = async move {
+            let mut budget = tokio::select! {
                 biased;
                 _ = stopping.cancelled() => return,
                 remaining = runtime.startup_shapes.0.lock() => remaining,
             };
-            if *remaining == 0 {
-                return;
-            }
+            // Hold one allowance across the plain and encrypted recovery passes. Time waiting
+            // for another pass or for the deployment key doesn't spend it.
             let started = Instant::now();
+            let deadline = budget.deadline(started);
             let cutoff = now_ms().saturating_sub(RECENCY_MS);
-            let mut ranked = Vec::with_capacity(*remaining + 1);
+            let total = candidates.len();
+            let mut ranked = Vec::with_capacity(budget.heads + 1);
             let mut eligible = 0;
+            let mut skipped_unrankable = 0;
             for candidate in candidates {
-                if stopping.is_cancelled() {
-                    return;
+                if stopping.is_cancelled() || budget.heads == 0 || Instant::now() >= deadline {
+                    break;
                 }
                 if let Some(candidate) =
-                    preview_warm::rank(runtime.clone(), candidate, cutoff, &stopping).await
+                    preview_warm::rank(runtime.clone(), candidate, cutoff, deadline, &stopping)
+                        .await
                 {
                     eligible += 1;
                     ranked.push(candidate);
                     ranked.sort_by_key(|candidate| Reverse(candidate.sent_at_ms));
-                    ranked.truncate(*remaining);
+                    ranked.truncate(budget.heads);
+                } else if Instant::now() < deadline && !stopping.is_cancelled() {
+                    skipped_unrankable += 1;
                 }
             }
             let mut ready = 0;
+            let mut chosen = Vec::with_capacity(ranked.len());
             for candidate in ranked {
-                if stopping.is_cancelled() {
+                let address = candidate.address().to_owned();
+                let Some(prepared) =
+                    preview_warm::prepare(runtime.clone(), candidate, deadline, &stopping).await
+                else {
                     break;
-                }
-                *remaining -= 1;
-                if preview_warm::prepare(runtime.clone(), candidate, &stopping).await {
+                };
+                budget.heads -= 1;
+                chosen.push(address);
+                if prepared {
                     ready += 1;
                 }
             }
-            tracing::info!(target: "lifecycle", eligible, ready, remaining = *remaining,
-                elapsed_ms = started.elapsed().as_millis() as u64, "startup request shape warm pass finished");
-        }))
+            let elapsed = started.elapsed();
+            budget.charge(elapsed);
+            let skipped = total - skipped_unrankable - chosen.len();
+            tracing::info!(target: "lifecycle", eligible, ready, ?chosen,
+                skipped_resumed, skipped_pending_routes, skipped_unrankable,
+                skipped_budget = if stopping.is_cancelled() { 0 } else { skipped },
+                skipped_stopping = if stopping.is_cancelled() { skipped } else { 0 },
+                remaining = budget.heads, work_remaining_ms = budget.work.as_millis() as u64,
+                elapsed_ms = elapsed.as_millis() as u64, "startup request shape warm pass finished");
+        };
+        Some(tokio::spawn(pass.in_current_span()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_request_shape_warm_carries_unused_work_into_the_next_key_pass() {
+        let mut budget = StartupShapes::default().0.into_inner();
+        let first = Instant::now();
+        assert_eq!(budget.deadline(first), first + Duration::from_secs(60));
+        budget.charge(Duration::from_secs(41));
+
+        let second = first + Duration::from_secs(300);
+        assert_eq!(budget.deadline(second), second + Duration::from_secs(19));
+        // A replay already admitted to a blocking worker finishes, even if it runs long.
+        budget.charge(Duration::from_secs(20));
+        assert_eq!(budget.deadline(second), second);
     }
 }

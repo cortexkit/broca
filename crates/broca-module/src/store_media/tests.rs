@@ -174,6 +174,7 @@ impl Store {
             tool_media: &self.tool_media,
             index: &mut self.index,
             parts: &self.parts,
+            restart_continued: None,
         }
     }
 

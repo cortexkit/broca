@@ -911,6 +911,7 @@ pub struct RunAppends<'a, B: SessionBackend> {
     pub index: &'a mut SessionIndex,
     /// The setup parts a run start's media limits are read from.
     pub parts: &'a dyn Parts,
+    pub(crate) restart_continued: Option<&'a mut bool>,
 }
 
 impl<B: SessionBackend> RunAppends<'_, B> {
@@ -979,6 +980,14 @@ impl<B: SessionBackend> broca_session_loop::Writer for RunAppends<'_, B> {
             .tool_media
             .append_records(&mut *self.session, records, barrier)
             .await;
+        if let Some(continued) = &mut self.restart_continued {
+            // Restart refusal can also record Resumed, but that is the actor's own close-out,
+            // not a resume accepted by the live run through this writer.
+            **continued |= appended.is_ok()
+                && records
+                    .iter()
+                    .any(|record| matches!(record, Record::Resumed(_)));
+        }
         self.took(appended).map(|(first, _)| first)
     }
 
