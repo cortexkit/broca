@@ -1,2 +1,3 @@
 PASS block_order_announcements
 PASS block_order_storage
+PASS_WITH_INAPPLICABLE_RULE block_order_reset_and_attach: rule 8: stored-reset leg: the adapter declares that the runner never resets a stored message
