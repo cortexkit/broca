@@ -2,8 +2,36 @@
 //! answering a retry of one still queued.
 
 use super::*;
+use cortexkit_role_llm_runner::awaits::RunAwaits;
+
+// An end-to-end estimate after the drain deadline, covering the daemon's forwarding grace,
+// the old process's final seal, and the replacement's settings handshake and queue recovery.
+const RESTART_START_MARGIN_MS: u64 = 90_000;
 
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
+    /// Attribute the wait to the restart only when no run is active or unfinished and
+    /// no earlier queued send would start first.
+    pub(super) fn restart_send_wait(
+        &self,
+        interrupt: bool,
+        superseded: Option<&str>,
+    ) -> Option<RunAwaits> {
+        let deadline = self.registry.as_ref()?.accepting_drain_deadline_ms()?;
+        if self.run.is_some() || self.unfinished_run().is_some() {
+            return None;
+        }
+        let since_ms = broca_core::clock::epoch_millis()?;
+        let ahead = self.session.operations().queue.iter().any(|pending| {
+            (!interrupt || pending.interrupts())
+                && Some(pending.submission_id.as_str()) != superseded
+                && pending.waits_for_run != Some(true)
+                && !pending.expired_at(since_ms)
+        });
+        (!ahead).then(|| {
+            RunAwaits::runner_restart(since_ms, deadline.saturating_add(RESTART_START_MARGIN_MS))
+        })
+    }
+
     /// An otherwise immediate send can be awaiting its input transforms when the drain starts.
     /// Keep the original request and the prepared input separate so it can still queue without
     /// repeating the transforms or losing its media.
@@ -366,6 +394,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 );
             }
         }
+        let send_awaits =
+            self.restart_send_wait(delivery == broca_protocol::Delivery::Interrupt, None);
         let receipt = queue::Receipt {
             session_class: session_class.filter(|_| self.frozen_session_class().is_none()),
             conversation_key,
@@ -377,6 +407,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             retention: start_prepared.retention,
             scope,
             manifest,
+            send_awaits: send_awaits.clone(),
             ..queue::Receipt::default()
         };
         let at = queue::Queued {
@@ -422,6 +453,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         if one_shot {
             self.one_shot_submissions.insert(submission_id.clone());
         }
-        SendOutcome::Pending { submission_id }
+        SendOutcome::Pending {
+            submission_id,
+            send_awaits: send_awaits.map(Box::new),
+        }
     }
 }

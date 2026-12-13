@@ -16,6 +16,7 @@ Pending {
     submission_id: SubmissionId(
         "sub-n2",
     ),
+    send_awaits: None,
 }
 == the reply to n3
 DeliveryRefused {

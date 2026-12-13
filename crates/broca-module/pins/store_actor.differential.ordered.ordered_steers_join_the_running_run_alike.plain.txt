@@ -10,12 +10,14 @@ Pending {
     submission_id: SubmissionId(
         "sub-q1",
     ),
+    send_awaits: None,
 }
 == the reply to q2
 Pending {
     submission_id: SubmissionId(
         "sub-q2",
     ),
+    send_awaits: None,
 }
 == control stream
 sha256:a3a958bdbbe2097ee7e625aab2aff00e82d6b0fa9f53255228dbaee867b7e012 (4455 bytes)

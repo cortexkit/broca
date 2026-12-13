@@ -174,9 +174,13 @@ async fn queue_send(rig: &mut Rig, channel: u16, send_id: &str, prompt: &str) ->
     .await
 }
 
-async fn begin_drain_with_work_in_flight(rig: &mut Rig) {
+async fn begin_drain_with_work_in_flight(rig: &mut Rig) -> u64 {
+    begin_drain_with_keeper(rig, "drain-keeper").await
+}
+
+async fn begin_drain_with_keeper(rig: &mut Rig, session: &str) -> u64 {
     // Keep an unrelated run in its model step so readiness cannot close the accepting window.
-    rig.bind_session(10, "drain-keeper").await;
+    rig.bind_session(10, session).await;
     rig.script.hold_model(true);
     let active = queue_send(rig, 10, "keeper", "in flight at restart").await;
     assert_eq!(result(&active)["state"], "active");
@@ -186,13 +190,16 @@ async fn begin_drain_with_work_in_flight(rig: &mut Rig) {
         || format!("{:?}", rig.script.provider_output.lock().unwrap()),
     )
     .await;
-    rig.drain_push(true, now_ms() + 60_000).await;
+    let deadline = now_ms() + 60_000;
+    rig.drain_push(true, deadline).await;
+    deadline
 }
 
 fn assert_send_refused(frame: &Frame, code: &str) {
     let body: Value = serde_json::from_slice(&frame.body).unwrap();
     assert_eq!(frame.header.ty, FrameType::Error, "{body}");
     assert_eq!(body["code"], code, "{body}");
+    assert!(body.get("send_awaits").is_none(), "{body}");
 }
 
 async fn check_first_send_retry(rig: &mut Rig, channel: u16, stamped: bool) {
@@ -258,6 +265,118 @@ async fn send_status(rig: &mut Rig, send_id: &str) -> Frame {
         json!({"method":"session.send_status", "params":{"send_id":send_id}}),
     )
     .await
+}
+
+#[tokio::test]
+async fn a_queued_send_reports_its_restart_wait_until_its_run_starts() {
+    let mut rig = Rig::start("send-awaits").await;
+    let deadline = begin_drain_with_work_in_flight(&mut rig).await;
+    let before = now_ms();
+    let send = queue_send(&mut rig, 7, "deferred", "run after restart").await;
+    let after = now_ms();
+    let status = send_status(&mut rig, "deferred").await;
+    let retry = queue_send(&mut rig, 7, "deferred", "run after restart").await;
+    let mut rig = restart_after_drain(rig).await;
+    // A cold status read would otherwise open the actor and start the send before replying.
+    // Keep the replacement in a drain to read the persisted wait without starting the run.
+    begin_drain_with_keeper(&mut rig, "replacement-drain-keeper").await;
+    let recovered_status = send_status(&mut rig, "deferred").await;
+    let recovered_send = queue_send(&mut rig, 7, "deferred", "run after restart").await;
+    assert!(!rig
+        .records()
+        .await
+        .iter()
+        .any(|r| matches!(r, Record::RunStart(_))));
+
+    let mut rig = restart_after_drain(rig).await;
+    rig.script.hold_model(true);
+    rig.registry().enable_restart_resumes();
+    let sweep = rig.registry().recover_store_crash_orphans().await.unwrap();
+    assert!(sweep.failed.is_empty(), "{sweep:?}");
+    rig.wait_entered().await;
+    let started_status = send_status(&mut rig, "deferred").await;
+    let started_send = queue_send(&mut rig, 7, "deferred", "run after restart").await;
+
+    for (name, reply) in [
+        ("drain-send.json", &send),
+        ("drain-send-status.json", &status),
+        ("recovered-send.json", &recovered_send),
+        ("recovered-send-status.json", &recovered_status),
+        ("started-send.json", &started_send),
+        ("started-send-status.json", &started_status),
+    ] {
+        sample_deferred_reply(name, reply);
+    }
+    let pending = result(&send);
+    assert_eq!(pending["state"], "pending", "{pending}");
+    let since = pending["send_awaits"]["since_ms"]
+        .as_u64()
+        .expect("send_awaits.since_ms");
+    assert!((before..=after).contains(&since), "{pending}");
+    assert_eq!(
+        pending["send_awaits"],
+        json!({
+            "party": "runner", "reason": "runner_restart", "since_ms": since, "deadline_ms": deadline + 90_000
+        })
+    );
+    for reply in [&retry, &status, &recovered_send, &recovered_status] {
+        assert_eq!(result(reply), pending);
+    }
+    let decoded: cortexkit_role_llm_runner::send::SendReply =
+        serde_json::from_value(pending).unwrap();
+    assert!(decoded.send_awaits.is_some());
+    for reply in [&started_send, &started_status] {
+        let body = result(reply);
+        assert_eq!(body["state"], "active", "{body}");
+        assert!(body.get("send_awaits").is_none(), "{body}");
+    }
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn sends_queued_behind_a_live_run_do_not_report_a_restart_wait() {
+    let mut rig = Rig::start("ordinary-queued-send").await;
+    rig.script.hold_model(true);
+    let active = queue_send(&mut rig, 7, "active", "hold the model").await;
+    assert_eq!(result(&active)["state"], "active");
+    rig.wait_entered().await;
+    for (send_id, draining) in [("ordinary-queued", false), ("still-behind-a-run", true)] {
+        if draining {
+            rig.drain_push(true, now_ms() + 60_000).await;
+        }
+        let pending = result(&queue_send(&mut rig, 7, send_id, "wait behind the run").await);
+        assert_eq!(pending["state"], "pending", "{pending}");
+        assert!(pending.get("send_awaits").is_none(), "{pending}");
+        assert_eq!(result(&send_status(&mut rig, send_id).await), pending);
+    }
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn an_ordered_idle_start_reports_its_restart_wait() {
+    let mut rig = Rig::start("ordered-restart-wait").await;
+    let deadline = begin_drain_with_work_in_flight(&mut rig).await;
+    let reply = rig
+        .send_with(
+            "ordered",
+            "start when idle",
+            None,
+            json!({"delivery": ["idle_start"]}),
+        )
+        .await;
+    let pending = result(&reply);
+    assert_eq!(pending["state"], "pending", "{pending}");
+    assert_eq!(
+        pending["send_awaits"]["reason"], "runner_restart",
+        "{pending}"
+    );
+    assert_eq!(
+        pending["send_awaits"]["deadline_ms"],
+        deadline + 90_000,
+        "{pending}"
+    );
+    assert_eq!(result(&send_status(&mut rig, "ordered").await), pending);
+    rig.finish().await;
 }
 
 #[tokio::test]
@@ -419,12 +538,17 @@ async fn accepting_drain_retracts_a_deferred_first_send_and_reports_when_too_lat
         .await;
     let pending = result(&first);
     assert_eq!(pending["state"], "pending");
+    assert_eq!(
+        pending["send_awaits"]["reason"], "runner_restart",
+        "{pending}"
+    );
     let withdrawn = pending["submission_id"].as_str().unwrap();
     assert_eq!(
         result(&retract_deferred(&mut rig, 7, withdrawn).await),
         "retracted"
     );
     assert!(rig.records().await.iter().any(|r| matches!(r, Record::Retraction(end) if end.submission_id == withdrawn && end.failure.is_none())));
+    assert_send_refused(&send_status(&mut rig, "withdrawn").await, "send_retracted");
 
     rig.bind_session(8, "too-late-to-retract").await;
     let second = queue_send(&mut rig, 8, "too-late", "run after restart").await;
@@ -503,6 +627,10 @@ async fn accepting_drain_ends_a_deferred_send_whose_frozen_cache_cannot_be_read(
     }})).await;
     let pending = result(&first);
     assert_eq!(pending["state"], "pending");
+    assert_eq!(
+        pending["send_awaits"]["reason"], "runner_restart",
+        "{pending}"
+    );
     let submission = pending["submission_id"].as_str().unwrap().to_owned();
     let run_id = submission.strip_prefix("sub-").unwrap();
     let logs = broca_test_support::LogCapture::observe({
@@ -518,6 +646,7 @@ async fn accepting_drain_ends_a_deferred_send_whose_frozen_cache_cannot_be_read(
     assert!(sweep.failed.is_empty(), "{sweep:?}");
     let status = result(&send_status(&mut rig, "unstartable").await);
     assert_eq!(status["state"], "finished", "{status}");
+    assert!(status.get("send_awaits").is_none(), "{status}");
     assert_eq!(status["reason"], "error");
     assert_eq!(status["run_id"], run_id);
     let run = result(

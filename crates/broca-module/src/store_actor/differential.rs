@@ -1557,7 +1557,7 @@ async fn an_ordered_send_queued_behind_a_run_keeps_its_submission_id_on_both_sto
             )
             .await
             .unwrap();
-        let SendOutcome::Pending { submission_id } = outcome else {
+        let SendOutcome::Pending { submission_id, .. } = outcome else {
             panic!("a send behind a running run waits: {outcome:?}")
         };
         broca_test_support::wait_until("both runs finish and the actor closes", || {
@@ -1717,7 +1717,7 @@ async fn send_ids_equal_the_admitted_keys_and_unkeyed_submission_on_both_storage
             let reply = super::tests::send_exactly(&commands, run, request, key, mode, None).await;
             broca_test_support::pin!("reply", reply);
             if run == "native-second" && delivery == broca_protocol::Delivery::Queue {
-                let SendOutcome::Pending { submission_id } = reply else {
+                let SendOutcome::Pending { submission_id, .. } = reply else {
                     panic!("queue returned {reply:?}")
                 };
                 second_id = submission_id.0;

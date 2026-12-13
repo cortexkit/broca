@@ -1220,7 +1220,7 @@ async fn account_limit_refused_resume_seals_and_drains_alike() {
         ));
         side.calls(1).await;
         let queued = side.send("r2", broca_protocol::Delivery::Queue).await;
-        let SendOutcome::Pending { submission_id } = queued else {
+        let SendOutcome::Pending { submission_id, .. } = queued else {
             panic!("{queued:?}");
         };
         side.executor.provider.release_limit.notify_one();
@@ -1317,7 +1317,7 @@ async fn account_limit_interrupt_disarms_the_store_timer_and_drains() {
     let side = Side::new(true).await;
     side.paused().await;
     let answer = side.send("r2", broca_protocol::Delivery::Interrupt).await;
-    let SendOutcome::Pending { submission_id } = answer else {
+    let SendOutcome::Pending { submission_id, .. } = answer else {
         panic!("{answer:?}");
     };
     side.wait_state("r1", "cancelled").await;

@@ -9,6 +9,7 @@
 
 use broca_protocol::request::SubmissionRequest;
 use broca_session_store::record::{PartKind, PartRef, QueuedSend, Steer};
+use cortexkit_role_llm_runner::awaits::RunAwaits;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -49,6 +50,10 @@ pub struct Receipt {
     /// starting the session's first run does. Absent otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub manifest: Option<Value>,
+    /// What holds this send before its run can start. A consuming or ending record takes
+    /// the send out of pending, so readers no longer report this wait from the receipt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub send_awaits: Option<RunAwaits>,
 }
 
 /// Where a queued send sits in time and how it asked to be delivered.
@@ -218,6 +223,11 @@ pub fn receipt_field(send: &QueuedSend, name: &str) -> Option<Value> {
         .parse()
         .get_mut(name)
         .map(Value::take)
+}
+
+/// Returns the pending send's recorded wait when present and readable.
+pub fn send_awaits(send: &QueuedSend) -> Option<RunAwaits> {
+    serde_json::from_value(receipt_field(send, "send_awaits")?).ok()
 }
 
 /// `manifest` as a queued send's receipt keeps it: stored as setup parts in `parts`, as a run's

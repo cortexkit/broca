@@ -52,7 +52,12 @@ sends `module.draining` with `accepting: true` and an absolute Unix-millisecond
 
 During this phase, reads, subscriptions and steers are served normally. A send
 that would start a run is durably queued before its `pending` reply, even on an
-idle session, and runs in the replacement process. At the start of the drain,
+idle session, and runs in the replacement process. Its `session.send` and
+`session.send_status` replies report `send_awaits` with `party: "runner"`,
+`reason: "runner_restart"`, when the send was accepted into the queue, and the
+original drain deadline plus 90 s for teardown and restart. The wait survives restart
+and ends when the send leaves the queue. The deadline is not a scheduled start time.
+At the start of the drain,
 broca asks already-dispatched yield-capable calls to hand back on their own routes
 (`tool.yield`, reason `runner_restart`). Broca records held replies and pauses those
 runs `tool_held`; the replacement resumes the same runs when the providers' late

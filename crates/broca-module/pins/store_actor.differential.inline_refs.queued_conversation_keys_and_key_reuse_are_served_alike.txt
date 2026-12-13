@@ -10,12 +10,14 @@ Pending {
     submission_id: SubmissionId(
         "sub-r2",
     ),
+    send_awaits: None,
 }
 == k2: queued
 Pending {
     submission_id: SubmissionId(
         "sub-r2",
     ),
+    send_awaits: None,
 }
 == k2: changed
 SendIdReuse {

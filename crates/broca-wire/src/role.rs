@@ -887,6 +887,9 @@ pub struct SendReplyWire {
     pub baseline: Option<BaselineWire>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delivered: Option<cortexkit_role_llm_runner::send::Delivered>,
+    /// What holds this send before its run can start. Only included on a pending reply.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub send_awaits: Option<cortexkit_role_llm_runner::awaits::RunAwaits>,
 }
 
 /// The bytes `session.head`, `session.baseline` and the admitting `session.send` reply answered
@@ -1176,6 +1179,7 @@ mod pinned_reply_bytes {
             },
             baseline: Some(BaselineWire::plan_less(vec!["read".into()])),
             delivered: None,
+            send_awaits: None,
         };
         let file = golden("send_reply.admission.json");
         assert_eq!(
@@ -1239,6 +1243,7 @@ mod pinned_reply_bytes {
                 result,
                 baseline: None,
                 delivered: None,
+                send_awaits: None,
             };
             assert_reply_bytes(&reply, file, sha256);
         }
@@ -1255,6 +1260,7 @@ mod pinned_reply_bytes {
             },
             baseline: None,
             delivered: Some(Delivered::new(delivered_as::STEP).with_ref("run-1")),
+            send_awaits: None,
         };
         assert_reply_bytes(
             &step,
@@ -1268,6 +1274,7 @@ mod pinned_reply_bytes {
             },
             baseline: None,
             delivered: Some(Delivered::new(delivered_as::TURN).with_ref("run-2")),
+            send_awaits: None,
         };
         assert_reply_bytes(
             &turn,
@@ -1332,6 +1339,7 @@ mod pinned_reply_bytes {
                 result,
                 baseline: None,
                 delivered: delivered.clone(),
+                send_awaits: None,
             };
             let encoded = serde_json::to_value(&reply).unwrap();
             assert_eq!(&encoded, vector, "{name}");

@@ -10,12 +10,14 @@ Pending {
     submission_id: SubmissionId(
         "sub-r2",
     ),
+    send_awaits: None,
 }
 == step 2: reply
 Pending {
     submission_id: SubmissionId(
         "sub-r3",
     ),
+    send_awaits: None,
 }
 == step 3: retraction reply
 Retracted

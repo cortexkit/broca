@@ -10,6 +10,7 @@ Pending {
     submission_id: SubmissionId(
         "sub-r2",
     ),
+    send_awaits: None,
 }
 == step 5: reply
 Active {
@@ -23,6 +24,7 @@ Pending {
     submission_id: SubmissionId(
         "sub-r4",
     ),
+    send_awaits: None,
 }
 == control stream
 sha256:6eb4921a5c126fb30d290e01aed981480ad631744c16dd9562b4ff5b1669aaf1 (6090 bytes)

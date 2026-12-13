@@ -1323,6 +1323,7 @@ impl LineageRegistry {
                 run_index,
                 stopping: tokio_util::sync::CancellationToken::new(),
                 accepting_drain: tokio_util::sync::CancellationToken::new(),
+                accepting_drain_deadline_ms: std::sync::OnceLock::new(),
                 seal: tokio_util::sync::CancellationToken::new(),
                 seal_state: Mutex::new(SealState::default()),
                 shutdown_report: Mutex::new(None),
@@ -2747,7 +2748,8 @@ impl LineageRegistry {
 
     /// Stop starting work without closing admission. A dispatched call may finish normally
     /// or hand back as held. Only the replacement process starts work again.
-    pub fn begin_accepting_drain(&self) {
+    pub fn begin_accepting_drain(&self, deadline_ms: u64) {
+        let _ = self.inner.accepting_drain_deadline_ms.set(deadline_ms);
         self.inner.accepting_drain.cancel();
     }
 
@@ -3197,6 +3199,14 @@ impl RegistryHandle {
         self.inner.accepting_drain.is_cancelled()
     }
 
+    pub(crate) fn accepting_drain_deadline_ms(&self) -> Option<u64> {
+        if self.is_accepting_drain() {
+            self.inner.accepting_drain_deadline_ms.get().copied()
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn accepting_drain_signal(&self) -> tokio_util::sync::CancellationToken {
         self.inner.accepting_drain.child_token()
     }
@@ -3585,6 +3595,7 @@ struct Inner {
     run_index: Option<Arc<dyn broca_core::RunEventBodies>>,
     stopping: tokio_util::sync::CancellationToken,
     accepting_drain: tokio_util::sync::CancellationToken,
+    accepting_drain_deadline_ms: std::sync::OnceLock<u64>,
     seal: tokio_util::sync::CancellationToken,
     seal_state: Mutex<SealState>,
     shutdown_report: Mutex<Option<ShutdownReport>>,

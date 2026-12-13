@@ -3515,6 +3515,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 // remains answered `pending`, now ended with the refusal.
                 let _ = reply.send(SendOutcome::Pending {
                     submission_id: submission.clone(),
+                    send_awaits: None,
                 });
             }
         } else if let Some(reply) = active.admitting {
@@ -3761,7 +3762,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     ) {
         Box::pin(self.drain_once(&mut waiting, mailbox, phases)).await;
         if let Some((submission_id, reply)) = waiting {
-            let _ = reply.send(SendOutcome::Pending { submission_id });
+            let _ = reply.send(SendOutcome::Pending {
+                submission_id,
+                send_awaits: None,
+            });
         }
     }
 
@@ -4453,7 +4457,10 @@ fn retry_of_queued(
             .clone_from(&queued.service_tier_level);
     }
     match broca_core::submission_difference(&queued, &request) {
-        None => SendOutcome::Pending { submission_id },
+        None => SendOutcome::Pending {
+            submission_id,
+            send_awaits: queue::send_awaits(existing).map(Box::new),
+        },
         Some(differing) => reuse(differing),
     }
 }

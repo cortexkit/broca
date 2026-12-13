@@ -10,6 +10,7 @@ Pending {
     submission_id: SubmissionId(
         "sub-r-k1",
     ),
+    send_awaits: None,
 }
 == the retractions of sub-r-k1 differ
 Retracted

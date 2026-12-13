@@ -865,6 +865,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 })
                 .map(|queued| queued.submission_id),
         };
+        let send_awaits = if !expired && order.starts_runs() {
+            self.restart_send_wait(false, superseded.as_deref())
+        } else {
+            None
+        };
         let receipt = queue::Receipt {
             session_class: session_class.filter(|_| self.frozen_session_class().is_none()),
             conversation_key,
@@ -878,6 +883,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             retention: run_prepared.retention,
             scope: scope.filter(|scope| frozen_scope.as_ref() != Some(scope)),
             manifest: manifest_kept,
+            send_awaits: send_awaits.clone(),
             ..queue::Receipt::default()
         };
         let at = queue::Queued {
@@ -1001,10 +1007,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
         // On an idle session `idle_start` is the first possible mode of any list naming it:
         // nothing else is possible without a running run.
-        if order.starts_runs() && self.run.is_none() {
+        if send_awaits.is_none() && order.starts_runs() && self.run.is_none() {
             return Ok(Some(submission_id));
         }
-        Err(SendOutcome::Pending { submission_id })
+        Err(SendOutcome::Pending {
+            submission_id,
+            send_awaits: send_awaits.map(Box::new),
+        })
     }
 }
 

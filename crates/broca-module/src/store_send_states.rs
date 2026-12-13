@@ -7,7 +7,7 @@
 //! made that record durable, so no notice names a change a crash could take back.
 //!
 //! Which records change a send, and the state each moves it to:
-//! - `QueuedSend`: queued, `pending`;
+//! - `QueuedSend`: queued, `pending`; a status re-read can see a restart wait in the receipt;
 //! - `RunStart` naming the send, or a `Delivery` of it into a running run: `active`;
 //! - `SendEnded`: `superseded` or `expired` (`not_delivered` for a reason this build can't read);
 //! - `Retraction`: `retracted`, or `finished` when admitting the send failed;
@@ -431,8 +431,17 @@ mod tests {
     /// pause and end too. Each notice names the record's seq and the module that sent it.
     #[test]
     fn a_keyed_send_moves_from_pending_through_its_run() {
+        let Record::QueuedSend(mut deferred) = queued("sub-1", Some("send-1"), module("occipital"))
+        else {
+            unreachable!("queued builds a queue record");
+        };
+        let mut receipt = deferred.receipt.as_ref().unwrap().parse();
+        receipt["send_awaits"] = json!({
+            "party": "runner", "reason": "runner_restart", "since_ms": 100, "deadline_ms": 90_100
+        });
+        deferred.receipt = Some(receipt.into());
         let notices = project(vec![
-            queued("sub-1", Some("send-1"), module("occipital")),
+            Record::QueuedSend(deferred),
             run_start("run-1", Some("sub-1"), None),
             queued("sub-2", Some("steer-1"), module("aft")),
             delivered("sub-2", "run-1"),

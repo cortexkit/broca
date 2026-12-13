@@ -10,12 +10,14 @@ Pending {
     submission_id: SubmissionId(
         "sub-q1",
     ),
+    send_awaits: None,
 }
 == the reply to q2
 Pending {
     submission_id: SubmissionId(
         "sub-q2",
     ),
+    send_awaits: None,
 }
 == the reply to r2
 Active {

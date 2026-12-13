@@ -103,7 +103,7 @@ impl Drain {
                 let deadline = started
                     .checked_add(Duration::from_millis(remaining))
                     .unwrap_or(started);
-                registry.begin_accepting_drain();
+                registry.begin_accepting_drain(deadline_ms);
                 let runs_in_flight = registry.slot_counts().runs_in_flight;
                 tracing::info!(target: "lifecycle", ?reason, deadline_ms, runs_in_flight,
                         "accepting drain started; deferring new runs until restart");

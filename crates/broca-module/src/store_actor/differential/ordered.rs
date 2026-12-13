@@ -1032,6 +1032,7 @@ async fn a_queued_ordered_sends_retry_is_answered_alike(cipher: Cipher) {
     }
     let pending = SendOutcome::Pending {
         submission_id: broca_protocol::SubmissionId("sub-r-k1".into()),
+        send_awaits: None,
     };
     let reuse = SendOutcome::SendIdReuse {
         differing: "delivery",

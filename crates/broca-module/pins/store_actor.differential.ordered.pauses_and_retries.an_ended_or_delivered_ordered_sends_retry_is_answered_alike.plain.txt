@@ -10,18 +10,21 @@ Pending {
     submission_id: SubmissionId(
         "sub-r-k1",
     ),
+    send_awaits: None,
 }
 == the reply to r-k2
 Pending {
     submission_id: SubmissionId(
         "sub-r-k2",
     ),
+    send_awaits: None,
 }
 == the reply to r-k3
 Pending {
     submission_id: SubmissionId(
         "sub-r-k3",
     ),
+    send_awaits: None,
 }
 == the reply to r-k1
 SendEnded {

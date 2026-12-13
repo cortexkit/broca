@@ -10,6 +10,7 @@ Pending {
     submission_id: SubmissionId(
         "sub-i1",
     ),
+    send_awaits: None,
 }
 == control stream
 sha256:5b5e16c270f60240a5f3a78f6c12ff654e754a8f52ac9676124a2c44f7bafb04 (4685 bytes)

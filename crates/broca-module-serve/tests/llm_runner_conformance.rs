@@ -3479,6 +3479,10 @@ impl LlmRunnerSubject for BrocaSubject {
         block_order::observe(self, handle, request).await
     }
 
+    fn resets_stored_messages(&self) -> bool {
+        false
+    }
+
     async fn step_event_observation(
         &self,
         handle: &Live,

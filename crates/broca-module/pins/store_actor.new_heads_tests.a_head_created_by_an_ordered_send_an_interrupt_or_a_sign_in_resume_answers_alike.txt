@@ -10,6 +10,7 @@ Pending {
     submission_id: SubmissionId(
         "sub-r1",
     ),
+    send_awaits: None,
 }
 == an interrupt
 Active {

@@ -203,6 +203,7 @@ mod tests {
             },
             baseline: None,
             delivered: None,
+            send_awaits: None,
         };
         let request = |send_id| StoreReadRequest::SendStatus {
             own_run: broca_protocol::RunId("first".into()),

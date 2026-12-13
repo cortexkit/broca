@@ -2694,22 +2694,38 @@ impl Reader<'_> {
             }
         }
         let submission_id = broca_protocol::SubmissionId(format!("sub-{}", own_run.0));
+        let mut queued = None;
         for (_, record) in lookup.submission(own_run).await? {
-            if let Record::Retraction(retraction) = record {
-                if let Some(failure) = retraction.failure.as_ref() {
-                    let failure: broca_records::record::QueuedAdmissionFailure =
-                        decode(failure, "a queued send's admission failure")?;
-                    if retraction.submission_id == submission_id.0 && &failure.run_id == own_run {
-                        return Ok(Some(self.run_outcome(session, own_run, None, false).await?));
+            match record {
+                Record::QueuedSend(send) if send.submission_id == submission_id.0 => {
+                    queued = Some(send);
+                }
+                Record::Retraction(retraction) => {
+                    if let Some(failure) = retraction.failure.as_ref() {
+                        let failure: broca_records::record::QueuedAdmissionFailure =
+                            decode(failure, "a queued send's admission failure")?;
+                        if retraction.submission_id == submission_id.0 && &failure.run_id == own_run
+                        {
+                            return Ok(Some(
+                                self.run_outcome(session, own_run, None, false).await?,
+                            ));
+                        }
                     }
                 }
+                _ => {}
             }
         }
         let Some(fate) = queued_send_fate(session, &own_run.0).await? else {
             return Ok(None);
         };
         Ok(Some(match fate {
-            QueuedSendFate::Pending => SendOutcome::Pending { submission_id },
+            QueuedSendFate::Pending => SendOutcome::Pending {
+                submission_id,
+                send_awaits: queued
+                    .as_ref()
+                    .and_then(broca_session_loop::queue::send_awaits)
+                    .map(Box::new),
+            },
             QueuedSendFate::Ended(reason) => SendOutcome::SendEnded {
                 submission_id,
                 reason,

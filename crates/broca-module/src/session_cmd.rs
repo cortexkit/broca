@@ -340,10 +340,12 @@ pub enum SendOutcome {
         /// send.
         delivered: Option<Delivered>,
     },
-    /// A run is active; this prompt was durably queued. Carries the assigned
+    /// This prompt was durably queued. Carries the assigned
     /// `submission_id` so the caller can later retract it.
     Pending {
         submission_id: broca_protocol::SubmissionId,
+        /// A restart wait when this send would otherwise start its run.
+        send_awaits: Option<Box<cortexkit_role_llm_runner::awaits::RunAwaits>>,
     },
     /// The actor is closing — re-route through the registry (re-open).
     Reopen,

@@ -111,6 +111,7 @@ Pending {
     submission_id: SubmissionId(
         "sub-r6",
     ),
+    send_awaits: None,
 }
 == step 12: reply
 ScopeRefused(

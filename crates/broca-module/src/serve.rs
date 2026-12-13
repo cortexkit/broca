@@ -430,9 +430,13 @@ pub enum SendResponse {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         delivered: Option<cortexkit_role_llm_runner::send::Delivered>,
     },
-    /// A run is active; this prompt was durably queued. The `submission_id` lets the
-    /// caller later retract it.
-    Pending { submission_id: String },
+    /// This prompt was durably queued. The `submission_id` lets the caller later retract it.
+    Pending {
+        submission_id: String,
+        /// Present when the restart, rather than a run already ahead of this send, holds it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        send_awaits: Option<cortexkit_role_llm_runner::awaits::RunAwaits>,
+    },
 }
 
 /// Why a new message was refused before anything was written: the session's last run is paused.
@@ -715,7 +719,7 @@ pub(crate) fn send_status_reply(
     own_run: &broca_protocol::RunId,
     baseline: impl FnOnce() -> Option<broca_wire::BaselineWire>,
 ) -> Result<broca_wire::SendReplyWire, ServeError> {
-    let (result, delivered) = match outcome {
+    let (result, delivered, send_awaits) = match outcome {
         crate::actor::SendOutcome::Finished {
             run_id,
             reason,
@@ -726,10 +730,12 @@ pub(crate) fn send_status_reply(
                 reason: reason.into(),
             },
             delivered,
+            None,
         ),
         crate::actor::SendOutcome::Active { run_id, delivered } => (
             broca_wire::SendResult::Active { run_id: run_id.0 },
             delivered,
+            None,
         ),
         crate::actor::SendOutcome::Paused {
             run_id,
@@ -741,12 +747,17 @@ pub(crate) fn send_status_reply(
                 pause_reason: reason.into(),
             },
             delivered,
+            None,
         ),
-        crate::actor::SendOutcome::Pending { submission_id } => (
+        crate::actor::SendOutcome::Pending {
+            submission_id,
+            send_awaits,
+        } => (
             broca_wire::SendResult::Pending {
                 submission_id: submission_id.0,
             },
             None,
+            send_awaits.map(|wait| *wait),
         ),
         crate::actor::SendOutcome::Retracted { submission_id } => {
             return Err(ServeError::SendRetracted {
@@ -778,6 +789,7 @@ pub(crate) fn send_status_reply(
         result,
         baseline,
         delivered,
+        send_awaits,
     })
 }
 
@@ -3257,8 +3269,12 @@ impl ServeHandler for crate::LineageRegistry {
                 run_id: run_id.0,
                 delivered,
             }),
-            SendOutcome::Pending { submission_id } => Ok(SendResponse::Pending {
+            SendOutcome::Pending {
+                submission_id,
+                send_awaits,
+            } => Ok(SendResponse::Pending {
                 submission_id: submission_id.0,
+                send_awaits: send_awaits.map(|wait| *wait),
             }),
             // Reopen is consumed by the registry's retry loop; Error surfaces as Open.
             SendOutcome::Reopen => unreachable!("registry retry consumes Reopen"),

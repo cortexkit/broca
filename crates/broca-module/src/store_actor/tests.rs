@@ -1763,6 +1763,7 @@ async fn assert_queued_routing_decisions(modes: Option<&[&str]>) {
         outcome,
         SendOutcome::Pending {
             submission_id: broca_protocol::SubmissionId("sub-r2".into()),
+            send_awaits: None,
         }
     );
     gate.notify_one();
@@ -1816,7 +1817,8 @@ async fn a_queued_send_runs_when_the_run_before_it_ends() {
     assert_eq!(
         send(&commands, "r2", "second").await,
         SendOutcome::Pending {
-            submission_id: broca_protocol::SubmissionId("sub-r2".into())
+            submission_id: broca_protocol::SubmissionId("sub-r2".into()),
+            send_awaits: None,
         }
     );
     gate.notify_one();

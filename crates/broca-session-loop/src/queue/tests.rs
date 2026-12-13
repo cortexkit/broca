@@ -69,6 +69,60 @@ fn a_queued_send_rebuilds_its_request() {
     );
 }
 
+#[test]
+fn a_restart_wait_in_the_receipt_does_not_change_rollback_decoding() {
+    use broca_session_store::record::Record;
+
+    let mut parts = MemoryParts::default();
+    let mut queued = |receipt: &Receipt| {
+        queued_send(
+            "sub-r1",
+            Some("k1"),
+            &request(),
+            receipt,
+            Queued::default(),
+            None,
+            &mut parts,
+        )
+        .unwrap()
+    };
+    let old = queued(&receipt());
+    let extended = queued(&Receipt {
+        send_awaits: Some(
+            cortexkit_role_llm_runner::awaits::RunAwaits::runner_restart(100, 90_100),
+        ),
+        ..receipt()
+    });
+
+    let record = Record::QueuedSend(extended);
+    let Record::QueuedSend(decoded) = Record::decode(record.kind(), &record.encode_body()).unwrap()
+    else {
+        panic!("the queue record changed kind");
+    };
+    assert_eq!(
+        receipt_field(&decoded, "send_awaits"),
+        Some(serde_json::json!({
+            "party": "runner", "reason": "runner_restart", "since_ms": 100, "deadline_ms": 90_100
+        }))
+    );
+    // The rollback reader rebuilds the request and reads only the receipt keys it knows.
+    assert_eq!(
+        serde_json::to_value(request_of(&decoded, &parts).unwrap()).unwrap(),
+        serde_json::to_value(request_of(&old, &parts).unwrap()).unwrap()
+    );
+    for key in old
+        .receipt
+        .as_ref()
+        .unwrap()
+        .parse()
+        .as_object()
+        .unwrap()
+        .keys()
+    {
+        assert_eq!(receipt_field(&decoded, key), receipt_field(&old, key));
+    }
+}
+
 /// A queued send keeps its receipt and its display marks, and sets the must-understand
 /// `named_speaker` exactly when its marks name the speaker.
 #[test]

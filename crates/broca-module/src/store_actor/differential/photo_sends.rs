@@ -241,7 +241,7 @@ async fn a_retracted_photo_send_answers_alike_and_its_bytes_stay_readable(cipher
     let image = bytes_of(PNG);
     let new = photo_send(&store, "r2", &image, broca_protocol::Delivery::Queue).await;
     broca_test_support::pin!("a queued photo send", new);
-    let SendOutcome::Pending { submission_id } = new else {
+    let SendOutcome::Pending { submission_id, .. } = new else {
         panic!("queued: {new:?}");
     };
     let new = store

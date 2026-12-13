@@ -462,7 +462,7 @@ async fn accepting_drain_records_held_before_the_daemon_closes_the_connection() 
     // The provider answers only if asked to yield while the daemon still admits requests.
     // With the clock paused, expiry wins only after the runner has no runnable work left.
     tokio::time::pause();
-    registry.begin_accepting_drain();
+    registry.begin_accepting_drain(broca_core::clock::epoch_millis().unwrap() + 60_000);
     let yield_request = tokio::time::timeout(Duration::from_secs(1), provider.next_request()).await;
     tokio::time::resume();
     if let Ok(yielding) = yield_request {

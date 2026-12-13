@@ -10,12 +10,14 @@ Pending {
     submission_id: SubmissionId(
         "sub-r-k1",
     ),
+    send_awaits: None,
 }
 == the reply to r-k1
 Pending {
     submission_id: SubmissionId(
         "sub-r-k1",
     ),
+    send_awaits: None,
 }
 == the reply to r-k1
 SendIdReuse {

@@ -410,6 +410,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             {
                 Ok(()) => SendOutcome::Pending {
                     submission_id: drained.submission.clone(),
+                    send_awaits: None,
                 },
                 Err(error) => {
                     tracing::error!(

@@ -741,7 +741,7 @@ where
             let refusal_delivery_mode = send_req.delivery.as_str();
             match handler.send(send_req).await {
                 Ok(resp) => {
-                    let (result, delivered) = match resp {
+                    let (result, delivered, send_awaits) = match resp {
                         broca_module::SendResponse::Finished {
                             run_id,
                             reason,
@@ -752,6 +752,7 @@ where
                                 reason: reason.into(),
                             },
                             delivered,
+                            None,
                         ),
                         broca_module::SendResponse::Paused {
                             run_id,
@@ -763,13 +764,15 @@ where
                                 pause_reason: pause_reason.into(),
                             },
                             delivered,
+                            None,
                         ),
                         broca_module::SendResponse::Active { run_id, delivered } => {
-                            (SendResult::Active { run_id }, delivered)
+                            (SendResult::Active { run_id }, delivered, None)
                         }
-                        broca_module::SendResponse::Pending { submission_id } => {
-                            (SendResult::Pending { submission_id }, None)
-                        }
+                        broca_module::SendResponse::Pending {
+                            submission_id,
+                            send_awaits,
+                        } => (SendResult::Pending { submission_id }, None, send_awaits),
                     };
                     // The reply to the send that admitted the session (its first episode), and to
                     // every retry of that send, carries the session's baseline (see
@@ -793,6 +796,7 @@ where
                         result,
                         baseline,
                         delivered,
+                        send_awaits,
                     };
                     send_json_response(writer, ver, channel, epoch, corr, &reply).await
                 }
