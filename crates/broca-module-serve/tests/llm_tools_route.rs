@@ -666,7 +666,9 @@ async fn restart_route_waits_for_broca_registration() {
             .await
             .unwrap()
             .iter()
-            .any(|entry| entry.module_id == "broca"),
+            // While broca restarts the catalog keeps listing it as `restarting`; only a
+            // `running` entry would mean the held replacement registered.
+            .any(|entry| entry.module_id == "broca" && entry.is_running()),
         "the held replacement must not have registered"
     );
     #[cfg(unix)]
