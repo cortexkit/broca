@@ -105,6 +105,17 @@ impl BillingInput {
                 self.assistant = Some(message.clone());
                 None
             }
+            Record::StepEnd(end) if end.stopped == Some(true) => None,
+            Record::Attempt(attempt) if attempt.run_id == run_id => {
+                attempt
+                    .stopped_usage
+                    .map(|usage| BillingEvent::StoppedAttempt {
+                        step_id: StepId(attempt.step_id),
+                        ts_ms: attempt.ts_ms,
+                        usage,
+                        routed_model: attempt.telemetry.as_ref().and_then(routed_model),
+                    })
+            }
             Record::StepEnd(end) => {
                 let message = self
                     .assistant
@@ -291,13 +302,14 @@ pub fn attempt_at(seq: u64, record: &Record, run_id: &str) -> Option<AttemptEvid
                 .as_ref()
                 .and_then(reported_input_transformations),
             routed_model: attempt.telemetry.as_ref().and_then(routed_model),
+            estimated: attempt.estimated.clone(),
         }),
         _ => None,
     }
 }
 
 /// The fallback target an attempt record's telemetry names, when the request went to one.
-fn routed_model(
+pub fn routed_model(
     telemetry: &broca_protocol::json::Json,
 ) -> Option<broca_protocol::request::ModelHandle> {
     serde_json::from_value(telemetry.parse().get("routed_model")?.clone()).ok()

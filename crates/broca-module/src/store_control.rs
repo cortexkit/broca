@@ -505,7 +505,7 @@ impl StoreControl {
                     content: assistant.message.content.clone(),
                 }));
             }
-            Record::StepEnd(end) => self.step_end(end, units),
+            Record::StepEnd(end) if end.stopped != Some(true) => self.step_end(end, units),
             Record::BatchStart(batch) => {
                 self.indeterminate.reset_batch();
                 self.results_mid = batch

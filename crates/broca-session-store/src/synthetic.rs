@@ -278,7 +278,7 @@ impl Writer {
     }
 
     fn attempt(&mut self, run_id: &str, step_id: u64) -> Record {
-        Record::Attempt(Attempt {
+        Record::Attempt(Box::new(Attempt {
             run_id: run_id.to_owned(),
             step_id,
             attempt: 1,
@@ -303,7 +303,10 @@ impl Writer {
             system_digest: None,
             signed_floor: None,
             removed_reasoning: Vec::new(),
-        })
+            stopped_usage: None,
+            estimated: Vec::new(),
+            stopped_after_start: None,
+        }))
     }
 
     fn step_end(run_id: &str, step_id: u64, calls: u32, finish: FinishReason) -> Record {
@@ -322,6 +325,8 @@ impl Writer {
             total_usage: None,
             stop_met: None,
             limiting_stop_met: None,
+            estimated: Vec::new(),
+            stopped: None,
             by_model: Vec::new(),
         })
     }

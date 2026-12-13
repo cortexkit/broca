@@ -200,7 +200,7 @@ impl<B: SessionBackend + Send + Sync + 'static> HistoryPreview<'_, B> {
         }))
         .then_some(seq);
         Ok(Some(LastSend {
-            attempt,
+            attempt: *attempt,
             model,
             replay_seq,
             attempt_seq: seq,

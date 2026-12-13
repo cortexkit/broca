@@ -117,8 +117,13 @@ impl RunUsageSteps {
                 by_model,
             );
             for (provider, model, variant, step) in by_model {
-                let run_split =
-                    extend_cache_write_split(usage.steps, usage.cache_write_split(), step);
+                let run_split = extend_cache_write_split(
+                    usage
+                        .steps
+                        .saturating_add(u64::from(usage.stopped_steps.unwrap_or(0))),
+                    usage.cache_write_split(),
+                    step,
+                );
                 let model_index = usage.by_model.iter().position(|entry| {
                     entry.provider == *provider
                         && entry.model == *model
@@ -127,7 +132,13 @@ impl RunUsageSteps {
                 let model_split = match model_index {
                     Some(index) => {
                         let entry = &usage.by_model[index];
-                        extend_cache_write_split(entry.steps, entry.cache_write_split(), step)
+                        extend_cache_write_split(
+                            entry
+                                .steps
+                                .saturating_add(u64::from(entry.stopped_steps.unwrap_or(0))),
+                            entry.cache_write_split(),
+                            step,
+                        )
                     }
                     None => extend_cache_write_split(0, None, step),
                 };
@@ -142,7 +153,94 @@ impl RunUsageSteps {
                 let model_split = summing_cache_write_split(model_split, entry.cache_write_tokens);
                 entry.cache_write_5m_tokens = model_split.map(|split| split.0);
                 entry.cache_write_1h_tokens = model_split.map(|split| split.1);
+                omit_missing_lifetimes(&mut entry.estimated, model_split);
+                omit_missing_lifetimes(&mut usage.estimated, run_split);
             }
+        }
+    }
+}
+
+/// Stopped attempts add to token totals but are neither completed nor unreported completed steps.
+pub fn record_stopped(
+    usage: &mut broca_protocol::usage::RunUsage,
+    (provider, model, variant, counters): ModelShare<'_>,
+    estimated: &[String],
+) {
+    let index = usage.by_model.iter().position(|entry| {
+        entry.provider == provider && entry.model == model && entry.variant.as_deref() == variant
+    });
+    let n_stopped = usage.stopped_steps.unwrap_or(0);
+    let run_split = extend_cache_write_split(
+        usage.steps.saturating_add(u64::from(n_stopped)),
+        usage.cache_write_split(),
+        &counters,
+    );
+    let (model_steps, model_unreported, model_stopped, model_split) = index.map_or_else(
+        || (0, 0, 0, extend_cache_write_split(0, None, &counters)),
+        |index| {
+            let entry = &usage.by_model[index];
+            let stopped = entry.stopped_steps.unwrap_or(0);
+            (
+                entry.steps,
+                entry.unreported_steps,
+                stopped,
+                extend_cache_write_split(
+                    entry.steps.saturating_add(u64::from(stopped)),
+                    entry.cache_write_split(),
+                    &counters,
+                ),
+            )
+        },
+    );
+    let (steps, unreported) = (usage.steps, usage.unreported_steps);
+    usage.record_step(provider, model, variant, reported_step_usage(&counters));
+    usage.steps = steps;
+    usage.unreported_steps = unreported;
+    usage.stopped_steps = Some(n_stopped.saturating_add(1));
+    let run_split = summing_cache_write_split(run_split, usage.cache_write_tokens);
+    usage.cache_write_5m_tokens = run_split.map(|split| split.0);
+    usage.cache_write_1h_tokens = run_split.map(|split| split.1);
+    merge_estimates(&mut usage.estimated, estimated, run_split);
+
+    let index = index.unwrap_or(usage.by_model.len() - 1);
+    let entry = &mut usage.by_model[index];
+    entry.steps = model_steps;
+    entry.unreported_steps = model_unreported;
+    entry.stopped_steps = Some(model_stopped.saturating_add(1));
+    let model_split = summing_cache_write_split(model_split, entry.cache_write_tokens);
+    entry.cache_write_5m_tokens = model_split.map(|split| split.0);
+    entry.cache_write_1h_tokens = model_split.map(|split| split.1);
+    merge_estimates(&mut entry.estimated, estimated, model_split);
+}
+
+fn merge_estimates(
+    markers: &mut Option<Vec<String>>,
+    estimated: &[String],
+    split: Option<(u64, u64)>,
+) {
+    if !estimated.is_empty() {
+        let markers = markers.get_or_insert_with(Vec::new);
+        for field in estimated {
+            if !markers.contains(field) {
+                markers.push(field.clone());
+            }
+        }
+    }
+    omit_missing_lifetimes(markers, split);
+}
+
+fn omit_missing_lifetimes(markers: &mut Option<Vec<String>>, split: Option<(u64, u64)>) {
+    if let Some(fields) = markers {
+        if split.is_none() {
+            fields.retain(|field| {
+                !matches!(
+                    field.as_str(),
+                    "cache_write_5m_tokens" | "cache_write_1h_tokens"
+                )
+            });
+        }
+        if fields.is_empty() {
+            *markers = None;
         }
     }
 }

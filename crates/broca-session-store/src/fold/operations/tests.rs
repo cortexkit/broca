@@ -76,6 +76,8 @@ fn step_end(calls: u32, stop_met: bool) -> Record {
         total_usage: None,
         stop_met: stop_met.then_some(true),
         limiting_stop_met: None,
+        estimated: Vec::new(),
+        stopped: None,
         by_model: Vec::new(),
     })
 }

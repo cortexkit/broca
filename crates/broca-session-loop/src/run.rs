@@ -3206,6 +3206,8 @@ where
                         total_usage: Some(step.served.total(whole)).filter(|total| *total != whole),
                         stop_met: stop.is_some().then_some(true),
                         limiting_stop_met: limiting.then_some(true),
+                        estimated: Vec::new(),
+                        stopped: None,
                         by_model: step.served.shares(admission, route_model.as_ref(), whole),
                     }),
                 ]

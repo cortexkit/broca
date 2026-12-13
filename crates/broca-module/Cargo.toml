@@ -55,6 +55,7 @@ async-trait.workspace = true
 futures = { workspace = true, features = ["executor"] }
 
 [dev-dependencies]
+cortexkit-usage-steps.workspace = true
 # The synthetic session the memory budget tests load.
 broca-session-store = { path = "../broca-session-store", features = ["synthetic"] }
 tokio-tungstenite.workspace = true

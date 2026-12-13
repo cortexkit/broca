@@ -914,6 +914,12 @@ message! {
         /// it when it writes the step: a refusal fallback's or a provider's own hand-off moves
         /// usage off the run's model. The session's usage by model is the sum of these.
         15 rep [must] by_model: ModelStepUsage,
+        /// Counter names whose values came from the runner instead of the provider.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        16 rep [must] estimated: String,
+        /// A terminal stop, not a completed model reply. It places no assistant entry.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        17 opt [must] stopped: bool,
     }
 }
 
@@ -982,6 +988,16 @@ message! {
         /// attempts recorded before this was.
         #[serde(skip_serializing_if = "Vec::is_empty")]
         24 rep removed_reasoning: RemovedReasoning,
+        /// Usage of a stopped request, including counters reported before the stop.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        25 opt [must] stopped_usage: Usage,
+        /// Counter names whose values came from the runner instead of the provider.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        26 rep [must] estimated: String,
+        /// True when a stop followed the first stream event, or when recovery treats the
+        /// request as sent but doesn't know whether a stream event arrived.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        27 opt [must] stopped_after_start: bool,
     }
 }
 
@@ -2431,7 +2447,7 @@ records! {
         65 RunEnd,
         66 StepStart,
         67 StepEnd,
-        68 Attempt,
+        68 Attempt boxed,
         69 BatchStart,
         70 BatchEnd,
         71 ToolIntent,

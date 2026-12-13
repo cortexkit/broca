@@ -35,6 +35,78 @@ fn cache_write_lifetimes_roundtrip_in_step_end_record() {
 }
 
 #[test]
+fn stopped_step_usage_round_trips_and_an_older_decoder_refuses_it() {
+    crate::message! {
+        @fixture
+        #[derive(Debug)]
+        struct PreviousStepEnd {
+            1 req run_id: String,
+            2 req step_id: u64,
+            5 req retries_used: u32,
+            8 req call_count: u32,
+        }
+    }
+    crate::message! {
+        @fixture
+        #[derive(Debug)]
+        struct PreviousAttempt {
+            1 req run_id: String,
+            2 req step_id: u64,
+            3 req attempt: u32,
+            5 req outcome: String,
+            7 req request_body_len: u64,
+            8 req request_body_sha256: Digest,
+            9 req response_body_len: u64,
+            10 req response_body_sha256: Digest,
+            11 req ts_ms: u64,
+        }
+    }
+    let usage = Usage {
+        input_tokens: Some(80),
+        output_tokens: Some(9),
+        ..Usage::default()
+    };
+    let estimated = vec!["output_tokens".to_owned()];
+    for mut record in one_of_each() {
+        let expected = match &mut record {
+            Record::StepEnd(end) => {
+                end.by_model.clear();
+                end.usage = Some(usage);
+                assert!(
+                    PreviousStepEnd::decode(&Record::StepEnd(end.clone()).encode_body()).is_ok()
+                );
+                end.stopped = Some(true);
+                end.estimated.clone_from(&estimated);
+                16
+            }
+            Record::Attempt(attempt) => {
+                assert!(
+                    PreviousAttempt::decode(&Record::Attempt(attempt.clone()).encode_body())
+                        .is_ok()
+                );
+                attempt.outcome = "interrupted".into();
+                attempt.stopped_usage = Some(usage);
+                attempt.estimated.clone_from(&estimated);
+                attempt.stopped_after_start = Some(true);
+                25
+            }
+            _ => continue,
+        };
+        let bytes = record.encode_body();
+        assert_eq!(Record::decode(record.kind(), &bytes).unwrap(), record);
+        let error = if expected == 16 {
+            PreviousStepEnd::decode(&bytes).unwrap_err()
+        } else {
+            PreviousAttempt::decode(&bytes).unwrap_err()
+        };
+        assert_eq!(
+            error.kind,
+            DecodeErrorKind::MustUnderstand { field: expected }
+        );
+    }
+}
+
+#[test]
 fn tool_routes_unsent_terminal_intent_correlation_is_optional_and_skippable() {
     for outcome in [CallOutcome::NotDispatched, CallOutcome::Interrupted] {
         pin_unsent_marker(outcome);
@@ -216,6 +288,8 @@ fn one_of_each() -> Vec<Record> {
             total_usage: None,
             stop_met: None,
             limiting_stop_met: None,
+            estimated: Vec::new(),
+            stopped: None,
             by_model: vec![ModelStepUsage {
                 provider: "anthropic".into(),
                 model: "claude".into(),
@@ -223,7 +297,7 @@ fn one_of_each() -> Vec<Record> {
                 usage,
             }],
         }),
-        Record::Attempt(Attempt {
+        Record::Attempt(Box::new(Attempt {
             run_id: "run-1".into(),
             step_id: 1,
             attempt: 0,
@@ -248,7 +322,10 @@ fn one_of_each() -> Vec<Record> {
             system_digest: None,
             signed_floor: None,
             removed_reasoning: Vec::new(),
-        }),
+            stopped_usage: None,
+            estimated: Vec::new(),
+            stopped_after_start: None,
+        })),
         Record::BatchStart(BatchStart {
             run_id: "run-1".into(),
             batch_id: "b1".into(),

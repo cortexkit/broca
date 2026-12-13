@@ -157,7 +157,7 @@ pub(super) fn attempt_record(
         fields.insert("sent_on_primary".into(), Value::Bool(true));
     }
     let telemetry = (!fields.is_empty()).then(|| Value::Object(std::mem::take(fields)));
-    Ok(Record::Attempt(Attempt {
+    Ok(Record::Attempt(Box::new(Attempt {
         run_id: run_id.into(),
         step_id,
         attempt: attempt.attempt,
@@ -194,7 +194,10 @@ pub(super) fn attempt_record(
         system_digest: Some(request.sent.content.system.clone()),
         signed_floor: request.signed_floor.clone(),
         removed_reasoning: request.removed_reasoning.clone(),
-    }))
+        stopped_usage: None,
+        estimated: Vec::new(),
+        stopped_after_start: None,
+    })))
 }
 
 /// Stage the facts before appending, since the live observer runs during the append.

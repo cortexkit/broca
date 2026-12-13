@@ -1959,7 +1959,7 @@ impl Operations {
                     });
                 }
             }
-            Record::StepEnd(step) => {
+            Record::StepEnd(step) if step.stopped != Some(true) => {
                 self.measure_step(step);
                 let estimate = self.estimate.get_or_insert_with(Estimate::default);
                 estimate.step_model = estimate.run_model.clone();
@@ -2183,7 +2183,10 @@ impl Operations {
             }
             SessionUsage::record_step(&mut self.session_usage, &refused.run_id, &refused.by_model);
         }
-        if let Record::StepEnd(step) = record {
+        if let Some(step) = match record {
+            Record::StepEnd(step) if step.stopped != Some(true) => Some(step),
+            _ => None,
+        } {
             SessionUsage::record_step(&mut self.session_usage, &step.run_id, &step.by_model);
             if let Some(next) = step
                 .fallback
@@ -2281,7 +2284,7 @@ impl Operations {
                 run.paused = None;
                 run.natural_end = None;
             }
-            Record::StepEnd(step) => {
+            Record::StepEnd(step) if step.stopped != Some(true) => {
                 run.output_cap = None;
                 run.refused_step = None;
                 let usage = step.total_usage.or(step.usage).unwrap_or_default();

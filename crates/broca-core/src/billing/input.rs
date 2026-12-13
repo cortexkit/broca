@@ -60,6 +60,13 @@ pub enum BillingEvent {
         served_model: Option<String>,
         usage_iterations: Option<Vec<UsageIteration>>,
     },
+    /// Usage owned by the attempt record itself, not by a later reply's step end.
+    StoppedAttempt {
+        step_id: StepId,
+        ts_ms: u64,
+        usage: Usage,
+        routed_model: Option<broca_protocol::ModelHandle>,
+    },
     /// The run ended. `retries_used` is the run's total.
     RunFinished {
         reason: RunFinishReason,

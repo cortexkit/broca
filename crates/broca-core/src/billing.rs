@@ -383,7 +383,8 @@ impl OpenRun {
                 .and_then(serde_json::Value::as_str)
                 .or_else(|| last.then_some(service_tier).flatten());
             let (step_id, refused) = match record {
-                BillingEvent::StepFinished { step_id, .. } => (step_id.0, false),
+                BillingEvent::StepFinished { step_id, .. }
+                | BillingEvent::StoppedAttempt { step_id, .. } => (step_id.0, false),
                 BillingEvent::StepRefused { step_id, .. } => (step_id.0, true),
                 _ => (0, false),
             };
@@ -761,6 +762,19 @@ fn compute_segments_matching<R: ChargeBasisResolver>(
                     current.terminal_ts_ms = *ts_ms;
                     current.terminal_reason = Some(*reason);
                     output.extend(current.finish(resolver, shares));
+                }
+            }
+            BillingEvent::StoppedAttempt { ts_ms, .. } => {
+                if let Some(current) = open.as_mut() {
+                    current.pause_candidate = None;
+                    closed_retries_used = closed_retries_used.saturating_add(current.record_usage(
+                        resolver,
+                        framed.seq,
+                        &framed.event,
+                        Some(*ts_ms),
+                        0,
+                        None,
+                    ));
                 }
             }
             BillingEvent::RunPaused { ts_ms, .. } => {

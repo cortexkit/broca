@@ -193,6 +193,8 @@ mod tests {
             total_usage: None,
             stop_met: None,
             limiting_stop_met: None,
+            estimated: Vec::new(),
+            stopped: None,
             by_model: vec![],
         })
     }

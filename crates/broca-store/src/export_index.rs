@@ -1049,6 +1049,7 @@ pub(crate) mod tests {
                         served_account_ref: None,
                         input_transformations: None,
                         routed_model: None,
+                        estimated: Vec::new(),
                     })
                 }
                 _ => None,

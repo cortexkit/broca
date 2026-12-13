@@ -24,7 +24,7 @@ fn applied_refresh() -> Record {
 
 fn attempt(sent_at_ms: Option<u64>) -> Record {
     use broca_session_store::codec::Digest;
-    Record::Attempt(Attempt {
+    Record::Attempt(Box::new(Attempt {
         run_id: "run".into(),
         step_id: 2,
         attempt: 0,
@@ -49,7 +49,10 @@ fn attempt(sent_at_ms: Option<u64>) -> Record {
         system_digest: None,
         signed_floor: None,
         removed_reasoning: Vec::new(),
-    })
+        stopped_usage: None,
+        estimated: Vec::new(),
+        stopped_after_start: None,
+    }))
 }
 
 #[test]

@@ -49,7 +49,7 @@ impl Provider for EvidenceProvider {
 }
 
 fn recorded_attempt(account: &str, http_status: u32, sent: u64) -> Record {
-    Record::Attempt(Attempt {
+    Record::Attempt(Box::new(Attempt {
         run_id: "run".into(),
         step_id: 1,
         attempt: 0,
@@ -79,7 +79,10 @@ fn recorded_attempt(account: &str, http_status: u32, sent: u64) -> Record {
         system_digest: None,
         signed_floor: None,
         removed_reasoning: Vec::new(),
-    })
+        stopped_usage: None,
+        estimated: Vec::new(),
+        stopped_after_start: None,
+    }))
 }
 
 #[tokio::test]

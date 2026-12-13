@@ -77,6 +77,10 @@ pub const RECORD_FIELDS_FEATURE_V7: &str = "record-fields/v7";
 /// different requests, or wake a sleeping run as an unknown outcome.
 pub const PERSISTENT_REASONING_FEATURE: &str = "record-fields/v8";
 
+/// Stopped-step usage distinguishes estimated counters from provider reports. An older reader
+/// cannot price those counters as if they were measured.
+pub const STOPPED_STEP_USAGE_FEATURE: &str = "record-fields/v9";
+
 /// Every feature name this build knows, which `ck-broca --known-features` prints for release
 /// placement to check against the floor.
 pub const KNOWN_FEATURES: &[&str] = &[
@@ -88,6 +92,7 @@ pub const KNOWN_FEATURES: &[&str] = &[
     RECORD_FIELDS_FEATURE_V6,
     RECORD_FIELDS_FEATURE_V7,
     PERSISTENT_REASONING_FEATURE,
+    STOPPED_STEP_USAGE_FEATURE,
     SESSION_STORAGE_FEATURE,
     TOOL_ROUTES_FEATURE,
 ];

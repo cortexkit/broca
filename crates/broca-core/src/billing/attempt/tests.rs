@@ -30,6 +30,7 @@ fn attempt(
         served_account_ref: None,
         input_transformations: None,
         routed_model: None,
+        estimated: Vec::new(),
     }
 }
 
@@ -53,6 +54,79 @@ fn segment_and_attempt_sums(
             .or_default() += share.usage;
     }
     (by_segment, by_attempts)
+}
+
+#[test]
+fn stopped_attempt_and_its_resend_each_price_once() {
+    let records = vec![
+        started(10, "run", Some(100)),
+        frame(
+            20,
+            BillingEvent::StoppedAttempt {
+                step_id: StepId(1),
+                ts_ms: 120,
+                usage: Usage {
+                    input_tokens: Some(70),
+                    ..Usage::default()
+                },
+                routed_model: None,
+            },
+        ),
+        step(40, 1, usage(80, 5), 0),
+        terminal(50, Some(140)),
+    ];
+    let mut cut = attempt(20, 1, 1, "sealed_in_flight", false);
+    cut.estimated = vec!["input_tokens".into()];
+    let attempts = [cut, attempt(30, 1, 2, "complete", true)];
+    let facts = compute_attempt_facts(
+        &records,
+        &RunId("run".into()),
+        &attempts,
+        "source",
+        &resolver,
+    );
+    let [cut, resend] = facts.attempts.as_slice() else {
+        panic!("expected two facts: {facts:?}");
+    };
+    let cut_usage = cut.usage_by_model.as_deref().unwrap()[0].usage;
+    let resend_usage = resend.usage_by_model.as_deref().unwrap()[0].usage;
+    assert_eq!(
+        (cut_usage.input_tokens, resend_usage.input_tokens),
+        (Some(70), Some(80))
+    );
+    assert_eq!(cut_usage.output_tokens, None);
+    assert_eq!(cut.estimated.as_deref().unwrap(), ["input_tokens"]);
+    assert!(resend.estimated.is_none());
+    let (segments, priced) = segment_and_attempt_sums(&facts.segments, &facts.attempts);
+    assert_eq!(segments, priced);
+    assert!(facts
+        .segments
+        .iter()
+        .all(|segment| segment.usage_in_attempts));
+    assert_eq!(
+        priced
+            .values()
+            .map(|usage| usage.input_tokens.unwrap())
+            .sum::<u64>(),
+        150
+    );
+    let wire = serde_json::to_value(cut).unwrap();
+    assert_eq!(wire["estimated"], json!(["input_tokens"]));
+    assert_eq!(serde_json::from_value::<AttemptFact>(wire).unwrap(), *cut);
+    let mut without_marker = attempts.clone();
+    without_marker[0].estimated.clear();
+    let old = compute_attempt_facts(
+        &records,
+        &RunId("run".into()),
+        &without_marker,
+        "source",
+        &resolver,
+    );
+    assert_eq!(old.attempts[0].fact_id, cut.fact_id);
+    assert!(serde_json::to_value(&old.attempts[0])
+        .unwrap()
+        .get("estimated")
+        .is_none());
 }
 
 /// A step tried twice, a step its model refused and its fallback answered, and a last try that

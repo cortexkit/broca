@@ -573,8 +573,9 @@ struct End {
 struct Walk<'a> {
     run_id: &'a str,
     parts: &'a dyn Parts,
-    /// The usage of the run's completed steps, over every start bearing its id.
+    /// Usage over every start bearing the run's id, including stopped attempts.
     usage: broca_protocol::usage::RunUsage,
+    usage_model: Option<(broca_protocol::ModelHandle, Option<String>)>,
     steps: broca_core::step_usage::RunUsageSteps,
     /// Whether the records walked now belong to one of this run's starts.
     usage_active: bool,
@@ -618,6 +619,7 @@ impl<'a> Walk<'a> {
             run_id,
             parts,
             usage: Default::default(),
+            usage_model: None,
             steps: Default::default(),
             usage_active: false,
             active_run: None,
@@ -678,7 +680,7 @@ impl<'a> Walk<'a> {
                 self.structured_output_result =
                     Some(decode(&result.result, "a structured-output result")?);
             }
-            Record::StepEnd(end) => {
+            Record::StepEnd(end) if end.stopped != Some(true) => {
                 self.active_zero_step_seed = false;
                 self.has_completed_step = true;
                 self.total_usage
@@ -734,6 +736,29 @@ impl<'a> Walk<'a> {
                 }
             }
             Record::Attempt(attempt) if self.usage_active => {
+                if attempt.stopped_after_start == Some(true) {
+                    if let Some((model, variant)) = &self.usage_model {
+                        let routed = attempt
+                            .telemetry
+                            .as_ref()
+                            .and_then(broca_session_loop::billing::routed_model);
+                        let (model, variant) = routed
+                            .as_ref()
+                            .map_or((model, variant.as_deref()), |model| (model, None));
+                        let counters = attempt.stopped_usage.unwrap_or_default();
+                        broca_core::step_usage::record_stopped(
+                            &mut self.usage,
+                            (
+                                &model.provider_module_id,
+                                &model.model_id,
+                                variant,
+                                counters,
+                            ),
+                            &attempt.estimated,
+                        );
+                        self.total_usage.accumulate(&counters);
+                    }
+                }
                 let billing = attempt
                     .billing
                     .as_ref()
@@ -888,6 +913,16 @@ impl<'a> Walk<'a> {
         let mine = start.run_id == self.run_id;
         self.usage_active = mine;
         if mine {
+            self.usage_model = Some((
+                start.model.clone(),
+                start
+                    .run_choices
+                    .as_ref()
+                    .and_then(|choices| choices.get("config")?.get("variant"))
+                    .and_then(Value::as_str)
+                    .filter(|variant| !variant.is_empty())
+                    .map(str::to_owned),
+            ));
             self.admission_error_detail = None;
             let config = broca_session_loop::run::run_frozen_facts(start, self.parts)
                 .map_err(|error| damaged(format!("the run's start: {error:?}")))?;
@@ -1025,7 +1060,8 @@ impl<'a> Walk<'a> {
         state.final_step_finish_reason = self.last_step_finish_reason;
         state.indeterminate_tool_calls =
             (end.reason == RunFinishReason::Interrupted).then(|| self.indeterminate.snapshot());
-        state.usage = self.has_completed_step.then_some(end.usage);
+        state.usage =
+            (self.has_completed_step || self.usage.stopped_steps.is_some()).then_some(end.usage);
         state.retries_used = end.retries_used;
         state.error = end.error;
         if end.reason == RunFinishReason::Interrupted {

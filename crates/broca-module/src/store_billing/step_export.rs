@@ -158,7 +158,6 @@ impl Projector {
                 if let Some(run) = &mut self.run {
                     run.attempt(attempt);
                 }
-                continue;
             }
             if let Some(record) =
                 self.input

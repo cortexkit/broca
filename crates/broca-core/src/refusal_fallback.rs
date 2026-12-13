@@ -302,6 +302,16 @@ impl<'a> StepServing<'a> {
                 usage: *usage,
                 iterations: usage_iterations.as_deref(),
             }),
+            BillingEvent::StoppedAttempt {
+                usage,
+                routed_model,
+                ..
+            } => Some(Self {
+                route_model: routed_model.as_ref(),
+                served_model: None,
+                usage: *usage,
+                iterations: None,
+            }),
             _ => None,
         }
     }

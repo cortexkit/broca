@@ -61,6 +61,7 @@ pub struct AttemptEvidence {
     /// record names it; `None` for a request to the run's own model, and on records written
     /// before attempts named it.
     pub routed_model: Option<broca_protocol::request::ModelHandle>,
+    pub estimated: Vec<String>,
 }
 
 /// One model's share of an attempt's usage.
@@ -109,6 +110,9 @@ pub struct AttemptFact {
     /// off before its usage), which is unknown usage, never zero.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_by_model: Option<Vec<AttemptUsage>>,
+    /// Names counters estimated by the runner, rather than reported by the provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated: Option<Vec<String>>,
     /// Always `true`: broca's usage counts reasoning tokens inside `output_tokens`, whatever the
     /// vendor reported.
     pub reasoning_included_in_output: bool,
@@ -310,6 +314,10 @@ impl StepAttemptBilling {
                 self.open
                     .record_usage(resolver, record.seq, &record.event, *ts_ms, 0, None);
             }
+            BillingEvent::StoppedAttempt { ts_ms, .. } => {
+                self.open
+                    .record_usage(resolver, record.seq, &record.event, Some(*ts_ms), 0, None);
+            }
             BillingEvent::StepFinished {
                 written_at_ms,
                 retries_used,
@@ -397,7 +405,7 @@ fn share_owners<'s>(
         let owner = by_step.get(&share.step_id).and_then(|indexes| {
             indexes.iter().rev().copied().find(|&index| {
                 let attempt = &attempts[index];
-                attempt.seq < share.seq && after.is_none_or(|after| attempt.seq > after)
+                attempt.seq <= share.seq && after.is_none_or(|after| attempt.seq > after)
             })
         });
         // A share with no usage and no attempt of its own (the end of a step whose refusals'
@@ -586,6 +594,7 @@ fn attempt_fact<R: ChargeBasisResolver>(
         provider,
         model,
         usage_by_model,
+        estimated: (!attempt.estimated.is_empty()).then(|| attempt.estimated.clone()),
         reasoning_included_in_output: true,
         usage_policy_version: usage_policy_version(&config.frozen_render_config),
         requested_service_tier: broca_protocol::frozen_service_tier(&config.frozen_render_config)

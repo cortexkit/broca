@@ -450,10 +450,30 @@ impl Observer {
                         .or_default()
                         .push(event);
                 } else {
+                    if let Some(usage) = attempt.stopped_usage {
+                        event.input_tokens = usage.input_tokens;
+                        event.cached_input_tokens = usage.cached_input_tokens;
+                        event.cache_write_tokens = usage.cache_write_tokens;
+                        event.cache_write_5m_tokens = usage.cache_write_5m_tokens;
+                        event.cache_write_1h_tokens = usage.cache_write_1h_tokens;
+                        event.output_tokens = usage.output_tokens;
+                        event.reasoning_tokens = usage.reasoning_tokens;
+                        event.reasoning_included_in_output = usage.reasoning_tokens.map(|_| true);
+                        event.estimated =
+                            (!attempt.estimated.is_empty()).then(|| attempt.estimated.clone());
+                        if let Some(model) = attempt
+                            .telemetry
+                            .as_ref()
+                            .and_then(broca_session_loop::billing::routed_model)
+                        {
+                            event.provider = model.provider_module_id.to_string();
+                            event.model = model.model_id;
+                        }
+                    }
                     self.unsynced.push(event);
                 }
             }
-            Record::StepEnd(end) => {
+            Record::StepEnd(end) if end.stopped != Some(true) => {
                 let message_id = self.message_ids.take(&end.run_id, end.step_id);
                 if let Some(events) = self.completed.remove(&(end.run_id.clone(), end.step_id)) {
                     let last = events.len().saturating_sub(1);
@@ -692,6 +712,8 @@ mod tests {
             total_usage: None,
             stop_met: None,
             limiting_stop_met: None,
+            estimated: Vec::new(),
+            stopped: None,
             fallback: Some(json!({"usage_iterations":[
                 {"model":"served", "cache_creation":{"ephemeral_5m_input_tokens":0, "ephemeral_1h_input_tokens":12}},
                 {"model":"served", "cache_creation":{"ephemeral_1h_input_tokens":8}}
@@ -796,8 +818,8 @@ mod tests {
     }
 
     /// One HTTP attempt of step 7, as the run loop records it.
-    fn attempt(attempt: u32, outcome: &str, sent_at_ms: Option<u64>, ts_ms: u64) -> Attempt {
-        Attempt {
+    fn attempt(attempt: u32, outcome: &str, sent_at_ms: Option<u64>, ts_ms: u64) -> Box<Attempt> {
+        Box::new(Attempt {
             run_id: "run".into(),
             step_id: 7,
             attempt,
@@ -822,7 +844,10 @@ mod tests {
             system_digest: None,
             signed_floor: None,
             removed_reasoning: Vec::new(),
-        }
+            stopped_usage: None,
+            estimated: Vec::new(),
+            stopped_after_start: None,
+        })
     }
 
     /// The step event of each attempt carries the facts that explain a cache rewrite: the
@@ -855,7 +880,7 @@ mod tests {
             });
             Record::EntryFacts(Arc::new(facts))
         };
-        let with_request = |mut attempt: Attempt, tools: &str| {
+        let with_request = |mut attempt: Box<Attempt>, tools: &str| {
             attempt.tools_digest = Some(tools.into());
             attempt.system_digest = Some("system-content".into());
             attempt.signed_floor = Some("m-floor".into());
@@ -969,6 +994,8 @@ mod tests {
             total_usage: None,
             stop_met: None,
             limiting_stop_met: None,
+            estimated: Vec::new(),
+            stopped: None,
             fallback: fallback.map(Into::into),
             by_model: Vec::new(),
         }
@@ -1362,6 +1389,43 @@ mod tests {
         };
         assert_eq!(event.terminal_status, "interrupted");
         assert_eq!(event.input_tokens, None);
+    }
+
+    #[test]
+    fn stopped_step_event_projects_usage_and_estimates_for_feed_readers() {
+        let mut rig = Rig::new(Default::default(), &[]);
+        let mut cut = attempt(0, "sealed_in_flight", Some(100), 200);
+        cut.stopped_usage = Some(broca_protocol::Usage {
+            input_tokens: Some(31),
+            output_tokens: Some(8),
+            ..Default::default()
+        });
+        cut.estimated = vec!["output_tokens".into()];
+        cut.stopped_after_start = Some(true);
+        let events = rig.sent(&[
+            Record::RunStart(Box::new(run_start(
+                handle("provider_a", "model_a"),
+                Vec::new(),
+                json!({}),
+                None,
+            ))),
+            Record::Attempt(cut),
+        ]);
+        let [event] = events.as_slice() else {
+            panic!("expected one event: {events:?}");
+        };
+        event.check().unwrap();
+        let body = serde_json::to_value(event).unwrap();
+        assert_eq!(body["terminal_status"], "interrupted");
+        assert_eq!(body["input_tokens"], 31);
+        assert_eq!(body["output_tokens"], 8);
+        assert_eq!(body["estimated"], json!(["output_tokens"]));
+        assert!(body.get("message_id").is_none());
+        let decoded: StepFinished = serde_json::from_value(body).unwrap();
+        assert_eq!(
+            cortexkit_usage_steps::live_row_estimated(decoded.estimated.as_deref().unwrap()),
+            ["output"]
+        );
     }
 
     #[test]

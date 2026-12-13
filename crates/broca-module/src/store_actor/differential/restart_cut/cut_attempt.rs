@@ -20,7 +20,7 @@ async fn attempts(rig: &Rig) -> Vec<(u64, broca_session_store::record::Attempt)>
         .unwrap()
         .into_iter()
         .filter_map(|(seq, record)| match record {
-            Record::Attempt(attempt) => Some((seq, attempt)),
+            Record::Attempt(attempt) => Some((seq, *attempt)),
             _ => None,
         })
         .collect()
@@ -477,6 +477,9 @@ async fn a_graceful_stop_records_the_streaming_attempt_ahead_of_the_restart_paus
         system_digest: None,
         signed_floor: None,
         removed_reasoning: Vec::new(),
+        stopped_usage: None,
+        estimated: Vec::new(),
+        stopped_after_start: None,
     };
     assert_eq!(attempt.encode(), unchanged.encode(), "{attempt:?}");
 }

@@ -1,19 +1,20 @@
 fn cached_attempt(account: &str, status: u32, sent: u64) -> broca_session_store::record::Record {
     use broca_session_store::{codec::Digest, record::{Attempt, Record}};
-    Record::Attempt(Attempt {
-        run_id: "cached-run".into(), step_id: 1, attempt: 0, attempt_id: None,
-        outcome: "complete".into(), http_status: Some(status),
-        request_body_len: 0, request_body_sha256: Digest([0; 32]),
-        response_body_len: 0, response_body_sha256: Digest([0; 32]),
-        ts_ms: sent + 10, sent_at_ms: Some(sent), first_content_at_ms: None,
-        last_content_at_ms: None, transport: None, served_account_ref: Some(account.into()),
-        billing: None, telemetry: None, reached_cache: Some((200..300).contains(&status)),
-        requested_cache_ttl_ms: None,
-        tools_digest: None,
-        system_digest: None,
-        signed_floor: None,
-        removed_reasoning: Vec::new(),
-    })
+    Record::Attempt(Box::new(Attempt { run_id: "cached-run".into(), step_id: 1, attempt: 0, attempt_id: None,
+    outcome: "complete".into(), http_status: Some(status),
+    request_body_len: 0, request_body_sha256: Digest([0; 32]),
+    response_body_len: 0, response_body_sha256: Digest([0; 32]),
+    ts_ms: sent + 10, sent_at_ms: Some(sent), first_content_at_ms: None,
+    last_content_at_ms: None, transport: None, served_account_ref: Some(account.into()),
+    billing: None, telemetry: None, reached_cache: Some((200..300).contains(&status)),
+    requested_cache_ttl_ms: None,
+    tools_digest: None,
+    system_digest: None,
+    signed_floor: None,
+    removed_reasoning: Vec::new(),
+    stopped_usage: None,
+    estimated: Vec::new(),
+    stopped_after_start: None, }))
 }
 
 #[tokio::test]

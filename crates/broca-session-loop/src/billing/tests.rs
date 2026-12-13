@@ -176,6 +176,7 @@ fn kinds(records: &[BillingRecord]) -> Vec<String> {
             BillingEvent::AuthRefrozen { .. } => "auth_refrozen".into(),
             BillingEvent::StepFinished { .. } => "step_finished".into(),
             BillingEvent::StepRefused { .. } => "step_refused".into(),
+            BillingEvent::StoppedAttempt { .. } => "stopped_attempt".into(),
             BillingEvent::RunFinished { .. } => "run_finished".into(),
             BillingEvent::RunPaused { .. } => "run_paused".into(),
             BillingEvent::Warmed { run_id, .. } => format!("warmed {}", run_id.0),

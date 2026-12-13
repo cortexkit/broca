@@ -677,7 +677,7 @@ pub(crate) fn step_start(run: &str, step: u64) -> Record {
 }
 
 pub(crate) fn attempt(run: &str, step: u64) -> Record {
-    Record::Attempt(Attempt {
+    Record::Attempt(Box::new(Attempt {
         run_id: run.into(),
         step_id: step,
         attempt: 1,
@@ -702,7 +702,10 @@ pub(crate) fn attempt(run: &str, step: u64) -> Record {
         system_digest: None,
         signed_floor: None,
         removed_reasoning: Vec::new(),
-    })
+        stopped_usage: None,
+        estimated: Vec::new(),
+        stopped_after_start: None,
+    }))
 }
 
 pub(crate) fn assistant(run: &str, step: u64) -> Record {
@@ -740,6 +743,8 @@ pub(crate) fn step_end(run: &str, step: u64, calls: u32) -> Record {
         total_usage: None,
         stop_met: None,
         limiting_stop_met: None,
+        estimated: Vec::new(),
+        stopped: None,
         by_model: Vec::new(),
     })
 }

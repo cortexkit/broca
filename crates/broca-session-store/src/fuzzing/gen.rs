@@ -810,6 +810,8 @@ mod records {
         stop_met,
         limiting_stop_met,
         by_model,
+        estimated,
+        stopped,
     });
     crate::fuzzing::gen::fields!(ModelStepUsage {
         provider,
@@ -841,7 +843,10 @@ mod records {
         tools_digest,
         system_digest,
         signed_floor,
-        removed_reasoning
+        removed_reasoning,
+        stopped_usage,
+        estimated,
+        stopped_after_start,
     });
     crate::fuzzing::gen::fields!(RemovedReasoning { mid, part });
     crate::fuzzing::gen::fields!(BatchStart {

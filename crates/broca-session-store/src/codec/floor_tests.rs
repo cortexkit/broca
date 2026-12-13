@@ -9,7 +9,7 @@ use broca_records::floor::{
     KNOWN_FEATURES, PERSISTENT_REASONING_FEATURE as V8, RECORD_FIELDS_FEATURE_V1 as V1,
     RECORD_FIELDS_FEATURE_V2 as V2, RECORD_FIELDS_FEATURE_V3 as V3, RECORD_FIELDS_FEATURE_V4 as V4,
     RECORD_FIELDS_FEATURE_V5 as V5, RECORD_FIELDS_FEATURE_V6 as V6, RECORD_FIELDS_FEATURE_V7 as V7,
-    TOOL_ROUTES_FEATURE, WRITTEN_RECORD_FIELDS_FEATURES,
+    STOPPED_STEP_USAGE_FEATURE as V9, TOOL_ROUTES_FEATURE, WRITTEN_RECORD_FIELDS_FEATURES,
 };
 use std::any::TypeId;
 use std::collections::BTreeSet;
@@ -47,7 +47,16 @@ const MESSAGES: &[MessageCoverage] = &[
         (31, "kept_notice", V1),
         (32, "render_identity", V1),
     ]),
-    message::<record::StepEnd>(&[(15, "by_model", V1)]),
+    message::<record::StepEnd>(&[
+        (15, "by_model", V1),
+        (16, "estimated", V9),
+        (17, "stopped", V9),
+    ]),
+    message::<record::Attempt>(&[
+        (25, "stopped_usage", V9),
+        (26, "estimated", V9),
+        (27, "stopped_after_start", V9),
+    ]),
     message::<record::ToolIntent>(&[(15, "wake_at_ms", V8)]),
     message::<record::Pause>(&[(6, "spend_limit", V6)]),
     message::<record::View>(&[
@@ -234,6 +243,13 @@ fn check_floor(floor: &str) {
 fn mid_run_refresh_floor_is_reader_only() {
     check_floor(V5);
     assert!(!WRITTEN_RECORD_FIELDS_FEATURES.contains(&V5));
+}
+
+#[test]
+fn stopped_step_usage_floor_is_not_raised_on_open() {
+    assert_eq!(V9, "record-fields/v9");
+    check_floor(V9);
+    assert!(!WRITTEN_RECORD_FIELDS_FEATURES.contains(&V9));
 }
 
 #[test]
