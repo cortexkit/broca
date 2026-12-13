@@ -157,10 +157,12 @@ mod sent_note;
 use sent_note::SentNote;
 mod step_deadlines;
 mod step_stream;
+mod stopped_stream;
 use step_deadlines::{before_expiry, StepDeadlines};
 #[cfg(test)]
 use step_stream::drive_body_stream_traced;
 use step_stream::drive_live_body;
+use stopped_stream::{observe_response_finish, StreamUsage};
 mod http_error_body;
 pub use http_error_body::OAUTH_NOT_ALLOWED_FOR_ORGANIZATION;
 use http_error_body::{
@@ -580,6 +582,8 @@ struct AttemptTrace {
     cache_evidence: Option<Box<Value>>,
     attempt_hook: Option<Arc<dyn broca_core::run::AttemptHook>>,
     response_evidence: Option<crate::normalize::SharedResponseEvidence>,
+    stopped_model: Option<String>,
+    stream_usage: StreamUsage,
     vendor_request_id: Option<String>,
     auth_refreshed: bool,
     attempt_id: Option<AttemptId>,
@@ -754,6 +758,7 @@ impl AttemptTrace {
                 codex.physical_send_count = sends.count();
             }
         }
+        let stopped_usage = self.stopped_usage(&outcome);
         ModelAttempt {
             attempt: attempt as u32,
             request_body_len: request.len,
@@ -779,6 +784,7 @@ impl AttemptTrace {
             credential_refresh: self.credential_refresh.map(Box::new),
             served_account_ref: self.served_account_ref,
             account_observation: Box::new(self.account_observation),
+            stopped_usage,
         }
     }
 }
@@ -3228,6 +3234,7 @@ where
         number_attempt(&mut request.headers, attempt_index);
         let mut trace = AttemptTrace {
             live_progress: step_seal.progress.cloned(),
+            stopped_model: request.wire_model_id.clone(),
             sent_note: step_seal.sent_note(&request.body, request_digest),
             cache_work: cache_runtime::Pending::for_step(&step_fingerprint),
             attempt_hook: request.attempt_hook.clone(),
@@ -4026,7 +4033,7 @@ async fn drive_http_attempt(
     trace: &mut AttemptTrace,
 ) -> Result<Vec<NormalizedEvent>, AttemptFailure> {
     trace.ephemeral_session = request.ephemeral_session;
-    if trace.attempt_hook.is_some() {
+    if trace.attempt_hook.is_some() || trace.stopped_model.is_some() {
         let evidence = trace.response_evidence.get_or_insert_with(Default::default);
         normalizer.set_response_evidence(evidence.clone());
     }
@@ -4134,7 +4141,7 @@ async fn drive_http_attempt(
         let text = credited_retry::reduce_rejection(request, text);
         let account_id = trace.served_account_ref.as_deref().filter(|_| account_path);
         let text = redact_account_path(&text, account_id);
-        if trace.attempt_hook.is_some() {
+        if trace.response_evidence.is_some() {
             if let Ok(response) = serde_json::from_str::<Value>(&text) {
                 normalizer.observe_error_response(&response);
             }
@@ -4427,34 +4434,6 @@ fn vendor_request_id(headers: &reqwest::header::HeaderMap) -> Option<String> {
             .filter(|value| !value.is_empty())
     })
     .map(str::to_owned)
-}
-
-fn observe_response_finish(
-    evidence: &Option<crate::normalize::SharedResponseEvidence>,
-    events: &[NormalizedEvent],
-) {
-    if let Some(evidence) = evidence {
-        for event in events {
-            if let NormalizedEvent::Control(ProviderControl::StepFinished {
-                service_tier_used,
-                speed_used,
-                served_model,
-                ..
-            }) = event
-            {
-                let mut evidence = evidence.lock().unwrap();
-                if let Some(model) = served_model {
-                    evidence.observe_served_model(model);
-                }
-                if service_tier_used.is_some() {
-                    evidence.service_tier_used = service_tier_used.clone();
-                }
-                if speed_used.is_some() {
-                    evidence.speed_used = speed_used.clone();
-                }
-            }
-        }
-    }
 }
 
 fn response_envelope(

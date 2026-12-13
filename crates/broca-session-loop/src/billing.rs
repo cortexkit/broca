@@ -303,6 +303,7 @@ pub fn attempt_at(seq: u64, record: &Record, run_id: &str) -> Option<AttemptEvid
                 .and_then(reported_input_transformations),
             routed_model: attempt.telemetry.as_ref().and_then(routed_model),
             estimated: attempt.estimated.clone(),
+            stopped_usage: attempt.stopped_usage,
         }),
         _ => None,
     }

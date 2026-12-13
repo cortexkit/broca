@@ -867,6 +867,8 @@ fn finished_report(
     batch: Option<&StoredBatch>,
     decision_measured: bool,
 ) -> ReportRequest {
+    // Both the run journal and stored outcomes carry provider counters, not the spend estimates
+    // used for budget debits. Missing counters must stay absent in a routing report.
     let mut usage = ReportUsage::default();
     let sum = |values: &[Option<u64>]| {
         (!values.is_empty())

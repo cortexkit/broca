@@ -460,6 +460,16 @@ fn timed_count(family: Family, text: &str, elapsed: &mut std::time::Duration) ->
     tokens
 }
 
+/// Count a visible response fragment with the same model tokenizer used for the transcript.
+pub fn count_output_estimate(model: &str, text: &str) -> u64 {
+    let choice = family_for_model(model);
+    choice
+        .exact
+        .then(|| count(choice.family, text))
+        .flatten()
+        .unwrap_or_else(|| (text.chars().count() as u64).div_ceil(4))
+}
+
 /// Count the provider's context-free name rewrite plus its JSON argument serialization.
 /// Request-local collision suffixes and operator-selected aliases can differ by a few tokens
 /// from what the model saw. Stability and bounded read cost require the name to depend on this

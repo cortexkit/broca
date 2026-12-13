@@ -105,6 +105,7 @@ use plan_notes::{removed_tools, with_plan_system};
 pub mod persistent;
 mod resolved;
 use resolved::{resolve, Resolved};
+mod stopped_usage;
 mod stops;
 use stops::{
     append_end, closing_places, finish, finish_idle, hard_stop, name_resumed_from,

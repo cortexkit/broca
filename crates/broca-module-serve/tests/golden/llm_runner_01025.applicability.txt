@@ -1,5 +1,3 @@
-FAIL step_events_stopped_step_estimated: no stopped step event marked the streamed output as estimated
-FAIL run_usage_stopped_step_consistent: run.result usage is not consistent with one stopped step and estimated output: RunUsage { steps: 0, unreported_steps: 0, stopped_steps: None, input_tokens: None, cached_input_tokens: None, cache_write_tokens: None, cache_write_5m_tokens: None, cache_write_1h_tokens: None, output_tokens: None, reasoning_tokens: None, estimated: None, by_model: [], service_tier_applied: None, service_tier_served: None }
 PASS block_order_announcements
 PASS block_order_storage
 FAIL block_order_reset_and_attach: rule 8: no stored reset snapshot was recorded

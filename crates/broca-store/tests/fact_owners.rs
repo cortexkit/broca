@@ -123,6 +123,7 @@ fn session_facts(flow: bool) -> RunAttemptFacts {
         input_transformations: None,
         routed_model: None,
         estimated: Vec::new(),
+        stopped_usage: None,
     }];
     compute_attempt_facts(
         &records,

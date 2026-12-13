@@ -5,6 +5,9 @@ use broca_provider::wire::{AuthHandle, RefusalFallbackConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+#[path = "stopped_usage_tests.rs"]
+mod stopped_usage_tests;
+
 const SOURCE: &str = "claude-sonnet-4-6";
 const FALLBACK: &str = "claude-haiku-4-5";
 

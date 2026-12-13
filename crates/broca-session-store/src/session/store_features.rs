@@ -3,7 +3,7 @@
 use super::*;
 use broca_records::floor::{
     PERSISTENT_REASONING_FEATURE, RECORD_FIELDS_FEATURE_V5, RECORD_FIELDS_FEATURE_V6,
-    RECORD_FIELDS_FEATURE_V7, TOOL_ROUTES_FEATURE,
+    RECORD_FIELDS_FEATURE_V7, STOPPED_STEP_USAGE_FEATURE, TOOL_ROUTES_FEATURE,
 };
 
 pub(super) fn record_has_mid_run_apply(record: &Record) -> bool {
@@ -12,6 +12,18 @@ pub(super) fn record_has_mid_run_apply(record: &Record) -> bool {
 
 pub(super) fn record_has_spend_limit(record: &Record) -> bool {
     matches!(record, Record::Pause(pause) if pause.spend_limit.is_some())
+}
+
+pub(super) fn record_has_stopped_step_usage(record: &Record) -> bool {
+    match record {
+        Record::StepEnd(step) => step.stopped.is_some() || !step.estimated.is_empty(),
+        Record::Attempt(attempt) => {
+            attempt.stopped_usage.is_some()
+                || attempt.stopped_after_start.is_some()
+                || !attempt.estimated.is_empty()
+        }
+        _ => false,
+    }
 }
 
 /// Whether `record` holds a persistent-reasoning shape an older reader can't read: a note, a
@@ -153,6 +165,7 @@ impl<B: SessionBackend> Session<B> {
             RECORD_FIELDS_FEATURE_V6,
             RECORD_FIELDS_FEATURE_V7,
             PERSISTENT_REASONING_FEATURE,
+            STOPPED_STEP_USAGE_FEATURE,
         ] {
             if self.head.features.iter().any(|feature| feature == required) {
                 self.backend.require_features(&[required])?;

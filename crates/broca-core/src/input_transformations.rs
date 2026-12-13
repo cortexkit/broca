@@ -149,6 +149,7 @@ pub(crate) mod tests {
             input_transformations_unmeasured: unmeasured,
             credential_refresh: None,
             served_account_ref: None,
+            stopped_usage: None,
             account_observation: Default::default(),
         }
     }

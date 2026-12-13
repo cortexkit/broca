@@ -458,7 +458,18 @@ impl Observer {
                         event.cache_write_1h_tokens = usage.cache_write_1h_tokens;
                         event.output_tokens = usage.output_tokens;
                         event.reasoning_tokens = usage.reasoning_tokens;
-                        event.reasoning_included_in_output = usage.reasoning_tokens.map(|_| true);
+                        let estimated_output =
+                            attempt.estimated.iter().any(|name| name == "output_tokens");
+                        let estimated_reasoning = attempt
+                            .estimated
+                            .iter()
+                            .any(|name| name == "reasoning_tokens");
+                        // Mixed reported and estimated counters can cover different content.
+                        if usage.output_tokens.is_some() && estimated_output == estimated_reasoning
+                        {
+                            event.reasoning_included_in_output =
+                                usage.reasoning_tokens.map(|_| true);
+                        }
                         event.estimated =
                             (!attempt.estimated.is_empty()).then(|| attempt.estimated.clone());
                         if let Some(model) = attempt

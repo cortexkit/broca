@@ -62,6 +62,8 @@ pub struct AttemptEvidence {
     /// before attempts named it.
     pub routed_model: Option<broca_protocol::request::ModelHandle>,
     pub estimated: Vec<String>,
+    /// Attempt-owned usage, which may have a provider-reported partial lifetime breakdown.
+    pub stopped_usage: Option<Usage>,
 }
 
 /// One model's share of an attempt's usage.
@@ -564,7 +566,7 @@ fn attempt_fact<R: ChargeBasisResolver>(
             .map(|share| AttemptUsage {
                 provider: share.provider.clone(),
                 model: share.model.clone(),
-                usage: share.usage,
+                usage: attempt.stopped_usage.unwrap_or(share.usage),
                 served_service_tier: share.served_service_tier.clone(),
                 segment_fact_id: share.segment_fact_id.clone(),
             })

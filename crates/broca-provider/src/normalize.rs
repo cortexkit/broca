@@ -27,17 +27,27 @@ use crate::wire::UsageIteration;
 use cortexkit_anthropic_policy::ANTHROPIC_CREDIT_BALANCE_MESSAGE;
 use serde_json::Value;
 
-/// Response-only billing evidence. Allocated and installed only for journaled attempts;
-/// ordinary normalization keeps its existing usage and event representation.
+/// Response-only billing evidence. Ordinary normalization keeps its existing usage and events.
 #[derive(Debug, Default)]
 pub struct ResponseEvidence {
     pub(crate) handoff_models: Vec<String>,
     pub(crate) usage: Option<Usage>,
+    /// The observed counters before completion accounting drops an incomplete TTL split.
+    pub(crate) reported_usage: Option<Usage>,
     pub(crate) usage_raw: Option<Value>,
     pub(crate) model_used: Option<String>,
     pub(crate) finish_reason: Option<FinishReason>,
     pub(crate) service_tier_used: Option<String>,
     pub(crate) speed_used: Option<String>,
+    /// Anthropic can send visible content in a block's opening event, before any delta.
+    pub(crate) visible_starts: VisibleBlockStarts,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct VisibleBlockStarts {
+    pub(crate) text: Vec<(u64, String)>,
+    pub(crate) reasoning: Vec<(u64, String)>,
+    pub(crate) arguments: Vec<(String, String)>,
 }
 
 pub type SharedResponseEvidence = std::sync::Arc<std::sync::Mutex<ResponseEvidence>>;
@@ -100,6 +110,7 @@ impl ResponseEvidence {
         }
         if raw.is_object() {
             merge(self.usage_raw.get_or_insert(Value::Null), raw);
+            self.reported_usage = Some(canonical);
             self.usage = Some(canonical.with_complete_cache_write_lifetimes());
             self.observe_response(raw);
         }
@@ -521,6 +532,31 @@ impl AnthropicNormalizer {
                         }
                         _ => return Ok(out), // unknown block type: ignore
                     };
+                    if let Some(evidence) = &self.response_evidence {
+                        let part = self.blocks.range(..idx).count() as u64;
+                        let mut evidence = evidence.lock().unwrap();
+                        match &buf {
+                            BlockBuf::Text { text } if !text.is_empty() => {
+                                evidence.visible_starts.text.push((part, text.clone()));
+                            }
+                            BlockBuf::Reasoning { text, .. } if !text.is_empty() => {
+                                evidence.visible_starts.reasoning.push((part, text.clone()));
+                            }
+                            BlockBuf::ToolUse {
+                                id, start_input, ..
+                            } if !start_input.is_null()
+                                && !start_input
+                                    .as_object()
+                                    .is_some_and(|input| input.is_empty()) =>
+                            {
+                                evidence
+                                    .visible_starts
+                                    .arguments
+                                    .push((id.clone(), start_input.to_string()));
+                            }
+                            _ => {}
+                        }
+                    }
                     if let BlockBuf::ToolUse {
                         id,
                         name,
@@ -1381,6 +1417,15 @@ mod tests {
             let usage = evidence.usage.unwrap();
             assert_eq!(usage.cache_write_5m_tokens, None);
             assert_eq!(usage.cache_write_1h_tokens, None);
+            let reported = evidence.reported_usage.unwrap();
+            assert_eq!(
+                reported.cache_write_5m_tokens,
+                raw["cache_creation"]["ephemeral_5m_input_tokens"].as_u64()
+            );
+            assert_eq!(
+                reported.cache_write_1h_tokens,
+                raw["cache_creation"]["ephemeral_1h_input_tokens"].as_u64()
+            );
             assert_eq!(evidence.usage_raw.as_ref(), Some(&raw));
         }
     }

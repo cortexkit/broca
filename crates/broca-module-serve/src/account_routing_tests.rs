@@ -2302,6 +2302,7 @@ fn attempt(http_status: Option<u16>, mut observation: AttemptAccountObservation)
         input_transformations_unmeasured: false,
         credential_refresh: None,
         served_account_ref: None,
+        stopped_usage: None,
         account_observation: Box::new(observation),
     }
 }
@@ -2700,6 +2701,73 @@ async fn run_finished_is_sent_once_for_every_terminal_reason() {
             serde_json::to_value(reason).unwrap()
         );
         assert_eq!(client.counters.get("observe_disabled"), 2);
+    }
+}
+
+#[tokio::test]
+async fn stopped_step_estimates_do_not_reach_account_observations() {
+    let routing = FakeRouting::refusing(SELECTION_DISABLED, json!({}));
+    let reporter = RunReporter::start(
+        Arc::new(client(&routing)),
+        "run-1".into(),
+        "run-1".into(),
+        None,
+        Arc::new(AtomicU64::new(3)),
+        next_session_id(),
+    );
+    let headers = headers(&[("anthropic-ratelimit-unified-status", "allowed")]);
+    let mut stopped = attempt(
+        Some(200),
+        AttemptAccountObservation {
+            ratelimit_headers: headers.clone(),
+            ..Default::default()
+        },
+    );
+    stopped.outcome = AttemptOutcome::Cancelled;
+    stopped.stopped_usage = Some(Box::new(broca_protocol::provider::StoppedAttemptUsage {
+        began: true,
+        usage: broca_protocol::Usage {
+            input_tokens: Some(31),
+            output_tokens: Some(867_530),
+            ..Default::default()
+        },
+        estimated: vec!["output_tokens".into()],
+    }));
+    broca_core::AccountReporter::run_started(reporter.as_ref(), 1);
+    broca_core::AccountReporter::attempt_recorded(reporter.as_ref(), 2, &stopped);
+    reporter.finish(3, RunFinishReason::Cancelled);
+    broca_test_support::wait_until("routing sees the stopped attempt and terminal", || async {
+        let observed = routing.observed();
+        (observed
+            .last()
+            .is_some_and(|body| body["kind"] == "run_finished"))
+        .then_some(())
+        .ok_or_else(|| format!("observations: {observed:?}"))
+    })
+    .await;
+    let observed = routing.observed();
+    let [start, attempt, end] = observed.as_slice() else {
+        panic!("expected three reports: {observed:?}")
+    };
+    assert_eq!(start["kind"], "admission_started");
+    assert_eq!(attempt["kind"], "attempt");
+    assert_eq!(attempt["headers"], json!(headers));
+    assert_eq!(end["headers"], json!(headers));
+    assert_eq!(end["terminal_reason"], "cancelled");
+    for body in observed {
+        for field in [
+            "usage",
+            "stopped_usage",
+            "input_tokens",
+            "output_tokens",
+            "estimated",
+        ] {
+            assert!(body.get(field).is_none(), "unexpected {field}: {body}");
+        }
+        assert!(
+            !body.to_string().contains("867530"),
+            "estimate leaked: {body}"
+        );
     }
 }
 

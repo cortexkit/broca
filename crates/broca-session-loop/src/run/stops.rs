@@ -265,8 +265,15 @@ pub(super) async fn finish_idle<W: Writer, P, T>(
 pub(super) async fn append_end<W: Writer>(
     writer: &mut W,
     run_id: &str,
-    records: Vec<Record>,
+    mut records: Vec<Record>,
 ) -> Result<(), LoopError> {
+    if matches!(records.last(), Some(Record::RunEnd(end))
+        if matches!(end.reason, RunFinishReason::Cancelled | RunFinishReason::Error | RunFinishReason::ContextCeiling))
+    {
+        if let Some(step) = stopped_usage::terminal_step(writer, run_id).await? {
+            records.insert(records.len() - 1, step);
+        }
+    }
     let run_id = run_id.to_string();
     let mut records = Some(records);
     writer

@@ -307,6 +307,7 @@ mod tests {
             input_transformations_unmeasured: false,
             credential_refresh: None,
             served_account_ref: None,
+            stopped_usage: None,
             account_observation: Default::default(),
         }
     }

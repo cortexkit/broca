@@ -55,11 +55,10 @@ async fn restart_cuts<W: Writer>(writer: &W, run_id: &str) -> Result<usize, Loop
 /// rendered from the records as the cut attempt was. On a graceful stop, the actor trips the
 /// run's shutdown seal and waits a short bound for the transport to hand over the attempt it
 /// had in flight (`broca_core::ShutdownSeal`); that record, outcome `sealed_in_flight`, is
-/// appended first in this batch, ahead of the pause or the close-out below. It carries no usage,
-/// which the provider reports only at a stream's end, so billing reads its usage as unknown.
-/// A transport that doesn't hand one over in time, and a crash, leave no record of the cut
-/// attempt: the step's `StepStart` without a `StepEnd`, followed by the pause, is then its only
-/// durable trace, and what it spent is not recorded. A cut past [`RESTART_RESENDS`] of the same
+/// appended ahead of the pause or the close-out below. It can carry reported counters and
+/// estimates based on the request and its streamed response. A hard crash can instead leave
+/// just the durable step boundary; where the same request can be rebuilt, record its estimated
+/// input without assuming any response. A cut past [`RESTART_RESENDS`] of the same
 /// step ends the run as below, naming `restart_loop`.
 ///
 /// Any other run ends `Interrupted`. An open batch closes as a crash resume closes it
@@ -133,15 +132,31 @@ where
         .filter(|cut| cut.step_id.0 == step_id)
     {
         let request = cut.request_facts.take();
-        let record = attempt::cut_attempt_record(
+        let evidence = cut.attempt.stopped_usage.take();
+        let cache = cut.attempt.cache_evidence.clone();
+        let mut record = attempt::cut_attempt_record(
             &run_id,
             cut,
             crate::refusal::has_configured_fallback(seams.provider),
         )?;
+        stopped_usage::attach(writer, &mut record, evidence, cache.as_deref()).await?;
         if let Some(request) = request {
             attempt::stage_request(writer, &record, &request);
         }
         records.push(record);
+    } else if cause == SealCause::CrashOrphan && continues {
+        if let Some(record) = Box::pin(stopped_usage::crash_attempt(
+            writer,
+            parts,
+            &seams.bind,
+            &admission,
+            step_id,
+            now,
+        ))
+        .await?
+        {
+            records.push(record);
+        }
     }
     let resend_limit = if continues {
         let cuts = restart_cuts(writer, &run_id).await?;
@@ -181,6 +196,13 @@ where
     }
     let mut end = run_end(writer, &run_id, RunFinishReason::Interrupted, now);
     if let Record::RunEnd(end) = &mut end {
+        for record in &records {
+            if let Record::Attempt(attempt) = record {
+                if let Some(usage) = attempt.stopped_usage {
+                    *end.usage.get_or_insert_with(Default::default) += usage;
+                }
+            }
+        }
         end.interrupt_reason = Some(
             match (&resend_limit, cause) {
                 (Some(_), _) => cortexkit_role_llm_runner::run::interrupt_reasons::RESTART_LOOP,
@@ -201,6 +223,11 @@ where
             );
         }
     }
+    let stopped_end = records.iter().find_map(|record| match record {
+        Record::Attempt(attempt) => stopped_usage::step_end(attempt),
+        _ => None,
+    });
+    records.extend(stopped_end);
     records.push(end);
     append_end(writer, &run_id, records).await?;
     withdraw(seams, &withdrawn).await;

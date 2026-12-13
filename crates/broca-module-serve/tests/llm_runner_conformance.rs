@@ -5802,7 +5802,6 @@ fn expected_native_case_pins() -> Vec<(&'static str, CaseOutcome)> {
         .chain(include_str!("golden/llm_runner_01010.applicability.txt").lines())
         .chain(include_str!("golden/llm_runner_01015.applicability.txt").lines())
         .chain(include_str!("golden/llm_runner_01017.applicability.txt").lines())
-        // This build can decode stopped-step counters but does not yet record estimates.
         .chain(include_str!("golden/llm_runner_01025.applicability.txt").lines())
         .map(|line| {
             let (status, row) = line.split_once(' ').unwrap();
@@ -5982,7 +5981,7 @@ fn runner_contract_cases_pin_exact_native_outcomes() {
             }
         })
         .collect();
-    assert_eq!(cases.len(), 133);
+    assert_eq!(cases.len(), 131);
     check_native_case_pins(&cases, false).unwrap();
     for index in 0..cases.len() {
         for outcome in [
@@ -6680,6 +6679,8 @@ async fn ck_broca_passes_the_llm_runner_conformance_suite() {
         "run_cancel_unlisted_at_refused",
         "run_cancel_step_boundary_escalates_to_now",
         "run_usage_counts_reported_steps",
+        "run_usage_stopped_step_consistent",
+        "step_events_stopped_step_estimated",
         "send_status_answers_as_a_resend_after_restart",
         "send_status_unknown_send_refused",
         "max_steps_seals_pending_calls",

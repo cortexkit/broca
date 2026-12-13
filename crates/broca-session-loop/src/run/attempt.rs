@@ -51,7 +51,17 @@ pub(super) async fn record_attempt<W: Writer, P: Provider, T>(
     let durable = attempt.outcome != broca_protocol::AttemptOutcome::Complete;
     // The seq the record took, which a writer shared with the session actor knows only once it
     // is appended.
-    let record = attempt_record(run_id, step_id, attempt.clone(), context)?;
+    let evidence = attempt.stopped_usage.take();
+    let mut record = attempt_record(run_id, step_id, attempt.clone(), context)?;
+    if evidence.is_some() {
+        Box::pin(super::stopped_usage::attach(
+            writer,
+            &mut record,
+            evidence,
+            attempt.cache_evidence.as_deref(),
+        ))
+        .await?;
+    }
     stage_request(writer, &record, &context.request.sent);
     let seq = writer.append(&[record], durable).await?;
     if let Some(parts) = history_parts.filter(|_| attempt.sent_at_ms.is_some()) {
@@ -220,8 +230,8 @@ pub(super) fn stage_request(
 
 /// The record of the attempt a graceful stop cut, from the record its transport handed over
 /// (outcome `sealed_in_flight`). The request diagnostics in the handover are for the live hint
-/// only, so the record still omits the tool and system digests and signed floor. A provider
-/// reports usage only at the end of a stream, so billing reads it as unknown, never zero.
+/// only, so the record still omits the tool and system digests and signed floor. The seal's caller
+/// attaches the reported or estimated usage before appending this record.
 pub(super) fn cut_attempt_record(
     run_id: &str,
     cut: broca_core::SealedAttempt,
@@ -400,6 +410,7 @@ mod tests {
             input_transformations_unmeasured: unmeasured,
             credential_refresh: None,
             served_account_ref: None,
+            stopped_usage: None,
             account_observation: Default::default(),
         }
     }

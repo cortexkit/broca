@@ -51,7 +51,7 @@ where
     E: std::error::Error,
 {
     futures::pin_mut!(stream);
-    if trace.attempt_hook.is_some() {
+    if trace.attempt_hook.is_some() || trace.stopped_model.is_some() {
         let evidence = trace.response_evidence.get_or_insert_with(Default::default);
         normalizer.set_response_evidence(evidence.clone());
     }
@@ -171,6 +171,17 @@ where
         }
         trace.input_transformations_unmeasured = normalizer.input_transformations_unmeasured();
         let next_marker = normalizer.progress_marker();
+        if trace.stopped_model.is_some() {
+            trace.stream_usage.began |= (next_marker != progress_marker
+                && normalizer.last_event_type() != Some("error"))
+                || events.iter().any(|event| {
+                    !matches!(
+                        event,
+                        NormalizedEvent::Control(ProviderControl::Error { .. })
+                    )
+                });
+            trace.stream_usage.observe(&events);
+        }
         let made_progress = next_marker != progress_marker || !events.is_empty();
         if next_marker != progress_marker {
             trace.content_event_count = next_marker;
@@ -243,6 +254,10 @@ where
     // to the run loop is backpressured.
     drop(deadlines);
     observe_response_finish(&trace.response_evidence, &final_events);
+    if trace.stopped_model.is_some() {
+        trace.stream_usage.began |= !final_events.is_empty();
+        trace.stream_usage.observe(&final_events);
+    }
     if !record_attempt_events(final_events, &mut completion, tx, trace).await? {
         return Ok(Vec::new());
     }

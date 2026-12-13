@@ -2208,6 +2208,11 @@ impl Operations {
             return Ok(());
         };
         if let Record::Attempt(attempt) = record {
+            if attempt.run_id == run.run_id {
+                if let Some(usage) = attempt.stopped_usage {
+                    run.usage.accumulate(&usage);
+                }
+            }
             if attempt.run_id == run.run_id
                 && matches!(
                     attempt.outcome.as_str(),

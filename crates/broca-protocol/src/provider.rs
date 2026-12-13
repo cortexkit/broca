@@ -275,6 +275,17 @@ pub struct ModelAttempt {
     /// Boxed because it is empty on most attempts and every provider event carries this type.
     #[serde(skip)]
     pub account_observation: Box<AttemptAccountObservation>,
+    /// Runner-local cost evidence for a request without a complete reply. The session loop
+    /// records it separately so old transport traces and completed attempts keep their bytes.
+    #[serde(skip)]
+    pub stopped_usage: Option<Box<StoppedAttemptUsage>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoppedAttemptUsage {
+    pub began: bool,
+    pub usage: Usage,
+    pub estimated: Vec<String>,
 }
 
 /// Measured complete wire records, not transport chunks or assembled output. Provider and model

@@ -117,7 +117,7 @@ pub(super) fn finished<W: Writer>(writer: &W, reason: RunFinishReason) -> Finish
     let run = run_state(writer);
     Finished {
         reason,
-        usage: (run.completed_steps > 0).then_some(run.usage),
+        usage: (run.completed_steps > 0 || run.usage != Usage::default()).then_some(run.usage),
         retries_used: run.retries_used,
         paused: None,
         sign_in: None,

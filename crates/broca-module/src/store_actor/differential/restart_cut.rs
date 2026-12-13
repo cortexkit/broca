@@ -333,6 +333,17 @@ impl Rig {
         auth_selection: Option<broca_records::record::AuthSelection>,
         live: Option<Box<dyn broca_core::Provider>>,
     ) -> Self {
+        Self::at_with_provider_and_events(dir, key, provider, auth_selection, live, None).await
+    }
+
+    async fn at_with_provider_and_events(
+        dir: std::path::PathBuf,
+        key: BindIdentity,
+        provider: Cutting,
+        auth_selection: Option<broca_records::record::AuthSelection>,
+        live: Option<Box<dyn broca_core::Provider>>,
+        events: Option<Arc<crate::step_events::StepEvents>>,
+    ) -> Self {
         let mut base = executor(Vec::new(), None);
         base.auth_selection.clone_from(&auth_selection);
         let executor = Arc::new(CutExecutor {
@@ -361,6 +372,10 @@ impl Rig {
             Arc::new(crate::store_open::StoreSlot::loaded(Arc::new(runtime))),
         )
         .with_idle_ttl(IDLE);
+        let opener = match events {
+            Some(events) => opener.with_step_events(events),
+            None => opener,
+        };
         Self {
             dir,
             key,

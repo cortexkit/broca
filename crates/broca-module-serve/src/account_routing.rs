@@ -2698,6 +2698,7 @@ fn attempt_reached_no_upstream(attempt: &ModelAttempt) -> bool {
 /// reported as `account_limit_exhausted` with the reset and window fields it recorded; every
 /// other attempt is `attempt`. The rate-limit headers travel exactly as received, under their
 /// lowercase names, whenever the response carried any.
+/// Stopped-attempt spend evidence is not an account observation and is never sent here.
 pub fn attempt_body(
     event_id: &str,
     admission_id: &str,
@@ -2813,7 +2814,8 @@ pub fn served_attempt_body(
 }
 
 /// `run_finished`: the run's terminal is durable. Carries the latest rate-limit headers the
-/// run saw, when it saw any. Routing ends the run's lease on it.
+/// run saw, when it saw any. Routing ends the run's lease on it. It does not carry run usage,
+/// which can include estimates for stopped attempts.
 pub fn run_finished_body(
     event_id: &str,
     admission_id: &str,

@@ -1,0 +1,467 @@
+use super::*;
+use broca_protocol::Usage;
+use cortexkit_role_llm_runner::step_events::StepFinished;
+use serde_json::json;
+
+struct Capture(mpsc::UnboundedSender<Vec<u8>>);
+
+#[async_trait]
+impl crate::step_events::StepEventPublisher for Capture {
+    async fn publish(&self, _: &str, body: Vec<u8>) -> Result<(), String> {
+        self.0.send(body).map_err(|error| error.to_string())
+    }
+}
+
+fn sample(name: &str, payload: impl serde::Serialize) {
+    let Some(dir) = std::env::var_os("BROCA_STOPPED_USAGE_SAMPLE_DIR") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut bytes = serde_json::to_vec_pretty(&payload).unwrap();
+    bytes.push(b'\n');
+    std::fs::write(dir.join(name), bytes).unwrap();
+}
+
+fn assert_subscription(fact: &AttemptFact) {
+    assert_eq!(
+        fact.auth_selection.as_deref(),
+        Some("oauth:anthropic:acct-1")
+    );
+    assert_eq!(
+        fact.charge_basis,
+        broca_core::ChargeBasis::SubscriptionIncluded
+    );
+}
+
+fn begin(usage: Option<Value>) -> Value {
+    let mut event = start("synthetic-stopped", SOURCE);
+    if let Some(usage) = usage {
+        event["message"]["usage"] = usage;
+    } else {
+        event["message"].as_object_mut().unwrap().remove("usage");
+    }
+    event
+}
+
+fn text() -> Vec<Value> {
+    vec![
+        begin(None),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hello world"}}),
+    ]
+}
+
+fn arguments() -> Vec<Value> {
+    vec![
+        begin(None),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_synthetic","name":"read","input":{}}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"exam"}}),
+    ]
+}
+
+async fn rig(url: &str, dir: std::path::PathBuf) -> Rig {
+    Rig::at_with_provider(
+        dir,
+        BindIdentity::new(
+            "/synthetic/stopped",
+            "synthetic-harness",
+            "synthetic-session",
+        ),
+        Cutting::new(0, Vec::new(), Vec::new()),
+        Some(frozen_selection()),
+        Some(provider(url)),
+    )
+    .await
+}
+
+async fn rig_with_events(
+    url: &str,
+    dir: std::path::PathBuf,
+) -> (Rig, mpsc::UnboundedReceiver<Vec<u8>>) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let events =
+        crate::step_events::StepEvents::start("synthetic-account", "broca", Arc::new(Capture(tx)))
+            .unwrap();
+    let rig = Rig::at_with_provider_and_events(
+        dir,
+        BindIdentity::new(
+            "/synthetic/stopped",
+            "synthetic-harness",
+            "synthetic-session",
+        ),
+        Cutting::new(0, Vec::new(), Vec::new()),
+        Some(frozen_selection()),
+        Some(provider(url)),
+        Some(Arc::new(events)),
+    )
+    .await;
+    (rig, rx)
+}
+
+async fn event(rx: &mut mpsc::UnboundedReceiver<Vec<u8>>) -> StepFinished {
+    let bytes =
+        broca_test_support::wait_for("the live step event", rx.recv(), || "no step event".into())
+            .await
+            .unwrap();
+    let event: StepFinished = serde_json::from_slice(&bytes).unwrap();
+    event.check().unwrap();
+    event
+}
+
+async fn send(rig: &Rig) {
+    let mut run = request("synthetic request");
+    run.model = ModelHandle::new("anthropic", SOURCE);
+    assert!(matches!(rig.send(run).await, SendOutcome::Active { .. }));
+}
+
+async fn stream(listener: &TcpListener, events: &[Value]) -> TcpStream {
+    let mut socket = request_socket(listener).await;
+    socket
+        .write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{}",
+                sse(events)
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    socket
+}
+
+async fn observed(rig: &Rig, field: &str) {
+    broca_test_support::wait_until("the transport to observe the provider event", || async {
+        let status = rig.status().await;
+        status["step"][field]
+            .as_u64()
+            .map(|_| ())
+            .ok_or_else(|| status.to_string())
+    })
+    .await;
+}
+
+async fn cancel_after(case: &str, events: Vec<Value>) -> (Rig, Usage) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (rig, mut hints) = rig_with_events(&url, scratch_dir()).await;
+    send(&rig).await;
+    let _socket = stream(&listener, &events).await;
+    observed(&rig, "last_content_at_ms").await;
+    rig.registry
+        .route_cancel(&rig.key, RunId("r1".into()))
+        .await
+        .unwrap();
+    rig.ended().await;
+    assert!(rig.replies().await.is_empty());
+    let rows = attempts(&rig).await;
+    let [(_, attempt)] = rows.as_slice() else {
+        panic!("expected one attempt: {rows:?}");
+    };
+    assert_eq!(attempt.outcome, "cancelled");
+    let usage = attempt
+        .stopped_usage
+        .expect("streaming cancel records usage");
+    assert_eq!(attempt.estimated, ["output_tokens", "input_tokens"]);
+    assert!(usage.input_tokens.is_some_and(|tokens| tokens > 0));
+    assert!(usage.output_tokens.is_some_and(|tokens| tokens > 0));
+    assert_eq!(usage.reasoning_tokens, None);
+    let rows = rig.view().await.records_from(0).await.unwrap();
+    let end = rows
+        .iter()
+        .find_map(|(_, record)| match record {
+            Record::StepEnd(end) => Some(end),
+            _ => None,
+        })
+        .expect("terminal stop closes its durable step");
+    assert_eq!(end.stopped, Some(true));
+    assert_eq!(end.usage, Some(usage));
+    assert_eq!(end.estimated, attempt.estimated);
+    let facts = attempt_facts(&rig);
+    assert_eq!(facts.len(), 1);
+    assert_subscription(&facts[0]);
+    assert_eq!(facts[0].estimated.as_ref(), Some(&attempt.estimated));
+    assert_eq!(facts[0].usage_by_model.as_ref().unwrap()[0].usage, usage);
+    let event = event(&mut hints).await;
+    assert_eq!(event.terminal_status, "cancelled");
+    assert_eq!(event.attempt_id, attempt.attempt_id);
+    assert!(event.message_id.is_none());
+    assert_eq!(event.input_tokens, usage.input_tokens);
+    assert_eq!(event.output_tokens, usage.output_tokens);
+    assert_eq!(event.estimated.as_ref(), Some(&attempt.estimated));
+    assert!(
+        broca_records::floor::read_floor(&rig.dir.join("feature-floor"))
+            .unwrap()
+            .contains("record-fields/v9")
+    );
+    sample(&format!("{case}.step.finished.v1.json"), event);
+    sample(&format!("{case}.model_attempt.json"), &facts[0]);
+    sample(
+        &format!("{case}.StepEnd.json"),
+        Record::StepEnd(end.clone()),
+    );
+    sample(&format!("{case}.run.result.json"), rig.result().await);
+    (rig, usage)
+}
+
+#[tokio::test]
+async fn stopped_usage_cancel_mid_text_records_cost_without_a_message() {
+    let (rig, usage) = cancel_after("cancel-text", text()).await;
+    let result = rig.result().await;
+    let projected: broca_protocol::usage::RunUsage =
+        serde_json::from_value(result["usage"].clone()).unwrap();
+    assert!(projected.consistent());
+    assert_eq!((projected.steps, projected.stopped_steps), (0, Some(1)));
+    assert_eq!(projected.output_tokens, usage.output_tokens);
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn stopped_usage_cancel_mid_tool_arguments_records_output_cost() {
+    let (rig, _) = cancel_after("cancel-arguments", arguments()).await;
+    assert!(rig
+        .view()
+        .await
+        .operations
+        .run
+        .as_ref()
+        .unwrap()
+        .open_batch
+        .is_none());
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn stopped_usage_interrupt_preserves_anthropic_message_start_input() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (original, mut hints) = rig_with_events(&url, scratch_dir()).await;
+    send(&original).await;
+    let _socket = stream(
+        &listener,
+        &[begin(Some(
+            json!({"input_tokens":31,"cache_read_input_tokens":9}),
+        ))],
+    )
+    .await;
+    observed(&original, "last_event_at_ms").await;
+    original.stop().await;
+    let rows = attempts(&original).await;
+    let [(_, attempt)] = rows.as_slice() else {
+        panic!("expected one attempt: {rows:?}");
+    };
+    assert_eq!(attempt.outcome, "sealed_in_flight");
+    assert_eq!(attempt.stopped_after_start, Some(true));
+    let usage = attempt.stopped_usage.expect("message_start reports input");
+    assert_eq!(usage.input_tokens, Some(31));
+    assert_eq!(usage.cached_input_tokens, Some(9));
+    assert_eq!(usage.output_tokens, None);
+    assert!(attempt.estimated.is_empty());
+    let event = event(&mut hints).await;
+    assert_eq!(event.terminal_status, "interrupted");
+    assert_eq!(event.input_tokens, Some(31));
+    assert_eq!(event.output_tokens, None);
+    assert!(event.estimated.is_none());
+    assert!(!original
+        .view()
+        .await
+        .records_from(0)
+        .await
+        .unwrap()
+        .iter()
+        .any(|(_, record)| matches!(record, Record::StepEnd(_))));
+    sample("interrupt.step.finished.v1.json", event);
+
+    // Let the resend close the run so the usage export can attribute the cut and resend separately.
+    let restarted = rig(&url, original.snapshot_dir(true)).await;
+    let serving = tokio::spawn(async move { respond(&listener, &sse(&completed_reply())).await });
+    restarted.recover().await;
+    restarted.ended().await;
+    serving.await.unwrap();
+    let facts = attempt_facts(&restarted);
+    let [cut, resent] = facts.as_slice() else {
+        panic!("expected a cut and its resend: {facts:?}")
+    };
+    assert_eq!(cut.attempt_id, attempt.attempt_id);
+    assert_eq!(cut.usage_by_model.as_ref().unwrap()[0].usage, usage);
+    assert_eq!(cut.estimated, None);
+    assert_subscription(cut);
+    assert_subscription(resent);
+    sample("interrupt.model_attempt.json", cut);
+    restarted.stop().await;
+}
+
+#[tokio::test]
+async fn stopped_usage_failure_before_first_event_never_invents_counters() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let rig = rig(
+        &format!("http://{}", listener.local_addr().unwrap()),
+        scratch_dir(),
+    )
+    .await;
+    send(&rig).await;
+    let mut socket = request_socket(&listener).await;
+    socket
+        .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    drop(socket);
+    rig.ended().await;
+    let rows = attempts(&rig).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].1.stopped_usage, None);
+    assert_ne!(rows[0].1.stopped_after_start, Some(true));
+    assert!(rows[0].1.estimated.is_empty());
+    assert_eq!(attempt_facts(&rig)[0].estimated, None);
+    rig.stop().await;
+}
+
+fn completed_reply() -> Vec<Value> {
+    let mut reply = text();
+    reply[0] = start("synthetic-completed", SOURCE);
+    reply.push(json!({"type":"content_block_stop","index":0}));
+    reply.extend(done("end_turn"));
+    reply
+}
+
+#[tokio::test]
+async fn stopped_usage_crash_cut_is_billed_once_beside_the_identical_resend() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let original = rig(&url, scratch_dir()).await;
+    send(&original).await;
+    let _socket = stream(&listener, &text()).await;
+    observed(&original, "last_content_at_ms").await;
+    let (restarted, mut hints) = rig_with_events(&url, original.snapshot_dir(true)).await;
+    original.stop().await;
+    let serving = tokio::spawn(async move { respond(&listener, &sse(&completed_reply())).await });
+    restarted.recover().await;
+    restarted.ended().await;
+    serving.await.unwrap();
+    let rows = attempts(&restarted).await;
+    let [(_, cut), (_, completed)] = rows.as_slice() else {
+        panic!("expected a cut and its resend: {rows:?}");
+    };
+    assert_eq!(cut.outcome, "unknown");
+    assert_eq!(cut.estimated, ["input_tokens"]);
+    assert_eq!(cut.sent_at_ms, None);
+    assert_eq!(cut.request_body_len, completed.request_body_len);
+    assert_eq!(cut.request_body_sha256, completed.request_body_sha256);
+    let input = cut.request_body_len.div_ceil(4);
+    assert_eq!(
+        cut.stopped_usage,
+        Some(Usage {
+            input_tokens: Some(input),
+            ..Usage::default()
+        })
+    );
+    assert_eq!(completed.outcome, "complete");
+    assert!(completed.estimated.is_empty());
+    assert_ne!(cut.attempt_id, completed.attempt_id);
+    let facts = attempt_facts(&restarted);
+    assert_eq!(facts.len(), 2);
+    facts.iter().for_each(assert_subscription);
+    assert_eq!(facts[0].sent_at_ms, None);
+    assert_eq!(
+        facts[0].usage_by_model.as_ref().unwrap()[0].usage,
+        cut.stopped_usage.unwrap()
+    );
+    let completed_hint = event(&mut hints).await;
+    assert_eq!(completed_hint.terminal_status, "completed");
+    assert_eq!(completed_hint.attempt_id, completed.attempt_id);
+    assert!(matches!(
+        hints.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    let priced = facts
+        .iter()
+        .flat_map(|fact| fact.usage_by_model.iter().flatten())
+        .map(|share| share.usage.input_tokens.unwrap())
+        .sum::<u64>();
+    assert_eq!(priced, input + 20);
+    let result = restarted.result().await;
+    let usage: broca_protocol::usage::RunUsage =
+        serde_json::from_value(result["usage"].clone()).unwrap();
+    assert!(usage.consistent());
+    assert_eq!((usage.steps, usage.stopped_steps), (1, Some(1)));
+    assert_eq!(usage.input_tokens, Some(priced));
+    assert_eq!(usage.output_tokens, Some(3));
+    assert_eq!(usage.estimated.as_deref().unwrap(), ["input_tokens"]);
+    assert_eq!(restarted.replies().await, ["hello world"]);
+    sample("hard-crash.model_attempt.json", &facts[0]);
+    sample("hard-crash.run.result.json", result);
+    restarted.stop().await;
+}
+
+#[tokio::test]
+async fn stopped_usage_completed_step_stays_provider_measured() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (rig, mut hints) = rig_with_events(
+        &format!("http://{}", listener.local_addr().unwrap()),
+        scratch_dir(),
+    )
+    .await;
+    send(&rig).await;
+    respond(&listener, &sse(&completed_reply())).await;
+    rig.ended().await;
+    let rows = attempts(&rig).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].1.stopped_usage, None);
+    assert!(rows[0].1.estimated.is_empty());
+    assert_ne!(rows[0].1.stopped_after_start, Some(true));
+    for (field, value) in [("input_tokens", 20), ("output_tokens", 3)] {
+        assert_eq!(rig.result().await["usage"][field], value);
+    }
+    assert!(rig.result().await["usage"].get("estimated").is_none());
+    let mut fact = attempt_facts(&rig).remove(0);
+    assert_subscription(&fact);
+    assert!(fact.estimated.is_none());
+    assert_eq!(
+        fact.usage_by_model.as_ref().unwrap()[0].usage.output_tokens,
+        Some(3)
+    );
+    let mut hint = event(&mut hints).await;
+    assert_eq!(hint.terminal_status, "completed");
+    assert!(hint.estimated.is_none());
+
+    // Keep presence and ordering intact while replacing per-run identities and wall times.
+    let attempt_id = "00000000000000000000000000000001".to_owned();
+    let mut attempt = rows[0].1.clone();
+    attempt.attempt_id = attempt.attempt_id.map(|_| attempt_id.clone());
+    attempt.ts_ms = 200;
+    attempt.sent_at_ms = attempt.sent_at_ms.map(|_| 100);
+    attempt.first_content_at_ms = attempt.first_content_at_ms.map(|_| 120);
+    attempt.last_content_at_ms = attempt.last_content_at_ms.map(|_| 130);
+    fact.attempt_id = fact.attempt_id.map(|_| attempt_id.clone());
+    fact.fact_id = "synthetic-completed-fact".into();
+    for share in fact.usage_by_model.iter_mut().flatten() {
+        share.segment_fact_id = "synthetic-completed-segment".into();
+    }
+    fact.sent_at_ms = fact.sent_at_ms.map(|_| 100);
+    fact.recorded_at_ms = 200;
+    hint.log_incarnation = "00000000000000000000000000000002".into();
+    hint.message_id = hint.message_id.map(|_| "synthetic-assistant".into());
+    hint.attempt_id = hint.attempt_id.map(|_| attempt_id);
+    hint.started_at_ms = 100;
+    hint.finished_at_ms = 200;
+    hint.sent_to_last_content_ms = hint.sent_to_last_content_ms.map(|_| 30);
+    hint.first_to_last_content_ms = hint.first_to_last_content_ms.map(|_| 10);
+    let records = rig.view().await.records_from(0).await.unwrap();
+    let end = records
+        .iter()
+        .find_map(|(_, record)| matches!(record, Record::StepEnd(_)).then_some(record))
+        .unwrap();
+    let hex = |body: Vec<u8>| {
+        body.into_iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    let bytes = json!({
+        "Attempt": hex(Record::Attempt(Box::new(attempt)).encode_body()),
+        "StepEnd": hex(end.encode_body()),
+        "model_attempt": serde_json::to_string(&fact).unwrap(),
+        "step.finished.v1": serde_json::to_string(&hint).unwrap()
+    });
+    sample("completed-bytes.json", bytes);
+    rig.stop().await;
+}
