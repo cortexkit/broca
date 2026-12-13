@@ -10,7 +10,8 @@
       "broca/record-fields-v5",
       "broca/record-fields-v6",
       "broca/record-fields-v7",
-      "broca/record-fields-v8"
+      "broca/record-fields-v8",
+      "broca/record-fields-v9"
     ],
     "writes": {
       "broca-session": "broca/record-fields-v8"

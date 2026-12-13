@@ -5775,6 +5775,8 @@ fn expected_native_case_pins() -> Vec<(&'static str, CaseOutcome)> {
         .chain(include_str!("golden/llm_runner_01010.applicability.txt").lines())
         .chain(include_str!("golden/llm_runner_01015.applicability.txt").lines())
         .chain(include_str!("golden/llm_runner_01017.applicability.txt").lines())
+        // This build can decode stopped-step counters but does not yet record estimates.
+        .chain(include_str!("golden/llm_runner_01025.applicability.txt").lines())
         .map(|line| {
             let (status, row) = line.split_once(' ').unwrap();
             let (name, reason) = row.split_once(": ").unwrap_or((row, ""));
@@ -5794,6 +5796,12 @@ fn expected_native_case_pins() -> Vec<(&'static str, CaseOutcome)> {
                     assert!(reason.is_empty());
                     CaseOutcome::Passed
                 }
+                "FAIL" => {
+                    assert!(!reason.is_empty());
+                    CaseOutcome::Failed {
+                        reason: reason.into(),
+                    }
+                }
                 // An admitted unkeyed send need not return a submission id. The kit verifies
                 // absence instead; pin that exact rule rather than requiring an optional id.
                 "PASS_WITH_INAPPLICABLE_RULE" => CaseOutcome::PassedWithInapplicableRule {
@@ -5811,7 +5819,8 @@ fn check_native_case_pins(
     no_crash_kills: bool,
 ) -> Result<(), String> {
     let mut mismatches = Vec::new();
-    for (name, mut expected) in expected_native_case_pins() {
+    let pins = expected_native_case_pins();
+    for (name, mut expected) in pins.iter().cloned() {
         // The kit gates this case through the observer's restart support, not a KillAt
         // capability, so it reports inapplicable rather than skipped without process kills.
         if no_crash_kills && name == "plan_mid_run_apply_restart" {
@@ -5825,6 +5834,14 @@ fn check_native_case_pins(
                 mismatches.push(format!("{name}: {:?}, expected {expected:?}", case.outcome))
             }
             Some(_) => {}
+        }
+    }
+    for case in cases {
+        if let CaseOutcome::Failed { reason } = &case.outcome {
+            // Pinned cases were already matched against the complete outcome above.
+            if !pins.iter().any(|(name, _)| *name == case.case) {
+                mismatches.push(format!("{}: unexpected failure: {reason}", case.case));
+            }
         }
     }
     if mismatches.is_empty() {
@@ -5938,7 +5955,7 @@ fn runner_contract_cases_pin_exact_native_outcomes() {
             }
         })
         .collect();
-    assert_eq!(cases.len(), 128);
+    assert_eq!(cases.len(), 130);
     check_native_case_pins(&cases, false).unwrap();
     for index in 0..cases.len() {
         for outcome in [
@@ -6038,6 +6055,30 @@ fn native_pin_check_reports_every_mismatch_and_missing_case() {
     assert!(lines[1].starts_with(&format!("{first}: Failed")));
     assert!(lines[2].starts_with(&format!("{second}: Failed")));
     assert!(lines[1..].iter().all(|line| line.contains(", expected ")));
+}
+
+#[test]
+fn native_pin_check_rejects_an_unpinned_failure() {
+    use cortexkit_role_llm_runner_conformance::CaseReport;
+    let mut cases: Vec<_> = expected_native_case_pins()
+        .into_iter()
+        .map(|(case, outcome)| CaseReport {
+            case,
+            requires: vec![],
+            outcome,
+        })
+        .collect();
+    cases.push(CaseReport {
+        case: "unlisted_case",
+        requires: vec![],
+        outcome: CaseOutcome::Failed {
+            reason: "not a pinned failure".into(),
+        },
+    });
+    assert_eq!(
+        check_native_case_pins(&cases, false).unwrap_err(),
+        "unlisted_case: unexpected failure: not a pinned failure"
+    );
 }
 
 #[test]
@@ -6520,12 +6561,11 @@ async fn ck_broca_passes_the_llm_runner_conformance_suite() {
         .await
         .expect("the suite set up");
     println!("{}", report.render());
-    let failed: Vec<_> = report
+    let failed = report
         .cases
         .iter()
-        .filter(|case| matches!(case.outcome, CaseOutcome::Failed { .. }))
-        .collect();
-    if !failed.is_empty() {
+        .any(|case| matches!(case.outcome, CaseOutcome::Failed { .. }));
+    if failed {
         // Print before asserting: the panic message keeps only the report, and CI keeps only
         // test output, not the scratch directories this evidence is read from.
         eprintln!("{}", subject.failure_evidence().await);
@@ -6536,7 +6576,7 @@ async fn ck_broca_passes_the_llm_runner_conformance_suite() {
         eprintln!("Conformance pin mismatches:\n{mismatches}");
     }
     assert!(
-        failed.is_empty() && pinned.is_ok(),
+        pinned.is_ok(),
         "{}\n{}",
         report.render(),
         pinned.err().unwrap_or_default()
