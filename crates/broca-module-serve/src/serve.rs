@@ -226,6 +226,7 @@ fn emit_request_log(
                 media_view_us = media.map(|t| t.view_us),
                 media_actor_us = media.map(|t| t.actor_us),
                 media_lookup_us = media.map(|t| t.lookup_us),
+                media_index = media.and_then(|t| t.index.map(|i| i.as_str())),
                 media_object_io_us = media.map(|t| t.object_io_us),
                 media_object_verify_us = media.map(|t| t.object_verify_us),
                 media_reply_us = media.map(|t| t.reply_us),

@@ -898,6 +898,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             };
             let _ = reply.send(crate::actor::ReleaseOutcome::Released(state));
         }
+        if matches!(exit, Exit::Idle | Exit::Parked(_)) {
+            tracing::info!(
+                session = %broca_core::session_addr(&key),
+                reason = exit.close_reason(),
+                "session closed idle"
+            );
+        }
         life.registry.note_actor_close(exit.close_reason());
         match exit {
             Exit::Cut(reply) => {

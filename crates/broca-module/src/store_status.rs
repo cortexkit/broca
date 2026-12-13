@@ -175,6 +175,26 @@ impl RunFacts {
 /// from a run's start record and setup parts, neither of which ever changes, under the same key
 /// and at most [`SettledRuns::CAPACITY`] of them. Tool modules ask it about a run on every call,
 /// and without the cache each answer read the run's start and setup parts again.
+/// Why the in-memory picture index for a session was dropped.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ForgetMediaReason {
+    MoveRelease,
+    MoveActivate,
+    RestoreFence,
+    Retention,
+}
+
+impl ForgetMediaReason {
+    pub(crate) fn as_str(&self) -> &'static str {
+        match self {
+            Self::MoveRelease => "move_release",
+            Self::MoveActivate => "move_activate",
+            Self::RestoreFence => "restore_fence",
+            Self::Retention => "retention",
+        }
+    }
+}
+
 pub struct SettledRuns {
     inner: Mutex<SettledInner>,
     admissions: Mutex<KeptAdmissions>,
@@ -433,20 +453,29 @@ impl SettledRuns {
 
     /// Clears the cached index and verified media bytes for a session whose records may have
     /// been replaced.
-    pub(crate) fn forget_media(&self, addr: &str) {
+    pub(crate) fn forget_media(&self, addr: &str, reason: ForgetMediaReason) {
         self.media_generations.forget(addr, || {
-            self.media_indices.forget(addr);
+            let dropped_index = self.media_indices.forget(addr);
             let mut kept = self.media.lock().unwrap();
             let mut removed = 0;
+            let mut dropped_medium = false;
             kept.media.retain(|(session, ..), (_, (_, bytes))| {
                 if session != addr {
                     return true;
                 }
+                dropped_medium = true;
                 removed += bytes.as_ref().map_or(0, |bytes| bytes.len());
                 false
             });
             kept.order.retain(|(session, ..)| session != addr);
             kept.bytes -= removed;
+            if dropped_index || dropped_medium {
+                tracing::info!(
+                    session = %addr,
+                    reason = reason.as_str(),
+                    "picture index dropped"
+                );
+            }
         });
     }
 

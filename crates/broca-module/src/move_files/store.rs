@@ -295,7 +295,9 @@ impl FileCutArtifacts {
                     }
                     _ => return Err(unavailable("unknown release target")),
                 };
-                runtime.settled_runs().forget_media(&addr.0);
+                runtime
+                    .settled_runs()
+                    .forget_media(&addr.0, crate::store_status::ForgetMediaReason::MoveRelease);
                 released.map_err(failure)?;
                 self.registry.end_parked_subscribers(&plan.session);
                 match &release.target {
@@ -407,7 +409,10 @@ impl FileCutArtifacts {
                     runtime.deployment(),
                     &self.state_root,
                 );
-                runtime.settled_runs().forget_media(&addr.0);
+                runtime.settled_runs().forget_media(
+                    &addr.0,
+                    crate::store_status::ForgetMediaReason::MoveActivate,
+                );
                 activated.map_err(failure)?;
                 move_fence::unlink(&sidecar.with_extension("moved")).map_err(unavailable)?;
             }

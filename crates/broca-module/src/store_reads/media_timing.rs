@@ -5,6 +5,28 @@ use std::future::Future;
 use std::time::Duration;
 use tokio::time::Instant;
 
+/// How this read got the session's picture lookup index.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MediaIndexOutcome {
+    /// This read ran the index build.
+    Built,
+    /// The index was already in memory, or the read was answered from actor memory or
+    /// the verified-bytes cache without scanning.
+    Kept,
+    /// This read waited for another read's build.
+    Waited,
+}
+
+impl MediaIndexOutcome {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Built => "built",
+            Self::Kept => "kept",
+            Self::Waited => "waited",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct MediaReadTiming {
     pub wait_us: u64,
@@ -17,6 +39,7 @@ pub struct MediaReadTiming {
     pub object_io_us: u64,
     pub object_verify_us: u64,
     pub reply_us: u64,
+    pub index: Option<MediaIndexOutcome>,
 }
 
 tokio::task_local! {
@@ -82,6 +105,12 @@ pub(super) fn object(io: Duration, verify: Duration) {
     record(|timing| {
         timing.object_io_us += micros(io);
         timing.object_verify_us += micros(verify);
+    });
+}
+
+pub(crate) fn set_index(outcome: MediaIndexOutcome) {
+    record(|timing| {
+        timing.index = Some(outcome);
     });
 }
 

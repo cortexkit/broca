@@ -97,6 +97,7 @@ impl MediaIndices {
         let key = Key::of(addr, session);
         let Some(flight) = generation.current(|| self.start_lookup(key)) else {
             // The caller can finish its snapshot read, but must not seed the restored history.
+            super::media_timing::set_index(super::media_timing::MediaIndexOutcome::Kept);
             return session.named_media(sha256).await;
         };
         self.finish_lookup(flight, sha256, |base| async move {
@@ -168,9 +169,12 @@ impl MediaIndices {
         sha256: &str,
         scan: impl FnOnce(Option<(Position, Indexed)>) -> F,
     ) -> Result<Option<NamedMedium>, E> {
-        let index = flight
+        let pre_filled = flight.cell.get().is_some();
+        let built = std::sync::atomic::AtomicBool::new(false);
+        let outcome = flight
             .cell
             .get_or_try_init(|| async {
+                built.store(true, std::sync::atomic::Ordering::Relaxed);
                 let base = {
                     let mut state = self.0.lock().unwrap();
                     state.loads += 1;
@@ -191,7 +195,18 @@ impl MediaIndices {
                 };
                 scan(base.and_then(|(position, cell)| Some((position, cell.get()?.clone())))).await
             })
-            .await?;
+            .await;
+        {
+            let outcome = if built.load(std::sync::atomic::Ordering::Relaxed) {
+                super::media_timing::MediaIndexOutcome::Built
+            } else if pre_filled {
+                super::media_timing::MediaIndexOutcome::Kept
+            } else {
+                super::media_timing::MediaIndexOutcome::Waited
+            };
+            super::media_timing::set_index(outcome);
+        }
+        let index = outcome?;
         let mut state = self.0.lock().unwrap();
         if let Some(entry) = state
             .entries
@@ -241,7 +256,7 @@ impl MediaIndices {
         }
     }
 
-    pub(crate) fn forget(&self, addr: &str) {
+    pub(crate) fn forget(&self, addr: &str) -> bool {
         let mut state = self.0.lock().unwrap();
         let keys: Vec<_> = state
             .entries
@@ -249,9 +264,11 @@ impl MediaIndices {
             .filter(|key| key.addr == addr)
             .cloned()
             .collect();
+        let dropped = !keys.is_empty();
         for key in keys {
             state.remove(&key);
         }
+        dropped
     }
 }
 
@@ -356,6 +373,80 @@ mod tests {
         assert_eq!(first.await, Ok(None));
         assert_eq!(second.await, Ok(None));
         assert_eq!(cache.memory().entries, 1);
+    }
+
+    #[tokio::test]
+    async fn media_index_timing_reports_built_then_kept() {
+        use super::super::media_timing;
+        let cache = MediaIndices::default();
+        let scan = |_| async { Ok::<_, ()>(Indexed::default()) };
+        let untouched = media_timing::with_media_timing(true, async {
+            media_timing::current().and_then(|timing| timing.index)
+        })
+        .await;
+        assert_eq!(untouched, None);
+        let built = media_timing::with_media_timing(true, async {
+            cache.lookup(key(10), "digest", scan).await.unwrap();
+            media_timing::current().and_then(|timing| timing.index)
+        })
+        .await;
+        assert_eq!(built, Some(media_timing::MediaIndexOutcome::Built));
+        let kept = media_timing::with_media_timing(true, async {
+            cache.lookup(key(10), "digest", scan).await.unwrap();
+            media_timing::current().and_then(|timing| timing.index)
+        })
+        .await;
+        assert_eq!(kept, Some(media_timing::MediaIndexOutcome::Kept));
+    }
+
+    #[tokio::test]
+    async fn media_index_timing_reports_waited_for_coalesced_build() {
+        use super::super::media_timing;
+        use std::sync::Arc;
+        let cache = Arc::new(MediaIndices::default());
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let started_tx = std::sync::Mutex::new(Some(started_tx));
+        let first_cache = Arc::clone(&cache);
+        let first = tokio::spawn(media_timing::with_media_timing(true, async move {
+            first_cache
+                .lookup(key(10), "first", |_| async {
+                    started_tx.lock().unwrap().take().unwrap().send(()).unwrap();
+                    release_rx.await.unwrap();
+                    Ok::<_, ()>(Indexed::default())
+                })
+                .await
+                .unwrap();
+            media_timing::current().and_then(|timing| timing.index)
+        }));
+        started_rx.await.unwrap();
+        let second_cache = Arc::clone(&cache);
+        let second = tokio::spawn(media_timing::with_media_timing(true, async move {
+            second_cache
+                .lookup(key(10), "second", |_| async {
+                    panic!("a coalesced read must not scan");
+                    #[allow(unreachable_code)]
+                    Ok::<_, ()>(Indexed::default())
+                })
+                .await
+                .unwrap();
+            media_timing::current().and_then(|timing| timing.index)
+        }));
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while cache.memory().hits != Some(1) {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the second read never joined the in-flight build"
+            );
+            tokio::task::yield_now().await;
+        }
+        release_tx.send(()).unwrap();
+        let (first, second) = tokio::join!(first, second);
+        assert_eq!(first.unwrap(), Some(media_timing::MediaIndexOutcome::Built));
+        assert_eq!(
+            second.unwrap(),
+            Some(media_timing::MediaIndexOutcome::Waited)
+        );
     }
 
     #[tokio::test]

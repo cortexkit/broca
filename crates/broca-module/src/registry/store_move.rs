@@ -87,7 +87,10 @@ impl Drop for RestoreFence {
         // A repair can cut back the same log or republish an older head. Discard the cached
         // index and verified media bytes before returning the session lease.
         if let Some(runtime) = &self.runtime {
-            runtime.settled_runs().forget_media(&self._mark.address);
+            runtime.settled_runs().forget_media(
+                &self._mark.address,
+                crate::store_status::ForgetMediaReason::RestoreFence,
+            );
         }
     }
 }

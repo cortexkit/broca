@@ -636,12 +636,16 @@ async fn stored_media<B: SessionBackend>(
     });
     let (medium, bytes) = match kept {
         Some((medium, Some(bytes))) => {
+            media_timing::set_index(media_timing::MediaIndexOutcome::Kept);
             drop(lookup);
             (medium, Ok(bytes))
         }
         found => {
             let medium = match found {
-                Some((medium, None)) => medium,
+                Some((medium, None)) => {
+                    media_timing::set_index(media_timing::MediaIndexOutcome::Kept);
+                    medium
+                }
                 _ => {
                     // An actor tries its own memory first; only a read delegated to storage
                     // starts or waits for a shared scan of the stored records.
@@ -652,7 +656,10 @@ async fn stored_media<B: SessionBackend>(
                                 .get(addr, session, sha256, generation)
                                 .await
                         }
-                        None => session.named_media(sha256).await,
+                        None => {
+                            media_timing::set_index(media_timing::MediaIndexOutcome::Kept);
+                            session.named_media(sha256).await
+                        }
                     };
                     match found.map_err(|error| {
                         crate::store_read::read_failed(&session.head().triple, None, error)

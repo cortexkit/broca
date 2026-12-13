@@ -3490,9 +3490,10 @@ impl LineageRegistry {
         self.inner.opener.retire_session_transport(key);
         self.inner.cache.remove(key);
         if let Some(runtime) = self.store_runtime() {
-            runtime
-                .settled_runs()
-                .forget_media(&broca_core::session_addr(key));
+            runtime.settled_runs().forget_media(
+                &broca_core::session_addr(key),
+                crate::store_status::ForgetMediaReason::Retention,
+            );
         }
         true
     }
