@@ -664,6 +664,32 @@ mod tests {
         path
     }
 
+    fn launch_probe_source() -> PathBuf {
+        // The Linux launch tests need a real executable, not every test and its debug info
+        // in each scratch copy. Keep the harness on macOS and Windows for their native checks.
+        if cfg!(target_os = "linux") {
+            PathBuf::from("/bin/echo")
+        } else {
+            std::env::current_exe().unwrap()
+        }
+    }
+
+    fn assert_launch_probe_output(output: std::process::Output, expected_test: &str) {
+        assert!(
+            output.status.success(),
+            "published executable failed ({}): {}",
+            crate::process::describe_exit_status(output.status),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        if cfg!(target_os = "linux") {
+            // echo prints the same argument that asks the harness to list its tests.
+            assert_eq!(stdout, "--list\n");
+        } else {
+            assert!(stdout.contains(expected_test), "{stdout}");
+        }
+    }
+
     fn publish_pruning_once(built: &Path, once: &OnceLock<()>) -> PathBuf {
         publish_binaries_with_pruning(&[(built, dev_file_name(built))], once).remove(0)
     }
@@ -871,7 +897,7 @@ mod tests {
     fn concurrent_launch_recovers_after_pruning() {
         let scratch = fixture("prune-launch-race");
         let built = scratch.join(format!("ck-probe{}", std::env::consts::EXE_SUFFIX));
-        fs::copy(std::env::current_exe().unwrap(), &built).unwrap();
+        fs::copy(launch_probe_source(), &built).unwrap();
         let published = ckdev_binary(&built, &scratch);
         let directory = published.parent().unwrap();
         age_directory(directory);
@@ -906,14 +932,10 @@ mod tests {
             let output =
                 retry_executable_file_busy(|| Command::new(&recreated).arg("--list").output())
                     .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
+            assert_launch_probe_output(
+                output,
+                "ckdev::tests::concurrent_launch_recovers_after_pruning: test",
             );
-            assert!(String::from_utf8(output.stdout)
-                .unwrap()
-                .contains("ckdev::tests::concurrent_launch_recovers_after_pruning: test"));
         });
     }
 
@@ -1374,7 +1396,7 @@ mod tests {
 
         let scratch = fixture("etxtbsy");
         let test_executable = std::env::current_exe().unwrap();
-        let published = ckdev_binary(&test_executable, &scratch);
+        let published = ckdev_binary(launch_probe_source(), &scratch);
         let ready = scratch.join("writer-ready");
         let release = scratch.join("writer-release");
         let writer = OpenOptions::new().write(true).open(&published).unwrap();
@@ -1464,6 +1486,46 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn launch_races_fit_a_small_file_budget() {
+        let cases = [
+            "ckdev::tests::concurrent_launch_recovers_after_pruning",
+            "ckdev::tests::concurrent_publishers_only_expose_complete_executables",
+            "ckdev::tests::published_executables_retry_etxtbsy_after_an_inherited_writer_closes",
+        ];
+        // The child can run the original harness, but should not need to write it to scratch.
+        // Limit only the child, turning oversized writes into file-too-large errors.
+        let output = Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"trap '' XFSZ && ulimit -f 2048 && exec "$@""#,
+                "ckdev-file-budget",
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "--test-threads=1",
+                "--format=pretty",
+                "--color=never",
+            ])
+            .args(cases)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "launch tests failed under the file-size limit ({}):\n{stdout}\n{}",
+            crate::process::describe_exit_status(output.status),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // Libtest can exit successfully without running anything if a filter matches nothing.
+        for case in cases {
+            let expected = format!("test {case} ... ok");
+            assert!(stdout.lines().any(|line| line == expected), "{stdout}");
+        }
+    }
+
     /// A complete copy that another publisher put in place while this one was copying is left
     /// exactly as it is. On Windows a replacing rename would briefly open it for deletion and
     /// fail a daemon's launch of it; on Unix it would swap the file under a rig that compares a
@@ -1524,7 +1586,7 @@ mod tests {
             std::env::consts::EXE_SUFFIX
         ));
         fs::create_dir_all(built.parent().unwrap()).unwrap();
-        fs::copy(std::env::current_exe().unwrap(), &built).unwrap();
+        fs::copy(launch_probe_source(), &built).unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1614,13 +1676,9 @@ mod tests {
         );
         let output =
             retry_executable_file_busy(|| Command::new(&paths[0]).arg("--list").output()).unwrap();
-        assert!(
-            output.status.success(),
-            "published executable failed: {}",
-            crate::process::describe_exit_status(output.status)
+        assert_launch_probe_output(
+            output,
+            "ckdev::tests::concurrent_publishers_only_expose_complete_executables: test",
         );
-        assert!(String::from_utf8(output.stdout).unwrap().contains(
-            "ckdev::tests::concurrent_publishers_only_expose_complete_executables: test"
-        ));
     }
 }
