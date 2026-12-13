@@ -1,0 +1,4 @@
+{"type":"tool_input_delta","tool_call_id":"c1","tool_name":"read","delta":"{\"path\":"}
+{"type":"tool_input_delta","tool_call_id":"c1","delta":"\"a\",\"b\""}
+{"type":"tool_input_delta","tool_call_id":"c1","delta":":1}"}
+{"type":"text_delta","message_id":"a1","delta":"after"}

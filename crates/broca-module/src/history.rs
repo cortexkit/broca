@@ -119,8 +119,13 @@ pub fn project(entry: &SessionReadMessage, limits: Option<&Limits>) -> DisplayRo
                 ContentBlock::Reasoning { text, .. } => {
                     DisplayPart::Reasoning(TextPart::new(key, text))
                 }
+                // A Responses reasoning item shows its readable summary as reasoning, as
+                // llm-runner's shared projections do; without one it stays an opaque placeholder.
                 ContentBlock::RedactedReasoning { .. } => {
-                    DisplayPart::Other(OtherPart::new(key, "redacted_reasoning"))
+                    match broca_protocol::display::reasoning_summary(block) {
+                        Some(summary) => DisplayPart::Reasoning(TextPart::new(key, summary)),
+                        None => DisplayPart::Other(OtherPart::new(key, "redacted_reasoning")),
+                    }
                 }
                 // Anthropic's server-side fallback handoff: shown as a typed placeholder so the
                 // part keys of the parts after it do not shift.
@@ -611,6 +616,48 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A Responses reasoning item with a readable summary is shown as reasoning with that summary,
+    /// as llm-runner's shared projections show it; one with no summary, and opaque reasoning of
+    /// any other format, stays an `other` placeholder.
+    #[test]
+    fn responses_reasoning_summaries_project_as_reasoning() {
+        let item = |summary: Value| {
+            json!({"type":"reasoning","id":"rs","summary":summary,"encrypted_content":"opaque"})
+                .to_string()
+        };
+        let entry: SessionReadMessage = serde_json::from_value(json!({
+            "ordinal": 1, "mid": "m0", "written_at": 1,
+            "message": {"role": "assistant", "content": [
+                {"type":"redacted_reasoning","provider_format":"open_ai_responses",
+                    "data": item(json!([{"type":"summary_text","text":"Weighing it."}]))},
+                {"type":"redacted_reasoning","provider_format":"open_ai_responses_chatgpt",
+                    "data": item(json!([{"type":"summary_text","text":"Also."}]))},
+                {"type":"redacted_reasoning","provider_format":"open_ai_responses",
+                    "data": item(json!([]))},
+                {"type":"redacted_reasoning","data":"anthropic-redacted"},
+                {"type":"text","text":"Done."}
+            ]}
+        }))
+        .unwrap();
+        let row = serde_json::to_value(project(&entry, None)).unwrap();
+        let parts: Vec<_> = row["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|part| (part["type"].clone(), part["text"].clone()))
+            .collect();
+        assert_eq!(
+            parts,
+            [
+                (json!("reasoning"), json!("Weighing it.")),
+                (json!("reasoning"), json!("Also.")),
+                (json!("other"), Value::Null),
+                (json!("other"), Value::Null),
+                (json!("text"), json!("Done.")),
+            ]
+        );
     }
 
     #[test]

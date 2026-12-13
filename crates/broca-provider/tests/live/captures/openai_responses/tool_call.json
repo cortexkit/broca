@@ -4,6 +4,7 @@
   "normalized_events": [
     "Control(StreamStart { warnings: [] })",
     "Control(StepStarted { step_id: StepId(1) })",
+    "Display(BlockStarted { mid: None, order: 0, kind: \"tool_call\", tool_call_id: Some(ToolCallId(\"00000000-0000-4000-8000-000000000042\")), name: Some(\"read_file\") })",
     "Display(ToolInputDelta { tool_call_id: ToolCallId(\"00000000-0000-4000-8000-000000000042\"), delta: \"{\\\"\" })",
     "Display(ToolInputDelta { tool_call_id: ToolCallId(\"00000000-0000-4000-8000-000000000042\"), delta: \"path\" })",
     "Display(ToolInputDelta { tool_call_id: ToolCallId(\"00000000-0000-4000-8000-000000000042\"), delta: \"\\\":\\\"\" })",

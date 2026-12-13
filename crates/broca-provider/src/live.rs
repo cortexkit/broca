@@ -86,6 +86,10 @@ impl Provider for LiveAnthropicProvider {
         self.inner.reasoning_is_prefix_bound()
     }
 
+    fn announces_block_order(&self) -> bool {
+        self.inner.announces_block_order()
+    }
+
     fn structured_output_grammar_rejection(&self, error: &broca_protocol::ProviderError) -> bool {
         self.inner.structured_output_grammar_rejection(error)
     }

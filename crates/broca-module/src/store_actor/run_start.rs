@@ -278,6 +278,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             note_route,
             rebuild_point: prepared.rebuild_point,
             shutdown_seal: Some(seal.clone()),
+            ordered_display: self.fanout.as_ref().map(|fanout| {
+                Arc::new(crate::store_fanout::OrderedSink(fanout.display().1))
+                    as Arc<dyn broca_core::output_events::OrderedDisplaySink>
+            }),
             ..Default::default()
         };
         let tool_media = Arc::new(broca_session_loop::PendingMedia::default());
@@ -301,7 +305,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             }
             _ => None,
         };
-        let (writer, link) = ActorWriter::new(
+        let (writer, mut link) = ActorWriter::new(
             &self.session,
             Some(Arc::clone(&tool_media) as Arc<dyn broca_core::tool_media::MediaCapture>),
         );
@@ -320,6 +324,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 let display = fanout.display();
                 display.0.set_run_status_source(run_id.clone(), &step);
                 crate::store_fanout::drain_display(events, display);
+                // A message's display events are published before the append that ends it.
+                link.flushing_display(out.clone());
             }
             // Without subscriptions the run's output is drained so it never waits on a full
             // channel.

@@ -99,7 +99,7 @@ async fn subscribed_actor(
         .with_readers(Arc::new(move || backend));
     let (sink, deliveries) = mpsc::channel(4096);
     assert_eq!(
-        actor.subscribe(FromCursor::Start, true, sink),
+        actor.subscribe(FromCursor::Start, true, false, sink),
         SubscribeOutcome::Attached
     );
     broca_test_support::wait_until("the live projection is seeded", || {

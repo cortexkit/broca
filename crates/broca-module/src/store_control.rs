@@ -206,6 +206,40 @@ pub struct StoreControl {
     last_was_input: bool,
     /// Units waiting for the facts of the message at an ordinal.
     waiting: Vec<(u64, Waiting)>,
+    /// The position of each call of the current step's assistant message among its content
+    /// blocks: the order its block was announced with, when the run announces blocks.
+    call_orders: HashMap<ToolCallId, u32>,
+    /// Whether a run announces its messages' blocks (see [`Self::with_labels`]).
+    ordered_runs: OrderedRuns,
+}
+
+/// Whether a run announced its messages' blocks, asked by its start record. Absent for a
+/// projection that gives no `tool_started` an order.
+#[derive(Clone, Default)]
+struct OrderedRuns(Option<crate::store_awaits::BlockOrderRuns>);
+
+impl std::fmt::Debug for OrderedRuns {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "OrderedRuns(by family)"
+        } else {
+            "OrderedRuns(none)"
+        })
+    }
+}
+
+/// Each call among `content`, a message's content blocks, by its position there.
+fn call_orders_of(content: &[broca_protocol::ContentBlock]) -> HashMap<ToolCallId, u32> {
+    content
+        .iter()
+        .enumerate()
+        .filter_map(|(order, block)| match block {
+            broca_protocol::ContentBlock::ToolCall(call) => {
+                Some((call.tool_call_id.clone(), u32::try_from(order).ok()?))
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 impl Default for StoreControl {
@@ -215,9 +249,40 @@ impl Default for StoreControl {
 }
 
 impl StoreControl {
+    /// A projection that labels waits with `labels`' account names and, when `labels` says which
+    /// runs announce their blocks, gives each `tool_started` of such a run the order of its
+    /// call's block: the call's position in the stored message, which is what was announced.
     pub(crate) fn with_labels(mut self, labels: crate::store_awaits::Labels) -> Self {
+        self.ordered_runs = OrderedRuns(labels.1.clone());
         self.wait.set_labels(labels);
         self
+    }
+
+    /// Gives `event`, a `tool_started` of the current step's call, the order of the call's
+    /// block when the current run announces blocks; `run` is the run the call's record names,
+    /// when it names one. A replay from a cursor gets the same order the live stream did.
+    fn order_tool_started(&self, event: &mut LiveEvent, run: Option<&str>) {
+        let LiveEvent::ToolStarted(started) = event else {
+            return;
+        };
+        let Some(ordered) = self.ordered_runs.0.as_ref() else {
+            return;
+        };
+        let Some(start) = self
+            .operations
+            .run
+            .as_ref()
+            .and_then(|run| run.start.as_ref())
+        else {
+            return;
+        };
+        if run.is_some_and(|run| run != start.run_id) || !ordered(start) {
+            return;
+        }
+        started.order = self
+            .call_orders
+            .get(&ToolCallId(started.tool_call_id.clone()))
+            .copied();
     }
     /// An estimate of the memory this projection holds, walked when asked (see
     /// `broca_session_store::held`): its copies of the folds, and the facts it keeps of the
@@ -273,9 +338,12 @@ impl StoreControl {
             input_owners: HashMap::new(),
             last_was_input: false,
             waiting: Vec::new(),
+            call_orders: HashMap::new(),
+            ordered_runs: OrderedRuns::default(),
         };
         if let Some((_, message, entry)) = conversation.open_entry() {
             control.assistant_calls = calls_of(message);
+            control.call_orders = call_orders_of(&message.content);
             control.assistant_mid = entry.facts.as_ref().map(|facts| facts.mid.clone());
         }
         let Some(run) = operations.run.as_ref() else {
@@ -775,6 +843,7 @@ impl StoreControl {
         self.has_completed_step = true;
         self.held.step_finished(message.tool_calls());
         self.assistant_calls = message.tool_calls().cloned().collect();
+        self.call_orders = call_orders_of(&message.content);
         self.started_tools.clear();
         self.calls.clear();
         self.carriers.clear();
@@ -839,6 +908,7 @@ impl StoreControl {
                 intent.dispatched_at_ms,
             );
             identity.stamp(&mut event);
+            self.order_tool_started(&mut event, Some(&intent.run_id));
             units.boundary(&mid, event);
         }
     }
@@ -874,6 +944,7 @@ impl StoreControl {
             (Some(owner), Some(call)) if first_start => {
                 let mut event = tool_started_event_at(owner.clone(), call, None, None, observed_at);
                 identity.stamp(&mut event);
+                self.order_tool_started(&mut event, None);
                 Some(event)
             }
             (Some(owner), Some(_)) => Some(finished(owner)),
@@ -1075,16 +1146,15 @@ impl StoreControl {
                     str_of("args_jcs"),
                 ) {
                     if self.started_tools.insert(call.tool_call_id.clone()) {
-                        units.boundary(
-                            &mid,
-                            deferred_tool_started_event(
-                                mid.clone(),
-                                &call,
-                                tool,
-                                args,
-                                u64_of("deferred_at_ms"),
-                            ),
+                        let mut started = deferred_tool_started_event(
+                            mid.clone(),
+                            &call,
+                            tool,
+                            args,
+                            u64_of("deferred_at_ms"),
                         );
+                        self.order_tool_started(&mut started, None);
+                        units.boundary(&mid, started);
                     }
                 }
             }

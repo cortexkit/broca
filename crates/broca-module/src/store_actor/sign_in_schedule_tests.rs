@@ -161,6 +161,7 @@ impl RunExecutor for ScriptedExecutor {
                 Some(broca_session_loop::admit::admission(&mut req, &control, &provider, writer.operations(), Some(now())).map_err(StoreRunError::Admission)?)
             } else { None };
             let seams = broca_session_loop::Seams {
+ordered: None,
                 steer_yields: None,
                 provider:&provider, tools:&tools, bind:req.session.clone(), out:Some(&out), cancel:control.cancel.clone().unwrap_or_default(), stop:Default::default(),
                 held:None, approval:&broca_core::AllowAll, hook_plane:None, now_ms:&now, session_address:None, compaction_plane:None,

@@ -226,11 +226,28 @@ fn signature_only_thought_is_redacted_and_renders_without_empty_text() {
     ))
     .expect("valid signature-only fixture");
     let events = normalize_response(&Gemini, &gemini_frozen_config(MODEL), &response, false);
+    // The hidden thought is announced as a block a reader doesn't draw, and streams no text.
+    let display: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedEvent::Display(display) => Some(display),
+            _ => None,
+        })
+        .collect();
     assert!(
-        events
-            .iter()
-            .all(|event| !matches!(event, NormalizedEvent::Display(_))),
+        display.iter().all(|event| event.delta().is_none()),
         "a signature-only thought has no display text"
+    );
+    assert_eq!(
+        display,
+        [&broca_protocol::DisplayEvent::BlockStarted {
+            mid: None,
+            order: 0,
+            kind: "other".into(),
+            tool_call_id: None,
+            name: None,
+        }],
+        "the hidden thought is announced at its stored position"
     );
     let message = assistant_message(&events);
     assert_eq!(

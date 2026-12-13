@@ -1113,6 +1113,7 @@ async fn a_routed_run_its_seal_ends_reports_its_end_to_routing() {
         let tools = broca_core::StubToolPlane::new();
         let now = || 1_000;
         let seams = broca_session_loop::Seams {
+ordered: None,
             steer_yields: None,
             provider: &provider,
             tools: &tools,

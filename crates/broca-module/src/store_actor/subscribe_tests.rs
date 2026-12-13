@@ -31,6 +31,7 @@ pub(super) async fn subscribe(
         .send(LineageCmd::Subscribe {
             from,
             live,
+            block_order: false,
             sink,
             reply,
         })

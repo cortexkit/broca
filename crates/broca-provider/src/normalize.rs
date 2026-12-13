@@ -190,6 +190,31 @@ enum BlockBuf {
     },
 }
 
+impl BlockBuf {
+    /// The block's announcement at stored position `order`, with the display kind its stored
+    /// part will have.
+    fn announcement(&self, order: usize) -> DisplayEvent {
+        use broca_protocol::display::block_kinds as kinds;
+        let (kind, tool_call_id, name) = match self {
+            Self::Text { .. } => (kinds::TEXT, None, None),
+            Self::Reasoning { .. } => (kinds::REASONING, None, None),
+            Self::RedactedReasoning { .. } | Self::Fallback { .. } => (kinds::OTHER, None, None),
+            Self::ToolUse { id, name, .. } => (
+                kinds::TOOL_CALL,
+                (!id.is_empty()).then(|| ToolCallId(id.clone())),
+                known_name(name),
+            ),
+        };
+        DisplayEvent::BlockStarted {
+            mid: None,
+            order: u32::try_from(order).unwrap_or(u32::MAX),
+            kind: kind.to_owned(),
+            tool_call_id,
+            name,
+        }
+    }
+}
+
 /// Streaming normalizer for ONE Anthropic message (= one step). Construct with
 /// the runner-assigned `step_id`; `push` each decoded event in order.
 pub struct AnthropicNormalizer {
@@ -512,6 +537,10 @@ impl AnthropicNormalizer {
                                 .terminal(id, name, &start_input.to_string());
                         }
                     }
+                    // The block is announced at its start, so a reader places it before any
+                    // of its words, and places a block that never streams a word at all.
+                    let order = self.blocks.range(..idx).count();
+                    out.push(NormalizedEvent::Display(buf.announcement(order)));
                     self.blocks.insert(idx, buf);
                 }
             }

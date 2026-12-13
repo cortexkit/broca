@@ -128,6 +128,9 @@ mod cache_runtime;
 
 #[path = "transport/content_deadline.rs"]
 mod content_deadline;
+#[path = "transport/warm_body.rs"]
+mod warm_body;
+use warm_body::read_warm_body_legacy;
 mod tool_name_restore;
 use tool_name_restore::ToolNameRestoringNormalizer;
 #[path = "transport/completion.rs"]
@@ -1382,6 +1385,12 @@ impl<F: WireFamily + 'static> Provider for LiveProvider<F> {
         self.frozen.family_id.thinking_is_prefix_bound()
     }
 
+    /// A refusal-fallback route streams through this provider's own normalizer, so its messages
+    /// are announced as the run's family announces them.
+    fn announces_block_order(&self) -> bool {
+        self.frozen.family_id.announces_block_order()
+    }
+
     fn structured_output_grammar_rejection(&self, error: &ProviderError) -> bool {
         self.frozen.family_id == crate::spec::WireFamilyId::AnthropicMessages
             && !self.grammar_downgraded.load(Ordering::Acquire)
@@ -1859,31 +1868,6 @@ async fn send_warm_legacy(
     tokio::time::timeout(WARM_TIMEOUT, exchange)
         .await
         .unwrap_or_else(|_| Err(failed("warm timed out waiting for its answer".into())))
-}
-
-async fn read_warm_body_legacy(
-    response: reqwest::Response,
-    failed: &impl Fn(String) -> broca_core::WarmFailure,
-    observer: Option<&dyn crate::quota::QuotaObserver>,
-) -> Result<Vec<u8>, broca_core::WarmFailure> {
-    let mut quota_sse = crate::quota::SseTap::new(observer);
-    let mut body = Vec::new();
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|error| failed(format!("warm answer unreadable: {error}")))?;
-        let received_at = quota_sse.as_ref().map(|_| now_millis());
-        if body.len() + chunk.len() > MAX_WARM_RESPONSE_BYTES {
-            return Err(failed("warm answer exceeded its size limit".into()));
-        }
-        body.extend_from_slice(&chunk);
-        if let Some(tap) = &mut quota_sse {
-            tap.push(&body, received_at.expect("quota tap timestamp"));
-        }
-    }
-    if let Some(tap) = &mut quota_sse {
-        tap.finish(&body);
-    }
-    Ok(body)
 }
 
 async fn send_warm_journaled(

@@ -676,6 +676,7 @@ pub fn session_read_response(
                 ordinal: message.ordinal + 1,
                 mid: format!("m{}", message.ordinal),
                 part_keys: Some(broca_wire::part_keys(message.ordinal, &message.message)),
+                part_orders: Vec::new(),
                 message: message.message,
                 run: message.run,
                 tool_calls: Vec::new(),
@@ -2157,6 +2158,20 @@ pub trait ServeHandler: Send + Sync {
         from: SubscribeFrom,
         sink: tokio::sync::mpsc::Sender<Delivery>,
     ) -> Result<(), ServeError>;
+
+    /// [`Self::subscribe`] for a subscriber that opted in to block order when `block_order` is
+    /// set: its stream delivers a block's announcement ahead of a control event published after
+    /// it. A handler that doesn't announce blocks subscribes as [`Self::subscribe`] does.
+    async fn subscribe_ordered(
+        &self,
+        session: &LineageKey,
+        from: SubscribeFrom,
+        block_order: bool,
+        sink: tokio::sync::mpsc::Sender<Delivery>,
+    ) -> Result<(), ServeError> {
+        let _ = block_order;
+        self.subscribe(session, from, sink).await
+    }
 
     /// `session.read` — read a durable transcript page without opening a lineage actor or
     /// acquiring the session lease.
@@ -3651,14 +3666,32 @@ impl ServeHandler for crate::LineageRegistry {
         from: SubscribeFrom,
         sink: tokio::sync::mpsc::Sender<Delivery>,
     ) -> Result<(), ServeError> {
+        self.subscribe_ordered(session, from, false, sink).await
+    }
+
+    async fn subscribe_ordered(
+        &self,
+        session: &LineageKey,
+        from: SubscribeFrom,
+        block_order: bool,
+        sink: tokio::sync::mpsc::Sender<Delivery>,
+    ) -> Result<(), ServeError> {
         use crate::actor::SubscribeOutcome;
         let outcome = match from {
-            SubscribeFrom::Start => self.route_subscribe(session, FromCursor::Start, sink).await,
-            SubscribeFrom::Live => self.route_subscribe_live(session, sink).await,
+            SubscribeFrom::Start => {
+                self.route_subscribe_ordered(session, FromCursor::Start, false, block_order, sink)
+                    .await
+            }
+            SubscribeFrom::Live => {
+                self.route_subscribe_ordered(session, FromCursor::Start, true, block_order, sink)
+                    .await
+            }
             SubscribeFrom::After { wal_seq, sub_index } => {
-                self.route_subscribe(
+                self.route_subscribe_ordered(
                     session,
                     FromCursor::After(broca_core::Cursor::new(wal_seq, sub_index)),
+                    false,
+                    block_order,
                     sink,
                 )
                 .await
@@ -3675,12 +3708,14 @@ impl ServeHandler for crate::LineageRegistry {
                         message: "subscribe cursor has malformed identity".into(),
                     },
                 )?;
-                self.route_subscribe(
+                self.route_subscribe_ordered(
                     session,
                     FromCursor::Resume {
                         cursor: broca_core::Cursor::new(cursor.wal_seq, cursor.sub_index),
                         proof,
                     },
+                    false,
+                    block_order,
                     sink,
                 )
                 .await

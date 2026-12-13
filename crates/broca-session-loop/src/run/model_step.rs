@@ -17,7 +17,7 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
     account_limit_pause: bool,
     first_attempt: u32,
     selection: Option<&broca_records::record::AuthSelection>,
-    live_display: &mut bool,
+    live_display: &mut display::LiveDisplay,
     mut responses_removals: Option<&mut crate::responses_reasoning::ResponsesReasoningRemovals>,
     through: Option<&Option<String>>,
     retry: Option<broca_core::provider::CreditedRetry>,
@@ -79,6 +79,7 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
     // A cancel drops the call while it hasn't returned its stream, so a call slow to answer
     // never holds the run's end back.
     let retrying = retry.is_some();
+    let continued = retry.as_ref().and_then(|retry| retry.prefill.clone());
     // The provider may edit a credited retry's body. The frozen config cannot reproduce those
     // edits, so a credited retry cannot stand in for the request rebuilt from the log.
     let history_parts = parts.filter(|_| !retrying);
@@ -110,8 +111,33 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
     let mut served = Served::default();
     let mut cuts = Vec::new();
     let mut refusal = None;
-    let mut join = display::ToolInputJoin::default();
+    let mut order = block_order::BlockOrder::new(seams.provider.announces_block_order());
+    let mut join = display::LaneJoins::new(order.on());
+    let lanes = display::Lanes::of(seams);
     let step_mid = display::step_mid(writer);
+    if order.on() {
+        match continued {
+            // A retry that continues the answer an earlier attempt showed announces its own
+            // blocks after that answer's, as they are stored. An answer the ordered lane no
+            // longer shows (a retry that didn't serve withdrew it) is announced again first.
+            Some(prefix) => {
+                if !live_display.ordered {
+                    let shown = AssistantMessage {
+                        message_id: broca_protocol::MessageId(String::new()),
+                        content: prefix.clone(),
+                    };
+                    display::settle_ordered(lanes, &shown, step_mid.as_deref(), live_display, true);
+                }
+                order.continuing(prefix);
+            }
+            // Any other attempt starts after a reset of the ordered lane, so no order is
+            // announced twice for the message.
+            None if live_display.ordered => {
+                display::reset_ordered(lanes, live_display);
+            }
+            None => {}
+        }
+    }
     let outcome = loop {
         // Biased: the cancel is checked before each event, as broca-core's run loop checks it
         // before its step.
@@ -121,25 +147,38 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
             _ = seams.cancel.cancelled() => break Err(StepFailure::Cancelled),
             event = events.recv() => event,
             () = display::until(deadline) => {
-                join.flush(seams.out, step_mid.as_deref()).await;
+                join.flush_due(lanes, step_mid.as_deref(), live_display).await;
                 continue;
             }
         };
         // A held tool-input delta goes out before anything else the step does.
         if !matches!(event, Some(NormalizedEvent::Display(_))) {
-            join.flush(seams.out, step_mid.as_deref()).await;
+            join.flush(lanes, step_mid.as_deref(), live_display).await;
         }
         match event {
             Some(NormalizedEvent::Display(display)) => {
-                display::note_live(&display, live_display);
-                if let Some(out) = seams.out {
-                    for display in join.take(display, tokio::time::Instant::now()) {
-                        let display = display::stamp(display, step_mid.as_deref());
-                        let _ = out.send(OutputEvent::Display(display)).await;
+                if seams.out.is_some() {
+                    for (lane, display) in order.take(display) {
+                        join.send(lanes, lane, display, step_mid.as_deref(), live_display)
+                            .await;
                     }
                 }
             }
             Some(NormalizedEvent::Control(ProviderControl::AssistantMessage { message: m })) => {
+                // Every block the message holds is announced on the ordered lane before the step
+                // goes on to store it, including blocks that never streamed.
+                if seams.out.is_some() {
+                    for display in order.assembled(&m) {
+                        join.send(
+                            lanes,
+                            block_order::Lane::Ordered,
+                            display,
+                            step_mid.as_deref(),
+                            live_display,
+                        )
+                        .await;
+                    }
+                }
                 message = Some(m);
             }
             Some(NormalizedEvent::Control(ProviderControl::ToolArgsTrailingGarbage { cut })) => {

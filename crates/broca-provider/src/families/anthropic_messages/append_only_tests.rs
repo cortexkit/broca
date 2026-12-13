@@ -273,6 +273,7 @@ async fn run_episode(
     let (tx, mut rx) = mpsc::channel(512);
     let collector = tokio::spawn(async move { while rx.recv().await.is_some() {} });
     let seams = broca_session_loop::Seams {
+        ordered: None,
         steer_yields: None,
         provider,
         tools: plane,

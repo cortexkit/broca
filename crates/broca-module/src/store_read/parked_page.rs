@@ -374,6 +374,27 @@ impl<'a, B: SessionBackend> PageSource<'a, B> {
         }
     }
 
+    /// Whether run `run` streamed its messages with their blocks announced in stored order, read
+    /// as [`Self::run_rules`] reads the run's rules.
+    pub(crate) async fn run_block_order(&self, parts: &dyn Parts, run: &str) -> bool {
+        use crate::store_output_refs::{run_block_order, run_block_order_from};
+        match self {
+            Self::Folded(session) => run_block_order(session, parts, run).await,
+            // A run the sealed history holds no start for (an import's seeded messages)
+            // announced nothing.
+            Self::Sealed { ledger, .. } => {
+                run_block_order_from(self.head().session_id, parts, run, async {
+                    if let Some((_, Some(start))) = self.latest_start().filter(|(id, _)| *id == run)
+                    {
+                        return Ok(Some(start.clone()));
+                    }
+                    ledger.sealed_run_start(run).await
+                })
+                .await
+            }
+        }
+    }
+
     pub(crate) async fn run_rules(
         &self,
         parts: &dyn Parts,

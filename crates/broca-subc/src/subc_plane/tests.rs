@@ -5465,6 +5465,7 @@ mod call_keepalive {
         )
         .unwrap();
         let seams = Seams {
+            ordered: None,
             steer_yields: None,
             provider: &provider,
             tools: &plane,

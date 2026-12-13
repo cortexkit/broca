@@ -58,7 +58,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             });
         let entry_speaks_for = self.entry_attribution(request).await;
         let context = crate::store_reads::ReadContext {
-            labels: crate::store_awaits::Labels(Some(self.executor.clone())),
+            labels: crate::store_awaits::Labels(Some(self.executor.clone()), None),
             token_counts: Some(&self.compaction_session.runtime.tokens),
             parts: &self.parts,
             held: true,
@@ -179,7 +179,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
         let stream_head = self.fanout.as_ref().and_then(|fanout| fanout.head());
         let context = crate::store_reads::ReadContext {
-            labels: crate::store_awaits::Labels(Some(self.executor.clone())),
+            labels: crate::store_awaits::Labels(Some(self.executor.clone()), None),
             token_counts: None,
             parts,
             held: false,

@@ -268,6 +268,7 @@ impl RunExecutor for Executor {
         let tools = StubToolPlane::new();
         let now = || control.clock.as_ref().unwrap().now_ms();
         let seams = broca_session_loop::Seams {
+            ordered: None,
             provider: &provider,
             tools: &tools,
             bind: req.session.clone(),

@@ -56,6 +56,7 @@ async fn post_apply_preparation_ends_the_run_with_the_normal_close_out() {
         .unwrap();
     let admission = admission_of_start(start, &crate::parts::MemoryParts::default()).unwrap();
     let seams = Seams {
+        ordered: None,
         provider: &(),
         tools: &(),
         bind: BindIdentity {

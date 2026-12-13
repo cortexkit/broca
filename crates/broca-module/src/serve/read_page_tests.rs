@@ -22,6 +22,7 @@ fn message(ordinal: u64, len: usize) -> SessionReadMessage {
         written_at: None,
         delivered_as: None,
         part_keys: None,
+        part_orders: Vec::new(),
         ordinal,
         mid: format!("m{ordinal}"),
         message: Message::new(

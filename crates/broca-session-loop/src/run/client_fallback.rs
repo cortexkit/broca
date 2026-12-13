@@ -196,7 +196,7 @@ impl<W: Writer, P: Provider, T> AfterRefusal<'_, '_, '_, W, P, T> {
         mut step: Step,
         route: &mut crate::refusal::Route,
         first_attempt: u32,
-        live_display: &mut bool,
+        live_display: &mut super::display::LiveDisplay,
         through: Option<&Option<String>>,
     ) -> Result<Result<Step, StepFailure>, LoopError> {
         let Some(client) = route.client.as_mut() else {
@@ -331,7 +331,7 @@ impl<W: Writer, P: Provider, T> AfterRefusal<'_, '_, '_, W, P, T> {
                 // streamed to the display.
                 if !matches!(&outcome, Ok(retried) if retried.finish_reason != FinishReason::ContentFilter)
                 {
-                    reset_live_display(self.seams.out, live_display).await;
+                    reset_live_display(super::display::Lanes::of(self.seams), live_display).await;
                 }
                 match outcome {
                     // Only the provider's own answer that it never sent the retry, never a code a

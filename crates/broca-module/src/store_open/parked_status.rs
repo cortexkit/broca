@@ -161,7 +161,7 @@ impl StoreRuntime {
             StoreReadRequest::RunStatus(_) | StoreReadRequest::RunStatusReply(_) => {
                 let status = settled.parked_status(
                     &run_key,
-                    crate::store_awaits::Labels(Some(self.executor.clone())),
+                    crate::store_awaits::Labels(Some(self.executor.clone()), None),
                 )?;
                 if matches!(request, StoreReadRequest::RunStatus(_)) {
                     StoreReadReply::RunStatus(status)

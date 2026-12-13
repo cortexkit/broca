@@ -138,6 +138,7 @@ async fn a_run_without_a_stop_condition_has_no_step_limit() {
     );
     let tools = StubToolPlane::new().with_canned_text("read", "fn main() {}");
     let seams = Seams {
+        ordered: None,
         steer_yields: None,
         provider: &provider,
         tools: &tools,

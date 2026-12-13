@@ -63,6 +63,7 @@ mod attempt;
 pub(crate) use account_limit::run_selection;
 use account_limit::{account_limit_of, account_limit_pause, waited_for_routing};
 use attempt::{record_attempt, AttemptContext, RequestFacts};
+mod block_order;
 mod display;
 use display::reset_live_display;
 use display::restream;
@@ -256,6 +257,9 @@ pub struct Seams<'a, P, T> {
     pub bind: BindIdentity,
     /// Where control and display events go, if anyone listens.
     pub out: Option<&'a mpsc::Sender<OutputEvent>>,
+    /// Where the run publishes the ordered display lane (llm-runner's `block_order`), when
+    /// anything subscribes to the session. Without it no ordered lane is published.
+    pub ordered: Option<&'a dyn broca_core::output_events::OrderedDisplaySink>,
     /// Cancels the run now: a model step in flight stops and no further call is sent.
     pub cancel: CancellationToken,
     /// Asks the run to stop starting work because the runner is shutting down. Unlike
@@ -339,6 +343,7 @@ impl<'a, P, T> Seams<'a, P, T> {
         auth_selection: broca_records::record::AuthSelection,
     ) -> Seams<'b, P, T> {
         Seams {
+            ordered: self.ordered,
             steer_yields: self.steer_yields.clone(),
             provider,
             tools: self.tools,
@@ -1730,7 +1735,7 @@ where
     T: ToolPlane,
 {
     // A return before the assistant is stored leaves its streamed display without a replacement.
-    let mut live_display = false;
+    let mut live_display = display::LiveDisplay::default();
     let result = drive_from_inner(
         writer,
         parts,
@@ -1743,7 +1748,7 @@ where
         tool_sets,
     )
     .await;
-    reset_live_display(seams.out, &mut live_display).await;
+    reset_live_display(display::Lanes::of(seams), &mut live_display).await;
     result
 }
 
@@ -1756,7 +1761,7 @@ async fn drive_from_inner<W, P, T>(
     compaction: Option<&crate::compaction::Ctx>,
     mut reentry: Option<crate::account_move::Reentry>,
     moving: &mut Option<crate::account_move::Moving<P>>,
-    live_display: &mut bool,
+    live_display: &mut display::LiveDisplay,
     tool_sets: &mut ToolSetCache,
 ) -> Result<Finished, LoopError>
 where
@@ -2558,7 +2563,7 @@ where
             .await?;
             // A failed call may be retried on a downgraded grammar or another account.
             if outcome.is_err() {
-                reset_live_display(seams.out, live_display).await;
+                reset_live_display(display::Lanes::of(seams), live_display).await;
             }
             if let Err(StepFailure::Error(error, retries_used, _)) = &outcome {
                 // The provider decides: it answers yes only for its own strict schema's refusal.
@@ -2629,7 +2634,7 @@ where
                     again.media_fit = media_step.fit(again.media_fit.managed());
                     opts = Arc::new(again);
                     // The refused attempt's deltas already reached display subscribers.
-                    reset_live_display(seams.out, live_display).await;
+                    reset_live_display(display::Lanes::of(seams), live_display).await;
                     refusal_retries = step.retries_used;
                     route.reroute(seams.provider);
                     continue;
@@ -3129,8 +3134,26 @@ where
         // and given the answer as it will be stored.
         if streamed.is_some_and(|streamed| streamed != step.message.content) {
             let mid = display::step_mid(writer);
-            restream(seams.out, &step.message, mid.as_deref(), live_display).await;
+            let announce = seams.provider.announces_block_order();
+            restream(
+                display::Lanes::of(seams),
+                &step.message,
+                mid.as_deref(),
+                live_display,
+                announce,
+            )
+            .await;
         }
+        // The ordered lane announces exactly the message about to be stored, whatever happened
+        // since the provider answered: a retry that withdrew an answer it then kept, a prefix a
+        // continuation is stored after, an edit.
+        display::settle_ordered(
+            display::Lanes::of(seams),
+            &step.message,
+            display::step_mid(writer).as_deref(),
+            live_display,
+            seams.provider.announces_block_order(),
+        );
         // What the step records about the refusal fallback. A refusal after a completed tool
         // call commits as a tool step and arms the schedule.
         let refusal = route.committed(
@@ -3217,7 +3240,7 @@ where
                 calls.is_empty(),
             )
             .await?;
-        *live_display = false;
+        *live_display = display::LiveDisplay::default();
         let raw = step.served.raw_finish_reason.as_deref();
         if limits::reasoning_deadline_exceeded(&admission.render_config, raw) {
             let limit = limits::RunLimit::ReasoningDeadline;

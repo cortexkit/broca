@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{MessageId, ToolCallId};
 
+/// The display kinds a block announcement names (llm-runner's `live::block_kinds`).
+pub use cortexkit_role_llm_runner::live::block_kinds;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DisplayEvent {
@@ -62,6 +65,23 @@ pub enum DisplayEvent {
         tool_name: Option<String>,
         delta: String,
     },
+    /// Announces a block of an assistant message before its deltas (llm-runner's
+    /// `block_started`). `order` is the block's position in the message as it will be stored, and
+    /// the deltas of an announced block carry the same number as their `part`. `kind` is the type
+    /// the stored part takes in the display row (`text`, `reasoning`, `tool_call`, `tool_result`,
+    /// `file` or `other`). A provider sends it with no `mid`; the run loop keeps the announcements
+    /// in order and holds a block's deltas until its announcement goes out. Only a subscriber that
+    /// opted in to block order receives it.
+    BlockStarted {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mid: Option<String>,
+        order: u32,
+        kind: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_call_id: Option<ToolCallId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+    },
     /// Backpressure marker: `dropped` display frames were coalesced/dropped
     /// before this point, so the renderer knows the live text has a gap.
     DisplayGap { dropped: u64 },
@@ -103,12 +123,13 @@ impl DisplayEvent {
         }
     }
 
-    /// The id of the message a delta belongs to, when it names one.
+    /// The id of the message a delta or block announcement belongs to, when it names one.
     pub fn mid(&self) -> Option<&str> {
         match self {
             Self::TextDelta { mid, .. }
             | Self::ReasoningDelta { mid, .. }
-            | Self::ToolInputDelta { mid, .. } => mid.as_deref(),
+            | Self::ToolInputDelta { mid, .. }
+            | Self::BlockStarted { mid, .. } => mid.as_deref(),
             _ => None,
         }
     }
@@ -117,8 +138,30 @@ impl DisplayEvent {
         match self {
             Self::TextDelta { mid, .. }
             | Self::ReasoningDelta { mid, .. }
-            | Self::ToolInputDelta { mid, .. } => *mid = value,
+            | Self::ToolInputDelta { mid, .. }
+            | Self::BlockStarted { mid, .. } => *mid = value,
             _ => {}
+        }
+    }
+
+    /// The mutable message id of a delta or block announcement, for code that rewrites it.
+    pub fn mid_mut(&mut self) -> Option<&mut Option<String>> {
+        match self {
+            Self::TextDelta { mid, .. }
+            | Self::ReasoningDelta { mid, .. }
+            | Self::ToolInputDelta { mid, .. }
+            | Self::BlockStarted { mid, .. } => Some(mid),
+            _ => None,
+        }
+    }
+
+    /// The stored position of the block a delta streams, when it names one.
+    pub fn part(&self) -> Option<u64> {
+        match self {
+            Self::TextDelta { part, .. }
+            | Self::ReasoningDelta { part, .. }
+            | Self::ToolInputDelta { part, .. } => *part,
+            _ => None,
         }
     }
 
@@ -188,6 +231,67 @@ impl DisplayEvent {
                 .saturating_add(delta.len()),
             _ => 0,
         }
+    }
+}
+
+/// The readable summary of an OpenAI Responses or ChatGPT Responses reasoning item stored opaque,
+/// read by llm-runner's shared `display::reasoning_summary`. `None` for any other part, and for an
+/// item with no non-empty summary text.
+pub fn reasoning_summary(block: &crate::content::ContentBlock) -> Option<String> {
+    use crate::content::{ContentBlock, EncryptedReasoningFormat};
+    match block {
+        ContentBlock::RedactedReasoning {
+            provider_format:
+                Some(
+                    EncryptedReasoningFormat::OpenAiResponses
+                    | EncryptedReasoningFormat::OpenAiResponsesChatgpt,
+                ),
+            ..
+        } => cortexkit_role_llm_runner::display::reasoning_summary(
+            &serde_json::to_value(block).ok()?,
+        ),
+        _ => None,
+    }
+}
+
+/// The kind a stored assistant part has in the display row (llm-runner's `live::block_kinds`), as
+/// the history projection shows it: a Responses reasoning item with a readable summary is
+/// `reasoning`; other hidden or opaque parts (encrypted reasoning with no summary, a server-side
+/// fallback handoff, a provider item) are `other`, which a reader doesn't draw.
+pub fn block_kind(block: &crate::content::ContentBlock) -> &'static str {
+    use crate::content::ContentBlock;
+    use block_kinds as kinds;
+    match block {
+        ContentBlock::Text { .. } | ContentBlock::TextWithState { .. } => kinds::TEXT,
+        ContentBlock::Reasoning { .. } => kinds::REASONING,
+        ContentBlock::ToolCall(_) => kinds::TOOL_CALL,
+        ContentBlock::ToolResult(_) => kinds::TOOL_RESULT,
+        ContentBlock::Media(_) => kinds::FILE,
+        ContentBlock::RedactedReasoning { .. } if reasoning_summary(block).is_some() => {
+            kinds::REASONING
+        }
+        ContentBlock::RedactedReasoning { .. }
+        | ContentBlock::ProviderFallback { .. }
+        | ContentBlock::ProviderItem { .. } => kinds::OTHER,
+    }
+}
+
+/// The announcement of `block`, the stored part at `order`: its display kind, and for a tool call
+/// the call's id and tool name.
+pub fn block_started(block: &crate::content::ContentBlock, order: u32) -> DisplayEvent {
+    let (tool_call_id, name) = match block {
+        crate::content::ContentBlock::ToolCall(call) => (
+            Some(call.tool_call_id.clone()),
+            Some(call.tool_name.clone()),
+        ),
+        _ => (None, None),
+    };
+    DisplayEvent::BlockStarted {
+        mid: None,
+        order,
+        kind: block_kind(block).to_owned(),
+        tool_call_id,
+        name,
     }
 }
 

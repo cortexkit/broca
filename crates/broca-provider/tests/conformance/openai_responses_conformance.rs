@@ -963,3 +963,263 @@ fn reasoning_item_stays_before_its_paired_function_call() {
         ] if call.tool_call_id.0 == "call_order"
     ));
 }
+
+/// A Responses message announces each block at its item's start, at its stored position: an
+/// opaque reasoning item that streams nothing (`other`) and a call whose arguments arrive only
+/// whole, with its id and name. The answer text's first words name its block.
+#[test]
+fn responses_blocks_are_announced_in_stored_order() {
+    let events = [
+        json!({"type":"response.created","response":{"id":"resp_invented"}}),
+        json!({"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","id":"rs_invented","summary":[]}}),
+        json!({"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_invented","summary":[],"encrypted_content":"opaque-invented"}}),
+        json!({"type":"response.output_item.added","output_index":1,"item":{"type":"message","id":"msg_invented","role":"assistant","content":[]}}),
+        json!({"type":"response.output_text.delta","output_index":1,"content_index":0,"delta":"Checking."}),
+        json!({"type":"response.output_text.done","output_index":1,"content_index":0,"text":"Checking."}),
+        json!({"type":"response.output_item.done","output_index":1,"item":{"type":"message","id":"msg_invented","role":"assistant","content":[{"type":"output_text","text":"Checking."}]}}),
+        json!({"type":"response.output_item.added","output_index":2,"item":{"type":"function_call","id":"fc_invented","call_id":"call_invented","name":"lookup","arguments":""}}),
+        json!({"type":"response.function_call_arguments.done","output_index":2,"arguments":"{\"key\":\"A\"}"}),
+        json!({"type":"response.output_item.done","output_index":2,"item":{"type":"function_call","id":"fc_invented","call_id":"call_invented","name":"lookup","arguments":"{\"key\":\"A\"}","status":"completed"}}),
+        json!({"type":"response.completed","response":{"id":"resp_invented","status":"completed","usage":{"input_tokens":3,"output_tokens":4}}}),
+    ]
+    .iter()
+    .map(|event| format!("data: {event}\n\n"))
+    .collect::<String>();
+    let events = normalize_responses(&events, 1);
+    let message = events
+        .iter()
+        .find_map(|event| match event {
+            NormalizedEvent::Control(ProviderControl::AssistantMessage { message }) => {
+                Some(message)
+            }
+            _ => None,
+        })
+        .expect("assembled message");
+    let mut announced = Vec::new();
+    for event in &events {
+        match event {
+            NormalizedEvent::Display(broca_protocol::DisplayEvent::BlockStarted {
+                order,
+                kind,
+                tool_call_id,
+                name,
+                ..
+            }) => announced.push((
+                *order,
+                kind.clone(),
+                tool_call_id.as_ref().map(|id| id.0.clone()),
+                name.clone(),
+            )),
+            // The text's first words announce its block themselves, in the run loop.
+            NormalizedEvent::Display(broca_protocol::DisplayEvent::TextDelta {
+                part: Some(part),
+                ..
+            }) if !announced
+                .iter()
+                .any(|(order, ..)| u64::from(*order) == *part) =>
+            {
+                announced.push((*part as u32, "text".into(), None, None));
+            }
+            _ => {}
+        }
+    }
+    let stored: Vec<_> = message
+        .content
+        .iter()
+        .enumerate()
+        .map(|(order, block)| {
+            let (id, name) = match block {
+                broca_protocol::ContentBlock::ToolCall(call) => (
+                    Some(call.tool_call_id.0.clone()),
+                    Some(call.tool_name.clone()),
+                ),
+                _ => (None, None),
+            };
+            (
+                order as u32,
+                broca_protocol::display::block_kind(block).to_owned(),
+                id,
+                name,
+            )
+        })
+        .collect();
+    assert_eq!(stored.len(), 3, "{:?}", message.content);
+    assert_eq!(announced, stored);
+}
+
+/// A reasoning item whose summary is shown is announced as `reasoning` before its summary words,
+/// so a reader draws the block where it starts instead of only once it is stored. Without a
+/// summary the item is stored opaque and announced `other` when it completes. Both Responses and
+/// ChatGPT Responses streams, whose reasoning items differ only in their stored format.
+#[test]
+fn responses_reasoning_with_a_summary_is_announced_as_reasoning() {
+    use broca_provider::families::{
+        openai_responses_chatgpt_frozen_config, OpenAiResponsesChatgpt,
+    };
+    let stream = |summary: bool, deltas: bool| {
+        let parts = if summary {
+            json!([{"type":"summary_text","text":"Weighing it."}])
+        } else {
+            json!([])
+        };
+        let mut events = vec![
+            json!({"type":"response.created","response":{"id":"resp_invented"}}),
+            json!({"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","id":"rs_invented","summary":[]}}),
+        ];
+        if summary && deltas {
+            events.push(json!({"type":"response.reasoning_summary_text.delta","output_index":0,"summary_index":0,"delta":"Weighing it."}));
+        }
+        events.extend([
+            json!({"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_invented","summary":parts,"encrypted_content":"opaque-invented"}}),
+            json!({"type":"response.output_item.added","output_index":1,"item":{"type":"message","id":"msg_invented","role":"assistant","content":[]}}),
+            json!({"type":"response.output_text.delta","output_index":1,"content_index":0,"delta":"Checked."}),
+            json!({"type":"response.output_item.done","output_index":1,"item":{"type":"message","id":"msg_invented","role":"assistant","content":[{"type":"output_text","text":"Checked."}]}}),
+            json!({"type":"response.completed","response":{"id":"resp_invented","status":"completed","usage":{"input_tokens":3,"output_tokens":4}}}),
+        ]);
+        events
+            .iter()
+            .map(|event| format!("data: {event}\n\n"))
+            .collect::<String>()
+    };
+    let chatgpt = |recorded: &str| {
+        let frozen = openai_responses_chatgpt_frozen_config("gpt-5");
+        let mut normalizer = OpenAiResponsesChatgpt.normalizer(&frozen, StepId(1));
+        let mut events = normalizer.push(recorded.as_bytes()).expect("normalizes");
+        events.extend(normalizer.finish().expect("clean end"));
+        events
+    };
+    for (family, normalize) in [
+        (
+            "responses",
+            &(|recorded: &str| normalize_responses(recorded, 1)) as &dyn Fn(&str) -> Vec<_>,
+        ),
+        ("chatgpt", &chatgpt),
+    ] {
+        for (summary, deltas, kind) in [
+            (true, true, "reasoning"),
+            (true, false, "reasoning"),
+            (false, false, "other"),
+        ] {
+            let case = format!("{family}, summary {summary}, deltas {deltas}");
+            let events = normalize(&stream(summary, deltas));
+            let first_display = events
+                .iter()
+                .find_map(|event| match event {
+                    NormalizedEvent::Display(display) => Some(display),
+                    _ => None,
+                })
+                .expect("the stream displays something");
+            assert!(
+                matches!(
+                    first_display,
+                    broca_protocol::DisplayEvent::BlockStarted { order: 0, kind: announced, .. }
+                        if announced == kind
+                ),
+                "{case}: the reasoning block is announced first, as {kind}: {first_display:?}"
+            );
+            let message = events
+                .iter()
+                .find_map(|event| match event {
+                    NormalizedEvent::Control(ProviderControl::AssistantMessage { message }) => {
+                        Some(message)
+                    }
+                    _ => None,
+                })
+                .expect("assembled message");
+            assert_eq!(
+                broca_protocol::display::block_kind(&message.content[0]),
+                kind,
+                "{case}: the stored part has the announced kind"
+            );
+        }
+    }
+}
+
+/// A block announced and never streamed, then dropped from the stored message (a call whose
+/// item ended incomplete before any argument), puts no reset on the display lane: announcements
+/// carry no words, so the stream is what it was before they existed. The run loop sends the
+/// ordered lane its own correction.
+#[test]
+fn a_dropped_wordless_block_resets_nothing() {
+    let events = [
+        json!({"type":"response.created","response":{"id":"resp_invented"}}),
+        json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg_invented","role":"assistant","content":[]}}),
+        json!({"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"Checking."}),
+        json!({"type":"response.output_text.done","output_index":0,"content_index":0,"text":"Checking."}),
+        json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg_invented","role":"assistant","content":[{"type":"output_text","text":"Checking."}]}}),
+        json!({"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","id":"fc_invented","call_id":"call_invented","name":"lookup","arguments":""}}),
+        json!({"type":"response.output_item.done","output_index":1,"item":{"type":"function_call","id":"fc_invented","call_id":"call_invented","name":"lookup","status":"incomplete"}}),
+        json!({"type":"response.completed","response":{"id":"resp_invented","status":"completed","usage":{"input_tokens":3,"output_tokens":4}}}),
+    ]
+    .iter()
+    .map(|event| format!("data: {event}\n\n"))
+    .collect::<String>();
+    let events = normalize_responses(&events, 1);
+    let message = events
+        .iter()
+        .find_map(|event| match event {
+            NormalizedEvent::Control(ProviderControl::AssistantMessage { message }) => {
+                Some(message)
+            }
+            _ => None,
+        })
+        .expect("assembled message");
+    assert_eq!(message.content.len(), 1, "{:?}", message.content);
+    assert!(
+        events.iter().any(|event| matches!(
+            event,
+            NormalizedEvent::Display(broca_protocol::DisplayEvent::BlockStarted { order: 1, .. })
+        )),
+        "the call was announced"
+    );
+    assert!(
+        !events.iter().any(|event| matches!(
+            event,
+            NormalizedEvent::Display(broca_protocol::DisplayEvent::DisplayReset)
+        )),
+        "{events:?}"
+    );
+}
+
+/// An item added below a block announced without words (reasoning at 1, a call at 2, then
+/// reasoning at 0) moves that block without a reset of the words, and marks the move with a
+/// start of kind `BLOCKS_MOVED`, which no reader gets: the run loop resets the ordered lane for
+/// it instead of announcing a block.
+#[test]
+fn a_late_lower_item_marks_the_announced_block_it_moves() {
+    let events = [
+        json!({"type":"response.created","response":{"id":"resp_invented"}}),
+        json!({"type":"response.output_item.added","output_index":1,"item":{"type":"reasoning","id":"rs_one","summary":[]}}),
+        json!({"type":"response.output_item.added","output_index":2,"item":{"type":"function_call","id":"fc_invented","call_id":"call_invented","name":"lookup","arguments":""}}),
+        json!({"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","id":"rs_zero","summary":[]}}),
+    ]
+    .iter()
+    .map(|event| format!("data: {event}\n\n"))
+    .collect::<String>();
+    let frozen = openai_responses_frozen_config("gpt-4.1");
+    let mut normalizer = OpenAiResponses.normalizer(&frozen, StepId(1));
+    let events = normalizer.push(events.as_bytes()).expect("normalizes");
+    let starts: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedEvent::Display(broca_protocol::DisplayEvent::BlockStarted {
+                order,
+                kind,
+                ..
+            }) => Some((*order, kind.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        starts,
+        [
+            (1, "tool_call".to_owned()),
+            (0, broca_provider::BLOCKS_MOVED.to_owned())
+        ],
+        "{events:?}"
+    );
+    assert!(!events.iter().any(|event| matches!(
+        event,
+        NormalizedEvent::Display(broca_protocol::DisplayEvent::DisplayReset)
+    )));
+}

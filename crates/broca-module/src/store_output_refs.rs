@@ -43,21 +43,137 @@ pub(crate) async fn run_rules_from(
         >,
     >,
 ) -> Result<Option<broca_protocol::tags::ComputedRules>, String> {
+    Ok(run_facts_from(session_id, parts, run_id, start)
+        .await?
+        .rules)
+}
+
+/// Whether the messages run `run_id` stored were streamed with their blocks announced in stored
+/// order (llm-runner's `block_order`), as the run's frozen render config's family says
+/// ([`broca_provider::wire::FrozenRenderConfig::announces_block_order_in`]). A run the session
+/// holds no start for (an import's seeded messages) announced nothing, and so does one whose start
+/// or config can't be read: block order never fails a read. Read and kept with the run's
+/// part-number rules, so a page costs one render config decode per run.
+pub(crate) async fn run_block_order_from(
+    session_id: broca_session_store::codec::Id128,
+    parts: &dyn Parts,
+    run_id: &str,
+    start: impl std::future::Future<
+        Output = Result<
+            Option<broca_session_store::record::RunStart>,
+            broca_session_store::session::SessionError,
+        >,
+    >,
+) -> bool {
+    run_facts_from(session_id, parts, run_id, start)
+        .await
+        .is_ok_and(|facts| facts.block_order)
+}
+
+/// [`run_block_order_from`] for a session the actor holds open.
+pub async fn run_block_order<B: SessionBackend>(
+    session: &Session<B>,
+    parts: &dyn Parts,
+    run_id: &str,
+) -> bool {
+    use broca_session_loop::writer::Writer;
+    run_block_order_from(
+        session.head().session_id,
+        parts,
+        run_id,
+        Writer::run_start(session, run_id),
+    )
+    .await
+}
+
+async fn run_facts_from(
+    session_id: broca_session_store::codec::Id128,
+    parts: &dyn Parts,
+    run_id: &str,
+    start: impl std::future::Future<
+        Output = Result<
+            Option<broca_session_store::record::RunStart>,
+            broca_session_store::session::SessionError,
+        >,
+    >,
+) -> Result<RunFacts, String> {
     let key = (session_id, run_id.to_owned());
-    if let Some(rules) = RUN_RULES.get(&key) {
-        return Ok(rules);
+    if let Some(facts) = RUN_RULES.get(&key) {
+        return facts.readable(run_id);
     }
-    let rules = match start
+    let facts = match start
         .await
         .map_err(|error| format!("run {run_id}'s start: {error:?}"))?
     {
-        None => None,
-        Some(start) => broca_session_loop::run::run_frozen_facts(&start, parts)
-            .map_err(|error| format!("run {run_id}'s config: {error:?}"))?
-            .computed_rules(),
+        None => RunFacts::default(),
+        Some(start) => facts_of_start(parts, &start),
     };
-    RUN_RULES.put(key, rules);
-    Ok(rules)
+    RUN_RULES.put(key, facts);
+    facts.readable(run_id)
+}
+
+/// The facts run `start` froze, decoded from its render config part. A config that can't be read
+/// is noted as such, once, and kept so it is never decoded again: its run's messages read as
+/// unordered, and a read of its rules fails as it always did.
+fn facts_of_start(parts: &dyn Parts, start: &broca_session_store::record::RunStart) -> RunFacts {
+    match broca_session_loop::run::run_frozen_facts(start, parts) {
+        Ok(frozen) => RunFacts {
+            rules: frozen.computed_rules(),
+            block_order: broca_provider::wire::FrozenRenderConfig::announces_block_order_in(
+                &frozen.frozen_render_config,
+            ),
+            unreadable: false,
+        },
+        Err(_) => {
+            // The run id only: the config's own bytes may hold the conversation.
+            tracing::warn!(
+                target: "broca.block_order",
+                run_id = %start.run_id,
+                "a run's frozen config can't be read; its messages read as unordered",
+            );
+            RunFacts {
+                unreadable: true,
+                ..RunFacts::default()
+            }
+        }
+    }
+}
+
+/// [`run_block_order_from`] for a projection that holds the run's start record: the control
+/// projection, which gives a call's `tool_started` the order of its block. Kept with the same
+/// per-run facts a page read keeps. A start whose config can't be read announced nothing.
+pub(crate) fn run_block_order_of_start(
+    session_id: broca_session_store::codec::Id128,
+    parts: &dyn Parts,
+    start: &broca_session_store::record::RunStart,
+) -> bool {
+    let key = (session_id, start.run_id.clone());
+    if let Some(facts) = RUN_RULES.get(&key) {
+        return facts.block_order;
+    }
+    let facts = facts_of_start(parts, start);
+    RUN_RULES.put(key, facts);
+    facts.block_order
+}
+
+/// What a page read keeps of one run's frozen config: its part-number rules and whether its
+/// messages were announced block by block.
+#[derive(Debug, Clone, Copy, Default)]
+struct RunFacts {
+    rules: Option<broca_protocol::tags::ComputedRules>,
+    block_order: bool,
+    /// The run's frozen config couldn't be read: it has no rules to give, and announced nothing.
+    unreadable: bool,
+}
+
+impl RunFacts {
+    /// These facts, or the error a read of an unreadable config's rules gets.
+    fn readable(self, run_id: &str) -> Result<Self, String> {
+        if self.unreadable {
+            return Err(format!("run {run_id}'s config can't be read"));
+        }
+        Ok(self)
+    }
 }
 
 /// The runs' rules [`run_rules`] read last, by session (its id, minted when it is created, so a
@@ -101,7 +217,7 @@ struct KeptRules(std::sync::Mutex<KeptRulesInner>);
 
 #[derive(Default)]
 struct KeptRulesInner {
-    rules: std::collections::HashMap<RulesKey, Option<broca_protocol::tags::ComputedRules>>,
+    rules: std::collections::HashMap<RulesKey, RunFacts>,
     order: std::collections::VecDeque<RulesKey>,
 }
 
@@ -112,11 +228,11 @@ impl KeptRules {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn get(&self, key: &RulesKey) -> Option<Option<broca_protocol::tags::ComputedRules>> {
+    fn get(&self, key: &RulesKey) -> Option<RunFacts> {
         self.lock().rules.get(key).copied()
     }
 
-    fn put(&self, key: RulesKey, rules: Option<broca_protocol::tags::ComputedRules>) {
+    fn put(&self, key: RulesKey, rules: RunFacts) {
         let mut kept = self.lock();
         if kept.rules.insert(key.clone(), rules).is_none() {
             kept.order.push_back(key);
@@ -212,4 +328,102 @@ pub async fn writing_view<B: SessionBackend>(
     };
     // A view that doesn't parse is read as none applied.
     Ok(view.ok())
+}
+
+#[cfg(test)]
+mod block_order_tests {
+    use super::*;
+
+    fn start(run: &str) -> broca_session_store::record::RunStart {
+        broca_session_store::record::RunStart {
+            imported_ids: None,
+            render_identity: None,
+            message_marks: None,
+            named_speaker: None,
+            kept_notice: None,
+            run_id: run.into(),
+            model: serde_json::from_value(
+                serde_json::json!({"provider_module_id": "p", "model_id": "m"}),
+            )
+            .unwrap(),
+            // A render config part no store holds: the config can't be read.
+            setup: vec![broca_session_store::record::PartRef {
+                kind: broca_session_store::record::PartKind::RenderConfig,
+                digest: broca_session_store::codec::Digest([7; 32]),
+            }],
+            renderer_version: 1,
+            submission_id: None,
+            send_id: None,
+            request_identity_digest: None,
+            ts_ms: Some(1),
+            written_at_ms: Some(1),
+            session_class: None,
+            retention_secs: None,
+            title: None,
+            context_limit: None,
+            service_tier: None,
+            route_decision_id: None,
+            compaction_plan_version: None,
+            auth_selection: None,
+            run_choices: None,
+            origin: None,
+            principal: None,
+            scope: None,
+            hooks: None,
+            keep_warm: None,
+            on_restart: None,
+            seeded: None,
+            refusal_schedule: None,
+        }
+    }
+
+    fn session() -> broca_session_store::codec::Id128 {
+        broca_session_store::codec::Id128(rand_id())
+    }
+
+    fn rand_id() -> [u8; 16] {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        nanos.to_le_bytes()
+    }
+
+    /// A run whose start the history doesn't hold (an import's seeded messages), or whose start
+    /// can't be read, reads as unordered: its messages get no `part_orders`, and the read goes on.
+    #[tokio::test]
+    async fn a_run_without_a_readable_start_reads_as_unordered() {
+        let parts = broca_session_loop::parts::MemoryParts::default();
+        assert!(!run_block_order_from(session(), &parts, "seeded", async { Ok(None) }).await);
+        assert!(
+            !run_block_order_from(session(), &parts, "unread", async {
+                Err(broca_session_store::session::SessionError::Fold(
+                    "run start needs the open log".into(),
+                ))
+            })
+            .await
+        );
+    }
+
+    /// A run whose frozen config can't be decoded reads as unordered, and is kept so: the config
+    /// is decoded once, and a read of its rules still fails.
+    #[tokio::test]
+    async fn an_unreadable_config_is_kept_as_unordered() {
+        let parts = broca_session_loop::parts::MemoryParts::default();
+        let id = session();
+        let decodes = std::sync::atomic::AtomicUsize::new(0);
+        for _ in 0..2 {
+            let ordered = run_block_order_from(id, &parts, "broken", async {
+                decodes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Ok(Some(start("broken")))
+            })
+            .await;
+            assert!(!ordered);
+        }
+        assert_eq!(decodes.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(run_rules_from(id, &parts, "broken", async { Ok(None) })
+            .await
+            .is_err());
+        assert!(!run_block_order_of_start(id, &parts, &start("broken")));
+    }
 }

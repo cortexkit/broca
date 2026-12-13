@@ -235,6 +235,7 @@ impl RunExecutor for ReadyExecutor {
             let tools = broca_core::StubToolPlane::new().with_canned_text("read", "file contents");
             let now = || 1;
             let seams = broca_session_loop::Seams {
+                ordered: None,
                 steer_yields: None,
                 provider: &provider,
                 tools: &tools,

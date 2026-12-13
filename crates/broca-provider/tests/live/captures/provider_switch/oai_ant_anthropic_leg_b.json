@@ -4,6 +4,7 @@
   "normalized_events": [
     "Control(StreamStart { warnings: [] })",
     "Control(StepStarted { step_id: StepId(1) })",
+    "Display(BlockStarted { mid: None, order: 0, kind: \"text\", tool_call_id: None, name: None })",
     "Display(TextDelta { message_id: MessageId(\"00000000-0000-4000-8000-000000000058\"), tool_call_id: None, delta: \"synthetic-001 \" })",
     "Display(TextDelta { message_id: MessageId(\"00000000-0000-4000-8000-000000000058\"), tool_call_id: None, delta: \"synthetic-002 \" })",
     "Display(TextDelta { message_id: MessageId(\"00000000-0000-4000-8000-000000000058\"), tool_call_id: None, delta: \"synthetic-003 \" })",

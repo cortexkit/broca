@@ -523,6 +523,18 @@ impl FrozenRenderConfig {
         }
     }
 
+    /// Whether the messages of a run whose frozen render config is `frozen` (the config's JSON)
+    /// were streamed with their blocks announced in stored order: the run's family decides it
+    /// ([`WireFamilyId::announces_block_order`]). A refusal-fallback route streams through the
+    /// run's own normalizer, so its replies follow the run's family too. A config without a
+    /// family (a run with no provider framework) announces nothing.
+    pub fn announces_block_order_in(frozen: &Value) -> bool {
+        frozen
+            .get("family_id")
+            .and_then(|family| WireFamilyId::deserialize(family).ok())
+            .is_some_and(WireFamilyId::announces_block_order)
+    }
+
     /// The serialized member that holds [`FrozenRenderConfig::preserved_reasoning`].
     pub const PRESERVED_REASONING_MEMBER: &'static str = "preserved_reasoning";
     /// The serialized members that hold [`FrozenRenderConfig::refusal_fallback_mode`] and

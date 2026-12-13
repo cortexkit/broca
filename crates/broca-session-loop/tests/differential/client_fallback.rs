@@ -1490,6 +1490,252 @@ async fn a_round_step_resumed_with_no_account_ends_the_round() {
 /// A retry that streams text and is then refused too is discarded with everything it showed:
 /// the display is told to drop it, so a live reader isn't left with text the transcript doesn't
 /// hold.
+/// A retry that continues the answer a refused attempt showed doesn't announce the answer's
+/// blocks a second time on the ordered lane: it announces its own blocks after the shown ones,
+/// where the stored message holds them, and each order is announced once.
+#[tokio::test]
+async fn a_continued_answer_is_announced_once_on_the_ordered_lane() {
+    let shown = |id: &str, text: &str| {
+        vec![
+            NormalizedEvent::Display(DisplayEvent::BlockStarted {
+                mid: None,
+                order: 0,
+                kind: "text".into(),
+                tool_call_id: None,
+                name: None,
+            }),
+            NormalizedEvent::Display(DisplayEvent::TextDelta {
+                mid: None,
+                part: Some(0),
+                message_id: MessageId(id.into()),
+                tool_call_id: None,
+                delta: text.into(),
+            }),
+        ]
+    };
+    let mut first = refused(
+        "a0",
+        vec![ContentBlock::Text {
+            text: "Here is the first part".into(),
+        }],
+        Some("cyber"),
+        true,
+    );
+    first.splice(0..0, shown("a0", "Here is the first part"));
+    let mut rest = text_step("a1", " and the rest.");
+    rest.splice(0..0, shown("a1", " and the rest."));
+    let (out, _events) = mpsc::channel(4096);
+    let sink = Arc::new(OrderedOut::default());
+    let retries = BLOCK_ORDER
+        .scope(
+            true,
+            ORDERED_OUT.scope(
+                Arc::clone(&sink),
+                DISPLAY_OUT.scope(out, async { run(&[], vec![first, rest]).await.1 }),
+            ),
+        )
+        .await;
+    assert_eq!(retries[0].prefill, Some(1));
+    let ordered = sink.0.lock().unwrap().clone();
+    let mut announced = std::collections::BTreeSet::new();
+    for event in &ordered {
+        match event {
+            DisplayEvent::DisplayReset => announced.clear(),
+            DisplayEvent::BlockStarted { order, .. } => {
+                assert!(
+                    announced.insert(*order),
+                    "order {order} announced twice: {ordered:?}"
+                );
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        announced.into_iter().collect::<Vec<_>>(),
+        [0, 1],
+        "{ordered:?}"
+    );
+    let parts: Vec<_> = ordered
+        .iter()
+        .filter_map(|event| Some((event.part()?, event.delta()?)))
+        .collect();
+    assert_eq!(
+        parts,
+        [(0, "Here is the first part"), (1, " and the rest.")],
+        "{ordered:?}"
+    );
+}
+
+/// The ordered lane's events since its last reset: what it shows when the step's message is
+/// stored, as (order, kind) announcements and (part, words) deltas.
+type Shown = (Vec<(u32, String)>, Vec<(u64, String)>);
+
+fn ordered_since_reset(events: &[DisplayEvent]) -> Shown {
+    let start = events
+        .iter()
+        .rposition(|event| matches!(event, DisplayEvent::DisplayReset))
+        .map_or(0, |reset| reset + 1);
+    let mut starts = Vec::new();
+    let mut words = Vec::new();
+    for event in &events[start..] {
+        match event {
+            DisplayEvent::BlockStarted { order, kind, .. } => starts.push((*order, kind.clone())),
+            event => {
+                if let (Some(part), Some(delta)) = (event.part(), event.delta()) {
+                    words.push((part, delta.to_owned()));
+                }
+            }
+        }
+    }
+    (starts, words)
+}
+
+/// Runs `steps` on an ordered provider, returning the ordered lane's events and the stored
+/// assistant messages.
+async fn ordered_run(steps: Vec<Vec<NormalizedEvent>>) -> (Vec<DisplayEvent>, Vec<Value>) {
+    let (out, _events) = mpsc::channel(4096);
+    let sink = Arc::new(OrderedOut::default());
+    let source = BLOCK_ORDER
+        .scope(
+            true,
+            ORDERED_OUT.scope(
+                Arc::clone(&sink),
+                DISPLAY_OUT.scope(out, async { run(&[], steps).await.0 }),
+            ),
+        )
+        .await;
+    let stored = named(&source.outcome.records, "Assistant")
+        .into_iter()
+        .cloned()
+        .collect();
+    let ordered = sink.0.lock().unwrap().clone();
+    (ordered, stored)
+}
+
+/// A shown answer's first and only block, streamed as an ordered provider streams it.
+fn shown_text(id: &str, text: &str) -> Vec<NormalizedEvent> {
+    vec![
+        NormalizedEvent::Display(DisplayEvent::BlockStarted {
+            mid: None,
+            order: 0,
+            kind: "text".into(),
+            tool_call_id: None,
+            name: None,
+        }),
+        NormalizedEvent::Display(DisplayEvent::TextDelta {
+            mid: None,
+            part: Some(0),
+            message_id: MessageId(id.into()),
+            tool_call_id: None,
+            delta: text.into(),
+        }),
+    ]
+}
+
+/// A continuation served by a second target, after the first rejected it and its reset withdrew
+/// the shown answer, still announces the shown answer at 0 and its own block after it: the
+/// ordered lane shows the message as it is stored.
+#[tokio::test]
+async fn a_continuation_after_a_rejected_target_announces_the_stored_message() {
+    let mut first = refused(
+        "a0",
+        vec![ContentBlock::Text {
+            text: "Here is the first part".into(),
+        }],
+        Some("cyber"),
+        true,
+    );
+    first.splice(0..0, shown_text("a0", "Here is the first part"));
+    let mut rest = text_step("a1", " and the rest.");
+    rest.splice(0..0, shown_text("a1", " and the rest."));
+    let (ordered, stored) =
+        ordered_run(vec![first, rejected(400, &wrong_model_body()), rest]).await;
+    let text = serde_json::to_string(&stored[0]).unwrap();
+    assert!(text.contains("Here is the first part") && text.contains(" and the rest."));
+    let (starts, words) = ordered_since_reset(&ordered);
+    assert_eq!(
+        starts,
+        [(0, "text".to_owned()), (1, "text".to_owned())],
+        "{ordered:?}"
+    );
+    assert_eq!(
+        words,
+        [
+            (0, "Here is the first part".to_owned()),
+            (1, " and the rest.".to_owned())
+        ],
+        "{ordered:?}"
+    );
+}
+
+/// A refusal that stands after its retry was refused too is stored as it was shown; the retry's
+/// reset withdrew its announcements, so the ordered lane announces it again before it is
+/// stored.
+#[tokio::test]
+async fn a_refusal_that_stands_is_announced_again_before_it_is_stored() {
+    let mut first = refused(
+        "a0",
+        vec![ContentBlock::Text {
+            text: "Here is the first part".into(),
+        }],
+        Some("cyber"),
+        true,
+    );
+    first.splice(0..0, shown_text("a0", "Here is the first part"));
+    let mut retry = refused("r1", Vec::new(), Some("cyber"), false);
+    retry.splice(0..0, shown_text("r1", "partial"));
+    let (ordered, stored) = ordered_run(vec![first, retry]).await;
+    let text = serde_json::to_string(&stored[0]).unwrap();
+    assert!(text.contains("Here is the first part"), "{text}");
+    let (starts, words) = ordered_since_reset(&ordered);
+    assert_eq!(starts, [(0, "text".to_owned())], "{ordered:?}");
+    assert_eq!(
+        words,
+        [(0, "Here is the first part".to_owned())],
+        "{ordered:?}"
+    );
+}
+
+/// A message that isn't ordered goes through the plain lane's channel once, with nothing else
+/// on it: the ordered lane gets each of its events, published as the event is sent.
+#[tokio::test]
+async fn an_unordered_message_is_sent_once_and_mirrored() {
+    let (out, mut events) = mpsc::channel(4096);
+    let sink = Arc::new(OrderedOut::default());
+    let mut step = text_step("a0", "hello");
+    step.insert(0, text_delta("a0", "hello"));
+    ORDERED_OUT
+        .scope(
+            Arc::clone(&sink),
+            DISPLAY_OUT.scope(out, async { run(&[], vec![step]).await }),
+        )
+        .await;
+    let mut plain = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if let OutputEvent::Display(event) = event {
+            plain.push(event);
+        }
+    }
+    assert_eq!(
+        plain
+            .iter()
+            .filter_map(DisplayEvent::delta)
+            .collect::<Vec<_>>(),
+        ["hello"]
+    );
+    let ordered = sink.0.lock().unwrap().clone();
+    assert_eq!(
+        ordered
+            .iter()
+            .filter_map(DisplayEvent::delta)
+            .collect::<Vec<_>>(),
+        ["hello"]
+    );
+    assert!(!ordered
+        .iter()
+        .any(|event| matches!(event, DisplayEvent::BlockStarted { .. })));
+}
+
 #[tokio::test]
 async fn a_discarded_retry_resets_the_display() {
     let (out, mut events) = mpsc::channel(4096);

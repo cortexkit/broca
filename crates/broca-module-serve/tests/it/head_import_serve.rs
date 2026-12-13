@@ -114,6 +114,7 @@ impl RunExecutor for HeadRunner {
             let tools = broca_core::stub_plane::StubToolPlane::new();
             let now = || 10_000;
             let seams = broca_session_loop::run::Seams {
+                ordered: None,
                 steer_yields: None,
                 provider: &provider,
                 tools: &tools,

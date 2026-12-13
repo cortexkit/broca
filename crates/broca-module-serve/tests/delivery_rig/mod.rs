@@ -127,6 +127,11 @@ impl Step {
         );
         if matches!(self, Step::Stream(_) | Step::StreamEmpty(_)) {
             for (part, block) in content.iter().enumerate() {
+                // Each block is announced at its start, as an ordered family's stream does. A run
+                // whose provider doesn't announce block order drops the announcement.
+                events.push(NormalizedEvent::Display(
+                    broca_protocol::display::block_started(block, part as u32),
+                ));
                 let mut event = match block {
                     ContentBlock::Text { text } => broca_protocol::DisplayEvent::TextDelta {
                         mid: None,
@@ -187,6 +192,9 @@ pub struct Script {
     /// A synthetic tool's catalog schema and semantics pin; absent for legacy direct tools.
     pub schema_pin: Mutex<Option<broca_records::record::DispatchSchemaPin>>,
     pub hold_stream: Mutex<bool>,
+    /// The scripted provider announces its messages' blocks in stored order (llm-runner's
+    /// `block_order`), as an ordered wire family does.
+    pub block_order: Mutex<bool>,
     pub stream_gate: Notify,
     /// Model steps, consumed in order across every run. An exhausted script answers text.
     pub steps: Mutex<VecDeque<Step>>,
@@ -318,6 +326,10 @@ impl Provider for ScriptedProvider {
         }
     }
 
+    fn announces_block_order(&self) -> bool {
+        *self.0.block_order.lock().unwrap()
+    }
+
     fn reports_attempt_evidence(&self) -> bool {
         #[cfg(feature = "test-clock")]
         if *self.0.record_sample_attempts.lock().unwrap() {
@@ -384,13 +396,19 @@ impl Provider for ScriptedProvider {
             }
             return serde_json::to_value(frozen).unwrap();
         }
-        match &self.1 {
+        let mut blob = match &self.1 {
             None => serde_json::json!({ "render_config": "stateless" }),
             Some(frozen) => serde_json::json!({
                 "render_config": "stateless",
                 "structured_output": frozen,
             }),
+        };
+        // A provider that announces its blocks freezes an ordered family, which is what a read
+        // of its run's messages learns that from.
+        if *self.0.block_order.lock().unwrap() {
+            blob["family_id"] = "anthropic_messages".into();
         }
+        blob
     }
 
     async fn step(&self, step_id: StepId, opts: &CallOptions) -> mpsc::Receiver<NormalizedEvent> {
@@ -804,6 +822,7 @@ impl RunExecutor for CoreExec {
                 model_call_ready = Some(lazy as Arc<dyn broca_session_loop::run::ModelCallReady>);
             }
             let seams = broca_session_loop::run::Seams {
+                ordered: control.ordered_display.as_deref(),
                 steer_yields: None,
                 provider: &provider,
                 tools: &tools,
@@ -1412,6 +1431,17 @@ impl Rig {
     /// then collect through the run's `run_finished` control frame. A fixed quiet window alone
     /// can close between two steps on a slow runner, dropping the rest of the run.
     pub async fn subscribe_release_after_part(&mut self, channel: u16, part: u64) -> Vec<Frame> {
+        self.subscribe_release_after_part_with(channel, serde_json::json!({"from":"start"}), part)
+            .await
+    }
+
+    /// [`Self::subscribe_release_after_part`] with the subscribe `params` given.
+    pub async fn subscribe_release_after_part_with(
+        &mut self,
+        channel: u16,
+        params: serde_json::Value,
+        part: u64,
+    ) -> Vec<Frame> {
         self.bind(channel).await;
         self.corr += 1;
         let corr = self.corr;
@@ -1421,10 +1451,8 @@ impl Rig {
             channel,
             u32::from(channel != 0),
             corr,
-            serde_json::to_vec(
-                &serde_json::json!({"method":"session.subscribe","params":{"from":"start"}}),
-            )
-            .unwrap(),
+            serde_json::to_vec(&serde_json::json!({"method":"session.subscribe","params":params}))
+                .unwrap(),
         )
         .unwrap();
         write_frame(&mut self.writer, &frame).await.unwrap();

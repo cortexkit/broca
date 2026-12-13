@@ -88,6 +88,7 @@ pub use transport::{build_provider_http_client, LiveProvider, ProviderHttpClient
 mod content_progress;
 mod display_parts;
 pub use display_parts::index_resets as display_index_resets;
+pub use display_parts::BLOCKS_MOVED;
 
 #[cfg(test)]
 #[path = "../tests/session_loop_rig.rs"]

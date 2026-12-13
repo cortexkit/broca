@@ -767,6 +767,14 @@ async fn page_from<B: SessionBackend>(
         if let Some(session) = source.folded() {
             model_fallback::attach(session, &mut response, &withheld);
         }
+        attach_part_orders(source, parts, &mut response, &withheld)
+            .await
+            .map_err(|error| {
+                ServeError::Open(
+                    format!("the session's run settings can't be read: {error}"),
+                    None,
+                )
+            })?;
     }
     crate::store_calls::attribute_tool_calls(source, &mut response, &turns)
         .await
@@ -775,6 +783,53 @@ async fn page_from<B: SessionBackend>(
         response,
         from_ordinal,
     })
+}
+
+/// Serves `part_orders` (llm-runner's `block_order`) on each assistant entry of `response` whose
+/// run streamed its messages with their blocks announced in stored order. Every block such a
+/// message held was announced at its stored position, so each part's order is its stored index.
+/// An entry stored before this build announced its run's family reads the same way: its orders
+/// are its stored positions, which no live block contradicts and nothing changes afterwards. An
+/// entry served without display facts (`withheld`) gets none, as does one from a run whose family
+/// streams unordered (OpenAI Chat) or with no run attribution.
+async fn attach_part_orders<B: SessionBackend>(
+    source: &PageSource<'_, B>,
+    parts: &dyn Parts,
+    response: &mut broca_wire::SessionReadResponse,
+    withheld: &std::collections::BTreeSet<u64>,
+) -> Result<(), String> {
+    let mut runs: std::collections::HashMap<String, bool> = Default::default();
+    for entry in &mut response.messages {
+        if entry.message.role != broca_protocol::content::Role::Assistant
+            || withheld.contains(&(entry.ordinal - 1))
+        {
+            continue;
+        }
+        let (Some(run), Some(keys)) = (&entry.run, &entry.part_keys) else {
+            continue;
+        };
+        let ordered = match runs.get(&run.run_id) {
+            Some(ordered) => *ordered,
+            None => {
+                let ordered = source.run_block_order(parts, &run.run_id).await;
+                runs.insert(run.run_id.clone(), ordered);
+                ordered
+            }
+        };
+        if ordered {
+            entry.part_orders = keys
+                .iter()
+                .enumerate()
+                .map(|(order, key)| {
+                    cortexkit_role_llm_runner::read::PartOrder::new(
+                        key,
+                        u32::try_from(order).unwrap_or(u32::MAX),
+                    )
+                })
+                .collect();
+        }
+    }
+    Ok(())
 }
 
 /// What an `include_display_facts` read serves about each tool call of `message`, the

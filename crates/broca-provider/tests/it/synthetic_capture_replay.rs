@@ -23,6 +23,70 @@ fn captured_event(event: &NormalizedEvent) -> String {
     }
 }
 
+/// Every block of an ordered family's stored message is announced at its stored position with
+/// the kind its stored part shows, before any of its words, and a block that streams no words is
+/// announced too; a block whose first words name it may go unannounced, since the run loop
+/// announces it from those words. An unordered family (OpenAI Chat) announces nothing.
+fn check_block_announcements(events: &[NormalizedEvent], capture: &str, ordered: bool) {
+    let message = events
+        .iter()
+        .find_map(|event| match event {
+            NormalizedEvent::Control(ProviderControl::AssistantMessage { message }) => {
+                Some(message)
+            }
+            _ => None,
+        })
+        .expect("completed capture step has an assembled message");
+    let mut announced = std::collections::BTreeMap::new();
+    let mut streamed = std::collections::BTreeSet::new();
+    for event in events {
+        match event {
+            NormalizedEvent::Display(DisplayEvent::DisplayReset) => {
+                announced.clear();
+                streamed.clear();
+            }
+            NormalizedEvent::Display(announcement @ DisplayEvent::BlockStarted { order, .. }) => {
+                assert!(ordered, "{capture}: an unordered family announces no block");
+                announced.entry(*order).or_insert(announcement);
+            }
+            NormalizedEvent::Display(delta) if delta.delta().is_some() => {
+                streamed.insert(delta.part().expect("every delta names its part") as u32);
+            }
+            _ => {}
+        }
+    }
+    if !ordered {
+        return;
+    }
+    for (order, block) in message.content.iter().enumerate() {
+        let order = order as u32;
+        match announced.get(&order) {
+            Some(DisplayEvent::BlockStarted {
+                kind,
+                tool_call_id,
+                name,
+                ..
+            }) => {
+                assert_eq!(
+                    kind,
+                    broca_protocol::display::block_kind(block),
+                    "{capture}: block {order} is announced with its stored kind"
+                );
+                if let ContentBlock::ToolCall(call) = block {
+                    assert!(tool_call_id
+                        .as_ref()
+                        .is_none_or(|id| *id == call.tool_call_id));
+                    assert!(name.as_ref().is_none_or(|name| *name == call.tool_name));
+                }
+            }
+            _ => assert!(
+                streamed.contains(&order),
+                "{capture}: block {order} ({block:?}) streams no words, so it is announced"
+            ),
+        }
+    }
+}
+
 fn check_display_coordinates(events: &[NormalizedEvent], capture: &str) {
     let message = events
         .iter()
@@ -143,6 +207,7 @@ fn replay(relative: &str) {
             }
             actual.extend(normalizer.finish().expect("synthetic stream ends cleanly"));
             check_display_coordinates(&actual[start..], relative);
+            check_block_announcements(&actual[start..], relative, wire_family != "openai_chat");
             step.clear();
             step_id += 1;
         }

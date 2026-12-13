@@ -13,6 +13,8 @@ use crate::fanout::{deliver, AttachFrom, ControlEvent, Delivery, FromCursor, RIN
 pub(crate) struct ParkedSubscription {
     pub(crate) sink: mpsc::Sender<Delivery>,
     pub(crate) from: AttachFrom,
+    /// The subscriber opted in to block order, and attaches again with it.
+    pub(crate) block_order: bool,
 }
 
 pub(super) struct Subscriber {

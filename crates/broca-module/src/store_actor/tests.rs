@@ -692,6 +692,7 @@ impl LoopExecutor {
             let approval = GatedApproval(self.approval_gate.clone());
             *self.steer_yields.lock().unwrap() = control.steer_yields.clone();
             let seams = Seams {
+                ordered: None,
                 steer_yields: control.steer_yields.clone(),
                 provider,
                 tools: &tools,

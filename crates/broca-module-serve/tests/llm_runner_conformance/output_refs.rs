@@ -87,6 +87,16 @@ pub(super) fn stream_signed(
     body
 }
 
+/// The length of `body`'s first `parts` content blocks: everything through the event that stops
+/// its `parts`th block, or the whole body when it has fewer blocks.
+pub(super) fn after_blocks(body: &str, parts: usize) -> usize {
+    body.match_indices("event: content_block_stop\n")
+        .nth(parts.saturating_sub(1))
+        .filter(|_| parts > 0)
+        .and_then(|(at, _)| body[at..].find("\n\n").map(|end| at + end + 2))
+        .unwrap_or(body.len())
+}
+
 #[test]
 fn the_messages_stand_in_reports_a_turns_scripted_usage() {
     let usage_of = |turn: &ScriptedTurn| {

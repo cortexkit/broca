@@ -97,7 +97,14 @@ async fn stamp_before_words(mut subscriber: mpsc::Receiver<Delivery>) -> Vec<Cur
 }
 
 fn words(fanout: &StoreFanout<&'static MemoryBackend>) {
-    let mid = fanout.display_mid.lock().unwrap().clone();
+    let mid = fanout
+        .publisher
+        .lock()
+        .unwrap()
+        .display_mid
+        .lock()
+        .unwrap()
+        .clone();
     let _ = fanout.display.send(Arc::new(DisplayEvent::TextDelta {
         mid: mid.or_else(|| Some("step-two".into())),
         part: Some(0),

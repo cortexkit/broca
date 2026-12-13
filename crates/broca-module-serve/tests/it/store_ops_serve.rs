@@ -178,6 +178,7 @@ impl RunExecutor for StoreLoop {
                 attempts: self.attempts,
             };
             let seams = broca_session_loop::run::Seams {
+                ordered: None,
                 steer_yields: None,
                 provider: &provider,
                 tools: &tools,

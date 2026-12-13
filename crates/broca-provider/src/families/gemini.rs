@@ -1287,12 +1287,14 @@ impl GeminiNormalizer {
                 let display_delta = args.to_string();
                 let tcid = synthetic_inbound_id(index, self.tool_id_policy);
                 let tool_name = crate::normalize::known_name(&name);
+                let before = self.parts.len();
                 let part_index = self.push_part(GeminiPartBuf::FunctionCall(FunctionCallBuf {
                     index,
                     name,
                     args,
                     thought_signature,
                 }));
+                self.announce_new_part(before, out);
                 out.push(NormalizedEvent::Display(DisplayEvent::ToolInputDelta {
                     mid: None,
                     part: Some(part_index),
@@ -1310,10 +1312,12 @@ impl GeminiNormalizer {
             // the wire part prevents model summaries from being persisted and replayed as answers.
             if is_thought {
                 if let Some(text) = text.filter(|text| !text.is_empty()) {
+                    let before = self.parts.len();
                     let part_index = self.push_part(GeminiPartBuf::Reasoning {
                         text: text.to_owned(),
                         signature: thought_signature,
                     });
+                    self.announce_new_part(before, out);
                     out.push(NormalizedEvent::Display(DisplayEvent::ReasoningDelta {
                         mid: None,
                         part: Some(part_index),
@@ -1321,11 +1325,14 @@ impl GeminiNormalizer {
                         delta: text.to_owned(),
                     }));
                 } else if let Some(signature) = thought_signature.filter(|sig| !sig.is_empty()) {
+                    let before = self.parts.len();
                     self.push_part(GeminiPartBuf::RedactedReasoning { data: signature });
+                    self.announce_new_part(before, out);
                 }
                 continue;
             }
 
+            let before = self.parts.len();
             if let (Some(format), Some(signature)) =
                 (self.text_state_format, thought_signature.as_ref())
             {
@@ -1344,6 +1351,7 @@ impl GeminiNormalizer {
                     coalescible,
                 });
             }
+            self.announce_new_part(before, out);
             if let Some(text) = text.filter(|text| !text.is_empty()) {
                 out.push(NormalizedEvent::Display(DisplayEvent::TextDelta {
                     mid: None,
@@ -1356,6 +1364,41 @@ impl GeminiNormalizer {
         }
 
         Ok(())
+    }
+
+    /// Announces the part the stream just added, when the last push added one rather than
+    /// extending the part before it: a reader places it, at its stored position, before its
+    /// words, and places a part that has none (a signature-only thought, signed empty text).
+    fn announce_new_part(&self, before: usize, out: &mut Vec<NormalizedEvent>) {
+        use broca_protocol::display::block_kinds as kinds;
+        if self.parts.len() <= before {
+            return;
+        }
+        let Some(part) = self.parts.last() else {
+            return;
+        };
+        let (kind, tool_call_id, name) = match part {
+            GeminiPartBuf::Text { .. } | GeminiPartBuf::TextWithState { .. } => {
+                (kinds::TEXT, None, None)
+            }
+            GeminiPartBuf::Reasoning { .. } => (kinds::REASONING, None, None),
+            GeminiPartBuf::RedactedReasoning { .. } => (kinds::OTHER, None, None),
+            GeminiPartBuf::FunctionCall(buf) => (
+                kinds::TOOL_CALL,
+                Some(ToolCallId(synthetic_inbound_id(
+                    buf.index,
+                    self.tool_id_policy,
+                ))),
+                crate::normalize::known_name(&buf.name),
+            ),
+        };
+        out.push(NormalizedEvent::Display(DisplayEvent::BlockStarted {
+            mid: None,
+            order: u32::try_from(self.parts.len() - 1).unwrap_or(u32::MAX),
+            kind: kind.to_owned(),
+            tool_call_id,
+            name,
+        }));
     }
 
     fn merge_usage(&mut self, u: &Value) {

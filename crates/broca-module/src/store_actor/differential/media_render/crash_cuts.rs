@@ -125,6 +125,7 @@ impl RunExecutor for CutExecutor {
                     .as_millis() as u64
             };
             let seams = broca_session_loop::Seams {
+                ordered: None,
                 steer_yields: None,
                 provider: &provider,
                 tools: &tools,

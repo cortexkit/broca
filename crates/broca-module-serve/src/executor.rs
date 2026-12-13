@@ -1060,7 +1060,7 @@ fn store_seams<'a, P: broca_core::provider::Provider>(
     tools: &'a SubcToolPlane,
     req: &broca_core::RunRequest,
     out: &'a mpsc::Sender<OutputEvent>,
-    control: &broca_core::run::RunControl,
+    control: &'a broca_core::run::RunControl,
     held: Option<&'a dyn broca_core::tool_plane::ProviderHeldLifecycle>,
     compaction_plane: Option<&'a dyn broca_core::CompactionPlane>,
     now: &'a (dyn Fn() -> u64 + Sync),
@@ -1069,6 +1069,7 @@ fn store_seams<'a, P: broca_core::provider::Provider>(
     max_same_account_wait: broca_core::SameAccountWait,
 ) -> broca_session_loop::Seams<'a, P, SubcToolPlane> {
     broca_session_loop::Seams {
+        ordered: control.ordered_display.as_deref(),
         steer_yields: control.steer_yields.clone(),
         provider,
         tools,

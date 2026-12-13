@@ -17,6 +17,8 @@
 //!    `input_tokens`). Sources: OpenAI API reference / streaming guide / prompt-caching
 //!    guide, openai-python `responses/*` types.
 
+use crate::display_parts::Announcement;
+use broca_protocol::display::block_kinds as kinds;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
@@ -1600,8 +1602,9 @@ impl OpenAiResponsesNormalizer {
                 if let Some(text) = v.get("text").and_then(Value::as_str) {
                     self.text_items.insert((index, part), text.to_owned());
                     if !text.is_empty() {
-                        self.display_parts.reserve(
+                        self.display_parts.reserve_announced(
                             (index, 1),
+                            Announcement::of(kinds::TEXT),
                             "openai_responses",
                             self.step_id,
                             out,
@@ -1631,6 +1634,15 @@ impl OpenAiResponsesNormalizer {
                         .response_id
                         .clone()
                         .unwrap_or_else(|| MessageId(String::new()));
+                    // The item's first summary words announce its block as reasoning: an item
+                    // with a summary is stored as reasoning a reader draws.
+                    self.display_parts.reserve_announced(
+                        (part.0, 0),
+                        Announcement::of(kinds::REASONING),
+                        "openai_responses",
+                        self.step_id,
+                        out,
+                    );
                     self.display_parts.delta(
                         (part.0, 0),
                         DisplayEvent::ReasoningDelta {
@@ -1683,8 +1695,9 @@ impl OpenAiResponsesNormalizer {
                 if let Some(refusal) = v.get("refusal").and_then(Value::as_str) {
                     self.refusal = refusal.to_owned();
                     if !refusal.is_empty() {
-                        self.display_parts.reserve(
+                        self.display_parts.reserve_announced(
                             (self.refusal_output_index.unwrap_or(0), 2),
+                            Announcement::of(kinds::TEXT),
                             "openai_responses",
                             self.step_id,
                             out,
@@ -1703,12 +1716,25 @@ impl OpenAiResponsesNormalizer {
                         _ => None,
                     } {
                         let index = v.get("output_index").and_then(Value::as_u64).unwrap_or(0);
-                        self.display_parts.reserve(
-                            (index, kind),
-                            "openai_responses",
-                            self.step_id,
-                            out,
-                        );
+                        if item.get("type").and_then(Value::as_str) == Some("reasoning") {
+                            // Whether a reasoning item is drawn depends on whether it gets a
+                            // summary, so its block is announced by its first summary words or
+                            // when it completes; later blocks wait for it.
+                            self.display_parts.reserve(
+                                (index, kind),
+                                "openai_responses",
+                                self.step_id,
+                                out,
+                            );
+                        } else {
+                            self.display_parts.reserve_announced(
+                                (index, kind),
+                                item_announcement(item),
+                                "openai_responses",
+                                self.step_id,
+                                out,
+                            );
+                        }
                     }
                     self.capture_text_state(
                         v.get("output_index").and_then(Value::as_u64).unwrap_or(0),
@@ -1716,8 +1742,9 @@ impl OpenAiResponsesNormalizer {
                     );
                     let index = v.get("output_index").and_then(Value::as_u64).unwrap_or(0);
                     if self.text_states.contains_key(&index) {
-                        self.display_parts.reserve(
+                        self.display_parts.reserve_announced(
                             (index, 1),
+                            Announcement::of(kinds::TEXT),
                             "openai_responses",
                             self.step_id,
                             out,
@@ -1882,8 +1909,17 @@ impl OpenAiResponsesNormalizer {
             _ => None,
         };
         if let Some(kind) = kind {
-            self.display_parts
-                .reserve((idx, kind), "openai_responses", self.step_id, out);
+            let announcement = match kind {
+                1 => Announcement::of(kinds::TEXT),
+                _ => item_announcement(item),
+            };
+            self.display_parts.reserve_announced(
+                (idx, kind),
+                announcement,
+                "openai_responses",
+                self.step_id,
+                out,
+            );
         }
         match item.get("type").and_then(Value::as_str) {
             Some("function_call") => {
@@ -1945,8 +1981,13 @@ impl OpenAiResponsesNormalizer {
                 };
                 // Its live slot, when no `output_item.added` announced it: a part already
                 // streamed after it is streamed again at its stored index.
-                self.display_parts
-                    .reserve((idx, 0), "openai_responses", self.step_id, out);
+                self.display_parts.reserve_announced(
+                    (idx, 0),
+                    Announcement::of(kinds::OTHER),
+                    "openai_responses",
+                    self.step_id,
+                    out,
+                );
                 if raw_item.len() > crate::persistent_reasoning::MAX_PROVIDER_ITEM_BYTES {
                     out.push(NormalizedEvent::Control(ProviderControl::Error {
                         error: crate::persistent_reasoning::oversized_item_error(
@@ -1970,8 +2011,13 @@ impl OpenAiResponsesNormalizer {
                     self.refusal_output_index = Some(idx);
                     self.refusal = refusal;
                     if !self.refusal.is_empty() {
-                        self.display_parts
-                            .reserve((idx, 2), "openai_responses", self.step_id, out);
+                        self.display_parts.reserve_announced(
+                            (idx, 2),
+                            Announcement::of(kinds::TEXT),
+                            "openai_responses",
+                            self.step_id,
+                            out,
+                        );
                     }
                 }
             }
@@ -2437,6 +2483,47 @@ fn raw_output_item(payload: &str) -> Result<String, NormalizeError> {
     serde_json::from_str::<RawOutputItemEnvelope>(payload)
         .map(|event| event.item.get().to_owned())
         .map_err(|error| NormalizeError::Invalid(error.to_string()))
+}
+
+/// The announcement of an output item's own block: a reasoning item with readable summary text is
+/// drawn as reasoning, one without and a timing item are stored opaque (`other`), a function call
+/// is a call. A call's name goes on the announcement only when the item names no namespace: a
+/// namespaced name is stored qualified, which the added item doesn't say.
+fn item_announcement(item: &Value) -> Announcement {
+    match item.get("type").and_then(Value::as_str) {
+        Some("reasoning") if has_summary_text(item) => Announcement::of(kinds::REASONING),
+        Some("function_call") => Announcement {
+            kind: kinds::TOOL_CALL,
+            tool_call_id: item
+                .get("call_id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map(|id| ToolCallId(id.to_owned())),
+            name: item
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty() && item.get("namespace").is_none())
+                .map(str::to_owned),
+        },
+        _ => Announcement::of(kinds::OTHER),
+    }
+}
+
+/// Whether a reasoning item carries non-empty summary text: the test llm-runner's
+/// `display::reasoning_summary` applies to the stored item, so the block's announced kind agrees
+/// with the stored part's.
+fn has_summary_text(item: &Value) -> bool {
+    item.get("summary")
+        .and_then(Value::as_array)
+        .is_some_and(|entries| {
+            entries.iter().any(|entry| {
+                entry.get("type").and_then(Value::as_str) == Some("summary_text")
+                    && entry
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .is_some_and(|text| !text.is_empty())
+            })
+        })
 }
 
 fn message_item_refusal(item: &Value) -> Option<String> {

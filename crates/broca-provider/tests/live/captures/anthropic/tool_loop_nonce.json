@@ -4,7 +4,9 @@
   "normalized_events": [
     "Control(StreamStart { warnings: [] })",
     "Control(StepStarted { step_id: StepId(1) })",
+    "Display(BlockStarted { mid: None, order: 0, kind: \"reasoning\", tool_call_id: None, name: None })",
     "Display(ReasoningDelta { message_id: MessageId(\"00000000-0000-4000-8000-000000000028\"), delta: \"\" })",
+    "Display(BlockStarted { mid: None, order: 1, kind: \"tool_call\", tool_call_id: Some(ToolCallId(\"00000000-0000-4000-8000-000000000029\")), name: Some(\"read_file\") })",
     "Display(ToolInputDelta { tool_call_id: ToolCallId(\"00000000-0000-4000-8000-000000000029\"), delta: \"\" })",
     "Display(ToolInputDelta { tool_call_id: ToolCallId(\"00000000-0000-4000-8000-000000000029\"), delta: \"{\\\"path\\\": \" })",
     "Display(ToolInputDelta { tool_call_id: ToolCallId(\"00000000-0000-4000-8000-000000000029\"), delta: \"\\\"build-statu\" })",
@@ -15,6 +17,7 @@
     "Control(Finished { usage: Usage { input_tokens: Some(437), cached_input_tokens: Some(0), cache_write_tokens: Some(0), cache_write_5m_tokens: Some(0), cache_write_1h_tokens: Some(0), output_tokens: Some(62), reasoning_tokens: Some(9) }, finish_reason: ToolCalls, retries_used: 0 })",
     "Control(StreamStart { warnings: [] })",
     "Control(StepStarted { step_id: StepId(2) })",
+    "Display(BlockStarted { mid: None, order: 0, kind: \"text\", tool_call_id: None, name: None })",
     "Display(TextDelta { message_id: MessageId(\"00000000-0000-4000-8000-000000000030\"), tool_call_id: None, delta: \"synthetic-001 \" })",
     "Display(TextDelta { message_id: MessageId(\"00000000-0000-4000-8000-000000000030\"), tool_call_id: None, delta: \"synthetic-002 \" })",
     "Control(AssistantMessage { message: AssistantMessage { message_id: MessageId(\"00000000-0000-4000-8000-000000000030\"), content: [Text { text: \"synthetic-001 synthetic-002 \" }] } })",

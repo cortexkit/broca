@@ -187,6 +187,9 @@ impl Provider for ScriptedProvider {
     fn reports_attempt_evidence(&self) -> bool {
         client_fallback::reports_attempts()
     }
+    fn announces_block_order(&self) -> bool {
+        BLOCK_ORDER.try_with(|on| *on).unwrap_or(false)
+    }
     fn renderer_version(&self) -> u32 {
         if plan_notes::route().is_none() && plan_notes::RAW_RENDER.try_with(|_| ()).is_err() {
             return broca_core::render::CANONICAL_RENDERER_VERSION;
@@ -430,9 +433,14 @@ impl Provider for ScriptedProvider {
         });
         let script: Vec<_> = script.collect();
         let hold = HOLD_STREAM.try_with(|hold| *hold).unwrap_or(false);
+        // A test's pauses before each event, in milliseconds (see `STREAM_GAPS`).
+        let gaps = STREAM_GAPS.try_with(Clone::clone).unwrap_or_default();
         let (tx, rx) = mpsc::channel(64);
         tokio::spawn(async move {
-            for event in script {
+            for (index, event) in script.into_iter().enumerate() {
+                if let Some(gap) = gaps.get(index).filter(|gap| **gap > 0) {
+                    tokio::time::sleep(std::time::Duration::from_millis(*gap)).await;
+                }
                 let _ = tx.send(event).await;
             }
             if hold {
@@ -2848,6 +2856,10 @@ fn bind() -> broca_protocol::BindIdentity {
 
 tokio::task_local! {
     static DISPLAY_OUT: mpsc::Sender<OutputEvent>;
+    /// Whether the scripted provider's messages are announced block by block in stored order.
+    static BLOCK_ORDER: bool;
+    /// Where a run publishes its ordered display lane, for a test to read.
+    static ORDERED_OUT: Arc<OrderedOut>;
     static HOLD_STREAM: bool;
     static TEST_CANCEL: CancellationToken;
     static EXPECT_UNSUPPORTED: bool;
@@ -3170,7 +3182,11 @@ async fn new_source_with_plane(
     let now = harness_now;
     let cancel = TEST_CANCEL.try_with(Clone::clone).unwrap_or_default();
     let display_out = DISPLAY_OUT.try_with(Clone::clone).ok();
+    let ordered_out = ORDERED_OUT.try_with(Arc::clone).ok();
     let seams = Seams {
+        ordered: ordered_out
+            .as_deref()
+            .map(|sink| sink as &dyn broca_core::output_events::OrderedDisplaySink),
         steer_yields: None,
         provider: &provider,
         tools: plane,
@@ -4635,6 +4651,7 @@ async fn drive_runs(
     let now = harness_now;
     let bind = bind();
     let seams = Seams {
+        ordered: None,
         steer_yields: None,
         provider: &provider,
         tools: &plane,
@@ -5367,6 +5384,7 @@ async fn new_with_actions(
     let now = harness_now;
     let bind = bind();
     let seams = Seams {
+        ordered: None,
         steer_yields: None,
         provider: &provider,
         tools: &plane,
@@ -5988,6 +6006,7 @@ async fn compare_auth_pause_in_once(
     let now = harness_now;
     let bind = bind();
     let seams = Seams {
+        ordered: None,
         steer_yields: None,
         provider: &provider,
         tools: &plane,
@@ -10226,6 +10245,16 @@ fn without_mid(mut event: DisplayEvent) -> DisplayEvent {
     event
 }
 
+/// The ordered display lane's events a run published, in order.
+#[derive(Default)]
+struct OrderedOut(Mutex<Vec<DisplayEvent>>);
+
+impl broca_core::output_events::OrderedDisplaySink for OrderedOut {
+    fn publish(&self, event: DisplayEvent) {
+        self.0.lock().unwrap().push(event);
+    }
+}
+
 /// The display events the run sent, as it sent them.
 fn raw_display_events(events: &mut mpsc::Receiver<OutputEvent>) -> Vec<DisplayEvent> {
     let mut display = Vec::new();
@@ -11077,6 +11106,7 @@ async fn enroll_run_with(
     let bind = bind();
     let now = harness_now;
     let seams = Seams {
+        ordered: None,
         steer_yields: None,
         provider,
         tools: &tools,
@@ -11141,6 +11171,7 @@ async fn enroll_resume_with(
     let bind = bind();
     let now = harness_now;
     let seams = Seams {
+        ordered: None,
         steer_yields: None,
         provider,
         tools: &tools,
@@ -13409,3 +13440,80 @@ async fn a_repeated_id_beside_a_held_call_waits_for_the_held_result() {
 
 #[path = "differential/tool_routes_holds.rs"]
 mod tool_routes_holds;
+
+tokio::task_local! {
+    /// How long the scripted provider pauses before each event of its stream, in milliseconds,
+    /// by the event's place in the stream.
+    static STREAM_GAPS: Vec<u64>;
+}
+
+/// A call's input streamed in fragments whose joining depends on timing (fragments within the
+/// hold join, a pause past it splits them), into a plain display channel a slow reader keeps full,
+/// gives the same plain frames, byte for byte, as a build without the ordered display lane gave
+/// for the same schedule (`tests/golden/plain_join_schedule.jsonl`, recorded on commit
+/// 1a40b557b). With `BROCA_PLAIN_SCHEDULE_RECORD` set, the frames are written there instead.
+#[tokio::test(start_paused = true)]
+async fn plain_frames_under_a_full_channel_keep_their_joins() {
+    let (out, mut events) = mpsc::channel(1);
+    let fragment = |delta: &str| {
+        NormalizedEvent::Display(DisplayEvent::ToolInputDelta {
+            mid: None,
+            part: None,
+            tool_call_id: ToolCallId("c1".into()),
+            tool_name: Some("read".into()),
+            delta: delta.into(),
+        })
+    };
+    let input = json!({"path": "a", "b": 1});
+    let mut step = vec![
+        fragment("{\"pa"),
+        fragment("th\":"),
+        fragment("\"a\","),
+        fragment("\"b\""),
+        fragment(":1}"),
+        text_delta("a1", "after"),
+    ];
+    step.extend(answer(
+        "a1",
+        vec![call("c1", "read", input)],
+        FinishReason::ToolCalls,
+    ));
+    let gaps = vec![0, 40, 150, 20, 130, 10];
+    let run = with_ordered_sink(DISPLAY_OUT.scope(
+        out,
+        STREAM_GAPS.scope(gaps, async {
+            new_loop(&single(vec![step, text_step("a2", "done")])).await;
+        }),
+    ));
+    let read = async {
+        let mut frames = Vec::new();
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(70)).await;
+            match events.recv().await {
+                Some(OutputEvent::Display(event)) => {
+                    frames.push(serde_json::to_string(&without_mid(event)).unwrap());
+                }
+                Some(_) => {}
+                None => break frames,
+            }
+        }
+    };
+    let (_, frames) = tokio::join!(run, read);
+    let text = frames.join("\n") + "\n";
+    let golden = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/golden/plain_join_schedule.jsonl"
+    );
+    if let Some(path) = std::env::var_os("BROCA_PLAIN_SCHEDULE_RECORD") {
+        std::fs::write(path, &text).unwrap();
+        return;
+    }
+    assert_eq!(text, std::fs::read_to_string(golden).unwrap());
+}
+
+/// The run with an ordered lane to publish to, as a store run with subscriptions has.
+async fn with_ordered_sink<T>(run: impl std::future::Future<Output = T>) -> T {
+    ORDERED_OUT
+        .scope(Arc::new(OrderedOut::default()), run)
+        .await
+}

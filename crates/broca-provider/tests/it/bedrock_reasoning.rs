@@ -83,6 +83,55 @@ fn bedrock_reasoning_stream_preserves_text_signatures_redaction_and_order() {
     }
 }
 
+/// Every block of a Bedrock message is announced at its stored position before its words,
+/// including the blocks that stream none (signature-only and redacted reasoning) and a call
+/// whose arguments stream after another block began.
+#[test]
+fn bedrock_stream_announces_every_block_in_stored_order() {
+    let frozen = bedrock_frozen_config("model");
+    let recorded = recorded_stream();
+    for chunk_size in [1, recorded.len()] {
+        let events =
+            normalize_recorded(&BedrockConverse, &frozen, StepId(1), &recorded, chunk_size)
+                .unwrap();
+        let mut announced = Vec::new();
+        for event in &events {
+            match event {
+                NormalizedEvent::Display(DisplayEvent::BlockStarted {
+                    order,
+                    kind,
+                    tool_call_id,
+                    ..
+                }) => announced.push((*order, kind.clone(), tool_call_id.clone())),
+                NormalizedEvent::Display(delta) if delta.delta().is_some() => {
+                    let part = delta.part().unwrap() as u32;
+                    assert!(
+                        announced.iter().any(|(order, ..)| *order == part),
+                        "block {part}'s words follow its announcement"
+                    );
+                }
+                _ => {}
+            }
+        }
+        let stored: Vec<_> = canonical_blocks()
+            .iter()
+            .enumerate()
+            .map(|(order, block)| {
+                let id = match block {
+                    ContentBlock::ToolCall(call) => Some(call.tool_call_id.clone()),
+                    _ => None,
+                };
+                (
+                    order as u32,
+                    broca_protocol::display::block_kind(block).to_owned(),
+                    id,
+                )
+            })
+            .collect();
+        assert_eq!(announced, stored);
+    }
+}
+
 fn prompt() -> CallOptions {
     let model = ModelHandle::new("amazon-bedrock", "model");
     let mut opts = CallOptions::new(vec![

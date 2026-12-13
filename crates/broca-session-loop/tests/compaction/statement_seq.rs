@@ -226,6 +226,7 @@ async fn tell(session: &Session<&MemoryBackend>, spy: &CompactionSpy) {
     .unwrap();
     let tools = enrollment_plane();
     let seams = Seams {
+        ordered: None,
         steer_yields: None,
         provider: &provider,
         tools: &tools,

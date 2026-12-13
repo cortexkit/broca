@@ -198,6 +198,7 @@ async fn run_batch_with_parts(crash: bool) -> (&'static MemoryBackend, MemoryPar
         crash,
     };
     let seams = Seams {
+        ordered: None,
         steer_yields: None,
         provider: &provider,
         tools: &tools,

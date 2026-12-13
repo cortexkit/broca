@@ -373,7 +373,7 @@ impl ToolNameMap {
     }
 
     /// Restore canonical tool names in an inbound event: an assembled assistant message, and
-    /// the name a live tool-input delta carries.
+    /// the name a live tool-input delta or a call's block announcement carries.
     pub fn restore_event(&self, event: NormalizedEvent) -> NormalizedEvent {
         match event {
             NormalizedEvent::Display(crate::DisplayEvent::ToolInputDelta {
@@ -388,6 +388,19 @@ impl ToolNameMap {
                 tool_call_id,
                 tool_name: tool_name.map(|name| self.canonical_name(&name).to_owned()),
                 delta,
+            }),
+            NormalizedEvent::Display(crate::DisplayEvent::BlockStarted {
+                mid,
+                order,
+                kind,
+                tool_call_id,
+                name,
+            }) => NormalizedEvent::Display(crate::DisplayEvent::BlockStarted {
+                mid,
+                order,
+                kind,
+                tool_call_id,
+                name: name.map(|name| self.canonical_name(&name).to_owned()),
             }),
             NormalizedEvent::Control(ProviderControl::ToolArgsTrailingGarbage { mut cut }) => {
                 cut.tool_name = self.canonical_name(&cut.tool_name).to_owned();

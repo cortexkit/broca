@@ -2322,16 +2322,33 @@ impl LineageRegistry {
         from: crate::fanout::FromCursor,
         sink: mpsc::Sender<crate::fanout::Delivery>,
     ) -> Result<crate::actor::SubscribeOutcome, OpenError> {
-        self.route_subscribe_inner(key, from, false, sink).await
+        self.route_subscribe_inner(key, from, false, false, sink)
+            .await
+    }
+
+    /// [`Self::route_subscribe`] or, when `live`, an attach future-only at the durable head the
+    /// actor's attach barrier selects, for a subscriber that opted in to block order when
+    /// `block_order` is set.
+    pub(crate) async fn route_subscribe_ordered(
+        &self,
+        key: &LineageKey,
+        from: crate::fanout::FromCursor,
+        live: bool,
+        block_order: bool,
+        sink: mpsc::Sender<crate::fanout::Delivery>,
+    ) -> Result<crate::actor::SubscribeOutcome, OpenError> {
+        self.route_subscribe_inner(key, from, live, block_order, sink)
+            .await
     }
 
     /// Attach future-only at the durable head selected by the actor's attach barrier.
+    #[cfg(test)]
     pub(crate) async fn route_subscribe_live(
         &self,
         key: &LineageKey,
         sink: mpsc::Sender<crate::fanout::Delivery>,
     ) -> Result<crate::actor::SubscribeOutcome, OpenError> {
-        self.route_subscribe_inner(key, crate::fanout::FromCursor::Start, true, sink)
+        self.route_subscribe_inner(key, crate::fanout::FromCursor::Start, true, false, sink)
             .await
     }
 
@@ -2340,6 +2357,7 @@ impl LineageRegistry {
         key: &LineageKey,
         from: crate::fanout::FromCursor,
         live: bool,
+        block_order: bool,
         sink: mpsc::Sender<crate::fanout::Delivery>,
     ) -> Result<crate::actor::SubscribeOutcome, OpenError> {
         use crate::actor::{LineageCmd, SubscribeOutcome};
@@ -2352,7 +2370,7 @@ impl LineageRegistry {
                 Err(OpenError::UnknownSession)
                     if matches!(from, crate::fanout::FromCursor::Start) =>
                 {
-                    self.wait_for_creation(key, sink.clone()).await;
+                    self.wait_for_creation(key, sink.clone(), block_order).await;
                     return Ok(SubscribeOutcome::Attached);
                 }
                 handle => handle?,
@@ -2361,6 +2379,7 @@ impl LineageRegistry {
             let cmd = LineageCmd::Subscribe {
                 from,
                 live,
+                block_order,
                 sink: sink.clone(),
                 reply,
             };
@@ -2382,6 +2401,7 @@ impl LineageRegistry {
         &self,
         key: &LineageKey,
         sink: mpsc::Sender<crate::fanout::Delivery>,
+        block_order: bool,
     ) {
         let reset = Arc::new(broca_protocol::display::DisplayEvent::DisplayReset);
         let _ = sink.send(crate::fanout::Delivery::Display(reset)).await;
@@ -2389,10 +2409,13 @@ impl LineageRegistry {
             // A subscriber that left before its session was created leaves nothing behind.
             let mut waiting = self.inner.waiting_subscribers.lock().unwrap();
             waiting.retain(|_, sinks| {
-                sinks.retain(|held| !held.is_closed());
+                sinks.retain(|(held, _)| !held.is_closed());
                 !sinks.is_empty()
             });
-            waiting.entry(key.clone()).or_default().push(sink);
+            waiting
+                .entry(key.clone())
+                .or_default()
+                .push((sink, block_order));
         }
         let open = match self.inner.slots.lock().unwrap().get(key) {
             Some(Entry::Open { handle, .. }) => Some(handle.clone()),
@@ -2414,7 +2437,7 @@ impl LineageRegistry {
             .unwrap()
             .remove(key)
             .unwrap_or_default();
-        for sink in sinks.into_iter().filter(|sink| !sink.is_closed()) {
+        for (sink, block_order) in sinks.into_iter().filter(|(sink, _)| !sink.is_closed()) {
             let handle = handle.clone();
             tokio::spawn(async move {
                 let (reply, _) = tokio::sync::oneshot::channel();
@@ -2422,6 +2445,7 @@ impl LineageRegistry {
                     .send(crate::actor::LineageCmd::Subscribe {
                         from: crate::fanout::FromCursor::Start,
                         live: false,
+                        block_order,
                         sink,
                         reply,
                     })
@@ -3513,6 +3537,10 @@ impl RegistryHandle {
     }
 }
 
+/// A subscriber waiting for its session to be created: its sink, and whether it opted in to
+/// block order.
+type WaitingSubscriber = (mpsc::Sender<crate::fanout::Delivery>, bool);
+
 struct Inner {
     /// The sessions a move into the session store holds (see `store_move`), by address, and the
     /// reads in flight per address that take no session lease, which such a move waits out.
@@ -3525,7 +3553,7 @@ struct Inner {
     actor_idle_holds: Mutex<HashMap<LineageKey, (u64, Vec<&'static str>)>>,
     /// Subscribers to sessions nothing has written yet, by session. They are attached from the
     /// session's start once its first send creates it.
-    waiting_subscribers: Mutex<HashMap<LineageKey, Vec<mpsc::Sender<crate::fanout::Delivery>>>>,
+    waiting_subscribers: Mutex<HashMap<LineageKey, Vec<WaitingSubscriber>>>,
     parked_subscribers: parked::Parked,
     actor_close_reasons: Mutex<std::collections::BTreeMap<&'static str, u64>>,
     idle_warms: Mutex<HashMap<LineageKey, idle_warm::Scheduled>>,

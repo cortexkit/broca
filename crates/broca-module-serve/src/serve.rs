@@ -507,6 +507,8 @@ use route_request::execute_route_request_inner;
 
 #[path = "serve_accepting_drain.rs"]
 mod accepting_drain;
+#[path = "serve/block_order.rs"]
+mod block_order;
 #[path = "serve_hello.rs"]
 mod hello;
 #[path = "serve_run_ids.rs"]
@@ -2420,15 +2422,15 @@ fn prepare_route_request(
     }
 }
 
-fn subscribe_from(
-    params: &serde_json::Value,
-) -> Result<
-    (
-        SubscribeFrom,
-        Option<cortexkit_role_llm_runner::display::Limits>,
-    ),
-    (Option<String>, String),
-> {
+/// What a `session.subscribe` asks for: where it attaches from, the limits on its live
+/// arguments, and whether it opted in to block order.
+type SubscribeAsk = (
+    SubscribeFrom,
+    Option<cortexkit_role_llm_runner::display::Limits>,
+    bool,
+);
+
+fn subscribe_from(params: &serde_json::Value) -> Result<SubscribeAsk, (Option<String>, String)> {
     if params
         .get("from")
         .and_then(serde_json::Value::as_object)
@@ -2453,7 +2455,7 @@ fn subscribe_from(
             .to_subscribe_from()
             .map_err(|e| (Some("from".into()), e))?,
     };
-    Ok((from, params.limits))
+    Ok((from, params.limits, params.block_order))
 }
 
 /// Dispatch `memory.report` without acquiring an actor lease or touching the bound session: the
@@ -2773,7 +2775,7 @@ where
                     }
                 }
                 PreparedRouteRequest::Subscribe { params, slot } => {
-                    let (from, limits) = match subscribe_from(&params) {
+                    let (from, limits, block_order) = match subscribe_from(&params) {
                         Ok(from) => from,
                         Err((field, message)) => {
                             return send_invalid_params(
@@ -2795,6 +2797,7 @@ where
                             session.clone(),
                             from,
                             limits,
+                            block_order,
                             handler,
                             cancel.clone(),
                             caller_module(&bind).map(str::to_owned),
@@ -2932,6 +2935,7 @@ async fn start_subscribe_stream<H>(
     session: BrocaBindIdentity,
     from: SubscribeFrom,
     limits: Option<cortexkit_role_llm_runner::display::Limits>,
+    block_order: bool,
     handler: Arc<H>,
     cancel: CancellationToken,
     caller_module_id: Option<String>,
@@ -2944,7 +2948,9 @@ where
     // egress backpressures the FORWARD task here (not the coordinator's fanout, which has
     // its own per-subscriber backpressure + detach-on-lag).
     let (sink, mut deliveries) = mpsc::channel::<Delivery>(EGRESS_BUFFER);
-    let subscribe_result = handler.subscribe(&session, from, sink).await;
+    let subscribe_result = handler
+        .subscribe_ordered(&session, from, block_order, sink)
+        .await;
     if let Err(e) = subscribe_result {
         return send_serve_error(&writer, ver, channel, epoch, corr, &e).await;
     }
@@ -2973,6 +2979,7 @@ where
             "close",
             async {
                 let mut next_seq = cortexkit_role_llm_runner::live::FIRST_SEQ;
+                let mut block_orders = block_order::BlockOrders::new(block_order);
                 let mut message_identity: Option<(bool, Option<String>)> = None;
                 let mut first_delivery = true;
                 loop {
@@ -3085,8 +3092,12 @@ where
                             return;
                         }
                     }
-                    let delivery = limit_live_arguments(delivery, limits.as_ref());
-                    let (priority, body) = match encode_delivery(&delivery, next_seq) {
+                    let mut delivery = limit_live_arguments(delivery, limits.as_ref());
+                    let order = match block_orders.admit(&mut delivery) {
+                        block_order::Admit::Skip => continue,
+                        block_order::Admit::Send { order } => order,
+                    };
+                    let (priority, body) = match encode_delivery(&delivery, order, next_seq) {
                         EncodedDelivery::Data(priority, body) => (priority, body),
                         // A Detached marker: end the stream cleanly; the client resubscribes.
                         EncodedDelivery::Detached => break,
@@ -3207,10 +3218,33 @@ fn delivery_has_mid(delivery: &Delivery) -> bool {
         Delivery::Display(event) => match event.as_ref() {
             broca_protocol::display::DisplayEvent::TextDelta { mid, .. }
             | broca_protocol::display::DisplayEvent::ReasoningDelta { mid, .. }
-            | broca_protocol::display::DisplayEvent::ToolInputDelta { mid, .. } => mid.is_some(),
+            | broca_protocol::display::DisplayEvent::ToolInputDelta { mid, .. }
+            | broca_protocol::display::DisplayEvent::BlockStarted { mid, .. } => mid.is_some(),
             _ => false,
         },
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod delivery_mid_tests {
+    use super::*;
+
+    /// A block announcement names its message like a delta does: when it is the first delivery
+    /// that names one, the stream resolves the message's public id from it, so the announcement
+    /// and the deltas after it go out under the same id.
+    #[test]
+    fn an_announcement_names_its_message() {
+        let start = Delivery::Display(std::sync::Arc::new(
+            broca_protocol::display::DisplayEvent::BlockStarted {
+                mid: Some("m3".into()),
+                order: 0,
+                kind: "text".into(),
+                tool_call_id: None,
+                name: None,
+            },
+        ));
+        assert!(delivery_has_mid(&start));
     }
 }
 
@@ -3252,7 +3286,8 @@ fn public_delivery_mids(
         Delivery::Display(event) => match Arc::make_mut(event) {
             broca_protocol::display::DisplayEvent::TextDelta { mid: Some(mid), .. }
             | broca_protocol::display::DisplayEvent::ReasoningDelta { mid: Some(mid), .. }
-            | broca_protocol::display::DisplayEvent::ToolInputDelta { mid: Some(mid), .. } => {
+            | broca_protocol::display::DisplayEvent::ToolInputDelta { mid: Some(mid), .. }
+            | broca_protocol::display::DisplayEvent::BlockStarted { mid: Some(mid), .. } => {
                 translate(mid)?
             }
             _ => {}
@@ -3295,6 +3330,7 @@ fn limit_live_arguments(
             // join this event to its display row.
             limited.call_key.clone_from(&event.call_key);
             limited.schema_pin.clone_from(&event.schema_pin);
+            limited.order = event.order;
             return Delivery::Control(Arc::new((
                 frame.0,
                 frame.1.clone(),
@@ -3320,7 +3356,9 @@ pub async fn control_cursor_for_delivery<H: ServeHandler + ?Sized>(
     Ok(Some(event.0.into()))
 }
 
-fn encode_delivery(delivery: &Delivery, seq: u64) -> EncodedDelivery {
+/// `order` is the block order a display delta carries, for a subscriber that opted in to block
+/// order; `None` encodes the delta as it always was.
+fn encode_delivery(delivery: &Delivery, order: Option<u32>, seq: u64) -> EncodedDelivery {
     let (priority, encoded) = match delivery {
         Delivery::Control(event) => {
             let (cursor, unit, live_event) = event.as_ref();
@@ -3345,7 +3383,12 @@ fn encode_delivery(delivery: &Delivery, seq: u64) -> EncodedDelivery {
         }
         Delivery::Display(event) => (
             Priority::Background,
-            encode_live_subscribe_display(event.as_ref(), seq),
+            match order {
+                Some(order) => {
+                    broca_wire::encode_live_subscribe_display_ordered(event.as_ref(), order, seq)
+                }
+                None => encode_live_subscribe_display(event.as_ref(), seq),
+            },
         ),
         Delivery::CursorExpired
         | Delivery::Expired { .. }

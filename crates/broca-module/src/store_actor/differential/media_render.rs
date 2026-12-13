@@ -369,6 +369,7 @@ impl RunExecutor for RenderExecutor {
             let tools = PhotoPlane::new();
             let now = || 1;
             let seams = broca_session_loop::Seams {
+                ordered: None,
                 steer_yields: None,
                 provider: &provider,
                 tools: &tools,

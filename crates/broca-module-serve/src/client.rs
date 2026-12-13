@@ -424,6 +424,7 @@ impl SessionClient {
     pub async fn subscribe(&self, from: SubscribeFrom) -> Result<SubscribeStream, ConnError> {
         let params = SubscribeParams {
             limits: None,
+            block_order: false,
             from: Some(match from {
                 SubscribeFrom::Start => FromWire::Named("start".into()),
                 SubscribeFrom::Live => FromWire::Named("live".into()),
@@ -729,6 +730,7 @@ mod tests {
                 written_at: None,
                 delivered_as: None,
                 part_keys: None,
+                part_orders: Vec::new(),
                 run: None,
                 ordinal: 7,
                 mid: "m7".into(),

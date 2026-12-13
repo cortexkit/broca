@@ -212,6 +212,7 @@ fn a_step_at(messages: usize) -> Step {
         .unwrap();
         let tools = StubToolPlane::new().with_canned_text("read", "fn main() {}");
         let seams = Seams {
+            ordered: None,
             steer_yields: None,
             provider: &provider,
             tools: &tools,

@@ -116,6 +116,9 @@ pub struct RunControl {
     /// seal, holding the attempt its transport handed over. `None` means nothing will ever seal
     /// this run from outside, and steps are driven exactly as without it.
     pub shutdown_seal: Option<crate::ShutdownSeal>,
+    /// Where the run publishes the ordered display lane (llm-runner's `block_order`), for a
+    /// session something subscribes to. `None` publishes no ordered lane.
+    pub ordered_display: Option<Arc<dyn crate::output_events::OrderedDisplaySink>>,
     /// The module's request to stop, tripped when the process begins to shut down. From then on
     /// the run starts no new work: no next model step, and no tool call that has not been sent.
     /// Work already in flight is left to finish: a model response streaming in is read to its
@@ -185,6 +188,7 @@ pub struct RunControl {
 impl Default for RunControl {
     fn default() -> Self {
         Self {
+            ordered_display: None,
             compaction_session: None,
             compaction_changes: None,
             new_log_compaction_plan_version: None,

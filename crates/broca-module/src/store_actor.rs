@@ -700,6 +700,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         &mut self,
         from: crate::fanout::FromCursor,
         live: bool,
+        block_order: bool,
         sink: mpsc::Sender<crate::fanout::Delivery>,
     ) -> crate::actor::SubscribeOutcome {
         let Some(fanout) = self.fanout.as_mut() else {
@@ -710,7 +711,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         } else {
             crate::fanout::AttachFrom::Cursor(from)
         };
-        fanout.attach(&self.session, from, sink);
+        fanout.attach_ordered(&self.session, from, sink, block_order);
         crate::actor::SubscribeOutcome::Attached
     }
 
@@ -2235,10 +2236,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             LineageCmd::Subscribe {
                 from,
                 live,
+                block_order,
                 sink,
                 reply,
             } if self.fanout.is_some() => {
-                let _ = reply.send(self.subscribe(from, live, sink));
+                let _ = reply.send(self.subscribe(from, live, block_order, sink));
                 false
             }
             LineageCmd::StoreRead { request, reply } => {
@@ -3402,6 +3404,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let Some(active) = self.run.take() else {
             return;
         };
+        // The run's task has ended: whatever it left in its display channel is published before
+        // anything the actor writes or withdraws for it below (a failed run's end, a refusal).
+        active.link.flush_all_display().await;
         self.settle_moved_here(&active.run_id);
         // Whatever the run's start stored of its send's media is the session's now; a run that
         // never wrote its start leaves nothing for the next one.
@@ -4749,6 +4754,8 @@ mod scopes;
 mod send_preview;
 mod service_tier;
 mod shutdown;
+#[cfg(test)]
+pub(crate) use shutdown::withdraw_stopped_display;
 mod spend_limit_pause;
 mod steer;
 mod timing;

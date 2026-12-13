@@ -224,3 +224,112 @@ fn output_item_done_absent_arguments_preserve_accumulated_value() {
     );
     assert_eq!(input, serde_json::json!({}));
 }
+
+/// The announcements an Anthropic stream makes, in order: each block's stored position, kind,
+/// and a call's id and name.
+fn announcements(events: &[NormalizedEvent]) -> Vec<(u32, String, Option<String>, Option<String>)> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            NormalizedEvent::Display(DisplayEvent::BlockStarted {
+                order,
+                kind,
+                tool_call_id,
+                name,
+                ..
+            }) => Some((
+                *order,
+                kind.clone(),
+                tool_call_id.as_ref().map(|id| id.0.clone()),
+                name.clone(),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Each block is announced at its content block start, before its words: the signature-only
+/// thinking block that streams none, the text, and the call with its id and name.
+#[test]
+fn anthropic_blocks_are_announced_at_their_start_in_stored_order() {
+    let events = AnthropicNormalizer::normalize_sse(StepId(1), FIXTURE).expect("normalize");
+    let message = events
+        .iter()
+        .find_map(|event| match event {
+            NormalizedEvent::Control(ProviderControl::AssistantMessage { message }) => {
+                Some(message)
+            }
+            _ => None,
+        })
+        .unwrap();
+    let stored: Vec<_> = message
+        .content
+        .iter()
+        .enumerate()
+        .map(|(order, block)| {
+            let (id, name) = match block {
+                ContentBlock::ToolCall(call) => (
+                    Some(call.tool_call_id.0.clone()),
+                    Some(call.tool_name.clone()),
+                ),
+                _ => (None, None),
+            };
+            (
+                order as u32,
+                broca_protocol::display::block_kind(block).to_owned(),
+                id,
+                name,
+            )
+        })
+        .collect();
+    assert_eq!(announcements(&events), stored);
+    for (index, event) in events.iter().enumerate() {
+        if let NormalizedEvent::Display(delta) = event {
+            if let Some(part) = delta.part() {
+                assert!(
+                    events[..index].iter().any(|earlier| matches!(
+                        earlier,
+                        NormalizedEvent::Display(DisplayEvent::BlockStarted { order, .. })
+                            if u64::from(*order) == part
+                    )),
+                    "block {part}'s words follow its announcement"
+                );
+            }
+        }
+    }
+}
+
+/// Blocks that never stream a word are announced too: redacted thinking (shown as `other`) and
+/// a call whose whole input came with its start.
+#[test]
+fn anthropic_silent_blocks_are_announced() {
+    let sse = [
+        r#"{"type":"message_start","message":{"id":"msg_invented","model":"claude-invented","usage":{"input_tokens":1,"output_tokens":1}}}"#,
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":"opaque-invented"}}"#,
+        r#"{"type":"content_block_stop","index":0}"#,
+        r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_invented","name":"lookup","input":{"key":"A"}}}"#,
+        r#"{"type":"content_block_stop","index":1}"#,
+        r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":2}}"#,
+        r#"{"type":"message_stop"}"#,
+    ]
+    .iter()
+    .map(|data| format!("data: {data}\n\n"))
+    .collect::<String>();
+    let events = AnthropicNormalizer::normalize_sse(StepId(1), &sse).expect("normalize");
+    assert_eq!(
+        announcements(&events),
+        vec![
+            (0, "other".into(), None, None),
+            (
+                1,
+                "tool_call".into(),
+                Some("toolu_invented".into()),
+                Some("lookup".into())
+            ),
+        ]
+    );
+    assert!(events.iter().all(|event| !matches!(
+        event,
+        NormalizedEvent::Display(display) if display.delta().is_some()
+    )));
+}

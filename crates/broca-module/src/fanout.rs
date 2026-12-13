@@ -204,7 +204,7 @@ pub(crate) const DISPLAY_RING_CAPACITY: usize = 256;
 /// The live display stream's sender, handed to a run's output drain.
 #[path = "display_replay.rs"]
 mod display_replay;
-pub(crate) use display_replay::DisplaySender;
+pub(crate) use display_replay::{DisplaySender, OrderedItem};
 
 /// Successful subscriber deliveries by lane, and successful wire encodes, since boot.
 ///

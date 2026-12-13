@@ -10,6 +10,18 @@ use super::*;
 pub(super) const CUT_ATTEMPT_HAND_OVER_BOUND: std::time::Duration =
     std::time::Duration::from_millis(300);
 
+/// Withdraws what a stopped run showed: first everything the run left in its display channel is
+/// published, so none of it lands after the withdrawal, then both display lanes are reset.
+pub(crate) async fn withdraw_stopped_display<B: SessionBackend + Send + Sync + 'static>(
+    fanout: Option<&crate::store_fanout::StoreFanout<B>>,
+    link: &broca_session_loop::shared::RunLink,
+) {
+    link.flush_all_display().await;
+    if let Some(fanout) = fanout {
+        fanout.display().1.lock().unwrap().reset_display();
+    }
+}
+
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// Stops the session for a module stop, or for a close with nobody left to send commands.
     /// A running run is stopped where it is and sealed (`broca_core::seal::SealCause::Shutdown`):
@@ -32,10 +44,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         active.done.abort();
         let _ = active.done.await;
         // Whatever the stopped step streamed never becomes a message: subscribers drop it.
-        if let Some(fanout) = &self.fanout {
-            let reset = broca_protocol::DisplayEvent::DisplayReset;
-            let _ = fanout.display().0.send(Arc::new(reset));
-        }
+        withdraw_stopped_display(self.fanout.as_ref(), &active.link).await;
         if let Some(reply) = active.admitting {
             let _ = reply.send(SendOutcome::Transient(
                 "the module stopped before the run's start was written".into(),

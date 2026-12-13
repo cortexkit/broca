@@ -311,6 +311,7 @@ impl RunExecutor for Executor {
             };
             let now = || self.provider.clock.now_ms();
             let seams = broca_session_loop::run::Seams {
+                ordered: None,
                 steer_yields: None,
                 provider: &self.provider,
                 tools: &StubToolPlane::new(),

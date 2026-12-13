@@ -435,6 +435,7 @@ pub fn broca_role_describe_with_writers(
         "dispatch_attribution",
         "streaming",
         cortexkit_role_llm_runner::capabilities::LIVE_EVENTS,
+        cortexkit_role_llm_runner::capabilities::BLOCK_ORDER,
         "steer",
         "queue",
         "interrupt",
@@ -1620,7 +1621,7 @@ mod pinned_reply_bytes {
         assert_golden(
             broca_role_describe("0.0.0-reader-golden"),
             "role_describe_reader.json",
-            "860c74b96cd850998b8c1dd9ea13079d74dec71b0ab81e8154981d4a7233c077",
+            "c0873ef662f324e211b61fa92b6809ec20e7aab4734e141fafd0babf5f4fdacf",
         );
     }
 
@@ -1821,7 +1822,7 @@ mod pinned_reply_bytes {
     const SEND_REPLY_PENDING_SHA256: &str =
         "64757351eb175035f70b80cb349f0ecc17f83549bd912d17a739a5351f628772";
     const ROLE_DESCRIBE_SHA256: &str =
-        "63bbde84bbd40bb89e19f297a166171936f82fac62cd2aa6e44720f7e14ef3ea";
+        "5e934d911202fe60e60f48b88a18c23d0185d8161d39473b03b90714cc2fe263";
     const RUN_TOOL_CALLS_PAGE_SHA256: &str =
         "6978763bd48c30edffbf61a4b4a0966d7efdfc146b94023f4a36cca4bda0881d";
     const DELIVERED_STEP_SHA256: &str =

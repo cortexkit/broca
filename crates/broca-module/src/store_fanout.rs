@@ -53,7 +53,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::fanout::{
     deliver, deliver_from_ring, AttachFrom, ControlEvent, Delivery, DisplaySender, FromCursor,
-    StepReplay,
+    OrderedItem, StepReplay,
 };
 use crate::store_control::{StoreControl, StoreUnit};
 
@@ -219,6 +219,9 @@ impl Publisher {
             Appended::Replaced => {
                 self.unsynced.clear();
                 self.lose_continuity("a revert replaced the session's history");
+                // The history the ordered lane's live state came from is gone: it starts over,
+                // and every ordered subscriber recovers from it.
+                self.display.clear_ordered();
             }
         }
     }
@@ -232,13 +235,16 @@ impl Publisher {
 
     fn publish(&mut self, publication: Publication) {
         match &mut self.live {
-            Live::Unseeded => {}
+            // Nothing is published, but the messages the batch ends are over on the ordered
+            // lane all the same.
+            Live::Unseeded => self.display.ordered_published(&publication.1),
             Live::Seeding { waiting, .. } => waiting.push(publication),
             Live::Seeded(projection) => {
                 if let Err(error) = publish(
                     projection,
                     &self.identity,
                     &mut self.ring,
+                    &self.display,
                     publication,
                     &mut self.live_attaches,
                 ) {
@@ -248,12 +254,37 @@ impl Publisher {
         }
     }
 
-    /// Starts and ends display steps at the records that start and end model steps.
+    /// Publishes `event` on the ordered display lane, after the control events published so far,
+    /// named by the message the session is on when it names none. The session flushes a run's
+    /// display events before it appends a record that ends their message (see
+    /// `broca_session_loop::shared::RunLink::flush_display`), and a step's display events exist
+    /// only after the step before it ended durably, so an event published now belongs after
+    /// everything published so far.
+    pub(crate) fn publish_ordered(&mut self, mut event: broca_protocol::DisplayEvent) {
+        let current = self.display_mid.lock().unwrap().clone();
+        if event.mid().is_none() {
+            event.set_mid(current.clone());
+        }
+        self.display
+            .send_ordered(self.ring.position(), Arc::new(event), current.as_deref());
+    }
+
+    /// Withdraws whatever both display lanes show of the step under way.
+    pub(crate) fn reset_display(&mut self) {
+        let reset = broca_protocol::DisplayEvent::DisplayReset;
+        let _ = self.display.send(Arc::new(reset.clone()));
+        self.publish_ordered(reset);
+    }
+
+    /// Starts and ends the plain lane's display steps at the records that start and end model
+    /// steps, as they are appended. The ordered lane's messages end as the records that finish
+    /// them are published (see [`DisplaySender::ordered_published`]).
     fn display_context(&self, records: &[Record]) {
         for record in records {
             match record {
                 Record::StepStart(start) => {
                     self.display.finish_step();
+                    self.display.note_step(start);
                     *self.display_mid.lock().unwrap() = start.mid.clone();
                 }
                 Record::StepEnd(_) | Record::Pause(_) => self.display.finish_step(),
@@ -274,7 +305,11 @@ impl Publisher {
             reason = why,
             "the live projection lost continuity; subscribers resume from their cursors",
         );
-        self.live = Live::Unseeded;
+        if let Live::Seeding { waiting, .. } = std::mem::replace(&mut self.live, Live::Unseeded) {
+            for (_, records) in &waiting {
+                self.display.ordered_published(records);
+            }
+        }
         for (_, answer) in std::mem::take(&mut self.live_attaches) {
             let _ = answer.send(Err(SEED_FAILED.into()));
         }
@@ -309,20 +344,30 @@ impl Publisher {
             unreachable!("checked above");
         };
         let Some(mut projection) = seed else {
+            // The batches that waited for the seed are never published, but the messages they
+            // end are over on the ordered lane all the same.
+            for (_, records) in &waiting {
+                self.display.ordered_published(records);
+            }
             self.lose_continuity(SEED_FAILED);
             return;
         };
         projection.answer_attaches(&mut self.live_attaches);
-        for publication in waiting {
+        let mut waiting = waiting.into_iter();
+        while let Some(publication) = waiting.next() {
             match publish(
                 &mut projection,
                 &self.identity,
                 &mut self.ring,
+                &self.display,
                 publication,
                 &mut self.live_attaches,
             ) {
                 Ok(()) => {}
                 Err(error) => {
+                    for (_, records) in waiting {
+                        self.display.ordered_published(&records);
+                    }
                     self.lose_continuity(&error);
                     return;
                 }
@@ -355,12 +400,23 @@ fn publish(
     projection: &mut LiveProjection,
     identity: &CursorIdentity,
     ring: &mut LiveRing,
+    display: &DisplaySender,
     (first, records): Publication,
     attaches: &mut LiveAttaches,
 ) -> Result<(), String> {
     for (offset, record) in records.iter().enumerate() {
         let seq = first + offset as u64;
-        for event in projection.project(seq, record, records.get(offset + 1), identity, true)? {
+        let events = match projection.project(seq, record, records.get(offset + 1), identity, true)
+        {
+            Ok(events) => events,
+            Err(error) => {
+                // The rest of the batch is never published, but the messages it ends are over
+                // on the ordered lane all the same.
+                display.ordered_published(&records[offset..]);
+                return Err(error);
+            }
+        };
+        for event in events {
             let changes_stamp = matches!(
                 event.2,
                 Some(cortexkit_role_llm_runner::live::LiveEvent::RichUiChanged(_))
@@ -371,6 +427,7 @@ fn publish(
             }
         }
         projection.answer_attaches(attaches);
+        display.ordered_published(std::slice::from_ref(record));
     }
     Ok(())
 }
@@ -380,7 +437,6 @@ pub(crate) struct StoreFanout<B> {
     labels: crate::store_awaits::Labels,
     publisher: Arc<Mutex<Publisher>>,
     display: DisplaySender,
-    display_mid: Arc<Mutex<Option<String>>>,
     /// Handles on the session's storage that only read, one per catch-up.
     readers: Arc<dyn Fn() -> B + Send + Sync>,
     subscribers: Vec<Subscriber>,
@@ -432,7 +488,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreFanout<B> {
             live_attaches: Vec::new(),
             ring: LiveRing::new(),
             display: display.clone(),
-            display_mid: Arc::clone(&display_mid),
+            display_mid,
             identity: CursorIdentity::of(session),
             seed_settled: Arc::new(Notify::new()),
         }));
@@ -444,7 +500,6 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreFanout<B> {
             labels,
             publisher,
             display,
-            display_mid,
             readers,
             subscribers: Vec::new(),
             #[cfg(test)]
@@ -535,18 +590,45 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreFanout<B> {
 
     /// Attaches a subscriber from `from`, delivering to `sink`: registers its live receiver and
     /// takes the session's durable end as its barrier, then catches it up in a task of its own.
+    #[cfg(test)]
     pub(crate) fn attach(
         &mut self,
         session: &Session<B>,
         from: AttachFrom,
         sink: mpsc::Sender<Delivery>,
     ) {
+        self.attach_ordered(session, from, sink, false);
+    }
+
+    /// [`Self::attach`], for a subscriber that opted in to block order when `block_order` is
+    /// set: its stream reads the ordered display lane, merged with the control lane in the order
+    /// both were published (see [`ordered_stream`]).
+    pub(crate) fn attach_ordered(
+        &mut self,
+        session: &Session<B>,
+        from: AttachFrom,
+        sink: mpsc::Sender<Delivery>,
+        block_order: bool,
+    ) {
         self.has_live_subscribers();
         // The live projection a subscriber's stream continues from.
         self.ensure_seeded(session);
-        let (rx, position, identity, head, live_replay) = {
+        let (rx, position, identity, head, live_replay, ordered) = {
             let mut publisher = self.publisher.lock().unwrap();
             let rx = publisher.ring.subscribe();
+            // The ordered display lane registers at the same barrier as the control lane, so
+            // nothing published after the attach point reaches the subscriber on one lane and not
+            // the other. While the session's projection is being seeded, its live state may
+            // still hold messages whose end the seeding publishes: the subscriber registers once
+            // the seeding is done instead.
+            let ordered = block_order.then(|| match publisher.live {
+                Live::Seeded(_) => {
+                    let epoch = self.display.ordered_epoch();
+                    let (rx, replay) = self.display.subscribe_ordered_snapshot();
+                    OrderedAttach::Ready(rx, replay, epoch)
+                }
+                _ => OrderedAttach::AfterSeeding,
+            });
             let head = publisher.durable_end(session.next_seq().saturating_sub(1));
             let live_replay = if matches!(from, AttachFrom::Live) {
                 let (answer, replay) = oneshot::channel();
@@ -572,6 +654,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreFanout<B> {
                 publisher.identity.clone(),
                 head,
                 live_replay,
+                ordered,
             )
         };
         let cancel = CancellationToken::new();
@@ -591,6 +674,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreFanout<B> {
                 publisher: Arc::clone(&self.publisher),
                 cancel: cancel.clone(),
                 live_replay,
+                block_order,
+                ordered,
             },
             sink,
         );
@@ -649,9 +734,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreFanout<B> {
             + self.subscribers.capacity() * std::mem::size_of::<Subscriber>()
     }
 
-    /// The display lane's sender and the step its deltas belong to, for a run's output drain.
-    pub(crate) fn display(&self) -> (DisplaySender, Arc<Mutex<Option<String>>>) {
-        (self.display.clone(), Arc::clone(&self.display_mid))
+    /// The display lanes' sender and the publisher that publishes on them, for a run's output
+    /// drain.
+    pub(crate) fn display(&self) -> (DisplaySender, Arc<Mutex<Publisher>>) {
+        (self.display.clone(), Arc::clone(&self.publisher))
     }
 
     /// Stops content delivery before deletion, then sends the content-free `Expired` terminal.
@@ -713,23 +799,52 @@ impl<B> Drop for StoreFanout<B> {
 }
 
 /// Drains a store run's output into the display lane: provider deltas, each naming the message
-/// its step writes. Control events come from the records, never from here.
+/// its step writes. Control events come from the records, never from here. A flush request is
+/// answered once everything sent before it is published, and is never a frame.
 pub(crate) fn drain_display(
     mut events: mpsc::Receiver<broca_core::OutputEvent>,
-    (display, display_mid): (DisplaySender, Arc<Mutex<Option<String>>>),
+    (display, publisher): (DisplaySender, Arc<Mutex<Publisher>>),
 ) -> JoinHandle<()> {
+    let display_mid = Arc::clone(&publisher.lock().unwrap().display_mid);
     tokio::spawn(async move {
         while let Some(event) = events.recv().await {
-            if let broca_core::OutputEvent::Display(mut delta) = event {
-                // The run names its deltas by their step's message; one it didn't name takes
-                // the message the session is on.
-                if delta.mid().is_none() {
-                    delta.set_mid(display_mid.lock().unwrap().clone());
+            match event {
+                broca_core::OutputEvent::Display(mut delta) => {
+                    // The run names its deltas by their step's message; one it didn't name takes
+                    // the message the session is on.
+                    if delta.mid().is_none() {
+                        delta.set_mid(display_mid.lock().unwrap().clone());
+                    }
+                    let _ = display.send(Arc::new(delta));
                 }
-                let _ = display.send(Arc::new(delta));
+                broca_core::OutputEvent::Flush(ack) => ack.ack(),
+                _ => {}
             }
         }
     })
+}
+
+/// Where a store run publishes the ordered display lane: the session's publisher, which keeps
+/// each event in its place among the control events.
+pub(crate) struct OrderedSink(pub(crate) Arc<Mutex<Publisher>>);
+
+impl broca_core::output_events::OrderedDisplaySink for OrderedSink {
+    fn publish(&self, event: broca_protocol::DisplayEvent) {
+        self.0.lock().unwrap().publish_ordered(event);
+    }
+}
+
+/// How an ordered subscriber's display lane starts.
+enum OrderedAttach {
+    /// Registered at the attach point, with the ordered replay taken there and the live
+    /// state's epoch then (see [`DisplaySender::ordered_epoch`]).
+    Ready(
+        broadcast::Receiver<OrderedItem>,
+        Vec<broca_protocol::DisplayEvent>,
+        u64,
+    ),
+    /// Registered once the session's projection is seeded.
+    AfterSeeding,
 }
 
 /// One subscriber's attach.
@@ -747,6 +862,11 @@ struct Attach<R> {
     publisher: Arc<Mutex<Publisher>>,
     cancel: CancellationToken,
     live_replay: Option<oneshot::Receiver<LiveReplay>>,
+    /// The subscriber opted in to block order: see [`StoreFanout::attach_ordered`].
+    block_order: bool,
+    /// For a subscriber that opted in: its ordered display receiver and the ordered replay, both
+    /// taken at the attach point.
+    ordered: Option<OrderedAttach>,
 }
 
 /// A replay of a session's records for an attach from `from`, fed in order a chunk at a time:
@@ -1106,8 +1226,13 @@ async fn subscriber<R: SessionBackend + Send + Sync + 'static>(
 ) -> Option<ParkedSubscription> {
     let mut resume = attach.from;
     let progress = Arc::clone(&attach.progress);
+    let block_order = attach.block_order;
     subscriber_stream(attach, &sink, &mut resume).await;
-    (progress.parking() && !sink.is_closed()).then_some(ParkedSubscription { sink, from: resume })
+    (progress.parking() && !sink.is_closed()).then_some(ParkedSubscription {
+        sink,
+        from: resume,
+        block_order,
+    })
 }
 
 async fn subscriber_stream<R: SessionBackend + Send + Sync + 'static>(
@@ -1128,6 +1253,8 @@ async fn subscriber_stream<R: SessionBackend + Send + Sync + 'static>(
         publisher,
         cancel,
         live_replay,
+        block_order: _,
+        ordered,
     } = attach;
     if let Some(replay) = live_replay {
         let replay = tokio::select! {
@@ -1221,10 +1348,18 @@ async fn subscriber_stream<R: SessionBackend + Send + Sync + 'static>(
     };
     let mut tail = LiveTail {
         rx,
+        queued: std::collections::VecDeque::new(),
         position,
         head,
         from,
     };
+    if let Some(ordered) = ordered {
+        ordered_stream(
+            tail, ordered, &display, &publisher, sink, &cancel, resume, &progress,
+        )
+        .await;
+        return;
+    }
     let (mut display_rx, snapshot) = display.subscribe_snapshot();
     for event in snapshot {
         if event.delta().is_some()
@@ -1250,7 +1385,7 @@ async fn subscriber_stream<R: SessionBackend + Send + Sync + 'static>(
             biased;
             _ = cancel.cancelled() => return,
             _ = sink.closed() => return,
-            item = tail.rx.recv() => {
+            item = tail.recv() => {
                 if tail.handle(item, sink, &cancel, resume).await.is_break() {
                     return;
                 }
@@ -1281,14 +1416,266 @@ async fn subscriber_stream<R: SessionBackend + Send + Sync + 'static>(
     }
 }
 
+/// The most ordered display events a subscriber holds that wait for the control events published
+/// before them. One more, or falling behind the ring, drops them all for a recovery (see
+/// [`OrderedQueue::recover`]).
+const ORDERED_QUEUE: usize = crate::fanout::DISPLAY_RING_CAPACITY;
+
+/// The most ordered display events a subscriber takes off the ring between two deliveries.
+const ORDERED_INTAKE: usize = 64;
+
+/// The live stream of a subscriber that opted in to block order: the control lane and the
+/// ordered display lane, merged by the position each display event was published at. A display
+/// event goes out once every control item published before it has, and before every control item
+/// published after it; within one position, display goes first. So an announcement or a word
+/// never comes after the `message_finished` of its message, nor before the control events that
+/// preceded it. `ordered` is the display lane registered at the attach point (with the replay
+/// taken there), or once the session's projection is seeded. When the subscriber falls behind on
+/// the display lane it drops what it holds and takes one recovery: a gap, a reset and the live
+/// state at the head, which goes out once the control events before the head have.
+#[allow(clippy::too_many_arguments)]
+async fn ordered_stream(
+    mut tail: LiveTail,
+    ordered: OrderedAttach,
+    display: &DisplaySender,
+    publisher: &Mutex<Publisher>,
+    sink: &mpsc::Sender<Delivery>,
+    cancel: &CancellationToken,
+    resume: &mut AttachFrom,
+    progress: &Progress,
+) {
+    use broadcast::error::{RecvError, TryRecvError};
+    let mut queue = OrderedQueue::default();
+    let mut display_rx = match ordered {
+        OrderedAttach::Ready(rx, replay, epoch) => {
+            queue.epoch = epoch;
+            queue.opening(tail.position, replay);
+            rx
+        }
+        OrderedAttach::AfterSeeding => {
+            let settled = Arc::clone(&publisher.lock().unwrap().seed_settled);
+            loop {
+                let notified = settled.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                {
+                    let publisher = publisher.lock().unwrap();
+                    if matches!(publisher.live, Live::Seeded(_)) {
+                        queue.epoch = display.ordered_epoch();
+                        let (rx, replay) = display.subscribe_ordered_snapshot();
+                        queue.opening(publisher.ring.position(), replay);
+                        break rx;
+                    }
+                }
+                // Control events go on while the seeding runs.
+                let item = match tail.queued.pop_front() {
+                    Some(item) => item,
+                    None => tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return,
+                        _ = sink.closed() => return,
+                        () = &mut notified => continue,
+                        item = tail.rx.recv() => item,
+                    },
+                };
+                if tail.handle(item, sink, cancel, resume).await.is_break() {
+                    return;
+                }
+            }
+        }
+    };
+    let mut display_open = true;
+    loop {
+        // A control item ready now is taken before the display events are read: every display
+        // event published before it is on the ring by then.
+        let control = match tail.queued.pop_front() {
+            Some(item) => Some(item),
+            None => match tail.rx.try_recv() {
+                Ok(item) => Some(Ok(item)),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Lagged(dropped)) => Some(Err(RecvError::Lagged(dropped))),
+                Err(TryRecvError::Closed) => Some(Err(RecvError::Closed)),
+            },
+        };
+        // The live state it showed was replaced (a revert): the subscriber recovers from the
+        // new one.
+        if display.ordered_epoch() != queue.epoch {
+            display_rx = queue.recover(0, display, publisher);
+        }
+        // At most a turn's worth of events is taken before the next delivery, and none after a
+        // recovery, whose replay covers everything published before it: a producer that keeps
+        // refilling the ring never holds a ready control back.
+        let mut taken = 0;
+        while display_open && taken < ORDERED_INTAKE {
+            match display_rx.try_recv() {
+                Ok(item) => {
+                    taken += 1;
+                    if !queue.push(item) {
+                        display_rx = queue.recover(1, display, publisher);
+                        break;
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Lagged(dropped)) => {
+                    display_rx = queue.recover(dropped, display, publisher);
+                    break;
+                }
+                Err(TryRecvError::Closed) => display_open = false,
+            }
+        }
+        if let Some(event) = queue.due(tail.position) {
+            if let Some(item) = control {
+                tail.queued.push_front(item);
+            }
+            if deliver(sink, cancel, Delivery::Display(event))
+                .await
+                .is_break()
+            {
+                return;
+            }
+            if !queue.in_opening() {
+                progress.reached(tail.position);
+            }
+            continue;
+        }
+        if let Some(item) = control {
+            if tail.handle(item, sink, cancel, resume).await.is_break() {
+                return;
+            }
+            if !queue.in_opening() {
+                progress.reached(tail.position);
+            }
+            continue;
+        }
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return,
+            _ = sink.closed() => return,
+            item = tail.rx.recv() => tail.queued.push_back(item),
+            item = display_rx.recv(), if display_open => match item {
+                Ok(item) => {
+                    if !queue.push(item) {
+                        display_rx = queue.recover(1, display, publisher);
+                    }
+                }
+                Err(RecvError::Lagged(dropped)) => {
+                    display_rx = queue.recover(dropped, display, publisher);
+                }
+                Err(RecvError::Closed) => display_open = false,
+            },
+        }
+    }
+}
+
+/// An ordered subscriber's display events waiting to go out: at most one recovery, then the
+/// events published after it, each with the control position it goes out after.
+#[derive(Default)]
+struct OrderedQueue {
+    /// The recovery (or the opening replay), with the position it was taken at.
+    recovery: Option<(
+        u64,
+        std::collections::VecDeque<broca_protocol::DisplayEvent>,
+    )>,
+    /// The recovery is the opening replay, which the subscriber must get before it counts as
+    /// caught up.
+    opening: bool,
+    /// The epoch of the live state the subscriber's replay came from (see
+    /// [`DisplaySender::ordered_epoch`]).
+    epoch: u64,
+    events: std::collections::VecDeque<OrderedItem>,
+}
+
+impl OrderedQueue {
+    /// The opening replay, taken at position `at`.
+    fn opening(&mut self, at: u64, replay: Vec<broca_protocol::DisplayEvent>) {
+        self.recovery = Some((at, replay.into()));
+        self.opening = true;
+    }
+
+    /// Whether the opening replay hasn't all gone out yet.
+    fn in_opening(&self) -> bool {
+        self.opening && self.recovery.is_some()
+    }
+
+    /// Queues an event off the ring; `false` when the queue is full and must recover.
+    fn push(&mut self, item: OrderedItem) -> bool {
+        if self.events.len() >= ORDERED_QUEUE {
+            return false;
+        }
+        self.events.push_back(item);
+        true
+    }
+
+    /// The subscriber fell behind, losing `dropped` events: every queued event is dropped, and
+    /// one recovery replaces any earlier one: a gap, then a reset and the live state at the head,
+    /// taken under the publication lock together with a fresh receiver, which gets every event
+    /// published after it. A message the recovery leaves out finished before the head: the
+    /// subscriber still gets its finish, and no announcement after it.
+    fn recover(
+        &mut self,
+        dropped: u64,
+        display: &DisplaySender,
+        publisher: &Mutex<Publisher>,
+    ) -> broadcast::Receiver<OrderedItem> {
+        let (rx, replay, head) = {
+            let publisher = publisher.lock().unwrap();
+            self.epoch = display.ordered_epoch();
+            let (rx, replay) = display.subscribe_ordered_snapshot();
+            (rx, replay, publisher.ring.position())
+        };
+        let mut recovery = std::collections::VecDeque::with_capacity(replay.len() + 1);
+        recovery.push_back(broca_protocol::DisplayEvent::DisplayGap { dropped });
+        recovery.extend(replay);
+        self.events.clear();
+        self.recovery = Some((head, recovery));
+        rx
+    }
+
+    /// The next event, when it may go out once control position `delivered` is given.
+    fn due(&mut self, delivered: u64) -> Option<Arc<broca_protocol::DisplayEvent>> {
+        if let Some((at, recovery)) = &mut self.recovery {
+            if *at > delivered {
+                return None;
+            }
+            let event = recovery.pop_front();
+            if recovery.is_empty() {
+                self.recovery = None;
+                self.opening = false;
+            }
+            if let Some(event) = event {
+                return Some(Arc::new(event));
+            }
+        }
+        if self
+            .events
+            .front()
+            .is_none_or(|(position, _)| *position > delivered)
+        {
+            return None;
+        }
+        self.events.pop_front().map(|(_, event)| event)
+    }
+}
+
 struct LiveTail {
     rx: broadcast::Receiver<LiveItem>,
+    /// Control items taken off the ring ahead of handling them (only for a subscriber that
+    /// opted in to block order), handled before anything still on the ring.
+    queued: std::collections::VecDeque<Result<LiveItem, broadcast::error::RecvError>>,
     position: u64,
     head: u64,
     from: FromCursor,
 }
 
 impl LiveTail {
+    /// The next control item: a queued one first, then the ring's.
+    async fn recv(&mut self) -> Result<LiveItem, broadcast::error::RecvError> {
+        match self.queued.pop_front() {
+            Some(item) => item,
+            None => self.rx.recv().await,
+        }
+    }
+
     async fn handle(
         &mut self,
         item: Result<LiveItem, broadcast::error::RecvError>,
@@ -1359,7 +1746,7 @@ impl LiveTail {
         };
         while self.position < through {
             let item = tokio::select! {
-                item = self.rx.recv() => item,
+                item = self.recv() => item,
                 _ = cancel.cancelled() => return ControlFlow::Break(()),
                 _ = sink.closed() => return ControlFlow::Break(()),
             };

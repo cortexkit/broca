@@ -227,6 +227,9 @@ pub struct RunLink {
     requests: mpsc::Receiver<Request>,
     /// What the actor appended on its own since the run's copy last caught up.
     missed: Missed,
+    /// The run's display output, for a session whose display is published: flushed before each
+    /// append that ends a message or the run (see [`RunLink::flush_display`]).
+    display: Option<mpsc::Sender<broca_core::output_events::OutputEvent>>,
 }
 
 struct PredecessorLoader(mpsc::Sender<Request>);
@@ -313,6 +316,7 @@ impl ActorWriter {
             RunLink {
                 requests: receiver,
                 missed: Vec::new(),
+                display: None,
             },
         )
     }
@@ -761,6 +765,42 @@ impl Writer for ActorWriter {
 }
 
 impl RunLink {
+    /// Flushes the run's display output, `display`, before each append that ends a message or
+    /// the run (see [`RunLink::flush_display`]).
+    pub fn flushing_display(
+        &mut self,
+        display: mpsc::Sender<broca_core::output_events::OutputEvent>,
+    ) {
+        self.display = Some(display);
+    }
+
+    /// Waits until every display event the run sent before now is published, when `records`
+    /// end a message or the run: the message's words then reach subscribers before its end does.
+    /// The run sends its display events before it asks for the append, so all of them are in
+    /// the channel ahead of the flush request.
+    pub async fn flush_display(&self, records: &[Record]) {
+        if records.iter().any(ends_message) {
+            self.flush_all_display().await;
+        }
+    }
+
+    /// Waits until every display event the run sent before now is published: for the session to
+    /// withdraw or close what a run showed once the run has stopped, after anything it left in
+    /// the channel.
+    pub async fn flush_all_display(&self) {
+        let Some(display) = &self.display else {
+            return;
+        };
+        let (ack, acked) = broca_core::output_events::FlushAck::new();
+        if display
+            .send(broca_core::output_events::OutputEvent::Flush(ack))
+            .await
+            .is_ok()
+        {
+            let _ = acked.await;
+        }
+    }
+
     /// Records that the actor appended `records` on its own, starting at `first`, so the run's
     /// copy folds them at its next call.
     pub fn note_own(&mut self, first: u64, records: &[Record]) {
@@ -792,6 +832,7 @@ impl RunLink {
                 barrier,
                 reply,
             } => {
+                self.flush_display(&records).await;
                 let result = session.append(&records, barrier).await;
                 let _ = reply.send(result.map(|first| (std::mem::take(&mut self.missed), first)));
             }
@@ -810,6 +851,7 @@ impl RunLink {
                     let result = if records.is_empty() {
                         Ok(session.next_seq())
                     } else {
+                        self.flush_display(&records).await;
                         session.append(&records, barrier).await
                     };
                     let _ = reply.send(result);
@@ -951,6 +993,19 @@ impl RunLink {
             }
         }
     }
+}
+
+/// Whether `record` ends a message or the run: a stored answer, a step's end, a refusal that
+/// stands, a pause or the run's end.
+fn ends_message(record: &Record) -> bool {
+    matches!(
+        record,
+        Record::Assistant(_)
+            | Record::StepEnd(_)
+            | Record::StepRefused(_)
+            | Record::Pause(_)
+            | Record::RunEnd(_)
+    )
 }
 
 #[cfg(test)]

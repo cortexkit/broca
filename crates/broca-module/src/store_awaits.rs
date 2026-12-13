@@ -13,8 +13,19 @@ use cortexkit_role_llm_runner::{
     run::RunReason,
 };
 
+/// What a projection of a session's records reads besides the records: the executor's cached
+/// account labels, and whether a run's messages are announced block by block.
 #[derive(Clone, Default)]
-pub struct Labels(pub(crate) Option<std::sync::Arc<dyn crate::executor::RunExecutor>>);
+pub struct Labels(
+    pub(crate) Option<std::sync::Arc<dyn crate::executor::RunExecutor>>,
+    pub(crate) Option<BlockOrderRuns>,
+);
+
+/// Whether the run a start record begins streamed its messages with their blocks announced in
+/// stored order (llm-runner's `block_order`), by the run's frozen family
+/// (`store_output_refs::run_block_order_of_start`).
+pub type BlockOrderRuns =
+    std::sync::Arc<dyn Fn(&broca_session_store::record::RunStart) -> bool + Send + Sync>;
 
 impl Labels {
     fn email(&self, selection: Option<&AuthSelection>) -> Option<String> {

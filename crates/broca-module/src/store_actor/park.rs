@@ -14,7 +14,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     pub(crate) fn with_parked(mut self, parked: Vec<ParkedSubscription>) -> Self {
         if let Some(fanout) = &mut self.fanout {
             for subscription in parked {
-                fanout.attach(&self.session, subscription.from, subscription.sink);
+                fanout.attach_ordered(
+                    &self.session,
+                    subscription.from,
+                    subscription.sink,
+                    subscription.block_order,
+                );
             }
         }
         self

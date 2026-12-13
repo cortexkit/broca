@@ -343,6 +343,8 @@ mod plan_notes;
 #[path = "llm_runner_conformance/tool_routes.rs"]
 mod tool_routes;
 
+#[path = "llm_runner_conformance/block_order.rs"]
+mod block_order;
 #[path = "llm_runner_conformance/boundary_cancel.rs"]
 mod boundary_cancel;
 #[path = "llm_runner_conformance/descriptors.rs"]
@@ -1310,7 +1312,22 @@ async fn serve_model_request(
         };
         let headers = format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
         stream.write_all(headers.as_bytes()).await?;
-        stream.write_all(body.as_bytes()).await?;
+        // A stream hold holds the reply after its first `parts` blocks, so a case can act while
+        // the message is part way streamed. The bytes are the same, only sent in two writes.
+        if let (Some(gate), Some(parts)) = (model_gate.as_ref(), stream_parts) {
+            let cut = output_refs::after_blocks(&body, parts);
+            stream.write_all(&body.as_bytes()[..cut]).await?;
+            stream.flush().await?;
+            if !shared
+                .wait_model_hold(&session, gate, "held mid-stream")
+                .await
+            {
+                return Ok(());
+            }
+            stream.write_all(&body.as_bytes()[cut..]).await?;
+        } else {
+            stream.write_all(body.as_bytes()).await?;
+        }
         return stream.shutdown().await;
     }
     let chunk = |delta: Value, finish: Option<&str>| {
@@ -3453,6 +3470,15 @@ impl LlmRunnerSubject for BrocaSubject {
         )
     }
 
+    async fn block_order_observation(
+        &self,
+        handle: &Live,
+        request: cortexkit_role_llm_runner::live::LiveSubscribeRequest,
+    ) -> Result<Option<cortexkit_role_llm_runner_conformance::block_order::Observation>, HarnessError>
+    {
+        block_order::observe(self, handle, request).await
+    }
+
     async fn step_event_observation(
         &self,
         handle: &Live,
@@ -3871,6 +3897,7 @@ impl LlmRunnerSubject for BrocaSubject {
             Capability::DispatchAttribution,
             Capability::Streaming,
             Capability::LiveEvents,
+            Capability::BlockOrder,
             Capability::Steer,
             Capability::Queue,
             Capability::Interrupt,
@@ -5955,7 +5982,7 @@ fn runner_contract_cases_pin_exact_native_outcomes() {
             }
         })
         .collect();
-    assert_eq!(cases.len(), 130);
+    assert_eq!(cases.len(), 133);
     check_native_case_pins(&cases, false).unwrap();
     for index in 0..cases.len() {
         for outcome in [

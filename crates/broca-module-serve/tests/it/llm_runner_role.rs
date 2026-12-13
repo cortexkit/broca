@@ -2576,6 +2576,9 @@ async fn live_display_samples_match_stored_parts_and_attach_replays_current_step
     });
     for name in ["text", "tool", "reasoning", "steer", "attach"] {
         let mut rig = Rig::start(&format!("live-sample-{name}")).await;
+        // The provider announces its blocks, as an ordered family does. A subscriber that didn't
+        // opt in to block order gets the same frames, byte for byte, as before announcements.
+        *rig.script.block_order.lock().unwrap() = true;
         let content = match name {
             "tool" | "steer" => vec![tool.clone()],
             "reasoning" => vec![
@@ -3218,4 +3221,725 @@ async fn a_read_after_a_refused_first_send_answers_unwritten() {
         "a refused send wrote messages: {page:?}"
     );
     rig.finish().await;
+}
+
+/// The blocks of the ordered message the block-order tests stream: readable reasoning, hidden
+/// reasoning that streams no word, an answer and a call.
+fn ordered_blocks() -> Vec<ContentBlock> {
+    vec![
+        ContentBlock::Reasoning {
+            text: "thinking".into(),
+            signature: Some("opaque".into()),
+        },
+        ContentBlock::RedactedReasoning {
+            data: "hidden".into(),
+            provider_format: None,
+        },
+        ContentBlock::Text {
+            text: "answer".into(),
+        },
+        ContentBlock::ToolCall(broca_protocol::ToolCall {
+            thought_signature: None,
+            tool_call_id: broca_protocol::ToolCallId("ordered-call".into()),
+            tool_name: "work".into(),
+            input: serde_json::json!({}).into(),
+            provider_state: None,
+        }),
+    ]
+}
+
+/// The kit's view of stored message `ordinal` (1-based): its read entry with display facts,
+/// its display row and its stored part keys.
+async fn stored_message(
+    rig: &mut Rig,
+    ordinal: u64,
+) -> cortexkit_role_llm_runner_conformance::block_order::StoredMessage {
+    let reply = call(
+        rig,
+        "session.read",
+        serde_json::json!({"from_ordinal": ordinal, "limit": 1, "include_display_facts": true}),
+    )
+    .await;
+    let raw = result(&reply)["messages"][0].clone();
+    let keys: Vec<String> = serde_json::from_value(raw["part_keys"].clone()).unwrap();
+    let history = result(
+        &call(
+            rig,
+            "session.history",
+            serde_json::json!({"form":"display", "from_ordinal": ordinal, "limit": 1}),
+        )
+        .await,
+    );
+    let row = history["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["mid"] == raw["mid"])
+        .expect("the stored message has a display row")
+        .clone();
+    cortexkit_role_llm_runner_conformance::block_order::StoredMessage::new(
+        serde_json::from_value(raw).unwrap(),
+        serde_json::from_value(row).unwrap(),
+        keys,
+    )
+}
+
+/// How many frames a `"start"` subscription replays from the session's records before its
+/// display snapshot: the control frames ahead of its first display frame. A replayed
+/// `tool_started` of an earlier step may come before any announcement of its block.
+fn replayed_prefix(values: &[serde_json::Value]) -> usize {
+    values
+        .iter()
+        .take_while(|value| value["kind"] == "control")
+        .count()
+}
+
+/// The stream frames that carry a live event, which is what the kit's block-order checks read:
+/// a control unit with no lifecycle event of its own is left out.
+fn frame_values(frames: &[Frame]) -> Vec<serde_json::Value> {
+    frames
+        .iter()
+        .map(|frame| serde_json::from_slice::<serde_json::Value>(&frame.body).unwrap())
+        .filter(|value| value.get("event").is_some())
+        .collect()
+}
+
+/// A subscriber that opted in to block order sees every block of an ordered message announced
+/// in stored order before its words, including hidden reasoning that never streams, and the
+/// call's `tool_started` carries its block's order. The stored entry's `part_orders`, read with
+/// display facts, give each part the order announced for it; a read without display facts
+/// serves none.
+#[tokio::test]
+async fn block_order_announces_every_stored_block_and_reads_serve_its_orders() {
+    use cortexkit_role_llm_runner_conformance::block_order::{
+        check_announcement_order, check_storage,
+    };
+    let mut rig = Rig::start("block-order-storage").await;
+    *rig.script.block_order.lock().unwrap() = true;
+    rig.script
+        .push(&[Step::Stream(ordered_blocks()), Step::Text("done")]);
+    rig.script.hold_stream(true);
+    rig.send("ordered", "hi", None).await;
+    rig.wait_entered().await;
+    let frames = rig
+        .subscribe_release_after_part_with(
+            20,
+            serde_json::json!({"from":"start","block_order":true}),
+            3,
+        )
+        .await;
+    rig.wait_for_finished(1).await;
+    rig.wait_idle().await;
+    let values = frame_values(&frames);
+    check_announcement_order(&values, replayed_prefix(&values)).unwrap();
+    let announced: Vec<_> = values
+        .iter()
+        .filter(|v| v["event"]["type"] == "block_started")
+        .map(|v| (v["event"]["order"].clone(), v["event"]["kind"].clone()))
+        .collect();
+    // The ordered message's blocks; the final answer after the call is a message of its own.
+    assert!(
+        announced.starts_with(&[
+            (0.into(), "reasoning".into()),
+            (1.into(), "other".into()),
+            (2.into(), "text".into()),
+            (3.into(), "tool_call".into()),
+        ]),
+        "{announced:?}"
+    );
+    let stored = stored_message(&mut rig, 2).await;
+    let orders: Vec<_> = stored
+        .entry
+        .part_orders
+        .iter()
+        .map(|fact| fact.order)
+        .collect();
+    assert_eq!(orders, [0, 1, 2, 3]);
+    check_storage(&values, &stored).unwrap();
+    assert!(values.iter().any(|v| v["event"]["type"] == "tool_started"
+        && v["event"]["order"] == 3
+        && v["event"]["tool_call_id"] == "ordered-call"));
+    let plain = call(
+        &mut rig,
+        "session.read",
+        serde_json::json!({"from_ordinal": 2, "limit": 1}),
+    )
+    .await;
+    assert!(result(&plain)["messages"][0].get("part_orders").is_none());
+    // A replay from a cursor carries no announcement of the finished step, and its call's
+    // `tool_started` carries the same order the live one did; a subscriber that didn't opt in
+    // gets it without.
+    let started = |values: &[serde_json::Value]| {
+        values
+            .iter()
+            .find(|v| {
+                v["event"]["type"] == "tool_started" && v["event"]["tool_call_id"] == "ordered-call"
+            })
+            .map(|v| v["event"].get("order").cloned())
+            .expect("the call started")
+    };
+    let replayed = frame_values(
+        &rig.subscribe_collect(
+            21,
+            serde_json::json!({"from":"start","block_order":true}),
+            Duration::from_millis(300),
+        )
+        .await,
+    );
+    assert!(replayed
+        .iter()
+        .all(|v| v["event"]["type"] != "block_started"));
+    assert_eq!(started(&replayed), started(&values));
+    assert_eq!(started(&replayed), Some(3.into()));
+    let unordered = frame_values(
+        &rig.subscribe_collect(
+            22,
+            serde_json::json!({"from":"start"}),
+            Duration::from_millis(300),
+        )
+        .await,
+    );
+    assert_eq!(started(&unordered), None);
+    rig.finish().await;
+}
+
+/// An unordered provider's message is never announced, its deltas carry no order, and its
+/// stored entry has no `part_orders`, even for a subscriber that opted in.
+#[tokio::test]
+async fn block_order_leaves_an_unordered_message_unannounced() {
+    let mut rig = Rig::start("block-order-unordered").await;
+    rig.script
+        .push(&[Step::Stream(ordered_blocks()), Step::Text("done")]);
+    rig.script.hold_stream(true);
+    rig.send("unordered", "hi", None).await;
+    rig.wait_entered().await;
+    let frames = rig
+        .subscribe_release_after_part_with(
+            20,
+            serde_json::json!({"from":"start","block_order":true}),
+            3,
+        )
+        .await;
+    rig.wait_for_finished(1).await;
+    rig.wait_idle().await;
+    let values = frame_values(&frames);
+    assert!(values
+        .iter()
+        .all(|v| v["event"]["type"] != "block_started" && v["event"].get("order").is_none()));
+    cortexkit_role_llm_runner_conformance::block_order::check_announcement_order(&values, 0)
+        .unwrap();
+    let stored = stored_message(&mut rig, 2).await;
+    assert!(stored.entry.part_orders.is_empty());
+    rig.finish().await;
+}
+
+/// A live attach while an ordered message streams gets, after its snapshot's reset and before
+/// any delta, every block announced so far, in order, as the subscriber already attached saw
+/// them.
+#[tokio::test]
+async fn block_order_live_attach_announces_the_step_before_its_deltas() {
+    use cortexkit_role_llm_runner_conformance::block_order::{check_replay, Replay, ReplaySource};
+    let mut rig = Rig::start("block-order-attach").await;
+    *rig.script.block_order.lock().unwrap() = true;
+    rig.script
+        .push(&[Step::Stream(ordered_blocks()), Step::Text("done")]);
+    rig.script.hold_stream(true);
+    let reply = rig.send("ordered", "hi", None).await;
+    let run_id = result(&reply)["run_id"].as_str().unwrap().to_owned();
+    rig.wait_entered().await;
+    let until = |frame: &Frame| {
+        serde_json::from_slice::<serde_json::Value>(&frame.body).unwrap()["event"]["part"] == "3"
+    };
+    let before = rig
+        .subscribe_collect_until(
+            20,
+            serde_json::json!({"block_order":true}),
+            Duration::from_millis(100),
+            until,
+        )
+        .await;
+    let snapshot = rig
+        .subscribe_collect_until(
+            21,
+            serde_json::json!({"block_order":true}),
+            Duration::from_millis(100),
+            until,
+        )
+        .await;
+    let snapshot = frame_values(&snapshot);
+    let replayed_control = snapshot
+        .iter()
+        .take_while(|v| v["kind"] == "control")
+        .count();
+    check_replay(&Replay::new(
+        frame_values(&before),
+        snapshot.clone(),
+        ReplaySource::LiveAttach { replayed_control },
+    ))
+    .unwrap();
+    let display: Vec<_> = snapshot[replayed_control..]
+        .iter()
+        .map(|v| v["event"]["type"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        display,
+        [
+            "display_reset",
+            "block_started",
+            "block_started",
+            "block_started",
+            "block_started",
+            "reasoning_delta",
+            "text_delta",
+            "tool_input_delta"
+        ]
+    );
+    rig.script.hold_stream(false);
+    rig.wait_for_finished(1).await;
+    rig.wait_idle().await;
+    let page = result(&call(&mut rig, "session.read", serde_json::json!({})).await);
+    let lineage = page["incarnation"].as_str().unwrap().to_owned();
+    write_block_order_sample(
+        &run_id,
+        &lineage,
+        "attach.subscribe.before.jsonl",
+        &frame_values(&before),
+    );
+    write_block_order_sample(
+        &run_id,
+        &lineage,
+        "attach.subscribe.snapshot.jsonl",
+        &snapshot,
+    );
+    rig.finish().await;
+}
+
+/// When the run loop withdraws a message's streamed words before storing it (a finalize step
+/// drops the call the model made), the message is announced again from order 0 after the
+/// reset, as it will be stored.
+#[tokio::test]
+async fn block_order_reset_announces_the_stored_message_again_from_zero() {
+    use cortexkit_role_llm_runner_conformance::block_order::{
+        check_announcement_order, check_storage,
+    };
+    let mut rig = Rig::start("block-order-reset").await;
+    *rig.script.block_order.lock().unwrap() = true;
+    rig.script.push(&[
+        Step::Call("first-call"),
+        Step::Stream(vec![
+            ContentBlock::ToolCall(broca_protocol::ToolCall {
+                thought_signature: None,
+                provider_state: None,
+                tool_call_id: broca_protocol::ToolCallId("omitted-call".into()),
+                tool_name: "work".into(),
+                input: serde_json::json!({}).into(),
+            }),
+            ContentBlock::Text {
+                text: "final answer".into(),
+            },
+        ]),
+    ]);
+    rig.script.hold_tool(true);
+    let reply = rig
+        .send_with(
+            "finalize",
+            "task",
+            None,
+            serde_json::json!({"budget":{"finalize_at_tool_calls":1,"finalize_text":"finish"}}),
+        )
+        .await;
+    let run_id = result(&reply)["run_id"].as_str().unwrap().to_owned();
+    rig.wait_entered().await;
+    rig.script.hold_stream(true);
+    rig.script.hold_tool(false);
+    rig.wait_entered().await;
+    let frames = rig
+        .subscribe_release_after_part_with(
+            20,
+            serde_json::json!({"from":"start","block_order":true}),
+            1,
+        )
+        .await;
+    rig.wait_for_finished(1).await;
+    rig.wait_idle().await;
+    let values = frame_values(&frames);
+    check_announcement_order(&values, replayed_prefix(&values)).unwrap();
+    let last_reset = values
+        .iter()
+        .rposition(|v| v["kind"] == "display" && v["event"]["type"] == "display_reset")
+        .unwrap();
+    let after: Vec<_> = values[last_reset + 1..]
+        .iter()
+        .filter(|v| v["kind"] == "display")
+        .map(|v| {
+            (
+                v["event"]["type"].as_str().unwrap().to_owned(),
+                v["event"]["order"].clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        after,
+        [
+            ("block_started".to_owned(), serde_json::json!(0)),
+            ("text_delta".to_owned(), serde_json::json!(0)),
+        ]
+    );
+    // The kit's reset check over the finalize message alone: its frames up to the reset, then
+    // the reset and what followed it before the message was stored. The finalize step dropped
+    // the call the model made, so the words the reset withdraws are known to be withdrawn.
+    let mid = values[last_reset + 1]["event"]["mid"].clone();
+    let finished = values
+        .iter()
+        .position(|v| v["event"]["type"] == "message_finished" && v["event"]["mid"] == mid)
+        .unwrap();
+    let before: Vec<_> = values[..last_reset]
+        .iter()
+        .filter(|v| v["event"]["mid"] == mid)
+        .cloned()
+        .collect();
+    let snapshot: Vec<_> = values[last_reset..finished]
+        .iter()
+        .filter(|v| v["kind"] == "display")
+        .cloned()
+        .collect();
+    cortexkit_role_llm_runner_conformance::block_order::check_replay(
+        &cortexkit_role_llm_runner_conformance::block_order::Replay::new(
+            before,
+            snapshot,
+            cortexkit_role_llm_runner_conformance::block_order::ReplaySource::Reset {
+                words_withdrawn: true,
+            },
+        ),
+    )
+    .unwrap();
+    let page = read(&mut rig, serde_json::json!({})).await;
+    let ordinal = page.messages.last().unwrap().ordinal;
+    let stored = stored_message(&mut rig, ordinal).await;
+    // The storage check reads every frame as live, so it starts after the replay of the earlier
+    // step, whose replayed call is ordered without being announced again.
+    check_storage(&values[replayed_prefix(&values)..], &stored).unwrap();
+    let lineage = result(&call(&mut rig, "session.read", serde_json::json!({})).await)
+        ["incarnation"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    write_block_order_sample(
+        &run_id,
+        &lineage,
+        "reset.subscribe.block_order.jsonl",
+        &values,
+    );
+    rig.finish().await;
+}
+
+/// One family's message, as its real normalizer turns a synthetic provider stream into events:
+/// reasoning, text and a call of the rig's `work` tool.
+fn family_events(family: &str) -> Vec<broca_protocol::NormalizedEvent> {
+    use broca_provider::wire::WireFamily;
+    let sse = |events: &[serde_json::Value]| {
+        events
+            .iter()
+            .map(|event| format!("data: {event}\n\n"))
+            .collect::<String>()
+    };
+    let (normalizer, body): (Box<dyn WireFamily>, _) = match family {
+        "anthropic" => {
+            return broca_provider::AnthropicNormalizer::normalize_sse(
+                broca_protocol::StepId(1),
+                &sse(&[
+                    serde_json::json!({"type":"message_start","message":{"id":"msg_sample","model":"claude-sample","usage":{"input_tokens":1,"output_tokens":1}}}),
+                    serde_json::json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}),
+                    serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Weighing the order."}}),
+                    serde_json::json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sample-signature"}}),
+                    serde_json::json!({"type":"content_block_stop","index":0}),
+                    serde_json::json!({"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}),
+                    serde_json::json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Checking the order."}}),
+                    serde_json::json!({"type":"content_block_stop","index":1}),
+                    serde_json::json!({"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"toolu_sample","name":"work","input":{}}}),
+                    serde_json::json!({"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{}"}}),
+                    serde_json::json!({"type":"content_block_stop","index":2}),
+                    serde_json::json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":3}}),
+                    serde_json::json!({"type":"message_stop"}),
+                ]),
+            )
+            .unwrap();
+        }
+        "openai_responses" => (
+            Box::new(broca_provider::families::OpenAiResponses),
+            sse(&[
+                serde_json::json!({"type":"response.created","response":{"id":"resp_sample"}}),
+                serde_json::json!({"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","id":"rs_sample","summary":[]}}),
+                serde_json::json!({"type":"response.reasoning_summary_text.delta","output_index":0,"summary_index":0,"delta":"Weighing the order."}),
+                serde_json::json!({"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_sample","summary":[{"type":"summary_text","text":"Weighing the order."}],"encrypted_content":"sample-opaque"}}),
+                serde_json::json!({"type":"response.output_item.added","output_index":1,"item":{"type":"message","id":"msg_sample","role":"assistant","content":[]}}),
+                serde_json::json!({"type":"response.output_text.delta","output_index":1,"content_index":0,"delta":"Checking the order."}),
+                serde_json::json!({"type":"response.output_text.done","output_index":1,"content_index":0,"text":"Checking the order."}),
+                serde_json::json!({"type":"response.output_item.done","output_index":1,"item":{"type":"message","id":"msg_sample","role":"assistant","content":[{"type":"output_text","text":"Checking the order."}]}}),
+                serde_json::json!({"type":"response.output_item.added","output_index":2,"item":{"type":"function_call","id":"fc_sample","call_id":"call_sample","name":"work","arguments":""}}),
+                serde_json::json!({"type":"response.function_call_arguments.delta","output_index":2,"delta":"{}"}),
+                serde_json::json!({"type":"response.function_call_arguments.done","output_index":2,"arguments":"{}"}),
+                serde_json::json!({"type":"response.output_item.done","output_index":2,"item":{"type":"function_call","id":"fc_sample","call_id":"call_sample","name":"work","arguments":"{}","status":"completed"}}),
+                serde_json::json!({"type":"response.completed","response":{"id":"resp_sample","status":"completed","usage":{"input_tokens":1,"output_tokens":3}}}),
+            ]),
+        ),
+        // An encrypted reasoning item with no summary: stored opaque, announced `other`.
+        "openai_responses_no_summary" => (
+            Box::new(broca_provider::families::OpenAiResponses),
+            sse(&[
+                serde_json::json!({"type":"response.created","response":{"id":"resp_sample"}}),
+                serde_json::json!({"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","id":"rs_sample","summary":[]}}),
+                serde_json::json!({"type":"response.output_item.done","output_index":0,"item":{"type":"reasoning","id":"rs_sample","summary":[],"encrypted_content":"sample-opaque"}}),
+                serde_json::json!({"type":"response.output_item.added","output_index":1,"item":{"type":"message","id":"msg_sample","role":"assistant","content":[]}}),
+                serde_json::json!({"type":"response.output_text.delta","output_index":1,"content_index":0,"delta":"Checking the order."}),
+                serde_json::json!({"type":"response.output_text.done","output_index":1,"content_index":0,"text":"Checking the order."}),
+                serde_json::json!({"type":"response.output_item.done","output_index":1,"item":{"type":"message","id":"msg_sample","role":"assistant","content":[{"type":"output_text","text":"Checking the order."}]}}),
+                serde_json::json!({"type":"response.output_item.added","output_index":2,"item":{"type":"function_call","id":"fc_sample","call_id":"call_sample","name":"work","arguments":""}}),
+                serde_json::json!({"type":"response.function_call_arguments.delta","output_index":2,"delta":"{}"}),
+                serde_json::json!({"type":"response.function_call_arguments.done","output_index":2,"arguments":"{}"}),
+                serde_json::json!({"type":"response.output_item.done","output_index":2,"item":{"type":"function_call","id":"fc_sample","call_id":"call_sample","name":"work","arguments":"{}","status":"completed"}}),
+                serde_json::json!({"type":"response.completed","response":{"id":"resp_sample","status":"completed","usage":{"input_tokens":1,"output_tokens":3}}}),
+            ]),
+        ),
+        "gemini" => (
+            Box::new(broca_provider::families::Gemini),
+            sse(&[
+                serde_json::json!({"candidates":[{"content":{"role":"model","parts":[
+                {"text":"Weighing the order.","thought":true},
+                {"text":"Checking the order."},
+                {"functionCall":{"name":"work","args":{}}}
+            ]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":3}}),
+            ]),
+        ),
+        "openai_chat" => (
+            Box::new(broca_provider::families::OpenAiChat),
+            sse(&[
+                serde_json::json!({"id":"chatcmpl-sample","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"Weighing the order."}}]}),
+                serde_json::json!({"id":"chatcmpl-sample","choices":[{"index":0,"delta":{"content":"Checking the order."}}]}),
+                serde_json::json!({"id":"chatcmpl-sample","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_sample","type":"function","function":{"name":"work","arguments":"{}"}}]}}]}),
+                serde_json::json!({"id":"chatcmpl-sample","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":1,"completion_tokens":3}}),
+            ]) + "data: [DONE]\n\n",
+        ),
+        other => panic!("no sample stream for {other}"),
+    };
+    let frozen = match family {
+        "openai_responses" | "openai_responses_no_summary" => {
+            broca_provider::families::openai_responses_frozen_config("sample")
+        }
+        "gemini" => broca_provider::families::gemini_frozen_config("sample"),
+        _ => broca_provider::families::openai_chat_frozen_config("sample"),
+    };
+    let mut normalizer = normalizer.normalizer(&frozen, broca_protocol::StepId(1));
+    let mut events = normalizer.push(body.as_bytes()).unwrap();
+    events.extend(normalizer.finish().unwrap());
+    events
+}
+
+/// Frames as one JSON value per line, the run, lineage, cursor and time values replaced by
+/// placeholders, so two recordings of the same stream compare byte for byte.
+fn plain_frames_text(frames: &[Frame], run_id: &str, lineage: &str) -> String {
+    fn timeless(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, value) in map.iter_mut() {
+                    if key.ends_with("_at") || key.ends_with("_ms") || key == "ts" {
+                        if value.is_number() {
+                            *value = "@TIME@".into();
+                        }
+                    } else {
+                        timeless(value);
+                    }
+                }
+            }
+            serde_json::Value::Array(items) => items.iter_mut().for_each(timeless),
+            _ => {}
+        }
+    }
+    frames
+        .iter()
+        .map(|frame| {
+            let text = normalized(&frame.body, run_id, lineage);
+            let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+            timeless(&mut value);
+            value.to_string() + "\n"
+        })
+        .collect()
+}
+
+/// Writes `name` under the reader-sample directory `BROCA_BLOCK_ORDER_SAMPLES` names, when it
+/// is set: frames one JSON per line, with the run and lineage ids replaced by placeholders.
+fn write_block_order_sample(run_id: &str, lineage: &str, name: &str, frames: &[serde_json::Value]) {
+    let Some(dir) = std::env::var_os("BROCA_BLOCK_ORDER_SAMPLES") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let body: String = frames
+        .iter()
+        .map(|frame| normalized(frame.to_string().as_bytes(), run_id, lineage) + "\n")
+        .collect();
+    std::fs::write(dir.join(name), body).unwrap();
+}
+
+/// Each wire family's message streamed by its real normalizer through the run loop and the serve
+/// path: an ordered family announces every block in stored order before its words, its call's
+/// `tool_started` carries the call's order and its entry reads back with the same orders; OpenAI
+/// Chat's message stays unordered. A subscriber that didn't opt in sees no announcement and no
+/// order.
+#[tokio::test]
+async fn block_order_per_family_matches_storage() {
+    use cortexkit_role_llm_runner_conformance::block_order::{
+        check_announcement_order, check_storage,
+    };
+    for family in [
+        "anthropic",
+        "openai_responses",
+        "openai_responses_no_summary",
+        "gemini",
+        "openai_chat",
+    ] {
+        let ordered = family != "openai_chat";
+        let events = family_events(family);
+        let last_part = events
+            .iter()
+            .filter_map(|event| match event {
+                broca_protocol::NormalizedEvent::Display(display) => display.part(),
+                _ => None,
+            })
+            .max()
+            .unwrap();
+        for opted_in in [true, false] {
+            let mut rig = Rig::start(&format!("block-order-{family}-{opted_in}")).await;
+            *rig.script.block_order.lock().unwrap() = ordered;
+            rig.script
+                .normalized_steps
+                .lock()
+                .unwrap()
+                .push_back(events.clone());
+            rig.script.push(&[Step::Text("done")]);
+            rig.script.hold_stream(true);
+            let reply = rig.send("family", "hi", None).await;
+            let run_id = result(&reply)["run_id"].as_str().unwrap().to_owned();
+            rig.wait_entered().await;
+            let params = if opted_in {
+                serde_json::json!({"from":"start","block_order":true})
+            } else {
+                serde_json::json!({"from":"start"})
+            };
+            let frames = rig
+                .subscribe_release_after_part_with(20, params, last_part)
+                .await;
+            rig.wait_for_finished(1).await;
+            rig.wait_idle().await;
+            let values = frame_values(&frames);
+            let announced = values.iter().any(|v| v["event"]["type"] == "block_started");
+            let carries_order = values.iter().any(|v| v["event"].get("order").is_some());
+            assert_eq!(announced, ordered && opted_in, "{family}");
+            assert_eq!(carries_order, ordered && opted_in, "{family}");
+            let stored = stored_message(&mut rig, 2).await;
+            assert_eq!(stored.entry.part_orders.is_empty(), !ordered, "{family}");
+            if ordered && opted_in {
+                check_announcement_order(&values, replayed_prefix(&values)).unwrap();
+                check_storage(&values, &stored).unwrap();
+                // Every block was announced once, with the kind it is stored with: nothing
+                // announced had to be withdrawn by a reset after the attach's own.
+                assert_eq!(
+                    values
+                        .iter()
+                        .filter(|v| v["event"]["type"] == "display_reset")
+                        .count(),
+                    1,
+                    "{family}: an announcement was withdrawn"
+                );
+                assert!(values
+                    .iter()
+                    .any(|v| v["event"]["type"] == "tool_started" && v["event"]["order"] == 2));
+            }
+            let read = result(
+                &call(
+                    &mut rig,
+                    "session.read",
+                    serde_json::json!({"from_ordinal": 2, "limit": 1, "include_display_facts": true}),
+                )
+                .await,
+            );
+            let lineage = read["incarnation"].as_str().unwrap().to_owned();
+            if !opted_in {
+                // A subscriber that didn't opt in reads, byte for byte, what the same stream gave
+                // before block order existed: the recording of this test's stream on the build
+                // before it (`tests/golden/block_order_plain`), times and ids aside.
+                let recorded = std::fs::read_to_string(format!(
+                    "{}/tests/golden/block_order_plain/{family}.jsonl",
+                    env!("CARGO_MANIFEST_DIR")
+                ))
+                .unwrap();
+                assert_eq!(
+                    plain_frames_text(&frames, &run_id, &lineage),
+                    recorded,
+                    "{family}: a plain subscriber's frames changed"
+                );
+            }
+            if opted_in {
+                write_block_order_sample(
+                    &run_id,
+                    &lineage,
+                    &format!("{family}.subscribe.block_order.jsonl"),
+                    &values,
+                );
+            } else if let Some(dir) = std::env::var_os("BROCA_BLOCK_ORDER_SAMPLES") {
+                // Every frame, as the recording of the build before block order holds it.
+                std::fs::write(
+                    std::path::Path::new(&dir).join(format!("{family}.subscribe.plain.jsonl")),
+                    plain_frames_text(&frames, &run_id, &lineage),
+                )
+                .unwrap();
+            }
+            if opted_in {
+                write_block_order_sample(
+                    &run_id,
+                    &lineage,
+                    &format!("{family}.session_read.display_facts.json"),
+                    &[read],
+                );
+                let history = result(
+                    &call(
+                        &mut rig,
+                        "session.history",
+                        serde_json::json!({"form":"display", "from_ordinal": 2, "limit": 1}),
+                    )
+                    .await,
+                );
+                write_block_order_sample(
+                    &run_id,
+                    &lineage,
+                    &format!("{family}.session_history.display.json"),
+                    &[history],
+                );
+                // The run again from the start of the session's records: a cursor replay, whose
+                // `tool_started` carries the order the live one did.
+                let replayed = frame_values(
+                    &rig.subscribe_collect(
+                        21,
+                        serde_json::json!({"from":"start","block_order":true}),
+                        Duration::from_millis(300),
+                    )
+                    .await,
+                );
+                let order = |values: &[serde_json::Value]| {
+                    values
+                        .iter()
+                        .find(|v| v["event"]["type"] == "tool_started")
+                        .and_then(|v| v["event"].get("order").cloned())
+                };
+                assert_eq!(order(&replayed), order(&values), "{family}");
+                write_block_order_sample(
+                    &run_id,
+                    &lineage,
+                    &format!("{family}.subscribe.replay_from_start.block_order.jsonl"),
+                    &replayed,
+                );
+            }
+            rig.finish().await;
+        }
+    }
 }

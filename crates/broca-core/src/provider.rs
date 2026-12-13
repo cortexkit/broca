@@ -235,6 +235,14 @@ pub trait Provider: Send + Sync {
         false
     }
 
+    /// Whether this provider's assistant messages are announced block by block in stored order
+    /// (llm-runner's `block_order`): the run loop then announces every block of each message
+    /// before its deltas, and holds a block's deltas until every earlier block is announced. The
+    /// default, false, streams a provider's deltas as they come, with no announcements.
+    fn announces_block_order(&self) -> bool {
+        false
+    }
+
     /// Apply only after the downgrade record is durable. Subsequent renders and steps must
     /// use this decision; a resumed provider is reconstructed from replay's updated config.
     fn downgrade_structured_output(&self) {}
@@ -615,6 +623,10 @@ impl Provider for Box<dyn Provider> {
 
     fn reasoning_is_prefix_bound(&self) -> bool {
         (**self).reasoning_is_prefix_bound()
+    }
+
+    fn announces_block_order(&self) -> bool {
+        (**self).announces_block_order()
     }
 
     fn downgrade_structured_output(&self) {

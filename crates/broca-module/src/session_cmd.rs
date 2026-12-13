@@ -223,6 +223,9 @@ pub enum LineageCmd {
         from: crate::fanout::FromCursor,
         /// Resolve `from` against the attach barrier's durable head instead of replaying history.
         live: bool,
+        /// The subscriber opted in to block order, so a block's announcement reaches it before
+        /// a control event that names the block or ends its message.
+        block_order: bool,
         sink: mpsc::Sender<crate::fanout::Delivery>,
         reply: oneshot::Sender<SubscribeOutcome>,
     },

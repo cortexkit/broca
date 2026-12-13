@@ -1379,7 +1379,7 @@ impl StoreRuntime {
             _ => None,
         };
         crate::store_reads::ReadContext {
-            labels: crate::store_awaits::Labels(Some(self.executor.clone())),
+            labels: crate::store_awaits::Labels(Some(self.executor.clone()), None),
             token_counts: None,
             // A read resolves setup parts in the root and mode of the session it reads.
             parts: self.parts_for(class, view.head().cipher()),

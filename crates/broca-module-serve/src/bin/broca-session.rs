@@ -2043,6 +2043,7 @@ fn display_line(event: &broca_protocol::DisplayEvent) -> serde_json::Value {
         D::ReasoningDelta { delta, .. } => ("reasoning_delta", Some(delta.chars().count())),
         D::ToolInputDelta { delta, .. } => ("tool_input_delta", Some(delta.chars().count())),
         D::DisplayGap { .. } => ("display_gap", None),
+        D::BlockStarted { .. } => ("block_started", None),
         D::RunStatus { .. } => ("run_status", None),
         D::DisplayReset => ("display_reset", None),
     };

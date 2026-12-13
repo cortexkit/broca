@@ -1326,8 +1326,18 @@ impl BedrockStreamNormalizer {
         );
         match event_type.as_deref().unwrap_or("") {
             "messageStart" => self.handle_message_start(out),
-            "contentBlockStart" => self.handle_content_block_start(event_payload),
-            "contentBlockDelta" => self.handle_content_block_delta(event_payload, out)?,
+            "contentBlockStart" => {
+                let (idx, at) = (block_index(event_payload), out.len());
+                let known = self.blocks.contains_key(&idx);
+                self.handle_content_block_start(event_payload);
+                self.announce_new_block(idx, known, at, out);
+            }
+            "contentBlockDelta" => {
+                let (idx, at) = (block_index(event_payload), out.len());
+                let known = self.blocks.contains_key(&idx);
+                self.handle_content_block_delta(event_payload, out)?;
+                self.announce_new_block(idx, known, at, out);
+            }
             "contentBlockStop" => {
                 self.completed_blocks.insert(block_index(event_payload));
             }
@@ -1387,6 +1397,47 @@ impl BedrockStreamNormalizer {
         out.push(NormalizedEvent::Control(ProviderControl::StepStarted {
             step_id: self.step_id,
         }));
+    }
+
+    /// Announces the block at `idx` when the event just handled created it (`known` says whether
+    /// it existed before), ahead of the words the event streamed from `at` on in `out`. The block
+    /// is announced at its position among the blocks known now, so a reader places it before its
+    /// words, and places a block that streams none (redacted or signature-only reasoning).
+    fn announce_new_block(
+        &self,
+        idx: usize,
+        known: bool,
+        at: usize,
+        out: &mut Vec<NormalizedEvent>,
+    ) {
+        use broca_protocol::display::block_kinds as kinds;
+        if known {
+            return;
+        }
+        let Some(block) = self.blocks.get(&idx) else {
+            return;
+        };
+        let (kind, tool_call_id, name) = match block {
+            BlockBuf::Text { .. } => (kinds::TEXT, None, None),
+            BlockBuf::Reasoning { .. } => (kinds::REASONING, None, None),
+            BlockBuf::RedactedReasoning { .. } => (kinds::OTHER, None, None),
+            BlockBuf::ToolUse { id, name, .. } => (
+                kinds::TOOL_CALL,
+                (!id.is_empty()).then(|| ToolCallId(id.clone())),
+                crate::normalize::known_name(name),
+            ),
+        };
+        let order = self.blocks.range(..idx).count();
+        out.insert(
+            at.min(out.len()),
+            NormalizedEvent::Display(DisplayEvent::BlockStarted {
+                mid: None,
+                order: u32::try_from(order).unwrap_or(u32::MAX),
+                kind: kind.to_owned(),
+                tool_call_id,
+                name,
+            }),
+        );
     }
 
     fn handle_content_block_start(&mut self, event_payload: &Value) {

@@ -67,15 +67,26 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         self
     }
 
+    /// Whether a run of this session announced its messages' blocks, by the run's start: what
+    /// the control projection gives a call's `tool_started` its order by.
+    fn block_order_runs(&self) -> crate::store_awaits::BlockOrderRuns {
+        let parts = self.parts.clone();
+        let session_id = self.session.head().session_id;
+        Arc::new(move |start| {
+            crate::store_output_refs::run_block_order_of_start(session_id, &parts, start)
+        })
+    }
+
     /// The actor serves `session.subscribe`, catching subscribers up over backends `readers`
     /// makes: handles on the session's storage that only read.
     pub fn with_readers(mut self, readers: Arc<dyn Fn() -> B + Send + Sync>) -> Self {
         self.readers = Some(Arc::clone(&readers));
         self.media = self.fresh_media_index();
+        let ordered = self.block_order_runs();
         self.fanout = Some(crate::store_fanout::StoreFanout::new(
             &mut self.session,
             readers,
-            crate::store_awaits::Labels(Some(self.executor.clone())),
+            crate::store_awaits::Labels(Some(self.executor.clone()), Some(ordered)),
         ));
         self
     }
@@ -99,11 +110,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     ) -> Self {
         self.readers = Some(Arc::clone(&readers));
         self.media = self.fresh_media_index();
+        let ordered = self.block_order_runs();
         self.fanout = Some(crate::store_fanout::StoreFanout::held(
             &mut self.session,
             readers,
             gate,
-            crate::store_awaits::Labels(Some(self.executor.clone())),
+            crate::store_awaits::Labels(Some(self.executor.clone()), Some(ordered)),
         ));
         self
     }

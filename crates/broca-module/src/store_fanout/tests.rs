@@ -95,6 +95,7 @@ async fn before_step_two() -> (Vec<Record>, Record) {
     (records[..at].to_vec(), records[at].clone())
 }
 
+mod ordered_lane;
 mod rich_ui_control;
 
 #[tokio::test]

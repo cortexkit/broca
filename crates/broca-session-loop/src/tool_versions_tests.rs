@@ -253,6 +253,7 @@ async fn run(rebuild_point: bool, refuse: bool) -> (Vec<String>, Vec<Record>) {
         refuse,
     };
     let seams = Seams {
+        ordered: None,
         steer_yields: None,
         provider: &provider,
         tools: &tools,

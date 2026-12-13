@@ -1,8 +1,14 @@
 //! Bounded, advisory current-step replay. Nothing here is a durable transcript source.
+//!
+//! The display has two lanes (see `broca_session_loop::run::block_order`): the plain lane, which
+//! subscribers that didn't opt in to block order read, and the ordered lane, which subscribers
+//! that opted in read. Each has its own ring and its own replay of the current step, so neither
+//! lane's events take room in the other's.
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, Weak};
 
 use broca_protocol::DisplayEvent;
+use broca_session_store::record::Record;
 use tokio::sync::broadcast;
 
 const MAX_BYTES: usize = 1024 * 1024;
@@ -11,9 +17,232 @@ const MAX_PARTS: usize = 1024;
 #[derive(Default)]
 struct State {
     status_source: Option<RunStatusSource>,
+    plain: LaneState,
+    ordered: OrderedState,
+}
+
+/// One lane's replay of the current step's words.
+#[derive(Default)]
+struct LaneState {
     bytes: usize,
     parts: BTreeMap<u64, Option<DisplayEvent>>,
     gap: bool,
+}
+
+impl LaneState {
+    /// Keeps `event`'s words in the replay, within the lane's caps; `reserved` bytes of the
+    /// budget are taken already.
+    fn keep(&mut self, event: &DisplayEvent, reserved: usize) {
+        if let (Some((_, part)), Some(delta)) = (event.coordinates(), event.delta()) {
+            if self.parts.len() >= MAX_PARTS && !self.parts.contains_key(&part) {
+                self.gap = true;
+            } else if self.parts.get(&part) != Some(&None) {
+                let added = if self.parts.contains_key(&part) {
+                    delta.len()
+                } else {
+                    event.retained_bytes()
+                };
+                if self.bytes.saturating_add(reserved).saturating_add(added) > MAX_BYTES {
+                    if let Some(Some(previous)) = self.parts.insert(part, None) {
+                        self.bytes -= previous.retained_bytes();
+                    }
+                } else {
+                    self.bytes += added;
+                    match self.parts.entry(part) {
+                        std::collections::btree_map::Entry::Vacant(slot) => {
+                            slot.insert(Some(event.clone()));
+                        }
+                        std::collections::btree_map::Entry::Occupied(mut slot) => {
+                            if let Some(previous) = slot.get_mut() {
+                                previous.append_delta(delta);
+                            }
+                        }
+                    }
+                }
+            }
+        } else if matches!(event, DisplayEvent::DisplayGap { .. }) {
+            self.gap = true;
+        }
+    }
+
+    /// The replay's words after its reset, run status and announcements: each part's coalesced
+    /// words, then a gap marker if anything was left out.
+    fn replay(&self, events: &mut Vec<DisplayEvent>) {
+        for value in self.parts.values() {
+            events.push(
+                value
+                    .clone()
+                    .unwrap_or(DisplayEvent::DisplayGap { dropped: 1 }),
+            );
+        }
+        if self.gap {
+            events.push(DisplayEvent::DisplayGap { dropped: 1 });
+        }
+    }
+}
+
+/// What the ordered lane does with one event.
+#[derive(Debug, PartialEq, Eq)]
+enum OrderedSend {
+    /// Publish it.
+    Send,
+    /// Publish a gap in its place: the replay can't hold its announcement, so its block, and
+    /// every later block of the message, goes unannounced until the message is reset or stored.
+    Gap,
+    /// Leave it out: it belongs to a block whose announcement was left out.
+    Skip,
+}
+
+/// The ordered lane's live state: for each message not finished yet, its announcements and words.
+/// A message's state starts with its first event, is replaced by a reset of it, and ends when the
+/// record that finishes it is published, so a replay never announces a finished message again.
+#[derive(Default)]
+struct OrderedState {
+    messages: Vec<(Option<String>, MessageState)>,
+    /// Each started step's message, by run and step, noted as the step's start is appended: the
+    /// message the step's end finishes.
+    steps: std::collections::HashMap<(String, u64), String>,
+    /// The run each started step's message belongs to: a pause or end of a run finishes only
+    /// its own messages.
+    runs: std::collections::HashMap<String, String>,
+}
+
+/// One unfinished message's announcements and words on the ordered lane.
+#[derive(Default)]
+struct MessageState {
+    words: LaneState,
+    /// The message's announcements so far, in order. A replay sends them before the words.
+    blocks: Vec<DisplayEvent>,
+    block_bytes: usize,
+    /// The first order whose announcement the replay couldn't hold: no later announcement or
+    /// word of the message is published until it is reset or finished.
+    omitted_from: Option<u32>,
+}
+
+impl OrderedState {
+    /// Keeps `event` in the state of its message, `mid`.
+    fn keep(&mut self, event: &DisplayEvent, mid: Option<&str>) -> OrderedSend {
+        if matches!(event, DisplayEvent::DisplayReset) {
+            self.messages.retain(|(other, _)| other.as_deref() != mid);
+            return OrderedSend::Send;
+        }
+        let state = match self
+            .messages
+            .iter()
+            .position(|(other, _)| other.as_deref() == mid)
+        {
+            Some(index) => &mut self.messages[index].1,
+            None => {
+                self.messages
+                    .push((mid.map(str::to_owned), MessageState::default()));
+                &mut self.messages.last_mut().expect("just pushed").1
+            }
+        };
+        state.keep(event)
+    }
+
+    /// Notes a step's start as it is appended: the step's message, and its run.
+    fn note_step(&mut self, start: &broca_session_store::record::StepStart) {
+        if let Some(mid) = &start.mid {
+            self.steps
+                .insert((start.run_id.clone(), start.step_id), mid.clone());
+            self.runs.insert(mid.clone(), start.run_id.clone());
+        }
+    }
+
+    /// Notes `records` as published: a step's end finishes its step's message, and a pause or
+    /// the end of a run finishes that run's messages, and any message no step names.
+    fn published(&mut self, records: &[Record]) {
+        for record in records {
+            match record {
+                Record::StepEnd(end) => {
+                    if let Some(finished) = self.steps.remove(&(end.run_id.clone(), end.step_id)) {
+                        self.runs.remove(&finished);
+                        self.messages
+                            .retain(|(mid, _)| mid.as_deref() != Some(finished.as_str()));
+                    }
+                }
+                Record::Pause(broca_session_store::record::Pause { run_id, .. })
+                | Record::RunEnd(broca_session_store::record::RunEnd { run_id, .. }) => {
+                    let runs = &self.runs;
+                    self.messages.retain(|(mid, _)| {
+                        mid.as_ref()
+                            .and_then(|mid| runs.get(mid))
+                            .is_some_and(|run| run != run_id)
+                    });
+                    self.runs.retain(|_, run| run != run_id);
+                    self.steps.retain(|(run, _), _| run != run_id);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Every unfinished message's announcements and words, in the order the messages started.
+    fn replay(&self, events: &mut Vec<DisplayEvent>) {
+        for (_, state) in &self.messages {
+            events.extend(state.blocks.iter().cloned());
+            state.words.replay(events);
+        }
+    }
+}
+
+impl MessageState {
+    fn keep(&mut self, event: &DisplayEvent) -> OrderedSend {
+        match event {
+            DisplayEvent::BlockStarted { .. } if self.omitted_from.is_some() => OrderedSend::Skip,
+            DisplayEvent::BlockStarted { order, .. } => {
+                let bytes = start_bytes(event);
+                if self.blocks.len() >= MAX_PARTS
+                    || self
+                        .words
+                        .bytes
+                        .saturating_add(self.block_bytes)
+                        .saturating_add(bytes)
+                        > MAX_BYTES
+                {
+                    self.omitted_from = Some(*order);
+                    self.words.gap = true;
+                    return OrderedSend::Gap;
+                }
+                self.block_bytes += bytes;
+                self.blocks.push(event.clone());
+                OrderedSend::Send
+            }
+            event if event.delta().is_some() => {
+                if let (Some(from), Some(part)) = (self.omitted_from, event.part()) {
+                    if part >= u64::from(from) {
+                        return OrderedSend::Skip;
+                    }
+                }
+                self.words.keep(event, self.block_bytes);
+                OrderedSend::Send
+            }
+            event => {
+                self.words.keep(event, self.block_bytes);
+                OrderedSend::Send
+            }
+        }
+    }
+}
+
+/// The bytes an announcement's strings hold, charged to the replay's budget.
+fn start_bytes(event: &DisplayEvent) -> usize {
+    match event {
+        DisplayEvent::BlockStarted {
+            mid,
+            kind,
+            tool_call_id,
+            name,
+            ..
+        } => {
+            mid.as_ref().map_or(0, String::len)
+                + kind.len()
+                + tool_call_id.as_ref().map_or(0, |id| id.0.len())
+                + name.as_ref().map_or(0, String::len)
+        }
+        _ => 0,
+    }
 }
 
 struct RunStatusSource {
@@ -22,31 +251,124 @@ struct RunStatusSource {
 }
 
 impl State {
-    fn clear_display(&mut self) {
-        let status_source = self.status_source.take();
-        *self = Self {
-            status_source,
-            ..Default::default()
-        };
+    /// The run's retry wait, when the step waits to retry, as a snapshot shows it after its reset.
+    fn run_status(&self) -> Option<DisplayEvent> {
+        let source = self.status_source.as_ref()?;
+        let progress = source.progress.upgrade()?;
+        let step = progress.lock().unwrap();
+        let wait = step
+            .as_ref()
+            .and_then(|step| step.retry_awaits.as_deref())?;
+        let event = broca_protocol::provider::retry_status_display(
+            source.run_id.clone(),
+            Some(wait),
+            crate::store_awaits::now_ms(),
+        );
+        matches!(
+            &event,
+            DisplayEvent::RunStatus {
+                awaits: Some(_),
+                ..
+            }
+        )
+        .then_some(event)
     }
 }
+
+/// An ordered-lane event and the control lane's position when it was published: the number of
+/// control items published before it, which a subscriber delivers before it.
+pub(crate) type OrderedItem = (u64, Arc<DisplayEvent>);
 
 #[derive(Clone)]
 pub struct DisplaySender {
     ring: LazyRing<Arc<DisplayEvent>>,
+    ordered: LazyRing<OrderedItem>,
     state: Arc<Mutex<State>>,
+    epoch: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl DisplaySender {
     pub(crate) fn new(capacity: usize) -> Self {
         Self {
             ring: LazyRing::new(capacity),
+            ordered: LazyRing::new(capacity),
             state: Arc::default(),
+            epoch: Arc::default(),
         }
     }
 
+    /// Publishes `event` on the ordered lane, after the control lane's first `position` items,
+    /// unless the live state left out its block's announcement. `current` is the message the
+    /// session is on, which a reset withdraws.
+    pub(crate) fn send_ordered(
+        &self,
+        position: u64,
+        event: Arc<DisplayEvent>,
+        current: Option<&str>,
+    ) {
+        let mut state = self.state.lock().unwrap();
+        let mid = event.mid().or(current);
+        match state.ordered.keep(&event, mid) {
+            OrderedSend::Send => {
+                let _ = self.ordered.send((position, event));
+            }
+            OrderedSend::Gap => {
+                let gap = Arc::new(DisplayEvent::DisplayGap { dropped: 1 });
+                let _ = self.ordered.send((position, gap));
+            }
+            OrderedSend::Skip => {}
+        }
+    }
+
+    /// Registers an ordered-lane receiver and returns the ordered replay: a reset, the run's
+    /// status, then every unfinished message's announcements and words. Under the same lock as
+    /// publication, so the replay ends exactly where the receiver starts.
+    pub(crate) fn subscribe_ordered_snapshot(
+        &self,
+    ) -> (broadcast::Receiver<OrderedItem>, Vec<DisplayEvent>) {
+        let state = self.state.lock().unwrap();
+        let rx = self.ordered.subscribe();
+        let mut events = vec![DisplayEvent::DisplayReset];
+        events.extend(state.run_status());
+        state.ordered.replay(&mut events);
+        (rx, events)
+    }
+
+    /// Notes `records` as published on the control lane: the messages they finish leave the
+    /// ordered lane's live state.
+    pub(crate) fn ordered_published(&self, records: &[Record]) {
+        self.state.lock().unwrap().ordered.published(records);
+    }
+
+    /// Notes a step's start as it is appended (see [`OrderedState::note_step`]).
+    pub(crate) fn note_step(&self, start: &broca_session_store::record::StepStart) {
+        self.state.lock().unwrap().ordered.note_step(start);
+    }
+
+    /// Empties the ordered lane's live state, whose history was replaced, and tells every ordered
+    /// subscriber to recover from it (see [`DisplaySender::ordered_epoch`]).
+    pub(crate) fn clear_ordered(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.ordered = OrderedState::default();
+        self.epoch
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
+
+    /// How many times the ordered lane's live state was emptied: an ordered subscriber that saw
+    /// a lower count recovers.
+    pub(crate) fn ordered_epoch(&self) -> u64 {
+        self.epoch.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// How many unfinished messages the ordered lane's live state holds.
+    #[cfg(test)]
+    pub(crate) fn ordered_messages(&self) -> usize {
+        self.state.lock().unwrap().ordered.messages.len()
+    }
+
+    /// Ends the plain lane's step, when the record that ends it is appended.
     pub fn finish_step(&self) {
-        self.state.lock().unwrap().clear_display();
+        self.state.lock().unwrap().plain = LaneState::default();
     }
 
     pub(crate) fn set_run_status_source(
@@ -60,6 +382,7 @@ impl DisplaySender {
         });
     }
 
+    /// Publishes `event` on the plain lane.
     pub fn send(
         &self,
         event: Arc<DisplayEvent>,
@@ -69,36 +392,9 @@ impl DisplaySender {
             *event,
             DisplayEvent::DisplayReset | DisplayEvent::RunStatus { .. }
         ) {
-            state.clear_display();
-        } else if let (Some((_, part)), Some(delta)) = (event.coordinates(), event.delta()) {
-            if state.parts.len() >= MAX_PARTS && !state.parts.contains_key(&part) {
-                state.gap = true;
-            } else if state.parts.get(&part) != Some(&None) {
-                let added = if state.parts.contains_key(&part) {
-                    delta.len()
-                } else {
-                    event.retained_bytes()
-                };
-                if state.bytes.saturating_add(added) > MAX_BYTES {
-                    if let Some(Some(previous)) = state.parts.insert(part, None) {
-                        state.bytes -= previous.retained_bytes();
-                    }
-                } else {
-                    state.bytes += added;
-                    match state.parts.entry(part) {
-                        std::collections::btree_map::Entry::Vacant(slot) => {
-                            slot.insert(Some((*event).clone()));
-                        }
-                        std::collections::btree_map::Entry::Occupied(mut slot) => {
-                            if let Some(previous) = slot.get_mut() {
-                                previous.append_delta(delta);
-                            }
-                        }
-                    }
-                }
-            }
-        } else if matches!(*event, DisplayEvent::DisplayGap { .. }) {
-            state.gap = true;
+            state.plain = LaneState::default();
+        } else {
+            state.plain.keep(&event, 0);
         }
         self.ring.send(event)
     }
@@ -113,37 +409,8 @@ impl DisplaySender {
         let mut events = vec![DisplayEvent::DisplayReset];
         // Captured frames are not current run state. A weak reference reads the actor's slot
         // without keeping a finished step alive; cleared waits and past next times stay absent.
-        if let Some(source) = &state.status_source {
-            if let Some(progress) = source.progress.upgrade() {
-                let step = progress.lock().unwrap();
-                if let Some(wait) = step.as_ref().and_then(|step| step.retry_awaits.as_deref()) {
-                    let event = broca_protocol::provider::retry_status_display(
-                        source.run_id.clone(),
-                        Some(wait),
-                        crate::store_awaits::now_ms(),
-                    );
-                    if matches!(
-                        &event,
-                        DisplayEvent::RunStatus {
-                            awaits: Some(_),
-                            ..
-                        }
-                    ) {
-                        events.push(event);
-                    }
-                }
-            }
-        }
-        for value in state.parts.values() {
-            events.push(
-                value
-                    .clone()
-                    .unwrap_or(DisplayEvent::DisplayGap { dropped: 1 }),
-            );
-        }
-        if state.gap {
-            events.push(DisplayEvent::DisplayGap { dropped: 1 });
-        }
+        events.extend(state.run_status());
+        state.plain.replay(&mut events);
         (rx, events)
     }
 }
@@ -152,7 +419,9 @@ impl From<broadcast::Sender<Arc<DisplayEvent>>> for DisplaySender {
     fn from(sender: broadcast::Sender<Arc<DisplayEvent>>) -> Self {
         Self {
             ring: sender.into(),
+            ordered: LazyRing::new(crate::fanout::DISPLAY_RING_CAPACITY),
             state: Arc::default(),
+            epoch: Arc::default(),
         }
     }
 }
@@ -217,6 +486,12 @@ impl<T> From<broadcast::Sender<T>> for LazyRing<T> {
 
 #[cfg(test)]
 mod tests {
+    /// Publishes `event` on `display`'s ordered lane, after `position` control items, while the
+    /// session is on message `m7`.
+    fn send_ordered_to(display: &DisplaySender, position: u64, event: Arc<DisplayEvent>) {
+        display.send_ordered(position, event, Some("m7"));
+    }
+
     use super::*;
 
     #[test]
@@ -302,6 +577,163 @@ mod tests {
         );
     }
 
+    fn block(order: u32, kind: &str) -> Arc<DisplayEvent> {
+        Arc::new(DisplayEvent::BlockStarted {
+            mid: Some("m7".into()),
+            order,
+            kind: kind.into(),
+            tool_call_id: None,
+            name: None,
+        })
+    }
+
+    /// An ordered attach mid-step gets the step's block announcements after the snapshot's reset
+    /// and before its coalesced deltas, in the order they were announced; a reset withdraws them.
+    /// The plain lane's replay holds none of them.
+    #[test]
+    fn attach_sends_the_step_announcements_before_its_deltas() {
+        let display = DisplaySender::new(8);
+        send_ordered_to(&display, 0, block(0, "other"));
+        send_ordered_to(&display, 0, block(1, "text"));
+        send_ordered_to(&display, 0, text(1, "a"));
+        send_ordered_to(&display, 0, block(2, "reasoning"));
+        send_ordered_to(&display, 0, text(1, "b"));
+        assert_eq!(
+            display.subscribe_ordered_snapshot().1,
+            vec![
+                DisplayEvent::DisplayReset,
+                (*block(0, "other")).clone(),
+                (*block(1, "text")).clone(),
+                (*block(2, "reasoning")).clone(),
+                (*text(1, "ab")).clone(),
+            ]
+        );
+        assert_eq!(
+            display.subscribe_snapshot().1,
+            vec![DisplayEvent::DisplayReset]
+        );
+        send_ordered_to(&display, 0, Arc::new(DisplayEvent::DisplayReset));
+        assert_eq!(
+            display.subscribe_ordered_snapshot().1,
+            vec![DisplayEvent::DisplayReset]
+        );
+    }
+
+    /// The ordered replay holds as many parts as the plain one, besides its announcements.
+    #[test]
+    fn the_ordered_replay_holds_a_full_set_of_parts_besides_its_announcements() {
+        let display = DisplaySender::new(8);
+        for order in 0..MAX_PARTS as u32 {
+            send_ordered_to(&display, 0, block(order, "text"));
+            send_ordered_to(&display, 0, text(u64::from(order), "x"));
+        }
+        let snapshot = display.subscribe_ordered_snapshot().1;
+        assert_eq!(
+            snapshot
+                .iter()
+                .filter(|event| event.delta().is_some())
+                .count(),
+            MAX_PARTS
+        );
+        assert!(!snapshot.contains(&DisplayEvent::DisplayGap { dropped: 1 }));
+    }
+
+    /// When the replay can't hold an announcement, neither it nor any later block of the message
+    /// goes out live or in a replay: a gap marks the loss, and no word goes out without its
+    /// announcement, until the message is reset.
+    #[test]
+    fn a_start_the_replay_cant_hold_stops_the_message_on_the_ordered_lane() {
+        let display = DisplaySender::new(4096);
+        let (mut rx, _) = display.subscribe_ordered_snapshot();
+        for order in 0..=MAX_PARTS as u32 {
+            send_ordered_to(&display, 0, block(order, "text"));
+        }
+        send_ordered_to(&display, 0, text(MAX_PARTS as u64, "late"));
+        send_ordered_to(&display, 0, block(MAX_PARTS as u32 + 1, "text"));
+        let mut live = Vec::new();
+        while let Ok((_, event)) = rx.try_recv() {
+            live.push((*event).clone());
+        }
+        assert_eq!(live.len(), MAX_PARTS + 1);
+        assert_eq!(live.last(), Some(&DisplayEvent::DisplayGap { dropped: 1 }));
+        let snapshot = display.subscribe_ordered_snapshot().1;
+        assert!(snapshot.iter().all(|event| event.delta().is_none()));
+        send_ordered_to(&display, 0, Arc::new(DisplayEvent::DisplayReset));
+        send_ordered_to(&display, 0, block(0, "text"));
+        assert_eq!(
+            display.subscribe_ordered_snapshot().1,
+            vec![DisplayEvent::DisplayReset, (*block(0, "text")).clone()]
+        );
+    }
+
+    /// An announcement's strings count against the replay's byte budget.
+    #[test]
+    fn announcements_count_against_the_byte_budget() {
+        let display = DisplaySender::new(8);
+        let named = |order: u32| {
+            Arc::new(DisplayEvent::BlockStarted {
+                mid: Some("m7".into()),
+                order,
+                kind: "tool_call".into(),
+                tool_call_id: Some(broca_protocol::ToolCallId("c".repeat(MAX_BYTES / 2))),
+                name: None,
+            })
+        };
+        send_ordered_to(&display, 0, named(0));
+        send_ordered_to(&display, 0, named(1));
+        send_ordered_to(&display, 0, named(2));
+        let snapshot = display.subscribe_ordered_snapshot().1;
+        let starts = snapshot
+            .iter()
+            .filter(|event| matches!(event, DisplayEvent::BlockStarted { .. }))
+            .count();
+        assert_eq!(starts, 1, "{} starts kept", starts);
+    }
+
+    /// A run status between attempts leaves the ordered replay as it is: only a reset withdraws
+    /// the announcements, on the ordered lane as in the run loop.
+    #[test]
+    fn a_run_status_keeps_the_ordered_replay() {
+        let display = DisplaySender::new(8);
+        send_ordered_to(&display, 0, block(0, "text"));
+        send_ordered_to(
+            &display,
+            0,
+            Arc::new(DisplayEvent::RunStatus {
+                run_id: broca_protocol::RunId("r1".into()),
+                state: "waiting".into(),
+                reason: None,
+                deadline_ms: None,
+                awaits: None,
+            }),
+        );
+        assert_eq!(
+            display.subscribe_ordered_snapshot().1,
+            vec![DisplayEvent::DisplayReset, (*block(0, "text")).clone()]
+        );
+    }
+
+    /// The two lanes keep separate replays: an event on one takes no room in the other's.
+    #[test]
+    fn each_lane_keeps_its_own_replay() {
+        let display = DisplaySender::new(8);
+        let _ = display.send(text(0, "plain"));
+        send_ordered_to(&display, 0, block(0, "text"));
+        send_ordered_to(&display, 0, text(0, "ordered"));
+        assert_eq!(
+            display.subscribe_snapshot().1,
+            vec![DisplayEvent::DisplayReset, (*text(0, "plain")).clone()]
+        );
+        assert_eq!(
+            display.subscribe_ordered_snapshot().1,
+            vec![
+                DisplayEvent::DisplayReset,
+                (*block(0, "text")).clone(),
+                (*text(0, "ordered")).clone()
+            ]
+        );
+    }
+
     #[test]
     fn capped_part_is_dropped_until_reset_without_losing_other_parts() {
         let display = DisplaySender::new(8);
@@ -319,7 +751,7 @@ mod tests {
             ]
         );
         let state = display.state.lock().unwrap();
-        assert_eq!(state.bytes, text(1, "retained").retained_bytes());
+        assert_eq!(state.plain.bytes, text(1, "retained").retained_bytes());
         drop(state);
         let _ = display.send(Arc::new(DisplayEvent::DisplayReset));
         let _ = display.send(text(0, "retry"));
@@ -346,5 +778,5 @@ fn oversized_provider_identity_cannot_escape_the_step_byte_cap() {
             DisplayEvent::DisplayGap { dropped: 1 }
         ]
     );
-    assert_eq!(display.state.lock().unwrap().bytes, 0);
+    assert_eq!(display.state.lock().unwrap().plain.bytes, 0);
 }

@@ -283,6 +283,7 @@ fn seams<'a>(
     identity: &BindIdentity,
 ) -> Seams<'a, Model, StubToolPlane> {
     Seams {
+        ordered: None,
         provider,
         tools,
         bind: identity.clone(),

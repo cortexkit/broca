@@ -39,6 +39,7 @@ where
     let result = async {
         let now = || 1;
         let seams = broca_session_loop::run::Seams {
+            ordered: control.ordered_display.as_deref(),
             steer_yields: None,
             provider,
             tools,

@@ -502,7 +502,7 @@ pub(crate) fn kept_head(
     {
         built.clock.refresh(
             awaits,
-            &crate::store_awaits::Labels(Some(store.executor().clone())),
+            &crate::store_awaits::Labels(Some(store.executor().clone()), None),
             crate::store_awaits::now_ms(),
         );
     }

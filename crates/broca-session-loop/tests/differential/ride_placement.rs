@@ -160,6 +160,7 @@ pub(super) async fn new_only_expect_pause(
             let bind = bind();
             let auth = account_selection();
             let seams = Seams {
+                ordered: None,
                 steer_yields: None,
                 provider: &provider,
                 tools: &plane,
