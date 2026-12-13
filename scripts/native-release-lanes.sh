@@ -11,8 +11,9 @@ native_release_lane_exclusion() {
   esac
 }
 
-# Exercise legacy and tool-result/v1 image replies from a stand-in for AFT.
-run real-daemon cargo test --locked -p broca-module-serve --features test-clock,test-loopback-credentials --test it --test tool_result_v1_real_daemon
+# Check legacy and tool-result/v1 image replies and tool route teardown with a stand-in tool provider.
+run real-daemon cargo test --locked -p broca-module-serve --features test-clock,test-loopback-credentials,test-route-close \
+  --test it --test tool_result_v1_real_daemon --test tool_routes_real_daemon
 # Exercise broca-subc's tool, restart, resume, cancel and scope paths against ck-subc.
 run subc-real-daemon cargo test --locked -p broca-subc --test it
 # Verify scoped session calls from broca-session and worker admission under a real daemon.

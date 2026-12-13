@@ -46,6 +46,7 @@ cargo_feature_args=(
   -F broca-provider/test-harness
   -F broca-module-serve/test-clock
   -F broca-module-serve/test-loopback-credentials
+  -F broca-module-serve/test-route-close
 )
 
 # Integration-test binaries that drive real provider APIs and so stay out of the gate. `live` is

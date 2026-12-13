@@ -152,7 +152,7 @@ impl Fixture {
     }
 
     async fn start(tag: &str, fail_goodbye: bool) -> Option<Self> {
-        let rig = common::Rig::start_with_modules(tag, vec![]).await?;
+        let mut rig = common::Rig::start_with_modules(tag, vec![]).await?;
         let connection = rig.connect().await;
         if fail_goodbye {
             connection.fail_next_goodbye_for_test();
@@ -208,13 +208,14 @@ impl Fixture {
         BindIdentity::new(&self.rig.dir, "alfonso", name)
     }
 
-    async fn wait_closed(&self) {
+    async fn wait_closed(&self, bind: &BindIdentity) {
         tokio::time::timeout(
             Duration::from_secs(36),
             broca_test_support::wait_until(
                 "actor closes and provider receives Goodbye",
                 || async {
-                    if self.registry.slot_counts().open == 0
+                    // A closing slot can still hold the lease that the sweeper needs.
+                    if self.registry.slot_state(bind).is_none()
                         && self.observed.gone.load(Ordering::SeqCst) > 0
                     {
                         Ok(())
@@ -225,7 +226,7 @@ impl Fixture {
             ),
         )
         .await
-        .expect("route must close within the production idle TTL plus teardown budget");
+        .expect("route must close within the idle TTL plus teardown budget");
     }
 }
 
@@ -250,7 +251,7 @@ async fn worker_idle_releases_tool_routes() {
     drop(stream);
     assert_eq!(f.observed.bound.load(Ordering::SeqCst), 1);
     assert_eq!(f.registry.tool_routes_health()["cached_routes"], 1);
-    f.wait_closed().await;
+    f.wait_closed(&bind).await;
     assert_eq!(f.observed.gone.load(Ordering::SeqCst), 1);
     let health = f.registry.tool_routes_health();
     assert_eq!(health["cached_routes"], 0);
@@ -259,12 +260,19 @@ async fn worker_idle_releases_tool_routes() {
     f.registry.stop_and_seal().await;
 }
 
+#[cfg(feature = "test-clock")]
 #[tokio::test]
 async fn sweeper_deleted_session_releases_tool_routes() {
     let Some(f) = Fixture::start("sweeper-route-close", false).await else {
         return;
     };
     let bind = f.bind("retained-reader");
+    let clock_file = f.rig.dir.join("test-clock");
+    let run_now_ms = store_exec::RUN_NOW_MS;
+    let keep_secs = 1;
+    // Match the timestamps written by the stub executor so the actor idles out before
+    // retention can delete its session. Only the sweep below should see it as expired.
+    std::fs::write(&clock_file, json!({"now_ms": run_now_ms}).to_string()).unwrap();
     let retention = Arc::new(
         broca_module::retention::RetentionService::new(
             &f.rig.dir,
@@ -272,11 +280,11 @@ async fn sweeper_deleted_session_releases_tool_routes() {
         )
         .unwrap(),
     );
-    f.registry.set_retention_service(retention.clone());
-    f.run(&bind, Some(1)).await;
+    f.registry.set_retention_service(retention);
+    f.run(&bind, Some(keep_secs)).await;
     f.settled(&bind).await;
     // The idle session closes, and its close hook releases the route its run opened.
-    f.wait_closed().await;
+    f.wait_closed(&bind).await;
     let released = f.observed.gone.load(Ordering::SeqCst);
     // Exercise deletion with cached routes but no actor available to call on_session_close.
     f.plane
@@ -287,13 +295,9 @@ async fn sweeper_deleted_session_releases_tool_routes() {
         f.registry.tool_routes_health()["routes_for_closed_sessions"],
         1
     );
-    assert_eq!(
-        f.registry
-            .sweep_once(retention.clock.now_ms() + 5_000)
-            .await
-            .unwrap(),
-        1
-    );
+    let expires_at_ms = run_now_ms + keep_secs * 1_000;
+    std::fs::write(clock_file, json!({"now_ms": expires_at_ms}).to_string()).unwrap();
+    assert_eq!(f.registry.sweep_once(expires_at_ms).await.unwrap(), 1);
     broca_test_support::wait_until("sweeper route Goodbye", || async {
         if f.observed.gone.load(Ordering::SeqCst) == released + 1 {
             Ok(())

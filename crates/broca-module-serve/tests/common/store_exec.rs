@@ -10,9 +10,11 @@ use broca_module::executor::{StoreRunEnd, StoreRunError, StoreRunJob, StoreRunMo
 use broca_protocol::error::ProviderError;
 use tokio::sync::mpsc;
 
-/// Run `job` through the new loop over `provider` and `tools`, with every call allowed and
-/// the clock reading 1. With `pause_for_auth`, a fresh run pauses for sign-in at its start, as
-/// a run whose credential needs re-authentication does.
+pub const RUN_NOW_MS: u64 = 1;
+
+/// Run `job` through the store loop over `provider` and `tools`, with every call allowed and
+/// the clock reading [`RUN_NOW_MS`]. With `pause_for_auth`, a fresh run pauses for sign-in at
+/// its start, as a run whose credential needs re-authentication does.
 pub async fn run_on_store<P, T>(
     job: StoreRunJob,
     out: &mpsc::Sender<OutputEvent>,
@@ -37,7 +39,7 @@ where
         control.pause_for_auth_at_start = pause_for_auth;
     }
     let result = async {
-        let now = || 1;
+        let now = || RUN_NOW_MS;
         let seams = broca_session_loop::run::Seams {
             ordered: control.ordered_display.as_deref(),
             steer_yields: None,
@@ -73,7 +75,7 @@ where
                     &control,
                     provider,
                     writer.operations(),
-                    Some(1),
+                    Some(RUN_NOW_MS),
                 )
                 .map_err(StoreRunError::Admission)?;
                 broca_session_loop::run::run(&mut writer, parts.as_mut(), admission, &seams).await
