@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -10,6 +11,8 @@ use broca_catalog::{
 use broca_protocol::BindIdentity;
 use broca_subc::{ConnError, RouteHandle, SubcConnection};
 use serde::Deserialize;
+
+mod chatgpt;
 
 pub const FUSIFORM_MODULE_ID: &str = "fusiform";
 pub const FUSIFORM_CATALOG_TOOL: &str = "catalog.get";
@@ -120,6 +123,7 @@ pub struct CatalogPoller {
     cache: Arc<CatalogCache>,
     handle: Mutex<Option<PollRouteHandle>>,
     first_refresh: Mutex<Option<FirstRefreshHook>>,
+    chatgpt_plane_failed: AtomicBool,
 }
 
 /// Work that needs a loaded catalog and cannot run at boot because none is loaded yet.
@@ -145,6 +149,7 @@ impl CatalogPoller {
             cache,
             handle: Mutex::new(None),
             first_refresh: Mutex::new(None),
+            chatgpt_plane_failed: AtomicBool::new(false),
         }
     }
 
@@ -177,9 +182,21 @@ impl CatalogPoller {
         let (response, page_count) = self
             .read_catalog(MAX_CATALOG_PAGES, MAX_CATALOG_BYTES)
             .await?;
+        let overlay_updates = match self.read_chatgpt_context_limits(&response).await {
+            Ok(updates) => {
+                self.chatgpt_plane_failed.store(false, Ordering::Relaxed);
+                updates
+            }
+            Err(error) => {
+                if !self.chatgpt_plane_failed.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(target: "catalog", %error, "ChatGPT catalog plane refresh failed; retaining any prior plane limits");
+                }
+                Default::default()
+            }
+        };
         // Only a complete, pinned read reaches the existing parser and durable cache path.
         self.cache
-            .refresh_polled(response, page_count, poll_started)
+            .refresh_polled(response, overlay_updates, page_count, poll_started)
             .map_err(|error| PollError::Cache(error.to_string()))?;
         if let Ok(catalog) = self.cache.snapshot() {
             let hook = self.first_refresh.lock().unwrap().take();
@@ -506,6 +523,7 @@ impl From<PollError> for ReadError {
 
 struct CatalogPage {
     catalog: FusiformCatalogResponse,
+    plane: serde_json::Value,
     next_page_token: Option<String>,
 }
 
@@ -553,10 +571,15 @@ fn decode_tool_response(mut value: serde_json::Value) -> Result<CatalogPage, Rea
             )
         }
     };
+    let plane = value
+        .as_object_mut()
+        .and_then(|object| object.remove("plane"))
+        .unwrap_or_default();
     let catalog = serde_json::from_value(value)
         .map_err(|error| PollError::Protocol(format!("decode catalog.get response: {error}")))?;
     Ok(CatalogPage {
         catalog,
+        plane,
         next_page_token,
     })
 }
@@ -617,6 +640,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Instant;
     use subc_protocol::session::HealthStatus;
+
+    include!("catalog_refresh_chatgpt_tests.rs");
 
     #[derive(Default)]
     struct FakeRoute {
@@ -991,8 +1016,10 @@ mod tests {
         let route = scripted_route(vec![
             Ok(tool_reply(first.clone(), false)),
             Ok(tool_reply(last.clone(), false)),
+            Ok(wrapped_refusal("no_coverage")),
             Ok(tool_reply(first, false)),
             Ok(tool_reply(last, false)),
+            Ok(wrapped_refusal("no_coverage")),
         ]);
         let cache = Arc::new(CatalogCache::open(test_dir().join("lkg.json")));
         assert!(
@@ -1027,6 +1054,7 @@ mod tests {
         let route = scripted_route(vec![
             Ok(tool_reply(first, false)),
             Ok(tool_reply(last, false)),
+            Ok(wrapped_refusal("no_coverage")),
         ]);
         let dir = test_dir();
         let paged_path = dir.join("paged.json");
@@ -1052,7 +1080,10 @@ mod tests {
 
         let unpaged_path = dir.join("unpaged.json");
         let unpaged = Arc::new(CatalogCache::open(&unpaged_path));
-        let old_route = scripted_route(vec![Ok(serde_json::to_value(&full).unwrap())]);
+        let old_route = scripted_route(vec![
+            Ok(serde_json::to_value(&full).unwrap()),
+            Ok(wrapped_refusal("no_coverage")),
+        ]);
         CatalogPoller::with_route(old_route, identity(), unpaged)
             .poll()
             .await
@@ -1072,10 +1103,10 @@ mod tests {
             .is_some());
         assert_eq!(cache.total_refusals(), 0);
         let arguments = route.arguments.lock().unwrap();
-        assert_eq!(arguments.len(), 2);
+        assert_eq!(arguments.len(), 3);
         assert!(arguments[0].get("page_token").is_none());
         assert_eq!(arguments[1]["page_token"], "opaque +/?= cursor ☃");
-        for args in arguments.iter() {
+        for args in &arguments[..2] {
             assert_eq!(args["paged"], true);
             assert_eq!(args["include_retired"], true);
             assert_eq!(
@@ -1142,7 +1173,13 @@ mod tests {
         let fresh = full_response(8, 20);
         let [first, _] = split_pages(&abandoned);
         let [fresh_first, fresh_last] = split_pages(&fresh);
-        let route = scripted_route(vec![Ok(first), trigger, Ok(fresh_first), Ok(fresh_last)]);
+        let route = scripted_route(vec![
+            Ok(first),
+            trigger,
+            Ok(fresh_first),
+            Ok(fresh_last),
+            Ok(wrapped_refusal("no_coverage")),
+        ]);
         let dir = test_dir();
         let path = dir.join("catalog.json");
         let cache = Arc::new(CatalogCache::open(&path));
@@ -1160,7 +1197,9 @@ mod tests {
             "abandoned reads are not failed polls"
         );
         let args = route.arguments.lock().unwrap();
-        assert_eq!(args.len(), 4);
+        assert_eq!(args.len(), 5);
+        assert!(args[..4].iter().all(|args| args["paged"] == true));
+        assert_eq!(args[4]["auth_method"], "chatgpt");
         assert!(
             args[2].get("page_token").is_none(),
             "restart must return to page one"
@@ -1658,7 +1697,7 @@ mod tests {
         );
         slow_poll.await.unwrap().unwrap();
         assert_eq!(
-            route.last_arguments.lock().unwrap().as_ref(),
+            route.arguments.lock().unwrap().first(),
             Some(&serde_json::json!({
                 "fact_prefixes": FUSIFORM_FACT_PREFIXES,
                 "include_retired": true,

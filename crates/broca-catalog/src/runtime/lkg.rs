@@ -1,14 +1,30 @@
 //! The last-known-good catalog on disk: read at boot, written after each accepted refresh.
 
+use std::borrow::Cow;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::Path;
 
 use broca_owner_only::OpenOptions;
+use serde::{Deserialize, Serialize};
 
-use super::{CatalogRefreshError, FusiformCatalogResponse, RowExclusion, ServingCatalog};
+use super::{
+    AuthMethodContextLimits, CatalogRefreshError, FusiformCatalogResponse, RowExclusion,
+    ServingCatalog,
+};
 
-pub(super) fn load_lkg(path: &Path) -> Result<Option<FusiformCatalogResponse>, String> {
+#[derive(Serialize, Deserialize)]
+pub(super) struct LkgDocument<'a> {
+    #[serde(flatten)]
+    pub(super) catalog: Cow<'a, FusiformCatalogResponse>,
+    #[serde(
+        default,
+        skip_serializing_if = "super::AuthMethodContextLimits::is_empty"
+    )]
+    pub(super) auth_method_context_limits: Cow<'a, AuthMethodContextLimits>,
+}
+
+pub(super) fn load_lkg(path: &Path) -> Result<Option<LkgDocument<'static>>, String> {
     let mut file = match OpenOptions::new().read(true).open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -29,9 +45,10 @@ pub(super) fn load_lkg(path: &Path) -> Result<Option<FusiformCatalogResponse>, S
 pub(super) fn persist_bootable_lkg(
     path: &Path,
     response: &FusiformCatalogResponse,
+    auth_method_context_limits: &AuthMethodContextLimits,
     excluded: &[RowExclusion],
 ) -> Result<(), CatalogRefreshError> {
-    let mut persisted = std::borrow::Cow::Borrowed(response);
+    let mut persisted = Cow::Borrowed(response);
     let kept: Vec<&str> = excluded
         .iter()
         .filter(|row| row.kept_previous)
@@ -41,19 +58,25 @@ pub(super) fn persist_bootable_lkg(
         if let Ok(Some(previous)) = load_lkg(path) {
             let persisted = persisted.to_mut();
             for identity in kept {
-                if let Some(row) = previous.models.get(identity) {
+                if let Some(row) = previous.catalog.models.get(identity) {
                     persisted.models.insert(identity.to_owned(), row.clone());
                 }
             }
         }
     }
     ServingCatalog::from_fusiform(&persisted.models, None)?;
-    persist_lkg(path, &persisted)
+    persist_lkg(
+        path,
+        &LkgDocument {
+            catalog: persisted,
+            auth_method_context_limits: Cow::Borrowed(auth_method_context_limits),
+        },
+    )
 }
 
 pub(super) fn persist_lkg(
     path: &Path,
-    response: &FusiformCatalogResponse,
+    response: &impl Serialize,
 ) -> Result<(), CatalogRefreshError> {
     let bytes = serde_json::to_vec(response)
         .map_err(|error| CatalogRefreshError::Serialize(error.to_string()))?;

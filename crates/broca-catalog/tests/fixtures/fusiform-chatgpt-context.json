@@ -1,0 +1,33 @@
+{
+  "ordinary": {
+    "source": "models.dev",
+    "resolved_at_ms": 100,
+    "catalog_version": 7,
+    "models": {
+      "openai/gpt-6.2-sol": {
+        "existence": "present",
+        "wire.npm": {"value": "@ai-sdk/openai", "from": "models.dev"},
+        "wire.api": {"value": "https://api.openai.com/v1", "from": "models.dev"},
+        "limit.context": 1050000,
+        "limit.output": 128000
+      },
+      "openai/gpt-6.3-astra": {
+        "existence": "present",
+        "wire.npm": {"value": "@ai-sdk/openai", "from": "models.dev"},
+        "wire.api": {"value": "https://api.openai.com/v1", "from": "models.dev"},
+        "limit.context": 1050000,
+        "limit.output": 128000
+      }
+    }
+  },
+  "chatgpt": {
+    "source": "models.dev",
+    "resolved_at_ms": 101,
+    "catalog_version": 7,
+    "plane": {"auth_method": "chatgpt", "provider_id": "openai", "kind": "quota_proxy"},
+    "models": {
+      "openai/gpt-6.2-sol": {"limit.context": 500000},
+      "openai/gpt-6.3-astra": {"limit.context": 872000}
+    }
+  }
+}

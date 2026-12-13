@@ -37,6 +37,8 @@ include!("../workers_ai_chat_tests.rs");
 include!("../store_run_tests.rs");
 #[path = "../account_reuse_tests.rs"]
 mod account_reuse;
+#[path = "../chatgpt_context_tests.rs"]
+mod chatgpt_context;
 include!("../store_cache_evidence_tests.rs");
 include!("../store_run_cancel_tests.rs");
 include!("../tool_name_alias_tests.rs");

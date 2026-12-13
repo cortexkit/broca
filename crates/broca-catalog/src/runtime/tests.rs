@@ -3367,7 +3367,8 @@ fn an_equal_version_response_that_gains_a_row_installs_it() {
 
     let saved = load_lkg(&path)
         .expect("the saved copy reads")
-        .expect("the saved copy exists");
+        .expect("the saved copy exists")
+        .catalog;
     assert!(
         saved.models.contains_key(&identity),
         "the saved copy must hold the gained row"
@@ -3407,7 +3408,8 @@ fn an_equal_version_response_with_the_same_rows_reuses_the_index_and_saves_them(
 
     let saved = load_lkg(&path)
         .expect("the saved copy reads")
-        .expect("the saved copy exists");
+        .expect("the saved copy exists")
+        .catalog;
     assert_eq!(saved.resolved_at_ms, 200, "the reuse path still saves");
     assert!(saved.models.contains_key(&identity));
 }
@@ -3451,7 +3453,8 @@ fn an_equal_version_response_that_gains_and_loses_rows_is_refused_as_incomplete(
     );
     let saved = load_lkg(&path)
         .expect("the saved copy reads")
-        .expect("the saved copy exists");
+        .expect("the saved copy exists")
+        .catalog;
     assert_eq!(saved.resolved_at_ms, 100, "a refusal must not save");
     assert!(!saved.models.contains_key(&identity));
 }

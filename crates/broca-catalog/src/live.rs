@@ -926,11 +926,8 @@ pub fn episode_context_limit(
 }
 
 /// The context window the catalog gives a fresh episode of `provider_id`/`model_id`. Under a
-/// wire-family override (an auth method's own family), the endpoint is the family's, but the
-/// window is the model's, so the catalog's row answers it, for a Code Assist route by the
-/// route's canonical id. Otherwise the served model's own limit answers, served under
-/// `recorded_family` when a resume of an OpenCode Go run names the family it recorded. Both
-/// [`episode_context_limit`] and every fresh resolution read the window here.
+/// wire-family override, ChatGPT uses its plane, and Code Assist uses its canonical model id.
+/// Otherwise the served model's limit answers, under `recorded_family` for an OpenCode Go resume.
 fn catalog_context_limit(
     catalog: &crate::runtime::CatalogSnapshot,
     provider_id: &str,
@@ -940,6 +937,13 @@ fn catalog_context_limit(
     recorded_family: Option<WireFamilyId>,
 ) -> Option<u64> {
     if let Some(family) = family_override {
+        if family == WireFamilyId::OpenAiResponsesChatgpt {
+            return catalog.context_limit_for_auth_method(
+                AuthMethod::Chatgpt.as_token(),
+                provider_id,
+                model_id,
+            );
+        }
         let canonical = (family == WireFamilyId::GoogleCodeAssist)
             .then(|| {
                 catalog
@@ -1425,13 +1429,6 @@ fn resolve_provider_inner(
             wire_model,
             auth_desc,
             provider_tag: provider_id.to_string(),
-            // The override family supplies the endpoint and quirks, but the context window is a
-            // property of the MODEL, so the catalog still answers it when it lists this model.
-            // Worth the lookup: a consumer that reads this as a capacity cannot tell an unknown
-            // limit from a full one, and reporting nothing for a model the catalog describes
-            // would understate a large window as an absent one.
-            //
-            // Tier spellings use the row that explicitly published the selected backend id.
             context_limit: catalog_context_limit(
                 &catalog,
                 provider_id,

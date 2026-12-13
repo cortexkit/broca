@@ -118,7 +118,7 @@ const PRESERVED_REASONING_FACT: &str = "capability.preserved_reasoning";
 pub(crate) const PERSISTENT_REASONING_FACT: &str = "capability.persistent_reasoning";
 const MODEL_CANONICAL_ID_FACT: &str = "model.canonical_id";
 
-/// The successful `catalog.get` response persisted as the last-known-good document.
+/// A successful `catalog.get` response. The ordinary response is the basis of the LKG document.
 ///
 /// Extra response fields remain forward-compatible. Broca only needs the resolved instant,
 /// version, source, and model fact plane; retaining the qualification arrays in the LKG keeps the
@@ -136,6 +136,9 @@ pub struct FusiformCatalogResponse {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub wire_corrections: Vec<Value>,
 }
+
+/// Context limits from scoped `catalog.get` reads, keyed by auth method, provider and model.
+pub type AuthMethodContextLimits = BTreeMap<String, BTreeMap<String, BTreeMap<String, u64>>>;
 
 /// Where the currently served in-memory document was obtained.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,6 +162,7 @@ struct LoadedCatalog {
     // Only fusiform responses have a digest; legacy fixtures do not.
     model_facts_digest: Option<[u8; 32]>,
     catalog: Arc<ServingCatalog>,
+    auth_method_context_limits: AuthMethodContextLimits,
     model_identities: Arc<BTreeSet<String>>,
     resolved_at_ms: i64,
     catalog_version: i64,
@@ -763,6 +767,22 @@ impl CatalogSnapshot {
     /// Read the prompt-pressure limit retained for one model.
     pub fn context_limit(&self, provider_id: &str, model_id: &str) -> Option<u64> {
         self.0.catalog.context_limit(provider_id, model_id)
+    }
+
+    /// Read a plane's context limit, falling back to the ordinary catalog when none is known.
+    pub fn context_limit_for_auth_method(
+        &self,
+        method: &str,
+        provider_id: &str,
+        model_id: &str,
+    ) -> Option<u64> {
+        self.0
+            .auth_method_context_limits
+            .get(method)
+            .and_then(|providers| providers.get(provider_id))
+            .and_then(|models| models.get(model_id))
+            .copied()
+            .or_else(|| self.context_limit(provider_id, model_id))
     }
 
     /// Read the published output maximum retained for one model (`None` = unknown).
@@ -2161,14 +2181,18 @@ impl CatalogCache {
     pub fn open(lkg_path: impl Into<PathBuf>) -> Self {
         let lkg_path = lkg_path.into();
         let (current, lkg_load_error) = match load_lkg(&lkg_path) {
-            Ok(Some(response)) => match loaded(&response, CatalogSource::LastKnownGood, None) {
-                Ok(catalog) => {
-                    // Boot has no earlier catalog, so an unusable row here is simply excluded.
-                    catalog.warn_excluded_rows();
-                    (Some(Arc::new(catalog)), None)
+            Ok(Some(document)) => {
+                match loaded(&document.catalog, CatalogSource::LastKnownGood, None) {
+                    Ok(mut catalog) => {
+                        catalog.auth_method_context_limits =
+                            document.auth_method_context_limits.into_owned();
+                        // Boot has no earlier catalog, so an unusable row here is simply excluded.
+                        catalog.warn_excluded_rows();
+                        (Some(Arc::new(catalog)), None)
+                    }
+                    Err(error) => (None, Some(error.to_string())),
                 }
-                Err(error) => (None, Some(error.to_string())),
-            },
+            }
             Ok(None) => (None, None),
             Err(error) => (None, Some(error)),
         };
@@ -2214,27 +2238,30 @@ impl CatalogCache {
             })
     }
 
-    /// Replace the in-memory document after parsing it and atomically persist the exact fusiform
-    /// response as the LKG. A persistence failure leaves the prior document in place, because a
-    /// refresh that cannot survive restart is not yet last-known-good.
+    /// Replace the ordinary catalog after parsing it and atomically persist the LKG.
+    /// A refresh that cannot survive restart leaves the prior document in place.
     pub fn refresh(&self, response: FusiformCatalogResponse) -> Result<(), CatalogRefreshError> {
-        self.refresh_with_poll_summary(response, None)
+        self.refresh_with_poll_summary(response, BTreeMap::new(), None)
     }
 
     /// Refresh the cache after a complete poll, carrying the poll start time and page count so the
-    /// success record is emitted beside the refusal-counter update below.
+    /// success record is emitted beside the refusal-counter update below. Each supplied method
+    /// replaces that method's overlay, including an empty map for an explicitly absent plane.
+    /// An omitted method keeps the last successful overlay, if any.
     pub fn refresh_polled(
         &self,
         response: FusiformCatalogResponse,
+        overlay_updates: AuthMethodContextLimits,
         page_count: usize,
         poll_started: Instant,
     ) -> Result<(), CatalogRefreshError> {
-        self.refresh_with_poll_summary(response, Some((page_count, poll_started)))
+        self.refresh_with_poll_summary(response, overlay_updates, Some((page_count, poll_started)))
     }
 
     fn refresh_with_poll_summary(
         &self,
         response: FusiformCatalogResponse,
+        overlay_updates: AuthMethodContextLimits,
         poll_summary: Option<(usize, Instant)>,
     ) -> Result<(), CatalogRefreshError> {
         // Each correction at debug: fusiform sends every one again with each catalog, so at info
@@ -2249,7 +2276,7 @@ impl CatalogCache {
         let catalog_version = response.catalog_version;
         let resolved_at_ms = response.resolved_at_ms;
         let model_count = response.models.len();
-        let outcome = self.refresh_inner(response);
+        let outcome = self.refresh_inner(response, overlay_updates);
         // Recorded here rather than at each return so a future arm cannot forget it: the whole
         // point is distinguishing a poll that missed once from one that will never succeed.
         let mut refusals = self
@@ -2380,6 +2407,7 @@ impl CatalogCache {
     fn refresh_inner(
         &self,
         mut response: FusiformCatalogResponse,
+        overlay_updates: AuthMethodContextLimits,
     ) -> Result<(), CatalogRefreshError> {
         // A backward clock step can re-arm withheld or uncertain facts. Refuse them even on
         // equal versions: a poll must not write a file that boot would reject.
@@ -2451,17 +2479,21 @@ impl CatalogCache {
             }
         }
 
-        let next = Arc::new(loaded(
-            &response,
-            CatalogSource::Fusiform,
-            installed.as_deref(),
-        )?);
+        let mut next = loaded(&response, CatalogSource::Fusiform, installed.as_deref())?;
+        next.auth_method_context_limits.extend(overlay_updates);
+        next.auth_method_context_limits
+            .retain(|_, providers| !providers.is_empty());
         // Even an unchanged poll validates and writes the last-known-good catalog. A restart
         // should recover the latest time fusiform answered, not the last time its facts changed.
         if let Some(path) = &self.lkg_path {
-            persist_bootable_lkg(path, &response, &next.excluded_rows)?;
+            persist_bootable_lkg(
+                path,
+                &response,
+                &next.auth_method_context_limits,
+                &next.excluded_rows,
+            )?;
         }
-        self.install(next);
+        self.install(Arc::new(next));
         Ok(())
     }
 
@@ -2497,6 +2529,7 @@ impl CatalogCache {
         let next = Arc::new(LoadedCatalog {
             model_facts_digest: None,
             catalog: Arc::new(ServingCatalog::from_catalog(catalog)),
+            auth_method_context_limits: BTreeMap::new(),
             model_identities: Arc::new(BTreeSet::new()),
             resolved_at_ms,
             catalog_version: 0,
@@ -2576,6 +2609,9 @@ fn loaded(
     Ok(LoadedCatalog {
         model_facts_digest,
         catalog: Arc::new(assembled.catalog),
+        auth_method_context_limits: previous
+            .map(|previous| previous.auth_method_context_limits.clone())
+            .unwrap_or_default(),
         model_identities: Arc::new(assembled.model_identities),
         resolved_at_ms: response.resolved_at_ms,
         catalog_version: response.catalog_version,

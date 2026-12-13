@@ -159,7 +159,7 @@ Either of these satisfies it:
 A build-from-source deployment must provide a reachable catalog or seed the LKG
 file before serving models.
 
-The poller always requests `catalog.get` with `paged: true`, the catalog fact
+The ordinary catalog read requests `catalog.get` with `paged: true`, the catalog fact
 prefixes, and `include_retired: true`. It echoes opaque `next_page_token` strings
 as `page_token`, omitting the token on page one. A response without a continuation
 token is complete, including an older fusiform's unpaged response. Pages are
@@ -176,6 +176,19 @@ and abandoned attempts. Exhaustion is a named refusal; malformed pages, duplicat
 model identities or qualification rows, and repeated continuation tokens are
 protocol errors. A failed poll retains the previous memory snapshot and LKG and
 counts once toward catalog health, just as an unpaged failure does.
+
+After the ordinary pages, the poller makes one additional `catalog.get` call on the
+same route for `openai`, `auth_method: "chatgpt"`, and `limit.context`. The producer
+does not support paging a provider- or auth-scoped read. The overlay and ordinary
+rows are published and saved together. A failed or version-skewed plane reply keeps
+the previous overlay, if any; a successful reply replaces it, and an explicit
+no-coverage reply clears it. Boot with a last-known-good catalog and subsequent run
+admissions still do not wait for a catalog request. On first boot without a catalog,
+the extra call adds one round trip to the initial refresh.
+
+A fresh ChatGPT sign-in run prefers the plane's context limit over the ordinary
+row when it has a value. An explicit caller limit still wins, API-key runs use the
+ordinary row, and a resume uses the limit already frozen in the run.
 
 Routing is resolved from each model row's `wire.npm`, `wire.api` and optional
 `wire.shape`; provenance (`from`) is an open string. A row without `wire.npm`

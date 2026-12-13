@@ -18,6 +18,13 @@ To refresh just the exact served golden from a local Fusiform checkout:
 git -C "$FUSIFORM_CHECKOUT" show 851e5a93b30230c7836df2eb91fe4b988a29e142:crates/fusiform-module/fixtures/served-payloads.json > crates/broca-catalog/tests/fixtures/served-payloads.json
 ```
 
+`fusiform-chatgpt-context.json` is a minimal synthetic `catalog.get` pair based
+on `6f4418dcc4d39faa8fa00548c0d51a6f46bf50c1`. The `plane` shape is from the
+"ChatGPT plane" cases in Fusiform's `served-payloads.json` (those cases request
+rates only); the context values are from that commit's
+`chatgpt_context_limits_do_not_change_ordinary_or_apikey_reads` test and
+`crates/fusiform-module/data/fact-overrides.json`.
+
 ## Bulk rule coverage
 
 The served golden has 142 model-row occurrences, of which 50 publish a
