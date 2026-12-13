@@ -196,6 +196,10 @@ pub(crate) struct Publisher {
     display_mid: Arc<Mutex<Option<String>>>,
     identity: CursorIdentity,
     seed_settled: Arc<Notify>,
+    /// The ordered lane's epoch each time subscribers were detached, for a test to check that a
+    /// revert empties the ordered lane before it detaches anyone.
+    #[cfg(test)]
+    epochs_at_detach: Vec<u64>,
 }
 
 impl Publisher {
@@ -209,7 +213,7 @@ impl Publisher {
                 records,
                 durable,
             } => {
-                self.display_context(records);
+                self.display_context(first, records);
                 self.unsynced.push((first, records.to_vec()));
                 if durable {
                     self.publish_durable();
@@ -218,10 +222,13 @@ impl Publisher {
             Appended::Synced => self.publish_durable(),
             Appended::Replaced => {
                 self.unsynced.clear();
-                self.lose_continuity("a revert replaced the session's history");
-                // The history the ordered lane's live state came from is gone: it starts over,
-                // and every ordered subscriber recovers from it.
+                // The history the ordered lane's live state came from is gone: it starts over
+                // before any subscriber hears of the revert, so no stream can send one more
+                // event of the replaced history ahead of its detach. Every subscriber is then
+                // detached and attaches again from its cursor, which is how an ordered subscriber
+                // recovers from a revert: its new attach replays the emptied live state.
                 self.display.clear_ordered();
+                self.lose_continuity("a revert replaced the session's history");
             }
         }
     }
@@ -237,7 +244,9 @@ impl Publisher {
         match &mut self.live {
             // Nothing is published, but the messages the batch ends are over on the ordered
             // lane all the same.
-            Live::Unseeded => self.display.ordered_published(&publication.1),
+            Live::Unseeded => self
+                .display
+                .ordered_published(publication.0, &publication.1),
             Live::Seeding { waiting, .. } => waiting.push(publication),
             Live::Seeded(projection) => {
                 if let Err(error) = publish(
@@ -279,12 +288,21 @@ impl Publisher {
     /// Starts and ends the plain lane's display steps at the records that start and end model
     /// steps, as they are appended. The ordered lane's messages end as the records that finish
     /// them are published (see [`DisplaySender::ordered_published`]).
-    fn display_context(&self, records: &[Record]) {
-        for record in records {
+    fn display_context(&self, first: u64, records: &[Record]) {
+        for (offset, record) in records.iter().enumerate() {
             match record {
                 Record::StepStart(start) => {
                     self.display.finish_step();
-                    self.display.note_step(start);
+                    if self.display.note_step(start, first + offset as u64) {
+                        // A step resumed after a pause whose end isn't published yet: the ordered
+                        // lane withdraws the earlier attempt's announcements before this attempt
+                        // announces from 0 again.
+                        self.display.send_ordered(
+                            self.ring.position(),
+                            Arc::new(broca_protocol::DisplayEvent::DisplayReset),
+                            start.mid.as_deref(),
+                        );
+                    }
                     *self.display_mid.lock().unwrap() = start.mid.clone();
                 }
                 Record::StepEnd(_) | Record::Pause(_) => self.display.finish_step(),
@@ -306,13 +324,15 @@ impl Publisher {
             "the live projection lost continuity; subscribers resume from their cursors",
         );
         if let Live::Seeding { waiting, .. } = std::mem::replace(&mut self.live, Live::Unseeded) {
-            for (_, records) in &waiting {
-                self.display.ordered_published(records);
+            for (first, records) in &waiting {
+                self.display.ordered_published(*first, records);
             }
         }
         for (_, answer) in std::mem::take(&mut self.live_attaches) {
             let _ = answer.send(Err(SEED_FAILED.into()));
         }
+        #[cfg(test)]
+        self.epochs_at_detach.push(self.display.ordered_epoch());
         self.ring.send(LiveItem::Detach);
         self.seed_settled.notify_waiters();
     }
@@ -346,8 +366,8 @@ impl Publisher {
         let Some(mut projection) = seed else {
             // The batches that waited for the seed are never published, but the messages they
             // end are over on the ordered lane all the same.
-            for (_, records) in &waiting {
-                self.display.ordered_published(records);
+            for (first, records) in &waiting {
+                self.display.ordered_published(*first, records);
             }
             self.lose_continuity(SEED_FAILED);
             return;
@@ -365,8 +385,8 @@ impl Publisher {
             ) {
                 Ok(()) => {}
                 Err(error) => {
-                    for (_, records) in waiting {
-                        self.display.ordered_published(&records);
+                    for (first, records) in waiting {
+                        self.display.ordered_published(first, &records);
                     }
                     self.lose_continuity(&error);
                     return;
@@ -412,7 +432,7 @@ fn publish(
             Err(error) => {
                 // The rest of the batch is never published, but the messages it ends are over
                 // on the ordered lane all the same.
-                display.ordered_published(&records[offset..]);
+                display.ordered_published(seq, &records[offset..]);
                 return Err(error);
             }
         };
@@ -427,7 +447,7 @@ fn publish(
             }
         }
         projection.answer_attaches(attaches);
-        display.ordered_published(std::slice::from_ref(record));
+        display.ordered_published(seq, std::slice::from_ref(record));
     }
     Ok(())
 }
@@ -491,6 +511,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreFanout<B> {
             display_mid,
             identity: CursorIdentity::of(session),
             seed_settled: Arc::new(Notify::new()),
+            #[cfg(test)]
+            epochs_at_detach: Vec::new(),
         }));
         let hook = Arc::clone(&publisher);
         session.add_append_observer(Box::new(move |appended| {

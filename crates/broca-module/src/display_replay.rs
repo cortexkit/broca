@@ -102,9 +102,10 @@ struct OrderedState {
     /// Each started step's message, by run and step, noted as the step's start is appended: the
     /// message the step's end finishes.
     steps: std::collections::HashMap<(String, u64), String>,
-    /// The run each started step's message belongs to: a pause or end of a run finishes only
-    /// its own messages.
-    runs: std::collections::HashMap<String, String>,
+    /// The run each started step's message belongs to, and the seq of the step start that
+    /// named it: a pause or end of a run finishes only its own messages whose start was appended
+    /// before it, never a message a resumed step of the same run started after it.
+    runs: std::collections::HashMap<String, (String, u64)>,
 }
 
 /// One unfinished message's announcements and words on the ordered lane.
@@ -141,19 +142,27 @@ impl OrderedState {
         state.keep(event)
     }
 
-    /// Notes a step's start as it is appended: the step's message, and its run.
-    fn note_step(&mut self, start: &broca_session_store::record::StepStart) {
-        if let Some(mid) = &start.mid {
-            self.steps
-                .insert((start.run_id.clone(), start.step_id), mid.clone());
-            self.runs.insert(mid.clone(), start.run_id.clone());
-        }
+    /// Notes a step's start, appended at `seq`: the step's message, and its run. Returns whether
+    /// the message already had live state: an earlier attempt of it (a step resumed after a
+    /// pause whose end isn't published yet), which the new attempt replaces.
+    fn note_step(&mut self, start: &broca_session_store::record::StepStart, seq: u64) -> bool {
+        let Some(mid) = &start.mid else {
+            return false;
+        };
+        self.steps
+            .insert((start.run_id.clone(), start.step_id), mid.clone());
+        self.runs.insert(mid.clone(), (start.run_id.clone(), seq));
+        self.messages
+            .iter()
+            .any(|(other, _)| other.as_deref() == Some(mid.as_str()))
     }
 
-    /// Notes `records` as published: a step's end finishes its step's message, and a pause or
-    /// the end of a run finishes that run's messages, and any message no step names.
-    fn published(&mut self, records: &[Record]) {
-        for record in records {
+    /// Notes `records`, the first appended at `first`, as published: a step's end finishes its
+    /// step's message, and a pause or the end of a run finishes that run's messages whose start
+    /// was appended before it, and any message no step names.
+    fn published(&mut self, first: u64, records: &[Record]) {
+        for (offset, record) in records.iter().enumerate() {
+            let seq = first + offset as u64;
             match record {
                 Record::StepEnd(end) => {
                     if let Some(finished) = self.steps.remove(&(end.run_id.clone(), end.step_id)) {
@@ -164,14 +173,22 @@ impl OrderedState {
                 }
                 Record::Pause(broca_session_store::record::Pause { run_id, .. })
                 | Record::RunEnd(broca_session_store::record::RunEnd { run_id, .. }) => {
+                    let ends = |(run, started): &(String, u64)| run == run_id && *started < seq;
                     let runs = &self.runs;
                     self.messages.retain(|(mid, _)| {
                         mid.as_ref()
                             .and_then(|mid| runs.get(mid))
-                            .is_some_and(|run| run != run_id)
+                            .is_some_and(|start| !ends(start))
                     });
-                    self.runs.retain(|_, run| run != run_id);
-                    self.steps.retain(|(run, _), _| run != run_id);
+                    let ended: std::collections::HashSet<String> = self
+                        .runs
+                        .iter()
+                        .filter(|(_, start)| ends(start))
+                        .map(|(mid, _)| mid.clone())
+                        .collect();
+                    self.runs.retain(|mid, _| !ended.contains(mid));
+                    self.steps
+                        .retain(|(run, _), mid| run != run_id || !ended.contains(mid));
                 }
                 _ => {}
             }
@@ -334,15 +351,20 @@ impl DisplaySender {
         (rx, events)
     }
 
-    /// Notes `records` as published on the control lane: the messages they finish leave the
-    /// ordered lane's live state.
-    pub(crate) fn ordered_published(&self, records: &[Record]) {
-        self.state.lock().unwrap().ordered.published(records);
+    /// Notes `records`, the first at seq `first`, as published on the control lane: the messages
+    /// they finish leave the ordered lane's live state.
+    pub(crate) fn ordered_published(&self, first: u64, records: &[Record]) {
+        self.state.lock().unwrap().ordered.published(first, records);
     }
 
-    /// Notes a step's start as it is appended (see [`OrderedState::note_step`]).
-    pub(crate) fn note_step(&self, start: &broca_session_store::record::StepStart) {
-        self.state.lock().unwrap().ordered.note_step(start);
+    /// Notes a step's start as it is appended at `seq` (see [`OrderedState::note_step`]).
+    /// Returns whether an earlier attempt of the step's message has live state.
+    pub(crate) fn note_step(
+        &self,
+        start: &broca_session_store::record::StepStart,
+        seq: u64,
+    ) -> bool {
+        self.state.lock().unwrap().ordered.note_step(start, seq)
     }
 
     /// Empties the ordered lane's live state, whose history was replaced, and tells every ordered

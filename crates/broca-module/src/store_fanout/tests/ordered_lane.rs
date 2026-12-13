@@ -639,25 +639,117 @@ async fn a_failed_seed_still_finishes_the_messages_it_dropped() {
     );
 }
 
-/// A history that is replaced (a revert) takes the ordered lane's live state with it: a
-/// subscriber attaching afterwards is given none of the replaced history's messages.
+/// A history that is replaced (a revert) takes the ordered lane's live state with it. The state
+/// is emptied before any subscriber is detached, so no stream sends one more event of the
+/// replaced history ahead of its detach. An existing subscriber is detached, and attaching again
+/// is how it recovers: a subscriber attaching afterwards is given none of the replaced history's
+/// messages.
 #[tokio::test(flavor = "current_thread")]
 async fn a_replaced_history_empties_the_ordered_lane() {
     let mut session = session().await;
     let mut fanout = fanout(&mut session);
-    let _first = ordered_subscriber(&session, &mut fanout, 64).await;
+    let mut first = ordered_subscriber(&session, &mut fanout, 64).await;
     publish_ordered(&fanout, announcement(0));
     fanout
         .publisher
         .lock()
         .unwrap()
         .appended(broca_session_store::session::Appended::Replaced);
+    assert_eq!(
+        fanout.publisher.lock().unwrap().epochs_at_detach,
+        [fanout.display.ordered_epoch()],
+        "subscribers were detached before the ordered lane was emptied"
+    );
+    let delivered = kinds(&mut first).await;
+    assert_eq!(
+        delivered.last().map(String::as_str),
+        Some("Detached"),
+        "{delivered:?}"
+    );
     let mut later = ordered_subscriber_seeing_reset(&session, &mut fanout).await;
     let delivered = kinds(&mut later).await;
     assert!(
         !delivered.contains(&"start 0".to_owned()),
         "a replaced message was announced: {delivered:?}"
     );
+}
+
+fn pause(run: &str) -> Record {
+    Record::Pause(broca_session_store::record::Pause {
+        run_id: run.into(),
+        reason: broca_protocol::PauseReason::AccountLimit,
+        ts_ms: Some(1),
+        error: None,
+        account_limit: None,
+        spend_limit: None,
+    })
+}
+
+/// A fanout whose seeding waits for `gate`, over `session`.
+fn held_fanout(
+    session: &mut Session<&'static MemoryBackend>,
+    gate: &Arc<tokio::sync::Notify>,
+) -> StoreFanout<&'static MemoryBackend> {
+    let backend = *session.backend();
+    StoreFanout::held(
+        session,
+        Arc::new(move || backend),
+        Arc::clone(gate),
+        Default::default(),
+    )
+}
+
+/// A run's pause, published late (it waited for a seeding), finishes only the messages whose
+/// step started before it: the same run, resumed meanwhile, keeps its new step's message
+/// announced.
+#[tokio::test(flavor = "current_thread")]
+async fn a_pause_finishes_only_the_messages_started_before_it() {
+    let mut session = session().await;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let mut fanout = held_fanout(&mut session, &gate);
+    session.append(&[step_start(1)], true).await.unwrap();
+    publish_ordered(&fanout, announcement(0));
+    session.append(&[pause("r1")], true).await.unwrap();
+    // The run resumes before the pause is published.
+    session.append(&[step_start(2)], true).await.unwrap();
+    publish_ordered(&fanout, of("m2", announcement(0)));
+    gate.notify_one();
+    seeding_over(&fanout).await;
+    let mut later = ordered_subscriber_seeing_reset(&session, &mut fanout).await;
+    let delivered = kinds(&mut later).await;
+    assert!(
+        delivered.contains(&"start 0 m2".to_owned()),
+        "the resumed step's message lost its announcement: {delivered:?}"
+    );
+    assert!(
+        !delivered.contains(&"start 0".to_owned()),
+        "the paused step's message was announced: {delivered:?}"
+    );
+}
+
+/// A step resumed after a pause that isn't published yet starts its message again under the
+/// same id: the ordered lane withdraws the earlier attempt's announcements, and the message
+/// keeps only the new attempt's, each order once.
+#[tokio::test(flavor = "current_thread")]
+async fn a_resumed_step_replaces_its_earlier_attempt() {
+    let mut session = session().await;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let mut fanout = held_fanout(&mut session, &gate);
+    session.append(&[step_start(1)], true).await.unwrap();
+    publish_ordered(&fanout, announcement(0));
+    publish_ordered(&fanout, announcement(1));
+    session.append(&[pause("r1")], true).await.unwrap();
+    session.append(&[step_start(1)], true).await.unwrap();
+    publish_ordered(&fanout, announcement(0));
+    gate.notify_one();
+    seeding_over(&fanout).await;
+    let mut later = ordered_subscriber_seeing_reset(&session, &mut fanout).await;
+    let delivered = kinds(&mut later).await;
+    let starts: Vec<_> = delivered
+        .iter()
+        .filter(|kind| kind.starts_with("start"))
+        .collect();
+    assert_eq!(starts, ["start 0"], "{delivered:?}");
 }
 
 /// The end of one run, published late (it waited for a seeding), finishes only that run's

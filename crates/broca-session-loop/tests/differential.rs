@@ -3320,6 +3320,7 @@ async fn new_source_with_plane(
         }
     }
     let all: Vec<Record> = held.iter().chain(&records).cloned().collect();
+    assert_refusals_end_with_their_step(&all);
     let batch_ends = writer
         .batch_ends
         .iter()
@@ -13454,6 +13455,12 @@ tokio::task_local! {
 /// 1a40b557b). With `BROCA_PLAIN_SCHEDULE_RECORD` set, the frames are written there instead.
 #[tokio::test(start_paused = true)]
 async fn plain_frames_under_a_full_channel_keep_their_joins() {
+    plain_frames_under_a_full_channel_keep_their_joins_with().await;
+}
+
+/// The schedule and check of [`plain_frames_under_a_full_channel_keep_their_joins`], run in
+/// whatever task-local configuration the caller sets.
+async fn plain_frames_under_a_full_channel_keep_their_joins_with() {
     let (out, mut events) = mpsc::channel(1);
     let fragment = |delta: &str| {
         NormalizedEvent::Display(DisplayEvent::ToolInputDelta {
@@ -13516,4 +13523,49 @@ async fn with_ordered_sink<T>(run: impl std::future::Future<Output = T>) -> T {
     ORDERED_OUT
         .scope(Arc::new(OrderedOut::default()), run)
         .await
+}
+
+/// Pins that a refusal never ends its step on its own, in every run the harness drives: after a
+/// `StepRefused` for step k of a run, no other step of the run starts before k's `StepEnd`, or a
+/// `Pause` or `RunEnd` of the run. Those are the records that finish a step's message on the
+/// ordered display lane, so a refused step's message never outlives its step there.
+fn assert_refusals_end_with_their_step(records: &[Record]) {
+    for (at, record) in records.iter().enumerate() {
+        let Record::StepRefused(refused) = record else {
+            continue;
+        };
+        for later in &records[at + 1..] {
+            match later {
+                Record::StepEnd(end)
+                    if end.run_id == refused.run_id && end.step_id == refused.step_id =>
+                {
+                    break;
+                }
+                Record::Pause(pause) if pause.run_id == refused.run_id => break,
+                Record::RunEnd(end) if end.run_id == refused.run_id => break,
+                Record::StepStart(start)
+                    if start.run_id == refused.run_id && start.step_id != refused.step_id =>
+                {
+                    panic!(
+                        "step {} started after step {}'s refusal, before that step ended",
+                        start.step_id, refused.step_id
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// [`plain_frames_under_a_full_channel_keep_their_joins`] with a provider whose messages are
+/// ordered, as an opted-in subscriber's session streams them: the plain frames are the same
+/// bytes.
+#[tokio::test(start_paused = true)]
+async fn ordered_plain_frames_under_a_full_channel_keep_their_joins() {
+    BLOCK_ORDER
+        .scope(
+            true,
+            plain_frames_under_a_full_channel_keep_their_joins_with(),
+        )
+        .await;
 }
