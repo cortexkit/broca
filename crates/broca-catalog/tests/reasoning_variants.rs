@@ -851,6 +851,20 @@ mod gated {
         assert_eq!(resumed.wire_model_id, "gemini-3.8-flash-high");
     }
 
+    #[test]
+    fn an_anthropic_api_key_resume_keeps_the_frozen_thinking_policy() {
+        let model = "anthropic/claude-opus-4-6";
+        let admitted = resolved(model, AuthMethod::ApiKey, Some("high"));
+        assert!(matches!(
+            admitted.reasoning,
+            broca_provider::policy::ReasoningPolicy::AnthropicInterleaved { .. }
+        ));
+        let resumed = resolve_with(model, AuthMethod::ApiKey, None, None, Some(&admitted))
+            .expect("the recorded API-key episode resolves");
+        assert_eq!(resumed.reasoning, admitted.reasoning);
+        assert_eq!(resumed, admitted);
+    }
+
     /// Resolve an Anthropic OAuth episode, optionally restoring its cross-model thinking rule
     /// and variant.
     fn resume_anthropic_oauth(

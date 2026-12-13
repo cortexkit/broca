@@ -1019,12 +1019,15 @@ fn resolve_provider_inner(
                     resolved.refresher,
                 )
             };
-        // Frozen fallback choices are not re-derived on resume. A credential that cannot
-        // honor them refuses before core can refreeze the episode or send a changed body.
+        // Refuse credentials that cannot honor the recorded fallback choices.
         validate_recorded_fallback_auth(provider_id, auth_method, &frozen)?;
         apply_auth_method_quirks(provider_id, opts.auth_method, &mut frozen);
-        // The provider represents the current code. Core checks the family's compatibility table
-        // before comparing a blob restamped to the recorded version.
+        // API-key quirks clear the default reasoning policy before fresh admission applies
+        // a variant. On resume the variant's result is already frozen; keep that exact policy.
+        if recorded.variant.is_some() {
+            frozen.reasoning = recorded.reasoning.clone();
+        }
+        // Core checks renderer compatibility before comparing recorded-version configs.
         frozen.renderer_version = match family {
             WireFamilyId::AnthropicMessages => frozen.renderer_version,
             WireFamilyId::OpenAiChat => {
