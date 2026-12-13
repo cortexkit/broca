@@ -18,7 +18,7 @@ use sha2::{Digest as _, Sha256};
 use super::{Session, SessionError};
 use crate::backend::SessionBackend;
 use crate::codec::hex;
-use crate::record::{InputMedia, MediaObject, Record, SendMedia};
+use crate::record::{ChangeKind, InputMedia, MediaObject, Record, SendMedia, Stream};
 
 /// What the session keeps about the open log's records, rebuilt whenever the open log is
 /// replaced and kept current on every append.
@@ -842,20 +842,96 @@ impl<B: SessionBackend> Session<B> {
 }
 
 impl<B: SessionBackend> Session<B> {
-    /// Extends an index of an earlier view after the caller has verified that only the open log
-    /// grew. The view already decoded and authenticated the newly appended records. Returns
-    /// `false` without changing the index when the view doesn't hold the full open log.
-    pub fn extend_named_media_index(&self, index: &mut NamedMediaIndex, first: u64) -> bool {
+    /// Advances a cached index from its next seq. The caller must rule out a different session,
+    /// a replacement of its history or a backwards position. Returns `None` unless every seq in
+    /// the suffix is present and no record there cuts the history.
+    pub async fn extend_named_media_index(
+        &self,
+        mut index: NamedMediaIndex,
+        first: u64,
+        same_log: bool,
+    ) -> Result<Option<NamedMediaIndex>, SessionError> {
+        let next = self.next_seq();
+        if first > next {
+            return Ok(None);
+        }
         let Some(records) = self.reads_kept().then(|| self.kept.whole()).flatten() else {
-            return false;
+            return Ok(None);
         };
         let start = records.partition_point(|(seq, _)| *seq < first);
-        for (seq, record) in &records[start..] {
-            if may_name_media(record.kind()) {
+        let open = &records[start..];
+        // Recovery can remove ledger media without advancing the history version.
+        let cuts_history = |record: &Record| {
+            matches!(
+                record,
+                Record::RecoveryCut(_) | Record::TranscriptReverted(_)
+            )
+        };
+        if open.iter().any(|(_, record)| cuts_history(record)) {
+            return Ok(None);
+        }
+        if same_log {
+            // Writer reopen can trim an incomplete batch, but a stored view's position ends
+            // at a complete batch. Check that the open suffix neither skips nor reuses seqs.
+            if !open.iter().map(|(seq, _)| *seq).eq(first..next) {
+                return Ok(None);
+            }
+            for (seq, record) in open {
                 index.note(*seq, record);
             }
+            return Ok(Some(index));
         }
-        true
+
+        let Some(change) = self.head.last_change.as_ref().filter(|change| {
+            change.change == self.log
+                && (first.saturating_sub(1)..next).contains(&change.intent_seq)
+        }) else {
+            return Ok(None);
+        };
+        // A read can see the seal's intent before the new head commits. Include it even when
+        // it was already the last record in the old view.
+        let scan_from = first.min(change.intent_seq);
+        self.storage_read()?;
+        let mut seqs = Vec::new();
+        let mut sealed = false;
+        let mut cut = false;
+        self.visit_sealed(
+            scan_from,
+            next - 1,
+            &[Stream::Ledger, Stream::Transcript],
+            |seq, record| {
+                match &record {
+                    Record::ChangeIntent(intent)
+                        if seq == change.intent_seq && intent.change == change.change =>
+                    {
+                        sealed = matches!(
+                            intent.kind,
+                            ChangeKind::Cut | ChangeKind::LedgerSeal | ChangeKind::Cold
+                        );
+                    }
+                    _ => {}
+                }
+                cut |= cuts_history(&record);
+                if seq >= first {
+                    seqs.push(seq);
+                    index.note(seq, &record);
+                }
+            },
+        )
+        .await?;
+        if !sealed || cut {
+            return Ok(None);
+        }
+        // Ledger, transcript and open records are each in seq order, but can interleave.
+        seqs.extend(open.iter().map(|(seq, _)| *seq));
+        seqs.sort_unstable();
+        if !seqs.into_iter().eq(first..next) {
+            return Ok(None);
+        }
+        for (seq, record) in open {
+            index.note(*seq, record);
+        }
+        Ok(Some(index))
     }
 }
 

@@ -3,9 +3,9 @@ use std::time::Instant;
 use broca_protocol::caller::RunFinishReason;
 use broca_protocol::content::{ContentBlock, MediaKind, MediaRef, Message, Role};
 use broca_records::session_storage::StorageClass;
-use broca_session_store::backend::{LocalBackend, SessionAddr};
-use broca_session_store::record::{Input, Placement, Record, RunEnd, RunStart};
-use broca_session_store::session::{Carry, NewInputMedia, Session};
+use broca_session_store::backend::{LocalBackend, SessionAddr, SessionBackend};
+use broca_session_store::record::{Input, Placement, Record, RunEnd, RunStart, Steer};
+use broca_session_store::session::{Carry, NewInputMedia, Recovery, Session};
 
 use super::*;
 use crate::store_reads::media_timing::{self, Phase};
@@ -392,4 +392,321 @@ async fn media_read_extends_a_session_index_after_appends() {
         .unwrap_err();
     assert!(matches!(refused, crate::serve::ServeError::Upload(error)
         if error == broca_core::media_uploads::UploadError::new("unknown_media", &c)));
+}
+
+#[tokio::test]
+async fn media_read_keeps_the_index_after_a_seal_and_close() {
+    let (store, mut writer, [old_digest, _], _) = fixture(12).await;
+    let read = registry_at(&store.dir, Vec::new(), CIPHER).await;
+    let runtime = read.store_runtime().unwrap();
+    let cache = &runtime.settled_runs().media_indices;
+    let params = request_params(&old_digest, 0, 0);
+    let before = read.media_read(&store.key, params.clone()).await.unwrap();
+    assert_eq!(cache.full_builds(), 1);
+    let bytes_before = cache.memory().estimated_bytes;
+    let addr = broca_core::session_addr(&store.key);
+    let old_position = writer.position();
+    assert!(runtime.views().kept(&addr, old_position, "test").is_some());
+
+    let payload = b"first captured in the sealed suffix";
+    let new_digest = digest(payload);
+    writer
+        .append_input_media(
+            &input(
+                13,
+                vec![media_part(
+                    new_digest.clone(),
+                    payload.len(),
+                    "application/pdf",
+                )],
+            ),
+            vec![NewInputMedia {
+                record: 0,
+                message: 0,
+                block: 0,
+                part: None,
+                bytes: payload.to_vec(),
+            }],
+            false,
+        )
+        .await
+        .unwrap();
+    let steered = b"first captured in the sealed ledger";
+    let steered_digest = digest(steered);
+    writer
+        .append_input_media(
+            &[Record::Steer(Steer {
+                input: vec![Message::new(
+                    Role::User,
+                    vec![media_part(
+                        steered_digest.clone(),
+                        steered.len(),
+                        "application/pdf",
+                    )],
+                )],
+                written_at_ms: None,
+                tags_v1: None,
+                receipt: None,
+                media: Vec::new(),
+                message_marks: None,
+                named_speaker: None,
+                kept_notice: None,
+            })],
+            vec![NewInputMedia {
+                record: 0,
+                message: 0,
+                block: 0,
+                part: None,
+                bytes: steered.to_vec(),
+            }],
+            false,
+        )
+        .await
+        .unwrap();
+    writer.append(&input(14, Vec::new()), true).await.unwrap();
+    writer
+        .seal_at_entry(14, &Carry::default(), 11_000)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(writer.position().log, old_position.log);
+    writer.close().await.unwrap();
+
+    assert_eq!(read.media_read(&store.key, params).await.unwrap(), before);
+    assert!(runtime.views().kept(&addr, old_position, "test").is_none());
+    for (digest, bytes) in [
+        (&new_digest, payload.as_slice()),
+        (&steered_digest, steered.as_slice()),
+    ] {
+        let new = read
+            .media_read(&store.key, request_params(digest, 0, bytes.len()))
+            .await
+            .unwrap();
+        assert_eq!(new["data"], base64(bytes));
+    }
+    assert_eq!(cache.full_builds(), 1, "a seal must not rebuild the index");
+    assert_eq!(cache.memory().entries, 1);
+    eprintln!(
+        "media index estimated bytes: {bytes_before} with two digests, {} with four",
+        cache.memory().estimated_bytes
+    );
+}
+
+#[tokio::test]
+async fn media_read_keeps_the_index_after_the_writer_reopens() {
+    let (store, writer, [old_digest, _], _) = fixture(12).await;
+    let read = registry_at(&store.dir, Vec::new(), CIPHER).await;
+    let runtime = read.store_runtime().unwrap();
+    let cache = &runtime.settled_runs().media_indices;
+    let params = request_params(&old_digest, 0, 0);
+    let before = read.media_read(&store.key, params.clone()).await.unwrap();
+    assert_eq!(cache.full_builds(), 1);
+
+    let previous = writer.position();
+    writer.close().await.unwrap();
+    // The actor opens its writer this way and writes a new generation to the head.
+    let reopened = Session::load(
+        runtime.backend(StorageClass::Ordinary),
+        SessionAddr(broca_core::session_addr(&store.key)),
+        &crate::store_open::triple(&store.key),
+        runtime.deployment(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reopened.position().log, previous.log);
+    assert!(reopened.position().version > previous.version);
+    reopened.close().await.unwrap();
+
+    assert_eq!(read.media_read(&store.key, params).await.unwrap(), before);
+    assert_eq!(
+        cache.full_builds(),
+        1,
+        "reopening a writer is not a rewrite"
+    );
+}
+
+#[tokio::test]
+async fn media_read_rebuilds_after_recovery_without_a_history_version_change() {
+    let (store, writer, [old_digest, _], _) = fixture(12).await;
+    let read = registry_at(&store.dir, Vec::new(), CIPHER).await;
+    let runtime = read.store_runtime().unwrap();
+    let cache = &runtime.settled_runs().media_indices;
+    let params = request_params(&old_digest, 0, 0);
+    let before = read.media_read(&store.key, params.clone()).await.unwrap();
+    assert_eq!(cache.full_builds(), 1);
+
+    let addr = SessionAddr(broca_core::session_addr(&store.key));
+    let log = writer.position().log;
+    let history_version = writer.head().history_version;
+    drop(writer);
+    // The seal kept a copy of the checkpoint. Recovery can replace the damaged log without
+    // losing transcript records, so the history version alone cannot detect this change.
+    let path = StorageClass::Ordinary
+        .store_root(&store.dir)
+        .join("logs")
+        .join(&addr.0)
+        .join(broca_session_store::codec::hex(&log.0));
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[60] ^= 0x40;
+    std::fs::write(path, bytes).unwrap();
+    let recovered = Session::recover(
+        runtime.backend(StorageClass::Ordinary),
+        addr,
+        &crate::store_open::triple(&store.key),
+        runtime.deployment(),
+        11_000,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(recovered, Recovery::Recovered(cut) if cut.history_version.is_none()));
+    assert_eq!(read.media_read(&store.key, params).await.unwrap(), before);
+    let view = runtime.current_view(&store.key).await.unwrap().unwrap();
+    assert_eq!(view.head().history_version, history_version);
+    assert_eq!(cache.full_builds(), 2);
+}
+
+#[tokio::test]
+async fn media_read_rebuilds_after_the_backup_restore_fence() {
+    let (store, writer, [old_digest, _], _) = fixture(12).await;
+    writer.close().await.unwrap();
+    let read = registry_at(&store.dir, Vec::new(), CIPHER).await;
+    let runtime = read.store_runtime().unwrap();
+    let cache = &runtime.settled_runs().media_indices;
+    let params = request_params(&old_digest, 0, 0);
+    let before = read.media_read(&store.key, params.clone()).await.unwrap();
+    assert_eq!(cache.full_builds(), 1);
+
+    let leases = FileLeaseStore::new(store.dir.join("leases"));
+    let fence = read.fence_for_restore(&store.key, &leases).await.unwrap();
+    drop(fence);
+
+    // Neither the exact-position index nor the verified bytes should answer for a snapshot
+    // that a restore may have replaced in place.
+    assert_eq!(cache.memory().entries, 0);
+    assert_eq!(read.media_read(&store.key, params).await.unwrap(), before);
+    assert_eq!(cache.full_builds(), 2);
+}
+
+#[tokio::test]
+async fn media_read_started_before_restore_cannot_publish_an_old_index() {
+    restored_media_after_paused_read(crate::store_reads::media_read_pause::Phase::BeforeLookup)
+        .await;
+}
+
+#[tokio::test]
+async fn media_read_verified_before_restore_cannot_publish_old_bytes() {
+    restored_media_after_paused_read(crate::store_reads::media_read_pause::Phase::BeforeKeep).await;
+}
+
+async fn restored_media_after_paused_read(phase: crate::store_reads::media_read_pause::Phase) {
+    use crate::store_reads::media_read_pause::PAUSE;
+    use tokio::sync::Notify;
+
+    let (store, mut writer, [old_digest, _], _) = fixture(12).await;
+    let runtime = store.registry.store_runtime().unwrap();
+    let cache = &runtime.settled_runs().media_indices;
+    let backend = runtime.backend(StorageClass::Ordinary);
+    let addr = writer.address().clone();
+    let (earlier_head, _) = backend.read_stored_head(&addr).unwrap().unwrap();
+    let earlier_log_bytes = writer.position().len;
+    let earlier_log = writer.position().log;
+    let incarnation = writer.head().incarnation.0;
+    let history_version = writer.head().history_version;
+
+    let payload = b"attachment captured in the history the restore rolls back";
+    let late_digest = digest(payload);
+    writer
+        .append_input_media(
+            &input(
+                13,
+                vec![media_part(
+                    late_digest.clone(),
+                    payload.len(),
+                    "application/pdf",
+                )],
+            ),
+            vec![NewInputMedia {
+                record: 0,
+                message: 0,
+                block: 0,
+                part: None,
+                bytes: payload.to_vec(),
+            }],
+            true,
+        )
+        .await
+        .unwrap();
+    writer.seal(None, 11_000).await.unwrap();
+    writer.close().await.unwrap();
+    let later_position = Session::stored_position(&backend, &addr, runtime.deployment())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let live = &store.registry;
+    let reached = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let late_params = request_params(&late_digest, 0, payload.len());
+    let mut pending = std::pin::pin!(PAUSE.scope(
+        (phase, Arc::clone(&reached), Arc::clone(&resume)),
+        live.media_read(&store.key, late_params.clone()),
+    ));
+    tokio::select! {
+        _ = reached.notified() => {},
+        result = pending.as_mut() => panic!("the media read did not pause: {result:?}"),
+    }
+
+    let leases = FileLeaseStore::new(store.dir.join("leases"));
+    let fence = live.fence_for_restore(&store.key, &leases).await.unwrap();
+    // Restore the earlier head and cut its log to the prefix it is restoring. The later
+    // snapshot still holds the record and can finish reading the verified object.
+    let version = backend
+        .write_head(
+            &addr,
+            &earlier_head,
+            Some(later_position.version),
+            later_position.version + 1,
+        )
+        .await
+        .unwrap();
+    let end = backend.log_end(&addr, &earlier_log).await.unwrap();
+    backend
+        .truncate_log(&addr, &earlier_log, earlier_log_bytes, end, version)
+        .await
+        .unwrap();
+    drop(fence);
+    resume.notify_one();
+    assert_eq!(pending.await.unwrap()["data"], base64(payload));
+
+    let kept = (addr.0, incarnation, history_version, late_digest);
+    assert_eq!(
+        cache.memory().entries,
+        0,
+        "a pre-restore read published its index"
+    );
+    assert!(
+        runtime
+            .settled_runs()
+            .medium(&kept, later_position)
+            .is_none(),
+        "a pre-restore read published verified bytes"
+    );
+
+    let cold = registry_at(&store.dir, Vec::new(), CIPHER).await;
+    let restored = runtime.current_view(&store.key).await.unwrap().unwrap();
+    assert_eq!(restored.head().incarnation.0, incarnation);
+    assert_eq!(restored.head().history_version, history_version);
+    let params = request_params(&old_digest, 0, 0);
+    assert_eq!(
+        live.media_read(&store.key, params.clone()).await.unwrap(),
+        cold.media_read(&store.key, params).await.unwrap()
+    );
+    for read in [live, &cold] {
+        let refused = read
+            .media_read(&store.key, late_params.clone())
+            .await
+            .unwrap_err();
+        assert!(matches!(refused, crate::serve::ServeError::Upload(error)
+            if error == broca_core::media_uploads::UploadError::new("unknown_media", &kept.3)));
+    }
 }

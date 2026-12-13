@@ -169,6 +169,9 @@ async fn store_media_read(
     use crate::store_reads::{StoreReadReply, StoreReadRequest};
     let read = StoreReadRequest::Media {
         sha256: request.sha256.clone(),
+        generation: store
+            .settled_runs()
+            .media_generation(&broca_core::session_addr(session)),
     };
     let media = match store.read(registry, session, read).await? {
         Some(StoreReadReply::Media(media)) => media?,

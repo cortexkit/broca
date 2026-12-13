@@ -32,10 +32,38 @@ use broca_session_store::backend::{LocalBackend, SessionBackend};
 use broca_session_store::session::{Position, Session, SessionView, StoredEntry};
 
 use crate::serve::ServeError;
-use crate::store_status::SettledRuns;
+use crate::store_status::{MediaReadGeneration, SettledRuns};
 
 pub(crate) mod media_index;
 pub mod media_timing;
+
+#[cfg(test)]
+pub(crate) mod media_read_pause {
+    use std::sync::Arc;
+    use tokio::sync::Notify;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Phase {
+        BeforeLookup,
+        BeforeKeep,
+    }
+
+    tokio::task_local! {
+        pub(crate) static PAUSE: (Phase, Arc<Notify>, Arc<Notify>);
+    }
+
+    pub(super) async fn at(phase: Phase) {
+        let resume = PAUSE.try_with(|(at, reached, resume)| {
+            (*at == phase).then(|| {
+                reached.notify_one();
+                Arc::clone(resume)
+            })
+        });
+        if let Ok(Some(resume)) = resume {
+            resume.notified().await;
+        }
+    }
+}
 
 /// A read of a session kept in the session store.
 #[derive(Debug, Clone)]
@@ -83,7 +111,10 @@ pub enum StoreReadRequest {
     HistoryHead { mid: Option<String> },
     /// The medium with digest `sha256` that a record of the session names, with its bytes, as
     /// `session.media_read` serves it.
-    Media { sha256: String },
+    Media {
+        sha256: String,
+        generation: MediaReadGeneration,
+    },
     /// Where part number `tag` sits, for output references (see
     /// `store_output_refs::tag_location`).
     TagLocation(u64),
@@ -519,9 +550,9 @@ async fn execute_with_actor<B: SessionBackend>(
         StoreReadRequest::HistoryHead { mid } => StoreReadReply::HistoryHead(
             crate::store_entries::history_head_of(session, mid.as_deref()).await,
         ),
-        StoreReadRequest::Media { sha256 } => {
-            StoreReadReply::Media(stored_media(session, sha256, ctx.settled, from_store).await)
-        }
+        StoreReadRequest::Media { sha256, generation } => StoreReadReply::Media(
+            stored_media(session, sha256, ctx.settled, from_store, generation).await,
+        ),
         StoreReadRequest::TagLocation(tag) => StoreReadReply::TagLocation(
             crate::store_output_refs::tag_location(session, ctx.parts, *tag)
                 .await
@@ -584,7 +615,10 @@ async fn stored_media<B: SessionBackend>(
     sha256: &str,
     settled: Option<(&SettledRuns, &str)>,
     from_store: bool,
+    generation: &MediaReadGeneration,
 ) -> Result<Option<StoredMedia>, ServeError> {
+    #[cfg(test)]
+    media_read_pause::at(media_read_pause::Phase::BeforeLookup).await;
     let lookup = media_timing::Phase::Lookup.start();
     let position = session.position();
     let key = settled.map(|(_, addr)| {
@@ -595,9 +629,11 @@ async fn stored_media<B: SessionBackend>(
             sha256.to_owned(),
         )
     });
-    let kept = settled
-        .zip(key.as_ref())
-        .and_then(|((settled, _), key)| settled.medium(key, position));
+    let kept = settled.zip(key.as_ref()).and_then(|((settled, _), key)| {
+        generation
+            .current(|| settled.medium(key, position))
+            .flatten()
+    });
     let (medium, bytes) = match kept {
         Some((medium, Some(bytes))) => {
             drop(lookup);
@@ -611,7 +647,10 @@ async fn stored_media<B: SessionBackend>(
                     // starts or waits for a shared scan of the stored records.
                     let found = match settled.filter(|_| from_store) {
                         Some((settled, addr)) => {
-                            settled.media_indices.get(addr, session, sha256).await
+                            settled
+                                .media_indices
+                                .get(addr, session, sha256, generation)
+                                .await
                         }
                         None => session.named_media(sha256).await,
                     };
@@ -639,7 +678,15 @@ async fn stored_media<B: SessionBackend>(
             // Only a medium a record stored is kept: a later record may yet store one named
             // without its bytes, and the read then serves that one.
             if let (Some((settled, _)), Some(key), true) = (settled, key, medium.stored()) {
-                settled.keep_medium(key, position, medium.clone(), bytes.as_ref().ok().cloned());
+                #[cfg(test)]
+                media_read_pause::at(media_read_pause::Phase::BeforeKeep).await;
+                settled.keep_medium(
+                    key,
+                    position,
+                    medium.clone(),
+                    bytes.as_ref().ok().cloned(),
+                    generation,
+                );
             }
             (medium, bytes)
         }

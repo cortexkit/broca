@@ -271,7 +271,7 @@ impl FileCutArtifacts {
                     return Err(unavailable("release request missing"));
                 };
                 let deployment = runtime.deployment();
-                match &release.target {
+                let released = match &release.target {
                     ReleaseTarget::Holder { holder, holder_box } => {
                         moves::release(
                             &backend,
@@ -282,7 +282,6 @@ impl FileCutArtifacts {
                             deployment,
                         )
                         .await
-                        .map_err(failure)?;
                     }
                     ReleaseTarget::Archive { archive } => {
                         moves::release_to_archive(
@@ -293,10 +292,11 @@ impl FileCutArtifacts {
                             deployment,
                         )
                         .await
-                        .map_err(failure)?;
                     }
                     _ => return Err(unavailable("unknown release target")),
-                }
+                };
+                runtime.settled_runs().forget_media(&addr.0);
+                released.map_err(failure)?;
                 self.registry.end_parked_subscribers(&plan.session);
                 match &release.target {
                     ReleaseTarget::Holder { holder, .. } => {
@@ -396,19 +396,19 @@ impl FileCutArtifacts {
                     )
                     .map_err(unavailable)?;
                 }
-                export
-                    .activate(
-                        &self.store_staged(cut, plan),
-                        &StorageClass::ALL
-                            .into_iter()
-                            .find(|class| class.name() == export.header.class)
-                            .unwrap()
-                            .store_root(&self.state_root),
-                        &addr,
-                        runtime.deployment(),
-                        &self.state_root,
-                    )
-                    .map_err(failure)?;
+                let activated = export.activate(
+                    &self.store_staged(cut, plan),
+                    &StorageClass::ALL
+                        .into_iter()
+                        .find(|class| class.name() == export.header.class)
+                        .unwrap()
+                        .store_root(&self.state_root),
+                    &addr,
+                    runtime.deployment(),
+                    &self.state_root,
+                );
+                runtime.settled_runs().forget_media(&addr.0);
+                activated.map_err(failure)?;
                 move_fence::unlink(&sidecar.with_extension("moved")).map_err(unavailable)?;
             }
             _ => {}

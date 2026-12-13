@@ -49,7 +49,7 @@ impl<B: SessionBackend> Session<B> {
         Ok(())
     }
 
-    pub(super) async fn visit_sealed(
+    pub(in crate::session) async fn visit_sealed(
         &self,
         first: u64,
         last: u64,

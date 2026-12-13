@@ -2154,6 +2154,10 @@ async fn in_memory_reads_refuse_only_where_they_did_before() {
         StoreReadRequest::HistoryHead { mid: None },
         StoreReadRequest::Media {
             sha256: "0".repeat(64),
+            generation: m
+                .runtime()
+                .settled_runs()
+                .media_generation(&broca_core::session_addr(&m.key)),
         },
         StoreReadRequest::TagLocation(1),
         StoreReadRequest::WritingView { ordinal: 1 },
@@ -2304,7 +2308,7 @@ const BEFORE_STORED: &[&str] = &[
     "RunToolCalls(ToolCallsRequest { run_id: \"r1\", after: None, limit: None })",
     "RunStatus(RunId(\"r2\"))",
     "RunToolCalls(ToolCallsRequest { run_id: \"r2\", after: None, limit: None })",
-    "Media { sha256: \"0000000000000000000000000000000000000000000000000000000000000000\" }",
+    "Media { sha256: \"0000000000000000000000000000000000000000000000000000000000000000\", generation: MediaReadGeneration }",
 ];
 
 /// What a busy session's operations cost: with its actor open and its log growing, its sends,

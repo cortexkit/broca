@@ -14,7 +14,7 @@
 //! Dropping the fence releases the lease, then the gate, then the mark.
 
 use std::collections::HashSet;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use super::{CutLockMode, LineageKey, LineageRegistry, MoveSessionGuard};
 
@@ -78,7 +78,18 @@ pub struct RestoreFence {
     // the mark.
     lease: Option<Box<dyn broca_core::LeaseHandle>>,
     guard: Option<MoveSessionGuard>,
+    runtime: Option<Arc<crate::store_open::StoreRuntime>>,
     _mark: FenceMark,
+}
+
+impl Drop for RestoreFence {
+    fn drop(&mut self) {
+        // A repair can cut back the same log or republish an older head. Discard the cached
+        // index and verified media bytes before returning the session lease.
+        if let Some(runtime) = &self.runtime {
+            runtime.settled_runs().forget_media(&self._mark.address);
+        }
+    }
 }
 
 struct FenceMark {
@@ -120,6 +131,7 @@ impl LineageRegistry {
         let mut fence = RestoreFence {
             lease: None,
             guard: None,
+            runtime: None,
             _mark: FenceMark {
                 registry: self.clone(),
                 address: address.clone(),
@@ -151,6 +163,7 @@ impl LineageRegistry {
                 Err(error) => return Err(FenceRefusal::Unavailable(error.to_string())),
             },
         }
+        fence.runtime = self.store_runtime();
         Ok(fence)
     }
 }

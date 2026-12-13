@@ -3489,6 +3489,11 @@ impl LineageRegistry {
         self.inner.idle_warm_stops.lock().unwrap().remove(key);
         self.inner.opener.retire_session_transport(key);
         self.inner.cache.remove(key);
+        if let Some(runtime) = self.store_runtime() {
+            runtime
+                .settled_runs()
+                .forget_media(&broca_core::session_addr(key));
+        }
         true
     }
 }

@@ -1,9 +1,10 @@
 use super::*;
+use broca_module::serve::{ServeError, ServeHandler};
 use broca_records::session_storage::StorageClass;
 use broca_session_store::{
     backend::{LocalBackend, SessionAddr},
     keys::{Cipher, DeploymentKey},
-    session::Session,
+    session::{moves, Session},
 };
 
 /// A rig whose new storage opens without its deployment key, as broca's does at boot before the
@@ -140,6 +141,18 @@ async fn busy_and_prepare_answer_for_a_session_on_the_compaction_contract() {
     );
 }
 
+/// A digest miss builds the lookup index even for a session with no attachments to move.
+async fn media_miss(rig: &Rig, session: &BindIdentity) {
+    let digest = "0".repeat(64);
+    let refused = rig
+        .registry
+        .media_read(session, json!({"sha256":digest,"offset":0,"length":0}))
+        .await
+        .unwrap_err();
+    assert!(matches!(refused, ServeError::Upload(error)
+        if error == broca_core::media_uploads::UploadError::new("unknown_media", &digest)));
+}
+
 #[tokio::test]
 async fn store_move_plain_and_encrypted_roundtrip_release_and_move_back() {
     for cipher in [Cipher::XChaCha20Poly1305, Cipher::None] {
@@ -154,6 +167,17 @@ async fn store_move_plain_and_encrypted_roundtrip_release_and_move_back() {
         .await;
         let session = BindIdentity::new("broca-unscoped-v1", "broca", "store-move");
         seed(&source, &session, true).await;
+        media_miss(&source, &session).await;
+        assert_eq!(
+            source
+                .registry
+                .memory_report()
+                .await
+                .media_indices
+                .unwrap()
+                .loads,
+            Some(1)
+        );
         let mut reader = Wire::new(&source, Value::Null, false).await;
         reader.bind_session(&session).await;
         let read_before = reader.management("session.read", json!({})).await.unwrap();
@@ -187,7 +211,72 @@ async fn store_move_plain_and_encrypted_roundtrip_release_and_move_back() {
         from.call("export", params.clone()).await.unwrap();
         door.seal(CUT);
         to.call("import", params.clone()).await.unwrap();
+
+        // A receiver may already hold the exact cut it is activating. Warm its index from a
+        // copy of that snapshot without changing the head position for the real activation.
+        let addr = SessionAddr(broca_core::session_addr(&session));
+        let runtime = receiver.registry.store_runtime().unwrap();
+        let stream = door
+            .streams
+            .lock()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()
+            .clone();
+        let export = moves::Export::decode(
+            moves::last_export(&stream).unwrap(),
+            &addr,
+            runtime.deployment(),
+        )
+        .unwrap();
+        let staged = receiver.root.join("warm-media-fixture");
+        export
+            .stage(&staged, &addr, runtime.deployment())
+            .await
+            .unwrap();
+        export
+            .activate(
+                &staged,
+                &StorageClass::Durable.store_root(&receiver.root),
+                &addr,
+                runtime.deployment(),
+                &receiver.root,
+            )
+            .unwrap();
+        media_miss(&receiver, &session).await;
+        assert_eq!(
+            receiver
+                .registry
+                .memory_report()
+                .await
+                .media_indices
+                .unwrap()
+                .loads,
+            Some(1)
+        );
         to.call("activate", params.clone()).await.unwrap();
+        assert_eq!(
+            receiver
+                .registry
+                .memory_report()
+                .await
+                .media_indices
+                .unwrap()
+                .entries,
+            0
+        );
+        media_miss(&receiver, &session).await;
+        assert_eq!(
+            receiver
+                .registry
+                .memory_report()
+                .await
+                .media_indices
+                .unwrap()
+                .loads,
+            Some(2)
+        );
         // The encrypted round's release names the receiving computer's box id (agent-data
         // 0.3.3 `holderBox`); the plain round's names only its backup author id, as older
         // drivers send.
@@ -198,6 +287,16 @@ async fn store_move_plain_and_encrypted_roundtrip_release_and_move_back() {
             release["holderBox"] = json!(holder_box);
         }
         from.call("release", release).await.unwrap();
+        assert_eq!(
+            source
+                .registry
+                .memory_report()
+                .await
+                .media_indices
+                .unwrap()
+                .entries,
+            0
+        );
         assert!(
             matches!(source.registry.check_move(&session, false), Err(OpenError::SessionMoved { holder }) if holder.as_deref() == holder_box)
         );
@@ -272,6 +371,17 @@ async fn store_move_plain_and_encrypted_roundtrip_release_and_move_back() {
         from.call("import", back.clone()).await.unwrap();
         from.call("activate", back).await.unwrap();
         source.registry.check_move(&session, true).unwrap();
+        media_miss(&source, &session).await;
+        assert_eq!(
+            source
+                .registry
+                .memory_report()
+                .await
+                .media_indices
+                .unwrap()
+                .loads,
+            Some(2)
+        );
         let again = source.params(
             "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
             std::slice::from_ref(&session),

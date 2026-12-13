@@ -7,6 +7,8 @@ use broca_session_store::backend::SessionBackend;
 use broca_session_store::session::{NamedMediaIndex, NamedMedium, Position, Session, SessionError};
 use tokio::sync::OnceCell;
 
+use crate::store_status::MediaReadGeneration;
+
 /// At most 64 sessions and 16 MiB of metadata. In-flight scans coalesce even when their
 /// result is too large to retain; the caps apply to completed entries, not in-flight work.
 #[derive(Default)]
@@ -21,18 +23,39 @@ struct Key {
     position: Position,
     incarnation: [u8; 16],
     history_version: u64,
+    import_log: Option<[u8; 16]>,
 }
 
 impl Key {
-    fn precedes_append(&self, later: &Self) -> bool {
+    fn of<B: SessionBackend>(addr: &str, session: &Session<B>) -> Self {
+        Self {
+            addr: addr.to_owned(),
+            position: session.position(),
+            incarnation: session.head().incarnation.0,
+            history_version: session.head().history_version,
+            // Publishing a staged import replaces the history without changing the incarnation.
+            import_log: session
+                .operations
+                .imported_ids
+                .as_ref()
+                .map(|ids| ids.log.0),
+        }
+    }
+
+    fn precedes(&self, later: &Self) -> bool {
         self.addr == later.addr
             && self.incarnation == later.incarnation
+            && (self.position.version < later.position.version
+                || (self.position.version == later.position.version
+                    && self.position.log == later.position.log
+                    && self.position.len < later.position.len))
+    }
+
+    fn can_extend_to(&self, later: &Self) -> bool {
+        self.precedes(later)
             && self.history_version == later.history_version
-            // Every log replacement and recovery cut (including truncating a torn tail when
-            // reopening the writer) advances the head version before changing its records.
-            && self.position.version == later.position.version
-            && self.position.log == later.position.log
-            && self.position.len < later.position.len
+            && self.import_log == later.import_log
+            && (self.position.log != later.position.log || self.position.len <= later.position.len)
     }
 }
 
@@ -64,24 +87,32 @@ struct State {
 }
 
 impl MediaIndices {
-    pub(super) async fn get<B: SessionBackend>(
+    pub(crate) async fn get<B: SessionBackend>(
         &self,
         addr: &str,
         session: &Session<B>,
         sha256: &str,
+        generation: &MediaReadGeneration,
     ) -> Result<Option<NamedMedium>, SessionError> {
-        let key = Key {
-            addr: addr.to_owned(),
-            position: session.position(),
-            incarnation: session.head().incarnation.0,
-            history_version: session.head().history_version,
+        let key = Key::of(addr, session);
+        let Some(flight) = generation.current(|| self.start_lookup(key)) else {
+            // The caller can finish its snapshot read, but must not seed the restored history.
+            return session.named_media(sha256).await;
         };
-        self.lookup(key, sha256, |base| async move {
+        self.finish_lookup(flight, sha256, |base| async move {
             let next_seq = session.next_seq();
-            if let Some(mut base) = base.filter(|base| base.next_seq <= next_seq) {
-                if session.extend_named_media_index(&mut base.index, base.next_seq) {
-                    base.next_seq = next_seq;
-                    return Ok(base);
+            if let Some((position, base)) = base {
+                // The suffix read only validates reuse. If it fails, give a cold scan the
+                // chance to answer and still return any error from that full scan.
+                if let Ok(Some(index)) = session
+                    .extend_named_media_index(
+                        base.index,
+                        base.next_seq,
+                        position.log == session.position().log,
+                    )
+                    .await
+                {
+                    return Ok(Indexed { next_seq, index });
                 }
             }
             #[cfg(test)]
@@ -99,12 +130,7 @@ impl MediaIndices {
         self.0.lock().unwrap().full_builds
     }
 
-    async fn lookup<E, F: std::future::Future<Output = Result<Indexed, E>>>(
-        &self,
-        key: Key,
-        sha256: &str,
-        scan: impl FnOnce(Option<Indexed>) -> F,
-    ) -> Result<Option<NamedMedium>, E> {
+    fn start_lookup(&self, key: Key) -> Flight<'_> {
         let cell = {
             let mut state = self.0.lock().unwrap();
             state.clock += 1;
@@ -129,23 +155,41 @@ impl MediaIndices {
                 cell
             }
         };
-        let flight = Flight {
+        Flight {
             cache: self,
             key,
             cell,
-        };
+        }
+    }
+
+    async fn finish_lookup<E, F: std::future::Future<Output = Result<Indexed, E>>>(
+        &self,
+        flight: Flight<'_>,
+        sha256: &str,
+        scan: impl FnOnce(Option<(Position, Indexed)>) -> F,
+    ) -> Result<Option<NamedMedium>, E> {
         let index = flight
             .cell
             .get_or_try_init(|| async {
                 let base = {
                     let mut state = self.0.lock().unwrap();
                     state.loads += 1;
-                    state.entries.iter().find_map(|(key, entry)| {
-                        (entry.bytes.is_some() && key.precedes_append(&flight.key))
-                            .then(|| Arc::clone(&entry.cell))
-                    })
+                    if state
+                        .entries
+                        .get(&flight.key)
+                        .is_some_and(|entry| Arc::ptr_eq(&entry.cell, &flight.cell))
+                    {
+                        state.entries.iter().find_map(|(key, entry)| {
+                            (entry.bytes.is_some() && key.can_extend_to(&flight.key))
+                                .then(|| (key.position, Arc::clone(&entry.cell)))
+                        })
+                    } else {
+                        // Eviction detached this flight. A later generation's index cannot
+                        // be the base for a snapshot of the history before the eviction.
+                        None
+                    }
                 };
-                scan(base.as_ref().and_then(|cell| cell.get().cloned())).await
+                scan(base.and_then(|(position, cell)| Some((position, cell.get()?.clone())))).await
             })
             .await?;
         let mut state = self.0.lock().unwrap();
@@ -172,6 +216,17 @@ impl MediaIndices {
         Ok(index.index.get(sha256).cloned())
     }
 
+    #[cfg(test)]
+    async fn lookup<E, F: std::future::Future<Output = Result<Indexed, E>>>(
+        &self,
+        key: Key,
+        sha256: &str,
+        scan: impl FnOnce(Option<(Position, Indexed)>) -> F,
+    ) -> Result<Option<NamedMedium>, E> {
+        self.finish_lookup(self.start_lookup(key), sha256, scan)
+            .await
+    }
+
     pub(crate) fn memory(&self) -> broca_wire::MemoryCache {
         let state = self.0.lock().unwrap();
         broca_wire::MemoryCache {
@@ -183,6 +238,19 @@ impl MediaIndices {
             loads: Some(state.loads),
             hits: Some(state.hits),
             ..Default::default()
+        }
+    }
+
+    pub(crate) fn forget(&self, addr: &str) {
+        let mut state = self.0.lock().unwrap();
+        let keys: Vec<_> = state
+            .entries
+            .keys()
+            .filter(|key| key.addr == addr)
+            .cloned()
+            .collect();
+        for key in keys {
+            state.remove(&key);
         }
     }
 }
@@ -202,8 +270,8 @@ impl State {
                 .then(|| (key.clone(), entry.used))
         });
         if let Some((previous, previous_used)) = previous {
-            if completed.precedes_append(&previous)
-                || (!previous.precedes_append(completed) && previous_used > used)
+            if completed.precedes(&previous)
+                || (!previous.precedes(completed) && previous_used > used)
             {
                 self.remove(completed);
             } else {
@@ -266,6 +334,7 @@ mod tests {
             },
             incarnation: [2; 16],
             history_version: 0,
+            import_log: None,
         }
     }
 
@@ -307,13 +376,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn media_indices_do_not_extend_across_a_replacement_or_backwards() {
+    async fn media_indices_do_not_extend_across_a_lineage_change_or_backwards() {
         let grown = key(12);
         let replaced_positions = [
             Key {
                 position: Position {
                     version: 2,
-                    ..grown.position
+                    ..key(9).position
                 },
                 ..grown.clone()
             },
@@ -329,6 +398,10 @@ mod tests {
                 ..grown.clone()
             },
             Key {
+                import_log: Some([5; 16]),
+                ..grown.clone()
+            },
+            Key {
                 history_version: 1,
                 ..grown
             },
@@ -336,7 +409,7 @@ mod tests {
         ];
         for replaced in replaced_positions {
             let cache = MediaIndices::default();
-            let cold = |base: Option<Indexed>| async move {
+            let cold = |base: Option<(Position, Indexed)>| async move {
                 assert!(base.is_none());
                 Ok::<_, ()>(Indexed::default())
             };
@@ -344,5 +417,47 @@ mod tests {
             cache.lookup(replaced, "digest", cold).await.unwrap();
             assert_eq!(cache.memory().entries, 1);
         }
+    }
+
+    #[tokio::test]
+    async fn media_indices_rebuild_when_the_cached_sequence_does_not_line_up() {
+        use broca_session_store::backend::{MemoryBackend, SessionAddr};
+        use broca_session_store::head::SessionTriple;
+        use broca_session_store::keys::DeploymentKey;
+
+        let settled = crate::store_status::SettledRuns::default();
+        let cache = &settled.media_indices;
+        let backend = MemoryBackend::default();
+        let addr = SessionAddr("the-session".into());
+        let triple = SessionTriple {
+            project_root: "/project".into(),
+            harness: "broca".into(),
+            session: "session".into(),
+        };
+        let deployment = DeploymentKey::new(1, &[5; 32]);
+        let mut writer =
+            Session::create(&backend, addr.clone(), triple.clone(), &deployment, false)
+                .await
+                .unwrap();
+        assert!(writer.next_seq() > 0);
+        let key = Key::of(&addr.0, &writer);
+        cache
+            .lookup(key, "digest", |_| async { Ok::<_, ()>(Indexed::default()) })
+            .await
+            .unwrap();
+
+        writer.seal(None, 1_000).await.unwrap();
+        let view = Session::view(&backend, addr.clone(), &triple, &deployment)
+            .await
+            .unwrap();
+        // The seal can be proved, but the cached seq 0 cannot be found in its range.
+        let generation = settled.media_generation(&addr.0);
+        assert!(cache
+            .get(&addr.0, &view, "digest", &generation)
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(cache.full_builds(), 1);
+        assert_eq!(cache.memory().entries, 1);
     }
 }

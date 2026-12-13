@@ -383,8 +383,30 @@ async fn an_expired_session_in_the_new_storage_is_deleted_with_everything_it_own
             > 1,
         "the session keeps earlier head versions"
     );
+    let settled = rig.runtime.settled_runs();
+    let cache = &settled.media_indices;
+    let address = addr(&key).0;
+    let old = rig.runtime.current_view(&key).await.unwrap().unwrap();
+    assert!(cache
+        .get(
+            &address,
+            &old,
+            "absent digest",
+            &settled.media_generation(&address)
+        )
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(cache.full_builds(), 1);
+    assert_eq!(cache.memory().entries, 1);
+    drop(old);
 
     assert_eq!(rig.registry.sweep_once(DEADLINE_MS).await.unwrap(), 1);
+    assert_eq!(
+        cache.memory().entries,
+        0,
+        "deletion releases the media index"
+    );
     assert!(!stream.exists());
     for path in &owned {
         assert!(!path.exists(), "{} is left", path.display());
@@ -401,6 +423,17 @@ async fn an_expired_session_in_the_new_storage_is_deleted_with_everything_it_own
     assert!(rig.holds(&key));
     let view = rig.runtime.current_view(&key).await.unwrap().unwrap();
     assert!(view.operations.owner.first_start.is_none(), "a new session");
+    assert!(cache
+        .get(
+            &address,
+            &view,
+            "absent digest",
+            &settled.media_generation(&address)
+        )
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(cache.full_builds(), 2);
 }
 
 #[cfg(feature = "test-clock")]

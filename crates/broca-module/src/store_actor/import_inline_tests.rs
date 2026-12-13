@@ -173,6 +173,41 @@ impl SessionBackend for ReadFault {
     }
 }
 
+#[tokio::test]
+async fn media_lookup_rebuilds_when_its_sealed_suffix_scan_fails_once() {
+    let backend = ReadFault::default();
+    let addr = SessionAddr(ADDR.into());
+    let key = deployment();
+    let mut writer = Session::create(&backend, addr.clone(), triple(), &key, false)
+        .await
+        .unwrap();
+    let settled = crate::store_status::SettledRuns::default();
+    let cache = &settled.media_indices;
+    let generation = settled.media_generation(&addr.0);
+    let before = Session::view(&backend, addr.clone(), &triple(), &key)
+        .await
+        .unwrap();
+    assert!(cache
+        .get(&addr.0, &before, "unknown digest", &generation)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(cache.full_builds(), 1);
+
+    writer.seal(None, 1_000).await.unwrap();
+    let after = Session::view(&backend, addr.clone(), &triple(), &key)
+        .await
+        .unwrap();
+    backend.fail_next.store(true, Ordering::SeqCst);
+    assert!(cache
+        .get(&addr.0, &after, "unknown digest", &generation)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(backend.failures.load(Ordering::SeqCst), 1);
+    assert_eq!(cache.full_builds(), 2);
+}
+
 fn serve(
     session: Session<&'static ReadFault>,
     backend: &'static ReadFault,

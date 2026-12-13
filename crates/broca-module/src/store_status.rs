@@ -32,6 +32,9 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
+mod media_generation;
+pub use media_generation::MediaReadGeneration;
+
 use broca_core::{ReconciledRunState, RunIndexState};
 use broca_protocol::{RunFinishReason, RunId, ToolCallId};
 use broca_session_loop::parts::Parts;
@@ -176,6 +179,7 @@ pub struct SettledRuns {
     inner: Mutex<SettledInner>,
     admissions: Mutex<KeptAdmissions>,
     media: Mutex<KeptMedia>,
+    media_generations: media_generation::MediaGenerations,
     pub(crate) media_indices: crate::store_reads::media_index::MediaIndices,
     capacity: usize,
     max_bytes: usize,
@@ -323,6 +327,7 @@ impl SettledRuns {
             inner: Mutex::new(SettledInner::default()),
             admissions: Mutex::new(KeptAdmissions::default()),
             media: Mutex::new(KeptMedia::default()),
+            media_generations: Default::default(),
             media_indices: Default::default(),
             capacity: capacity.max(1),
             max_bytes,
@@ -391,32 +396,58 @@ impl SettledRuns {
         Some(medium)
     }
 
+    pub(crate) fn media_generation(&self, addr: &str) -> MediaReadGeneration {
+        self.media_generations.begin(addr)
+    }
+
     /// Keeps `medium`, which a record stored, under `key`, with its checked `bytes` when they
-    /// fit.
+    /// fit, unless the read's generation has been evicted.
     pub(crate) fn keep_medium(
         &self,
         key: SettledKey,
         position: broca_session_store::session::Position,
         medium: broca_session_store::session::NamedMedium,
         bytes: Option<Arc<Vec<u8>>>,
+        generation: &MediaReadGeneration,
     ) {
-        let Ok(mut kept) = self.media.lock() else {
-            return;
-        };
-        let bytes = bytes.filter(|bytes| bytes.len() <= MEDIA_MAX_BYTES);
-        kept.bytes += bytes.as_ref().map_or(0, |bytes| bytes.len());
-        match kept.media.insert(key.clone(), (position, (medium, bytes))) {
-            Some((_, (_, replaced))) => kept.bytes -= replaced.map_or(0, |bytes| bytes.len()),
-            None => kept.order.push_back(key),
-        }
-        while kept.order.len() > MEDIA_KEPT || kept.bytes > MEDIA_MAX_BYTES {
-            let Some(oldest) = kept.order.pop_front() else {
-                break;
+        let _ = generation.current(|| {
+            let Ok(mut kept) = self.media.lock() else {
+                return;
             };
-            if let Some((_, (_, dropped))) = kept.media.remove(&oldest) {
-                kept.bytes -= dropped.map_or(0, |bytes| bytes.len());
+            let bytes = bytes.filter(|bytes| bytes.len() <= MEDIA_MAX_BYTES);
+            kept.bytes += bytes.as_ref().map_or(0, |bytes| bytes.len());
+            match kept.media.insert(key.clone(), (position, (medium, bytes))) {
+                Some((_, (_, replaced))) => kept.bytes -= replaced.map_or(0, |bytes| bytes.len()),
+                None => kept.order.push_back(key),
             }
-        }
+            while kept.order.len() > MEDIA_KEPT || kept.bytes > MEDIA_MAX_BYTES {
+                let Some(oldest) = kept.order.pop_front() else {
+                    break;
+                };
+                if let Some((_, (_, dropped))) = kept.media.remove(&oldest) {
+                    kept.bytes -= dropped.map_or(0, |bytes| bytes.len());
+                }
+            }
+        });
+    }
+
+    /// Clears the cached index and verified media bytes for a session whose records may have
+    /// been replaced.
+    pub(crate) fn forget_media(&self, addr: &str) {
+        self.media_generations.forget(addr, || {
+            self.media_indices.forget(addr);
+            let mut kept = self.media.lock().unwrap();
+            let mut removed = 0;
+            kept.media.retain(|(session, ..), (_, (_, bytes))| {
+                if session != addr {
+                    return true;
+                }
+                removed += bytes.as_ref().map_or(0, |bytes| bytes.len());
+                false
+            });
+            kept.order.retain(|(session, ..)| session != addr);
+            kept.bytes -= removed;
+        });
     }
 
     fn get(&self, key: &SettledKey) -> Option<RunFacts> {
