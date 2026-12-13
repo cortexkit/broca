@@ -1,11 +1,19 @@
 //! Drive both drain modes over the real module connection against a scripted model and tools.
 
-use broca_protocol::{content::ContentBlock, PauseReason};
+use std::sync::{Arc, Mutex};
+
+use broca_core::{BatchCtx, DispatchResult, ToolManifest, ToolPlane, ToolPlaneError};
+use broca_protocol::{
+    content::{ContentBlock, ToolCall, ToolOutput, ToolResult},
+    PauseReason, SessionScope, ToolCallId,
+};
 use broca_session_store::record::{CallOutcome, Record};
 use serde_json::{json, Value};
-use subc_protocol::{Frame, FrameType};
+use subc_protocol::scope::{ScopeKind, ScopeStamp};
+use subc_protocol::{Frame, FrameType, Principal};
 
 use crate::delivery_rig::{result, Rig, Step};
+use crate::plan_admission::{vector, CountingAdmitter};
 
 fn now_ms() -> u64 {
     broca_core::clock::epoch_millis().unwrap()
@@ -143,6 +151,234 @@ async fn accepting_drain_finishes_step_and_recovers_queued_send_and_unsent_tools
     );
     assert!(calls.iter().any(|id| id == "first"));
     assert!(calls.iter().any(|id| id == "second"));
+    rig.finish().await;
+}
+
+async fn bind_drain_scope(rig: &mut Rig, channel: u16, epoch: u64) {
+    let owner = Principal::Reserved {
+        module_id: "prefrontal-core".into(),
+    };
+    let scope = ScopeStamp::new(owner.clone(), "drain-head", epoch, ScopeKind::Head)
+        .with_owner_authorized(true);
+    rig.bind_with_scope(channel, Some(owner), Some(scope)).await;
+}
+
+async fn queue_send(rig: &mut Rig, channel: u16, send_id: &str, prompt: &str) -> Frame {
+    rig.request(
+        channel,
+        json!({"method":"session.send", "params":{
+            "send_id":send_id, "prompt":prompt, "delivery":"queue",
+            "model":{"provider":"fake","model":"fake"}
+        }}),
+    )
+    .await
+}
+
+async fn begin_drain_with_work_in_flight(rig: &mut Rig) {
+    // Keep an unrelated run in its model step so readiness cannot close the accepting window.
+    rig.bind_session(10, "drain-keeper").await;
+    rig.script.hold_model(true);
+    let active = queue_send(rig, 10, "keeper", "in flight at restart").await;
+    assert_eq!(result(&active)["state"], "active");
+    broca_test_support::wait_for(
+        "keeper enters its model step",
+        rig.script.entered.notified(),
+        || format!("{:?}", rig.script.provider_output.lock().unwrap()),
+    )
+    .await;
+    rig.drain_push(true, now_ms() + 60_000).await;
+}
+
+fn assert_send_refused(frame: &Frame, code: &str) {
+    let body: Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(frame.header.ty, FrameType::Error, "{body}");
+    assert_eq!(body["code"], code, "{body}");
+}
+
+async fn check_first_send_retry(rig: &mut Rig, channel: u16, stamped: bool) {
+    begin_drain_with_work_in_flight(rig).await;
+    let first = queue_send(rig, channel, "deferred", "run after restart").await;
+    let pending = result(&first);
+    assert_eq!(pending["state"], "pending", "{pending}");
+    let submission = pending["submission_id"].as_str().unwrap();
+    let records = rig.records().await;
+    assert!(records.iter().any(
+        |record| matches!(record, Record::QueuedSend(send) if send.submission_id == submission)
+    ));
+    assert!(!records.iter().any(|r| matches!(r, Record::RunStart(_))));
+
+    if stamped {
+        let other = queue_send(rig, channel, "other", "a different send").await;
+        assert_send_refused(&other, "scope_freeze_busy");
+    }
+    let retry = queue_send(rig, channel, "deferred", "run after restart").await;
+    assert_eq!(result(&retry), pending);
+    let changed = queue_send(rig, channel, "deferred", "changed prompt").await;
+    assert_send_refused(&changed, "send_id_reuse");
+    assert_eq!(rig.records().await, records, "retries must not write again");
+
+    if stamped && std::env::var_os("BROCA_CAPTURE_SAMPLES").is_some() {
+        for (name, reply) in [("first-send.json", first), ("retry.json", retry)] {
+            println!(
+                "BROCA_SAMPLE {name} {}",
+                std::str::from_utf8(&reply.body).unwrap()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn accepting_drain_retries_an_unstamped_first_send() {
+    let mut rig = Rig::start("drain-retry-unstamped").await;
+    check_first_send_retry(&mut rig, 7, false).await;
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn accepting_drain_retries_a_scoped_first_send() {
+    let mut rig = Rig::start_with_scopes("drain-retry-scoped").await;
+    bind_drain_scope(&mut rig, 8, 1).await;
+    check_first_send_retry(&mut rig, 8, true).await;
+    rig.finish().await;
+}
+
+async fn wait_for_first_epoch_to_finish(rig: &Rig) {
+    rig.wait_for_finished(1).await;
+    broca_test_support::wait_until("the first epoch's run is idle", || async {
+        let in_flight = rig.registry().slot_counts().runs_in_flight;
+        if in_flight == 0 {
+            Ok(())
+        } else {
+            Err(format!("{in_flight} runs still in flight"))
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn accepting_drain_retries_a_scope_reopen() {
+    let mut rig = Rig::start_with_scopes("drain-retry-reopen").await;
+    bind_drain_scope(&mut rig, 8, 1).await;
+    bind_drain_scope(&mut rig, 9, 2).await;
+    rig.script.push(&[Step::Text("first answer")]);
+    let first = queue_send(&mut rig, 8, "first", "freeze the first epoch").await;
+    assert_eq!(result(&first)["state"], "active");
+    wait_for_first_epoch_to_finish(&rig).await;
+
+    begin_drain_with_work_in_flight(&mut rig).await;
+    let reopening = queue_send(&mut rig, 9, "reopen", "reopen after restart").await;
+    let pending = result(&reopening);
+    assert_eq!(pending["state"], "pending", "{pending}");
+    let other = queue_send(&mut rig, 9, "other-reopen", "a different send").await;
+    assert_send_refused(&other, "scope_freeze_busy");
+    let unstamped = queue_send(&mut rig, 7, "reopen", "reopen after restart").await;
+    assert_send_refused(&unstamped, "scope_owner_mismatch");
+    let retry = queue_send(&mut rig, 9, "reopen", "reopen after restart").await;
+    assert_eq!(result(&retry), pending);
+    let changed = queue_send(&mut rig, 9, "reopen", "changed prompt").await;
+    assert_send_refused(&changed, "send_id_reuse");
+    rig.finish().await;
+}
+
+#[derive(Default)]
+struct ScopedToolRoutes(Mutex<Vec<Option<SessionScope>>>);
+
+#[async_trait::async_trait]
+impl ToolPlane for ScopedToolRoutes {
+    async fn batch_started(
+        &self,
+        ctx: &BatchCtx,
+        _: &[ToolCall],
+        _: &ToolManifest,
+    ) -> Result<(), ToolPlaneError> {
+        // The real tool plane uses this scope when opening provider routes for the batch.
+        self.0.lock().unwrap().push(ctx.scope.clone());
+        Ok(())
+    }
+
+    async fn dispatch(&self, _: &BatchCtx, call: &ToolCall) -> DispatchResult {
+        DispatchResult::Completed(ToolResult {
+            tool_call_id: call.tool_call_id.clone(),
+            output: ToolOutput::Text { text: "ok".into() },
+            is_error: false,
+        })
+    }
+
+    async fn batch_finished(&self, _: &BatchCtx) -> Result<(), ToolPlaneError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn accepting_drain_recovers_a_scope_reopen_under_its_new_epoch() {
+    let mut rig = Rig::start_with_scopes("drain-recover-reopen").await;
+    bind_drain_scope(&mut rig, 8, 1).await;
+    bind_drain_scope(&mut rig, 9, 2).await;
+    rig.registry()
+        .set_plan_admitter(Arc::new(CountingAdmitter::default()));
+    let first = rig
+        .request(
+            8,
+            json!({"method":"session.send", "params":{
+                "send_id":"first", "prompt":"freeze the first epoch",
+                "model":{"provider":"fake","model":"fake"},
+                "plan":vector("plans/broca-head-no-compaction.json")
+            }}),
+        )
+        .await;
+    assert_eq!(result(&first)["state"], "active");
+    wait_for_first_epoch_to_finish(&rig).await;
+
+    begin_drain_with_work_in_flight(&mut rig).await;
+    let reopening = queue_send(&mut rig, 9, "reopen", "reopen after restart").await;
+    let pending = result(&reopening);
+    assert_eq!(pending["state"], "pending", "{pending}");
+    let run_id = pending["submission_id"]
+        .as_str()
+        .and_then(|id| id.strip_prefix("sub-"))
+        .unwrap()
+        .to_owned();
+    rig.script.hold_model(false);
+    let ready = rig.drain_ready().await;
+    rig.drain_frame(FrameType::Response, ready.header.corr, ready.body)
+        .await;
+    rig.drain_frame(FrameType::Goodbye, 0, Vec::new()).await;
+    assert!(rig.registry().stop_and_seal().await);
+
+    let rig = rig.restart().await;
+    let tool_routes = Arc::new(ScopedToolRoutes::default());
+    *rig.script.tool_plane.lock().unwrap() = Some(tool_routes.clone());
+    rig.script.push(&[
+        Step::Usage {
+            content: vec![ContentBlock::ToolCall(ToolCall {
+                tool_call_id: ToolCallId("reopened-tool".into()),
+                tool_name: "read".into(),
+                input: json!({}).into(),
+                thought_signature: None,
+                provider_state: None,
+            })],
+            usage: Default::default(),
+        },
+        Step::Text("run finished under the reopened scope"),
+    ]);
+    rig.registry().enable_restart_resumes();
+    let sweep = rig.registry().recover_store_crash_orphans().await.unwrap();
+    assert!(sweep.failed.is_empty(), "{sweep:?}");
+    let records = rig.wait_for_finished(2).await;
+    let epoch = records.iter().find_map(|record| match record {
+        Record::RunStart(start) if start.run_id == run_id => {
+            serde_json::to_value(&start.scope).unwrap()["scope_epoch"].as_u64()
+        }
+        _ => None,
+    });
+    let route_epochs: Vec<_> = tool_routes
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|scope| scope.as_ref().map(|scope| scope.scope_epoch))
+        .collect();
+    assert_eq!((epoch, route_epochs), (Some(2), vec![Some(2)]));
     rig.finish().await;
 }
 

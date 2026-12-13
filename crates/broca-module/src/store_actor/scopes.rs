@@ -37,9 +37,8 @@ pub(super) fn agent_run_tools(
 
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// Why a send that reopens the session's scope at a later epoch can't be admitted now, or
-    /// `None` when it starts its own run at once: no run is running or paused, and nothing queued
-    /// would start one first. Only that run's start can record the new epoch, so every other
-    /// path is refused with nothing written (`reopen_cannot_start_now`):
+    /// `None` when neither an unfinished run nor another queued send would hold it up. Only
+    /// the reopening send's run start can record the new epoch:
     ///
     /// - A steer would join a run (running, or paused) whose tool routes belong to the epoch that
     ///   ended, and a retry of that run's own send would drive it under that epoch. Both are
@@ -48,14 +47,14 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     ///   take the old epoch. It is refused `scope_freeze_busy`, which the caller retries once the
     ///   session is idle. So is an interrupt, though one otherwise always goes through.
     ///
-    /// `queue_starts_runs` says whether the queue holds a send that starts a run on its own.
+    /// `other_queued_run_starts` excludes the reopening send's own submission on a retry.
     pub(super) fn reopen_cannot_start_now(
         &self,
         run_id: &RunId,
         delivery: Delivery,
         frozen: &SessionScope,
         request: &SubmissionRequest,
-        queue_starts_runs: bool,
+        other_queued_run_starts: bool,
     ) -> Option<SendOutcome> {
         let refused = || {
             SendOutcome::ScopeRefused(broca_core::scope_admission::reopen_refused(
@@ -83,7 +82,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             }
             return Some(busy_with(&unfinished));
         }
-        queue_starts_runs.then_some(SendOutcome::ScopeFreezeBusy {
+        other_queued_run_starts.then_some(SendOutcome::ScopeFreezeBusy {
             reason: ScopeFreezeBusyReason::QueueNonempty,
             run_id: None,
         })

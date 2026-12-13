@@ -15,7 +15,9 @@
 //! finds it expired.
 
 use broca_core::tool_plane::SteerYield;
-use broca_protocol::{BindPrincipal, DeliveryMode, DeliveryOrder, SubmissionId, SubmissionRequest};
+use broca_protocol::{
+    BindPrincipal, DeliveryMode, DeliveryOrder, RunId, SubmissionId, SubmissionRequest,
+};
 use broca_records::record::SendEndReason;
 use broca_session_loop::queue;
 use broca_session_loop::writer::Writer;
@@ -40,6 +42,14 @@ pub(super) struct QueuedOrder {
     /// it was queued under.
     pub principal: Option<BindPrincipal>,
     pub message_marks: Option<serde_json::Value>,
+}
+
+/// Which queued sends can start a run. A send's own submission counts for queue routing,
+/// but cannot make its retry busy during scope admission.
+pub(super) enum QueueRunStarts {
+    None,
+    OnlyThisSend,
+    AnotherSend,
 }
 
 /// The wall clock an ordered send's expiry is compared against.
@@ -591,17 +601,27 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         Ok(orders)
     }
 
-    /// Whether the queue holds a send that starts a run once the session is idle: every plain
-    /// send does, and an ordered one only when its list names `idle_start`.
-    pub(super) async fn queue_starts_runs(&self) -> Result<bool, String> {
+    /// Which sends in the queue can start a run once the session is idle: every plain send can,
+    /// and an ordered one can only when its list names `idle_start`.
+    pub(super) async fn queued_run_starts(
+        &self,
+        run_id: Option<&RunId>,
+    ) -> Result<QueueRunStarts, String> {
+        let mut starts = QueueRunStarts::None;
         // By position, without copying the queue: nothing here writes, so it doesn't change.
         for index in 0..self.session.operations().queue.len() {
             let pending = &self.session.operations().queue[index];
             if !pending.ordered || self.order_starts_runs(&pending.submission_id).await? {
-                return Ok(true);
+                if run_id.is_some_and(|run| {
+                    pending.submission_id.strip_prefix("sub-") == Some(run.0.as_str())
+                }) {
+                    starts = QueueRunStarts::OnlyThisSend;
+                } else {
+                    return Ok(QueueRunStarts::AnotherSend);
+                }
             }
         }
-        Ok(false)
+        Ok(starts)
     }
 
     /// Whether the queued ordered send `submission_id` names `idle_start`, read from its records

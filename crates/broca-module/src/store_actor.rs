@@ -1203,7 +1203,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     async fn closes_now(&mut self) -> bool {
         std::mem::take(&mut self.close_when_idle)
             && self.idle_holds().is_empty()
-            && matches!(self.queue_starts_runs().await, Ok(false))
+            && matches!(
+                self.queued_run_starts(None).await,
+                Ok(ordered::QueueRunStarts::None)
+            )
     }
 
     /// Serves the active run, and nothing else, until no run is active.
@@ -1536,25 +1539,29 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         return false;
                     }
                 };
-                // Whether the queue holds work that starts a run on its own, which a send that
-                // would freeze the session's scope, or start a run now, has to wait behind.
-                let queue_starts_runs =
-                    match send_phase!(phases, QueueState, self.queue_starts_runs().await) {
-                        Ok(starts) => starts,
-                        Err(error) => {
-                            warn_refusal(
-                                &self.key,
-                                Some(&run_id.0),
-                                "check queued sends before admission",
-                                error,
-                            );
-                            let _ = reply.send(SendOutcome::Transient(
-                                "broca could not check this session's queued messages. Try again."
-                                    .into(),
-                            ));
-                            return false;
-                        }
-                    };
+                // A send that would freeze the session's scope must wait behind other queued
+                // work that starts a run. Its own entry still routes it through the queue's
+                // retry comparison, even when nothing else in the queue can start a run.
+                let queued_run_starts = match send_phase!(
+                    phases,
+                    QueueState,
+                    self.queued_run_starts(Some(&run_id)).await
+                ) {
+                    Ok(starts) => starts,
+                    Err(error) => {
+                        warn_refusal(
+                            &self.key,
+                            Some(&run_id.0),
+                            "check queued sends before admission",
+                            error,
+                        );
+                        let _ = reply.send(SendOutcome::Transient(
+                            "broca could not check this session's queued messages. Try again."
+                                .into(),
+                        ));
+                        return false;
+                    }
+                };
                 // The owner and scope check comes first: a send the session's history refuses
                 // is refused before any retry is answered.
                 let planned_tools = plan
@@ -1569,7 +1576,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         &request,
                         delivery,
                         planned_tools,
-                        queue_starts_runs,
+                        matches!(queued_run_starts, ordered::QueueRunStarts::AnotherSend),
                     )
                     .await
                 ) {
@@ -2090,7 +2097,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         .queue(start, delivery, &mut reply, mailbox, phases)
                         .await;
                     let _ = reply.send(outcome);
-                } else if queue_starts_runs {
+                } else if !matches!(queued_run_starts, ordered::QueueRunStarts::None) {
                     // When sends that start runs wait in an idle session's queue, a send arriving
                     // meanwhile is queued behind them and answered `pending`. The queue drains
                     // at a run's end and when the session opens; work still waiting here drains
@@ -3142,8 +3149,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
 
     /// The scope a send's run would record is refused by the shared rule when the session's
     /// history refuses the send's principal or scope, and refused as busy when the send would
-    /// freeze a scope while a run or queued work that starts a run (`queue_starts_runs`) holds
-    /// the session, since only a run's start can carry it. A send from broca itself
+    /// freeze a scope while a run or another send queued to start a run holds the session,
+    /// since only a run's start can carry it. A send from broca itself
     /// (`SendScope::Internal`) carries the scope the session already froze. While the session
     /// has no run start, a caller's send also meets the scope reservation: only the scope that
     /// reserved the session's address may start it; an unreadable reservation refuses the send
@@ -3159,7 +3166,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         request: &SubmissionRequest,
         delivery: broca_protocol::Delivery,
         planned_tools: bool,
-        queue_starts_runs: bool,
+        other_queued_run_starts: bool,
     ) -> Result<Option<broca_protocol::SessionScope>, SendOutcome> {
         if let Some(refused) = scopes::agent_run_tools(
             &request.scope,
@@ -3190,7 +3197,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     delivery,
                     frozen,
                     request,
-                    queue_starts_runs,
+                    other_queued_run_starts,
                 ) {
                     Some(refused) => Err(refused),
                     None => Ok(Some(reopened)),
@@ -3203,7 +3210,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         run_id: Some(active.run_id.clone()),
                     });
                 }
-                if self.run.is_none() && self.paused().is_none() && queue_starts_runs {
+                if self.run.is_none() && self.paused().is_none() && other_queued_run_starts {
                     return Err(SendOutcome::ScopeFreezeBusy {
                         reason: crate::actor::ScopeFreezeBusyReason::QueueNonempty,
                         run_id: None,
@@ -3917,7 +3924,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             request,
             // A drained send is broca's own, so it carries the scope the session already
             // froze (`SendScope::Internal`), or the one its admission froze or reopened, which
-            // an ordered send's record keeps (`ordered::admit_ordered`).
+            // its queued receipt keeps for ordered sends and sends deferred during a drain.
             scope: match queue::receipt_field(&send, "scope") {
                 Some(scope) => Some(
                     serde_json::from_value(scope)

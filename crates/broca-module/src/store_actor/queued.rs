@@ -300,13 +300,33 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         } = start;
         let submission_id = broca_protocol::SubmissionId(format!("sub-{}", run_id.0));
         request.staged_uploads = None;
-        // Unlike a send queued behind a run, a send accepted during the drain can be the
-        // session's first. Keep its admission inputs and register it for boot recovery before
-        // acknowledging the queue write, even if no run has ever registered this session.
-        let first_deferred =
-            self.is_accepting_drain() && self.session.operations().owner.needs_admission();
-        let (scope, manifest) = if first_deferred {
-            let manifest = match manifest
+        // A send accepted during the drain can be the session's first or reopen its scope.
+        // Save the new scope so the replacement opens tool routes under the admitted epoch.
+        let accepting_drain = self.is_accepting_drain();
+        let first_deferred = accepting_drain && self.session.operations().owner.needs_admission();
+        let scope = match scope {
+            scope if first_deferred => scope,
+            Some(scope) if accepting_drain => match self.ownership() {
+                Ok(ownership) => ownership
+                    .scope
+                    .is_some_and(|frozen| frozen != scope)
+                    .then_some(scope),
+                Err(error) => {
+                    warn_refusal(
+                        &self.key,
+                        Some(&run_id.0),
+                        "read ownership for a deferred send",
+                        error,
+                    );
+                    return SendOutcome::Transient(
+                        "broca could not check who owns this session. Try again.".into(),
+                    );
+                }
+            },
+            _ => None,
+        };
+        let manifest = if first_deferred {
+            match manifest
                 .as_deref()
                 .map(|manifest| queue::receipt_manifest(manifest, &mut self.parts))
                 .transpose()
@@ -321,12 +341,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     );
                     return SendOutcome::Error(SAVE_SEND_FAILED.into());
                 }
-            };
-            (scope, manifest)
+            }
         } else {
-            (None, None)
+            None
         };
-        if self.is_accepting_drain() {
+        // Register for boot recovery before acknowledging the queue write, even if no run has
+        // registered this session yet.
+        if accepting_drain {
             if let Err(error) = self.track_recovery() {
                 warn_refusal(
                     &self.key,
