@@ -38,12 +38,20 @@ pub struct TagLocation {
     pub indexed_through: u64,
 }
 
+/// A claim-check body with the stored facts needed to authorize its read.
+pub struct StoredRunEvent {
+    pub owner: BindIdentity,
+    /// The published subject without `ck.{account}.`, or `None` if the stored subject
+    /// does not have that prefix.
+    pub account_relative_subject: Option<String>,
+    pub body: Vec<u8>,
+}
+
 /// The bodies of the run events broca published on the bus (`run.event.get`), which its
-/// outbox keeps under each event's key. A body is session-owned data, even though the bus
-/// message carries only routing metadata.
+/// outbox keeps under each event's key.
 pub trait RunEventBodies: Send + Sync {
-    /// The session that owns the event `event_key`, and its body; `None` when none is kept.
-    fn read_run_event(&self, event_key: &str) -> Result<Option<(BindIdentity, Vec<u8>)>, String>;
+    /// The stored event for `event_key`, or `None` when it is not kept.
+    fn read_run_event(&self, event_key: &str) -> Result<Option<StoredRunEvent>, String>;
 }
 
 /// Identity candidates are useful even when discovery is incomplete. Only a complete

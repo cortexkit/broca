@@ -434,6 +434,7 @@ dependencies = [
  "broca-test-support",
  "broca-wire",
  "ck-session-import",
+ "cortexkit-bus-naming",
  "cortexkit-bus-trait",
  "cortexkit-compaction-view",
  "cortexkit-role-llm-runner 0.10.27",
@@ -1079,9 +1080,9 @@ dependencies = [
 
 [[package]]
 name = "cortexkit-bus-naming"
-version = "0.5.18"
+version = "0.5.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aee7cd4d2519a11901c478a309a0abc1a238bc6020f51e7c4fc282b8fbbbd372"
+checksum = "6aa6cc8f66c170fffa3e7735b0aeef0a20741b06881a21c03ef392cc9257f145"
 
 [[package]]
 name = "cortexkit-bus-nats"

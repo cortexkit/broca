@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use broca_protocol::{BindIdentity, RunId};
+use cortexkit_bus_naming::may_fetch_event_body;
 use tokio::sync::{broadcast, mpsc};
 
 fn spawn_blocking<F, T>(kind: JobKind, work: F) -> tokio::task::JoinHandle<T>
@@ -1062,6 +1063,7 @@ impl LineageRegistry {
         &self,
         session: &LineageKey,
         event_key: &str,
+        caller_module: Option<&str>,
     ) -> Result<broca_wire::RunEventGetResponse, crate::serve::ServeError> {
         let store = self.inner.run_index.clone();
         if store.is_none() {
@@ -1078,10 +1080,15 @@ impl LineageRegistry {
         .map_err(|e| crate::serve::ServeError::Open(e.to_string(), None))?
         .map_err(|e| crate::serve::ServeError::Open(e, None))?;
         match row {
-            Some((owner, bytes)) if &owner == session => {
+            Some(event)
+                if &event.owner == session
+                    || caller_module
+                        .zip(event.account_relative_subject.as_deref())
+                        .is_some_and(|(module, subject)| may_fetch_event_body(module, subject)) =>
+            {
                 Ok(broca_wire::RunEventGetResponse::Found {
                     event_key,
-                    jcs: String::from_utf8(bytes)
+                    jcs: String::from_utf8(event.body)
                         .map_err(|e| crate::serve::ServeError::Open(e.to_string(), None))?,
                 })
             }

@@ -392,12 +392,6 @@ impl SqliteStore {
     }
 }
 
-impl broca_core::RunEventBodies for SqliteStore {
-    fn read_run_event(&self, event_key: &str) -> Result<Option<(BindIdentity, Vec<u8>)>, String> {
-        self.get_bus_event(event_key).map_err(|e| e.to_string())
-    }
-}
-
 #[cfg(all(test, target_os = "macos"))]
 fn assert_sqlite_full_flush(conn: &Connection) {
     for pragma in ["fullfsync", "checkpoint_fullfsync"] {

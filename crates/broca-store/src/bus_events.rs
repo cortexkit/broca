@@ -7,7 +7,7 @@ use std::sync::{
 };
 
 use async_trait::async_trait;
-use broca_core::session_refs::agent_session_ref;
+use broca_core::{context::StoredRunEvent, session_refs::agent_session_ref};
 use broca_protocol::{
     run_events::{EncodeError, RunEvent, RunEventDetail},
     send_states::SendStateNotice,
@@ -407,6 +407,14 @@ impl RunEventStore for SqliteStore {
     }
 }
 
+impl broca_core::RunEventBodies for SqliteStore {
+    fn read_run_event(&self, event_key: &str) -> Result<Option<StoredRunEvent>, String> {
+        self.event_store()
+            .read_run_event(event_key)
+            .map_err(|e| e.to_string())
+    }
+}
+
 impl SqliteStore {
     pub fn enable_bus_events(&self, account: &str) -> Result<(), String> {
         self.event_store().enable_bus_events(account)
@@ -431,7 +439,10 @@ impl SqliteStore {
         &self,
         event_key: &str,
     ) -> Result<Option<(BindIdentity, Vec<u8>)>, StoreError> {
-        self.event_store().get_bus_event(event_key)
+        Ok(self
+            .event_store()
+            .read_run_event(event_key)?
+            .map(|event| (event.owner, event.body)))
     }
     pub fn pending_bus_event(&self) -> Result<Option<Publication>, StoreError> {
         self.event_store().pending_bus_event()
@@ -742,19 +753,27 @@ impl EventStore<'_> {
             .optional()?)
     }
 
-    pub fn get_bus_event(
-        &self,
-        event_key: &str,
-    ) -> Result<Option<(BindIdentity, Vec<u8>)>, StoreError> {
-        let value: Option<(String, Vec<u8>)> = crate::lock_connection(self.conn)?
+    fn read_run_event(&self, event_key: &str) -> Result<Option<StoredRunEvent>, StoreError> {
+        let value: Option<(String, String, Vec<u8>)> = crate::lock_connection(self.conn)?
             .query_row(
-                "SELECT session,body FROM bus_event_outbox WHERE event_key=?1",
+                "SELECT session,subject,body FROM bus_event_outbox WHERE event_key=?1",
                 [event_key],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
         value
-            .map(|(session, body)| Ok((serde_json::from_str(&session)?, body)))
+            .map(|(session, subject, body)| {
+                let account_relative_subject = subject
+                    .strip_prefix("ck.")
+                    .and_then(|tail| tail.split_once('.'))
+                    .filter(|(account, _)| !account.is_empty())
+                    .map(|(_, subject)| subject.to_owned());
+                Ok(StoredRunEvent {
+                    owner: serde_json::from_str(&session)?,
+                    account_relative_subject,
+                    body,
+                })
+            })
             .transpose()
     }
 

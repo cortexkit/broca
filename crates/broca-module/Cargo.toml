@@ -13,6 +13,7 @@ broca-diagnostics = { path = "../broca-diagnostics" }
 broca-protocol = { path = "../broca-protocol" }
 broca-wire = { path = "../broca-wire" }
 broca-core = { path = "../broca-core" }
+cortexkit-bus-naming.workspace = true
 # `live` carries the media request renderer, which `wal_render` and `store_media` call to build
 # image-bearing requests. Without it here, this crate compiles only when another crate in the
 # same build happens to enable the feature.

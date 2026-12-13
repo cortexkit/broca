@@ -1441,7 +1441,10 @@ where
                 )
                 .await;
             }
-            match handler.run_event_get(session, &params.event_key).await {
+            match handler
+                .run_event_get(session, &params.event_key, caller_module(bind))
+                .await
+            {
                 Ok(response) => {
                     send_json_response(writer, ver, channel, epoch, corr, &response).await
                 }

@@ -8,6 +8,8 @@
 //! own trust chain.
 #[path = "common/bus_fixture.rs"]
 mod bus_fixture;
+#[path = "run_events_bus/module_fetch.rs"]
+mod module_fetch;
 #[path = "common/routing_fixture.rs"]
 mod routing_fixture;
 #[path = "common/stored_log.rs"]
@@ -239,7 +241,7 @@ async fn real_bus_headers_digest_sequence_and_ack_retention() {
             broca_core::session_refs::agent_session_ref(&session)
         );
         let broca_wire::RunEventGetResponse::Found { event_key, jcs } = registry
-            .run_event_get(&session, &delivery.message.id)
+            .run_event_get(&session, &delivery.message.id, None)
             .await
             .unwrap()
         else {

@@ -104,13 +104,18 @@ still published. The event key is lowercase SHA-256 of
 the JCS tuple `[epoch,run_id,seq,subject,null]`; progress substitutes its `at_ms`
 for `null`. A recreated session therefore cannot collide with an old sequence.
 
-`run.event.get {"event_key":"<64 lowercase hex>"}` on the owning session returns
+`run.event.get {"event_key":"<64 lowercase hex>"}` returns
 `{"state":"found","event_key":"...","jcs":"<exact UTF-8 JCS string>"}` or
 `{"state":"absent"}`. Hash **the UTF-8 contents of `jcs`**, not the response
-envelope or a JSON reserialization. The operation uses the same session
-authorization and migration fence as `run.status`; keys owned by another session
-are indistinguishable from missing keys. This broca-specific management extension
-does not add a required operation to the shared llm-runner role.
+envelope or a JSON reserialization. The bound route still checks session
+authorization and refuses sessions that have moved away or been archived. If
+the event does not belong to the bound session, a daemon-stamped reserved module
+can fetch it only if the bus naming table lists the module as a reader of the
+event's stored subject. The Spending Tracker, for example, can fetch `run.started`
+and `run.ended` without binding their owning session. A key the caller cannot
+read is indistinguishable from a missing key.
+This broca-specific management extension does not add a required operation to
+the shared llm-runner role.
 
 ## Guarantees and reconciliation
 

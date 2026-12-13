@@ -2317,10 +2317,13 @@ pub trait ServeHandler: Send + Sync {
     /// `run.status` / `session.status` — the lineage's current state.
     async fn status(&self, session: &LineageKey) -> Result<StatusResponse, ServeError>;
 
+    /// Fetch a claim-check body. Only a reserved module on the daemon's bind stamp supplies
+    /// `caller_module`; a request cannot supply one.
     async fn run_event_get(
         &self,
         _session: &LineageKey,
         _event_key: &str,
+        _caller_module: Option<&str>,
     ) -> Result<broca_wire::RunEventGetResponse, ServeError> {
         Ok(broca_wire::RunEventGetResponse::Absent)
     }
@@ -2829,8 +2832,10 @@ impl ServeHandler for crate::LineageRegistry {
         &self,
         session: &LineageKey,
         event_key: &str,
+        caller_module: Option<&str>,
     ) -> Result<broca_wire::RunEventGetResponse, ServeError> {
-        self.route_run_event(session, event_key).await
+        self.route_run_event(session, event_key, caller_module)
+            .await
     }
     fn backup_classes(&self) -> Vec<String> {
         crate::LineageRegistry::backup_classes(self)
