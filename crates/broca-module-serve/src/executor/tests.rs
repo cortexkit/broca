@@ -54,6 +54,8 @@ include!("../credential_source_guard_tests.rs");
 include!("../account_move_tests.rs");
 #[path = "../budget_request_samples.rs"]
 mod budget_request_samples;
+#[path = "google_policy_tests.rs"]
+mod google_policy;
 #[path = "../scoped_account_routing_tests.rs"]
 mod scoped_account_routing;
 mod signed_out {

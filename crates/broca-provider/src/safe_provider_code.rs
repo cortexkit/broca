@@ -33,6 +33,7 @@ pub fn safe_provider_code(code: &str) -> bool {
             | "websocket_auth_rejected"
             | "request_invalid"
             | "previous_response_not_found"
+            | crate::GOOGLE_TOS_VIOLATION
     )
 }
 

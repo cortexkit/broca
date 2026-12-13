@@ -1136,7 +1136,10 @@ impl GeminiNormalizer {
         }
         if let Some(error) = v.get("error").filter(|error| error.is_object()) {
             self.observe_error_response(v);
-            let code = error.get("status").and_then(Value::as_str);
+            let code = crate::google_rpc::google_tos_policy_code(
+                Some(error),
+                error.get("status").and_then(Value::as_str),
+            );
             let message = error.get("message").and_then(Value::as_str).unwrap_or("");
             let status = error
                 .get("code")
@@ -1182,7 +1185,7 @@ impl GeminiNormalizer {
             );
             // An in-band 429 is read for Google's account quota wall exactly as an HTTP 429
             // body is, so the wall keeps its reset and is never re-sent to the same account.
-            let error = if status == Some(429) {
+            let error = if status == Some(429) && code != Some(crate::GOOGLE_TOS_VIOLATION) {
                 crate::transport::google_quota_exhausted_in(v, std::time::SystemTime::now(), error)
             } else {
                 error

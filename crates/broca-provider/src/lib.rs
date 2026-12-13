@@ -26,6 +26,7 @@ pub mod credential_hosts;
 pub mod credential_refresh;
 pub mod effort_change;
 pub mod families;
+mod google_rpc;
 pub mod hash;
 mod json_parse;
 mod json_text;
@@ -70,6 +71,7 @@ pub mod transport;
 pub mod quota;
 
 pub use broca_protocol::provider::NormalizedEvent;
+pub use google_rpc::GOOGLE_TOS_VIOLATION;
 pub use normalize::{AnthropicNormalizer, NormalizeError};
 pub use request_invalid::safe_provider_subcode;
 pub use safe_provider_code::safe_provider_code;

@@ -56,6 +56,7 @@ use broca_protocol::{
     RunFinishReason, SessionScope,
 };
 use broca_provider::transport::OAUTH_NOT_ALLOWED_FOR_ORGANIZATION;
+use broca_provider::GOOGLE_TOS_VIOLATION;
 use broca_records::record::{ACCOUNT_DECISION_ROUTED, ACCOUNT_DECISION_UNREACHABLE};
 use broca_session_store::fold::operations::Run;
 use broca_subc::vault::{ScopedCredential, ScopedList};
@@ -3207,8 +3208,8 @@ impl RunReporter {
     }
 
     /// Report an unrecovered refusal of the admitted credential, not a resettable limit.
-    /// An organization policy denial makes an OAuth credential unusable; an expired subscription
-    /// login needs sign-in instead. Only API-key authentication failures block a credential.
+    /// A policy denial makes the credential unusable; an expired subscription login needs
+    /// sign-in instead. Only API-key authentication failures block a credential.
     /// The executor calls this only for a routed admission's error terminal or API-key auth pause.
     pub fn terminal_credential_refused(
         &self,
@@ -3238,6 +3239,7 @@ fn is_credential_refusal(error: &ProviderError, auth_method: Option<&str>) -> bo
                 | "account_not_entitled"
                 | "usage_not_included"
                 | OAUTH_NOT_ALLOWED_FOR_ORGANIZATION
+                | GOOGLE_TOS_VIOLATION
         )
     ) || (auth_method == Some("apikey")
         && error.class == ErrorClass::Auth

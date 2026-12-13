@@ -1103,8 +1103,10 @@ pub(crate) fn classify_error(code: Option<&str>, status: Option<u16>) -> Option<
         Some("context_length_exceeded") | Some("context_window_exceeded") => {
             Some(ErrorClass::ContextOverflow)
         }
-        Some(BILLING_EXHAUSTED) | Some("usage_not_included") => Some(ErrorClass::Permanent),
-        // A 429 is permanent only for the billing and entitlement codes above. Every other
+        Some(BILLING_EXHAUSTED | "usage_not_included" | crate::GOOGLE_TOS_VIOLATION) => {
+            Some(ErrorClass::Permanent)
+        }
+        // A 429 is permanent only for the billing and account refusal codes above. Every other
         // provider code defaults to transient for this status, even if that code normally
         // maps differently on another status.
         _ if status == Some(429) => Some(ErrorClass::Transient),

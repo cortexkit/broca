@@ -65,6 +65,10 @@ use crate::{
     credential_hosts::CredentialHosts,
     credential_refresh::CredentialRefresher,
     families::fresh_admission_config_error,
+    google_rpc::{
+        google_rpc_error_info, normalize_http_tos_policy_code, GOOGLE_RPC_ERROR_INFO_TYPE,
+        GOOGLE_TOS_VIOLATION,
+    },
     normalize::classify_error_with_status_defaults,
     persistent_reasoning,
     wire::{
@@ -4892,6 +4896,10 @@ fn classify_http_error_in_family(
     } else {
         http_error_in_family(status, body, retry_after_secs, family, header_code)
     };
+    // A suspended login is not a tier eligibility issue. Changing tiers cannot restore access.
+    if error.provider_code.as_deref() == Some(GOOGLE_TOS_VIOLATION) {
+        return error;
+    }
     match service_tier {
         Some((family, tier)) => {
             crate::service_tier::classify_tier_refusal(family, Some(tier), status, body, error)
@@ -5048,6 +5056,9 @@ fn classify_attempt_account_limit(
     ProviderError,
     Option<broca_protocol::error::AccountLimitWindow>,
 ) {
+    if error.provider_code.as_deref() == Some(GOOGLE_TOS_VIOLATION) {
+        return (error, None);
+    }
     if let Some(error) = kimi::usage_wall(context.family, status, body, &error) {
         // Kimi's named window is display-only, not an offer to continue on another account.
         return (error, None);
@@ -5692,18 +5703,7 @@ pub(crate) fn google_quota_exhausted_in(
     error: ProviderError,
 ) -> ProviderError {
     let provider_details = google_rpc_error_details(body).map(Box::new);
-    let Some(info) = body
-        .get("error")
-        .and_then(|detail| detail.get("details"))
-        .and_then(Value::as_array)
-        .and_then(|details| {
-            details.iter().find(|detail| {
-                detail.get("@type").and_then(Value::as_str) == Some(GOOGLE_RPC_ERROR_INFO_TYPE)
-                    && detail.get("reason").and_then(Value::as_str)
-                        == Some(GOOGLE_QUOTA_EXHAUSTED_REASON)
-            })
-        })
-    else {
+    let Some(info) = google_rpc_error_info(body.get("error"), GOOGLE_QUOTA_EXHAUSTED_REASON) else {
         return ProviderError {
             provider_details,
             ..error
@@ -5917,7 +5917,6 @@ fn parse_go_duration_millis(text: &str) -> Option<u64> {
     u64::try_from(total_nanos.div_ceil(1_000_000)).ok()
 }
 
-const GOOGLE_RPC_ERROR_INFO_TYPE: &str = "type.googleapis.com/google.rpc.ErrorInfo";
 const GOOGLE_RPC_QUOTA_FAILURE_TYPE: &str = "type.googleapis.com/google.rpc.QuotaFailure";
 const GOOGLE_RPC_RETRY_INFO_TYPE: &str = "type.googleapis.com/google.rpc.RetryInfo";
 const GOOGLE_QUOTA_EXHAUSTED_REASON: &str = "QUOTA_EXHAUSTED";
@@ -5969,6 +5968,8 @@ fn http_error_in_family(
         _ => None,
     });
     let provider_code = normalize_oauth_policy_code(code, family, body.as_ref(), provider_code);
+    let error_object = body.as_ref().and_then(|body| body.get("error"));
+    let provider_code = normalize_http_tos_policy_code(family, error_object, provider_code);
     let provider_code = match provider_code.as_deref() {
         Some("insufficient_quota") => Some(BILLING_EXHAUSTED.to_string()),
         Some("personal-team-blocked:spending-limit")
@@ -6064,7 +6065,6 @@ fn http_error_in_family(
     };
     // Run after the context-overflow and billing classification above, so a 400 those give a
     // more specific code keeps it.
-    let error_object = body.as_ref().and_then(|body| body.get("error"));
     if family == Some(WireFamilyId::AnthropicMessages) {
         crate::request_invalid::classify_anthropic_request_invalid(error, error_object)
     } else {
