@@ -146,12 +146,12 @@ fn owner_module(entries: &[CatalogEntry]) -> Result<&str, Unanswered> {
     if providers.peek().is_none() {
         return Err(Unanswered::Removed);
     }
-    let mut running = providers.filter(|entry| entry.is_running());
-    let owner = running
+    let mut present = providers.filter(|entry| broca_subc::catalog_entry_is_present(entry));
+    let owner = present
         .next()
-        .ok_or_else(|| unavailable("no budget provider is running"))?;
-    if running.next().is_some() {
-        return Err(unavailable("more than one budget provider is running"));
+        .ok_or_else(|| unavailable("no budget provider is present"))?;
+    if present.next().is_some() {
+        return Err(unavailable("more than one budget provider is present"));
     }
     Ok(&owner.module_id)
 }
@@ -311,6 +311,21 @@ mod tests {
             Err(Unanswered::Unavailable(_))
         ));
         assert!(matches!(owner_module(&[stopped, running]), Ok("ready")));
+    }
+
+    #[test]
+    fn spend_limit_budget_owner_is_still_discoverable_during_restart() {
+        let body = include_str!(
+            "../../broca-subc/tests/fixtures/catalog-state-v1/catalog-list.accepting.reply.json"
+        );
+        let mut reply: serde_json::Value = serde_json::from_str(body).unwrap();
+        for state in ["restarting", "starting"] {
+            let entry = &mut reply["modules"][0];
+            entry["state"] = serde_json::json!(state);
+            entry["capabilities"]["provides"] = serde_json::json!([wire::CONTRACT]);
+            let entry: CatalogEntry = serde_json::from_value(entry.clone()).unwrap();
+            assert!(matches!(owner_module(&[entry]), Ok("sample-reader")));
+        }
     }
 
     struct Levels(Arc<Mutex<Vec<tracing::Level>>>);

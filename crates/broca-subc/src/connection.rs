@@ -917,6 +917,7 @@ async fn finish_goodbye(
 
 struct GenerationState {
     runtime: Arc<ConnectionRuntime>,
+    catalog_history: catalog_history::CatalogHistory,
     last_inbound: Instant,
     control_watermark: u64,
     probe_in_flight: bool,
@@ -929,6 +930,7 @@ impl GenerationState {
     fn new(runtime: Arc<ConnectionRuntime>) -> Self {
         Self {
             runtime,
+            catalog_history: Default::default(),
             last_inbound: Instant::now(),
             control_watermark: 0,
             probe_in_flight: false,
@@ -3172,6 +3174,7 @@ fn deactivate_locked(state: &mut GenerationState) -> bool {
         return false;
     }
     state.active = false;
+    state.catalog_history = Default::default();
     state.probe_in_flight = false;
     state.probe_deferred = false;
     state.deferred_probe_wake = None;
@@ -4927,12 +4930,14 @@ fn to_subc_bind(
     SubcBindIdentity::new(harness, identity.session.clone())
 }
 
+mod catalog_history;
 mod catalog_watch;
 mod daemon_upgrade;
 mod late_open;
 mod probe;
 mod renamed;
 pub(crate) mod yield_log;
+pub use catalog_history::catalog_entry_is_present;
 pub(crate) use catalog_watch::CatalogGeneration;
 use late_open::{retry_late_goodbye, OpenReply};
 use probe::{channel_zero_probe_blocker, request_liveness_probe};

@@ -1,4 +1,6 @@
 //! Wire samples exercised through the same serve loop as session callers.
+#[path = "contract_samples/catalog_restart.rs"]
+mod catalog_restart;
 mod delivery_rig;
 
 use broca_session_store::record::Record;

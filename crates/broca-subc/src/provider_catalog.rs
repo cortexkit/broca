@@ -74,7 +74,10 @@ impl ProviderCatalog {
         let mut snapshot = Self::from(entries);
         {
             let mut state = known.state.lock().unwrap();
-            for entry in snapshot.iter().filter(|entry| entry.capabilities.is_some()) {
+            for entry in snapshot
+                .iter()
+                .filter(|entry| entry.is_running() && entry.capabilities.is_some())
+            {
                 // A conclusive entry ends the outage; the next gap gets its own warning.
                 state.logged.remove(&entry.module_id);
                 state.by_module.insert(

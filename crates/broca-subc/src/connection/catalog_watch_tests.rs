@@ -8,6 +8,9 @@ use tokio::sync::mpsc;
 use super::super::tests::route_open_test_connection;
 use super::super::{control_flags, PendingEntry, PendingMap, SubcConnection};
 
+#[path = "catalog_restart_tests.rs"]
+mod restart;
+
 #[tokio::test(start_paused = true)]
 async fn catalog_list_waits_for_the_replacement_during_daemon_upgrade() {
     // The upgrade notice is process-wide and would delay other tests' catalog reads.

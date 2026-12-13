@@ -23,7 +23,10 @@ use subc_control::{
 use subc_protocol::{ErrorBody, Flags, Frame, FrameType, Priority, FLAG_SUBSCRIPTION};
 use tokio::sync::mpsc;
 
-use super::{control_flags, ConnError, ConnResult, ConnToken, PendingRegistration, SubcConnection};
+use super::{
+    catalog_entry_is_present, control_flags, ConnError, ConnResult, ConnToken, PendingRegistration,
+    SubcConnection,
+};
 use crate::provider_catalog::ProviderCatalog;
 
 /// The first wait before watching again after a watch ended or could not start.
@@ -31,8 +34,7 @@ const WATCH_RETRY_FIRST: Duration = Duration::from_millis(500);
 /// The longest wait between attempts, reached when the daemon keeps refusing the watch.
 const WATCH_RETRY_MAX: Duration = Duration::from_secs(60);
 
-/// The catalog a following connection serves now: the socket its watch is open on and the
-/// generation the daemon last pushed there. Two equal values name the same catalog.
+/// A catalog generation on one authenticated socket. Two equal values name the same catalog.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CatalogGeneration {
     conn: ConnToken,
@@ -71,12 +73,16 @@ struct MemoState {
 }
 
 impl CatalogMemo {
-    /// The held reply, when it is still the catalog `current` serves.
-    fn current(&self, current: ConnToken) -> Option<Arc<ProviderCatalog>> {
+    /// The held reply, when it matches the last push and no newer list has been read.
+    fn current(&self, observed: Option<CatalogGeneration>) -> Option<Arc<ProviderCatalog>> {
+        let observed = observed?;
         let state = self.state.lock().unwrap();
         match (&state.pushed, &state.held) {
             (Some((pushed_on, pushed)), Some((read_on, read, entries)))
-                if *pushed_on == current && *read_on == current && pushed == read =>
+                if *pushed_on == observed.conn
+                    && *read_on == observed.conn
+                    && pushed == read
+                    && *read >= observed.generation =>
             {
                 Some(Arc::clone(entries))
             }
@@ -139,11 +145,11 @@ impl SubcConnection {
                 .await
                 .map(|(_, _, entries)| Arc::new(entries));
         }
-        if let Some(entries) = memo.current(self.current_conn()) {
+        if let Some(entries) = memo.current(self.observed_catalog_generation()) {
             return Ok(entries);
         }
         let _read = memo.read.lock().await;
-        if let Some(entries) = memo.current(self.current_conn()) {
+        if let Some(entries) = memo.current(self.observed_catalog_generation()) {
             return Ok(entries);
         }
         let (read_on, generation, entries) = self.read_catalog().await?;
@@ -251,8 +257,7 @@ impl SubcConnection {
     /// Read `catalog.list` now, with the socket that answered and the reply's generation.
     async fn read_catalog(&self) -> ConnResult<(ConnToken, u64, ProviderCatalog)> {
         let (conn, generation, mut modules) = self.read_catalog_entries().await?;
-        // Stopped modules must not replace the last route declarations learned while running.
-        modules.retain(CatalogEntry::is_running);
+        modules.retain(catalog_entry_is_present);
         Ok((
             conn,
             generation,
@@ -279,9 +284,18 @@ impl SubcConnection {
         match serde_json::from_slice::<ClientControlResponse>(&frame.body) {
             Ok(ClientControlResponse::CatalogList {
                 generation,
-                modules,
+                mut modules,
                 ..
-            }) => Ok((runtime.conn, generation, modules)),
+            }) => {
+                let mut current = self.shared.current.lock().unwrap();
+                if current.runtime.conn != runtime.conn || !current.active {
+                    return Err(ConnError::Transport(
+                        "catalog.list reply arrived on a disconnected socket".into(),
+                    ));
+                }
+                current.catalog_history.observe(generation, &mut modules);
+                Ok((runtime.conn, generation, modules))
+            }
             Ok(other) => Err(ConnError::Protocol(format!(
                 "unexpected catalog.list reply: {other:?}"
             ))),
@@ -289,24 +303,30 @@ impl SubcConnection {
         }
     }
 
-    /// The socket new requests go to now.
-    fn current_conn(&self) -> ConnToken {
-        self.shared.current.lock().unwrap().runtime.conn
+    /// The newest catalog read on the socket new requests go to now.
+    fn observed_catalog_generation(&self) -> Option<CatalogGeneration> {
+        let current = self.shared.current.lock().unwrap();
+        current.active.then_some(CatalogGeneration {
+            conn: current.runtime.conn,
+            generation: current.catalog_history.generation(),
+        })
     }
 
-    /// The catalog this connection serves now: the generation its watch on the current socket
-    /// last reported. `None` when it can't tell (it doesn't follow the catalog, or no watch on
-    /// the current socket has reported yet).
+    /// The latest catalog generation reported by the watch or a newer list on the same socket.
+    /// Without a live watch that has pushed, a list's generation alone can't vouch for a cache.
     pub(crate) fn catalog_generation(&self) -> Option<CatalogGeneration> {
         let memo = &self.shared.catalog;
         if !memo.following.load(Ordering::Acquire) {
             return None;
         }
-        let current = self.current_conn();
+        let observed = self.observed_catalog_generation()?;
         let pushed = memo.state.lock().unwrap().pushed;
         pushed
-            .filter(|(on, _)| *on == current)
-            .map(|(conn, generation)| CatalogGeneration { conn, generation })
+            .filter(|(on, _)| *on == observed.conn)
+            .map(|(conn, generation)| CatalogGeneration {
+                conn,
+                generation: generation.max(observed.generation),
+            })
     }
 }
 
