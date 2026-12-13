@@ -351,19 +351,19 @@ impl Daemon {
                 .spawn()
         })
         .expect("spawn subc-core");
-        let daemon = Self {
+        let mut daemon = Self {
             child: RefCell::new(child),
             dir,
             connection_file,
         };
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !daemon.connection_file.exists() {
-            assert!(
-                Instant::now() < deadline,
-                "daemon never published its connection file"
-            );
-            sleep(Duration::from_millis(25)).await;
-        }
+        broca_test_support::wait_for_daemon_ready(
+            daemon.child.get_mut(),
+            &daemon.connection_file,
+            &daemon.dir,
+            &runtime_dir.join("data-home"),
+            broca_subc::SubcConnection::connect,
+        )
+        .await;
         assert!(
             daemon.wait_for_module_live().await,
             "broca module never became live\n{}",

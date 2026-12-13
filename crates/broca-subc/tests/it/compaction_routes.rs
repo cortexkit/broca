@@ -120,7 +120,7 @@ async fn start_with_scope(
         let (rig, conn, scope) = super::common::role_scope::start(tag).await;
         (rig, conn, Some(scope))
     } else {
-        let rig = Rig::start_with_modules(tag, vec![])
+        let mut rig = Rig::start_with_modules(tag, vec![])
             .await
             .expect("real ck-subc required");
         let conn = Arc::new(rig.connect().await);

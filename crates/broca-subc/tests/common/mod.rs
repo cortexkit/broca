@@ -75,7 +75,7 @@ fn required_subc_bin(name: &str, env_key: &str) -> Option<PathBuf> {
 }
 
 pub struct Rig {
-    _child: tokio::process::Child,
+    child: tokio::process::Child,
     pub dir: PathBuf,
     pub connection_file: PathBuf,
 }
@@ -84,7 +84,7 @@ pub mod role_scope;
 
 impl Drop for Rig {
     fn drop(&mut self) {
-        broca_test_support::kill_and_reap_tree(&mut self._child);
+        broca_test_support::kill_and_reap_tree(&mut self.child);
         broca_test_support::dump_rig_process_logs_on_failure(&self.dir, "daemon");
         broca_test_support::remove_rig_dir(&self.dir);
     }
@@ -221,7 +221,7 @@ impl Rig {
         .expect("spawn subc-core");
 
         Some(Rig {
-            _child: child,
+            child,
             dir,
             connection_file,
         })
@@ -230,7 +230,7 @@ impl Rig {
     /// The supervising subc-core daemon's PID (for tests that kill supervised
     /// grandchildren via `pgrep -P`).
     pub fn daemon_pid(&self) -> Option<u32> {
-        self._child.id()
+        self.child.id()
     }
 
     /// Crash the named module without draining its routes or disturbing the other modules.
@@ -282,17 +282,15 @@ impl Rig {
     }
 
     /// Connect once the daemon publishes its connection file + accepts auth.
-    pub async fn connect(&self) -> SubcConnection {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if self.connection_file.exists() {
-                if let Ok(conn) = SubcConnection::connect(&self.connection_file).await {
-                    return conn;
-                }
-            }
-            assert!(Instant::now() < deadline, "daemon never became ready");
-            sleep(Duration::from_millis(25)).await;
-        }
+    pub async fn connect(&mut self) -> SubcConnection {
+        broca_test_support::wait_for_daemon_ready(
+            &mut self.child,
+            &self.connection_file,
+            &self.dir,
+            &self.dir.join("runtime/data-home"),
+            SubcConnection::connect,
+        )
+        .await
     }
 }
 

@@ -134,20 +134,20 @@ impl Rig {
             .spawn()
             .expect("spawn subc-core");
 
-        let rig = Self {
+        let mut rig = Self {
             child,
             dir,
             connection_file,
             data_home,
         };
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !rig.connection_file.exists() {
-            assert!(
-                Instant::now() < deadline,
-                "daemon never published its connection file"
-            );
-            sleep(Duration::from_millis(25)).await;
-        }
+        broca_test_support::wait_for_daemon_ready(
+            &mut rig.child,
+            &rig.connection_file,
+            &rig.dir,
+            &rig.data_home,
+            broca_subc::SubcConnection::connect,
+        )
+        .await;
         assert!(
             rig.wait_for_module_live().await,
             "broca module never became live, so it never reached the seal path"

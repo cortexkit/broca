@@ -95,21 +95,21 @@ impl Rig {
             .kill_on_drop(true)
             .spawn()
             .expect("spawn the gated daemon");
-        let rig = Self {
+        let mut rig = Self {
             child,
             dir,
             connection_file,
             config_home,
             data_home,
         };
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !rig.connection_file.exists() {
-            assert!(
-                Instant::now() < deadline,
-                "daemon never published its connection file"
-            );
-            sleep(Duration::from_millis(25)).await;
-        }
+        broca_test_support::wait_for_daemon_ready(
+            &mut rig.child,
+            &rig.connection_file,
+            &rig.dir,
+            &rig.data_home,
+            broca_subc::SubcConnection::connect,
+        )
+        .await;
         Some(rig)
     }
 

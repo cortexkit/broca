@@ -29,10 +29,10 @@ const RESULT_B: &str = "RESULT-B";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_batch_routes_each_call_to_its_hinted_module_and_fences_redispatch() {
-    let Some((rig, events_a, events_b)) = start_two_stub_rig("multi-module-spine").await else {
+    let Some((mut rig, events_a, events_b)) = start_two_stub_rig("multi-module-spine").await else {
         return;
     };
-    let plane = ready_plane(&rig).await;
+    let plane = ready_plane(&mut rig).await;
     let bind = BindIdentity::new(&rig.dir, "multi-module-spine", "s1");
     let ctx = BatchCtx {
         media_capture: None,
@@ -70,10 +70,10 @@ async fn one_batch_routes_each_call_to_its_hinted_module_and_fences_redispatch()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn close_session_routes_sweeps_all_module_routes() {
-    let Some((rig, events_a, events_b)) = start_two_stub_rig("multi-module-close").await else {
+    let Some((mut rig, events_a, events_b)) = start_two_stub_rig("multi-module-close").await else {
         return;
     };
-    let plane = ready_plane(&rig).await;
+    let plane = ready_plane(&mut rig).await;
     let bind = BindIdentity::new(&rig.dir, "multi-module-spine", "s-close");
     let ctx = BatchCtx {
         media_capture: None,
@@ -147,7 +147,7 @@ fn stub_module(
     }
 }
 
-async fn ready_plane(rig: &Rig) -> SubcToolPlane {
+async fn ready_plane(rig: &mut Rig) -> SubcToolPlane {
     let plane = SubcToolPlane::new(rig.connect().await, MODULE_A);
     wait_for_module_tool(&plane, MODULE_A, TOOL_A).await;
     wait_for_module_tool(&plane, MODULE_B, TOOL_B).await;

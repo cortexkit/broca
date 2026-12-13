@@ -254,23 +254,21 @@ impl Rig {
                 .spawn()
         })
         .expect("spawn ck-subc");
-        let rig = Self {
+        let mut rig = Self {
             daemon,
             dir,
             connection_file,
             events,
             #[cfg(unix)]
             ck_cli,
-            last_wait: std::sync::Mutex::new("waiting for the daemon connection file".into()),
+            last_wait: std::sync::Mutex::new("waiting for broca to register".into()),
         };
-        broca_test_support::wait_for(
-            "the daemon's published connection file",
-            async {
-                while !rig.connection_file.exists() {
-                    sleep(Duration::from_millis(25)).await;
-                }
-            },
-            || rig.restart_diagnostics(),
+        broca_test_support::wait_for_daemon_ready(
+            &mut rig.daemon,
+            &rig.connection_file,
+            &rig.dir,
+            &runtime_dir.join("data-home"),
+            broca_subc::SubcConnection::connect,
         )
         .await;
         assert!(rig.wait_for_module_live().await, "broca never became live");

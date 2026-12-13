@@ -8,7 +8,7 @@ use std::{sync::Arc, time::Instant};
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "manual real-daemon catalog timing probe"]
 async fn measure_fresh_and_reused_admission_catalog_snapshots() {
-    let Some(rig) = super::common::Rig::start(
+    let Some(mut rig) = super::common::Rig::start(
         "keepalive-latency",
         &[("FAKE_AFT_MODULE_ID", "aft"), ("FAKE_AFT_TOOLS", "read")],
     )

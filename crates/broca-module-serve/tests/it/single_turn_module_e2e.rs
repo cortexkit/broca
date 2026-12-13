@@ -1169,27 +1169,15 @@ impl Daemon {
                 .spawn()
         })
         .expect("spawn subc-core");
-        let child = broca_test_support::RigChild::new(child, &dir, "daemon");
-
-        // Wait until the connection file is published (subc is up). Once the binaries are
-        // present (subc_required passed), the daemon FAILING to come up is a real failure, not
-        // a skip — fail loud in CI so a broken daemon can't show green.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !connection_file.exists() {
-            if Instant::now() >= deadline {
-                let msg = "daemon never published its connection file";
-                if subc_required() {
-                    let why = required_because().unwrap_or("unknown");
-                    panic!("single_turn_module_e2e: {msg} (bins present, REQUIRED by {why})");
-                }
-                eprintln!(
-                    "SKIP: {msg}. This reports `ok` -- set BROCA_REQUIRE_SUBC=1 to make it a \
-                     failure instead."
-                );
-                return None;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
+        let mut child = broca_test_support::RigChild::new(child, &dir, "daemon");
+        broca_test_support::wait_for_daemon_ready(
+            &mut child,
+            &connection_file,
+            &dir,
+            &runtime_dir.join("data-home"),
+            SubcConnection::connect,
+        )
+        .await;
 
         // broca asks routing for every run's account, so the stand-in is up before any send.
         let routing = super::first_offer_routing::serve(&connection_file).await;
@@ -1230,7 +1218,7 @@ impl Daemon {
 
     /// Name which process failed when a module never becomes live.
     ///
-    /// The connection-file gate above proves the SUPERVISOR is alive; it proves nothing about
+    /// The authenticated connection above proves the supervisor is alive; it proves nothing about
     /// the supervised child, and both read as "the daemon" to whoever is looking at the
     /// failure. A module dying at boot (an unwritable state root, say) leaves a live supervisor
     /// publishing its file, so the bare message sent an investigation at the harness while the

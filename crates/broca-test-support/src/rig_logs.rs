@@ -20,12 +20,7 @@ pub fn rig_log_diagnostics(data_home: &Path, state_root: &Path) -> String {
         "supervised aft stderr",
         &run_logs.join("aft.stderr.log"),
     );
-    append_matching_file_tails(
-        &mut output,
-        "daemon dated subc.*.log segments",
-        &run_logs,
-        |name| name.starts_with("subc.") && name.ends_with(".log"),
-    );
+    append_daemon_log_tails(&mut output, &run_logs);
     append_matching_file_tails(
         &mut output,
         "broca structured log segments",
@@ -40,6 +35,15 @@ pub fn rig_log_diagnostics(data_home: &Path, state_root: &Path) -> String {
     );
     append_session_inventory(&mut output, state_root);
     output
+}
+
+pub(crate) fn append_daemon_log_tails(output: &mut String, run_logs: &Path) {
+    append_matching_file_tails(
+        output,
+        "daemon dated subc.*.log segments",
+        run_logs,
+        |name| name.starts_with("subc.") && name.ends_with(".log"),
+    );
 }
 
 pub fn append_file_tail(output: &mut String, label: &str, path: &Path) {

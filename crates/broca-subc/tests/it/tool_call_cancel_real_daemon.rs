@@ -91,7 +91,7 @@ async fn rig_with_route(
 ) -> Option<(Rig, PathBuf, SubcConnection, broca_subc::RouteHandle)> {
     let log = event_log_path(tag);
     let log_value = log.to_string_lossy().into_owned();
-    let rig = Rig::start(
+    let mut rig = Rig::start(
         tag,
         &[
             ("FAKE_AFT_MODULE_ID", "aft"),

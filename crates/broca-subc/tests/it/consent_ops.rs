@@ -77,7 +77,7 @@ async fn start(tag: &str, exchanges: Vec<Value>) -> Option<Serving> {
     use subc_protocol::manifest::{
         Concurrency, ManagementOperation, ManagementOperationKind, ModuleManifest, ProviderRole,
     };
-    let rig = Rig::start_with_modules(tag, vec![]).await?;
+    let mut rig = Rig::start_with_modules(tag, vec![]).await?;
     let conn = Arc::new(rig.connect().await);
     let script = Arc::new(Script {
         exchanges: Mutex::new(exchanges.into()),
@@ -292,7 +292,7 @@ async fn approved_raw_dispatch_reaches_a_real_provider_without_reserializing_sav
     use broca_core::{BatchCtx, ToolManifest, ToolPlane};
     use broca_protocol::{BatchId, RunId, ToolCall, ToolCallId};
     use subc_protocol::manifest::{Concurrency, ModuleManifest, ProviderRole};
-    let Some(rig) = Rig::start_with_modules("approved-raw-carrier", vec![]).await else {
+    let Some(mut rig) = Rig::start_with_modules("approved-raw-carrier", vec![]).await else {
         return;
     };
     let conn = rig.connect().await;

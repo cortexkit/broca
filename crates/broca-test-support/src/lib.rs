@@ -53,6 +53,7 @@ mod process;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod recorded_process;
 mod rig_logs;
+mod rig_readiness;
 mod rig_stdio;
 #[cfg(feature = "session-address")]
 mod session_address;
@@ -69,6 +70,7 @@ pub use process::{kill_and_reap, kill_and_reap_tree, remove_rig_dir};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use recorded_process::RecordedProcess;
 pub use rig_logs::{append_file_tail, rig_log_diagnostics};
+pub use rig_readiness::wait_for_daemon_ready;
 pub use rig_stdio::{
     dump_rig_process_logs_on_failure, rig_command, rig_process_logs, tokio_rig_command, RigChild,
 };

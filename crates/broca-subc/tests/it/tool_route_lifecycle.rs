@@ -29,7 +29,7 @@ fn tool(name: &str) -> Tool {
 /// leave no cached route for that session (prevents a leaked daemon channel after session end).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn close_session_during_warm_bind_drops_cached_route() {
-    let Some(rig) = Rig::start(
+    let Some(mut rig) = Rig::start(
         "warm-close-race",
         &[("FAKE_AFT_MODULE_ID", "aft"), ("FAKE_AFT_TOOLS", "echo")],
     )
@@ -85,7 +85,7 @@ async fn close_session_during_warm_bind_drops_cached_route() {
 /// permanent tombstone that would refuse every later route for the session.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn close_session_then_reopen_mints_fresh_lifecycle_token() {
-    let Some(rig) = Rig::start(
+    let Some(mut rig) = Rig::start(
         "warm-reopen",
         &[("FAKE_AFT_MODULE_ID", "aft"), ("FAKE_AFT_TOOLS", "echo")],
     )
@@ -130,7 +130,7 @@ async fn close_session_then_reopen_mints_fresh_lifecycle_token() {
 /// channel.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn invalidated_route_is_dropped_and_reopens_fresh() {
-    let Some(rig) = Rig::start(
+    let Some(mut rig) = Rig::start(
         "route-invalidation",
         &[("FAKE_AFT_MODULE_ID", "aft"), ("FAKE_AFT_TOOLS", "echo")],
     )
@@ -188,7 +188,7 @@ async fn module_restart_between_dispatches_is_one_transparent_retry() {
     use broca_core::{BatchCtx, DispatchResult, ToolPlane};
     use broca_protocol::BatchId;
 
-    let Some(rig) = Rig::start(
+    let Some(mut rig) = Rig::start(
         "restart-retry",
         &[
             ("FAKE_AFT_MODULE_ID", "aft"),

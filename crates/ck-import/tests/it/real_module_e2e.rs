@@ -254,19 +254,21 @@ impl Daemon {
         })
         .expect("spawn ck-subc daemon");
         let child = broca_test_support::RigChild::new(child, &dir, "daemon");
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while !connection_file.exists() {
-            if Instant::now() >= deadline {
-                panic!("subc did not publish its connection file");
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        let daemon = Self {
+        let mut daemon = Self {
             child,
             dir,
             connection_file,
         };
+        broca_test_support::wait_for_daemon_ready(
+            &mut daemon.child,
+            &daemon.connection_file,
+            &daemon.dir,
+            &runtime_dir.join("data-home"),
+            SubcConnection::connect,
+        )
+        .await;
         let identity = BindIdentity::new(&daemon.dir, "probe", "readiness");
+        let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             if let Ok(connection) = SubcConnection::connect(&daemon.connection_file).await {
                 if connection
