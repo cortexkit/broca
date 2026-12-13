@@ -3,7 +3,9 @@ use broca_provider::{
     families::AnthropicMessages,
     wire::{CacheClass, CachePolicy, CacheTtl, FrozenRenderConfig, MarkerSyntax, WireFamily},
 };
-use broca_session_loop::Writer as _;
+use broca_session_loop::{parts::Parts, Writer as _};
+use broca_session_store::record::{PartKind, PartRef};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const TTL_MS: u64 = 300_000;
 const SENT_AT: u64 = 1;
@@ -19,7 +21,7 @@ async fn implicit_anthropic_history_markers_keep_the_notes_pending() {
 }
 
 async fn notes_after_anthropic_send(markers: bool) {
-    let (module, executor, frozen) = pending_anthropic_notes(markers).await;
+    let (module, executor, frozen) = pending_anthropic_notes(markers, false, SENT_AT).await;
     in_place::start_with_writer(
         &module,
         executor.clone(),
@@ -40,7 +42,11 @@ async fn notes_after_anthropic_send(markers: bool) {
     assert_eq!(std::str::from_utf8(&next).unwrap().contains(NOTE), markers);
 }
 
-async fn pending_anthropic_notes(markers: bool) -> (Module, Arc<LoopExecutor>, FrozenRenderConfig) {
+async fn pending_anthropic_notes(
+    markers: bool,
+    wrong_digest: bool,
+    sent_at: u64,
+) -> (Module, Arc<LoopExecutor>, FrozenRenderConfig) {
     let plan_for = |system, tools: &[&str], name| {
         let mut plan = plan(system, tools, None, None);
         if !markers {
@@ -50,10 +56,16 @@ async fn pending_anthropic_notes(markers: bool) -> (Module, Arc<LoopExecutor>, F
     };
     let first = plan_for("before", &["read"], "plan-1");
     let next = plan_for("after", &[], "plan-2");
-    let mut exec = claude(vec![
-        confirmed(text_step("a1", "first answer")),
-        text_step("a2", "second answer"),
-    ]);
+    let mut first_step = confirmed(text_step("a1", "first answer"));
+    for event in &mut first_step {
+        if let broca_protocol::NormalizedEvent::Control(
+            broca_protocol::ProviderControl::AttemptFinished { attempt },
+        ) = event
+        {
+            attempt.sent_at_ms = Some(sent_at);
+        }
+    }
+    let mut exec = claude(vec![first_step, text_step("a2", "second answer")]);
     let mut frozen: FrozenRenderConfig =
         serde_json::from_value(exec.provider.render_config.take().unwrap()).unwrap();
     frozen.cache = markers.then_some(CachePolicy {
@@ -69,11 +81,13 @@ async fn pending_anthropic_notes(markers: bool) -> (Module, Arc<LoopExecutor>, F
     });
     exec.provider.render_config = Some(serde_json::to_value(&frozen).unwrap());
     let sent = frozen.clone();
-    exec.provider.attempt_digest = Some(Arc::new(move |opts| {
-        broca_core::render::request_digest_hex(
-            &AnthropicMessages.render(&sent.for_step(opts), opts),
-        )
-    }));
+    exec.provider.attempt_digest = (!wrong_digest).then(|| {
+        Arc::new(move |opts: &broca_protocol::CallOptions| {
+            broca_core::render::request_digest_hex(
+                &AnthropicMessages.render(&sent.for_step(opts), opts),
+            )
+        }) as _
+    });
     let (module, executor) = module_with_executor(exec, true, true).await;
     send_claude(&module, "r1", Some(&first)).await;
     refresh(&module, 1, next, Some(NOTE)).await;
@@ -94,10 +108,62 @@ async fn ordered_idle_start_checks_for_new_cache_loss_before_reusing_a_verdict()
     Box::pin(ordered_start(true, DrainHistory::Flush)).await;
 }
 
+#[tokio::test]
+async fn ordered_idle_start_compares_a_deterministic_digest_mismatch_once() {
+    Box::pin(ordered_start(false, DrainHistory::DigestMismatch)).await;
+}
+
+#[tokio::test]
+async fn ordered_idle_start_retries_a_transient_history_read_at_drain() {
+    Box::pin(ordered_start(false, DrainHistory::TransientRead)).await;
+}
+
+#[tokio::test]
+async fn ordered_idle_start_after_startup_warming_skips_the_cold_baseline() {
+    let warmed = Box::pin(ordered_start(false, DrainHistory::StartupWarm)).await;
+    let cold = Box::pin(ordered_start(false, DrainHistory::Reuse)).await;
+    assert_eq!(
+        warmed, cold,
+        "warming changes the riding verdict or request bytes"
+    );
+}
+
+#[tokio::test]
+async fn a_send_preview_joins_a_racing_startup_shape_build() {
+    Box::pin(racing_shape_build()).await;
+}
+
 enum DrainHistory {
     Reuse,
     CompareAgain,
     Flush,
+    DigestMismatch,
+    TransientRead,
+    StartupWarm,
+}
+
+struct FailAdmissionPreviewRead {
+    inner: broca_session_loop::parts::SharedParts,
+    actor_thread: std::thread::ThreadId,
+    failing: Arc<AtomicBool>,
+    failed: Arc<AtomicBool>,
+}
+
+impl Parts for FailAdmissionPreviewRead {
+    fn put(&mut self, kind: PartKind, value: &serde_json::Value) -> Result<PartRef, String> {
+        self.inner.put(kind, value)
+    }
+
+    fn get(&self, part: &PartRef) -> Result<serde_json::Value, String> {
+        if part.kind == PartKind::RenderConfig
+            && self.actor_thread != std::thread::current().id()
+            && self.failing.load(Ordering::SeqCst)
+        {
+            self.failed.store(true, Ordering::SeqCst);
+            return Err("test: recorded render configuration temporarily unreadable".into());
+        }
+        self.inner.get(part)
+    }
 }
 
 async fn ordered_start(markers: bool, history: DrainHistory) -> (Vec<u8>, Vec<Vec<u8>>) {
@@ -105,23 +171,67 @@ async fn ordered_start(markers: bool, history: DrainHistory) -> (Vec<u8>, Vec<Ve
         send_preview::{OrderedHistory, SendPhases},
         Start, StoreActor,
     };
-    let (module, executor, frozen) = pending_anthropic_notes(markers).await;
+    let storage = broca_records::session_storage::StorageClass::Ordinary;
+    let warm = matches!(history, DrainHistory::StartupWarm);
+    let sent_at = if warm {
+        broca_core::clock::epoch_millis().unwrap()
+    } else {
+        SENT_AT
+    };
+    let (module, executor, frozen) = pending_anthropic_notes(
+        markers,
+        matches!(history, DrainHistory::DigestMismatch),
+        sent_at,
+    )
+    .await;
+    if warm {
+        crate::store_open::recovery::register_candidate(
+            &storage.store_root(&module.dir),
+            &broca_session_store::backend::SessionAddr(broca_core::session_addr(&module.key)),
+        )
+        .unwrap();
+        let reboot = open_registry(
+            &module.dir,
+            executor.clone(),
+            Arc::new(Form(true, true.into())),
+            "after-restart",
+        )
+        .await;
+        let mut sweep = reboot.recover_store_crash_orphans().await.unwrap();
+        if let Some(task) = reboot.start_recovery_shape_warm(&mut sweep) {
+            tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, task)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
     let session = module.load().await;
     let runtime = module.registry.store_runtime().unwrap();
-    let storage = broca_records::session_storage::StorageClass::Ordinary;
     let cipher = session.head().cipher();
-    let mut actor = StoreActor::new(
-        module.key.clone(),
-        session,
-        executor.clone(),
-        Box::new(runtime.parts_for(storage, cipher).clone()),
-    )
-    .with_deployment_storage(
-        runtime.backend(storage),
-        runtime.deployment_shared(),
-        cipher,
-    )
-    .with_clock(Arc::new(|| SENT_AT));
+    let parts = runtime.parts_for(storage, cipher).clone();
+    let failed = Arc::new(AtomicBool::new(false));
+    let failing = Arc::new(AtomicBool::new(true));
+    let parts: Box<dyn Parts> = if matches!(history, DrainHistory::TransientRead) {
+        Box::new(FailAdmissionPreviewRead {
+            inner: parts,
+            actor_thread: std::thread::current().id(),
+            failing: failing.clone(),
+            failed: failed.clone(),
+        })
+    } else {
+        Box::new(parts)
+    };
+    let mut actor = StoreActor::new(module.key.clone(), session, executor.clone(), parts)
+        .with_deployment_storage(
+            runtime.backend(storage),
+            runtime.deployment_shared(),
+            cipher,
+        )
+        .with_clock(Arc::new(move || sent_at));
+    if matches!(history, DrainHistory::TransientRead) {
+        actor = actor.with_readers(Arc::new(move || runtime.backend(storage)));
+        actor.media_current_now().await;
+    }
     actor.registry = Some(module.registry.handle());
     let mut request = request("r3");
     request.model = ModelHandle::new("anthropic", "claude-opus-5-5");
@@ -146,7 +256,7 @@ async fn ordered_start(markers: bool, history: DrainHistory) -> (Vec<u8>, Vec<Ve
     let order = serde_json::from_value(serde_json::json!({"modes":["idle_start"]})).unwrap();
     let mut phases = SendPhases::default();
     let (mut reply, answer) = tokio::sync::oneshot::channel();
-    if matches!(history, DrainHistory::Reuse) {
+    if matches!(history, DrainHistory::Reuse | DrainHistory::StartupWarm) {
         actor
             .queue_ordered(start, order, None, reply, None, &mut phases)
             .await;
@@ -157,9 +267,7 @@ async fn ordered_start(markers: bool, history: DrainHistory) -> (Vec<u8>, Vec<Ve
             .unwrap()
             .unwrap();
         assert_eq!(phases.preview.history.comparisons, 1);
-        if matches!(history, DrainHistory::CompareAgain) {
-            phases.ordered_history = OrderedHistory::Off;
-        } else {
+        if matches!(history, DrainHistory::Flush) {
             assert!(matches!(phases.ordered_history, OrderedHistory::Drain(_)));
             assert!(matches!(
                 actor
@@ -167,6 +275,19 @@ async fn ordered_start(markers: bool, history: DrainHistory) -> (Vec<u8>, Vec<Ve
                     .await,
                 crate::actor::SessionFlushPrefixOutcome::Flushed { .. }
             ));
+        } else if matches!(history, DrainHistory::CompareAgain) {
+            phases.ordered_history = OrderedHistory::Off;
+        } else if matches!(history, DrainHistory::TransientRead) {
+            failing.store(false, Ordering::SeqCst);
+            assert!(
+                failed.load(Ordering::SeqCst),
+                "admission must encounter the read failure"
+            );
+            assert_eq!(
+                phases.preview.history.candidate.bytes, 0,
+                "admission rendered a candidate despite missing baseline evidence"
+            );
+            assert!(matches!(phases.ordered_history, OrderedHistory::Off));
         }
         actor
             .drain_for(Some((submission, reply)), None, &mut phases)
@@ -174,12 +295,23 @@ async fn ordered_start(markers: bool, history: DrainHistory) -> (Vec<u8>, Vec<Ve
     }
     assert_eq!(
         phases.preview.history.comparisons,
-        if matches!(history, DrainHistory::CompareAgain) {
+        if matches!(
+            history,
+            DrainHistory::CompareAgain | DrainHistory::TransientRead
+        ) {
             2
         } else {
             1
         }
     );
+    if warm {
+        assert_eq!(
+            phases.preview.history.previous_cold, 0,
+            "boot should supply the shape before the send"
+        );
+        assert_eq!(phases.preview.history.request_replays, 0);
+        assert_eq!(phases.preview.history.previous_warm, 1);
+    }
     let (outcome, _) = tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, async {
         tokio::join!(answer, actor.run_to_end())
     })
@@ -190,7 +322,11 @@ async fn ordered_start(markers: bool, history: DrainHistory) -> (Vec<u8>, Vec<Ve
     let body = AnthropicMessages.render(&frozen.for_step(&requests[1]), &requests[1]);
     let records = records(&module).await;
     let applied = records.iter().any(|record| matches!(record, Record::RefreshApplied(apply) if apply.generation == 1 && apply.at_step.is_none()));
-    assert_eq!(applied, !markers || matches!(history, DrainHistory::Flush));
+    assert_eq!(
+        applied,
+        (!markers && !matches!(history, DrainHistory::DigestMismatch))
+            || matches!(history, DrainHistory::Flush)
+    );
     let bytes = records
         .iter()
         .filter_map(|record| match record {
@@ -206,6 +342,102 @@ async fn ordered_start(markers: bool, history: DrainHistory) -> (Vec<u8>, Vec<Ve
         })
         .collect();
     (body, bytes)
+}
+
+async fn racing_shape_build() {
+    use crate::store_actor::{
+        plan_prefix::HistoryPreview, send_preview::HistoryPhases, StoreActor,
+    };
+    use broca_records::session_storage::StorageClass;
+    use broca_session_store::{backend::LocalBackend, session::Session};
+
+    let (module, executor, _) = pending_anthropic_notes(false, false, SENT_AT).await;
+    let runtime = module.registry.store_runtime().unwrap();
+    let session = module.load().await;
+    let parts = runtime
+        .parts_for(StorageClass::Ordinary, session.head().cipher())
+        .clone();
+    let view = Session::view_at(
+        runtime.backend(StorageClass::Ordinary),
+        session.address().clone(),
+        &session.head().triple,
+        runtime.deployment(),
+        &session.position(),
+    )
+    .await
+    .unwrap();
+    let actor = StoreActor::new(
+        module.key.clone(),
+        session,
+        executor,
+        Box::new(parts.clone()),
+    );
+    let last = actor.last_send().await.unwrap().unwrap();
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let (release, held) = std::sync::mpsc::channel();
+    let held = std::sync::Mutex::new(Some(held));
+    let readers: Arc<dyn Fn() -> LocalBackend + Send + Sync> = Arc::new({
+        let reached = reached.clone();
+        move || {
+            if let Some(held) = held.lock().unwrap().take() {
+                reached.notify_one();
+                held.recv_timeout(broca_test_support::EVENT_HANG_GUARD)
+                    .unwrap();
+            }
+            runtime.backend(StorageClass::Ordinary)
+        }
+    });
+    let shapes = actor.request_shapes.clone();
+    let key = module.key.clone();
+    let warming = last.clone();
+    let handle = tokio::runtime::Handle::current();
+    let task = tokio::task::spawn_blocking(move || {
+        handle.block_on(async move {
+            let media =
+                crate::store_media::SessionIndex::new::<_, LocalBackend>(&view, None).for_run();
+            let reader = HistoryPreview {
+                session: &view,
+                key: &key,
+                parts: &parts,
+                readers: Some(&readers),
+                media,
+                media_snapshot: None,
+                request_shapes: &shapes,
+            };
+            let mut phases = HistoryPhases::default();
+            Box::pin(reader.cold_previous(
+                &warming.attempt,
+                warming.replay_seq,
+                &warming.digest(),
+                &mut phases,
+            ))
+            .await
+            .unwrap();
+            phases
+        })
+    });
+    tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, reached.notified())
+        .await
+        .unwrap();
+    let mut phases = HistoryPhases::default();
+    let reader = actor.history_preview();
+    let mut compare =
+        Box::pin(reader.exact_history_ride(&last.attempt, last.replay_seq, &[], &mut phases));
+    let first = futures::poll!(&mut compare);
+    release.send(()).unwrap();
+    let built = tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        first.is_pending(),
+        "the send compared without waiting for the warm build"
+    );
+    assert!(compare.await.unwrap());
+    assert_eq!(built.previous_cold, 1);
+    assert_eq!(phases.previous_cold, 0);
+    assert_eq!(phases.previous_warm, 1);
+    assert_eq!(phases.request_replays, 0);
 }
 
 enum Lifetime {

@@ -2738,8 +2738,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .as_ref()
             .filter(|pending| pending.policy == broca_core::plan_notes::NOTES_UNTIL_REBUILD)
         {
-            let last = self.last_send().await.unwrap_or_else(|error| {
-                tracing::debug!(session = %self.key.session, %error, "the last provider route is unknown");
+            let last = self.last_send().await.unwrap_or_else(|_| {
+                plan_prefix::report_failure(
+                    self.session.head().incarnation.0,
+                    &self.key,
+                    "previous_attempt_unavailable",
+                );
                 None
             });
             let last_model = last.as_ref().map(|last| &last.model);
@@ -4701,6 +4705,7 @@ mod ordered;
 mod park;
 mod pauses;
 mod plan_prefix;
+pub(crate) mod preview_warm;
 mod queued;
 pub(crate) mod recorded_warm;
 mod restart;

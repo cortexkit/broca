@@ -15,13 +15,33 @@ use broca_session_store::{
 use tokio::task::JoinHandle;
 
 use super::{
-    plan_prefix::{HistoryPreview, LastSend},
+    plan_prefix::{report_failure, ComparisonError, HistoryPreview, LastSend},
     ActorSetupStore, Commands, LineageCmd, LineageStatus, StoreActor,
 };
 
 // A replay can temporarily hold two rendered bodies and a folded view. Bound concurrent
 // replays so a burst of sends and refreshes does not build every session's history at once.
-static PREVIEW_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+const PREVIEW_CONCURRENCY: u32 = 2;
+static PREVIEW_SLOTS: tokio::sync::Semaphore =
+    tokio::sync::Semaphore::const_new(PREVIEW_CONCURRENCY as usize);
+
+/// Startup work doesn't queue ahead of previews. Start a background job only when neither
+/// slot is in use, and leave the other slot available to a real send.
+pub(super) async fn background_slot(
+    stopping: &tokio_util::sync::CancellationToken,
+) -> Option<tokio::sync::SemaphorePermit<'static>> {
+    tokio::task::yield_now().await;
+    while !stopping.is_cancelled() {
+        if let Ok(mut slots) = PREVIEW_SLOTS.try_acquire_many(PREVIEW_CONCURRENCY) {
+            return slots.split(1);
+        }
+        tokio::select! {
+            _ = stopping.cancelled() => return None,
+            _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+        }
+    }
+    None
+}
 
 #[derive(Default)]
 pub(super) struct HistoryPhases {
@@ -159,7 +179,7 @@ enum Work {
 }
 
 enum Answer {
-    Compared(Option<bool>),
+    Compared(Result<bool, ComparisonError>),
     NoteRoute(NoteRouteApply),
     RidingRefresh(Result<bool, String>),
 }
@@ -174,8 +194,13 @@ impl Work {
             Self::Compare(comparison) => {
                 let (last, input) = &**comparison;
                 Answer::Compared(
-                    Box::pin(reader.history_rides(&last.attempt, last.replay_seq, input, phases))
-                        .await,
+                    Box::pin(reader.exact_history_ride(
+                        &last.attempt,
+                        last.replay_seq,
+                        input,
+                        phases,
+                    ))
+                    .await,
                 )
             }
             Self::NoteRoute => {
@@ -215,19 +240,31 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let media_renders = phases.preview.history.media_renders;
         match Box::pin(self.history_preview_work(work, mailbox, &mut phases.preview)).await {
             Answer::Compared(rides) => {
-                if matches!(ordered, OrderedHistory::Capture)
-                    && phases.preview.history.media_renders == media_renders
-                {
-                    if let Some(rides) = rides {
-                        phases.ordered_history = OrderedHistory::Compared(Box::new(Comparison {
-                            position: self.session.position(),
-                            generation,
-                            attempt_seq: last.attempt_seq,
-                            replay_seq: last.replay_seq,
-                            input: input.to_vec(),
-                            rides,
-                        }));
+                let reuse = match &rides {
+                    Ok(rides) if phases.preview.history.media_renders == media_renders => {
+                        Some(*rides)
                     }
+                    Err(error) => {
+                        report_failure(
+                            self.session.head().incarnation.0,
+                            &self.key,
+                            error.reason(),
+                        );
+                        // Queueing the input doesn't change the recorded attempt's history or
+                        // media at its cut, so a complete render will still give the same digest mismatch.
+                        error.same_cut_digest_mismatch().then_some(false)
+                    }
+                    _ => None,
+                };
+                if let Some(rides) = reuse.filter(|_| matches!(ordered, OrderedHistory::Capture)) {
+                    phases.ordered_history = OrderedHistory::Compared(Box::new(Comparison {
+                        position: self.session.position(),
+                        generation,
+                        attempt_seq: last.attempt_seq,
+                        replay_seq: last.replay_seq,
+                        input: input.to_vec(),
+                        rides,
+                    }));
                 }
                 rides.unwrap_or(false)
             }

@@ -143,16 +143,9 @@ impl<B: SessionBackend + Send + Sync + 'static> HistoryPreview<'_, B> {
         let shape = if let Some(shape) = self.request_shapes.get(&digest) {
             shape
         } else {
-            let started = Instant::now();
-            let replay = self
-                .replay_shape_request_measured(previous, &digest, phases)
-                .await;
-            phases.replay += started.elapsed();
-            let replay = replay?;
-            let started = Instant::now();
-            let shape = self.rebuild_shape(&replay, phases).await;
-            phases.render += started.elapsed();
-            shape?
+            Box::pin(self.cold_previous(previous, last.replay_seq, &digest, phases))
+                .await?
+                .shape
         };
         let started = Instant::now();
         let rides = shape.rides(&candidate.shape, 0);

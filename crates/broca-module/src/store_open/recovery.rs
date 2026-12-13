@@ -2,6 +2,9 @@
 
 use super::*;
 
+mod startup_shapes;
+pub(super) use startup_shapes::StartupShapes;
+
 /// The rebuildable candidate sets live inside the class roots already covered by backup.
 pub fn prepare_directories(state_root: &Path) -> std::io::Result<()> {
     for class in StorageClass::ALL {
@@ -224,6 +227,7 @@ pub struct StoreRecoverySweep {
     /// The sessions this pass left for a later one, deferred for want of the key or failed.
     /// The pass after the key loads takes only these: the rest are done.
     pub unfinished: Vec<(StorageClass, SessionAddr)>,
+    shape_candidates: Vec<crate::store_actor::preview_warm::Candidate>,
 }
 
 fn now_ms() -> u64 {
@@ -412,6 +416,16 @@ impl crate::registry::LineageRegistry {
                             }
                             let parts = runtime.parts_for(class, cipher)
                                 as &dyn broca_session_loop::parts::Parts;
+                            if startup_shapes::recent_send_hint(&view.operations, now_ms()) {
+                                sweep.shape_candidates.push(
+                                    crate::store_actor::preview_warm::Candidate {
+                                        class,
+                                        addr: addr.clone(),
+                                        key: key.clone(),
+                                        triple: triple.clone(),
+                                    },
+                                );
+                            }
                             let owed = recovery_owed(
                                 &view.operations,
                                 runtime.billing.is_some(),

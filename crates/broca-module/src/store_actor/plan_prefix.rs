@@ -16,6 +16,31 @@ use broca_session_store::{
 };
 use serde_json::Value;
 
+mod previous_shape;
+pub(super) use previous_shape::{report_failure, PreviousError};
+
+#[derive(Debug)]
+pub(super) enum ComparisonError {
+    Previous(PreviousError),
+    Unavailable(&'static str),
+}
+
+impl ComparisonError {
+    pub(super) fn same_cut_digest_mismatch(&self) -> bool {
+        matches!(
+            self,
+            Self::Previous(PreviousError::DigestMismatch { exact_cut: true })
+        )
+    }
+
+    pub(super) fn reason(&self) -> &'static str {
+        match self {
+            Self::Previous(error) => error.reason(),
+            Self::Unavailable(reason) => reason,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct LastSend {
     pub attempt: broca_session_store::record::Attempt,
@@ -184,6 +209,7 @@ impl<B: SessionBackend + Send + Sync + 'static> HistoryPreview<'_, B> {
         }))
     }
 
+    #[cfg(test)]
     pub(super) async fn history_rides(
         &self,
         attempt: &broca_session_store::record::Attempt,
@@ -191,23 +217,19 @@ impl<B: SessionBackend + Send + Sync + 'static> HistoryPreview<'_, B> {
         input: &[Message],
         phases: &mut super::send_preview::HistoryPhases,
     ) -> Option<bool> {
-        phases.comparisons += 1;
-        match Box::pin(self.exact_history_ride(attempt, replay_seq, input, phases)).await {
-            Ok(rides) => Some(rides),
-            Err(error) => {
-                tracing::debug!(session = %self.key.session, %error, "the previous request could not be compared");
-                None
-            }
-        }
+        Box::pin(self.exact_history_ride(attempt, replay_seq, input, phases))
+            .await
+            .ok()
     }
 
-    async fn exact_history_ride(
+    pub(super) async fn exact_history_ride(
         &self,
         attempt: &broca_session_store::record::Attempt,
         replay_seq: Option<u64>,
         input: &[Message],
         phases: &mut super::send_preview::HistoryPhases,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, ComparisonError> {
+        phases.comparisons += 1;
         let current_freeze = self.session.operations().run.as_ref().is_some_and(|run| {
             run.run_id == attempt.run_id
                 && run.refrozen_render.is_none()
@@ -217,7 +239,8 @@ impl<B: SessionBackend + Send + Sync + 'static> HistoryPreview<'_, B> {
                     .as_ref()
                     .is_some_and(|start| !start.declares_mid_run_apply())
         });
-        let target = routed_model(attempt)?;
+        let target = routed_model(attempt)
+            .map_err(|_| ComparisonError::Unavailable("previous_route_unavailable"))?;
         let digest: String = attempt
             .request_body_sha256
             .0
@@ -229,53 +252,33 @@ impl<B: SessionBackend + Send + Sync + 'static> HistoryPreview<'_, B> {
         let held = self
             .request_shapes
             .get_with_history(&digest, replay_seq.filter(|_| !current_freeze));
-        if held.is_some() {
-            phases.previous_warm += 1;
-        } else {
-            phases.previous_cold += 1;
-        }
-        let cached_config = held.as_ref().and_then(|held| held.history.as_ref());
-        let replay = if held.is_none() || (!current_freeze && cached_config.is_none()) {
-            let started = std::time::Instant::now();
-            let replay = self
-                .replay_shape_request_measured(attempt, &digest, phases)
-                .await;
-            phases.replay += started.elapsed();
-            Some(replay?)
-        } else {
-            None
-        };
-        let previous = match (held.as_ref(), replay.as_ref()) {
-            (Some(held), replay) => {
-                if let Some(replay) = replay {
-                    self.remember_replay_history(replay);
-                }
-                Arc::clone(&held.shape)
+        let (previous, previous_config) = match held.map(|held| (held.shape, held.history)) {
+            Some((shape, _)) if current_freeze => {
+                phases.previous_warm += 1;
+                (shape, None)
             }
-            (None, Some(replay)) => {
-                let started = std::time::Instant::now();
-                let rebuilt = self.rebuild_shape(replay, phases).await;
-                phases.render += started.elapsed();
-                rebuilt?
+            Some((shape, Some(history))) => {
+                phases.previous_warm += 1;
+                let config = serde_json::from_str(history.render_config.get()).map_err(|_| {
+                    ComparisonError::Unavailable("previous_render_config_unavailable")
+                })?;
+                (shape, Some(Arc::new(config)))
             }
-            (None, None) => unreachable!("a cache miss needs a replay"),
+            _ => {
+                let baseline = Box::pin(self.cold_previous(attempt, replay_seq, &digest, phases))
+                    .await
+                    .map_err(ComparisonError::Previous)?;
+                (baseline.shape, Some(baseline.config))
+            }
         };
-        let cached_config = cached_config
-            .map(|history| serde_json::from_str::<Value>(history.render_config.get()))
-            .transpose()
-            .map_err(|error| error.to_string())?;
-        let previous_config = replay
-            .as_ref()
-            .map(|replay| (&replay.request).into())
-            .or_else(|| {
-                cached_config
-                    .as_ref()
-                    .map(|render_config| HistoryRequestConfig {
-                        run_id: &attempt.run_id,
-                        step_id: attempt.step_id,
-                        render_config,
-                    })
-            });
+        let previous_config =
+            previous_config
+                .as_deref()
+                .map(|render_config| HistoryRequestConfig {
+                    run_id: &attempt.run_id,
+                    step_id: attempt.step_id,
+                    render_config,
+                });
         let started = std::time::Instant::now();
         let history = broca_session_loop::run::next_history_request(
             self.session,
@@ -287,8 +290,9 @@ impl<B: SessionBackend + Send + Sync + 'static> HistoryPreview<'_, B> {
         .await;
         phases.replay += started.elapsed();
         let (opts, config, tags) =
-            history.map_err(|error| format!("render the next request's history: {error:?}"))?;
-        let frozen = render_config(&config, target.as_ref())?;
+            history.map_err(|_| ComparisonError::Unavailable("candidate_history_unavailable"))?;
+        let frozen = render_config(&config, target.as_ref())
+            .map_err(|_| ComparisonError::Unavailable("candidate_route_unavailable"))?;
         phases.family = Some(frozen.family_id);
         let started = std::time::Instant::now();
         // The comparison holds the previous and candidate shapes. Keep the media renderer
@@ -310,7 +314,8 @@ impl<B: SessionBackend + Send + Sync + 'static> HistoryPreview<'_, B> {
             shape
         });
         phases.render += started.elapsed();
-        let candidate = rendered?;
+        let candidate =
+            rendered.map_err(|_| ComparisonError::Unavailable("candidate_shape_unavailable"))?;
         phases.candidate.rows += candidate.messages.len();
         let started = std::time::Instant::now();
         let joined_phases = &mut *phases;
@@ -349,7 +354,7 @@ impl<B: SessionBackend + Send + Sync + 'static> HistoryPreview<'_, B> {
         ))
         .await;
         phases.render += started.elapsed();
-        rides
+        rides.map_err(|_| ComparisonError::Unavailable("candidate_with_input_unavailable"))
     }
 
     pub(super) async fn replay_shape_request_measured(
@@ -389,13 +394,15 @@ impl<B: SessionBackend + Send + Sync + 'static> HistoryPreview<'_, B> {
     pub(super) async fn rebuild_shape(
         &self,
         replay: &super::recorded_warm::RequestReplay,
+        replay_seq: Option<u64>,
         phases: &mut super::send_preview::HistoryPhases,
-    ) -> Result<Arc<RequestShape>, String> {
+    ) -> Result<Arc<RequestShape>, PreviousError> {
         let request = &replay.request;
         let frozen = render_config(
             &request.config.frozen_render_config,
             request.route.as_ref().map(|route| &route.model),
-        )?;
+        )
+        .map_err(PreviousError::Render)?;
         let (tags, through) = replay.media.as_ref().map_or((false, 0), |media| {
             (media.render_tags, media.before_attempt)
         });
@@ -403,7 +410,15 @@ impl<B: SessionBackend + Send + Sync + 'static> HistoryPreview<'_, B> {
         let body = Box::pin(self.shape_body(&frozen, &request.opts, tags, through, phases)).await;
         phases.wire_render += started.elapsed();
         let started = std::time::Instant::now();
-        let shape = request_shape::from_recorded_body(frozen.family_id, request, &body?);
+        let body = body.map_err(PreviousError::Render)?;
+        let shape = if broca_core::render::request_digest_hex(&body) == request.request_body_sha256
+        {
+            request_shape::from_body(frozen.family_id, &body).map_err(PreviousError::Shape)
+        } else {
+            Err(PreviousError::DigestMismatch {
+                exact_cut: replay_seq == Some(replay.attempt_seq),
+            })
+        };
         phases.shape += started.elapsed();
         let shape = shape?;
         let shape = Arc::new(shape);

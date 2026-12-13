@@ -349,7 +349,8 @@ async fn recover_sessions(
         None => registry.recover_store_crash_orphans().await,
     };
     match sweep {
-        Ok(sweep) => {
+        Ok(mut sweep) => {
+            let _shape_warm = registry.start_recovery_shape_warm(&mut sweep);
             let opened_for = sweep
                 .opened_for
                 .iter()

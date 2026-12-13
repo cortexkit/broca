@@ -78,6 +78,7 @@ pub struct StoreRuntime {
     authorization: crate::store_authorization::AuthorizationCache,
     parked_pages: crate::store_read::parked_page::ParkedPages,
     parked_status: parked_status::ParkedStatus,
+    startup_shapes: recovery::StartupShapes,
     /// Where each session's run events go once their records are durable; none in tests and
     /// while run events are off.
     run_events: Option<Arc<dyn crate::store_run_events::RunEventSink>>,
@@ -315,6 +316,7 @@ impl StoreRuntime {
             authorization: Default::default(),
             parked_pages: Default::default(),
             parked_status: Default::default(),
+            startup_shapes: Default::default(),
             #[cfg(all(test, feature = "test-clock"))]
             log_reads: Arc::default(),
             #[cfg(all(test, feature = "test-clock"))]
