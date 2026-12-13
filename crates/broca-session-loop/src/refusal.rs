@@ -87,11 +87,20 @@ impl Route {
         provider: &P,
         step_id: u64,
         fallback_allowed: bool,
+        prompt: &[broca_protocol::Message],
         clock: impl FnOnce() -> client::Clock,
     ) -> Result<Self, LoopError> {
         if let Some(plan) = provider.refusal_fallback_plan() {
             let clock = clock();
-            return client::decide(writer.operations(), provider, plan, fallback_allowed, clock);
+            return client::decide(
+                writer.operations(),
+                writer.conversation(),
+                prompt,
+                provider,
+                plan,
+                fallback_allowed,
+                clock,
+            );
         }
         let configured = provider.refusal_fallback_model();
         let fallback = configured.clone().filter(|_| fallback_allowed);

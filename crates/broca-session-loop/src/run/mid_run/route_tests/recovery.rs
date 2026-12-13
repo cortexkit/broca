@@ -69,6 +69,7 @@ async fn routes(
             cut_step: Some(2),
             step: 2,
             applied_eligibility: true,
+            prompt: &[],
             admission: &admission,
         },
         || Clock {

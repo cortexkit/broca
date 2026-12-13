@@ -51,6 +51,8 @@ fn decide_on(operations: &Operations, account: Option<&str>) -> Route {
     };
     decide(
         operations,
+        &broca_session_store::fold::conversation::Conversation::new(false),
+        &[],
         &broca_core::provider::StubProvider::new(Vec::new()),
         plan(),
         true,

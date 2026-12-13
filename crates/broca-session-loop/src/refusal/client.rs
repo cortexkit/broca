@@ -5,7 +5,9 @@
 //! the round runs and can go on, else to the episode's own model. A round that can't go on
 //! (its clock ran out, the step is sent on another account or with another compaction view than
 //! the round's last step, the serving model can't take the request, or the plan no longer lets
-//! the step go there) ends before the step, and the step records the ended schedule. What a refusal
+//! the step go there) ends before the step. The round also ends when the latest assistant message
+//! still carries the source model's signed reasoning: the fallback cannot read it. The next
+//! step tries the source model again and records the resulting schedule. What a refusal
 //! on the episode's own model does (retried and served, deferred to the next request, or left
 //! standing) is decided by the run loop and recorded here, and the step's commit turns it into
 //! the schedule the step records.
@@ -49,6 +51,8 @@ pub(crate) struct Client {
     clock: Clock,
     /// The schedule the step starts from when the decision ended the round before it.
     start: Option<RefusalFallbackSchedule>,
+    /// The round ended because the latest assistant message still has the source's reasoning.
+    pub probe_for_reasoning: bool,
     pub refusal: Refusal,
     /// How many prompt messages the refused request held, which a round it starts keeps as
     /// the episode's own model's prefix.
@@ -228,6 +232,8 @@ fn fits(target: &ClientTarget, input: Option<u64>) -> bool {
 /// Where a `client`-mode episode's next step goes (see the module doc).
 pub(super) fn decide<P: Provider>(
     operations: &broca_session_store::fold::operations::Operations,
+    conversation: &broca_session_store::fold::conversation::Conversation,
+    prompt: &[broca_protocol::Message],
     provider: &P,
     plan: ClientPlan,
     fallback_allowed: bool,
@@ -244,6 +250,7 @@ pub(super) fn decide<P: Provider>(
         plan,
         clock,
         start: None,
+        probe_for_reasoning: false,
         refusal: Refusal::None,
         kept_prefix: None,
         kept_digest: None,
@@ -282,7 +289,18 @@ pub(super) fn decide<P: Provider>(
                     && !viewed
                     && !refusal_fallback::idle_expired(schedule, clock_now) =>
             {
-                serving = Some(model);
+                if provider.reasoning_is_prefix_bound()
+                    && return_path::latest_has_source_reasoning(
+                        conversation,
+                        prompt,
+                        &schedule.source,
+                    )
+                {
+                    client.probe_for_reasoning = true;
+                    client.start = Some(refusal_fallback::end_round(schedule, clock_now));
+                } else {
+                    serving = Some(model);
+                }
             }
             _ => client.start = Some(refusal_fallback::end_round(schedule, clock_now)),
         }

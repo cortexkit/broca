@@ -16,6 +16,7 @@
 //! message empty.
 
 use broca_protocol::content::{ContentBlock, Message, Role};
+use broca_protocol::request::ModelHandle;
 use broca_session_store::fold::conversation::Conversation;
 use broca_session_store::record::RemovedReasoning;
 
@@ -52,6 +53,36 @@ fn lines_up(stored: &[ContentBlock], sent: &[ContentBlock], marks: &[u32]) -> bo
                 _ => false,
             }
         })
+}
+
+/// Anthropic checks the latest assistant's signed reasoning even after a new user message.
+/// A continued answer has the fallback's origin, but only the blocks marked at commit came
+/// from the fallback. The other signed blocks came from the round's source model.
+pub(super) fn latest_has_source_reasoning(
+    conversation: &Conversation,
+    prompt: &[Message],
+    source: &ModelHandle,
+) -> bool {
+    let Some(message) = prompt
+        .iter()
+        .rfind(|message| message.role == Role::Assistant)
+    else {
+        return false;
+    };
+    let marks = message
+        .ordinal
+        .and_then(|ordinal| conversation.window_entry(ordinal + 1))
+        .and_then(|(stored, entry)| {
+            let marks = entry.fallback_reasoning.as_slice();
+            lines_up(&stored.held()?.content, &message.content, marks).then_some(marks)
+        })
+        .unwrap_or_default();
+    (message.origin.as_ref() == Some(source) || !marks.is_empty())
+        && message
+            .content
+            .iter()
+            .enumerate()
+            .any(|(at, block)| is_reasoning(block) && !marks.contains(&(at as u32)))
 }
 
 /// Leaves the fallback reasoning out of `prompt` (see the module doc), returning each block left

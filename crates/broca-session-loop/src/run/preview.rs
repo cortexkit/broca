@@ -223,24 +223,20 @@ enum RoutePreview<'a> {
     History(HistoryRequestConfig<'a>),
 }
 
-pub(super) async fn historical_fallback_allowed<W: Writer, P: Provider>(
+pub(super) async fn historical_route_inputs<W: Writer, P: Provider>(
     writer: &W,
     parts: &dyn Parts,
     bind: &BindIdentity,
     provider: &P,
     step: u64,
-) -> Result<bool, LoopError> {
+) -> Result<(bool, Vec<Message>), LoopError> {
     let (source, admission) =
         base_request(writer, parts, bind, step, true, false, RoutePreview::Frozen).await?;
     let fallback = plan_notes::for_fallback(writer, &admission, provider, &source)?;
     let source = plan_notes::project(writer, &admission, source)?;
-    Ok(plan_notes::fallback_allowed(
-        writer,
-        &admission,
-        &source,
-        fallback.as_ref(),
-        false,
-    ))
+    let allowed =
+        plan_notes::fallback_allowed(writer, &admission, &source, fallback.as_ref(), false);
+    Ok((allowed, source.prompt))
 }
 
 async fn base_request<W: Writer>(

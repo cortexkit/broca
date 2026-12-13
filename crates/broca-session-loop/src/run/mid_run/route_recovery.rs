@@ -8,6 +8,7 @@ pub(in crate::run) struct FirstRoute<'a> {
     pub(in crate::run) cut_step: Option<u64>,
     pub(in crate::run) step: u64,
     pub(in crate::run) applied_eligibility: bool,
+    pub(in crate::run) prompt: &'a [Message],
     pub(in crate::run) admission: &'a Admission,
 }
 
@@ -23,6 +24,7 @@ pub(in crate::run) async fn first_route<W: Writer, P: Provider>(
         cut_step,
         step,
         applied_eligibility,
+        prompt,
         admission,
     } = at;
     let apply = admission
@@ -39,7 +41,7 @@ pub(in crate::run) async fn first_route<W: Writer, P: Provider>(
         ))
         .await;
     }
-    Route::decide(writer, provider, step, applied_eligibility, clock)
+    Route::decide(writer, provider, step, applied_eligibility, prompt, clock)
 }
 
 async fn choose_before_apply<W: Writer, P: Provider>(
@@ -53,8 +55,8 @@ async fn choose_before_apply<W: Writer, P: Provider>(
 ) -> Result<Route, LoopError> {
     let log = writer.log_before(apply.apply_seq).await?;
     let before = Before::apply_cut(writer, &log, apply.apply_seq, at.step)?;
-    let allowed =
-        super::super::preview::historical_fallback_allowed(&before, parts, bind, provider, at.step)
+    let (allowed, prompt) =
+        super::super::preview::historical_route_inputs(&before, parts, bind, provider, at.step)
             .await?;
     let mut route = if provider.refusal_fallback_plan().is_some() {
         let mut clock = clock();
@@ -69,11 +71,16 @@ async fn choose_before_apply<W: Writer, P: Provider>(
             .is_some_and(|(original, resumed)| {
                 broca_records::account_identity::same_account(original, resumed)
             });
-        Route::decide(&before, provider, at.step, allowed && same_account, || {
-            clock
-        })
+        Route::decide(
+            &before,
+            provider,
+            at.step,
+            allowed && same_account,
+            &prompt,
+            || clock,
+        )
     } else {
-        Route::decide(&before, provider, at.step, allowed, clock)
+        Route::decide(&before, provider, at.step, allowed, &prompt, clock)
     }?;
     route.refresh_legacy_resend(writer, provider, at.applied_eligibility);
     Ok(route)

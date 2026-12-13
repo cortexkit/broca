@@ -908,6 +908,204 @@ async fn a_crash_on_the_first_request_back_resumes_it_with_the_marker() {
         .await;
 }
 
+fn signed(signature: &str) -> ContentBlock {
+    ContentBlock::Reasoning {
+        text: format!("{signature} thought").into(),
+        signature: Some(signature.into()),
+    }
+}
+
+fn round_with_tool_result(continued: bool) -> Vec<Vec<NormalizedEvent>> {
+    let prefill = if continued {
+        vec![signed("own")]
+    } else {
+        Vec::new()
+    };
+    vec![
+        refused("a0", prefill, Some("cyber"), true),
+        answer(
+            "a1",
+            vec![signed("fallback"), call("c1", "read", json!({"path": "a"}))],
+            FinishReason::ToolCalls,
+        ),
+    ]
+}
+
+fn assert_tool_answer_sent_to_source(request: &CallOptions) {
+    assert_eq!(routed(request)["routed"], "Source");
+    let assistant = request
+        .prompt
+        .iter()
+        .rfind(|message| message.role == Role::Assistant)
+        .unwrap();
+    assert_eq!(
+        assistant.content,
+        [signed("own"), call("c1", "read", json!({"path": "a"}))]
+    );
+}
+
+#[tokio::test]
+async fn mixed_round_step_probes_the_own_model_after_tool_results() {
+    let mut steps = round_with_tool_result(true);
+    steps.push(text_step("a2", "done"));
+    let (source, retries) = run(&[], steps).await;
+    assert_eq!(retries.len(), 1);
+    assert_eq!(retries[0].prefill, Some(1));
+    assert_eq!(
+        named(&source.outcome.records, "Assistant")[0]["fallback_reasoning"],
+        json!([1])
+    );
+    let requests = &source.outcome.requests;
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[2].prompt.last().unwrap().role, Role::Tool);
+    assert_tool_answer_sent_to_source(&requests[2]);
+    assert_eq!(
+        step_fallbacks(&source.outcome.records)[1]["refusal_fallback"]["phase"],
+        json!({"kind": "probe", "clean": 1})
+    );
+}
+
+#[tokio::test]
+async fn mixed_round_step_probes_the_own_model_on_a_new_run() {
+    let mut steps = round_with_tool_result(true);
+    // Leave the mixed assistant message and its results as the last answer of the first run.
+    steps.push(rejected(400, "scripted failure"));
+    steps.push(text_step("a2", "done"));
+    let outcome = CLIENT
+        .scope(
+            script(&[]),
+            drive_runs(
+                scenario(steps),
+                &[
+                    ("r1", vec![user("first task")]),
+                    ("r2", vec![user("new task")]),
+                ],
+                |_, _| {},
+            ),
+        )
+        .await;
+    assert_eq!(outcome.requests.len(), 4);
+    let first = &outcome.requests[3];
+    assert_eq!(
+        first.prompt.last().unwrap().content,
+        user("new task").content
+    );
+    assert_tool_answer_sent_to_source(first);
+}
+
+#[tokio::test]
+async fn mixed_round_step_refused_on_the_own_model_can_retry() {
+    let mut steps = round_with_tool_result(true);
+    steps.push(refused("a2", Vec::new(), Some("cyber"), true));
+    steps.push(text_step("a3", "served the probe"));
+    let (source, retries) = run(&[], steps).await;
+    assert_tool_answer_sent_to_source(&source.outcome.requests[2]);
+    assert_eq!(retries.len(), 2);
+    assert_eq!(retries[1].model, FIRST);
+    assert!(retries[1].credited);
+    assert_eq!(
+        step_fallbacks(&source.outcome.records)[1]["route"]["reason"],
+        "refusal"
+    );
+}
+
+#[tokio::test]
+async fn a_round_step_after_only_fallback_reasoning_keeps_its_target() {
+    let mut steps = round_with_tool_result(false);
+    steps.push(text_step("a2", "done"));
+    let (source, _) = run(&[], steps).await;
+    assert_eq!(
+        named(&source.outcome.records, "Assistant")[0]["fallback_reasoning"],
+        json!([0])
+    );
+    assert_eq!(
+        routed(&source.outcome.requests[2]),
+        json!({"routed": "Fallback", "target": FIRST})
+    );
+    assert_eq!(
+        step_fallbacks(&source.outcome.records)[1]["refusal_fallback"]["phase"],
+        json!({"kind": "fallback", "remaining": 8})
+    );
+}
+
+#[tokio::test]
+async fn a_round_step_after_only_own_reasoning_probes_the_own_model() {
+    let (source, retries) = run(
+        &[],
+        vec![
+            refused(
+                "a0",
+                vec![signed("own"), call("c1", "read", json!({"path": "a"}))],
+                Some("cyber"),
+                false,
+            ),
+            text_step("a1", "done"),
+        ],
+    )
+    .await;
+    assert!(retries.is_empty());
+    assert_eq!(
+        step_fallbacks(&source.outcome.records)[0]["refusal_fallback"]["deferred"],
+        true
+    );
+    assert_tool_answer_sent_to_source(&source.outcome.requests[1]);
+}
+
+#[tokio::test]
+async fn mixed_round_step_resumes_with_the_same_request_bytes() {
+    let frozen = planned_frozen();
+    let mut steps = round_with_tool_result(true);
+    steps.push(text_step("a2", "done"));
+    let steps: Vec<_> = steps
+        .into_iter()
+        .map(|step| attempted(step, complete()))
+        .collect();
+    FROZEN
+        .scope(
+            serde_json::to_value(&frozen).unwrap(),
+            CLIENT.scope(script(&[]), async {
+                let scenario = scenario(steps.clone());
+                let source = Box::pin(new_source(&scenario, None, steps)).await;
+                let start = source
+                    .records
+                    .iter()
+                    .rposition(|record| matches!(record, Record::StepStart(_)))
+                    .unwrap();
+                // A crash after routing but before the send leaves the step start and no attempt.
+                let cut = *source.batch_ends.iter().find(|&&end| end > start).unwrap();
+                let resumed = Box::pin(new_source(
+                    &scenario,
+                    Some(source.cut(cut)),
+                    vec![attempted(text_step("a3", "resumed"), complete())],
+                ))
+                .await;
+                let original = source.outcome.requests.last().unwrap();
+                let first = resumed.outcome.requests.first().unwrap();
+                assert_tool_answer_sent_to_source(original);
+                assert_tool_answer_sent_to_source(first);
+                assert_eq!(rendered(&frozen, first), rendered(&frozen, original));
+                let attempt = resumed
+                    .records
+                    .iter()
+                    .rev()
+                    .find_map(|record| match record {
+                        Record::Attempt(attempt) => Some(attempt),
+                        _ => None,
+                    })
+                    .unwrap();
+                assert_eq!(attempt.removed_reasoning.len(), 1);
+                assert_eq!(attempt.removed_reasoning[0].part, 1);
+                let rebuilt = rebuilt_last(&resumed).await;
+                assert!(rebuilt.route.is_none());
+                assert_eq!(
+                    rendered(&frozen, &rebuilt.opts),
+                    rendered(&frozen, original)
+                );
+            }),
+        )
+        .await;
+}
+
 /// Reasoning the target wrote is marked on the committed answer, and the request back to the
 /// run's own model leaves it out where the own model's reasoning comes first in the turn; the
 /// own model's reasoning and every other block stay.

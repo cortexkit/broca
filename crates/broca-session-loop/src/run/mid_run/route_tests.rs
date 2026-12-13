@@ -73,7 +73,7 @@ async fn applying_the_plan_restores_a_fallback_blocked_by_its_notes() {
         StepRoute::Fallback
     );
     writer.operations.refusal_schedule = Some(serde_json::to_value(schedule).unwrap());
-    let mut route = Route::decide(&writer, &provider, 2, false, Default::default).unwrap();
+    let mut route = Route::decide(&writer, &provider, 2, false, &[], Default::default).unwrap();
     assert!(
         route.fallback.is_none(),
         "the fallback could not carry the pending plan's notes"

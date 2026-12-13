@@ -2416,6 +2416,7 @@ where
                     .filter(|_| (next_boundary || replaying_spend_limit) && call_ready),
                 step: step_id,
                 applied_eligibility: fallback_allowed,
+                prompt: &opts.prompt,
                 admission,
             },
             || {
@@ -2540,9 +2541,20 @@ where
                 return spend_limit::park(writer, seams, admission, limit, None).await;
             }
         }
+        let mut probe_for_reasoning = route
+            .client
+            .as_ref()
+            .is_some_and(|client| client.probe_for_reasoning);
         let outcome = loop {
             if let Some(error) = signed_floor::ready(&readiness, seams.provider, admission, &opts) {
                 break Err(StepFailure::Error(Box::new(error), 0, None));
+            }
+            if std::mem::take(&mut probe_for_reasoning) {
+                tracing::info!(
+                    session_addr = %broca_core::session_addr(&seams.bind),
+                    run_id = %admission.run_id,
+                    "probing the run's model because the latest assistant message contains its signed reasoning"
+                );
             }
             let outcome = model_step(
                 writer,
