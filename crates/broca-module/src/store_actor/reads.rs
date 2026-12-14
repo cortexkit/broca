@@ -57,6 +57,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 step: active.step.lock().unwrap().clone(),
             });
         let entry_speaks_for = self.entry_attribution(request).await;
+        let store = self
+            .registry
+            .as_ref()
+            .and_then(|registry| registry.store_runtime());
         let context = crate::store_reads::ReadContext {
             labels: crate::store_awaits::Labels(Some(self.executor.clone()), None),
             token_counts: Some(&self.compaction_session.runtime.tokens),
@@ -67,6 +71,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 .settled
                 .as_deref()
                 .map(|settled| (settled, addr.as_str())),
+            heads: store.as_deref().map(|store| store.heads()),
             session_name: &self.key.session,
             live_step: live_step.as_ref(),
             stream_head: self.fanout.as_ref().and_then(|fanout| fanout.head()),
@@ -204,6 +209,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             held: false,
             open: false,
             settled: Some((store.settled_runs(), addr.as_str())),
+            heads: Some(store.heads()),
             session_name: &self.key.session,
             live_step: None,
             // The cursor the actor's subscribers stand at, which a read of the same records

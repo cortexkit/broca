@@ -646,6 +646,7 @@ async fn an_actor_served_reads_head_is_the_head_a_fresh_view_computes() {
         held: true,
         open: true,
         settled: None,
+        heads: None,
         session_name: "s",
         live_step: None,
         stream_head: None,

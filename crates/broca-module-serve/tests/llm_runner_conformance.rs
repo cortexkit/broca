@@ -19,6 +19,8 @@
 //! `SUBC_CORE_BIN` and `FAKE_AFT_STUB_BIN` name the staged daemon/stand-in fixtures.
 //! `BROCA_REQUIRE_SUBC=1` makes missing fixtures fail rather than silently pass a skip.
 mod delivery_rig;
+#[path = "common/head_cut.rs"]
+mod native_head_cut;
 #[path = "common/send_reply.rs"]
 mod send_reply;
 mod step_transform_rig;
@@ -353,6 +355,8 @@ mod descriptors;
 mod evidence;
 #[path = "llm_runner_conformance/fork_answer.rs"]
 mod fork_answer;
+#[path = "llm_runner_conformance/head_cut.rs"]
+mod head_cut;
 #[path = "llm_runner_conformance/held_late_results.rs"]
 mod held_late_results;
 /// The idle keep-warm cases move the daemon's clock through its `test-clock` control file.
@@ -1492,6 +1496,9 @@ impl subc_client_rs::ModuleHandler for ToolProvider {
         body: Vec<u8>,
     ) -> subc_client_rs::HandlerOutcome {
         let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        if let Some(answer) = head_cut::compaction_reply(&request) {
+            return subc_client_rs::HandlerOutcome::Response(serde_json::to_vec(&answer).unwrap());
+        }
         if let Some(outcome) = held_late_results::serve_feed(&self.shared, &request).await {
             return outcome;
         }
@@ -1639,7 +1646,11 @@ fn tool_manifest_for(module_id: &str) -> subc_protocol::manifest::ModuleManifest
     use subc_protocol::manifest::{Concurrency, ExecutionMode, IdentityScope, ProviderRole, Tool};
     subc_protocol::manifest::ModuleManifest::builder(module_id, env!("CARGO_PKG_VERSION"))
         .capabilities(Some(subc_protocol::manifest::CapabilityDeclarations {
-            provides: vec!["call-yield/v1".into(), "held-release/v1".into()],
+            provides: vec![
+                "call-yield/v1".into(),
+                "held-release/v1".into(),
+                "compaction-provider/v2".into(),
+            ],
             requires: vec![],
             must_never_reach: vec![],
         }))
@@ -3937,9 +3948,8 @@ impl LlmRunnerSubject for BrocaSubject {
             // role.describe declares plan_view. Its cases read session.plan_view through
             // ordinary routes and need nothing more from the subject.
             Capability::PlanView,
-            // role.describe declares tag_read. The adapter can't seed a person's numbered entry
-            // or observe the numbers a request showed, so the resolving cases report
-            // inapplicable by name; the refusal and owner cases run on ordinary routes.
+            // The cut cases render model-visible part numbers from a compaction plan.
+            // The refusal and owner cases use ordinary routes.
             Capability::TagRead,
             Capability::TagReadHistory,
             // role.describe declares cache_policy. Its cases drive ordinary sends with a
@@ -4157,6 +4167,9 @@ impl LlmRunnerSubject for BrocaSubject {
     /// the scripted provider the sessions apart) rides on the creating send, inside the plan
     /// when the send carries one, and later runs keep the key frozen from it.
     fn send_fields(&self, session: &str, first: bool) -> Map<String, Value> {
+        if head_cut::uses_numbered_head(session) {
+            return head_cut::send_fields(self, session, first);
+        }
         if let Some(model) = plan_notes::model_for_session(session) {
             return plan_notes::send_fields(model, first);
         }
@@ -4824,9 +4837,10 @@ impl LlmRunnerSubject for BrocaSubject {
 
     async fn install_script(&self, session: &str, script: Script) -> Result<(), HarnessError> {
         *self.shared.default_text_module.lock().unwrap() = None;
-        // Turns are otherwise matched by the assistant messages a request carries. A fork's
-        // asks all extend the head's last request, so they are matched by requests served.
-        if script.turns.iter().any(|turn| turn.model_failure.is_some())
+        // A fork's asks extend the same head, and a cut hides earlier assistant messages.
+        // Neither can index the script by counting the assistant messages in each request.
+        if head_cut::uses_numbered_head(session)
+            || script.turns.iter().any(|turn| turn.model_failure.is_some())
             || fork_answer::fixture_session(session)
         {
             self.shared
@@ -4922,6 +4936,19 @@ impl LlmRunnerSubject for BrocaSubject {
             }
         }
         (numbers.len() == 1).then(|| *numbers.iter().next().unwrap())
+    }
+
+    async fn compact_in_host(&self, handle: &Live, session: &str) -> Result<(), HarnessError> {
+        head_cut::compact(self, handle, session).await
+    }
+
+    async fn seed_tag_read_person(
+        &self,
+        handle: &Live,
+        session: &str,
+        marker: &str,
+    ) -> Result<Option<(String, u32)>, HarnessError> {
+        head_cut::seed_person(self, handle, session, marker).await
     }
 
     async fn tool_invocations(&self, arguments: &Value) -> usize {

@@ -14,6 +14,7 @@ fn facts(selection: Option<PlanModel>, run_model: Option<HeadModel>) -> HeadFact
             usage: None,
         },
         prompt_len: 0,
+        model_cut: None,
         interrupt_reason: None,
         selection,
         run_model,
@@ -125,4 +126,38 @@ fn kept_heads_forget_the_least_recently_used_first() {
     let counts = heads.counts();
     assert_eq!(counts.held, memory);
     assert_eq!(counts.kept.get("read"), Some(&(HEADS_KEPT as u64 + 3)));
+}
+
+#[test]
+fn head_cut_cache_uses_the_marker_and_history_identity() {
+    let heads = KeptHeads::default();
+    let key = CutKey {
+        incarnation: [1; 16],
+        history_version: 3,
+        view_version: 4,
+        first: 7,
+    };
+    let initial = heads.cut_cell("chat", key);
+    let cut = HeadCut::new("last-hidden", "stored-digest", 8);
+    initial.set(cut.clone()).unwrap();
+    assert_eq!(heads.cut_cell("chat", key).get(), Some(&cut));
+    assert!(heads.cut_cell("other-chat", key).get().is_none());
+    for changed in [
+        CutKey {
+            view_version: 5,
+            first: 9,
+            ..key
+        },
+        CutKey {
+            history_version: 6,
+            ..key
+        },
+        CutKey {
+            incarnation: [2; 16],
+            ..key
+        },
+    ] {
+        assert!(heads.cut_cell("chat", changed).get().is_none());
+        heads.cut_cell("chat", key).set(cut.clone()).unwrap();
+    }
 }

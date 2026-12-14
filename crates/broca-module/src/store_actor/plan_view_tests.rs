@@ -155,6 +155,7 @@ async fn ask(commands: &Harness, request: StoreReadRequest) -> StoreReadReply {
                 held: true,
                 open: true,
                 settled: None,
+                heads: None,
                 session_name: "s1",
                 live_step: live_step.as_ref(),
                 stream_head: None,

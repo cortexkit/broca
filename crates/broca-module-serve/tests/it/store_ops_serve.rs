@@ -34,6 +34,7 @@ use subc_transport::{read_frame, write_frame};
 use tokio::sync::mpsc;
 
 mod app_readers;
+mod head_cut;
 mod send_status;
 mod tag_read_history;
 

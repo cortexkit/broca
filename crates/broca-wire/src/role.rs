@@ -135,9 +135,12 @@ pub struct HeadResponse {
     /// The ordinal of the newest message; absent on an empty transcript.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_ordinal: Option<u64>,
-    /// Public ordinals start at 1; model compaction never cuts read visibility.
+    /// First ordinal retained for the model. Public reads still start at 1.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_ordinal: Option<u64>,
+    /// The last stored entry hidden by the model's compaction marker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut: Option<cortexkit_role_llm_runner::read::HeadCut>,
     /// A high-water version of the active history; appends never change it.
     pub history_version: u64,
     /// The last durable control unit, the same cursor a `session.read` page carries.
@@ -198,6 +201,7 @@ impl Default for HeadResponse {
             lineage_id: None,
             last_ordinal: None,
             first_ordinal: None,
+            cut: None,
             history_version: 0,
             head: None,
             last_run_state: None,
@@ -966,6 +970,7 @@ mod pinned_reply_bytes {
                 lineage_id: None,
                 last_ordinal: Some(4),
                 first_ordinal: Some(1),
+                cut: None,
                 history_version: 1,
                 head: Some(CursorWire::new(12, 0)),
                 last_run_state: Some(LastRunState {
@@ -1006,6 +1011,7 @@ mod pinned_reply_bytes {
                 lineage_id: None,
                 last_ordinal: Some(4),
                 first_ordinal: Some(1),
+                cut: None,
                 history_version: 1,
                 head: Some(CursorWire::new(12, 0)),
                 last_run_state: Some(LastRunState {
@@ -1083,6 +1089,7 @@ mod pinned_reply_bytes {
             lineage_id: None,
             last_ordinal: Some(4),
             first_ordinal: Some(1),
+            cut: None,
             history_version: 1,
             head: Some(CursorWire::new(12, 0)),
             last_run_state: Some(LastRunState {
@@ -1772,6 +1779,7 @@ mod pinned_reply_bytes {
                 lineage_id: None,
                 last_ordinal: Some(4),
                 first_ordinal: Some(1),
+                cut: None,
                 history_version: 1,
                 head: Some(CursorWire::new(12, 0)),
                 last_run_state: Some(LastRunState {

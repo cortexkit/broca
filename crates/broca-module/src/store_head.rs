@@ -31,8 +31,10 @@ use broca_session_store::record::{PartKind, Record, RunStart};
 use broca_session_store::session::{Session, SessionError};
 use cortexkit_role_llm_runner::delivery_order::PlanSender;
 use cortexkit_role_llm_runner::head_selection::PlanModel;
-use cortexkit_role_llm_runner::read::{HeadInput, HeadModel, HeadSender, LastRunError};
+use cortexkit_role_llm_runner::read::{HeadCut, HeadInput, HeadModel, HeadSender, LastRunError};
 use cortexkit_role_llm_runner::usage::SessionUsage;
+use std::sync::Arc;
+use tokio::sync::OnceCell;
 
 /// Where a head's `input` comes from. Only the serving module can quote the catalog, so the
 /// head built from the session names the source and the module resolves it.
@@ -133,6 +135,8 @@ pub struct HeadFacts {
     pub lineage_state: SessionReadLineageState,
     /// How many messages the transcript holds.
     pub prompt_len: u64,
+    /// The first ordinal kept for the model and the entry just before it.
+    pub model_cut: Option<(u64, HeadCut)>,
     /// For a run that ended interrupted, the reason its end recorded.
     pub interrupt_reason: Option<String>,
     /// The model the session's plan chose for its runs, which takes the place of the run's.
@@ -162,6 +166,7 @@ pub fn head_reply(facts: HeadFacts) -> broca_wire::HeadResponse {
     let HeadFacts {
         lineage_state: state,
         prompt_len,
+        model_cut,
         interrupt_reason,
         selection,
         run_model,
@@ -201,6 +206,10 @@ pub fn head_reply(facts: HeadFacts) -> broca_wire::HeadResponse {
     let last_run_error = (state.state == SessionReadStateKind::Error)
         .then(|| state.error.as_ref().map(last_run_error))
         .flatten();
+    let (first_ordinal, cut) = match model_cut {
+        Some((first, cut)) => (Some(first), Some(cut)),
+        None => ((prompt_len > 0).then_some(1), None),
+    };
     broca_wire::HeadResponse {
         mode3,
         last_run_rich_ui: rich_ui,
@@ -209,7 +218,8 @@ pub fn head_reply(facts: HeadFacts) -> broca_wire::HeadResponse {
         service_tier,
         usage: usage.filter(|usage| usage.consistent()),
         last_ordinal: (prompt_len > 0).then_some(prompt_len),
-        first_ordinal: (prompt_len > 0).then_some(1),
+        first_ordinal,
+        cut,
         last_run_state: state.last_run_id.map(|run_id| broca_wire::LastRunState {
             awaits: None,
             run_id: run_id.0,
@@ -236,7 +246,7 @@ pub async fn build<B: SessionBackend>(
     parts: &dyn Parts,
     live: bool,
 ) -> Result<StoreHead, StoreHeadError> {
-    build_with_retry(session, parts, live, Default::default(), None).await
+    build_with_retry(session, parts, live, Default::default(), None, None).await
 }
 
 pub(crate) async fn build_with_retry<B: SessionBackend>(
@@ -245,6 +255,7 @@ pub(crate) async fn build_with_retry<B: SessionBackend>(
     live: bool,
     labels: crate::store_awaits::Labels,
     retry: Option<&cortexkit_role_llm_runner::awaits::RunAwaits>,
+    heads: Option<&KeptHeads>,
 ) -> Result<StoreHead, StoreHeadError> {
     let operations = &session.operations;
     let page = Box::pin(crate::store_read::read_page(session, None, Some(1)))
@@ -327,6 +338,7 @@ pub(crate) async fn build_with_retry<B: SessionBackend>(
     let mut reply = head_reply(HeadFacts {
         lineage_state: state,
         prompt_len: page.prompt_len,
+        model_cut: Box::pin(model_cut(session, page.prompt_len, heads)).await?,
         interrupt_reason,
         selection,
         run_model: latest_model,
@@ -409,6 +421,57 @@ pub(crate) async fn build_with_retry<B: SessionBackend>(
         senders,
         clock,
     })
+}
+
+async fn model_cut<B: SessionBackend>(
+    session: &Session<B>,
+    last: u64,
+    heads: Option<&KeptHeads>,
+) -> Result<Option<(u64, HeadCut)>, StoreHeadError> {
+    let Some((marker, applied)) = session
+        .conversation
+        .marker
+        .as_ref()
+        .zip(session.operations.view_applied.as_ref())
+    else {
+        return Ok(None);
+    };
+    // Applying a view and writing its marker are separate writes. An older marker does not
+    // describe the new view, which may have no cut at all.
+    let first = marker.first_kept_ordinal;
+    if marker.view_version != applied.view.version || !(2..=last.saturating_add(1)).contains(&first)
+    {
+        return Ok(None);
+    }
+    let key = CutKey {
+        incarnation: session.head().incarnation.0,
+        history_version: session.operations.history_version,
+        view_version: marker.view_version,
+        first,
+    };
+    let read = || async {
+        let ordinal = first - 1;
+        let damaged = |reason: String| {
+            StoreHeadError::Session(SessionError::Fold(format!("model cut: {reason}")))
+        };
+        let entry = crate::store_read::served_compaction_entries(session, ordinal, 1)
+            .await
+            .map_err(StoreHeadError::Session)?
+            .pop()
+            .filter(|entry| entry.ordinal == ordinal)
+            .ok_or_else(|| damaged(format!("no entry at ordinal {ordinal}")))?;
+        let entry = broca_session_loop::entries::project(&entry).map_err(damaged)?;
+        Ok(HeadCut::new(entry.mid, entry.digest, entry.written_at))
+    };
+    let cut = match heads {
+        Some(heads) => heads
+            .cut_cell(&session.address().0, key)
+            .get_or_try_init(read)
+            .await?
+            .clone(),
+        None => read().await?,
+    };
+    Ok(Some((first, cut)))
 }
 
 /// Serves `session.head` for the session `key`, kept in the session store: the head built from a
@@ -542,10 +605,43 @@ struct KeptHeadsInner {
 }
 
 struct KeptHead {
-    position: broca_session_store::session::Position,
-    head: Box<StoreHead>,
+    closed: Option<(broca_session_store::session::Position, Box<StoreHead>)>,
+    cut: Option<(CutKey, Arc<OnceCell<HeadCut>>)>,
     /// When it was last kept or read, its key in `order`.
     used: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CutKey {
+    incarnation: [u8; 16],
+    history_version: u64,
+    view_version: u64,
+    first: u64,
+}
+
+impl KeptHeadsInner {
+    fn touch(&mut self, addr: &str) -> &mut KeptHead {
+        self.clock += 1;
+        let used = self.clock;
+        self.order.insert(used, addr.to_owned());
+        if let Some(entry) = self.heads.get_mut(addr) {
+            self.order.remove(&std::mem::replace(&mut entry.used, used));
+        } else {
+            if self.heads.len() == HEADS_KEPT {
+                let (_, oldest) = self.order.pop_first().expect("kept heads are ordered");
+                self.heads.remove(&oldest);
+            }
+            self.heads.insert(
+                addr.to_owned(),
+                KeptHead {
+                    closed: None,
+                    cut: None,
+                    used,
+                },
+            );
+        }
+        self.heads.get_mut(addr).expect("touched head exists")
+    }
 }
 
 impl KeptHeads {
@@ -555,6 +651,19 @@ impl KeptHeads {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    // The projected metadata survives appends and actor closes without keeping the entry body.
+    // Concurrent reads of the same marker share the first load.
+    fn cut_cell(&self, addr: &str, key: CutKey) -> Arc<OnceCell<HeadCut>> {
+        let mut kept = self.lock();
+        let slot = &mut kept.touch(addr).cut;
+        if let Some((_, cell)) = slot.as_ref().filter(|(cached_key, _)| *cached_key == key) {
+            return Arc::clone(cell);
+        }
+        let cell = Arc::new(OnceCell::new());
+        *slot = Some((key, Arc::clone(&cell)));
+        cell
+    }
+
     /// The head kept for the session at `addr` and `position`, before refreshing its wait.
     pub(crate) fn get(
         &self,
@@ -562,16 +671,12 @@ impl KeptHeads {
         position: broca_session_store::session::Position,
     ) -> Option<StoreHead> {
         let mut kept = self.lock();
-        kept.clock += 1;
-        let clock = kept.clock;
-        let entry = kept
-            .heads
-            .get_mut(addr)
-            .filter(|entry| entry.position == position)?;
-        let head = entry.head.as_ref().clone();
-        let used = std::mem::replace(&mut entry.used, clock);
-        kept.order.remove(&used);
-        kept.order.insert(clock, addr.to_owned());
+        let (at, head) = kept.heads.get(addr)?.closed.as_ref()?;
+        if *at != position {
+            return None;
+        }
+        let head = head.as_ref().clone();
+        kept.touch(addr);
         Some(head)
     }
 
@@ -599,23 +704,7 @@ impl KeptHeads {
         }
         let mut kept = self.lock();
         *kept.counts.kept.entry(source.to_owned()).or_default() += 1;
-        kept.clock += 1;
-        let used = kept.clock;
-        let entry = KeptHead {
-            position,
-            head: Box::new(head),
-            used,
-        };
-        if let Some(replaced) = kept.heads.insert(addr.clone(), entry) {
-            kept.order.remove(&replaced.used);
-        }
-        kept.order.insert(used, addr);
-        while kept.heads.len() > HEADS_KEPT {
-            let Some((_, oldest)) = kept.order.pop_first() else {
-                break;
-            };
-            kept.heads.remove(&oldest);
-        }
+        kept.touch(&addr).closed = Some((position, Box::new(head)));
     }
 
     /// What the kept heads hold, walked now (see `broca_session_store::held`), with their cap.
@@ -633,12 +722,19 @@ impl KeptHeads {
                     + std::mem::size_of::<(u64, String)>()
                     + 2 * addr.heap_bytes(),
             );
-            let head = &entry.head;
-            add("head", std::mem::size_of_val(head.as_ref()));
-            add("reply", serde_heap_bytes(&head.reply));
-            add("ownership", serde_heap_bytes(&head.ownership));
-            add("senders", serde_heap_bytes(&head.senders));
-            add("wait_clock", head.clock.heap_bytes());
+            if let Some((_, head)) = &entry.closed {
+                add("head", std::mem::size_of_val(head.as_ref()));
+                add("reply", serde_heap_bytes(&head.reply));
+                add("ownership", serde_heap_bytes(&head.ownership));
+                add("senders", serde_heap_bytes(&head.senders));
+                add("wait_clock", head.clock.heap_bytes());
+            }
+            if let Some((_, cell)) = &entry.cut {
+                add(
+                    "cut",
+                    std::mem::size_of_val(cell.as_ref()) + cell.get().map_or(0, serde_heap_bytes),
+                );
+            }
         }
         let estimated: u64 = parts.values().sum();
         broca_wire::MemoryCache {

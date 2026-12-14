@@ -405,7 +405,8 @@ session.history { cursor?, from_mid?, before_mid?, from_ordinal?, before_ordinal
 session.output_refs { set_id, after? } → { records, next? }
 session.output_ref_read { ref_id, offset, length } → { format, size, data }
 
-session.head {} → { incarnation, history_version, first_ordinal?, last_ordinal?, head?, last_run_state?, updated_at?,
+session.head {} → { incarnation, history_version, first_ordinal?, last_ordinal?, cut?: { mid, digest, written_at },
+                       head?, last_run_state?, updated_at?,
                        cache?: { last_sent_at_ms, ttl_ms?, expires_at_ms?, expiry_basis },
                        title?, model?: { provider, model, variant? }, usage?,
                        sender?: { modes, interrupt, owner?: true }, last_run_rich_ui? }
@@ -470,6 +471,11 @@ attempt, before post-assistant hooks. Existing records are not rewritten: reads 
 recorded admission or
 successful-attempt times, and tool results' recorded finish times. Unknown times stay absent,
 never zero.
+
+`session.head.first_ordinal` is the first entry the applied compaction marker keeps for the
+model. `cut` identifies the entry just before it, using that entry's compaction digest and
+Unix-millisecond creation time. Without a marker for the applied view, a nonempty chat reports
+`first_ordinal: 1` and omits `cut`. Ordinary reads still start at 1 on compacted chats.
 
 `session.head.model` is the latest recorded next-send selection. Broca declares the
 `head_selection` capability group in `role.describe`; it lets an admitted creating plan or

@@ -355,6 +355,7 @@ pub struct ReadContext<'a> {
     pub open: bool,
     /// Where finished runs' facts are kept, and the session's address that keys them.
     pub settled: Option<(&'a SettledRuns, &'a str)>,
+    pub(crate) heads: Option<&'a crate::store_head::KeptHeads>,
     /// The session's id, which a reply too large to send names.
     pub session_name: &'a str,
     /// The in-flight step of the actor's running run, if any.
@@ -427,6 +428,7 @@ pub(crate) async fn execute_head<B: SessionBackend>(
                 ctx.live_step
                     .and_then(|live| live.step.as_ref())
                     .and_then(|step| step.retry_awaits.as_deref()),
+                ctx.heads,
             )
             .await
             .map_err(|error| {

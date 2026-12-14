@@ -233,7 +233,10 @@ async fn started(route: &BrocaRoute, fields: Value) -> Result<Value, HarnessErro
     .map_err(|_| HarnessError::new("the send never started its run"))?
 }
 
-async fn run_to_completion(route: &BrocaRoute, fields: Value) -> Result<(), HarnessError> {
+pub(super) async fn run_to_completion(
+    route: &BrocaRoute,
+    fields: Value,
+) -> Result<(), HarnessError> {
     let run_id = started(route, fields).await?;
     tokio::time::timeout(Duration::from_secs(60), async {
         loop {

@@ -1529,6 +1529,7 @@ impl StoreRuntime {
             held: false,
             open: false,
             settled: Some((self.settled_runs(), addr)),
+            heads: Some(self.heads()),
             session_name: &key.session,
             live_step: None,
             // A stream head the view couldn't project is left for the page to project again, so

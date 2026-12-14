@@ -21,7 +21,7 @@ N/A notice_yield_undeclared_members_refused: runner declares notice_yield
 PASS notice_yield_notice_mark_admitted
 PASS notice_yield_second_send_never_reyields
 N/A tag_read_person: adapter cannot seed a person's tagged entry
-N/A tag_read_before_cut: adapter cannot seed a person's tagged entry
+PASS tag_read_before_cut
 N/A tag_read_before_undo: adapter cannot seed a person's tagged entry
 PASS tag_read_unknown_call
 N/A tag_read_unknown_tag: adapter cannot seed a tag assigned after a call

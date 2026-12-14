@@ -639,6 +639,7 @@ impl Module {
             held: slot.is_some(),
             open: slot == Some("open"),
             settled: Some((&settled, &addr)),
+            heads: None,
             session_name: &self.key.session,
             live_step: None,
             stream_head: None,

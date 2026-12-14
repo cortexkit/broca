@@ -681,6 +681,40 @@ fn opencode1_source_with_text(
 }
 
 #[tokio::test]
+async fn head_cut_is_absent_on_an_import_without_a_marker() {
+    let mut rig = Rig::start("head-cut-import").await;
+    rig.bind(1, core(), Some(stamp(core()))).await;
+    let params = opencode1_source(&rig, "head-cut-import", None);
+    rig.result(1, "session.import", params).await;
+    let page = rig.result(1, "session.read", serde_json::json!({})).await;
+    let last = page["messages"].as_array().unwrap().last().unwrap();
+    rig.result(
+        1,
+        "session.install_view",
+        serde_json::json!({"view":view(1)}),
+    )
+    .await;
+    let frame = rig
+        .request(1, serde_json::json!({"method":"session.head", "params":{}}))
+        .await;
+    assert_eq!(
+        frame.header.ty,
+        FrameType::Response,
+        "{}",
+        String::from_utf8_lossy(&frame.body)
+    );
+    let reply: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
+    assert_eq!(reply["result"]["first_ordinal"], 1, "{reply}");
+    assert_eq!(reply["result"]["last_ordinal"], last["ordinal"], "{reply}");
+    assert!(reply["result"].get("cut").is_none(), "{reply}");
+    if let Some(dir) = std::env::var_os("BROCA_HEAD_CUT_SAMPLES") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("import-without-marker.json"), frame.body).unwrap();
+    }
+}
+
+#[tokio::test]
 async fn opencode1_extract_import_install_view_and_first_owner_send_keep_history() {
     let mut rig = Rig::start("opencode1").await;
     rig.bind(1, core(), Some(stamp(core()))).await;

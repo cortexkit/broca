@@ -418,6 +418,7 @@ async fn measure(built: &Built, parts: &SharedParts, sealed: bool, written: Dura
             held: true,
             open,
             settled: Some((settled, addr)),
+            heads: None,
             session_name,
             live_step: open.then_some(live),
             stream_head,

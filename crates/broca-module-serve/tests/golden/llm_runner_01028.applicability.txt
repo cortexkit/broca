@@ -1,2 +1,3 @@
-N/A tag_read_history_below_cut: adapter cannot seed a person's tagged entry
+PASS tag_read_history_below_cut
+PASS read_below_host_marker
 N/A tag_read_history_undeclared: the subject declares every one of tag_read_history, so none is left to refuse
