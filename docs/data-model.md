@@ -173,7 +173,7 @@ full storage triple.
 **Attempt facts** (`kind: "model_attempt"`): one per provider attempt of a run, failed and
 cut-off attempts included. Fields: `fact_id`, `run_id`, optional `agent_id` and `agent_run_id`,
 optional `flow_id` for a daemon-stamped flow, `session`, `step_id`, `attempt`, optional
-`attempt_id`, `outcome`, optional `http_status`,
+`attempt_id`, optional `reply_mid`, `outcome`, optional `http_status`,
 `provider`, `model`, optional `usage_by_model` (each entry: `provider`, `model`, `usage`,
 optional `served_service_tier`, and the `segment_fact_id` of the segment that also counts it),
 `reasoning_included_in_output`, optional `usage_policy_version`, `requested_service_tier`,
@@ -183,6 +183,11 @@ optional `served_speed`, `content_received`, `response_bytes`, optional `auth_se
 `recorded_at_ms`, and optional `input_transformations`. `fact_id` is SHA-256 (hex) over the
 length-prefixed source instance id, triple, run id and the literal `model_attempt`, then the
 attempt record's sequence number as a little-endian `u64`.
+
+`reply_mid` is the exact stored assistant entry id from `session.read`, usable with
+`session.history {from_mid}`. It names only the attempt that served the stored reply, and only
+after the entry is durable. Retries of one step have separate facts. An attempt that stored no
+reply omits the member, never `null`. Existing facts are not backfilled.
 
 A run exported with attempt facts marks its segments `usage_in_attempts: true`. A reader prices
 the attempts and records such a segment without pricing it, so no usage is counted twice. A run

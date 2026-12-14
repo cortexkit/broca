@@ -89,6 +89,11 @@ impl StepExports {
                 pending
                     .unsynced
                     .extend(records.iter().enumerate().filter_map(|(offset, record)| {
+                        // Only the facts immediately after a step's end can be its reply.
+                        // Tool-result and notice facts must not add traffic to this queue.
+                        let reply = matches!(record, Record::EntryFacts(facts) if facts.native)
+                            && offset > 0
+                            && matches!(&records[offset - 1], Record::StepEnd(_));
                         if matches!(
                             record,
                             Record::RunStart(_)
@@ -98,7 +103,8 @@ impl StepExports {
                                 | Record::StepRefused(_)
                                 | Record::ConfigRefrozen(_)
                                 | Record::AuthRefrozen(_)
-                        ) {
+                        ) || reply
+                        {
                             Some((first + offset as u64, record.clone()))
                         } else {
                             None
@@ -153,15 +159,17 @@ impl Projector {
     ) -> Result<Vec<broca_core::billing::attempt::AttemptFact>, String> {
         let resolver = Resolver(self.billing.resolver.as_ref());
         let mut facts = Vec::new();
-        for (seq, raw) in batch {
+        let mut batch = batch.into_iter().peekable();
+        while let Some((seq, raw)) = batch.next() {
             if let Some(attempt) = attempt_at(seq, &raw, &self.run_id) {
                 if let Some(run) = &mut self.run {
                     run.attempt(attempt);
                 }
             }
+            let next = batch.peek().map(|(seq, record)| (*seq, record));
             if let Some(record) =
                 self.input
-                    .read(seq, &raw, &self.run_id, &self.bind, &self.parts)?
+                    .read(seq, &raw, next, &self.run_id, &self.bind, &self.parts)?
             {
                 if let Some(run) = &mut self.run {
                     facts.extend(run.apply(&record, &resolver, publish));

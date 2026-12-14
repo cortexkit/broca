@@ -603,18 +603,22 @@ impl EventStore<'_> {
         let (_, oversize, dropped) = self.write_with_locked_effect(true, |tx| {
             let (mut inserted, mut oversize, mut dropped) = (0, 0, 0);
             for event in events.iter_mut() {
-                match event.fit_send_ids() {
+                match encode_lifecycle(event) {
                     Ok(_)
                         if event.at_ms != 0
                             && event.at_ms.saturating_add(RETENTION_MS) < now_ms =>
                     {
                         dropped += 1;
                     }
-                    Ok(bytes) => {
+                    Ok((bytes, omitted_session)) => {
                         let (_, new_row) = insert_event(
                             tx, &account, session, epoch, event, &bytes, now_ms, false,
                         )?;
                         inserted += u64::from(new_row);
+                        if omitted_session && new_row {
+                            oversize += 1;
+                            tracing::warn!(target: "bus", seq = event.seq, "omitting session name from oversize run.started body");
+                        }
                     }
                     Err(EncodeError::Oversize(_)) => {
                         oversize += 1;
@@ -1038,6 +1042,28 @@ impl EventStore<'_> {
     }
 }
 
+/// Fit a lifecycle body to the cap, reporting whether just the session name was omitted.
+fn encode_lifecycle(event: &mut RunEvent) -> Result<(Vec<u8>, bool), EncodeError> {
+    match event.fit_send_ids() {
+        Err(EncodeError::Oversize(_))
+            if matches!(
+                event.detail,
+                RunEventDetail::Started {
+                    session: Some(_),
+                    ..
+                }
+            ) =>
+        {
+            let mut trimmed = event.clone();
+            if let RunEventDetail::Started { session, .. } = &mut trimmed.detail {
+                *session = None;
+            }
+            trimmed.jcs().map(|bytes| (bytes, true))
+        }
+        result => result.map(|bytes| (bytes, false)),
+    }
+}
+
 /// Record one outbox row; returns its key and whether it adds to the lifecycle backlog.
 #[allow(clippy::too_many_arguments)]
 fn insert_event(
@@ -1122,7 +1148,7 @@ mod tests {
         }
     }
     fn start() -> RunEvent {
-        event(1, 1000, RunEventDetail::Started {})
+        started_at(1, "r1", 1000)
     }
     fn finish(seq: u64, reason: RunFinishReason) -> RunEvent {
         event(
@@ -1435,6 +1461,46 @@ mod tests {
     }
 
     #[test]
+    fn bus_outbox_oversize_session_is_omitted_once_without_losing_the_mids() {
+        let store = enabled();
+        let mut session = session();
+        session.session = "long-name-".repeat(60);
+        let frame = event(
+            1,
+            1000,
+            RunEventDetail::Started {
+                session: Some(session.session.clone()),
+                start_mid: Some("gdb287082e387c113.7".into()),
+                system_mid: Some("gdb287082e387c113.6".into()),
+            },
+        );
+        for _ in 0..2 {
+            assert!(record(
+                &store,
+                &session,
+                "epoch",
+                std::slice::from_ref(&frame),
+                1000
+            ));
+        }
+        let published = store.pending_bus_event().unwrap().unwrap();
+        assert_eq!(published.headers["session"], session.session);
+        assert!(published.body.len() < broca_protocol::run_events::MAX_EVENT_BYTES);
+        let body: serde_json::Value = serde_json::from_slice(&published.body).unwrap();
+        assert!(body.get("session").is_none());
+        assert_eq!(body["start_mid"], "gdb287082e387c113.7");
+        assert_eq!(body["system_mid"], "gdb287082e387c113.6");
+        assert_eq!(rows(&store).len(), 1);
+        assert_eq!(
+            store
+                .bus_metrics()
+                .bus_events_oversize
+                .load(Ordering::Relaxed),
+            1
+        );
+    }
+
+    #[test]
     fn bus_outbox_retention_drops_pending_with_counter_and_prunes_published() {
         let store = enabled();
         record(&store, &session(), "epoch", &[start()], 1000);
@@ -1456,7 +1522,15 @@ mod tests {
     fn started_at(seq: u64, run_id: &str, ts: u64) -> RunEvent {
         RunEvent {
             run_id: run_id.into(),
-            ..event(seq, ts, RunEventDetail::Started {})
+            ..event(
+                seq,
+                ts,
+                RunEventDetail::Started {
+                    session: None,
+                    start_mid: None,
+                    system_mid: None,
+                },
+            )
         }
     }
     fn finished_at(seq: u64, run_id: &str, ts: u64) -> RunEvent {

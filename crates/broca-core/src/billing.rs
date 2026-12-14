@@ -1102,6 +1102,7 @@ mod tests {
             seq,
             BillingEvent::StepFinished {
                 step_id: StepId(id),
+                reply_mid: None,
                 written_at_ms: None,
                 usage,
                 retries_used,

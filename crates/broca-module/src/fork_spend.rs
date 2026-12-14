@@ -74,6 +74,7 @@ impl AttemptSpend<'_> {
             scope: None,
         };
         let step = BillingEvent::StepFinished {
+            reply_mid: None,
             step_id: StepId(1),
             written_at_ms: Some(self.finished_at_ms),
             usage: self.spend.usage,

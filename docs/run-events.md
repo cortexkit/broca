@@ -60,7 +60,7 @@ The machine account comes from ck-bus, not the caller:
 
 | Subject | Additional JCS fields |
 | --- | --- |
-| `ck.{acct}.event.broca.run.started.v1` | none |
+| `ck.{acct}.event.broca.run.started.v1` | `session`, `start_mid`, optional `system_mid` |
 | `ck.{acct}.event.broca.run.paused.v1` | `pause_reason`, `spend_limit` only for `pause_reason: "spend_limit"` |
 | `ck.{acct}.event.broca.run.ended.v1` | `terminal`, optional `error_class`, `structured_output` |
 | `ck.{acct}.event.broca.run.steer_consumed.v1` | `step`, `consumed`, `send_ids`, `truncated` |
@@ -77,6 +77,13 @@ distinguishes samples.
 `run.status` is the authoritative read for a step's phase and transport deadlines. Those fields
 are not added to the progress event.
 
+`session` is the plain session name of the bind triple, as in the header. `start_mid` is the
+stored id of the first non-system entry the run placed; `system_mid` is the id of the first
+system entry only if the run placed it before its start entry. These are the exact ids that
+`session.read` returns and `session.history {from_mid}` accepts. They are read from the
+entries made durable with the run's start, not inferred from prior runs. An unavailable
+reference is absent, never `null`; older bodies have none of these members.
+
 `terminal` uses the `run.status` vocabulary (`completed`, `cancelled`,
 `interrupted`, `error`, `max_steps`, `budget_exhausted`, `transform_unavailable`).
 Error classes use only `transient`, `permanent`, `auth_required`,
@@ -87,9 +94,11 @@ For `spend_limit`, the body has the `budget/v1` `{limit, card_id?}` detail as
 or the question it will ask again.
 
 Bodies are RFC 8785 JCS, **strictly less than 512 bytes**. Prompts, outputs, error
-text and tool arguments are excluded. Oversize events are refused with a WARN and
-counter, not silently cut. Only the prefix of `send_ids` may be shortened, with
-`truncated:true`; `consumed` still counts every steer, including anonymous sends.
+text and tool arguments are excluded. If the `session` member would make `run.started`
+oversize, the writer omits just that member, keeps the mids and records the event. An omitted
+name is counted and logged once when that event is stored. The `session` header is unchanged.
+The `send_ids` list may be shortened to a prefix, with `truncated:true`; `consumed` still counts
+every steer, including anonymous sends. Other oversize events are refused with a WARN and counter.
 Pinned byte vectors live in `crates/broca-wire/tests/golden/bus_event.*.json`.
 
 ## Publish and fetch

@@ -45,6 +45,8 @@ pub enum BillingEvent {
     /// A step finished with `usage`, served as `fallback` says.
     StepFinished {
         step_id: StepId,
+        /// The stored assistant entry, from the entry facts in the step's append.
+        reply_mid: Option<String>,
         written_at_ms: Option<u64>,
         usage: Usage,
         retries_used: u32,

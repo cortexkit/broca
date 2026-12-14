@@ -121,7 +121,14 @@ fn run_events(session: &BindIdentity, run_id: &str) -> Vec<RunEvent> {
         detail,
     };
     vec![
-        event(1, RunEventDetail::Started {}),
+        event(
+            1,
+            RunEventDetail::Started {
+                session: None,
+                start_mid: None,
+                system_mid: None,
+            },
+        ),
         event(
             3,
             RunEventDetail::SteerConsumed {

@@ -81,6 +81,19 @@ async fn kinds(session: &Session<&'static MemoryBackend>, seqs: &[u64]) -> Vec<&
         .collect()
 }
 
+async fn first_mid(session: &Session<&'static MemoryBackend>) -> String {
+    session
+        .records_from(1)
+        .await
+        .unwrap()
+        .into_iter()
+        .find_map(|(_, record)| match record {
+            broca_session_store::record::Record::EntryFacts(facts) => Some(facts.mid.clone()),
+            _ => None,
+        })
+        .unwrap()
+}
+
 /// A run with a steer hands, once each record is durable, `run.started` at its start,
 /// `run.steer_consumed` at the step that places the steer, and `run.ended` at its end, each
 /// with the record's own seq and the session's incarnation as its epoch.
@@ -154,7 +167,11 @@ async fn a_run_hands_its_events_once_their_records_are_durable() {
     assert_eq!(
         details,
         [
-            RunEventDetail::Started {},
+            RunEventDetail::Started {
+                session: Some(bind().session),
+                start_mid: Some(first_mid(&session).await),
+                system_mid: None,
+            },
             RunEventDetail::SteerConsumed {
                 step: 2,
                 consumed: 1,
@@ -197,7 +214,7 @@ async fn a_run_paused_for_sign_in_hands_run_paused() {
     ));
     idle(&commands).await;
     drop(commands);
-    let _session = served.await.unwrap();
+    let session = served.await.unwrap();
     let details: Vec<RunEventDetail> = sink
         .0
         .lock()
@@ -208,7 +225,11 @@ async fn a_run_paused_for_sign_in_hands_run_paused() {
     assert_eq!(
         details,
         [
-            RunEventDetail::Started {},
+            RunEventDetail::Started {
+                session: Some(bind().session),
+                start_mid: Some(first_mid(&session).await),
+                system_mid: None,
+            },
             RunEventDetail::Paused {
                 spend_limit: None,
                 pause_reason: broca_protocol::PauseReason::AuthRequired

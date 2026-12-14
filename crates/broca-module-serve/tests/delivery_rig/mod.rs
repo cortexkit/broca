@@ -803,7 +803,7 @@ impl RunExecutor for CoreExec {
             std::sync::RwLock::new(None),
             self.script.model_url.lock().unwrap().as_ref().map(|url| {
                 use broca_provider::{families, transport::LiveProvider, wire::AuthHandle};
-                let mut frozen = families::openai_chat_frozen_config("fake");
+                let mut frozen = families::openai_chat_frozen_config(&req.model.model_id);
                 frozen.base_url = Some(url.clone());
                 LiveProvider::new(families::OpenAiChat, frozen, AuthHandle::None)
             }),
@@ -1097,6 +1097,39 @@ impl Rig {
         daemon_scopes: bool,
         harness: &str,
     ) -> Self {
+        Self::open_with_run_events(
+            dir,
+            idle_ttl,
+            daemon_scopes,
+            harness,
+            false,
+            Arc::new(|_: &str, _: &str| (broca_core::ChargeBasis::Unknown, 1)),
+        )
+        .await
+    }
+
+    pub async fn start_with_run_events() -> Self {
+        let dir = broca_test_support::scratch_root().join("run-reference-samples");
+        std::fs::create_dir_all(dir.join("proj")).unwrap();
+        Self::open_with_run_events(
+            dir,
+            broca_module::actor::IDLE_TTL,
+            false,
+            "broca",
+            true,
+            Arc::new(broca_module_serve::ChargeBasisTable::shipped_defaults()),
+        )
+        .await
+    }
+
+    async fn open_with_run_events(
+        dir: PathBuf,
+        idle_ttl: Duration,
+        daemon_scopes: bool,
+        harness: &str,
+        run_events: bool,
+        resolver: Arc<dyn broca_core::ChargeBasisResolver + Send + Sync>,
+    ) -> Self {
         let store = Arc::new(broca_store::SqliteStore::open(dir.join("store.db")).unwrap());
         broca_store::session_refs::migrate(
             &dir.join("store.db"),
@@ -1110,20 +1143,24 @@ impl Rig {
             script: script.clone(),
             hook_plane: hook_plane.clone(),
         });
-        let runtime = Arc::new(
-            broca_module::store_open::StoreRuntime::open(
-                &dir,
-                broca_session_store::keys::DeploymentKey::new(1, &[7; 32]),
-                exec.clone() as Arc<dyn RunExecutor>,
-                idle_ttl,
-            )
-            .await
-            .unwrap()
-            .with_billing(broca_module::store_billing::StoreBilling {
-                index: store.clone() as Arc<dyn broca_core::ExportIndex>,
-                resolver: Arc::new(|_: &str, _: &str| (broca_core::ChargeBasis::Unknown, 1)),
-            }),
-        );
+        let runtime = broca_module::store_open::StoreRuntime::open(
+            &dir,
+            broca_session_store::keys::DeploymentKey::new(1, &[7; 32]),
+            exec.clone() as Arc<dyn RunExecutor>,
+            idle_ttl,
+        )
+        .await
+        .unwrap()
+        .with_billing(broca_module::store_billing::StoreBilling {
+            index: store.clone() as Arc<dyn broca_core::ExportIndex>,
+            resolver: resolver.clone(),
+        });
+        let runtime = Arc::new(if run_events {
+            store.enable_bus_events("box_sample").unwrap();
+            runtime.with_run_events(Arc::new(SampleOutbox(store.clone())))
+        } else {
+            runtime
+        });
         // Every session is kept in the session store. It writes usage exports the way the module
         // does: one fact per finished run, into the run index's export table.
         let opener = DefaultOpener::new(
@@ -1132,9 +1169,7 @@ impl Rig {
             Arc::new(broca_module::store_open::StoreSlot::loaded(runtime.clone())),
         )
         .with_idle_ttl(idle_ttl)
-        .with_charge_basis_resolver(Arc::new(|_: &str, _: &str| {
-            (broca_core::ChargeBasis::Unknown, 1)
-        }));
+        .with_charge_basis_resolver(resolver);
         let opener = Arc::new(opener);
         let registry = Arc::new(LineageRegistry::new(opener));
         registry.set_session_address_inventory(store.clone());
@@ -1653,10 +1688,25 @@ impl Rig {
             &self.session.harness,
             session_id,
         );
+        self.bind_identity(channel, &session).await;
+        session
+    }
+
+    pub async fn bind_unscoped_session(&mut self, channel: u16, session_id: &str) -> BindIdentity {
+        let session = BindIdentity::new(
+            broca_protocol::session::UNSCOPED_SESSION_ROOT,
+            &self.session.harness,
+            session_id,
+        );
+        self.bind_identity(channel, &session).await;
+        session
+    }
+
+    async fn bind_identity(&mut self, channel: u16, session: &BindIdentity) {
         broca_core::SessionRefIndex::record_session(
             self.store.as_ref(),
-            &broca_core::session_addr(&session),
-            &session,
+            &broca_core::session_addr(session),
+            session,
         )
         .unwrap();
         let bind = ModuleControlRequest::RouteBind {
@@ -1665,7 +1715,7 @@ impl Rig {
             target: RouteTarget::ManagementSurface {
                 module_id: "broca".into(),
             },
-            identity: SubcBindIdentity::new(self.session.harness.clone(), session_id),
+            identity: SubcBindIdentity::new(session.harness.clone(), session.session.clone()),
             principal: None,
             consumer_capabilities: None,
             admission_facts: None,
@@ -1674,8 +1724,7 @@ impl Rig {
             call_mode: None,
         };
         let reply = self.request(0, serde_json::to_value(bind).unwrap()).await;
-        assert_eq!(reply.header.ty, FrameType::Response);
-        session
+        assert_eq!(reply.header.ty, FrameType::Response, "{reply:?}");
     }
 
     /// Bind `channel` to the rig's session with the daemon stamping `principal` on it.
@@ -2116,6 +2165,24 @@ impl Rig {
         drop(reader);
         let _ = tokio::time::timeout(Duration::from_secs(5), serve).await;
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+struct SampleOutbox(Arc<broca_store::SqliteStore>);
+
+impl broca_module::store_run_events::RunEventSink for SampleOutbox {
+    fn durable(
+        &self,
+        session: &BindIdentity,
+        epoch: &str,
+        _: u64,
+        mut events: Vec<broca_protocol::run_events::RunEvent>,
+    ) {
+        use broca_store::bus_events::RunEventStore as _;
+        assert!(self
+            .0
+            .record_run_events(session, epoch, &mut events, 0)
+            .unwrap());
     }
 }
 

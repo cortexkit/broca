@@ -172,6 +172,45 @@ fn refused_and_retried_run() -> (Vec<BillingRecord>, Vec<AttemptEvidence>) {
 }
 
 #[test]
+fn a_discarded_fallback_cannot_claim_the_reply_that_stood() {
+    let start = started(10, "run", Some(100));
+    let refusal = frame(
+        30,
+        BillingEvent::StepRefused {
+            step_id: StepId(1),
+            ts_ms: Some(110),
+            usage: usage(20, 2),
+            served_model: None,
+            usage_iterations: None,
+        },
+    );
+    let mut end = step(50, 1, Usage::default(), 1);
+    if let BillingEvent::StepFinished { reply_mid, .. } = &mut end.event {
+        *reply_mid = Some("gdb287082e387c113.7".into());
+    }
+    let source = attempt(20, 1, 0, "complete", true);
+    let mut fallback = attempt(40, 1, 1, "http_error", false);
+    fallback.routed_model = Some(ModelHandle::new("anthropic", "claude-fallback"));
+    let mut early = StepAttemptBilling::new(&start, "source").unwrap();
+    early.attempt(source.clone());
+    assert!(early.apply(&refusal, &resolver, true).is_empty());
+    early.attempt(fallback.clone());
+    let early = early.apply(&end, &resolver, true);
+
+    let replayed = compute_attempt_facts(
+        &[start, refusal, end, terminal(60, Some(120))],
+        &RunId("run".into()),
+        &[source, fallback],
+        "source",
+        &resolver,
+    );
+    assert_eq!(early, replayed.attempts);
+    let wire = serde_json::to_value(&early).unwrap();
+    assert_eq!(wire[0]["reply_mid"], "gdb287082e387c113.7");
+    assert!(wire[1].get("reply_mid").is_none());
+}
+
+#[test]
 fn step_export_is_byte_identical_to_run_end_with_the_same_resolver() {
     for (case, (mut records, evidence)) in [
         refused_and_retried_run(),

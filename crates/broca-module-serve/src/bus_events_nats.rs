@@ -1652,7 +1652,14 @@ mod tests {
             detail,
         };
         let mut events = [
-            event(seq, RunEventDetail::Started {}),
+            event(
+                seq,
+                RunEventDetail::Started {
+                    session: None,
+                    start_mid: None,
+                    system_mid: None,
+                },
+            ),
             event(
                 seq + 1,
                 RunEventDetail::Ended {

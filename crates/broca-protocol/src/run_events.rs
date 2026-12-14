@@ -22,7 +22,14 @@ pub struct RunEvent {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum RunEventDetail {
-    Started {},
+    Started {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        session: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        start_mid: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        system_mid: Option<String>,
+    },
     Paused {
         pause_reason: PauseReason,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -135,7 +142,7 @@ impl RunEvent {
 impl RunEventDetail {
     pub fn name(&self) -> &'static str {
         match self {
-            Self::Started {} => "run.started",
+            Self::Started { .. } => "run.started",
             Self::Paused { .. } => "run.paused",
             Self::Ended { .. } => "run.ended",
             Self::SteerConsumed { .. } => "run.steer_consumed",

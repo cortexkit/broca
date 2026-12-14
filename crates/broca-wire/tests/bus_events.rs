@@ -17,7 +17,14 @@ fn event(detail: RunEventDetail) -> RunEvent {
 fn bus_event_golden_jcs() {
     let account = cortexkit_bus_naming::AccountNames::derive("box_goldenfixture").unwrap();
     let vectors = [
-        ("started", RunEventDetail::Started {}),
+        (
+            "started",
+            RunEventDetail::Started {
+                session: Some("head:example".into()),
+                start_mid: Some("gdb287082e387c113.7".into()),
+                system_mid: Some("gdb287082e387c113.6".into()),
+            },
+        ),
         (
             "paused",
             RunEventDetail::Paused {
@@ -85,7 +92,11 @@ fn bus_event_golden_jcs() {
 
 #[test]
 fn bus_event_refuses_512_bytes_and_truncates_only_send_ids() {
-    let mut value = event(RunEventDetail::Started {});
+    let mut value = event(RunEventDetail::Started {
+        session: None,
+        start_mid: None,
+        system_mid: None,
+    });
     let base = value.jcs().unwrap().len();
     value.run_id.push_str(&"x".repeat(511 - base));
     assert_eq!(value.jcs().unwrap().len(), 511);

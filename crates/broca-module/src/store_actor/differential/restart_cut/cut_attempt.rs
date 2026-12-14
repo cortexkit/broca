@@ -110,6 +110,11 @@ async fn completed_step_attempts_are_exported_before_the_run_ends() {
     original.send_and_hang(request("hello")).await;
     lock.execute_batch("ROLLBACK").unwrap();
     let before = wait_for_attempt_rows(&original, 1).await;
+    let first_mid = assistant_mids(&original).await.remove(0);
+    assert_eq!(
+        attempt_facts(&original)[0].reply_mid.as_deref(),
+        Some(first_mid.as_str())
+    );
     assert!(original
         .view()
         .await
@@ -142,7 +147,13 @@ async fn completed_step_attempts_are_exported_before_the_run_ends() {
         after[0], before[0],
         "the original attempt row is retained byte for byte"
     );
-    assert_eq!(attempt_facts(&restarted).len(), 2);
+    let facts = attempt_facts(&restarted);
+    let mids = assistant_mids(&restarted).await;
+    assert_eq!(mids.len(), 2);
+    assert_eq!(mids[0], first_mid);
+    assert_eq!(facts.len(), 2);
+    assert_eq!(facts[0].reply_mid.as_deref(), Some(mids[0].as_str()));
+    assert_eq!(facts[1].reply_mid.as_deref(), Some(mids[1].as_str()));
     assert_eq!(
         after.len(),
         3,
@@ -153,6 +164,18 @@ async fn completed_step_attempts_are_exported_before_the_run_ends() {
         measure_step_export(&restarted).await;
     }
     restarted.stop().await;
+}
+
+async fn assistant_mids(rig: &Rig) -> Vec<String> {
+    rig.view()
+        .await
+        .entries(1, 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|entry| entry.message.role == broca_protocol::Role::Assistant)
+        .map(|entry| entry.state.facts.unwrap().mid.clone())
+        .collect()
 }
 
 #[derive(Debug, PartialEq, Eq, serde::Serialize)]

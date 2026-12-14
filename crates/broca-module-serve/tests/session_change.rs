@@ -11,6 +11,9 @@ mod mid_run_samples;
 #[path = "session_change/on_next_view.rs"]
 mod on_next_view;
 #[cfg(feature = "test-clock")]
+#[path = "session_change/run_references.rs"]
+mod run_references;
+#[cfg(feature = "test-clock")]
 #[path = "session_change/running_pinned_call.rs"]
 mod running_pinned_call;
 

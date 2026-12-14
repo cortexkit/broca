@@ -98,6 +98,9 @@ pub struct AttemptFact {
     pub attempt: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt_id: Option<String>,
+    /// The stored assistant entry this attempt served, if the step committed its reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_mid: Option<String>,
     /// How the attempt ended, as recorded (`complete`, `http_error`, `chunk_error`, ...); kept
     /// open.
     pub outcome: String,
@@ -184,7 +187,7 @@ pub fn compute_attempt_facts<R: ChargeBasisResolver>(
             }
         }
     };
-    let context = RunContext::read(records, run_id);
+    let context = RunContext::read(records, run_id, attempts);
     let Some(session) = context.session.clone() else {
         return RunAttemptFacts {
             segments: billing.segments,
@@ -254,7 +257,7 @@ impl StepAttemptBilling {
             return None;
         };
         let mut context = RunContext::default();
-        context.observe(start);
+        context.observe(start, &[]);
         Some(Self {
             open: OpenRun::new(
                 source_instance_id,
@@ -287,7 +290,7 @@ impl StepAttemptBilling {
         if !self.eligible {
             return Vec::new();
         }
-        self.context.observe(record);
+        self.context.observe(record, &self.attempts);
         match &record.event {
             BillingEvent::ConfigRefrozen {
                 renderer_version,
@@ -448,10 +451,12 @@ struct RunContext {
     /// The refusal-fallback model each routed step went to.
     routed: HashMap<u64, broca_protocol::request::ModelHandle>,
     speed: HashMap<u64, String>,
+    /// The stored entry id keyed by the sequence of the attempt whose reply it holds.
+    reply_mids: HashMap<u64, String>,
 }
 
 impl RunContext {
-    fn read(records: &[BillingRecord], run_id: &RunId) -> Self {
+    fn read(records: &[BillingRecord], run_id: &RunId, attempts: &[AttemptEvidence]) -> Self {
         let mut context = RunContext::default();
         let mut own = false;
         for framed in records {
@@ -462,13 +467,13 @@ impl RunContext {
                 own = started == run_id;
             }
             if own {
-                context.observe(framed);
+                context.observe(framed, attempts);
             }
         }
         context
     }
 
-    fn observe(&mut self, framed: &BillingRecord) {
+    fn observe(&mut self, framed: &BillingRecord, attempts: &[AttemptEvidence]) {
         match &framed.event {
             BillingEvent::RunStarted {
                 session,
@@ -504,6 +509,7 @@ impl RunContext {
             }
             BillingEvent::StepFinished {
                 step_id,
+                reply_mid,
                 speed_used,
                 fallback,
                 ..
@@ -513,6 +519,28 @@ impl RunContext {
                 }
                 if let Some(speed) = speed_used {
                     self.speed.insert(step_id.0, speed.clone());
+                }
+                if let Some(mid) = reply_mid {
+                    // Billing ownership and reply ownership can differ: a failed fallback can
+                    // leave the original refusal as the stored reply, even though its usage
+                    // was charged at the refusal's own record. Use the committed route and
+                    // a reply-producing outcome, not the last billed attempt.
+                    let route = fallback.route.as_ref().map(|route| &route.model);
+                    let before_end = attempts.partition_point(|attempt| attempt.seq < framed.seq);
+                    if let Some(served) = attempts[..before_end]
+                        .iter()
+                        .rev()
+                        .take_while(|attempt| attempt.step_id == step_id.0)
+                        .find(|attempt| {
+                            attempt.routed_model.as_ref() == route
+                                && matches!(
+                                    attempt.outcome.as_str(),
+                                    "complete" | "tool_args_trailing_garbage"
+                                )
+                        })
+                    {
+                        self.reply_mids.insert(served.seq, mid.clone());
+                    }
                 }
             }
             _ => {}
@@ -591,6 +619,7 @@ fn attempt_fact<R: ChargeBasisResolver>(
         step_id: attempt.step_id,
         attempt: attempt.attempt,
         attempt_id: attempt.attempt_id.clone(),
+        reply_mid: context.reply_mids.get(&attempt.seq).cloned(),
         outcome: attempt.outcome.clone(),
         http_status: attempt.http_status,
         provider,

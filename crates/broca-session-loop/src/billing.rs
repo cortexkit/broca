@@ -50,10 +50,14 @@ pub fn billing_records(
         .position(|(_, record)| matches!(record, Record::RunStart(start) if start.run_id == run_id))
         .ok_or_else(|| format!("the session holds no start of the run {run_id}"))?;
     let mut input = BillingInput::default();
-    records[first..]
-        .iter()
-        .filter_map(|(seq, record)| input.read(*seq, record, run_id, session, parts).transpose())
-        .collect()
+    let mut records = records[first..].iter().peekable();
+    std::iter::from_fn(|| {
+        let (seq, record) = records.next()?;
+        let next = records.peek().map(|(seq, record)| (*seq, record));
+        Some(input.read(*seq, record, next, run_id, session, parts))
+    })
+    .filter_map(Result::transpose)
+    .collect()
 }
 
 /// Decodes the same ordered billing records for a full replay or an append observer.
@@ -69,6 +73,7 @@ impl BillingInput {
         &mut self,
         seq: u64,
         record: &Record,
+        next: Option<(u64, &Record)>,
         run_id: &str,
         session: &BindIdentity,
         parts: &dyn Parts,
@@ -131,6 +136,18 @@ impl BillingInput {
                     })?;
                 Some(BillingEvent::StepFinished {
                     step_id: StepId(end.step_id),
+                    // The writer puts the matching assistant's facts directly after StepEnd,
+                    // in the same append. Older logs may have no entry facts at this boundary.
+                    reply_mid: match next {
+                        Some((at, Record::EntryFacts(facts)))
+                            if at == seq + 1
+                                && facts.native
+                                && facts.run_id.as_deref() == Some(run_id) =>
+                        {
+                            Some(facts.mid.clone())
+                        }
+                        _ => None,
+                    },
                     written_at_ms: message.written_at_ms,
                     usage: message.usage.ok_or_else(|| {
                         format!(

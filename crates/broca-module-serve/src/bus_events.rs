@@ -796,7 +796,14 @@ pub(crate) mod tests {
             &session,
             epoch,
             2,
-            vec![event(2, RunEventDetail::Started {})],
+            vec![event(
+                2,
+                RunEventDetail::Started {
+                    session: None,
+                    start_mid: None,
+                    system_mid: None,
+                },
+            )],
         );
         events.durable(&session, epoch, 5, Vec::new());
         assert!(
@@ -1015,7 +1022,11 @@ pub(crate) mod tests {
             run_id: "r1".into(),
             seq,
             at_ms: now_ms(),
-            detail: RunEventDetail::Started {},
+            detail: RunEventDetail::Started {
+                session: None,
+                start_mid: None,
+                system_mid: None,
+            },
         };
         for seq in 1..=3 {
             events.durable(&session, epoch, seq, vec![started(seq)]);

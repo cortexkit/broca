@@ -86,6 +86,7 @@ fn session_facts(flow: bool) -> RunAttemptFacts {
         BillingRecord {
             seq: 20,
             event: BillingEvent::StepFinished {
+                reply_mid: None,
                 step_id: StepId(1),
                 written_at_ms: None,
                 usage: Usage {

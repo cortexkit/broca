@@ -27,9 +27,9 @@
 use std::sync::Arc;
 
 use broca_protocol::run_events::{RunEvent, RunEventDetail, StructuredOutputStatus};
-use broca_protocol::{BindIdentity, RunFinishReason};
+use broca_protocol::{BindIdentity, Role, RunFinishReason};
 use broca_session_store::backend::SessionBackend;
-use broca_session_store::record::Record;
+use broca_session_store::record::{Placement, Record};
 use broca_session_store::session::{Appended, Session};
 
 /// Where the run events of a store session go once their records are durable.
@@ -177,7 +177,7 @@ impl Projector {
             } => {
                 for (offset, record) in records.iter().enumerate() {
                     let seq = first + offset as u64;
-                    self.project(seq, record);
+                    self.project(seq, record, &records[offset + 1..]);
                     self.last = seq;
                 }
                 if durable {
@@ -208,7 +208,7 @@ impl Projector {
         }
     }
 
-    fn project(&mut self, seq: u64, record: &Record) {
+    fn project(&mut self, seq: u64, record: &Record, following: &[Record]) {
         let detail = match record {
             Record::RunStart(start) => {
                 let seeded = start.seeded == Some(true);
@@ -217,10 +217,15 @@ impl Projector {
                     .map(|admission| (start.run_id.clone(), admission));
                 self.steers = PendingSteers::default();
                 self.structured = None;
+                let (start_mid, system_mid) = start_mids(&start.run_id, following);
                 Some((
                     start.run_id.as_str(),
                     start.ts_ms.or(start.written_at_ms),
-                    RunEventDetail::Started {},
+                    RunEventDetail::Started {
+                        session: Some(self.session.session.clone()),
+                        start_mid,
+                        system_mid,
+                    },
                 ))
             }
             Record::Steer(steer) => {
@@ -334,6 +339,38 @@ impl Projector {
             self.unsynced.push(event);
         }
     }
+}
+
+/// A fresh run appends its start, its inputs, then their entry facts in one batch. Pair them
+/// in placement order rather than minting ids: these are the ids the transcript serves.
+fn start_mids(run_id: &str, following: &[Record]) -> (Option<String>, Option<String>) {
+    let roles = following.iter().map_while(|record| match record {
+        Record::Input(input)
+            if input.run_id == run_id && input.placement == Placement::RunInput =>
+        {
+            Some(input.message.role)
+        }
+        _ => None,
+    });
+    let facts = following
+        .iter()
+        .skip_while(|record| matches!(record, Record::Input(_)))
+        .map_while(|record| match record {
+            Record::EntryFacts(facts)
+                if facts.run_id.as_deref() == Some(run_id) && !facts.native =>
+            {
+                Some(&facts.mid)
+            }
+            _ => None,
+        });
+    let mut system_mid = None;
+    for (role, mid) in roles.zip(facts) {
+        if role != Role::System {
+            return (Some(mid.clone()), system_mid);
+        }
+        system_mid.get_or_insert_with(|| mid.clone());
+    }
+    (None, None)
 }
 
 #[cfg(test)]

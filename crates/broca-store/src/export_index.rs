@@ -1259,6 +1259,7 @@ pub(crate) mod tests {
             records.push(BillingRecord {
                 seq: records.len() as u64 + 1,
                 event: BillingEvent::StepFinished {
+                    reply_mid: None,
                     step_id: StepId(ordinal as u64),
                     written_at_ms: None,
                     usage: Usage {

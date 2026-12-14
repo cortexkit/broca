@@ -176,6 +176,13 @@ async fn live_provider_attempts_cover_every_share_through_retry_refusal_fallback
     let facts = attempt_facts(&restarted);
     assert_eq!(facts.len(), 5);
     assert_eq!(facts[0].outcome, "http_error");
+    let mids = assistant_mids(&restarted).await;
+    assert_eq!(mids.len(), 2);
+    assert_eq!(facts[0].reply_mid, None);
+    assert_eq!(facts[1].reply_mid.as_deref(), Some(mids[0].as_str()));
+    assert_eq!(facts[2].reply_mid, None);
+    assert_eq!(facts[3].reply_mid, None);
+    assert_eq!(facts[4].reply_mid.as_deref(), Some(mids[1].as_str()));
     assert!(facts.iter().any(|fact| fact.outcome == "sealed_in_flight"));
     assert!(facts
         .iter()
