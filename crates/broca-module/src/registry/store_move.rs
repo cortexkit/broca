@@ -87,6 +87,9 @@ impl Drop for RestoreFence {
         // A repair can cut back the same log or republish an older head. Discard the cached
         // index and verified media bytes before returning the session lease.
         if let Some(runtime) = &self.runtime {
+            runtime.forget_sealed_view_summary(&broca_session_store::backend::SessionAddr(
+                self._mark.address.clone(),
+            ));
             runtime.settled_runs().forget_media(
                 &self._mark.address,
                 crate::store_status::ForgetMediaReason::RestoreFence,

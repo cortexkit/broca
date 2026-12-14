@@ -191,6 +191,22 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         self
     }
 
+    pub(crate) fn with_sealed_view_summaries(
+        mut self,
+        summaries: Arc<super::SealedSummaryCache>,
+    ) -> Self {
+        self.sealed_view_summaries = summaries;
+        self.forget_stale_view_summary();
+        let address = self.session.address().clone();
+        let summaries = Arc::clone(&self.sealed_view_summaries);
+        self.session.add_append_observer(Box::new(move |appended| {
+            if matches!(appended, broca_session_store::session::Appended::Replaced) {
+                summaries.remove(&address);
+            }
+        }));
+        self
+    }
+
     /// The actor settles runs in `billing` and offers their durable steps for early export.
     pub fn with_billing(mut self, billing: crate::store_billing::StoreBilling) -> Self {
         self.step_exports = Some(crate::store_billing::step_export::StepExports::attach(

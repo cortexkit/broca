@@ -264,6 +264,16 @@ fn spawn(
     tokio::task::JoinHandle<Session<&'static MemoryBackend>>,
 ) {
     let backend = *session.backend();
+    serve(actor(session, parts, gate, hold), backend)
+}
+
+fn actor(
+    session: Session<&'static MemoryBackend>,
+    parts: SharedParts,
+    gate: Option<Arc<Notify>>,
+    hold: Option<Arc<Hold>>,
+) -> StoreActor<&'static MemoryBackend> {
+    let backend = *session.backend();
     let executor: Arc<dyn RunExecutor> = Arc::new(Loops {
         store: Gated {
             inner: broca_core::provider::StubProvider::new(vec![text_step("a1", "Done.")]),
@@ -277,13 +287,50 @@ fn spawn(
         compaction: Some(Arc::new(ReadyProvider)),
         hooks: None,
     });
-    let actor = StoreActor::new(bind(), session, executor, Box::new(parts))
-        .with_readers(Arc::new(move || backend));
+    StoreActor::new(bind(), session, executor, Box::new(parts))
+        .with_readers(Arc::new(move || backend))
+}
+
+fn serve(
+    actor: StoreActor<&'static MemoryBackend>,
+    backend: &'static MemoryBackend,
+) -> (
+    Commands,
+    tokio::task::JoinHandle<Session<&'static MemoryBackend>>,
+) {
     let (commands, receiver) = mpsc::unbounded_channel();
     (
         Commands::over(commands, backend),
         tokio::spawn(actor.serve(receiver)),
     )
+}
+
+fn serve_until_idle(
+    actor: StoreActor<&'static MemoryBackend>,
+    backend: &'static MemoryBackend,
+) -> (
+    Commands,
+    tokio::task::JoinHandle<Session<&'static MemoryBackend>>,
+) {
+    let (commands, receiver) = mpsc::unbounded_channel();
+    (
+        Commands::over(commands, backend),
+        tokio::spawn(actor.serve_idle(receiver, std::time::Duration::from_secs(1))),
+    )
+}
+
+async fn apply(commands: &Commands, view: View) -> StoreOutcome {
+    let (reply, answer) = oneshot::channel();
+    commands
+        .send(LineageCmd::Store {
+            command: StoreCommand::ApplyView(Box::new(ApplyViewCommand {
+                view: to_raw_value(&view).unwrap(),
+                caller: Some("ck-mc".into()),
+            })),
+            reply,
+        })
+        .unwrap();
+    answer.await.unwrap()
 }
 
 #[tokio::test]
@@ -321,12 +368,19 @@ async fn apply_view_batches_named_sealed_reads_while_active_and_idle() {
     drop(segment);
     let gate = Arc::new(Notify::new());
     let hold = Arc::new(Hold::default());
-    let (commands, served) = spawn(
+    let actor = actor(
         session,
         parts,
         Some(Arc::clone(&gate)),
         Some(Arc::clone(&hold)),
     );
+    // Measure both active and idle reads with the summary already built; acquiring it does
+    // not accept a view or alter what the live run sees.
+    actor
+        .entries_to_check(&View::seal(2, edits.clone()))
+        .await
+        .unwrap();
+    let (commands, served) = serve(actor, backend);
     let sent = send_planned(&commands, "live", untooled("continue"), "plan-1", None).await;
     assert!(matches!(sent, SendOutcome::Active { .. }), "{sent:?}");
     tokio::time::timeout(
@@ -340,17 +394,7 @@ async fn apply_view_batches_named_sealed_reads_while_active_and_idle() {
     for (version, phase) in [(2, "active"), (3, "idle")] {
         backend.trace_object_reads();
         let started = std::time::Instant::now();
-        let (reply, answer) = oneshot::channel();
-        commands
-            .send(LineageCmd::Store {
-                command: StoreCommand::ApplyView(Box::new(ApplyViewCommand {
-                    view: to_raw_value(&View::seal(version, edits.clone())).unwrap(),
-                    caller: Some("ck-mc".into()),
-                })),
-                reply,
-            })
-            .unwrap();
-        let outcome = answer.await.unwrap();
+        let outcome = apply(&commands, View::seal(version, edits.clone())).await;
         let elapsed = started.elapsed();
         let trace = backend.take_object_read_trace();
         // The layout reads the prefix at zero and the index and footer after the blocks. Each
@@ -428,31 +472,55 @@ async fn apply_view_measure_large_encrypted_history() {
         Ok(other) => panic!("unknown cut shape {other}"),
     };
     let edits = history(&mut session, 393_620, 403, shape).await;
-    let (commands, served) = spawn(session, parts, None, None);
-    backend.trace_object_reads();
-    let started = std::time::Instant::now();
-    let (reply, answer) = oneshot::channel();
-    commands
-        .send(LineageCmd::Store {
-            command: StoreCommand::ApplyView(Box::new(ApplyViewCommand {
-                view: to_raw_value(&View::seal(2, edits)).unwrap(),
-                caller: Some("ck-mc".into()),
-            })),
-            reply,
-        })
-        .unwrap();
-    let outcome = answer.await.unwrap();
-    let elapsed = started.elapsed();
-    let trace = backend.take_object_read_trace();
-    let ranges = trace
-        .iter()
-        .filter(|read| read.range.is_some() && read.name.ends_with("/t"))
-        .count();
-    assert!(
-        matches!(&outcome, StoreOutcome::ViewApplied(answer) if answer == r#"{"answer":"accepted"}"#),
-        "{outcome:?}"
-    );
-    eprintln!("{shape:?}: {outcome:?}, {ranges} sealed transcript range reads in {elapsed:?}");
-    drop(commands);
-    served.await.unwrap();
+    let summaries = Arc::new(crate::store_actor::SealedSummaryCache::default());
+    let mut next_session = Some(session);
+    for (versions, reopened) in [(&[2, 3][..], false), (&[4][..], true)] {
+        let session = next_session.take().unwrap();
+        let actor = actor(session, parts.clone(), None, None)
+            .with_sealed_view_summaries(Arc::clone(&summaries));
+        let (commands, served) = serve_until_idle(actor, backend);
+        for &version in versions {
+            let phase = if reopened {
+                "reopened"
+            } else if version == 2 {
+                "first"
+            } else {
+                "second"
+            };
+            backend.trace_object_reads();
+            let started = std::time::Instant::now();
+            let outcome = apply(&commands, View::seal(version, edits.clone())).await;
+            let elapsed = started.elapsed();
+            let trace = backend.take_object_read_trace();
+            let ranges = trace
+                .iter()
+                .filter(|read| read.range.is_some() && read.name.ends_with("/t"))
+                .count();
+            assert!(
+                matches!(&outcome, StoreOutcome::ViewApplied(answer) if answer == r#"{"answer":"accepted"}"#),
+                "{outcome:?}"
+            );
+            eprintln!(
+            "{shape:?} {phase}: {outcome:?}, {ranges} sealed transcript range reads in {elapsed:?}"
+        );
+        }
+        let session = tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, served)
+            .await
+            .unwrap()
+            .unwrap();
+        drop(commands);
+        session.close().await.unwrap();
+        if !reopened {
+            next_session = Some(
+                Session::load(
+                    backend,
+                    SessionAddr(ADDR.into()),
+                    &triple(),
+                    &deployment().creating(broca_session_store::keys::Cipher::XChaCha20Poly1305),
+                )
+                .await
+                .unwrap(),
+            );
+        }
+    }
 }

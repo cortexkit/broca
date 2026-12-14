@@ -299,6 +299,7 @@ impl FileCutArtifacts {
                     .settled_runs()
                     .forget_media(&addr.0, crate::store_status::ForgetMediaReason::MoveRelease);
                 released.map_err(failure)?;
+                runtime.forget_sealed_view_summary(&addr);
                 self.registry.end_parked_subscribers(&plan.session);
                 match &release.target {
                     ReleaseTarget::Holder { holder, .. } => {
@@ -414,6 +415,7 @@ impl FileCutArtifacts {
                     crate::store_status::ForgetMediaReason::MoveActivate,
                 );
                 activated.map_err(failure)?;
+                runtime.forget_sealed_view_summary(&addr);
                 move_fence::unlink(&sidecar.with_extension("moved")).map_err(unavailable)?;
             }
             _ => {}

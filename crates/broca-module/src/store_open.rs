@@ -100,6 +100,8 @@ pub struct StoreRuntime {
     /// The facts of runs that have ended, which `run.status` and `run.result` serve again
     /// without reading the runs' records. Shared with each store actor, which serves them too.
     settled: Arc<crate::store_status::SettledRuns>,
+    /// Cut validation facts retained while sessions are parked without actors.
+    sealed_view_summaries: Arc<crate::store_actor::SealedSummaryCache>,
     /// Views of sessions no actor holds, kept by position (see `store_reads`).
     views: crate::store_reads::ViewCache<crate::store_read::StoredView<LocalBackend>>,
     /// Heads of sessions no actor holds, kept by position (see `store_head::KeptHeads`).
@@ -354,6 +356,7 @@ impl StoreRuntime {
                 .with_scratch(crate::store_import_stage::import_staging_root(state_root)),
             ),
             settled: Arc::default(),
+            sealed_view_summaries: Arc::default(),
             views: crate::store_reads::ViewCache::new(
                 crate::store_reads::ViewCache::MAX_ENTRIES,
                 crate::store_reads::ViewCache::MAX_BYTES,
@@ -505,6 +508,10 @@ impl StoreRuntime {
     /// The facts of runs that have ended, kept for `run.status` and `run.result`.
     pub fn settled_runs(&self) -> &crate::store_status::SettledRuns {
         &self.settled
+    }
+
+    pub(crate) fn forget_sealed_view_summary(&self, address: &SessionAddr) {
+        self.sealed_view_summaries.remove(address);
     }
 
     /// The state root whose new storage this runtime serves.
@@ -1659,6 +1666,7 @@ impl StoreRuntime {
         .with_deployment_storage(self.backend(class), self.deployment_shared(), cipher)
         .with_class_placement(class, registry.backup_classes())
         .with_settled(Arc::clone(&self.settled))
+        .with_sealed_view_summaries(Arc::clone(&self.sealed_view_summaries))
         // A send's attachments are uploaded beside the session, under the state root, whichever
         // storage keeps it.
         .with_uploads(broca_core::media_uploads::Uploads::at(&self.state_root));

@@ -208,6 +208,8 @@ pub struct StoreActor<B: SessionBackend> {
     /// carries what holds only for this actor's life, such as whether the compaction
     /// provider was sent Setup yet.
     compaction_session: Arc<broca_core::compaction_v2::session::Session>,
+    /// What a cut still checks about sealed history, shared with the next actor to open it.
+    sealed_view_summaries: Arc<SealedSummaryCache>,
     /// `session.apply_view` commands waiting for the compaction state, which a run holds while
     /// it writes through this actor (see `apply_view`).
     pending_views: Vec<apply_view::PendingView>,
@@ -586,6 +588,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             step_exports: None,
             unbillable: Default::default(),
             compaction_session: Arc::default(),
+            sealed_view_summaries: Arc::default(),
             pending_views: Vec::new(),
             held_release_pending: None,
             seal: CancellationToken::new(),
@@ -2321,6 +2324,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// Starts the session's image index again, after the session was replaced by another
     /// history (an import published over it): what the old one held or was building is dropped.
     pub(super) async fn reopen_media(&mut self) {
+        self.sealed_view_summaries.remove(self.session.address());
         self.media_build = None;
         self.media = self.fresh_media_index();
         self.request_shapes = REQUEST_SHAPES.for_session(self.session.head().incarnation.0);
@@ -4744,6 +4748,7 @@ fn refuse(command: LineageCmd) {
 mod account_limit_pause;
 mod admission;
 mod apply_view;
+pub(crate) use apply_view::SealedSummaryCache;
 mod builders;
 mod cache_policy;
 mod collect;

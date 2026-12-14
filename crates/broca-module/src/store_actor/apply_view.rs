@@ -33,6 +33,12 @@ use super::{Commands, StoreActor};
 use crate::store_import::{ApplyViewCommand, ImportRefusal, StoreOutcome};
 use crate::store_timing::{millis, SLOW_HOLD};
 
+mod sealed_summary;
+#[cfg(test)]
+mod tests;
+pub(crate) use sealed_summary::SealedSummaryCache;
+use sealed_summary::{History, SealedSummary};
+
 pub(super) struct PendingView {
     command: ApplyViewCommand,
     reply: oneshot::Sender<StoreOutcome>,
@@ -248,7 +254,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let prepared = async {
             #[cfg(test)]
             let substep = Instant::now();
-            let entries = self.entries_to_check(received.view()).await?;
+            let mut entries = self.entries_to_check(received.view()).await?;
             #[cfg(test)]
             if crate::store_read::transcript_len(&self.session) > 300_000 {
                 eprintln!(
@@ -272,6 +278,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             }
             #[cfg(test)]
             let substep = Instant::now();
+            // The planner locates the floor by id in its input, not by comparing ordinals.
+            // A floor in the omitted prefix needs its own entry, even with no edit naming it.
+            self.include_floor(&mut entries, floor).await?;
             let floor =
                 broca_session_loop::compaction::floor_through(&self.session, &entries, floor)
                     .await
@@ -343,45 +352,146 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         serde_json::to_string(&answer).map_err(|error| error.to_string())
     }
 
-    /// The entries `view` is checked against: the ones the session's next step checks it
-    /// against (`broca_session_loop::compaction::transcript`), its open window and the earlier
-    /// entries the view names. A view cutting inside the window drops everything before the
-    /// window, so nothing else there can change its answer. Reading every entry instead decoded
-    /// the whole sealed history on every apply: about 38 s for a head imported with 422k
-    /// entries, past the provider's 30 s deadline.
-    ///
-    /// A view with no cut, or one cutting into the sealed history, keeps entries the window
-    /// doesn't hold, so it is checked against every entry, as before.
-    async fn entries_to_check(
+    /// A warm cut checks the retained tail, every named entry, and the sealed entries a cut
+    /// can refuse for even though it drops them. No cut keeps the full transcript in the check.
+    pub(super) async fn entries_to_check(
         &self,
         view: &ProviderView,
     ) -> Result<Vec<v2::protocol::read::Entry>, String> {
-        use v2::protocol::view::EditOp;
-        let window_start = self.session.conversation.window_start();
-        let cut = view.edits.iter().find_map(|edit| match &edit.op {
-            EditOp::Cut { through } => Some(through),
-            _ => None,
-        });
-        let Some(cut) = cut.filter(|_| window_start > 1) else {
+        let Some(cut) = v2::views::cut_through(view) else {
             return crate::store_entries::all_entries(&self.session).await;
         };
-        // Resolve just the cut before choosing a read. If it lands in sealed history, the full
-        // scan covers the other named entries too; reading and projecting them first is wasted.
-        let target = crate::store_read::served_compaction_entries_by_mid(
+        let before = self.summary_before();
+        let history = History::of(&self.session);
+        let address = self.session.address();
+        let Some(mut summary) = self.sealed_view_summaries.get(address, &history, before) else {
+            let entries = crate::store_entries::all_entries(&self.session).await?;
+            let summary = SealedSummary::new(history, before, &entries);
+            #[cfg(test)]
+            if entries.len() > 300_000 {
+                eprintln!("sealed view summary: {} bytes", summary.bytes());
+            }
+            self.sealed_view_summaries
+                .put(address.clone(), std::sync::Arc::new(summary));
+            return Ok(entries);
+        };
+        // A later seal grows the immutable prefix. Catch up only its newly sealed entries,
+        // before selecting inputs from the summary again.
+        if summary.before < before && summary.ordinals().is_some() {
+            self.extend_summary(std::sync::Arc::make_mut(&mut summary), before)
+                .await?;
+            self.sealed_view_summaries
+                .put(address.clone(), std::sync::Arc::clone(&summary));
+        }
+        let Some(ordinals) = summary.ordinals() else {
+            return crate::store_entries::all_entries(&self.session).await;
+        };
+        self.cut_entries(view, cut, before, ordinals).await
+    }
+
+    fn summary_before(&self) -> u64 {
+        self.session
+            .conversation
+            .window_start()
+            .saturating_sub(1)
+            .max(1)
+    }
+
+    pub(super) fn forget_stale_view_summary(&self) {
+        self.sealed_view_summaries.forget_stale(
+            self.session.address(),
+            &History::of(&self.session),
+            self.summary_before(),
+        );
+    }
+
+    async fn extend_summary(&self, summary: &mut SealedSummary, before: u64) -> Result<(), String> {
+        while summary.before < before && summary.ordinals().is_some() {
+            let limit = (before - summary.before).min(8192) as usize;
+            let sealed =
+                crate::store_read::served_compaction_entries(&self.session, summary.before, limit)
+                    .await
+                    .map_err(|error| format!("{error:?}"))?;
+            let entries = sealed
+                .iter()
+                .map(broca_session_loop::entries::project)
+                .collect::<Result<Vec<_>, _>>()?;
+            summary.add(&entries);
+            summary.before += limit as u64;
+        }
+        Ok(())
+    }
+
+    async fn cut_entries(
+        &self,
+        view: &ProviderView,
+        cut: &str,
+        before: u64,
+        ordinals: impl Iterator<Item = u64>,
+    ) -> Result<Vec<v2::protocol::read::Entry>, String> {
+        let read_error = |error| format!("{error:?}");
+        let named = crate::store_read::served_compaction_entries_by_mid(
             &self.session,
-            std::slice::from_ref(cut),
+            &named_mids([view])
+                .into_iter()
+                .chain(view.built_through.clone())
+                .collect::<Vec<_>>(),
         )
         .await
-        .map_err(|error| format!("{error:?}"))?;
-        if let Some(target) = target.iter().find(|entry| entry.ordinal < window_start) {
-            if &broca_session_loop::entries::project(target)?.mid == cut {
-                return crate::store_entries::all_entries(&self.session).await;
+        .map_err(read_error)?;
+        let Some(cut) = named.iter().find(|entry| {
+            entry
+                .state
+                .facts
+                .as_ref()
+                .is_some_and(|facts| facts.mid == cut)
+        }) else {
+            return crate::store_entries::all_entries(&self.session).await;
+        };
+        // Keep the whole live window even when the cut is inside it; the sealed summary says
+        // nothing about its running calls or its last visible entries.
+        let from = cut.ordinal.min(before);
+        let mut entries = crate::store_entries::entries_from(&self.session, from).await?;
+        let mut named_ordinals = std::collections::BTreeSet::new();
+        for entry in named.into_iter().filter(|entry| entry.ordinal < from) {
+            named_ordinals.insert(entry.ordinal);
+            entries.push(broca_session_loop::entries::project(&entry)?);
+        }
+        for ordinal in ordinals.filter(|ordinal| *ordinal < from && named_ordinals.insert(*ordinal))
+        {
+            entries.push(
+                self.entry_at(ordinal)
+                    .await?
+                    .ok_or_else(|| format!("sealed history no longer holds message {ordinal}"))?,
+            );
+        }
+        entries.sort_by_key(|entry| entry.ordinal);
+        Ok(entries)
+    }
+
+    async fn entry_at(&self, ordinal: u64) -> Result<Option<v2::protocol::read::Entry>, String> {
+        crate::store_read::served_compaction_entries(&self.session, ordinal, 1)
+            .await
+            .map_err(|error| format!("{error:?}"))?
+            .first()
+            .filter(|entry| entry.ordinal == ordinal)
+            .map(broca_session_loop::entries::project)
+            .transpose()
+    }
+
+    async fn include_floor(
+        &self,
+        entries: &mut Vec<v2::protocol::read::Entry>,
+        floor: Option<u64>,
+    ) -> Result<(), String> {
+        if let Some(ordinal) = floor.filter(|ordinal| *ordinal > 0) {
+            if let Err(index) = entries.binary_search_by_key(&ordinal, |entry| entry.ordinal) {
+                if let Some(entry) = self.entry_at(ordinal).await? {
+                    entries.insert(index, entry);
+                }
             }
         }
-        let mut named = named_mids([view]);
-        // The cut target is either in the window, which is read in full, or missing.
-        named.retain(|mid| mid != cut);
-        self.window_and_named(named).await
+        Ok(())
     }
 
     /// The window's entries, after the earlier entries among `named`, in ordinal order: a
@@ -449,8 +559,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         assert_eq!(
             answer(entries)?,
             answer(&every)?,
-            "a view checked against the window and its named entries is answered as against \
-             every entry"
+            "a view checked against its selected inputs is answered as against every entry"
         );
         Ok(())
     }

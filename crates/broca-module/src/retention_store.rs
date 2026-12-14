@@ -1075,6 +1075,7 @@ impl RetentionService {
         Session::delete(backend, addr, version)
             .await
             .map_err(described)?;
+        runtime.forget_sealed_view_summary(addr);
         // Retire the candidate while the lease still excludes a new writer. A failed unlink
         // does not undo the deletion; startup can retry it from the durable expiry marker.
         if policy_deleted && runtime.policy_deleted_without_head(key) {

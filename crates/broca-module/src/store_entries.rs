@@ -502,13 +502,20 @@ thread_local! {
 pub async fn all_entries<B: SessionBackend>(session: &Session<B>) -> Result<Vec<Entry>, String> {
     #[cfg(test)]
     WHOLE_READS.with(|reads| reads.set(reads.get() + 1));
+    entries_from(session, 1).await
+}
+
+/// The compaction transcript from `from`, projecting the sealed part in bounded batches.
+pub(crate) async fn entries_from<B: SessionBackend>(
+    session: &Session<B>,
+    mut from: u64,
+) -> Result<Vec<Entry>, String> {
     #[cfg(test)]
     let (mut read_time, mut project_time) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
     // Keep the finished projection for the check, not a second copy of the entire decoded
     // transcript alongside it. Each read still joins split tool turns before projection.
     const SEALED_BATCH: usize = 8192;
     let window = session.conversation.window_start();
-    let mut from = 1;
     let mut entries = Vec::new();
     let mut projection_error = None;
     loop {
