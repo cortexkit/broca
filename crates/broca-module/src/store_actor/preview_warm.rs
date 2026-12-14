@@ -16,7 +16,11 @@ use tokio_util::sync::CancellationToken;
 use crate::{closed_view_load, store_open::StoreRuntime};
 
 use super::{
-    plan_prefix::{HistoryPreview, LastSend},
+    plan_prefix::{
+        previous_shape::{reserve_previous, PreviousFlight, PreviousShape},
+        remember_history, remember_shape, shape_render_config, HistoryPreview, LastSend,
+        PreviousError,
+    },
     send_preview::HistoryPhases,
     REQUEST_SHAPES,
 };
@@ -82,15 +86,15 @@ pub(crate) async fn rank(
     spawn_blocking(JobKind::Projection, move || {
         let _slot = slot;
         handle.block_on(async {
-            let view = view_slot
-                .load(Box::pin(Session::view(
-                    runtime.backend(candidate.class),
-                    candidate.addr.clone(),
-                    &candidate.triple,
-                    runtime.deployment(),
-                )))
-                .await
-                .ok()?;
+            let _view_slot = view_slot;
+            let view = Box::pin(Session::view(
+                runtime.backend(candidate.class),
+                candidate.addr.clone(),
+                &candidate.triple,
+                runtime.deployment(),
+            ))
+            .await
+            .ok()?;
             let last = reader(&runtime, &candidate, &view, async |reader| {
                 reader.last_send().await.ok().flatten()
             })
@@ -129,43 +133,101 @@ pub(crate) async fn prepare(
     let prepared = spawn_blocking(JobKind::Projection, move || {
         let _slot = slot;
         handle.block_on(async {
+            // Media replay and rendering can be larger than the load itself. Do not admit
+            // another boot reader on this slot until this prepare is done.
+            let _view_slot = view_slot;
             let Ranked {
                 candidate,
                 position,
                 last,
                 ..
             } = ranked;
-            let Ok(view) = view_slot
-                .load(Box::pin(Session::view_at(
-                    runtime.backend(candidate.class),
-                    candidate.addr.clone(),
-                    &candidate.triple,
-                    runtime.deployment(),
-                    &position,
-                )))
-                .await
+            let Ok(view) = Box::pin(Session::view_at(
+                runtime.backend(candidate.class),
+                candidate.addr.clone(),
+                &candidate.triple,
+                runtime.deployment(),
+                &position,
+            ))
+            .await
             else {
                 return false;
             };
-            reader(&runtime, &candidate, &view, async |reader| {
-                let digest = last.digest();
-                if reader
-                    .request_shapes
-                    .get_with_history(&digest, last.replay_seq)
-                    .is_some_and(|held| held.history.is_some())
-                {
-                    return true;
+            let incarnation = view.head().incarnation.0;
+            let shapes = REQUEST_SHAPES.for_session(incarnation);
+            let digest = last.digest();
+            let held = shapes.get_with_history(&digest, last.replay_seq);
+            if held.is_some_and(|held| held.history.is_some()) {
+                return true;
+            }
+            let replay_seq = last.replay_seq;
+            let attempt = &last.attempt;
+            let pending = match reserve_previous(incarnation, attempt, replay_seq).await {
+                PreviousFlight::Joined(result) => return result.is_ok(),
+                PreviousFlight::Build(pending) => pending,
+            };
+            let result = Box::pin(async move {
+                let phases = &mut HistoryPhases::default();
+                // A foreground preview can publish the same cut while the view loads.
+                let held = shapes.get_with_history(&digest, replay_seq);
+                if let Some(held) = held.as_ref().filter(|held| held.history.is_some()) {
+                    let history = held.history.as_ref().expect("checked history");
+                    let config = serde_json::from_str(history.render_config.get())
+                        .map_err(|error| PreviousError::Replay(error.to_string()))?;
+                    return Ok(PreviousShape {
+                        shape: held.shape.clone(),
+                        config: Arc::new(config),
+                    });
                 }
-                Box::pin(reader.cold_previous(
-                    &last.attempt,
-                    last.replay_seq,
-                    &digest,
-                    &mut HistoryPhases::default(),
-                ))
-                .await
-                .is_ok()
+                let skip_render = held.is_some();
+                let (replay, render) = reader(&runtime, &candidate, &view, async |reader| {
+                    let replay = reader
+                        .replay_shape_request_measured(attempt, &digest, phases)
+                        .await
+                        .map_err(PreviousError::Replay)?;
+                    let render = if skip_render {
+                        None
+                    } else {
+                        let frozen = crate::store_actor::plan_prefix::render_config(
+                            &replay.request.config.frozen_render_config,
+                            replay.request.route.as_ref().map(|route| &route.model),
+                        )
+                        .map_err(PreviousError::Render)?;
+                        let media = replay.media.as_ref();
+                        let through = media.map_or(0, |media| media.before_attempt);
+                        let tags = media.is_some_and(|media| media.render_tags);
+                        let config = shape_render_config(&frozen, &replay.request.opts)
+                            .map_err(PreviousError::Render)?;
+                        let media = reader
+                            .shape_media(media.is_some(), through, phases)
+                            .await
+                            .map_err(PreviousError::Render)?;
+                        Some((frozen.family_id, config, tags, media))
+                    };
+                    Ok((replay, render))
+                })
+                .await?;
+                // The pinned view is only needed to replay the attempt and resolve its media.
+                // The renderer and digest/shape parser now hold the request, not the view.
+                drop(view);
+                let shape = if let Some(held) = held {
+                    remember_history(&shapes, &replay);
+                    held.shape
+                } else {
+                    let (family, config, tags, media) =
+                        render.expect("a cache miss needs a renderer");
+                    let body = media
+                        .render(&config, &replay.request.opts, tags, None)
+                        .map_err(|error| PreviousError::Render(error.message))?;
+                    remember_shape(&shapes, &replay, replay_seq, family, body, phases)?
+                };
+                Ok(PreviousShape {
+                    shape,
+                    config: Arc::new(replay.request.config.frozen_render_config),
+                })
             })
-            .await
+            .await;
+            pending.publish(result).is_ok()
         })
     })
     .await

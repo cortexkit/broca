@@ -3090,7 +3090,10 @@ impl LineageRegistry {
             .collect();
         let outcomes: Vec<(LineageKey, Result<(), OpenError>)> = stream::iter(sessions)
             .map(|session| async move {
-                let opened = self.actor_for(&session).await.map(|_| ());
+                let opened =
+                    crate::closed_view_load::startup_writer(Box::pin(self.actor_for(&session)))
+                        .await
+                        .map(|_| ());
                 (session, opened)
             })
             .buffer_unordered(concurrency.max(1))

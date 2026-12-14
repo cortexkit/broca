@@ -16,7 +16,7 @@ use broca_session_store::{
 };
 use serde_json::Value;
 
-mod previous_shape;
+pub(super) mod previous_shape;
 pub(super) use previous_shape::{report_failure, PreviousError};
 
 #[derive(Debug)]
@@ -409,31 +409,18 @@ impl<B: SessionBackend + Send + Sync + 'static> HistoryPreview<'_, B> {
         let started = std::time::Instant::now();
         let body = Box::pin(self.shape_body(&frozen, &request.opts, tags, through, phases)).await;
         phases.wire_render += started.elapsed();
-        let started = std::time::Instant::now();
-        let body = body.map_err(PreviousError::Render)?;
-        let shape = if broca_core::render::request_digest_hex(&body) == request.request_body_sha256
-        {
-            request_shape::from_body(frozen.family_id, &body).map_err(PreviousError::Shape)
-        } else {
-            Err(PreviousError::DigestMismatch {
-                exact_cut: replay_seq == Some(replay.attempt_seq),
-            })
-        };
-        phases.shape += started.elapsed();
-        let shape = shape?;
-        let shape = Arc::new(shape);
-        self.request_shapes
-            .remember(request.request_body_sha256.clone(), Arc::clone(&shape));
-        self.remember_replay_history(replay);
-        Ok(shape)
+        remember_shape(
+            self.request_shapes,
+            replay,
+            replay_seq,
+            frozen.family_id,
+            body.map_err(PreviousError::Render)?,
+            phases,
+        )
     }
 
     fn remember_replay_history(&self, replay: &super::recorded_warm::RequestReplay) {
-        self.request_shapes.remember_history(
-            &replay.request.request_body_sha256,
-            replay.attempt_seq,
-            &replay.request.config.frozen_render_config,
-        );
+        remember_history(self.request_shapes, replay);
     }
 
     async fn shape_body(
@@ -444,34 +431,46 @@ impl<B: SessionBackend + Send + Sync + 'static> HistoryPreview<'_, B> {
         through: u64,
         phases: &mut super::send_preview::HistoryPhases,
     ) -> Result<Vec<u8>, String> {
-        let frozen = frozen.for_step(opts);
-        let config = serde_json::to_value(&*frozen).map_err(|error| error.to_string())?;
-        if opts
+        let config = shape_render_config(frozen, opts)?;
+        let has_media = opts
             .prompt
             .iter()
-            .all(|message| broca_session_store::session::message_media(message).is_empty())
-        {
+            .any(|message| !broca_session_store::session::message_media(message).is_empty());
+        if has_media {
+            if let Some(index) = self.readers.and_then(|reader| {
+                self.media_snapshot
+                    .as_ref()?
+                    .index_at(self.session, through, reader.as_ref())
+            }) {
+                phases.media_renders += 1;
+                return index
+                    .render_with_provenance(&config, opts, render_tags, None)
+                    .map_err(|error| error.message);
+            }
+        }
+        self.shape_media(has_media, through, phases)
+            .await?
+            .render(&config, opts, render_tags, None)
+            .map_err(|error| error.message)
+    }
+
+    /// Resolve historical media before rendering; the returned renderer need not hold a view.
+    pub(super) async fn shape_media(
+        &self,
+        has_media: bool,
+        through: u64,
+        phases: &mut super::send_preview::HistoryPhases,
+    ) -> Result<crate::store_media::RunMedia, String> {
+        if !has_media {
             // The installed store media renderer also handles text-only bodies, including
             // the request-byte limits a plain wire render would not check.
-            return self
-                .media
-                .render(&config, opts, render_tags, None)
-                .map_err(|error| error.message);
+            return Ok(self.media.clone());
         }
         phases.media_renders += 1;
         let reader = self
             .readers
             .as_ref()
             .ok_or("the request's stored media cannot be read")?;
-        if let Some(index) = self
-            .media_snapshot
-            .as_ref()
-            .and_then(|snapshot| snapshot.index_at(self.session, through, reader.as_ref()))
-        {
-            return index
-                .render_with_provenance(&config, opts, render_tags, None)
-                .map_err(|error| error.message);
-        }
         #[cfg(test)]
         {
             phases.media_folds += 1;
@@ -487,11 +486,50 @@ impl<B: SessionBackend + Send + Sync + 'static> HistoryPreview<'_, B> {
             through,
             self.parts,
         );
-        index
-            .for_run()
-            .render(&config, opts, render_tags, None)
-            .map_err(|error| error.message)
+        Ok(index.for_run())
     }
+}
+
+pub(super) fn shape_render_config(
+    frozen: &FrozenRenderConfig,
+    opts: &CallOptions,
+) -> Result<serde_json::Value, String> {
+    serde_json::to_value(&*frozen.for_step(opts)).map_err(|error| error.to_string())
+}
+
+pub(super) fn remember_shape(
+    shapes: &broca_core::request_shape::RequestShapes,
+    replay: &super::recorded_warm::RequestReplay,
+    replay_seq: Option<u64>,
+    family: broca_provider::spec::WireFamilyId,
+    body: Vec<u8>,
+    phases: &mut super::send_preview::HistoryPhases,
+) -> Result<Arc<RequestShape>, PreviousError> {
+    let started = std::time::Instant::now();
+    let digest = &replay.request.request_body_sha256;
+    let shape = if broca_core::render::request_digest_hex(&body) == *digest {
+        request_shape::from_body(family, &body).map_err(PreviousError::Shape)
+    } else {
+        Err(PreviousError::DigestMismatch {
+            exact_cut: replay_seq == Some(replay.attempt_seq),
+        })
+    };
+    phases.shape += started.elapsed();
+    let shape = Arc::new(shape?);
+    shapes.remember(digest.clone(), Arc::clone(&shape));
+    remember_history(shapes, replay);
+    Ok(shape)
+}
+
+pub(super) fn remember_history(
+    shapes: &broca_core::request_shape::RequestShapes,
+    replay: &super::recorded_warm::RequestReplay,
+) {
+    shapes.remember_history(
+        &replay.request.request_body_sha256,
+        replay.attempt_seq,
+        &replay.request.config.frozen_render_config,
+    );
 }
 
 impl<B: SessionBackend + Send + Sync + 'static> super::StoreActor<B> {
@@ -636,7 +674,7 @@ async fn run_start_rides<T, F: std::future::Future<Output = Result<Box<[usize]>,
     Ok(endings.len() - endings.partition_point(|ending| *ending <= change.at) >= 20)
 }
 
-fn render_config(
+pub(super) fn render_config(
     config: &Value,
     target: Option<&ModelHandle>,
 ) -> Result<FrozenRenderConfig, String> {

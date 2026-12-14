@@ -112,32 +112,15 @@ impl<B: SessionBackend + Send + Sync + 'static> HistoryPreview<'_, B> {
         digest: &str,
         phases: &mut HistoryPhases,
     ) -> BuildResult {
-        let Some(attempt_seq) = replay_seq else {
-            return self.load_previous(attempt, None, digest, phases).await;
-        };
-        let cut = Cut {
-            incarnation: self.session.head().incarnation.0,
-            attempt_seq,
-            digest: attempt.request_body_sha256.0,
-        };
-        loop {
-            match cut.flight() {
-                Flight::Join(mut waiting) => {
-                    // Dropping a cancelled builder wakes every waiter. One can then retry the
-                    // build; a completed failure, in contrast, is returned to all current waiters.
-                    if let Ok(result) = waiting.wait_for(Option::is_some).await {
-                        phases.previous_warm += 1;
-                        return result.as_ref().expect("completed shape build").clone();
-                    }
-                }
-                Flight::Build(builder) => {
-                    let result = self
-                        .load_previous(attempt, Some(attempt_seq), digest, phases)
-                        .await;
-                    builder.result.send_replace(Some(result.clone()));
-                    return result;
-                }
+        match reserve_previous(self.session.head().incarnation.0, attempt, replay_seq).await {
+            PreviousFlight::Joined(result) => {
+                phases.previous_warm += 1;
+                result
             }
+            PreviousFlight::Build(pending) => pending.publish(
+                self.load_previous(attempt, replay_seq, digest, phases)
+                    .await,
+            ),
         }
     }
 
@@ -184,6 +167,53 @@ impl<B: SessionBackend + Send + Sync + 'static> HistoryPreview<'_, B> {
             shape,
             config: Arc::new(replay.request.config.frozen_render_config),
         })
+    }
+}
+
+pub(in crate::store_actor) enum PreviousFlight {
+    Joined(BuildResult),
+    Build(PendingBuild),
+}
+
+pub(in crate::store_actor) struct PendingBuild(Option<Builder>);
+
+impl PendingBuild {
+    pub(in crate::store_actor) fn publish(self, result: BuildResult) -> BuildResult {
+        if let Some(builder) = self.0 {
+            builder.result.send_replace(Some(result.clone()));
+        }
+        result
+    }
+}
+
+/// Share a build regardless of how its caller owns the session. A cancelled builder wakes all
+/// waiters so one can retry. A completed failure is returned to waiters, not cached.
+pub(in crate::store_actor) async fn reserve_previous(
+    incarnation: [u8; 16],
+    attempt: &Attempt,
+    replay_seq: Option<u64>,
+) -> PreviousFlight {
+    let Some(attempt_seq) = replay_seq else {
+        return PreviousFlight::Build(PendingBuild(None));
+    };
+    let cut = Cut {
+        incarnation,
+        attempt_seq,
+        digest: attempt.request_body_sha256.0,
+    };
+    loop {
+        match cut.flight() {
+            Flight::Join(mut waiting) => {
+                if let Ok(result) = waiting.wait_for(Option::is_some).await {
+                    return PreviousFlight::Joined(
+                        result.as_ref().expect("completed shape build").clone(),
+                    );
+                }
+            }
+            Flight::Build(builder) => {
+                return PreviousFlight::Build(PendingBuild(Some(builder)));
+            }
+        }
     }
 }
 

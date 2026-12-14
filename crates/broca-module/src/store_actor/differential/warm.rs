@@ -199,7 +199,7 @@ fn scratch() -> std::path::PathBuf {
 }
 
 /// The module over the state root `dir`; its new storage creates sessions in mode `cipher`.
-async fn registry_at(
+pub(super) async fn registry_at(
     dir: &std::path::Path,
     declares: bool,
     config: Option<&FrozenRenderConfig>,
@@ -328,7 +328,7 @@ impl Side {
 }
 
 /// A model step that answers `text`, after an attempt that reached the provider at `sent_at_ms`.
-fn attempted_step(id: &str, text: &str, sent_at_ms: u64) -> Vec<NormalizedEvent> {
+pub(super) fn attempted_step(id: &str, text: &str, sent_at_ms: u64) -> Vec<NormalizedEvent> {
     let attempt = serde_json::from_value(json!({
         "attempt": 0,
         "request_body_len": 10,

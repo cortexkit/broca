@@ -93,7 +93,7 @@ fn address(name: &str) -> bool {
 }
 
 /// `None` means the inventory cannot vouch for completeness, never an empty inventory.
-pub(super) fn candidates(root: &Path) -> io::Result<Option<Vec<SessionAddr>>> {
+pub(crate) fn candidates(root: &Path) -> io::Result<Option<Vec<SessionAddr>>> {
     let dir = root.join(DIRECTORY);
     if std::fs::read(dir.join(COMPLETE))? != VERSION {
         return Ok(None);
@@ -119,7 +119,7 @@ pub(super) fn candidates(root: &Path) -> io::Result<Option<Vec<SessionAddr>>> {
 /// Publish completeness only after the rebuild inspected every stored session's head and
 /// operational state successfully. Concurrent actors may add valid members during the
 /// inventory; those must never be replaced by its snapshot.
-pub(super) fn complete(root: &Path) -> io::Result<()> {
+pub(crate) fn complete(root: &Path) -> io::Result<()> {
     let dir = root.join(DIRECTORY);
     for entry in std::fs::read_dir(&dir)? {
         let entry = entry?;

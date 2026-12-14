@@ -1,6 +1,7 @@
 //! Boot discovery for the session store uses heads and operational folds, never the run index.
 
 use super::*;
+use broca_session_store::{fold::operations::Operations, session::StoredLedger};
 
 mod startup_shapes;
 pub(super) use startup_shapes::StartupShapes;
@@ -240,6 +241,41 @@ fn now_ms() -> u64 {
         })
 }
 
+/// A clean cut needs only its operational fold. For a cut the projection cannot read (including
+/// a torn write the full view can ignore), keep the view's recovery and error decisions.
+async fn recovery_operations(
+    runtime: &StoreRuntime,
+    class: StorageClass,
+    addr: &SessionAddr,
+    triple: &SessionTriple,
+) -> Result<Box<Operations>, SessionError> {
+    crate::closed_view_load::load(&addr.0, "startup.recovery", async {
+        if let Ok(Some(ledger)) = Box::pin(StoredLedger::project_at(
+            runtime.backend(class),
+            addr.clone(),
+            triple,
+            runtime.deployment(),
+            None,
+            |_| None,
+            &[],
+        ))
+        .await
+        {
+            return Ok(ledger.into_operations());
+        }
+        tracing::debug!(session = %addr.0, "startup recovery projection fell back to the full view");
+        let view = Box::pin(Session::view(
+            runtime.backend(class),
+            addr.clone(),
+            triple,
+            runtime.deployment(),
+        ))
+        .await?;
+        Ok(view.operations.clone())
+    })
+    .await
+}
+
 impl crate::registry::LineageRegistry {
     /// When a finished head that warms itself is next due a warm, if it still has a cache to
     /// keep at `now_ms`: its last cached request is within the cache lifetime its route
@@ -294,7 +330,7 @@ impl crate::registry::LineageRegistry {
     /// its run is not durable, so a one-shot session whose cache policy asked for warming is
     /// re-armed by a restart too, still bounded by its warming's cap.
     pub async fn recover_store_crash_orphans(&self) -> Result<StoreRecoverySweep, String> {
-        self.recover_store_sessions(None).await
+        Box::pin(self.recover_store_sessions(None)).await
     }
 
     /// The sweep over only `left`, the sessions an earlier pass of this boot left unfinished
@@ -304,7 +340,7 @@ impl crate::registry::LineageRegistry {
         &self,
         left: &[(StorageClass, SessionAddr)],
     ) -> Result<StoreRecoverySweep, String> {
-        self.recover_store_sessions(Some(left)).await
+        Box::pin(self.recover_store_sessions(Some(left))).await
     }
 
     async fn recover_store_sessions(
@@ -393,25 +429,17 @@ impl crate::registry::LineageRegistry {
                     if broca_core::session_addr(&key) != addr.0 {
                         return Err("head identity does not match its address".into());
                     }
-                    // The view reads every record that reached the store, the ones a crash left
+                    // The fold reads every record that reached the store, the ones a crash left
                     // past the head included, so a session it finds with nothing owed has
                     // nothing for an open to do. A registration only says a session might owe
                     // something; when it owes nothing the registration is retired here, without
                     // opening the session.
                     let before_shapes = sweep.shape_candidates.len();
                     let mut warm_due = None;
-                    let owed = match super::load_stored_view(
-                        runtime.backend(class),
-                        &addr,
-                        &triple,
-                        runtime.deployment(),
-                        "startup.recovery",
-                    )
-                    .await
-                    {
-                        Ok(view) => {
+                    let owed = match recovery_operations(&runtime, class, &addr, &triple).await {
+                        Ok(operations) => {
                             if runtime
-                                .check_recovery_setup(class, cipher, &view.operations)
+                                .check_recovery_setup(class, cipher, &operations)
                                 .is_err()
                             {
                                 sweep.deferred += 1;
@@ -420,7 +448,7 @@ impl crate::registry::LineageRegistry {
                             }
                             let parts = runtime.parts_for(class, cipher)
                                 as &dyn broca_session_loop::parts::Parts;
-                            if startup_shapes::recent_send_hint(&view.operations, now_ms()) {
+                            if startup_shapes::recent_send_hint(&operations, now_ms()) {
                                 sweep.shape_candidates.push(
                                     crate::store_actor::preview_warm::Candidate {
                                         class,
@@ -430,14 +458,11 @@ impl crate::registry::LineageRegistry {
                                     },
                                 );
                             }
-                            let owed = recovery_owed(
-                                &view.operations,
-                                runtime.billing.is_some(),
-                                Some(parts),
-                            );
-                            if owed.is_none() && warms_itself(&view.operations) {
+                            let owed =
+                                recovery_owed(&operations, runtime.billing.is_some(), Some(parts));
+                            if owed.is_none() && warms_itself(&operations) {
                                 warm_due = self.idle_warm_due_at(
-                                    &view.operations,
+                                    &operations,
                                     parts,
                                     runtime.executor.as_ref(),
                                     now_ms(),
@@ -479,7 +504,10 @@ impl crate::registry::LineageRegistry {
                     super::recovery_index::insert(&root, &addr)
                         .map_err(|error| format!("register recovery: {error}"))?;
                     let recovered = async {
-                        let actor = self.actor_for_mode(&key, None, None, true).await?;
+                        let actor = crate::closed_view_load::startup_writer(Box::pin(
+                            self.actor_for_mode(&key, None, None, true),
+                        ))
+                        .await?;
                         let (reply, response) = tokio::sync::oneshot::channel();
                         actor
                             .send(crate::actor::LineageCmd::Status { reply })

@@ -45,6 +45,7 @@ pub struct ProjectedLedger<B> {
     ledger: StoredLedger<B>,
     records: Vec<(u64, Record)>,
     operations: Box<Operations>,
+    covers_through: u64,
     next_seq: u64,
     open_ids: BTreeMap<(IdKind, String), Vec<usize>>,
     kinds: Vec<IdKind>,
@@ -131,6 +132,7 @@ impl<B: SessionBackend> StoredLedger<B> {
             ledger,
             records,
             operations: Box::new(state.operational),
+            covers_through: state.covers_through,
             open_ids,
             kinds: kinds.to_vec(),
             project,
@@ -219,13 +221,23 @@ impl<B: SessionBackend> StoredLedger<B> {
     /// as each batch is decoded. Older sealed records are read only if the predicate needs them.
     pub async fn ledger_tail_until(
         self,
-        mut stop: impl FnMut(&Record) -> bool,
+        stop: impl FnMut(&Record) -> bool,
     ) -> Result<LedgerTail<B>, SessionError> {
         let OpenLedger {
             covers_through,
             records: open,
             ..
         } = self.read_open(false).await?;
+        self.tail_from_open(open, covers_through, stop, Some).await
+    }
+
+    async fn tail_from_open(
+        self,
+        open: Vec<(u64, Record)>,
+        covers_through: u64,
+        stop: impl FnMut(&Record) -> bool,
+        project: fn(Record) -> Option<Record>,
+    ) -> Result<LedgerTail<B>, SessionError> {
         let mut starts = HashMap::new();
         for (seq, record) in &open {
             if let Record::RunStart(start) = record {
@@ -239,7 +251,7 @@ impl<B: SessionBackend> StoredLedger<B> {
                 }
             }
         }
-        let records = self.suffix(open, &mut stop).await?;
+        let records = self.suffix(open, stop, project).await?;
         Ok(LedgerTail {
             ledger: self,
             records,
@@ -251,6 +263,7 @@ impl<B: SessionBackend> StoredLedger<B> {
         &self,
         open: Vec<(u64, Record)>,
         mut stop: impl FnMut(&Record) -> bool,
+        project: fn(Record) -> Option<Record>,
     ) -> Result<Vec<(u64, Record)>, SessionError> {
         let mut records = Vec::new();
         for (seq, record) in open.into_iter().rev() {
@@ -261,7 +274,7 @@ impl<B: SessionBackend> StoredLedger<B> {
             }
         }
         self.place()
-            .sealed_ledger_tail_until(&mut records, stop)
+            .sealed_ledger_tail_until(&mut records, stop, project)
             .await?;
         Ok(records)
     }
@@ -397,8 +410,32 @@ impl<B: SessionBackend> ProjectedLedger<B> {
         &self.operations
     }
 
+    pub fn into_operations(self) -> Box<Operations> {
+        self.operations
+    }
+
     pub fn next_seq(&self) -> u64 {
         self.next_seq
+    }
+
+    /// Intent keys kept by this projection and filed in the open part of the id index.
+    pub fn open_call_intents(&self) -> impl Iterator<Item = &str> {
+        open_call_intents(&self.records, self.covers_through)
+    }
+
+    pub async fn has_sealed_call_intent(&self, key: &str) -> Result<bool, SessionError> {
+        self.ledger.place().has_indexed_call_intent(key).await
+    }
+
+    /// Walk the selected ledger records newest first, applying the same selection to sealed
+    /// records before testing the stop predicate. Keep `RunStart` to resolve starts in the open log.
+    pub async fn ledger_tail_until(
+        self,
+        stop: impl FnMut(&Record) -> bool,
+    ) -> Result<LedgerTail<B>, SessionError> {
+        self.ledger
+            .tail_from_open(self.records, self.covers_through, stop, self.project)
+            .await
     }
 
     /// Read indexed receipts from sealed blocks and match only records after the checkpoint
@@ -473,14 +510,7 @@ impl<B: SessionBackend> ReplayedLedger<B> {
 
     /// Intents filed in the open id index. Copied records belong to the sealed index instead.
     pub fn open_call_intents(&self) -> impl Iterator<Item = &str> {
-        self.open.records.iter().filter_map(|(seq, record)| {
-            if *seq > self.open.covers_through {
-                if let Record::ToolIntent(intent) = record {
-                    return intent.call_key.as_deref().filter(|id| !id.is_empty());
-                }
-            }
-            None
-        })
+        open_call_intents(&self.open.records, self.open.covers_through)
     }
 
     /// Whether the pinned sealed id index names a matching intent. Even when an open intent
@@ -494,11 +524,26 @@ impl<B: SessionBackend> ReplayedLedger<B> {
         self,
         stop: impl FnMut(&Record) -> bool,
     ) -> Result<Vec<(u64, Record)>, SessionError> {
-        self.ledger.suffix(self.open.records, stop).await
+        self.ledger.suffix(self.open.records, stop, Some).await
     }
 }
 
+fn open_call_intents(records: &[(u64, Record)], covers_through: u64) -> impl Iterator<Item = &str> {
+    records.iter().filter_map(move |(seq, record)| {
+        if *seq > covers_through {
+            if let Record::ToolIntent(intent) = record {
+                return intent.call_key.as_deref().filter(|id| !id.is_empty());
+            }
+        }
+        None
+    })
+}
+
 impl<B: SessionBackend> LedgerTail<B> {
+    pub fn into_records(self) -> Vec<(u64, Record)> {
+        self.records
+    }
+
     pub fn position(&self) -> Position {
         self.ledger.position()
     }
@@ -564,7 +609,7 @@ impl<B: SessionBackend> Session<B> {
         if self.head.ledger_dir.is_some() {
             self.storage_read()?;
             self.place()
-                .sealed_ledger_tail_until(&mut out, stop)
+                .sealed_ledger_tail_until(&mut out, stop, Some)
                 .await?;
         }
         Ok(out)
@@ -576,6 +621,7 @@ impl<B: SessionBackend> Place<'_, B> {
         &self,
         out: &mut Vec<(u64, Record)>,
         mut stop: impl FnMut(&Record) -> bool,
+        project: fn(Record) -> Option<Record>,
     ) -> Result<(), SessionError> {
         let Some(root) = self.head.ledger_dir.as_ref() else {
             return Ok(());
@@ -624,6 +670,9 @@ impl<B: SessionBackend> Place<'_, B> {
                     if !seen.insert(seq) {
                         continue;
                     }
+                    let Some(record) = project(record) else {
+                        continue;
+                    };
                     let done = stop(&record);
                     out.push((seq, record));
                     if done {

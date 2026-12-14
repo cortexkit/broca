@@ -12,6 +12,8 @@ use cortexkit_role_tool_provider::withdraw::WithdrawVerdict;
 use std::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
+mod startup_heap;
+
 cipher_tests!(
     a_parked_held_run_cancels_alike,
     other_parked_pauses_cancel_alike,

@@ -4,7 +4,9 @@ use super::*;
 use broca_session_store::backend::SessionBackend;
 use broca_session_store::fold::operations::{Resolution, Run};
 use broca_session_store::record::{CallOutcome, Record, RunStart, ToolHeld, ToolIntent};
-use broca_session_store::session::{ReplayedLedger, Session, SessionError};
+use broca_session_store::session::{
+    ProjectedLedger, ReplayedLedger, Session, SessionError, StoredLedger,
+};
 
 /// Extend a lost-database rebuild with every backup class's `broca-session-store` inventory.
 /// The latest open batch can still accept an answer; read its durable dispatch records back to
@@ -410,7 +412,103 @@ fn held_call_stop<'a>(
     })
 }
 
+/// Shared by the two withdrawal reads. Keep the envelopes and their order; the decisions don't
+/// use tool arguments, routing or hook payloads, or queued messages.
+pub(crate) fn withdrawal_record(mut record: Record) -> Option<Record> {
+    match &mut record {
+        Record::ToolIntent(intent) => {
+            intent.args = None;
+            intent.schema_pin = None;
+            intent.hooks = None;
+            intent.tool_route = None;
+        }
+        Record::ToolOutcome(outcome) => {
+            outcome.detail = None;
+            outcome.hooks = None;
+        }
+        Record::QueuedSend(queued) if queued.send_id.as_deref().is_some_and(is_notice_send_id) => {
+            queued.input.clear();
+            queued.request = None;
+            queued.receipt = None;
+        }
+        Record::ToolHeld(_) | Record::BatchEnd(_) | Record::RunStart(_) | Record::RunEnd(_) => {}
+        _ => return None,
+    }
+    Some(record)
+}
+
+async fn projected_watches<B: SessionBackend>(
+    ledger: ProjectedLedger<B>,
+    keys: &[String],
+) -> Result<StoredLineage, SessionError> {
+    let own = broca_session_store::codec::hex(&ledger.head().session_id.0);
+    let mut foreign = Vec::new();
+    {
+        let mut suspects =
+            keys_outside_lineage(keys, own, ledger.operations().source_lineage.as_deref())
+                .peekable();
+        if suspects.peek().is_some() {
+            let open: HashSet<_> = ledger.open_call_intents().collect();
+            for key in suspects {
+                let sealed = ledger.has_sealed_call_intent(key).await?;
+                if !sealed && !open.contains(key.as_str()) {
+                    foreign.push(key.clone());
+                }
+            }
+        }
+    }
+    let mut records = match held_call_stop(keys, &foreign) {
+        Some(stop) => ledger.ledger_tail_until(stop).await?.into_records(),
+        None => Vec::new(),
+    };
+    records.reverse();
+    // Only intake needs the latest run to decide whether to deliver a result. A watch is
+    // settled solely by the records of its own call and run.
+    Ok(StoredLineage::Readable {
+        records,
+        run: None,
+        foreign,
+    })
+}
+
 impl StoredLineage {
+    pub(super) async fn read_watches(
+        runtime: &crate::store_open::StoreRuntime,
+        bind: &BindIdentity,
+        keys: &[String],
+    ) -> Option<Self> {
+        let class = match runtime.class_of(bind) {
+            Ok(class) => class?,
+            Err(_) => return Some(Self::Unreadable),
+        };
+        let addr = broca_session_store::backend::SessionAddr(broca_core::session_addr(bind));
+        crate::closed_view_load::load(&addr.0, "startup.withdrawal.watches", async {
+            let projection = async {
+                let ledger = Box::pin(StoredLedger::project_at(
+                    runtime.class_backend(class),
+                    addr.clone(),
+                    &crate::store_open::triple(bind),
+                    runtime.deployment(),
+                    None,
+                    withdrawal_record,
+                    &[],
+                ))
+                .await?;
+                let Some(ledger) = ledger else { return Ok(None) };
+                projected_watches(ledger, keys).await.map(Some)
+            }
+            .await;
+            match projection {
+                Ok(lineage) => lineage,
+                Err(_) => {
+                    tracing::debug!(session = %addr.0, "held watch projection fell back to the full ledger");
+                    Self::read(runtime, None, bind, keys.to_vec()).await
+                }
+            }
+        })
+        .await
+    }
+
     /// The session `bind` as the intake classifies its registered calls `keys`: `None` when the
     /// store holds no session there. An open session's actor answers from memory when the
     /// `registry` is given; otherwise the session is read as stored.

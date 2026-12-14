@@ -20,6 +20,25 @@ static IN_FLIGHT: AtomicU64 = AtomicU64::new(0);
 static WAITING: AtomicU64 = AtomicU64::new(0);
 static LONGEST_WAIT_MS: AtomicU64 = AtomicU64::new(0);
 
+tokio::task_local! {
+    static STARTUP_WRITER: ();
+}
+
+/// Mark a boot reopen, without holding a slot while waiting for a lease or another opener.
+pub(crate) async fn startup_writer<T>(open: impl Future<Output = T>) -> T {
+    STARTUP_WRITER.scope((), open).await
+}
+
+/// Only the startup writer's disk load shares admission with closed reads. The actor can
+/// recover, serve and run without the slot, and foreground opens keep their own admission.
+pub(crate) async fn writer_load<T>(address: &str, read: impl Future<Output = T>) -> T {
+    if STARTUP_WRITER.try_with(|_| ()).is_ok() {
+        load(address, "startup.writer", read).await
+    } else {
+        read.await
+    }
+}
+
 #[cfg(test)]
 // Tests that deliberately hold slots across awaits must not take each other's last slot.
 pub(crate) static CAPACITY_TEST: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());

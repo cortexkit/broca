@@ -115,40 +115,56 @@ pub(super) async fn cancellation_identities(
                 .then_some((key, Ok(answer.identity)))
         }));
     }
-    let mut unseen: HashSet<&str> = calls
+    if calls
         .iter()
-        .map(|call| call.call_key.as_str())
-        .filter(|key| !identities.contains_key(*key))
-        .collect();
-    if unseen.is_empty() {
+        .all(|call| identities.contains_key(&call.call_key))
+    {
         return Ok(identities);
     }
-    let ledger = StoredLedger::open(backend, addr, &triple(bind), runtime.deployment())
-        .await
-        .map_err(|error| view_error(bind, error).to_string())?
-        .ok_or("withdrawal session is missing")?;
-    if !identities.is_empty() && memo_position != Some(ledger.position()) {
-        // The writer advanced between the memo probe and pinning the ledger. Keep the whole
-        // batch on the ledger's position rather than mixing answers from two snapshots.
-        identities.clear();
-        unseen.extend(calls.iter().map(|call| call.call_key.as_str()));
+    // The writer can advance between the memo probe and pinning either ledger. Keep the whole
+    // batch on that ledger's position rather than mixing answers from two snapshots.
+    let unseen = |position| {
+        calls
+            .iter()
+            .map(|call| call.call_key.as_str())
+            .filter(|key| memo_position != Some(position) || !identities.contains_key(*key))
+            .collect::<HashSet<_>>()
+    };
+    let triple = triple(bind);
+    let _slot = crate::closed_view_load::acquire(&addr.0, "withdrawal.cancellation").await;
+    let mut tail = async {
+        let projected = async {
+            let ledger = Box::pin(StoredLedger::project_at(
+                runtime.class_backend(class),
+                addr.clone(),
+                &triple,
+                runtime.deployment(),
+                None,
+                crate::late_results_puller::withdrawal_record,
+                &[],
+            ))
+            .await?
+            .ok_or(broca_session_store::session::SessionError::Missing)?;
+            let keys = unseen(ledger.position());
+            ledger.ledger_tail_until(stop_at_intents(keys)).await
+        }
+        .await;
+        if let Ok(tail) = projected {
+            return Ok(tail);
+        }
+        tracing::debug!(session = %addr.0, "withdrawal cancellation projection fell back to the full ledger");
+        let ledger = StoredLedger::open(backend, addr.clone(), &triple, runtime.deployment())
+            .await
+            .map_err(|error| view_error(bind, error).to_string())?
+            .ok_or("withdrawal session is missing")?;
+        let keys = unseen(ledger.position());
+        ledger.ledger_tail_until(stop_at_intents(keys)).await
+            .map_err(|error| view_error(bind, error).to_string())
     }
-    // Only a call's suffix can contain its terminal and the run's end. Stop at the oldest
-    // intent, then use the run-id index to find each run start rather than walking earlier
-    // history.
-    let mut tail = ledger
-        .ledger_tail_until(|record| match record {
-            Record::ToolIntent(intent) => {
-                intent
-                    .call_key
-                    .as_deref()
-                    .is_some_and(|key| unseen.remove(key))
-                    && unseen.is_empty()
-            }
-            _ => false,
-        })
-        .await
-        .map_err(|error| view_error(bind, error).to_string())?;
+    .await?;
+    if memo_position != Some(tail.position()) {
+        identities.clear();
+    }
     for call in calls {
         if identities.contains_key(&call.call_key) {
             continue;
@@ -167,6 +183,21 @@ pub(super) async fn cancellation_identities(
         identities.insert(call.call_key.clone(), identity);
     }
     Ok(identities)
+}
+
+/// A call's suffix contains its terminal and its run's end. The tail can find run starts by
+/// index, so there is no need to walk farther back for them.
+fn stop_at_intents(mut unseen: HashSet<&str>) -> impl FnMut(&Record) -> bool + '_ {
+    move |record| match record {
+        Record::ToolIntent(intent) => {
+            intent
+                .call_key
+                .as_deref()
+                .is_some_and(|key| unseen.remove(key))
+                && unseen.is_empty()
+        }
+        _ => false,
+    }
 }
 
 /// Whether `call` was cancelled while held, from `tail`, the session's ledger from the

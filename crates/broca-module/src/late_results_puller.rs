@@ -41,7 +41,7 @@ use stored::StoredLineage;
 pub use stored::{
     held_call_records, notice_send_id, rebuild_store_from_sessions_with_progress, HeldCallRecords,
 };
-pub(crate) use stored::{held_call_records_replayed, is_notice_send_id};
+pub(crate) use stored::{held_call_records_replayed, is_notice_send_id, withdrawal_record};
 
 /// How often a started feed is pulled.
 pub const PULL_INTERVAL: Duration = Duration::from_secs(3);
@@ -1316,7 +1316,7 @@ pub(crate) async fn settled_watches(
     bind: &BindIdentity,
     keys: &[String],
 ) -> Option<Vec<SettledWatch>> {
-    let lineage = StoredLineage::read(runtime, None, bind, keys.to_vec()).await?;
+    let lineage = StoredLineage::read_watches(runtime, bind, keys).await?;
     if matches!(lineage, StoredLineage::Unreadable) {
         return None;
     }
