@@ -1544,6 +1544,11 @@ impl StoreRuntime {
             .with_session(|| Some(broca_core::session_addr(key)));
         let addr = SessionAddr(broca_core::session_addr(key));
         let probe_addr = (cfg!(feature = "test-clock") && create.is_some()).then(|| addr.0.clone());
+        let startup_address =
+            crate::closed_view_load::startup_writer_pass().map(|pass| (pass, addr.0.clone()));
+        let mut startup_memory = startup_address
+            .as_ref()
+            .map(|(pass, addr)| pass.session(addr));
         let probe = broca_session_store::metrics::OpenProbe::optional(probe_addr.as_deref(), None);
         let open_probe = probe.start("actor_open_storage");
         let triple = triple(key);
@@ -1608,6 +1613,9 @@ impl StoreRuntime {
             })).await
         }
         .map_err(|error| open_error(key, error, create.is_some()))?;
+        if let Some(memory) = startup_memory.as_mut() {
+            memory.open_log_bytes(session.open_log().1);
+        }
         session.raise_retired_tag_floor(
             floors
                 .iter()

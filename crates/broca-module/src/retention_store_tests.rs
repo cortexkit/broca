@@ -1274,7 +1274,7 @@ async fn a_deletion_a_crash_cut_short_outside_the_ephemeral_root_is_finished() {
 
     assert!(rig
         .service
-        .sweep_store(&rig.runtime, DEADLINE_MS)
+        .sweep_store(&rig.runtime, DEADLINE_MS, false)
         .await
         .is_empty());
     for path in &owned {
@@ -1315,7 +1315,7 @@ async fn a_pass_keeps_the_mark_of_a_session_a_writer_holds() {
     super::marks::mark(&root, &addr(&key)).unwrap();
     assert!(rig
         .service
-        .sweep_store(&rig.runtime, DEADLINE_MS)
+        .sweep_store(&rig.runtime, DEADLINE_MS, false)
         .await
         .is_empty());
     assert!(
@@ -1348,7 +1348,7 @@ async fn a_pass_keeps_the_mark_of_a_session_a_writer_holds() {
 
     let due = ENDED_MS + 2 * 24 * 60 * 60 * 1_000;
     assert_eq!(
-        rig.service.sweep_store(&rig.runtime, due).await,
+        rig.service.sweep_store(&rig.runtime, due, false).await,
         vec![key.clone()],
         "the session came due unmarked"
     );
@@ -1433,7 +1433,7 @@ async fn a_restarted_pass_reads_no_session_the_kept_deadlines_already_decide() {
     .await;
     assert!(rig
         .service
-        .sweep_store(&rig.runtime, DEADLINE_MS - 1)
+        .sweep_store(&rig.runtime, DEADLINE_MS - 1, false)
         .await
         .is_empty());
     assert_eq!(rig.service.unreadable_sessions(), 0);
@@ -1453,7 +1453,7 @@ async fn a_restarted_pass_reads_no_session_the_kept_deadlines_already_decide() {
     let leases = Arc::new(FileLeaseStore::new(rig.root.join("leases")));
     let restarted = RetentionService::new(&rig.root, leases).unwrap();
     assert!(restarted
-        .sweep_store(&rig.runtime, DEADLINE_MS - 1)
+        .sweep_store(&rig.runtime, DEADLINE_MS - 1, false)
         .await
         .is_empty());
     assert_eq!(
@@ -1502,7 +1502,7 @@ async fn an_open_decides_expiry_from_the_kept_deadline_without_loading_the_sessi
 
     assert!(rig
         .service
-        .sweep_store(&rig.runtime, DEADLINE_MS - 1)
+        .sweep_store(&rig.runtime, DEADLINE_MS - 1, false)
         .await
         .is_empty());
     let (expired, view) = check().await.unwrap();
@@ -1541,14 +1541,14 @@ async fn a_later_pass_reads_no_head_that_has_not_changed() {
     .await;
     assert!(rig
         .service
-        .sweep_store(&rig.runtime, DEADLINE_MS - 1)
+        .sweep_store(&rig.runtime, DEADLINE_MS - 1, false)
         .await
         .is_empty());
 
     let before = broca_session_store::backend::head_file_reads();
     assert!(rig
         .service
-        .sweep_store(&rig.runtime, DEADLINE_MS - 1)
+        .sweep_store(&rig.runtime, DEADLINE_MS - 1, false)
         .await
         .is_empty());
     assert_eq!(
@@ -1558,7 +1558,9 @@ async fn a_later_pass_reads_no_head_that_has_not_changed() {
     );
 
     assert_eq!(
-        rig.service.sweep_store(&rig.runtime, DEADLINE_MS).await,
+        rig.service
+            .sweep_store(&rig.runtime, DEADLINE_MS, false)
+            .await,
         vec![key.clone()],
         "a kept deadline that has passed still deletes the session"
     );
@@ -1582,7 +1584,7 @@ async fn a_pass_between_full_passes_deletes_only_sessions_whose_kept_deadline_ca
     rig.seed(&kept, &records(), false).await;
     assert!(rig
         .service
-        .sweep_store(&rig.runtime, DEADLINE_MS - 1)
+        .sweep_store(&rig.runtime, DEADLINE_MS - 1, false)
         .await
         .is_empty());
     let unlisted = rig.key("unlisted");
@@ -1603,7 +1605,9 @@ async fn a_pass_between_full_passes_deletes_only_sessions_whose_kept_deadline_ca
         "a pass between full passes found a session no full pass had listed"
     );
     assert_eq!(
-        rig.service.sweep_store(&rig.runtime, DEADLINE_MS).await,
+        rig.service
+            .sweep_store(&rig.runtime, DEADLINE_MS, false)
+            .await,
         vec![unlisted.clone()]
     );
     assert!(!rig.holds(&unlisted));

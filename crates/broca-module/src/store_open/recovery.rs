@@ -248,6 +248,7 @@ async fn recovery_operations(
     class: StorageClass,
     addr: &SessionAddr,
     triple: &SessionTriple,
+    memory: &mut crate::startup_memory::SessionMemory<'_>,
 ) -> Result<Box<Operations>, SessionError> {
     crate::closed_view_load::load(&addr.0, "startup.recovery", async {
         if let Ok(Some(ledger)) = Box::pin(StoredLedger::project_at(
@@ -261,6 +262,7 @@ async fn recovery_operations(
         ))
         .await
         {
+            memory.open_log_bytes(ledger.position().len);
             return Ok(ledger.into_operations());
         }
         tracing::debug!(session = %addr.0, "startup recovery projection fell back to the full view");
@@ -271,6 +273,7 @@ async fn recovery_operations(
             runtime.deployment(),
         ))
         .await?;
+        memory.open_log_bytes(view.open_log().1);
         Ok(view.operations.clone())
     })
     .await
@@ -347,6 +350,12 @@ impl crate::registry::LineageRegistry {
         &self,
         left: Option<&[(StorageClass, SessionAddr)]>,
     ) -> Result<StoreRecoverySweep, String> {
+        use crate::startup_memory::Pass;
+
+        let _memory = Pass::RestartCandidates.start();
+        // Writer opens are interleaved with candidate inspection rather than queued in a
+        // separate sweep. Measure their window from the first open to the end of the sweep.
+        let mut writer_memory = None;
         let Some(runtime) = self.store_runtime() else {
             return Ok(StoreRecoverySweep::default());
         };
@@ -385,6 +394,7 @@ impl crate::registry::LineageRegistry {
                 }
                 tokio::task::yield_now().await;
                 let result = async {
+                    let mut memory = Pass::RestartCandidates.session(&addr.0);
                     let Some((head, _)) = backend
                         .read_stored_head(&addr)
                         .map_err(|error| format!("read head: {error:?}"))?
@@ -436,7 +446,9 @@ impl crate::registry::LineageRegistry {
                     // opening the session.
                     let before_shapes = sweep.shape_candidates.len();
                     let mut warm_due = None;
-                    let owed = match recovery_operations(&runtime, class, &addr, &triple).await {
+                    let operations =
+                        recovery_operations(&runtime, class, &addr, &triple, &mut memory).await;
+                    let owed = match operations {
                         Ok(operations) => {
                             if runtime
                                 .check_recovery_setup(class, cipher, &operations)
@@ -503,10 +515,12 @@ impl crate::registry::LineageRegistry {
                     };
                     super::recovery_index::insert(&root, &addr)
                         .map_err(|error| format!("register recovery: {error}"))?;
+                    writer_memory.get_or_insert_with(|| Pass::ResumedWriterOpens.start());
                     let recovered = async {
-                        let actor = crate::closed_view_load::startup_writer(Box::pin(
-                            self.actor_for_mode(&key, None, None, true),
-                        ))
+                        let actor = crate::closed_view_load::startup_writer(
+                            Some(Pass::ResumedWriterOpens),
+                            Box::pin(self.actor_for_mode(&key, None, None, true)),
+                        )
                         .await?;
                         let (reply, response) = tokio::sync::oneshot::channel();
                         actor

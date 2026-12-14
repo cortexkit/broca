@@ -78,6 +78,7 @@ impl LineageRegistry {
             };
             // Hold one allowance across the plain and encrypted recovery passes. Time waiting
             // for another pass or for the deployment key doesn't spend it.
+            let _memory = crate::startup_memory::Pass::RequestShapeWarm.start();
             let started = Instant::now();
             let deadline = budget.deadline(started);
             let cutoff = now_ms().saturating_sub(RECENCY_MS);

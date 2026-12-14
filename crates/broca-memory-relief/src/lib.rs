@@ -8,6 +8,9 @@
 //! after something has been freed since the last time.
 #![deny(unsafe_code)]
 
+mod process_memory;
+pub use process_memory::{process_memory, ProcessMemory};
+
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};

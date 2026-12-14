@@ -274,6 +274,7 @@ impl RetentionService {
         &self,
         runtime: &StoreRuntime,
         now_ms: u64,
+        startup: bool,
     ) -> Vec<BindIdentity> {
         use std::sync::atomic::Ordering;
         let root = StorageClass::Ephemeral.store_root(runtime.state_root());
@@ -353,12 +354,15 @@ impl RetentionService {
                 .collect();
         }
         for addr in cut_short {
+            let _memory =
+                startup.then(|| crate::startup_memory::Pass::FullRetention.session(&addr.0));
             if let Err(error) = self.finish_store_deletion(runtime, &backend, &addr) {
                 tracing::warn!(target: "retention", session = %addr.0, %error,
                     "a deletion a crash cut short is left to finish on the next pass");
             }
         }
-        self.expire_each(runtime, &root, sessions, now_ms).await
+        self.expire_each(runtime, &root, sessions, now_ms, startup)
+            .await
     }
 
     /// A pass between full passes: deletes the sessions whose kept deadline is at or before
@@ -396,7 +400,7 @@ impl RetentionService {
                 })
                 .collect()
         };
-        self.expire_each(runtime, &root, due, now_ms).await
+        self.expire_each(runtime, &root, due, now_ms, false).await
     }
 
     /// Decides and deletes each session of `sessions`, each in the root of its class, then keeps
@@ -407,10 +411,13 @@ impl RetentionService {
         root: &std::path::Path,
         sessions: Vec<(StorageClass, SessionAddr)>,
         now_ms: u64,
+        startup: bool,
     ) -> Vec<BindIdentity> {
         use std::sync::atomic::Ordering;
         let mut deleted = Vec::new();
         for (class, addr) in sessions {
+            let mut memory =
+                startup.then(|| crate::startup_memory::Pass::FullRetention.session(&addr.0));
             // A backend of its own for each session: a backend keeps every log it opens open
             // until it is dropped, and one shared across the whole pass held a file open for
             // each of the tens of thousands of sessions it read.
@@ -419,7 +426,14 @@ impl RetentionService {
                 runtime.state_root(),
             );
             match self
-                .expire_store_session(runtime, &session_backend, class, &addr, now_ms)
+                .expire_store_session(
+                    runtime,
+                    &session_backend,
+                    class,
+                    &addr,
+                    now_ms,
+                    memory.as_mut(),
+                )
                 .await
             {
                 Ok(Some(key)) => deleted.push(key),
@@ -507,6 +521,7 @@ impl RetentionService {
         class: StorageClass,
         addr: &SessionAddr,
         now_ms: u64,
+        memory: Option<&mut crate::startup_memory::SessionMemory<'_>>,
     ) -> Result<Option<BindIdentity>, String> {
         // Taken before anything is read, so a write after this point gives a later pass another
         // stamp and the session is read again then.
@@ -536,7 +551,7 @@ impl RetentionService {
         }
         // Decided first without the lease, so a session that hasn't expired costs no lease.
         let deadline = self
-            .store_deadline(runtime, backend, addr, &triple, true)
+            .store_deadline(runtime, backend, addr, &triple, true, memory)
             .await?;
         if self
             .store
@@ -618,6 +633,7 @@ impl RetentionService {
         addr: &SessionAddr,
         triple: &SessionTriple,
         cached: bool,
+        memory: Option<&mut crate::startup_memory::SessionMemory<'_>>,
     ) -> Result<Option<u64>, String> {
         let deployment = runtime.deployment();
         let position = match Session::stored_position(backend, addr, deployment).await {
@@ -626,6 +642,9 @@ impl RetentionService {
             Ok(None) => return Ok(None),
             Err(error) => return Err(self.unreadable_store_session(addr, error)),
         };
+        if let Some(memory) = memory {
+            memory.open_log_bytes(position.len);
+        }
         if cached {
             if let Some(deadline) = self.kept_deadline(&addr.0, &position) {
                 return Ok(deadline);

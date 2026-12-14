@@ -216,7 +216,7 @@ impl KeyLoader {
         if refused.is_empty() {
             return;
         }
-        let (opened, failed) = registry.open_registered_sessions(refused, 4).await;
+        let (opened, failed) = registry.reopen_key_deferred_sessions(refused, 4).await;
         tracing::info!(target: "session_storage", opened, failed = failed.len(),
             "retried sessions refused before their deployment key loaded");
         for (session, error) in failed {

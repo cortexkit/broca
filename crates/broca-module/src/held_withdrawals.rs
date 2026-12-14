@@ -184,6 +184,7 @@ impl HeldWithdrawals {
             sweep.running = true;
         }
         let _sweep = SweepGuard(&self.sweep);
+        let _memory = crate::startup_memory::Pass::HeldWithdrawalRecovery.start();
         let mut sessions: HashMap<_, Vec<_>> = HashMap::new();
         // A failed withdrawal is asked again once per start, with a fresh retry budget: what made
         // the provider refuse may be gone since (it restarted, was fixed, or its task ended), and
@@ -273,6 +274,8 @@ impl HeldWithdrawals {
         rows: Vec<(LateResultRegistration, String, u32)>,
         tally: &mut SweepTally,
     ) {
+        let address = broca_core::session_addr(&bind);
+        let memory = crate::startup_memory::Pass::HeldWithdrawalRecovery.session(&address);
         let held = match runtime.as_ref().map(|runtime| runtime.holds(&bind)) {
             Some(Ok(held)) => Some(held),
             Some(Err(error)) => {
@@ -336,10 +339,7 @@ impl HeldWithdrawals {
                     Err(error) => {
                         tally.failure = Some(format!(
                             "{} (session {}, call {} of {})",
-                            error,
-                            broca_core::session_addr(&bind),
-                            call.call_key,
-                            call.module
+                            error, address, call.call_key, call.module
                         ));
                     }
                 }
@@ -379,10 +379,11 @@ impl HeldWithdrawals {
             // cancellations can't be read, so the rows stay for a later sweep.
             tally.failure = Some(format!(
                 "held withdrawals wait: no session store holds {}",
-                broca_core::session_addr(&bind)
+                address
             ));
         }
         self.sweep.lock().expect("withdrawal sweep").rows_remaining -= rows.len();
+        drop(memory);
         tokio::task::yield_now().await;
     }
 

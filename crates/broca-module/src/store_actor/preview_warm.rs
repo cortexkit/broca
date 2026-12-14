@@ -13,7 +13,7 @@ use broca_session_store::{
 use tokio::{sync::SemaphorePermit, time::Instant};
 use tokio_util::sync::CancellationToken;
 
-use crate::{closed_view_load, store_open::StoreRuntime};
+use crate::{closed_view_load, startup_memory::Pass, store_open::StoreRuntime};
 
 use super::{
     plan_prefix::{
@@ -38,6 +38,7 @@ pub(crate) struct Ranked {
     position: Position,
     last: LastSend,
     pub(crate) sent_at_ms: u64,
+    growth_logged: bool,
 }
 
 impl Ranked {
@@ -87,6 +88,7 @@ pub(crate) async fn rank(
         let _slot = slot;
         handle.block_on(async {
             let _view_slot = view_slot;
+            let mut memory = Pass::RequestShapeWarm.session(&candidate.addr.0);
             let view = Box::pin(Session::view(
                 runtime.backend(candidate.class),
                 candidate.addr.clone(),
@@ -95,16 +97,20 @@ pub(crate) async fn rank(
             ))
             .await
             .ok()?;
+            memory.open_log_bytes(view.open_log().1);
             let last = reader(&runtime, &candidate, &view, async |reader| {
                 reader.last_send().await.ok().flatten()
             })
             .await?;
             let sent_at_ms = last.attempt.sent_at_ms?;
+            let growth_logged = memory.report();
+            drop(memory);
             (sent_at_ms >= oldest_ms && last.replay_seq.is_some()).then(|| Ranked {
                 candidate,
                 position: view.position(),
                 last,
                 sent_at_ms,
+                growth_logged,
             })
         })
     })
@@ -140,8 +146,15 @@ pub(crate) async fn prepare(
                 candidate,
                 position,
                 last,
+                growth_logged,
                 ..
             } = ranked;
+            let candidate = &candidate;
+            let _memory = (!growth_logged).then(|| {
+                let mut memory = Pass::RequestShapeWarm.session(&candidate.addr.0);
+                memory.open_log_bytes(position.len);
+                memory
+            });
             let Ok(view) = Box::pin(Session::view_at(
                 runtime.backend(candidate.class),
                 candidate.addr.clone(),
@@ -180,7 +193,7 @@ pub(crate) async fn prepare(
                     });
                 }
                 let skip_render = held.is_some();
-                let (replay, render) = reader(&runtime, &candidate, &view, async |reader| {
+                let (replay, render) = reader(&runtime, candidate, &view, async |reader| {
                     let replay = reader
                         .replay_shape_request_measured(attempt, &digest, phases)
                         .await

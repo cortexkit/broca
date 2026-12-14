@@ -12,6 +12,8 @@ use broca_session_store::{
 };
 use tokio::sync::{Semaphore, SemaphorePermit};
 
+use crate::startup_memory::Pass;
+
 const MAX_BUILDS: usize = 2;
 const LOG_WAIT: Duration = Duration::from_secs(1);
 
@@ -21,12 +23,16 @@ static WAITING: AtomicU64 = AtomicU64::new(0);
 static LONGEST_WAIT_MS: AtomicU64 = AtomicU64::new(0);
 
 tokio::task_local! {
-    static STARTUP_WRITER: ();
+    static STARTUP_WRITER: Option<Pass>;
 }
 
 /// Mark a boot reopen, without holding a slot while waiting for a lease or another opener.
-pub(crate) async fn startup_writer<T>(open: impl Future<Output = T>) -> T {
-    STARTUP_WRITER.scope((), open).await
+pub(crate) async fn startup_writer<T>(pass: Option<Pass>, open: impl Future<Output = T>) -> T {
+    STARTUP_WRITER.scope(pass, open).await
+}
+
+pub(crate) fn startup_writer_pass() -> Option<Pass> {
+    STARTUP_WRITER.try_with(|pass| *pass).ok().flatten()
 }
 
 /// Only the startup writer's disk load shares admission with closed reads. The actor can

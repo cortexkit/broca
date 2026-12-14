@@ -3082,6 +3082,27 @@ impl LineageRegistry {
         sessions: Vec<LineageKey>,
         concurrency: usize,
     ) -> (usize, Vec<(LineageKey, OpenError)>) {
+        self.open_boot_sessions(sessions, concurrency, None).await
+    }
+
+    /// Reopen sessions that commands could not open before the deployment key loaded.
+    pub async fn reopen_key_deferred_sessions(
+        &self,
+        sessions: Vec<LineageKey>,
+        concurrency: usize,
+    ) -> (usize, Vec<(LineageKey, OpenError)>) {
+        let pass = crate::startup_memory::Pass::KeyDeferredReopens;
+        let _memory = pass.start();
+        self.open_boot_sessions(sessions, concurrency, Some(pass))
+            .await
+    }
+
+    async fn open_boot_sessions(
+        &self,
+        sessions: Vec<LineageKey>,
+        concurrency: usize,
+        pass: Option<crate::startup_memory::Pass>,
+    ) -> (usize, Vec<(LineageKey, OpenError)>) {
         use futures::stream::{self, StreamExt};
         let mut seen = HashSet::new();
         let sessions: Vec<LineageKey> = sessions
@@ -3090,10 +3111,12 @@ impl LineageRegistry {
             .collect();
         let outcomes: Vec<(LineageKey, Result<(), OpenError>)> = stream::iter(sessions)
             .map(|session| async move {
-                let opened =
-                    crate::closed_view_load::startup_writer(Box::pin(self.actor_for(&session)))
-                        .await
-                        .map(|_| ());
+                let opened = crate::closed_view_load::startup_writer(
+                    pass,
+                    Box::pin(self.actor_for(&session)),
+                )
+                .await
+                .map(|_| ());
                 (session, opened)
             })
             .buffer_unordered(concurrency.max(1))
@@ -3386,15 +3409,16 @@ impl LineageRegistry {
     /// Deletes the retained sessions whose policy has expired, each under its lease, in a full
     /// pass (see [`crate::retention::FULL_PASS_EVERY`]).
     pub async fn sweep_once(&self, now_ms: u64) -> Result<usize, OpenError> {
-        self.sweep(now_ms, true).await
+        self.sweep(now_ms, true, false).await
     }
 
     /// One retention pass: a full one, or one that reads only the sessions whose kept deadline
     /// has come.
-    async fn sweep(&self, now_ms: u64, full: bool) -> Result<usize, OpenError> {
+    async fn sweep(&self, now_ms: u64, full: bool, startup: bool) -> Result<usize, OpenError> {
         let Some(service) = self.inner.retention.get().cloned() else {
             return Ok(0);
         };
+        let _memory = startup.then(|| crate::startup_memory::Pass::FullRetention.start());
         // Request dumps expire on the same cadence. The sweep logs its own failures, so even a
         // panic in it must not stop this pass from deleting due sessions.
         let dump_root = service.state_root.clone();
@@ -3416,7 +3440,7 @@ impl LineageRegistry {
         let mut deleted = 0;
         if let Some(runtime) = self.store_runtime() {
             let found = if full {
-                service.sweep_store(&runtime, now_ms).await
+                service.sweep_store(&runtime, now_ms, startup).await
             } else {
                 service.sweep_due_store(&runtime, now_ms).await
             };
@@ -3449,6 +3473,7 @@ impl LineageRegistry {
             result = &mut poll => result.map_err(|e| OpenError::Open(e.to_string())),
             _ = async {
                 let mut since_full = 0;
+                let mut startup = true;
                 loop {
                     let clock_changed = tokio::select! {
                         _ = interval.tick() => false,
@@ -3456,9 +3481,10 @@ impl LineageRegistry {
                     };
                     let full;
                     (full, since_full) = crate::retention::next_pass(since_full, clock_changed);
-                    if self.sweep(service.clock.now_ms(), full).await.is_err() {
+                    if self.sweep(service.clock.now_ms(), full, startup).await.is_err() {
                         tracing::warn!(target: "retention", "retention sweep deferred; retrying next pass");
                     }
+                    startup = false;
                 }
             } => Ok(()),
         }

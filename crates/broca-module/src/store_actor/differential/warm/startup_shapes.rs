@@ -70,7 +70,7 @@ async fn startup_request_shape_warm_spends_its_budget_on_the_newest_idle_heads()
     let reboot = registry_at(&dir, false, Some(&config), Vec::new(), &sent, Cipher::None).await;
     let mut sweep = reboot.recover_store_crash_orphans().await.unwrap();
     assert!(sweep.failed.is_empty(), "{sweep:?}");
-    let capture = LogCapture::new();
+    let capture = LogCapture::observe(|event| event.target == "lifecycle");
     let pass = capture
         .in_scope(|| reboot.start_recovery_shape_warm(&mut sweep))
         .unwrap();
