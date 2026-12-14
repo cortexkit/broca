@@ -5,6 +5,8 @@ use broca_records::record::OpaqueJson;
 use broca_session_store::record::{QueuedSend, Retraction};
 use serde_json::{json, Value};
 
+mod cutoff;
+
 fn principal(module: &str) -> BindPrincipal {
     BindPrincipal::Reserved {
         module_id: module.into(),
