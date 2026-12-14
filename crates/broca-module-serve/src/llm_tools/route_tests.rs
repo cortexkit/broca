@@ -90,9 +90,8 @@ impl Rig {
         let tools = Arc::new(LlmTools::new(
             Arc::new(system),
             crate::config::LlmToolsConfig {
-                advertise_tags: true,
-                image_references: false,
                 private_content_providers: vec!["typesafe".into()],
+                ..Default::default()
             },
             Arc::new(NoPrivateContent),
         ));
@@ -256,9 +255,8 @@ fn catalog_rig() -> (LlmTools, Arc<crate::account_routing::ListingCache>) {
     let tools = LlmTools::new(
         Arc::new(system),
         crate::config::LlmToolsConfig {
-            advertise_tags: false,
-            image_references: false,
             private_content_providers: vec![],
+            ..Default::default()
         },
         Arc::new(NoPrivateContent),
     )

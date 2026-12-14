@@ -113,18 +113,16 @@ enum Launch {
 impl Rig {
     async fn start(
         name: &str,
-        tags: bool,
         trusted: bool,
         input: Option<u64>,
         output: u64,
         cut: bool,
     ) -> Option<Self> {
-        Self::start_with_program(name, tags, trusted, input, output, cut, Launch::Default).await
+        Self::start_with_program(name, trusted, input, output, cut, Launch::Default).await
     }
 
     async fn start_with_program(
         name: &str,
-        tags: bool,
         trusted: bool,
         input: Option<u64>,
         output: u64,
@@ -168,7 +166,7 @@ impl Rig {
         let provider_state = Arc::new(Provider::default());
         let url = provider(provider_state.clone()).await;
         let config = root.join("config/cortexkit/broca.jsonc");
-        std::fs::write(&config, json!({"providers":{"typesafe":{"base_url":format!("{url}/v1")}},"private_content_providers":if trusted {vec!["typesafe"]} else {vec![]},"llm_tools":{"advertise_tags":tags}}).to_string()).unwrap();
+        std::fs::write(&config, json!({"providers":{"typesafe":{"base_url":format!("{url}/v1")}},"private_content_providers":if trusted {vec!["typesafe"]} else {vec![]}}).to_string()).unwrap();
         let stub = broca_test_support::subc_bin("fake-aft-stub", "FAKE_AFT_STUB_BIN");
         assert!(stub.exists(), "scope authority fixture missing");
         let scopes = root.join("scopes.json");
@@ -392,8 +390,7 @@ impl Rig {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_keyed_calls_share_execution_even_after_first_waiter_disconnects() {
-    let Some(rig) = Rig::start("single-flight", true, true, Some(42_000_000), 0, false).await
-    else {
+    let Some(rig) = Rig::start("single-flight", true, Some(42_000_000), 0, false).await else {
         return;
     };
     rig.provider
@@ -441,7 +438,7 @@ async fn concurrent_keyed_calls_share_execution_even_after_first_waiter_disconne
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn keyless_calls_are_new_work_and_known_zero_input_is_priced() {
-    let Some(rig) = Rig::start("keyless", true, true, Some(0), 0, false).await else {
+    let Some(rig) = Rig::start("keyless", true, Some(0), 0, false).await else {
         return;
     };
     let route = rig.open(true, false).await;
@@ -460,7 +457,7 @@ async fn keyless_calls_are_new_work_and_known_zero_input_is_priced() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reported_overrun_is_returned_and_missing_input_cost_is_a_durable_failure() {
-    let Some(rig) = Rig::start("cost", true, true, Some(42_000_000), 0, false).await else {
+    let Some(rig) = Rig::start("cost", true, Some(42_000_000), 0, false).await else {
         return;
     };
     let route = rig.open(true, false).await;
@@ -611,7 +608,6 @@ async fn restart_route_waits_for_broca_registration() {
     let Some(mut rig) = Rig::start_with_program(
         "registration-barrier",
         true,
-        true,
         Some(42_000_000),
         0,
         false,
@@ -685,8 +681,7 @@ async fn restart_route_waits_for_broca_registration() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn replay_precedes_catalog_and_pricing_across_real_process_restarts() {
-    let Some(rig) = Rig::start("catalog-replay", true, true, Some(42_000_000), 0, false).await
-    else {
+    let Some(rig) = Rig::start("catalog-replay", true, Some(42_000_000), 0, false).await else {
         return;
     };
     let mut route = rig.open(true, false).await;
@@ -716,7 +711,7 @@ async fn replay_precedes_catalog_and_pricing_across_real_process_restarts() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn provider_answer_crash_cut_retries_once_and_stores_one_outcome_and_fact() {
-    let Some(rig) = Rig::start("answer-cut", true, true, Some(42_000_000), 0, true).await else {
+    let Some(rig) = Rig::start("answer-cut", true, Some(42_000_000), 0, true).await else {
         return;
     };
     let route = Arc::new(rig.open(true, false).await);
@@ -752,7 +747,7 @@ async fn provider_answer_crash_cut_retries_once_and_stores_one_outcome_and_fact(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn published_classify_request_vectors_use_the_real_serve_path() {
-    let Some(rig) = Rig::start("vectors", true, true, Some(0), 0, false).await else {
+    let Some(rig) = Rig::start("vectors", true, Some(0), 0, false).await else {
         return;
     };
     let route = rig.open(true, false).await;
@@ -802,8 +797,7 @@ async fn published_classify_request_vectors_use_the_real_serve_path() {
 /// process exiting would.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn another_process_claim_returns_transient_without_writes() {
-    let Some(rig) = Rig::start("cross-process", true, true, Some(42_000_000), 0, false).await
-    else {
+    let Some(rig) = Rig::start("cross-process", true, Some(42_000_000), 0, false).await else {
         return;
     };
     let route = rig.open(true, false).await;
@@ -902,7 +896,7 @@ async fn recorded_batch(key: &str) -> (String, broca_store::system_one::StoredBa
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn effective_subscription_override_is_unpriceable() {
-    let Some(rig) = Rig::start("subscription", true, true, Some(42_000_000), 0, false).await else {
+    let Some(rig) = Rig::start("subscription", true, Some(42_000_000), 0, false).await else {
         return;
     };
     // Open a route first so broca is serving before it is killed and restarted.
@@ -1012,9 +1006,8 @@ fn direct_tools_with_private_content(
     Arc::new(broca_module_serve::llm_tools::LlmTools::new(
         Arc::new(system),
         broca_module_serve::config::LlmToolsConfig {
-            advertise_tags: true,
-            image_references: false,
             private_content_providers,
+            ..Default::default()
         },
         asks,
     ))
@@ -1418,13 +1411,12 @@ fn tools_with_catalog(
     Arc::new(broca_module_serve::llm_tools::LlmTools::new(
         Arc::new(system),
         broca_module_serve::config::LlmToolsConfig {
-            advertise_tags: false,
-            image_references: false,
             private_content_providers: if allow {
                 vec!["typesafe".into()]
             } else {
                 vec![]
             },
+            ..Default::default()
         },
         Arc::new(broca_module_serve::llm_tools::NoPrivateContent),
     ))
@@ -1557,41 +1549,32 @@ async fn memory_final_replay_checks_argument_digest_and_scope_before_returning_d
 #[tokio::test]
 async fn memory_catalog_tag_rendering_preserves_invocation_modes() {
     use broca_module_serve::system_one::{Config, ModelPin, SystemOne, LLM_CLASSIFY_STORE_ROLE};
-    for advertise_tags in [false, true] {
-        let system = SystemOne::new(
-            Arc::new(broca_store::SystemOneStore::open_in_memory().unwrap()),
-            "tags",
-            Arc::new(FixedCatalog),
-            vec![ModelPin::jev(Arc::new(CountedProvider::default()))],
-            Config::default(),
-            Arc::default(),
-        )
-        .with_store_role(LLM_CLASSIFY_STORE_ROLE);
-        let tools = Arc::new(broca_module_serve::llm_tools::LlmTools::new(
-            Arc::new(system),
-            broca_module_serve::config::LlmToolsConfig {
-                advertise_tags,
-                ..Default::default()
-            },
-            Arc::new(broca_module_serve::llm_tools::NoPrivateContent),
-        ));
-        let body = json!({"name":"tool.catalog","arguments":{"params":{}}}).to_string();
-        let answer = tools
-            .answer(body.as_bytes(), None, &broca_protocol::SendScope::default())
-            .await
-            .unwrap();
-        let catalog: Value = serde_json::from_str(answer.get()).unwrap();
-        assert_eq!(
-            catalog["tools"][0]["capabilities"],
-            if advertise_tags {
-                json!(["llm.classify/v1"])
-            } else {
-                json!([])
-            }
-        );
-        assert_eq!(catalog["tools"][0]["modes"], json!(["codemode", "flow"]));
-        assert_eq!(catalog["capabilities"]["late_results"], true);
-    }
+    let system = SystemOne::new(
+        Arc::new(broca_store::SystemOneStore::open_in_memory().unwrap()),
+        "tags",
+        Arc::new(FixedCatalog),
+        vec![ModelPin::jev(Arc::new(CountedProvider::default()))],
+        Config::default(),
+        Arc::default(),
+    )
+    .with_store_role(LLM_CLASSIFY_STORE_ROLE);
+    let tools = Arc::new(broca_module_serve::llm_tools::LlmTools::new(
+        Arc::new(system),
+        broca_module_serve::config::LlmToolsConfig::default(),
+        Arc::new(broca_module_serve::llm_tools::NoPrivateContent),
+    ));
+    let body = json!({"name":"tool.catalog","arguments":{"params":{}}}).to_string();
+    let answer = tools
+        .answer(body.as_bytes(), None, &broca_protocol::SendScope::default())
+        .await
+        .unwrap();
+    let catalog: Value = serde_json::from_str(answer.get()).unwrap();
+    assert_eq!(
+        catalog["tools"][0]["capabilities"],
+        json!(["llm.classify/v1"])
+    );
+    assert_eq!(catalog["tools"][0]["modes"], json!(["codemode", "flow"]));
+    assert_eq!(catalog["capabilities"]["late_results"], true);
 }
 
 struct MissingInputProvider(std::sync::atomic::AtomicUsize);
@@ -1627,9 +1610,8 @@ async fn memory_unmeasured_cost_is_a_stored_permanent_failure_without_an_answer(
     let tools = Arc::new(broca_module_serve::llm_tools::LlmTools::new(
         Arc::new(system),
         broca_module_serve::config::LlmToolsConfig {
-            advertise_tags: true,
-            image_references: false,
             private_content_providers: vec!["typesafe".into()],
+            ..Default::default()
         },
         Arc::new(broca_module_serve::llm_tools::NoPrivateContent),
     ));
@@ -1704,9 +1686,8 @@ async fn memory_in_process_single_flight_waiters_receive_the_same_answer() {
     let tools = Arc::new(broca_module_serve::llm_tools::LlmTools::new(
         Arc::new(system),
         broca_module_serve::config::LlmToolsConfig {
-            advertise_tags: true,
-            image_references: false,
             private_content_providers: vec!["typesafe".into()],
+            ..Default::default()
         },
         Arc::new(broca_module_serve::llm_tools::NoPrivateContent),
     ));
@@ -2002,15 +1983,7 @@ fn args() -> Value {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unpinned_tool_refuses_when_routing_is_unavailable_but_a_pin_still_runs() {
-    let Some(rig) = Rig::start(
-        "routing-unavailable",
-        true,
-        true,
-        Some(42_000_000),
-        0,
-        false,
-    )
-    .await
+    let Some(rig) = Rig::start("routing-unavailable", true, Some(42_000_000), 0, false).await
     else {
         return;
     };
@@ -2141,8 +2114,7 @@ async fn refused_without_writes(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn basal_tool_provider_target_without_role_versions_serves_catalog_on_real_daemon() {
-    let Some(rig) = Rig::start("basal-catalog", true, false, Some(42_000_000), 0, false).await
-    else {
+    let Some(rig) = Rig::start("basal-catalog", false, Some(42_000_000), 0, false).await else {
         return;
     };
     let (mut stream, reply) = rig.basal_tool_bind(None).await;
@@ -2182,15 +2154,7 @@ async fn basal_tool_provider_target_without_role_versions_serves_catalog_on_real
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tool_provider_target_refuses_conflicting_declared_roles_on_real_daemon() {
-    let Some(rig) = Rig::start(
-        "conflicting-tool-role",
-        true,
-        false,
-        Some(42_000_000),
-        0,
-        false,
-    )
-    .await
+    let Some(rig) = Rig::start("conflicting-tool-role", false, Some(42_000_000), 0, false).await
     else {
         return;
     };
@@ -2216,7 +2180,7 @@ async fn tool_provider_target_refuses_conflicting_declared_roles_on_real_daemon(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn catalog_and_every_declared_tool_operation_answer_on_real_daemon() {
-    let Some(rig) = Rig::start("catalog", true, true, Some(42_000_000), 0, false).await else {
+    let Some(rig) = Rig::start("catalog", true, Some(42_000_000), 0, false).await else {
         return;
     };
     let route = rig.open(true, false).await;
@@ -2251,7 +2215,7 @@ async fn catalog_and_every_declared_tool_operation_answer_on_real_daemon() {
     }
     assert_eq!(
         catalog["tools"][0]["input_schema"],
-        cortexkit_llm_tools::classify::input_schema()
+        cortexkit_llm_tools::classify::input_schema_with_image_references()
     );
     assert_eq!(catalog["tools"][0]["modes"], json!(["codemode", "flow"]));
     assert_eq!(
@@ -2291,28 +2255,8 @@ async fn catalog_and_every_declared_tool_operation_answer_on_real_daemon() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn tags_are_listed_even_when_the_legacy_switch_is_off() {
-    let Some(rig) = Rig::start("tags-off", false, true, Some(42_000_000), 0, false).await else {
-        return;
-    };
-    let route = rig.open(true, false).await;
-    let catalog: Value = serde_json::from_slice(
-        &route
-            .request("tool.catalog", json!({"params":{}}), None)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(
-        catalog["tools"][0]["capabilities"],
-        json!(["llm.classify/v1"])
-    );
-    assert!(broca_module_serve::config::LlmToolsConfig::default().advertise_tags);
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn scope_and_argument_refusals_precede_all_writes() {
-    let Some(rig) = Rig::start("refusals", true, true, Some(42_000_000), 0, false).await else {
+    let Some(rig) = Rig::start("refusals", true, Some(42_000_000), 0, false).await else {
         return;
     };
     let unscoped = rig.open(false, false).await;
@@ -2344,7 +2288,7 @@ async fn unpriced_and_output_priced_models_are_refused_without_artifacts() {
         ("unpriced", None, 0),
         ("output-priced", Some(42_000_000), 42_000_000),
     ] {
-        let Some(rig) = Rig::start(label, true, true, input, output, false).await else {
+        let Some(rig) = Rig::start(label, true, input, output, false).await else {
             return;
         };
         let route = rig.open(true, false).await;
@@ -2354,7 +2298,7 @@ async fn unpriced_and_output_priced_models_are_refused_without_artifacts() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unknown_private_content_never_executes_an_unlisted_provider() {
-    let Some(rig) = Rig::start("private", true, false, Some(42_000_000), 0, false).await else {
+    let Some(rig) = Rig::start("private", false, Some(42_000_000), 0, false).await else {
         return;
     };
     let route = rig.open(true, false).await;
@@ -2370,7 +2314,7 @@ async fn unknown_private_content_never_executes_an_unlisted_provider() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn replay_is_byte_identical_and_argument_reuse_is_write_free() {
-    let Some(rig) = Rig::start("replay", true, true, Some(42_000_000), 0, false).await else {
+    let Some(rig) = Rig::start("replay", true, Some(42_000_000), 0, false).await else {
         return;
     };
     let route = rig.open(true, false).await;
@@ -2463,9 +2407,8 @@ async fn memory_transient_outcome_is_final_for_its_call_key() {
     let tools = Arc::new(broca_module_serve::llm_tools::LlmTools::new(
         Arc::new(system),
         broca_module_serve::config::LlmToolsConfig {
-            advertise_tags: true,
-            image_references: false,
             private_content_providers: vec!["typesafe".into()],
+            ..Default::default()
         },
         Arc::new(broca_module_serve::llm_tools::NoPrivateContent),
     ));
@@ -2527,9 +2470,8 @@ async fn memory_question_order_and_raw_json_survive_the_tool_adapter() {
     let tools = Arc::new(broca_module_serve::llm_tools::LlmTools::new(
         Arc::new(system),
         broca_module_serve::config::LlmToolsConfig {
-            advertise_tags: true,
-            image_references: false,
             private_content_providers: vec!["typesafe".into()],
+            ..Default::default()
         },
         Arc::new(broca_module_serve::llm_tools::NoPrivateContent),
     ));
@@ -2615,7 +2557,7 @@ async fn memory_catalog_digest_covers_composition_and_refusals_name_catalog_fiel
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stamped_flow_executes_and_is_billed_to_the_flow_not_its_owner() {
-    let Some(rig) = Rig::start("flow", true, true, Some(42_000_000), 0, false).await else {
+    let Some(rig) = Rig::start("flow", true, Some(42_000_000), 0, false).await else {
         return;
     };
     let basal = rig.open(true, true).await;

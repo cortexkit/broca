@@ -118,15 +118,16 @@ struct Subject {
     connection: PathBuf,
     project: PathBuf,
     nonce: PathBuf,
-    image_fixtures: Option<PathBuf>,
+    image_fixtures: PathBuf,
 }
 
-fn image_surface(path: PathBuf, optional: bool) -> Option<PathBuf> {
-    if path.is_file() {
-        return Some(path);
-    }
-    assert!(optional, "extractor image rig needs {}", path.display());
-    None
+fn image_surface(path: PathBuf) -> PathBuf {
+    assert!(
+        path.is_file(),
+        "extractor image rig needs {}",
+        path.display()
+    );
+    path
 }
 
 impl Subject {
@@ -151,13 +152,11 @@ impl Subject {
             "extractor scoped rig needs {}",
             stub.display()
         );
-        // The release suites (BROCA_REQUIRE_SUBC set) stage the Windows fake-surface stand-in,
-        // so they must run the full image-reference checks. Only a developer run on Windows
-        // without that variable may skip resolving image references through the stand-in.
-        let surface = image_surface(
-            broca_test_support::subc_bin("fake-surface", "FAKE_SURFACE_BIN"),
-            cfg!(windows) && std::env::var_os("BROCA_REQUIRE_SUBC").is_none(),
-        );
+        // Image references are always declared, so the suite always stages their source.
+        let surface = image_surface(broca_test_support::subc_bin(
+            "fake-surface",
+            "FAKE_SURFACE_BIN",
+        ));
         let scratch = broca_test_support::scratch_root();
         let root = scratch.join(format!("{name}-{}", std::process::id()));
         broca_test_support::remove_rig_dir(&root);
@@ -184,7 +183,6 @@ impl Subject {
             &config.join("cortexkit/broca.jsonc"),
             &json!({
                 "session_storage": {"deployment_key_id": 1},
-                "llm_tools": {"image_references": surface.is_some()},
                 "providers": {"cloudflare-workers-ai": {"base_url": base}},
             }),
         );
@@ -230,21 +228,18 @@ impl Subject {
                 },
             },
         });
-        let image_fixtures = surface.map(|surface| {
-            let fixtures = root.join("images.fixtures.json");
-            write_json(&fixtures, &json!([]));
-            let encoded_path = |path: &Path| {
-                path.to_string_lossy()
-                    .bytes()
-                    .map(|byte| format!("{byte:02x}"))
-                    .collect::<String>()
-            };
-            subc_config["modules"]["cerebellum"] = json!({
-                "program": broca_test_support::ckdev_binary(&surface, &scratch),
-                "args": ["--module-id", "cerebellum", format!("--SURFACE_FIXTURES={}", encoded_path(&fixtures)), format!("--SURFACE_REQUESTS={}", encoded_path(&image_requests))],
-                "reserved": true, "enabled": true, "env": {"SUBC_CONNECTION": connection},
-            });
-            fixtures
+        let image_fixtures = root.join("images.fixtures.json");
+        write_json(&image_fixtures, &json!([]));
+        let encoded_path = |path: &Path| {
+            path.to_string_lossy()
+                .bytes()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        };
+        subc_config["modules"]["cerebellum"] = json!({
+            "program": broca_test_support::ckdev_binary(&surface, &scratch),
+            "args": ["--module-id", "cerebellum", format!("--SURFACE_FIXTURES={}", encoded_path(&image_fixtures)), format!("--SURFACE_REQUESTS={}", encoded_path(&image_requests))],
+            "reserved": true, "enabled": true, "env": {"SUBC_CONNECTION": connection},
         });
         write_json(&config.join("cortexkit/subc.jsonc"), &subc_config);
 
@@ -278,9 +273,8 @@ impl Subject {
                             .is_ok_and(|event| event["kind"] == "scope_sync_response")
                     })
                 })
-                && (image_fixtures.is_none()
-                    || std::fs::read_to_string(&image_requests)
-                        .is_ok_and(|text| text.contains("hello-ack")))
+                && std::fs::read_to_string(&image_requests)
+                    .is_ok_and(|text| text.contains("hello-ack"))
                 && std::fs::read_to_string(&nonce).is_ok_and(|text| !text.trim().is_empty())
             {
                 Ok(())
@@ -447,7 +441,7 @@ impl ExtractorSubject for Subject {
     }
 
     async fn issue_image_reference(&self, content_type: &str, bytes: Vec<u8>) -> Option<String> {
-        let path = self.image_fixtures.as_ref()?;
+        let path = &self.image_fixtures;
         let mut fixtures: Vec<Value> =
             serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         let handle = format!("ih{:032x}", fixtures.len());
@@ -467,11 +461,7 @@ impl ExtractorSubject for Subject {
     }
 
     async fn set_image_source_down(&self, down: bool) {
-        let flag = self
-            .image_fixtures
-            .as_ref()
-            .expect("image source configured")
-            .with_extension("down");
+        let flag = self.image_fixtures.with_extension("down");
         if down {
             std::fs::write(flag, "").unwrap()
         } else {
@@ -497,34 +487,8 @@ async fn extractor_conformance_suite_passes_against_the_real_daemon() {
         "extractor conformance: {passed}/{} checks passed",
         CHECKS.len()
     );
-    if subject.image_fixtures.is_some() {
-        assert_eq!(report.verdict, SuiteVerdict::Passed, "{}", report.render());
-        assert_eq!(passed, CHECKS.len());
-    } else {
-        // Inline images and the refusal of an unsupported handle still apply.
-        let not_applicable = vec![
-            "image_reference_resolved_and_answered",
-            "image_reference_oversized_refused_like_inline",
-            "image_source_down_refused_transient",
-            "image_reference_identity_is_its_handle",
-        ];
-        assert_eq!(passed, CHECKS.len() - not_applicable.len());
-        for check in &not_applicable {
-            assert_eq!(
-                report.outcome(check),
-                Some(&CheckOutcome::NotApplicable {
-                    reason: "role.describe does not declare image_reference".into(),
-                }),
-                "{check}"
-            );
-        }
-        assert_eq!(
-            report.verdict,
-            SuiteVerdict::PassedExceptNotApplicable { not_applicable },
-            "{}",
-            report.render()
-        );
-    }
+    assert_eq!(report.verdict, SuiteVerdict::Passed, "{}", report.render());
+    assert_eq!(passed, CHECKS.len());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -574,16 +538,8 @@ async fn extractor_audit_makes_workers_ai_ready_while_boot_listings_are_held() {
 }
 
 #[test]
-fn extractor_image_surface_is_optional_on_windows() {
-    let missing = broca_test_support::scratch_root().join("missing-fake-surface.exe");
-    assert_eq!(image_surface(missing, true), None);
-    let present = std::env::current_exe().unwrap();
-    assert_eq!(image_surface(present.clone(), true), Some(present));
-}
-
-#[test]
 #[should_panic(expected = "extractor image rig needs")]
-fn extractor_image_surface_is_required_off_windows() {
+fn extractor_image_surface_is_required() {
     let missing = broca_test_support::scratch_root().join("missing-fake-surface");
-    image_surface(missing, false);
+    image_surface(missing);
 }

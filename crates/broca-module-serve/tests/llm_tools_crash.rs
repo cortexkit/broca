@@ -274,7 +274,7 @@ async fn target_cingulate_admission(project: bool) {
     std::fs::write(state.join("catalog/fusiform-lkg.json"), json!({"catalog_version":1,"resolved_at_ms":1,"source":"models.dev","models":{"typesafe/jev-1.13.0":{"existence":"present","model.kind":"decision","model.name":"Jev 1.13","provider.name":"TypeSafe","rate.input":{"currency":"USD","exponent":9,"state":"priced","units":42_000_000,"unit_provenance":{"kind":"stated"}},"rate.output":{"state":"stated_zero"}}}}).to_string()).unwrap();
     std::fs::write(
         root.join("config/cortexkit/broca.jsonc"),
-        json!({"private_content_providers":[],"llm_tools":{"advertise_tags":true}}).to_string(),
+        json!({"private_content_providers":[]}).to_string(),
     )
     .unwrap();
     let scopes = root.join("scopes.json");

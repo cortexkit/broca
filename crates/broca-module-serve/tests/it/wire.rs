@@ -2214,10 +2214,8 @@ async fn health_check_reports_slot_counts_and_stale_lkg_without_degrading() {
             "bus_publish_failures": 0,
             "bus_events_oversize": 0,
             "bus_outbox_dropped": 0,
-            // The liveness readings an enabled publisher moves. This rig leaves
-            // `bus_run_events_enabled` off, so no publisher loop runs and the pass age is null
-            // rather than a number that could look healthy, and no session's run events reach
-            // the outbox.
+            // This in-process rig starts no publisher loop, so the pass age is null rather
+            // than a number that could look healthy, and no session's run events reach the outbox.
             "bus_account_known": false,
             "bus_store_batches_recorded": 0,
             "bus_store_batches_waiting": 0,

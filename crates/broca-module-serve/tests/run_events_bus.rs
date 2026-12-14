@@ -2,7 +2,7 @@
 //!
 //! Most tests here record run events in the outbox and drive the publisher directly.
 //! `real_daemon_turn_publishes_*` instead runs the real `ck-broca` under the real `ck-subc` daemon,
-//! with run events switched on in its config file, and checks that one ordinary turn reaches the
+//! with run events always enabled, and checks that one ordinary turn reaches the
 //! stream with nothing but the process's own wiring in between. The ck-bus credential service is
 //! a stand-in registered from this process; it mints user credentials from the private broker's
 //! own trust chain.
@@ -481,8 +481,8 @@ fn outbox_rows(db: &std::path::Path, run_id: &str) -> Result<Vec<(String, Option
     rows
 }
 
-/// One ordinary turn on a module whose config switches run events on must put its `run.started`
-/// and `run.ended` on the account's event stream, acknowledged, with no test code between the
+/// One ordinary turn on a module must put its `run.started` and `run.ended` on the account's
+/// event stream, acknowledged, with no test code between the
 /// session store and the broker. The publisher's health block must also count the event batches
 /// the run recorded in the store's outbox, which is what tells an operator an armed publisher is
 /// actually working.
@@ -571,11 +571,11 @@ async fn real_daemon_turn_publishes_run_started_and_run_ended() {
         .unwrap(),
     )
     .unwrap();
-    // The switch is read from the module's own config file, exactly as in production.
+    // Run events are always on; the module reads the rest of its own config file as in production.
     let broca_config = dir.join("broca.jsonc");
     std::fs::write(
         &broca_config,
-        "{\n  // run events on, as in production\n  \"bus_run_events_enabled\": true,\n  // no deployment-key vault here: sessions are stored plain\n  \"session_storage\": {\"encryption\": \"off\"},\n}\n",
+        "{\n  // no deployment-key vault here: sessions are stored plain\n  \"session_storage\": {\"encryption\": \"off\"},\n}\n",
     )
     .unwrap();
     let subc_config = config_home.join("cortexkit/subc.jsonc");

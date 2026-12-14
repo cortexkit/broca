@@ -184,7 +184,7 @@ impl Rig {
         let config = root.join("config/cortexkit/broca.jsonc");
         // The operator lists no provider: every provider a call names needs either cerebellum's
         // "unmarked" answer or the person's approval.
-        std::fs::write(&config, json!({"providers":{"typesafe":{"base_url":format!("{url}/v1")}},"private_content_providers":[],"llm_tools":{"advertise_tags":true}}).to_string()).unwrap();
+        std::fs::write(&config, json!({"providers":{"typesafe":{"base_url":format!("{url}/v1")}},"private_content_providers":[]}).to_string()).unwrap();
         let stub = broca_test_support::subc_bin("fake-aft-stub", "FAKE_AFT_STUB_BIN");
         assert!(stub.exists(), "scope authority fixture missing");
         let scopes = root.join("scopes.json");

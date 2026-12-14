@@ -57,14 +57,7 @@ fn compaction_plan() -> Value {
 }
 
 #[test]
-fn compaction_fixture_opts_into_writer_support_and_uses_a_valid_plan() {
-    let root = broca_test_support::scratch_root().join("compaction-fixture-config");
-    let path = Rig::write_compaction_config(&root);
-    let config: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    assert_eq!(
-        config["bus_run_events_enabled"], true,
-        "the fixture must enable bus events so broca accepts compaction items"
-    );
+fn compaction_plan_validation_follows_declared_writer_support() {
     let parsed = broca_fetch_plan::parse_plan(
         &compaction_plan(),
         broca_fetch_plan::CompactionSupport::Supported,
@@ -80,7 +73,6 @@ fn compaction_fixture_opts_into_writer_support_and_uses_a_valid_plan() {
         matches!(refused, broca_fetch_plan::Refusal::InvalidParams { detail }
         if detail["field"] == "plan.compaction_item")
     );
-    broca_test_support::remove_rig_dir(&root);
 }
 
 #[derive(Default)]
@@ -130,7 +122,7 @@ impl ModuleHandler for Compactor {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn scoped_worker_send_stamps_compaction_setup_with_scope_workdir() {
-    let Some(rig) = Rig::start_with_compaction_writer().await else {
+    let Some(rig) = Rig::start().await else {
         return;
     };
     let checkout = rig.dir.join("worker-checkout");

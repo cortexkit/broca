@@ -1182,9 +1182,8 @@ async fn route_replies_for_the_callers() {
             super::super::route::LlmTools::new(
                 Arc::new(system),
                 crate::config::LlmToolsConfig {
-                    advertise_tags: true,
-                    image_references: false,
                     private_content_providers: Vec::new(),
+                    ..Default::default()
                 },
                 Arc::new(Unmarked),
             )

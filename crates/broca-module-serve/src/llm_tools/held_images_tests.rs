@@ -275,7 +275,6 @@ impl Rig {
             LlmTools::new(
                 system.clone(),
                 crate::config::LlmToolsConfig {
-                    image_references: true,
                     private_content_providers: vec![],
                     ..Default::default()
                 },

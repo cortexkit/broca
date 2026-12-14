@@ -2127,9 +2127,7 @@ struct BrocaSubject {
     dump_dir: Option<PathBuf>,
     binary: Option<PathBuf>,
     backup_classes: Option<Vec<String>>,
-    bus_events_enabled: bool,
     process_kills_disabled: bool,
-    service_tier_enabled: bool,
     /// Whether the daemon admits per-item tool routes through the debug-only test switch. The
     /// switch also adds `tool_routes` to `role.describe`, so a check of the released describe
     /// bytes turns it off.
@@ -2160,9 +2158,7 @@ impl BrocaSubject {
             dump_dir: None,
             binary: None,
             backup_classes: None,
-            bus_events_enabled: true,
             process_kills_disabled: false,
-            service_tier_enabled: true,
             test_tool_routes: true,
             reserved_reader: false,
             #[cfg(feature = "test-clock")]
@@ -2323,8 +2319,7 @@ impl BrocaSubject {
             });
         }
         let broca_config = config_home.join("cortexkit/broca.jsonc");
-        let mut settings = json!({"bus_run_events_enabled":self.bus_events_enabled && !routed,
-            "service_tier":{"enabled":self.service_tier_enabled}});
+        let mut settings = json!({});
         if let Some(classes) = &self.backup_classes {
             settings["backup_classes"] = json!(classes);
         }
@@ -3683,9 +3678,7 @@ impl LlmRunnerSubject for BrocaSubject {
             session.into(),
         );
         let mut selected = PlanModel::new("xai", "conformance-service-tier");
-        if self.service_tier_enabled {
-            selected.service_tier = Some(ServiceTier::Fast);
-        }
+        selected.service_tier = Some(ServiceTier::Fast);
         Ok(Some([
             selected,
             PlanModel::new("xai", "head-selection-unavailable"),
@@ -3737,9 +3730,6 @@ impl LlmRunnerSubject for BrocaSubject {
         session: &str,
         _case: &str,
     ) -> Result<bool, HarnessError> {
-        if !self.service_tier_enabled {
-            return Ok(false);
-        }
         self.shared
             .service_tier_sessions
             .lock()
@@ -3909,6 +3899,7 @@ impl LlmRunnerSubject for BrocaSubject {
             Capability::RunUsage,
             Capability::SessionUsage,
             Capability::HeadSelection,
+            Capability::ServiceTier,
             Capability::RoutedAccounts,
             Capability::AccountRoute,
             Capability::AdmissionReports,
@@ -3986,9 +3977,6 @@ impl LlmRunnerSubject for BrocaSubject {
                 Capability::RetentionClock,
                 Capability::SessionRetention,
             ]);
-        }
-        if self.service_tier_enabled {
-            capabilities.insert(Capability::ServiceTier);
         }
         // role.describe declares both groups from the same switch.
         if broca_protocol::FORK_ANSWER_SERVED {
@@ -5625,7 +5613,6 @@ fn routed_accounts_cases_cannot_skip_or_claim_inapplicability() {
 
 fn check_head_selection_cases(
     cases: &[cortexkit_role_llm_runner_conformance::CaseReport],
-    tiers: bool,
 ) -> Result<(), String> {
     for name in [
         "head_selection_plan_tier",
@@ -5642,16 +5629,6 @@ fn check_head_selection_cases(
             .ok_or_else(|| format!("the suite has no case {name}"))?;
         let expected_inapplicable = if name == "head_selection_unchanged_after_host_switch" {
             Some("adapter cannot record a host-side model switch")
-        } else if !tiers
-            && matches!(
-                name,
-                "head_selection_plan_tier"
-                    | "head_selection_send_overrides"
-                    | "head_selection_unsupported_tier"
-                    | "head_selection_absent_preserves_choice"
-            )
-        {
-            Some("service_tier is not declared")
         } else {
             None
         };
@@ -5686,13 +5663,13 @@ fn head_selection_cases_require_real_fixtures_and_explicit_inapplicability() {
             },
         })
         .collect();
-    assert!(check_head_selection_cases(&cases, true).is_ok());
+    assert!(check_head_selection_cases(&cases).is_ok());
     for index in 0..cases.len() {
         let mut broken = cases.clone();
         broken[index].outcome = CaseOutcome::Skipped { missing: vec![] };
-        assert!(check_head_selection_cases(&broken, true).is_err());
+        assert!(check_head_selection_cases(&broken).is_err());
         broken.remove(index);
-        assert!(check_head_selection_cases(&broken, true).is_err());
+        assert!(check_head_selection_cases(&broken).is_err());
     }
 }
 
@@ -6647,7 +6624,7 @@ async fn ck_broca_passes_the_llm_runner_conformance_suite() {
         pinned.err().unwrap_or_default()
     );
     check_routed_account_cases(&report.cases).unwrap();
-    check_head_selection_cases(&report.cases, subject.service_tier_enabled).unwrap();
+    check_head_selection_cases(&report.cases).unwrap();
     for name in [
         "sender_succession_same_payload_receipt",
         "sender_succession_changed_payload_refused",
@@ -6873,14 +6850,12 @@ async fn ck_broca_passes_the_llm_runner_conformance_suite() {
         "service_tier_unknown_never_echoed",
     ] {
         let case = report.cases.iter().find(|case| case.case == name).unwrap();
-        let expected = if subject.service_tier_enabled {
-            CaseOutcome::Passed
-        } else {
-            CaseOutcome::Inapplicable {
-                reason: "role.describe does not declare service_tier".into(),
-            }
-        };
-        assert_eq!(case.outcome, expected, "{name}: {:?}", case.outcome);
+        assert_eq!(
+            case.outcome,
+            CaseOutcome::Passed,
+            "{name}: {:?}",
+            case.outcome
+        );
     }
     if skip_crash_kills() {
         assert!(report.kills.is_empty());
@@ -7236,7 +7211,7 @@ async fn production_executor_installs_hooks_and_describes_ordered_phases() {
     let served = route.describe_golden_bytes().await;
     let golden = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../broca-wire/tests/golden")
-        .join(writer_describe_golden_name(subject.service_tier_enabled));
+        .join("role_describe_service_tier.json");
     if std::env::var_os("BROCA_REGENERATE_ROLE_DESCRIBE_GOLDEN").is_some() {
         std::fs::write(&golden, &served).unwrap();
         println!("role_describe.json: {}", String::from_utf8_lossy(&served));
@@ -7615,8 +7590,7 @@ mod held_call_tests {
     #[tokio::test]
     async fn service_tier_fixture_uses_cache_scope_identity_for_plan_sends() {
         let shared = Arc::new(Shared::default());
-        let mut subject = subject(shared.clone());
-        subject.service_tier_enabled = true;
+        let subject = subject(shared.clone());
         let session = "tier-compaction-fixture-with-a-long-session-name-that-needs-clamping";
         assert!(subject
             .configure_service_tier(session, "service_tier_ride_before_changed_request")
@@ -7656,9 +7630,7 @@ mod held_call_tests {
             dump_dir: None,
             binary: None,
             backup_classes: None,
-            bus_events_enabled: false,
             process_kills_disabled: true,
-            service_tier_enabled: false,
             test_tool_routes: false,
             reserved_reader: false,
             #[cfg(feature = "test-clock")]
@@ -8754,16 +8726,10 @@ async fn conformance_creation_seed_refuses_to_fabricate_a_host_fact() {
 }
 
 #[tokio::test]
-async fn conformance_subject_declares_service_tier_exactly_when_enabled() {
+async fn conformance_subject_always_declares_service_tier() {
     let root = broca_test_support::scratch_root().join("subject-service-tier-declaration");
-    let mut subject = BrocaSubject::new(&root).await;
-    for enabled in [false, true] {
-        subject.service_tier_enabled = enabled;
-        assert_eq!(
-            subject.capabilities().contains(&Capability::ServiceTier),
-            enabled
-        );
-    }
+    let subject = BrocaSubject::new(&root).await;
+    assert!(subject.capabilities().contains(&Capability::ServiceTier));
 }
 
 #[tokio::test]
@@ -8785,29 +8751,15 @@ async fn conformance_subject_notices_follow_the_served_writer_declaration() {
     assert!(subject.capabilities().contains(&Capability::DeliveryOrder));
 }
 
-fn writer_describe_golden_name(service_tier_enabled: bool) -> &'static str {
-    if service_tier_enabled {
-        "role_describe_service_tier.json"
-    } else {
-        "role_describe.json"
-    }
-}
-
 #[test]
-fn conformance_describe_golden_matches_enabled_boot_switch() {
+fn conformance_describe_golden_declares_always_on_service_tiers() {
     const CHILD: &str = "BROCA_DESCRIBE_GOLDEN_CHILD";
-    if let Ok(state) = std::env::var(CHILD) {
-        let enabled = match state.as_str() {
-            "on" => true,
-            "off" => false,
-            _ => panic!("invalid child switch"),
-        };
-        broca_protocol::configure_service_tier(enabled).unwrap();
+    if std::env::var_os(CHILD).is_some() {
+        broca_protocol::configure_service_tier(true).unwrap();
         let actual =
             broca_wire::broca_role_describe_with_writers("0.0.0-writer-golden", true, true, true);
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../broca-wire/tests/golden")
-            .join(writer_describe_golden_name(enabled));
+            .join("../broca-wire/tests/golden/role_describe_service_tier.json");
         if std::env::var_os("BROCA_REGENERATE_ROLE_REPLIES").is_some() {
             std::fs::write(&path, serde_json::to_vec(&actual).unwrap()).unwrap();
         }
@@ -8815,31 +8767,26 @@ fn conformance_describe_golden_matches_enabled_boot_switch() {
         assert_eq!(
             serde_json::to_vec(&actual).unwrap(),
             expected,
-            "the exact discovery golden must represent the same boot switch as its daemon"
+            "the discovery golden must match the daemon's always-on service-tier declaration"
         );
         let value: Value = serde_json::from_slice(&expected).unwrap();
         let describe = cortexkit_role_llm_runner::describe::check_describe(&value).unwrap();
-        assert_eq!(
-            describe.declares(cortexkit_role_llm_runner::capabilities::SERVICE_TIER),
-            enabled
-        );
+        assert!(describe.declares(cortexkit_role_llm_runner::capabilities::SERVICE_TIER));
         return;
     }
-    for state in ["off", "on"] {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "conformance_describe_golden_matches_enabled_boot_switch",
-                "--nocapture",
-            ])
-            .env(CHILD, state)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{state}: {}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "conformance_describe_golden_declares_always_on_service_tiers",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

@@ -755,20 +755,6 @@ impl Rig {
         Self::start_configured(None, None, None).await
     }
 
-    async fn start_with_compaction_writer() -> Option<Self> {
-        Self::start_configured_with_compaction_writer(None, None, None, true).await
-    }
-
-    fn write_compaction_config(config_home: &Path) -> PathBuf {
-        Self::write_broca_config(config_home, &Self::compaction_config())
-    }
-
-    /// The `broca.jsonc` that lets broca call compaction providers: only with bus events
-    /// enabled does admission ask a provider about a compaction item instead of refusing it.
-    fn compaction_config() -> serde_json::Value {
-        serde_json::json!({"bus_run_events_enabled": true})
-    }
-
     /// Writes `config` as broca's `broca.jsonc` under `config_home`, and returns its path.
     fn write_broca_config(config_home: &Path, config: &serde_json::Value) -> PathBuf {
         let path = config_home.join("cortexkit/broca.jsonc");
@@ -782,17 +768,7 @@ impl Rig {
         state: Option<&Path>,
         model_url: Option<&str>,
     ) -> Option<Self> {
-        Self::start_configured_with_compaction_writer(binary, state, model_url, false).await
-    }
-
-    async fn start_configured_with_compaction_writer(
-        binary: Option<&Path>,
-        state: Option<&Path>,
-        model_url: Option<&str>,
-        compaction_writer: bool,
-    ) -> Option<Self> {
-        let broca_config = compaction_writer.then(Self::compaction_config);
-        Self::start_with_broca_config(binary, state, model_url, broca_config).await
+        Self::start_with_broca_config(binary, state, model_url, None).await
     }
 
     /// A rig whose broca runs `binary` (else this build's) over the state root `state` (else a

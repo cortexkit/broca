@@ -197,13 +197,13 @@ struct Rig {
     export: Arc<SqliteStore>,
 }
 
-fn rig(enabled: bool) -> Rig {
+fn rig() -> Rig {
     let source = Arc::new(Cerebellum::default());
     source.image(HANDLE, "image/png", STANDARD.decode(PIXEL).unwrap());
     let provider = Arc::new(Provider::default());
     let store = Arc::new(SystemOneStore::open_in_memory().unwrap());
     let export = Arc::new(SqliteStore::open_in_memory().unwrap());
-    let mut system = SystemOne::new(
+    let system = SystemOne::new(
         store.clone(),
         "images",
         Arc::new(Catalog),
@@ -228,16 +228,13 @@ fn rig(enabled: bool) -> Rig {
         credentials: Arc::new(ImageRouting),
         module_id: "broca".into(),
     });
-    if enabled {
-        system = system.with_image_resolver(source.clone());
-    }
+    let system = system.with_image_resolver(source.clone());
     let system = Arc::new(system);
     let tools = Arc::new(LlmTools::new(
         Arc::new(system.fork_for_tools()),
         LlmToolsConfig {
-            advertise_tags: false,
-            image_references: enabled,
             private_content_providers: vec!["cloudflare-workers-ai".into()],
+            ..Default::default()
         },
         Arc::new(NoPrivateContent),
     ));
@@ -318,7 +315,7 @@ fn assert_nothing_written(rig: &Rig) {
 
 #[tokio::test]
 async fn image_reference_resolves_for_clef_and_same_key_replays_after_handle_expires() {
-    let rig = rig(true);
+    let rig = rig();
     let args = arguments(CLEF, json!([{"handle":HANDLE}]));
     let first = tool(&rig, args.clone(), &scope(false)).await.unwrap();
     let calls = rig.source.calls.lock().unwrap().clone();
@@ -367,7 +364,7 @@ async fn image_reference_refusals_are_fixed_class_and_write_nothing() {
         // image is, not as a missing handle.
         (ImageResolveError::TooLarge, "invalid_params", "permanent"),
     ] {
-        let rig = rig(true);
+        let rig = rig();
         rig.source
             .replies
             .lock()
@@ -392,7 +389,7 @@ async fn image_reference_refusals_are_fixed_class_and_write_nothing() {
 
 #[tokio::test]
 async fn image_reference_scope_and_attachment_admission_precede_resolution() {
-    let rig = rig(true);
+    let rig = rig();
     assert_eq!(
         tool(
             &rig,
@@ -503,7 +500,7 @@ async fn image_reference_resolved_bytes_get_inline_size_type_count_and_pixel_che
         ("image/png", b"not an image".to_vec(), 1),
         ("image/png", vec![0; 3 * 1024 * 1024], 3),
     ] {
-        let rig = rig(true);
+        let rig = rig();
         rig.source.image(HANDLE, mime, bytes);
         let refusal = tool(
             &rig,
@@ -515,7 +512,7 @@ async fn image_reference_resolved_bytes_get_inline_size_type_count_and_pixel_che
         assert_eq!(refusal["code"], "invalid_params");
         assert_nothing_written(&rig);
     }
-    let rig = rig(true);
+    let rig = rig();
     let inline = json!([{"content_type":"image/png","base64":STANDARD.encode(&too_many_pixels)}]);
     rig.source.image(HANDLE, "image/png", too_many_pixels);
     for images in [json!([{"handle":HANDLE}]), inline] {
@@ -532,7 +529,7 @@ async fn image_reference_resolved_bytes_get_inline_size_type_count_and_pixel_che
 
 #[tokio::test]
 async fn image_reference_classifier_replay_keeps_handles_not_resolved_bytes() {
-    let rig = rig(true);
+    let rig = rig();
     let params = json!({"batch_id":"classifier-image","model":CLEF,"questions":{"q":{"type":"noul","instructions":"Is it urgent?"}},"items":[{"state":"picture","images":[{"handle":HANDLE}]}]});
     let body = serde_json::to_vec(&json!({"method":"classify.run","params":params})).unwrap();
     let first = rig
@@ -584,24 +581,8 @@ async fn image_reference_classifier_replay_keeps_handles_not_resolved_bytes() {
 }
 
 #[tokio::test]
-async fn image_reference_switch_off_preserves_catalog_schema_digest_and_describe_bytes() {
-    let rig = rig(false);
-    let catalog = rig
-        .tools
-        .answer(
-            br#"{"name":"tool.catalog","arguments":{}}"#,
-            None,
-            &SendScope::Internal,
-        )
-        .await
-        .unwrap();
-    // Frozen from llm-tools 0.3.0's inline-only schema and the existing catalog envelope,
-    // independently of image-reference generation. The model is optional in that contract;
-    // tool admission still needs a pin to identify the provider before checking consent.
-    assert_eq!(
-        catalog.get(),
-        include_str!("fixtures/llm-tools/catalog-before-image-references.json").trim_end()
-    );
+async fn image_reference_catalog_and_describe_declare_support() {
+    let rig = rig();
     let describe = rig
         .system
         .clone()
@@ -616,45 +597,9 @@ async fn image_reference_switch_off_preserves_catalog_schema_digest_and_describe
         describe.get(),
         include_str!("../../broca-wire/tests/golden/classifier_role_describe.json").trim_end()
     );
-    let refusal = tool(
-        &rig,
-        arguments(CLEF, json!([{"handle":HANDLE}])),
-        &scope(false),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(refusal["code"], "invalid_params");
-    assert_eq!(
-        refusal["message"],
-        cortexkit_model_batch::image::REFERENCE_UNSUPPORTED
-    );
-    assert!(rig.source.calls.lock().unwrap().is_empty());
-    assert_nothing_written(&rig);
-    let body = serde_json::to_vec(&json!({"method":"classify.run","params":{
-        "batch_id":"unsupported","model":CLEF,"questions":{"q":{"type":"noul","instructions":"Is it urgent?"}},
-        "items":[{"state":"picture","images":[{"handle":HANDLE}]}]
-    }})).unwrap();
-    let refused = rig
-        .system
-        .clone()
-        .answer(&body, Some(&principal()), &scope(false))
-        .await
-        .unwrap_err();
-    let refused: Value = serde_json::from_slice(&refused).unwrap();
-    assert_eq!(
-        refused["message"],
-        cortexkit_model_batch::image::REFERENCE_UNSUPPORTED
-    );
-    assert_eq!(refused["detail"]["field"], "items[0].images[0]");
-    assert!(rig
-        .store
-        .lookup("classifier", "unsupported")
-        .unwrap()
-        .is_none());
-    let enabled = self::rig(true);
-    let describe = serde_json::to_value(enabled.system.describe()).unwrap();
+    let describe = serde_json::to_value(rig.system.describe()).unwrap();
     assert_eq!(describe["image_reference"], json!({}));
-    let catalog = enabled
+    let catalog = rig
         .tools
         .answer(
             br#"{"name":"tool.catalog","arguments":{}}"#,
@@ -667,5 +612,9 @@ async fn image_reference_switch_off_preserves_catalog_schema_digest_and_describe
     assert_eq!(
         catalog["tools"][0]["input_schema"],
         cortexkit_llm_tools::classify::input_schema_with_image_references()
+    );
+    assert_eq!(
+        catalog["tools"][0]["capabilities"],
+        json!(["llm.classify/v1"])
     );
 }

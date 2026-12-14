@@ -93,9 +93,8 @@ impl Rig {
         let tools = Arc::new(LlmTools::new(
             Arc::new(system),
             crate::config::LlmToolsConfig {
-                advertise_tags: true,
-                image_references: false,
                 private_content_providers,
+                ..Default::default()
             },
             Arc::new(NoPrivateContent),
         ));

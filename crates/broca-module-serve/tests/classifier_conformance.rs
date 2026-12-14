@@ -340,7 +340,7 @@ async fn start_rig_with_references(
         serde_json::to_vec(
             &json!({"account_selection":{"routing_module":routed::ROUTER},
                 "session_storage":{"deployment_key_id":1},
-                "llm_tools":{"image_references":surface.is_some()},"providers": {
+                "providers": {
                 "typesafe": {"base_url": format!("{stand_in}/v1")},
                 "cloudflare-workers-ai": {"base_url": format!("{stand_in}/client/v4")},
                 "openai": {"base_url": format!("{stand_in}/v1")},
@@ -789,6 +789,8 @@ impl ClassifierSubject for Subject<'_> {
     }
 }
 
+/// The full suite runs through broca's Workers AI client with the image source registered, so
+/// the always-on image-reference checks have a real module to resolve their handles.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn classifier_image_reference_conformance_uses_stand_in_cerebellum() {
     let Some(surface) = std::env::var_os("FAKE_SURFACE_BIN")
@@ -810,7 +812,7 @@ async fn classifier_image_reference_conformance_uses_stand_in_cerebellum() {
         return;
     };
     let report = run_suite(&Subject { rig: &rig }).await;
-    assert_workers_ai_conformance(&report, true);
+    assert_workers_ai_conformance(&report);
     let received = rig.state.received.lock().unwrap();
     assert!(
         received
@@ -818,6 +820,18 @@ async fn classifier_image_reference_conformance_uses_stand_in_cerebellum() {
             .any(|(_, body)| body["images"][0]["base64"].is_string()),
         "resolved images reached Workers AI"
     );
+    for (path, body) in received.iter() {
+        let model = path
+            .strip_prefix(WORKERS_AI_RUN_PREFIX)
+            .and_then(|suffix| suffix.split_once("/ai/run/@cf/cloudflare/"))
+            .map(|(_, model)| model)
+            .unwrap_or_else(|| panic!("a call outside the Workers AI run endpoint: {path}"));
+        assert!(
+            matches!(model, "clef" | "clef-flash"),
+            "an unrouted model path: {path}"
+        );
+        assert_eq!(body["model"], model, "the body names the endpoint's model");
+    }
 }
 
 const ROUTED_CASES: [&str; 9] = [
@@ -832,21 +846,11 @@ const ROUTED_CASES: [&str; 9] = [
     "routed_initial_account_failure_bounded",
 ];
 
-fn assert_workers_ai_conformance(
-    report: &cortexkit_role_classifier_conformance::SuiteReport,
-    image_references: bool,
-) {
+fn assert_workers_ai_conformance(report: &cortexkit_role_classifier_conformance::SuiteReport) {
     assert_eq!(report.checks.len(), CHECKS.len());
     let mut not_applicable = Vec::new();
     for (check, spec) in report.checks.iter().zip(CHECKS) {
         assert_eq!(check.check, spec.name);
-        let reference_only = matches!(
-            check.check,
-            "image_reference_resolved_and_answered"
-                | "image_reference_oversized_refused_like_inline"
-                | "image_source_down_refused_transient"
-                | "image_reference_identity_is_its_handle"
-        );
         if let Some(reason) = routed::fixed_account_only_reason(check.check) {
             not_applicable.push(check.check);
             assert_eq!(
@@ -854,12 +858,6 @@ fn assert_workers_ai_conformance(
                 CheckOutcome::NotApplicable {
                     reason: reason.into()
                 },
-                "{check:?}"
-            );
-        } else if reference_only && !image_references {
-            not_applicable.push(check.check);
-            assert!(
-                matches!(check.outcome, CheckOutcome::NotApplicable { .. }),
                 "{check:?}"
             );
         } else {
@@ -884,36 +882,6 @@ async fn classifier_conformance_suite_passes_against_the_real_serve_path() {
     routed::validate_report(&report).unwrap_or_else(|failures| panic!("{failures}"));
     // The batch store is broca's own file, beside (never inside) the run index.
     assert!(rig.state_root.join("system-one.db").exists());
-}
-
-/// The suite again, with every served model a Cloudflare Workers AI one (Clef and Clef-flash),
-/// so each check runs through broca's Workers AI client against a stand-in answering in
-/// Cloudflare's shapes. Every provider call must have gone to the Workers AI run endpoint of
-/// the model the batch named, with that model's own value in the body.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn classifier_conformance_suite_passes_through_workers_ai() {
-    let Some(rig) = start_rig("workers-ai", Served::WorkersAi).await else {
-        return;
-    };
-    let report = run_suite(&Subject { rig: &rig }).await;
-    for check in &report.checks {
-        println!("{}: {:?}", check.check, check.outcome);
-    }
-    assert_workers_ai_conformance(&report, false);
-    let received = rig.state.received.lock().unwrap().clone();
-    assert!(!received.is_empty(), "the suite reached the stand-in");
-    for (path, body) in &received {
-        let model = path
-            .strip_prefix(WORKERS_AI_RUN_PREFIX)
-            .and_then(|suffix| suffix.split_once("/ai/run/@cf/cloudflare/"))
-            .map(|(_, model)| model)
-            .unwrap_or_else(|| panic!("a call outside the Workers AI run endpoint: {path}"));
-        assert!(
-            matches!(model, "clef" | "clef-flash"),
-            "an unrouted model path: {path}"
-        );
-        assert_eq!(body["model"], model, "the body names the endpoint's model");
-    }
 }
 
 /// The `classifier/v1` `role.describe` bytes, as broca serves them on a classifier route, are

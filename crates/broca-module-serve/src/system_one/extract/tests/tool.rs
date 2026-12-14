@@ -33,7 +33,6 @@ fn tools(rig: &Rig) -> Arc<LlmTools> {
         Arc::new(rig.service.fork_for_tools()),
         LlmToolsConfig {
             private_content_providers: vec!["cloudflare-workers-ai".into()],
-            advertise_tags: true,
             ..Default::default()
         },
         Arc::new(NoPrivateContent),
