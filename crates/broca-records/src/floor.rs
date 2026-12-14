@@ -85,6 +85,10 @@ pub const STOPPED_STEP_USAGE_FEATURE: &str = "record-fields/v9";
 /// resume the run with the same stored message order.
 pub const CHAT_ARRIVAL_ORDER_FEATURE: &str = "record-fields/v10";
 
+/// A run lowered its context window on an account move. A reader that drops the
+/// refrozen window can prepare requests that no longer fit the account's window.
+pub const ROUTED_CONTEXT_WINDOW_FEATURE: &str = "record-fields/v11";
+
 /// Every feature name this build knows, which `ck-broca --known-features` prints for release
 /// placement to check against the floor.
 pub const KNOWN_FEATURES: &[&str] = &[
@@ -98,6 +102,7 @@ pub const KNOWN_FEATURES: &[&str] = &[
     PERSISTENT_REASONING_FEATURE,
     STOPPED_STEP_USAGE_FEATURE,
     CHAT_ARRIVAL_ORDER_FEATURE,
+    ROUTED_CONTEXT_WINDOW_FEATURE,
     SESSION_STORAGE_FEATURE,
     TOOL_ROUTES_FEATURE,
 ];

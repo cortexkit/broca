@@ -286,6 +286,9 @@ pub(super) fn frozen_admission(
         admission.renderer_version = decode::<u32>(Some(refrozen["renderer_version"].clone()))?
             .unwrap_or(admission.renderer_version);
     }
+    if let Some(window) = run.refrozen_context_limit() {
+        admission.context_limit = Some(window);
+    }
     if let Some(selection) = &run.refrozen_auth {
         admission.auth_selection = decode(Some(selection.clone()))?;
     }

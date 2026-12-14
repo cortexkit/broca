@@ -68,6 +68,7 @@ pub fn admission<P: Provider>(
         // `run` decides it from the input and the session, by the shared rule.
         global_system: Arc::default(),
         context_limit: control.admitted_context_limit,
+        routed_limits: control.routed_limits,
         compaction_plan_version: control.new_log_compaction_plan_version,
         // A new run takes it from its plan.
         render_tags: false,

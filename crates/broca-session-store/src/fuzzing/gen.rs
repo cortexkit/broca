@@ -1076,6 +1076,7 @@ mod records {
         ts_ms,
         renderer_version,
         render_config,
+        context_limit,
     });
     crate::fuzzing::gen::fields!(AuthRefrozen {
         run_id,

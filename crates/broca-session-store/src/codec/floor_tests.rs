@@ -9,8 +9,8 @@ use broca_records::floor::{
     CHAT_ARRIVAL_ORDER_FEATURE as V10, KNOWN_FEATURES, PERSISTENT_REASONING_FEATURE as V8,
     RECORD_FIELDS_FEATURE_V1 as V1, RECORD_FIELDS_FEATURE_V2 as V2, RECORD_FIELDS_FEATURE_V3 as V3,
     RECORD_FIELDS_FEATURE_V4 as V4, RECORD_FIELDS_FEATURE_V5 as V5, RECORD_FIELDS_FEATURE_V6 as V6,
-    RECORD_FIELDS_FEATURE_V7 as V7, STOPPED_STEP_USAGE_FEATURE as V9, TOOL_ROUTES_FEATURE,
-    WRITTEN_RECORD_FIELDS_FEATURES,
+    RECORD_FIELDS_FEATURE_V7 as V7, ROUTED_CONTEXT_WINDOW_FEATURE as V11,
+    STOPPED_STEP_USAGE_FEATURE as V9, TOOL_ROUTES_FEATURE, WRITTEN_RECORD_FIELDS_FEATURES,
 };
 use std::any::TypeId;
 use std::collections::BTreeSet;
@@ -60,6 +60,7 @@ const MESSAGES: &[MessageCoverage] = &[
     ]),
     message::<record::ToolIntent>(&[(15, "wake_at_ms", V8)]),
     message::<record::Pause>(&[(6, "spend_limit", V6)]),
+    message::<record::ConfigRefrozen>(&[(5, "context_limit", V11)]),
     message::<record::View>(&[
         (4, "built_through", V1),
         (5, "new_signed", V1),
@@ -259,6 +260,48 @@ fn chat_arrival_order_floor_is_not_raised_on_open() {
     assert_eq!(V10, "record-fields/v10");
     check_floor(V10);
     assert!(!WRITTEN_RECORD_FIELDS_FEATURES.contains(&V10));
+}
+
+#[test]
+fn routed_context_window_floor_is_not_raised_on_open() {
+    assert_eq!(V11, "record-fields/v11");
+    check_floor(V11);
+    assert!(!WRITTEN_RECORD_FIELDS_FEATURES.contains(&V11));
+}
+
+#[test]
+fn a_refrozen_context_window_round_trips_as_must_understand() {
+    crate::message! {
+        @fixture
+        #[derive(Debug)]
+        struct PreviousRefreeze {
+            1 req run_id: String,
+            2 opt ts_ms: u64,
+            3 req renderer_version: u32,
+            4 req render_config: serde_json::Value,
+        }
+    }
+    let unchanged = Record::ConfigRefrozen(record::ConfigRefrozen {
+        run_id: "run".into(),
+        ts_ms: None,
+        renderer_version: 1,
+        render_config: serde_json::json!({"max_output_tokens": 9_000}),
+        context_limit: None,
+    });
+    let old = PreviousRefreeze::decode(&unchanged.encode_body()).unwrap();
+    assert_eq!(old.render_config["max_output_tokens"], 9_000);
+
+    let Record::ConfigRefrozen(mut lowered) = unchanged else {
+        unreachable!()
+    };
+    lowered.context_limit = Some(120_000);
+    let expected = Record::ConfigRefrozen(lowered);
+    let body = expected.encode_body();
+    assert_eq!(Record::decode(98, &body).unwrap(), expected);
+    assert_eq!(
+        PreviousRefreeze::decode(&body).unwrap_err().kind,
+        super::DecodeErrorKind::MustUnderstand { field: 5 }
+    );
 }
 
 #[test]

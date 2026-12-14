@@ -1493,6 +1493,34 @@ fn compaction_v2_bounded_projection_keeps_native_ordinals_and_marker_number_base
 }
 
 #[tokio::test]
+async fn changed_routed_limits_send_a_new_setup_but_equal_limits_do_not() {
+    let plane = RecordingPlane::default();
+    plane.answers.lock().unwrap().extend([
+        json!({"answer":"ready"}),
+        json!({"answer":"ready"}),
+        json!({"answer":"ready"}),
+    ]);
+    let runtime = runtime::Runtime::default();
+    let mut request = setup();
+    assert!(runtime.ensure_setup(&plane, &request).await);
+    for (window, reserve) in [
+        (request.context_window, request.output_reserve),
+        (24_000, request.output_reserve),
+        (24_000, 3_000),
+    ] {
+        request.context_window = window;
+        request.output_reserve = reserve;
+        runtime.require_routed_limits(window, reserve).await;
+        assert!(runtime.ensure_setup(&plane, &request).await);
+    }
+    let calls = plane.calls.lock().unwrap();
+    assert_eq!(calls.len(), 3, "unchanged limits need no second setup");
+    assert_eq!(calls[1].1["context_window"], 24_000);
+    assert_eq!(calls[2].1["context_window"], 24_000);
+    assert_eq!(calls[2].1["output_reserve"], 3_000);
+}
+
+#[tokio::test]
 async fn compaction_v2_failed_setup_retries_on_next_send_without_an_applied_view() {
     let plane = RecordingPlane::default();
     plane

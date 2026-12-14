@@ -379,7 +379,8 @@ pub(crate) fn renders_frozen_output_cap(frozen: &FrozenRenderConfig) -> bool {
         || tier_renders_frozen_output_cap(frozen)
 }
 
-pub(super) fn antigravity_max_output_tokens(wire_model_id: &str) -> Option<u32> {
+/// A backend tier's hard output cap, independent of the catalog model's limit.
+pub fn antigravity_max_output_tokens(wire_model_id: &str) -> Option<u32> {
     match wire_model_id {
         "gemini-3.5-flash-low"
         | "gemini-3.5-flash-extra-low"

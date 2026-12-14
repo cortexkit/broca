@@ -1125,7 +1125,13 @@ pub fn frozen(admission: &Admission) -> v2::host::Frozen<'_> {
             .then_some(admission.global_system.as_slice()),
         auth_selection: admission.auth_selection.as_ref(),
         context_limit: admission.context_limit,
-        max_output_tokens: admission.generation.max_output_tokens,
+        // The generation field still names the caller's input for repeated-send checks.
+        // Leaving it out here makes Setup use the effective cap frozen in the renderer.
+        max_output_tokens: if admission.routed_limits {
+            None
+        } else {
+            admission.generation.max_output_tokens
+        },
     }
 }
 
@@ -1364,6 +1370,12 @@ pub(crate) async fn prepare<W: Writer, P: broca_core::provider::Provider, T>(
             Ok(conditions) => conditions,
             Err(message) => return Ok(Send::Unavailable(message)),
         };
+    if admission.routed_limits {
+        ctx.session
+            .runtime
+            .require_routed_limits(conditions.context_window, conditions.output_reserve)
+            .await;
+    }
     if media_step.fallback {
         conditions.rules.media = media::fallback_limits(&admission.render_config);
     }

@@ -272,6 +272,7 @@ async fn ask_routing(live: &LiveLoopExecutor, req: &broca_core::RunRequest) {
         renderer_version: config.renderer_version,
         render_config: &config.frozen_render_config,
         run_config: &config,
+        routed_limits: false,
         reask: false,
         head_turn: false,
     };

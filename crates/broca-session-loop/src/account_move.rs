@@ -71,6 +71,8 @@ pub struct Wall<'a> {
     /// [`crate::run::run_config_of_run`]): what the executor admits the new account's provider
     /// from.
     pub run_config: &'a broca_records::record::RunConfig,
+    /// Runs admitted without resolved limits keep their historical limits on a move.
+    pub routed_limits: bool,
     /// The run is a head's turn (see `Admission::head_turn`).
     pub head_turn: bool,
     /// Set when routing is asked a second time at this wall because the account it offered
@@ -138,6 +140,10 @@ pub trait AccountContinue<P>: Send + Sync {
     /// The move to `selection` is durable and the run sends on it from now on. Called once per
     /// move, after the records and before any request on the new account.
     fn adopted(&self, selection: &broca_records::record::AuthSelection);
+    /// The executor re-admitted a paused run onto a different account and lowered its cap.
+    fn lowered_output_on_resume(&self) -> bool {
+        false
+    }
     /// Whether this credential re-check may ask again for an already parked sign-in pause.
     fn recheck_sign_in(&self) -> bool {
         true
@@ -333,6 +339,7 @@ pub(crate) async fn prepare_quota<W: Writer, P, T>(
         renderer_version: admission.renderer_version,
         render_config: &admission.render_config,
         run_config: &run_config,
+        routed_limits: admission.routed_limits,
         head_turn: admission.head_turn,
         reask: false,
     };
@@ -439,6 +446,7 @@ pub(crate) async fn signed_out<W: Writer, P: broca_core::Provider, T>(
                 renderer_version: admission.renderer_version,
                 render_config: &admission.render_config,
                 run_config: &run_config,
+                routed_limits: admission.routed_limits,
                 head_turn: admission.head_turn,
                 reask: false,
             },
@@ -493,6 +501,7 @@ pub(crate) async fn record_move<W: Writer, P, T>(
             ts_ms,
             renderer_version: *renderer_version,
             render_config: render_config.clone(),
+            context_limit: None,
         }));
     }
     records.push(Record::AuthRefrozen(AuthRefrozen {
@@ -751,6 +760,7 @@ mod tests {
             ts_ms: None,
             renderer_version: 1,
             render_config: json!({}),
+            context_limit: None,
         })
     }
 

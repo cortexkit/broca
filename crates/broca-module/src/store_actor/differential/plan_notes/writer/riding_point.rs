@@ -543,6 +543,7 @@ async fn a_refrozen_hour_cache_is_still_live_six_minutes_after_its_send() {
             ts_ms: None,
             renderer_version: frozen.renderer_version,
             render_config: serde_json::to_value(frozen).unwrap(),
+            context_limit: None,
         })
     };
     log.insert(attempt_at, refreeze(CacheTtl::OneHour));

@@ -718,6 +718,13 @@ impl std::fmt::Display for RenderConfigUnjoinable {
 }
 
 impl RunStart {
+    /// Account admission supplied limits; the renderer cap is also the compaction reserve.
+    pub fn has_routed_limits(&self) -> bool {
+        self.run_choices
+            .as_ref()
+            .is_some_and(|choices| choices["config"]["routed_limits"] == true)
+    }
+
     /// Once the session declares this capability, later starts carry it forward.
     pub fn declares_mid_run_apply(&self) -> bool {
         self.run_choices
@@ -2101,6 +2108,10 @@ message! {
         3 req renderer_version: u32,
         /// Owned by the provider layer, as the run start's render config is.
         4 req render_config: serde_json::Value,
+        /// A lower context window accepted on an account move. Absent when the window stays.
+        /// A reader that missed it could send requests larger than the account's window.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        5 opt [must] context_limit: u64,
     }
 }
 

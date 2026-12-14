@@ -97,6 +97,8 @@ pub struct RunControl {
     /// catalog. A fresh run freezes it onto `RunConfig.context_limit`; a resume ignores this
     /// and keeps the value already frozen in the log. `None` means neither source had one.
     pub admitted_context_limit: Option<u64>,
+    /// Whether account admission resolved limits for this run.
+    pub routed_limits: bool,
     /// The catalog provider whose rows admission borrowed for a model whose provider the
     /// catalog doesn't carry (`RunConfig::served_provider`). A fresh run freezes it; a resume
     /// keeps the value already frozen.
@@ -214,6 +216,7 @@ impl Default for RunControl {
             pause_for_auth_at_start: None,
             auth_selection: None,
             admitted_context_limit: None,
+            routed_limits: false,
             served_provider: None,
             tools_were_omitted: false,
             send_disabled_tools: false,

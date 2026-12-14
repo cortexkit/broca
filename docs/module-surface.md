@@ -1110,11 +1110,17 @@ absence is recorded; resume never re-applies current catalog facts. A joining se
 temperature is normalized using the run's frozen model and current catalog facts only to check
 compatibility with that recorded setting; no rendered setting changes. If the model row is
 unavailable, the join compares temperatures literally. An omitted temperature still inherits
-the run's setting without re-normalizing it. Broca bounds a requested output cap by the model's
-catalog maximum when known. When omitted, broca uses the catalog output maximum (up to 131,072)
+the run's setting without re-normalizing it. For a routed admission, Broca freezes each token
+limit routing resolves. A caller's `context_limit` or `generation.max_output_tokens` can lower
+the corresponding limit, not raise it. The compaction provider (for example Magic Context)
+reserves the effective output cap, not the caller's pre-clamp value. Without a routed window,
+Broca uses the caller's `context_limit` when supplied and the catalog window otherwise. Without a
+routed output cap, Broca bounds an explicit cap by the model's catalog maximum when known.
+When omitted, Broca uses the catalog output maximum (up to 131,072)
 if it is positive and below any known context window. Otherwise it defaults to 32,000, reduced
 to fit below any known positive context window. Antigravity tiers also bound the cap by the
-tier ceiling. ChatGPT instead defaults to 32,000, still bounded by the model's output maximum.
+tier ceiling even on routed runs. Without a routed output cap, ChatGPT instead defaults to 32,000,
+still bounded by the model's output maximum.
 The ChatGPT backend counts reasoning toward `max_output_tokens` (measured 26 Nov and 3 Dec 2026).
 OpenAI routes refuse caps below 16; broca does not raise them. Older runs replay the original
 renderer behavior, including ChatGPT runs frozen before the renderer sent the cap.

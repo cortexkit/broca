@@ -41,6 +41,7 @@ mod gated {
     fn resolve(
         variant: Option<&str>,
         restored: Option<&FrozenRenderConfig>,
+        admitted_output_cap: Option<u32>,
     ) -> Result<FrozenRenderConfig, ResolutionError> {
         let options = ResolveOptions {
             auth_method: Some(AuthMethod::Antigravity),
@@ -55,6 +56,7 @@ mod gated {
             claude_code_persona: Default::default(),
             base_url: None,
             max_output_tokens: None,
+            admitted_output_cap,
             variant: None,
             service_tier: None,
             thinking_cross_model: None,
@@ -108,25 +110,51 @@ mod gated {
     #[test]
     fn a_resume_keeps_the_frozen_tier_after_the_alias_row_is_withdrawn() {
         install(true);
-        let admitted = resolve(Some("high"), None).expect("variant admitted with a catalog row");
+        let admitted =
+            resolve(Some("high"), None, None).expect("variant admitted with a catalog row");
         assert_eq!(admitted.wire_model_id, "gemini-3.8-flash-high");
         assert!(admitted.variant.is_some(), "the variant is frozen");
 
+        let routed = resolve(Some("high"), None, Some(160_000)).unwrap();
+        assert_eq!(
+            routed.max_output_tokens, 65_536,
+            "freeze the tier's ceiling, not the routed input"
+        );
+        let routed_body = body(&routed);
+        assert_eq!(
+            routed_body["request"]["generationConfig"]["maxOutputTokens"],
+            65_536
+        );
+        if let Some(path) = std::env::var_os("BROCA_TEST_CODE_ASSIST_FROZEN_BUNDLE") {
+            std::fs::write(
+                path,
+                serde_json::to_vec(&(routed.clone(), serde_json::to_vec(&routed_body).unwrap()))
+                    .unwrap(),
+            )
+            .unwrap();
+        }
+
         install(false);
         // Fresh variants require a catalog row, but resume uses the variant frozen at admission.
-        let error = resolve(Some("high"), None).unwrap_err();
+        let error = resolve(Some("high"), None, None).unwrap_err();
         let ResolutionError::VariantUnsupported(refusal) = error else {
             panic!("missing catalog row must refuse the fresh variant");
         };
         assert!(refusal.reason.contains("the catalog has no row"));
         assert!(refusal.defined.is_empty());
 
-        let resumed = resolve(None, Some(&admitted)).expect("frozen variant resumes");
+        let resumed = resolve(None, Some(&admitted), None).expect("frozen variant resumes");
         assert_eq!(resumed.wire_model_id, "gemini-3.8-flash-high");
         assert_eq!(resumed.variant, admitted.variant);
         assert_eq!(
             serde_json::to_vec(&body(&resumed)).unwrap(),
             serde_json::to_vec(&body(&admitted)).unwrap()
+        );
+        let resumed_routed = resolve(None, Some(&routed), None).unwrap();
+        assert_eq!(resumed_routed.max_output_tokens, 65_536);
+        assert_eq!(
+            serde_json::to_vec(&body(&resumed_routed)).unwrap(),
+            serde_json::to_vec(&routed_body).unwrap()
         );
     }
 }

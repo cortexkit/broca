@@ -22,9 +22,12 @@ use broca_catalog::live::WireFamilyId;
 use broca_module_serve::account_routing::{AccountChoice, RoutingClient, SPEND_LIMIT_REACHED};
 use broca_module_serve::{AuthMethod, CacheTtlTable};
 
+mod account_persona;
+use account_persona::{persona_for_resumed_account, refreeze_persona};
 mod move_setup;
 mod persistent_admission;
 mod plan_selection;
+mod routed_limits;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EpisodeAuthContext {
@@ -925,6 +928,7 @@ struct PriorRunView {
     /// sign-in or for a restart. Its resume writes the account and the config that names it
     /// before it calls the provider. Any other resume continues on the account it recorded.
     records_account_change: bool,
+    routed_limits: bool,
 }
 
 /// What a run's admission takes from its job.
@@ -991,6 +995,9 @@ struct EpisodeAdmission {
     routing_decision_error: Option<ProviderError>,
     spend_at_admission: Option<Box<broca_session_store::record::SpendLimitPause>>,
     resolved: broca_catalog::live::ProviderResolution,
+    context_limit: Option<u64>,
+    routed_limits: bool,
+    lowered_output_on_resume: bool,
     /// The catalog provider whose rows the run borrowed, when its model's provider is one
     /// the catalog doesn't carry (`RunConfig::served_provider`).
     served_provider: Option<String>,
@@ -1232,6 +1239,7 @@ async fn store_history(
                 moved,
                 records_account_change:
                     broca_session_loop::account_move::resume_can_record_account_change(run),
+                routed_limits: start.has_routed_limits(),
             })
         }
         None => None,
@@ -1411,6 +1419,7 @@ struct AccountMoves<'a> {
     spend_budget: Option<&'a broca_session_loop::spend_limit::RunBudget>,
     spend_at_admission: Option<Box<broca_session_store::record::SpendLimitPause>>,
     recheck_spend_limit: bool,
+    lowered_output_on_resume: bool,
     sent: Option<Arc<std::sync::Mutex<SentCredentials>>>,
 }
 
@@ -1434,6 +1443,7 @@ impl<'a> AccountMoves<'a> {
             spend_budget: None,
             spend_at_admission: None,
             recheck_spend_limit: false,
+            lowered_output_on_resume: false,
             sent: None,
         }
     }
@@ -1588,6 +1598,9 @@ impl<'a> AccountMoves<'a> {
         decision: &broca_core::AccountDecision,
     ) -> Result<broca_records::record::RunConfig, String> {
         let mut config = wall.run_config.clone();
+        if wall.routed_limits {
+            routed_limits::bound_moved_output(&mut config, offer.limits.as_deref())?;
+        }
         config.auth_selection = Some(broca_core::AuthSelection {
             credential_id: offer.credential_id.clone(),
             account_ref: Some(offer.account.clone()),
@@ -1732,6 +1745,7 @@ impl broca_session_loop::account_move::AccountContinue<Box<dyn broca_core::provi
             view_digest: String::new(),
             service_tier_chosen: None,
             budget_hold: None,
+            limits: None,
         };
         let history = EpisodeHistory {
             prior_folded_run: None,
@@ -1741,6 +1755,7 @@ impl broca_session_loop::account_move::AccountContinue<Box<dyn broca_core::provi
                 idle: false,
                 moved: true,
                 records_account_change: false,
+                routed_limits: wall.routed_limits,
             }),
             last_config: Some(&config),
             head_seq: 0,
@@ -1855,6 +1870,10 @@ impl broca_session_loop::account_move::AccountContinue<Box<dyn broca_core::provi
     fn recheck_sign_in(&self) -> bool {
         self.recheck_sign_in
     }
+
+    fn lowered_output_on_resume(&self) -> bool {
+        self.lowered_output_on_resume
+    }
     fn probe_only(&self) -> bool {
         self.probe_only
     }
@@ -1914,70 +1933,6 @@ fn inherited_cache(
 }
 
 /// Decode the whole admission bundle so upstream routing changes cannot move a resumed run.
-/// Refreezes `frozen`'s Claude Code persona for the account `selection` names, when that
-/// differs from `previous_account`, the account the run last ran on (see
-/// `claude_code_identity::moved_persona`). A config without a persona, or a selection on the
-/// same account, is left as it is.
-fn persona_for_resumed_account(
-    frozen: &mut broca_provider::wire::FrozenRenderConfig,
-    install_id: Option<&str>,
-    previous_account: Option<&str>,
-    selection: Option<&broca_core::AuthSelection>,
-    session: &broca_protocol::BindIdentity,
-) -> Result<(), String> {
-    let (Some(persona), Some(selection)) = (frozen.claude_code_persona.as_ref(), selection) else {
-        return Ok(());
-    };
-    let Some(account) = selection.account_ref.as_deref() else {
-        return Ok(());
-    };
-    if previous_account
-        .is_some_and(|previous| broca_records::account_identity::same_account(previous, account))
-    {
-        return Ok(());
-    }
-    let install_id =
-        install_id.ok_or("no installation id to derive the new account's persona from")?;
-    let moved = broca_module_serve::claude_code_identity::moved_persona(
-        persona,
-        install_id,
-        Some(account),
-        &selection.credential_id,
-        session,
-    )
-    .map_err(|error| format!("the resumed account's persona: {error}"))?;
-    // The refusal-fallback model's config carries the same persona as the source, so a step
-    // re-sent there after the change names the new account too.
-    if let Some(fallback) = frozen.refusal_fallback.as_mut() {
-        if fallback.frozen.claude_code_persona.is_some() {
-            fallback.frozen.claude_code_persona = Some(moved.clone());
-        }
-    }
-    frozen.claude_code_persona = Some(moved);
-    Ok(())
-}
-
-/// Puts `persona`, refrozen for another account, in a recorded render config: the config's
-/// own `claude_code_persona`, and its refusal-fallback model's
-/// (`refusal_fallback.frozen.claude_code_persona`) when that carries one, since the fallback
-/// renders with the same persona as the source. Every other byte of the config is kept.
-fn refreeze_persona(render_config: &mut serde_json::Value, persona: serde_json::Value) {
-    const PERSONA: &str = "claude_code_persona";
-    if let Some(fallback) = render_config
-        .get_mut("refusal_fallback")
-        .and_then(|fallback| fallback.get_mut("frozen"))
-        .and_then(serde_json::Value::as_object_mut)
-        .filter(|fallback| {
-            fallback
-                .get(PERSONA)
-                .is_some_and(|persona| !persona.is_null())
-        })
-    {
-        fallback.insert(PERSONA.into(), persona.clone());
-    }
-    render_config[PERSONA] = persona;
-}
-
 fn decode_recorded_render_config(
     config: &broca_records::record::RunConfig,
 ) -> Result<broca_provider::wire::FrozenRenderConfig, String> {
@@ -2842,6 +2797,13 @@ impl LiveLoopExecutor {
         let recorded_selection = prior_run
             .as_ref()
             .and_then(|prior| prior.config.auth_selection.as_ref());
+        let switched_limits = routed_limits::switched_limits(
+            &account_choice,
+            prior_run.as_ref(),
+            &resolution,
+            recorded_selection,
+            resume_asks && records_account_change,
+        );
         let resumed_on_another_credential = resume_asks
             && resolution
                 .selection
@@ -3109,7 +3071,7 @@ impl LiveLoopExecutor {
         // the one it ran on. The recorded Claude Code persona names that account in the
         // request body, so it is refrozen for the account routing gave, as a move inside the
         // run refreezes it; the loop records the config with the account.
-        let recorded_render_config = match recorded_render_config {
+        let mut recorded_render_config = match recorded_render_config {
             Some(Ok(mut frozen)) if resume_asks => match persona_for_resumed_account(
                 &mut frozen,
                 self.claude_code_install_id.as_deref(),
@@ -3125,10 +3087,22 @@ impl LiveLoopExecutor {
             },
             other => other,
         };
+        let lowered_output_on_resume = match (
+            &mut recorded_render_config,
+            switched_limits.and_then(|limits| limits.output_tokens),
+        ) {
+            (Some(Ok(frozen)), Some(output)) => routed_limits::lower_output(frozen, output),
+            _ => false,
+        };
         if let Some(Ok(recorded)) = &recorded_render_config {
             persistent_admission::check_resumed(job.req, fresh_episode, Some(recorded))
                 .map_err(RunError::ReasoningModeRefused)?;
         }
+        let limits = if fresh_episode {
+            routed_limits::AdmissionLimits::fresh(job.req, &account_choice, history)
+        } else {
+            Default::default()
+        };
         // A refused resume keeps its frozen config and cannot build an authenticated provider.
         let inert =
             || unverifiable_recorded_resolution(&model_id, resolution.method, family_override);
@@ -3151,6 +3125,8 @@ impl LiveLoopExecutor {
                 opencode_go_session_id: opencode_go_session_id.as_deref(),
                 codeassist_identity: codeassist_identity.as_ref(),
                 chatgpt_wire: chatgpt_wire.as_ref(),
+                admitted_output_cap: limits.output,
+                admitted_context_limit: limits.context.flatten(),
                 // A gateway key goes to its gateway's own address, which the run freezes so a
                 // resume keeps it.
                 base_url: if fresh_episode {
@@ -3230,6 +3206,20 @@ impl LiveLoopExecutor {
             )));
         }
 
+        let context_limit = limits.context.unwrap_or_else(|| {
+            context_limit_for_episode(
+                fresh_episode,
+                job.req.context_limit,
+                resolved.context_limit,
+                prior_run
+                    .as_ref()
+                    .and_then(|prior| prior.config.context_limit),
+            )
+        });
+        if fresh_episode {
+            limits.log(job.req, context_limit, &resolved);
+        }
+        let routed_limits = limits.output.is_some() || limits.context.flatten().is_some();
         Ok(EpisodeAdmission {
             spend_at_admission,
             fresh_episode,
@@ -3238,6 +3228,9 @@ impl LiveLoopExecutor {
             account_choice,
             routing_decision_error,
             resolved,
+            context_limit,
+            routed_limits,
+            lowered_output_on_resume,
             served_provider,
         })
     }
@@ -3620,6 +3613,9 @@ impl LiveLoopExecutor {
             routing_decision_error,
             spend_at_admission,
             resolved,
+            context_limit,
+            routed_limits,
+            lowered_output_on_resume,
             served_provider,
         } = admitted;
         if fresh_episode != (mode == StoreRunMode::Fresh) {
@@ -3689,28 +3685,20 @@ impl LiveLoopExecutor {
             )
             .map_err(StoreRunError::Admission)?;
         }
-        let frozen_context_limit = context_limit_for_episode(
-            fresh_episode,
-            req.context_limit,
-            resolved.context_limit,
-            history
-                .prior_run
-                .as_ref()
-                .and_then(|prior| prior.config.context_limit),
-        );
         let report_selection = resolution.selection.clone();
         let durable_head = writer.durable_head();
-        let (control, account_reporter) = self.episode_control(
+        let (mut control, account_reporter) = self.episode_control(
             control,
             &req.run_id,
             Arc::clone(&durable_head),
             routing_decision_error,
             &resolution,
             &account_choice,
-            frozen_context_limit,
+            context_limit,
             served_provider,
             Some(writer.session_id()),
         );
+        control.routed_limits = routed_limits;
         req.context_management = Some(episode_context_management);
         let sent = Arc::new(std::sync::Mutex::new(SentCredentials::default()));
         sent.lock()
@@ -3744,6 +3732,7 @@ impl LiveLoopExecutor {
         );
         moves.probe_only = mode == StoreRunMode::ProbeSignIn;
         moves.recheck_spend_limit = mode == StoreRunMode::RecheckSpendLimit;
+        moves.lowered_output_on_resume = lowered_output_on_resume;
         moves.spend_budget = spend_budget.as_deref();
         moves.spend_at_admission = spend_at_admission;
         moves.sent = Some(sent.clone());

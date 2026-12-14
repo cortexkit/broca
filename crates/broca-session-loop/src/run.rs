@@ -175,6 +175,8 @@ pub struct Admission {
     /// The window the run's model may use, in tokens; compaction states its conditions from it,
     /// and a run on a plan with a compaction provider needs one.
     pub context_limit: Option<u64>,
+    /// Compaction reserves the effective renderer cap when account admission resolved limits.
+    pub routed_limits: bool,
     /// For a session's first run, this is the compaction plan version to start under, so it
     /// records and renders under the current compaction contract. `None` keeps the established
     /// layout. A later run keeps its session's layout regardless of this value.
@@ -830,11 +832,29 @@ where
         ) && seams.provider.renderer_version()
             == admission.renderer_version
             && differs_only_in_persona(&seams.provider.render_config_blob(), &provider_config);
+        let limits_follow_account = admission.routed_limits
+            && seams.provider.renderer_version() == admission.renderer_version
+            && (seams
+                .account_continue
+                .is_some_and(|routing| routing.lowered_output_on_resume())
+                || moved
+                    .as_ref()
+                    .and_then(|moved| moved.render.as_ref())
+                    .is_some_and(|(version, config)| {
+                        *version == admission.renderer_version
+                            && *config == seams.provider.render_config_blob()
+                    }))
+            && seams.provider.render_config_blob()["max_output_tokens"]
+                .as_u64()
+                .zip(provider_config["max_output_tokens"].as_u64())
+                .is_some_and(|(new, old)| new < old);
         if let Some(error) = &drift {
             // Before any provider call no request depends on the old config, so the run takes
             // the provider's current one; after a call, or when either config can't be read, the
             // run can't go on.
-            if (run_state(writer).provider_call_started && !persona_follows_account)
+            if (run_state(writer).provider_call_started
+                && !persona_follows_account
+                && !limits_follow_account)
                 || error.provider_code.as_deref() == Some("frozen_render_config_unverifiable")
             {
                 return end_with_error(
@@ -852,6 +872,7 @@ where
                     ts_ms: Some((seams.now_ms)()),
                     renderer_version: seams.provider.renderer_version(),
                     render_config: seams.provider.render_config_blob(),
+                    context_limit: None,
                 },
             ));
         }
@@ -1382,6 +1403,7 @@ pub fn admission_of_start(
         },
         compaction_plan_version: start.compaction_plan_version,
         context_limit: start.context_limit,
+        routed_limits: start.has_routed_limits(),
         manifest,
         transport: decode(
             start
@@ -3483,6 +3505,9 @@ async fn admit<W: Writer>(
     }
     config.insert("tool_choice".into(), json!(admission.tool_choice));
     config.insert("generation".into(), json!(admission.generation));
+    if admission.routed_limits {
+        config.insert("routed_limits".into(), json!(true));
+    }
     if !admission.provider_options.is_null() {
         config.insert(
             "provider_options".into(),

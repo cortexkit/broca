@@ -302,6 +302,7 @@ fn assert_resume_replays_the_admitted_cache_policy(
             idle: false,
             moved: false,
             records_account_change: false,
+            routed_limits: false,
         }
     };
 

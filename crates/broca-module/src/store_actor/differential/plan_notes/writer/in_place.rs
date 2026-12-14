@@ -505,6 +505,7 @@ async fn plan_after_last_send(case: LastSend) -> bool {
                     ts_ms: None,
                     renderer_version: frozen.renderer_version,
                     render_config,
+                    context_limit: None,
                 }),
                 Record::StructuredDowngraded(StructuredDowngraded {
                     run_id: "r1".into(),
@@ -519,6 +520,7 @@ async fn plan_after_last_send(case: LastSend) -> bool {
                 ts_ms: None,
                 renderer_version: frozen.renderer_version,
                 render_config: serde_json::to_value(&frozen).unwrap(),
+                context_limit: None,
             }),
         );
     }

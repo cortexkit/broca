@@ -420,6 +420,7 @@ pub(crate) fn refrozen(run: &str, render_config: serde_json::Value) -> Record {
         ts_ms: None,
         renderer_version: 1,
         render_config,
+        context_limit: None,
     })
 }
 

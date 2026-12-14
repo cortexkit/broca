@@ -515,6 +515,27 @@ pub struct RefusalFallbackConfig {
 }
 
 impl FrozenRenderConfig {
+    /// A refusal fallback can have tighter limits than the run but never looser ones.
+    pub fn bound_fallback_limits(&mut self, cap: Option<u32>, window: Option<u64>) {
+        let bound = |target: &mut RefusalFallbackConfig| {
+            if let Some(cap) = cap {
+                target.frozen.max_output_tokens = target.frozen.max_output_tokens.min(cap);
+            }
+            if let Some(window) = window {
+                target.context_limit = Some(
+                    target
+                        .context_limit
+                        .map_or(window, |limit| limit.min(window)),
+                );
+            }
+        };
+        if let Some(fallback) = &mut self.refusal_fallback {
+            bound(fallback);
+        }
+        if let Some(plan) = &mut self.refusal_fallback_plan {
+            plan.targets.iter_mut().for_each(bound);
+        }
+    }
     /// The render config a request this episode routed to `model` was rendered with: the
     /// `client`-mode plan's target of that model, or else the single fallback the episode froze.
     pub fn routed(&self, model: &broca_protocol::request::ModelHandle) -> Option<&Self> {

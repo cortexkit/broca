@@ -159,6 +159,9 @@ pub fn run_config_of_run(
             config.renderer_version = version;
         }
     }
+    if let Some(window) = run.refrozen_context_limit() {
+        config.context_limit = Some(window);
+    }
     if let Some(selection) = &run.refrozen_auth {
         config.auth_selection = decode(Some(selection.clone()))?;
     }

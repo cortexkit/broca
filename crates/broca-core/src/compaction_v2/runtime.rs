@@ -264,6 +264,7 @@ struct Lane {
     seq: u64,
     ready: bool,
     setup_due: bool,
+    setup_limits: Option<(u64, u64)>,
     /// Whether the Setup the provider accepted listed `cache_expired` in its `detects`. A ride
     /// claims the cause only then, so the provider never hears a cause it was told broca can't
     /// detect.
@@ -294,6 +295,7 @@ impl Default for Lane {
             ready: false,
             setup_unanswered: false,
             setup_due: true,
+            setup_limits: None,
             detects_cache_expired: false,
             signed_floor_declared: false,
             notes_tokens_declared: false,
@@ -464,6 +466,7 @@ impl Runtime {
     async fn setup_on(&self, lane: &mut Lane, plane: &dyn Plane, request: &SetupRequest) -> bool {
         let ready = setup(lane, plane, request, &self.entry_speaks_for).await;
         if ready {
+            lane.setup_limits = Some((request.context_window, request.output_reserve));
             self.pending
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
@@ -502,6 +505,16 @@ impl Runtime {
     pub async fn begin_send(&self, has_applied_view: bool) {
         let mut lane = self.lane.lock().await;
         if !lane.ready && !has_applied_view {
+            lane.setup_due = true;
+        }
+    }
+
+    /// Send Setup again before the next request if its routed limits differ from the last Setup.
+    /// Keep the view and pending entries: the limits change does not replace the transcript.
+    pub async fn require_routed_limits(&self, context_window: u64, output_reserve: u64) {
+        let mut lane = self.lane.lock().await;
+        if lane.ready && lane.setup_limits != Some((context_window, output_reserve)) {
+            lane.ready = false;
             lane.setup_due = true;
         }
     }

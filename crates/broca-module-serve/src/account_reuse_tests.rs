@@ -24,6 +24,7 @@ enum RoutingAnswer {
 struct ReuseRouter {
     answer: Mutex<RoutingAnswer>,
     requests: Mutex<Vec<Value>>,
+    limits: Mutex<Option<Value>>,
 }
 
 impl ReuseRouter {
@@ -43,12 +44,16 @@ impl RoutingTransport for ReuseRouter {
         }
         let answer = *self.answer.lock().unwrap();
         match answer {
-            RoutingAnswer::Choose => Ok(Ok(json!({"result": {
-                "account": {"account_id": PREVIOUS_ACCOUNT, "credential_id": PREVIOUS},
-                "reason": {"decision_id": "chosen-by-routing"}
-            }})
-            .to_string()
-            .into_bytes())),
+            RoutingAnswer::Choose => {
+                let mut reply = json!({"result": {
+                    "account": {"account_id": PREVIOUS_ACCOUNT, "credential_id": PREVIOUS},
+                    "reason": {"decision_id": "chosen-by-routing"}
+                }});
+                if let Some(limits) = self.limits.lock().unwrap().as_ref() {
+                    reply["result"]["limits"] = limits.clone();
+                }
+                Ok(Ok(serde_json::to_vec(&reply).unwrap()))
+            }
             RoutingAnswer::Silent => {
                 // Let the real admission timer expire without wall time. Resume the clock when
                 // the timeout drops this request, before the executor next uses the vault socket.
@@ -101,6 +106,7 @@ impl ReuseRig {
         let router = Arc::new(ReuseRouter {
             answer: Mutex::new(RoutingAnswer::Choose),
             requests: Mutex::new(Vec::new()),
+            limits: Default::default(),
         });
         let routing = Arc::new(RoutingClient::new(router.clone(), Default::default()));
         let executor = executor_with_vault_addressing(
@@ -257,6 +263,36 @@ impl ReuseRig {
 impl Drop for ReuseRig {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+#[tokio::test]
+async fn routing_outage_reuses_the_same_models_frozen_limits() {
+    let mut rig = ReuseRig::new("reuse-frozen-limits", true).await;
+    *rig.router.limits.lock().unwrap() = Some(json!({
+        "context_tokens": 9_000, "output_tokens": 703,
+        "source": {"context_tokens": {"from":"rule"}, "output_tokens": {"from":"rule"}}
+    }));
+    rig.first_run().await;
+    rig.router.answer(RoutingAnswer::Unreachable);
+    rig.reused("reused", false).await;
+    let start = rig
+        .session
+        .operations
+        .run
+        .as_ref()
+        .unwrap()
+        .start
+        .as_ref()
+        .unwrap();
+    let config = broca_session_loop::run::run_config_of_start(start, &rig.parts).unwrap();
+    assert_eq!(config.context_limit, Some(9_000));
+    assert_eq!(config.frozen_render_config["max_output_tokens"], 703);
+    let requests = rig.provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    for request in requests.iter() {
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(body["max_tokens"], 703);
     }
 }
 

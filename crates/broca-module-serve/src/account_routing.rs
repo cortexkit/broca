@@ -810,6 +810,7 @@ pub enum AccountForOutcome {
         decision_id: Option<String>,
         service_tier_chosen: Option<String>,
         budget_hold: Option<BudgetHold>,
+        limits: Option<Box<cortexkit_role_routing::limits::ResolvedLimits>>,
     },
     /// `auth_required`: every remaining candidate needs a fresh login.
     AuthRequired { decision_id: Option<String> },
@@ -922,6 +923,13 @@ fn classify_account_for_reply_at(
                             None
                         }
                     };
+                    let limits = match serde_json::from_value(result["limits"].clone()) {
+                        Ok(limits) => limits,
+                        Err(error) => {
+                            tracing::warn!(target: "accounts", %error, "route.account_for returned invalid resolved limits");
+                            None
+                        }
+                    };
                     AccountForOutcome::Chosen {
                         account_id: account_id.to_string(),
                         credential_id: credential_id.to_string(),
@@ -931,6 +939,7 @@ fn classify_account_for_reply_at(
                             .as_str()
                             .map(str::to_owned),
                         budget_hold,
+                        limits,
                     }
                 }
                 _ => AccountForOutcome::Unreachable(
@@ -2056,6 +2065,7 @@ pub enum AccountChoice {
         service_tier_chosen: Option<String>,
         /// Routing's reservation for the run, not part of the frozen selection or session log.
         budget_hold: Option<BudgetHold>,
+        limits: Option<Box<cortexkit_role_routing::limits::ResolvedLimits>>,
     },
     /// Routing gave no answer; read the previous run's credential, with no routing admission.
     Reused(Box<AuthSelection>, AuthMethod),
@@ -2481,6 +2491,7 @@ where
             decision_id,
             service_tier_chosen,
             budget_hold,
+            limits,
         } => {
             // Every answer must name an offered account/credential pair. Answers for a key
             // (an API key or a gateway key) must also confirm the offered key's method.
@@ -2520,6 +2531,7 @@ where
                 view_digest: candidates.view_digest,
                 service_tier_chosen,
                 budget_hold,
+                limits,
             })
         }
         AccountForOutcome::Unreachable(cause) => {

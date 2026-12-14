@@ -22,6 +22,7 @@ struct SignedOutRouting {
     before_continue: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     continue_gate: std::sync::Mutex<Option<Arc<tokio::sync::Notify>>>,
     replay_b: std::sync::atomic::AtomicBool,
+    admission_limits: std::sync::Mutex<Option<Value>>,
 }
 
 #[async_trait::async_trait]
@@ -68,10 +69,14 @@ impl broca_module_serve::account_routing::RoutingTransport for SignedOutRouting 
                     .expect("one scripted continuation per ask");
             }
             let (account, credential, decision) = if self.replay_b.load(Ordering::SeqCst) { (B, CRED_B, "decision-b") } else { (A, CRED_A, "decision-a") };
-            return Ok(Ok(serde_json::to_vec(&json!({"result": {
+            let mut reply = json!({"result": {
                 "account": {"provider":"openai","method":"chatgpt","account_id":account,"credential_id":credential},
                 "reason": {"decision_id":decision}
-            }})).unwrap()));
+            }});
+            if let Some(limits) = self.admission_limits.lock().unwrap().as_ref() {
+                reply["result"]["limits"] = limits.clone();
+            }
+            return Ok(Ok(serde_json::to_vec(&reply).unwrap()));
         }
         Ok(Ok(br#"{"result":{}}"#.to_vec()))
     }
@@ -110,6 +115,7 @@ fn token(account: &str, expiring: bool) -> Value {
 
 type StoreSession = Session<&'static MemoryBackend>;
 type Commands = mpsc::UnboundedSender<LineageCmd>;
+type RequestCuts = std::sync::Mutex<Option<(&'static MemoryBackend, std::collections::BTreeMap<String, MemoryBackend>)>>;
 
 struct SignedOutRig {
     root: std::path::PathBuf,
@@ -117,6 +123,8 @@ struct SignedOutRig {
     executor: Arc<LiveLoopExecutor>,
     routing: Arc<SignedOutRouting>,
     sent: Arc<std::sync::Mutex<Vec<String>>>,
+    sent_bodies: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    request_cuts: Arc<RequestCuts>,
     server: tokio::task::JoinHandle<()>,
     parts: SharedParts,
     status_a: Arc<std::sync::atomic::AtomicU16>,
@@ -157,6 +165,10 @@ impl SignedOutRig {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
         let captured = sent.clone();
+        let sent_bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured_bodies = sent_bodies.clone();
+        let request_cuts: Arc<RequestCuts> = Arc::default();
+        let captures = request_cuts.clone();
         let status_a = Arc::new(std::sync::atomic::AtomicU16::new(if fetch_failure {
             200
         } else {
@@ -209,6 +221,10 @@ impl SignedOutRig {
                     })
                     .expect("each send names its account");
                 captured.lock().unwrap().push(account.clone());
+                captured_bodies.lock().unwrap().push(bytes[body_start..body_start + body_len].to_vec());
+                if let Some((backend, cuts)) = captures.lock().unwrap().as_mut() {
+                    cuts.entry(account.clone()).or_insert_with(|| backend.power_loss());
+                }
                 let usage_wall = account == A && status.load(Ordering::SeqCst) == 429;
                 let limit_body = json!({"error":{"type":"usage_limit_reached","message":"usage exhausted","resets_in_seconds":reset.load(Ordering::SeqCst)}}).to_string();
                 let scripted = if account == B {
@@ -253,6 +269,7 @@ impl SignedOutRig {
             before_continue: Default::default(),
             continue_gate: Default::default(),
             replay_b: Default::default(),
+            admission_limits: Default::default(),
         });
         let listing = Arc::new(broca_module_serve::account_routing::ListingCache::default());
         let credentials: Vec<_> = [(CRED_A, A), (CRED_B, B)].into_iter().map(|(id, account)| json!({
@@ -290,6 +307,8 @@ impl SignedOutRig {
             executor: Arc::new(executor),
             routing,
             sent,
+            sent_bodies,
+            request_cuts,
             server,
             parts: SharedParts::new(Box::new(MemoryParts::default())),
             status_a,
@@ -522,6 +541,82 @@ async fn signed_out_fresh_401_moves_without_pause() {
 }
 
 #[tokio::test]
+async fn signed_out_continue_refreezes_the_output_only_for_a_marked_run() {
+    for marked in [true, false] {
+        let rig = SignedOutRig::new(
+            "signed-out-routed-limits", false, None,
+            vec![answer(json!({"kind":"offer", "credential_id":CRED_B, "account":B,
+                "decision_id":"decision-b", "valid_until_ms":now_ms() + 60_000,
+                "limits":{"output_tokens":8_000,"source":{"output_tokens":{"from":"catalog"}}}}))],
+        ).await;
+        if marked {
+            *rig.routing.admission_limits.lock().unwrap() = Some(json!({
+                "context_tokens":400_000, "output_tokens":64_000,
+                "source":{"context_tokens":{"from":"catalog"},"output_tokens":{"from":"catalog"}}
+            }));
+        }
+        rig.script_a(vec![token(A, false), versioned_token(A, 2)]);
+        let (backend, session) = rig.session().await;
+        if marked {
+            *rig.request_cuts.lock().unwrap() = Some((backend, Default::default()));
+        }
+        let (commands, task) = rig.actor(session);
+        send_signed_out(&commands).await;
+        actor_idle(&commands).await;
+        drop(commands);
+        let session = task.await.unwrap();
+        assert_eq!(session.operations().run.as_ref().unwrap().finished,
+            Some(broca_protocol::RunFinishReason::Completed));
+        assert_eq!(*rig.sent.lock().unwrap(), [A, A, B]);
+        let caps: Vec<_> = rig.sent_bodies.lock().unwrap().iter().map(|body| {
+            serde_json::from_slice::<Value>(body).unwrap()["max_output_tokens"].as_u64().unwrap()
+        }).collect();
+        let expected = if marked { [64_000, 64_000, 8_000] } else { [32_000; 3] };
+        assert_eq!(caps, expected);
+        let log = records(&session).await;
+        let change = log.iter().position(|(_, record)| matches!(record, Record::ConfigRefrozen(_)));
+        if marked {
+            let next_attempt = log.iter().position(|(_, record)| matches!(record, Record::Attempt(attempt) if attempt.served_account_ref.as_deref() == Some(B))).unwrap();
+            assert!(change.unwrap() < next_attempt);
+        } else {
+            assert!(change.is_none(), "ignoring an offer's limits writes no config refreeze");
+            let bodies = rig.sent_bodies.lock().unwrap();
+            assert_eq!(bodies[0], bodies[2], "without routed limits the move keeps the provider request bytes");
+        }
+        drop(session);
+        let reloaded = rig.reopen(backend).await;
+        let config = broca_session_loop::run::run_config_of_run(reloaded.operations().run.as_ref().unwrap(), &rig.parts).unwrap();
+        assert_eq!(config.frozen_render_config["max_output_tokens"], expected[2]);
+        if marked {
+            let (_, cuts) = rig.request_cuts.lock().unwrap().take().unwrap();
+            rig.status_a.store(200, Ordering::SeqCst);
+            let original = rig.sent_bodies.lock().unwrap().clone();
+            for (account, index) in [(A, 0), (B, 2)] {
+                let path = rig.root.join(format!("rollback-{account}.json"));
+                let image = super::route_limits_rollback::RollbackImage::capture(
+                    &cuts[account], &rig.triple(), &rig.parts, Some(400_000), expected[index],
+                ).await;
+                std::fs::write(&path, serde_json::to_vec(&image).unwrap()).unwrap();
+                let readers = std::iter::once(std::env::current_exe().unwrap()).chain(
+                    std::env::var_os("BROCA_TEST_LIMITS_OLD_READER").map(std::path::PathBuf::from),
+                );
+                for reader in readers {
+                    let before = rig.sent_bodies.lock().unwrap().len();
+                    let result = tokio::process::Command::new(&reader)
+                        .args(["--exact", "executor::tests::route_limits_rollback::resume_saved_limits", "--nocapture"])
+                        .env("BROCA_TEST_RESUME_SAVED_LIMITS", &path)
+                        .output().await.unwrap();
+                    assert!(result.status.success(), "{reader:?} failed to resume {account}: {result:?}");
+                    let requests = rig.sent_bodies.lock().unwrap();
+                    assert_eq!(&requests[before..], &[original[index].clone()], "{reader:?} used different provider request bytes");
+                }
+            }
+        }
+        rig.daemon.assert_healthy();
+    }
+}
+
+#[tokio::test]
 async fn usage_wall_explicit_auth_moves_without_reapplying_admission_hints() {
     let rig = SignedOutRig::new("usage-wall-explicit-auth", false, None, vec![offer()]).await;
     rig.status_a.store(429, Ordering::SeqCst);
@@ -717,6 +812,7 @@ async fn signed_out_actor_open_moves_a_preexisting_pause() {
         before_continue: Default::default(),
         continue_gate: Default::default(),
         replay_b: Default::default(),
+        admission_limits: Default::default(),
     });
     let mut rig = rig;
     Arc::get_mut(&mut rig.executor).unwrap().routing = Some(Arc::new(
@@ -856,6 +952,7 @@ async fn signed_out_actor_open_survives_every_store_write_cut() {
             before_continue: Default::default(),
             continue_gate: Default::default(),
             replay_b: Default::default(),
+            admission_limits: Default::default(),
         });
         Arc::get_mut(&mut rig.executor).unwrap().routing = Some(Arc::new(
             broca_module_serve::account_routing::RoutingClient::new(

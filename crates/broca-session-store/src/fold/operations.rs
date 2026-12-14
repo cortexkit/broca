@@ -594,6 +594,14 @@ pub enum Resolution {
 }
 
 impl Run {
+    /// The latest window accepted on a route move, if any move lowered it.
+    pub fn refrozen_context_limit(&self) -> Option<u64> {
+        self.refrozen_render
+            .as_ref()?
+            .get("context_limit")?
+            .as_u64()
+    }
+
     fn new(start: &crate::record::RunStart) -> Self {
         Self {
             run_id: start.run_id.clone(),
@@ -2432,10 +2440,16 @@ impl Operations {
                 run.structured_downgraded = true;
             }
             Record::ConfigRefrozen(refrozen) if refrozen.run_id == run.run_id => {
+                let context_limit = refrozen
+                    .context_limit
+                    .or_else(|| run.refrozen_context_limit());
                 run.refrozen_render = Some(serde_json::json!({
                     "renderer_version": refrozen.renderer_version,
                     "render_config": refrozen.render_config,
                 }));
+                if let (Some(window), Some(render)) = (context_limit, &mut run.refrozen_render) {
+                    render["context_limit"] = window.into();
+                }
             }
             Record::AuthRefrozen(refrozen) if refrozen.run_id == run.run_id => {
                 run.refrozen_auth = Some(refrozen.auth_selection.clone());

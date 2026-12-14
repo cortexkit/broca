@@ -671,6 +671,7 @@ mod tests {
                 ts_ms: None,
                 renderer_version: 1,
                 render_config: refrozen,
+                context_limit: None,
             }))
             .unwrap();
         let (tx, _rx) = tokio::sync::mpsc::channel(1);

@@ -38,12 +38,15 @@ pub use broca_protocol::AuthMethod;
 mod client_plan;
 mod reasoning_mode;
 mod service_tier;
+mod token_limits;
 mod unresolved_endpoint;
 use client_plan::freeze_client_fallback_plan;
 use reasoning_mode::apply_reasoning_mode;
 pub use reasoning_mode::ReasoningModeAdmission;
 pub use service_tier::check_service_tier_level;
 use service_tier::{apply_service_tier, TierModes};
+use token_limits::catalog_context_limit;
+pub use token_limits::episode_context_limit;
 pub use unresolved_endpoint::direct_url_placeholder;
 use unresolved_endpoint::refuse_unresolved_base_url;
 
@@ -659,6 +662,10 @@ pub struct EpisodeRenderConfig<'a> {
     /// explicit cap: re-clamping against a changed catalog would alter the episode's
     /// render config and make the drift guard refuse an otherwise unchanged resume.
     pub max_output_tokens: Option<u32>,
+    /// A fresh run's output cap on its admitted account, already bounded by the caller.
+    pub admitted_output_cap: Option<u32>,
+    /// Bounds any refusal fallback by the window frozen at account admission.
+    pub admitted_context_limit: Option<u64>,
     /// The variant this episode froze at start, fed back on resume and applied as recorded.
     /// It is never re-derived from the catalog, so a catalog change since admission cannot move
     /// a resumed run's request bytes or refuse its resume.
@@ -877,90 +884,6 @@ fn catalog_override_base_url(base_url: &str, family: WireFamilyId) -> String {
     }
 }
 
-/// The context window a fresh episode of `model` freezes when its send names none, as
-/// [`resolve_catalog_episode_with_client`] and the other fresh resolutions put it in
-/// [`ProviderResolution::context_limit`], read without resolving a provider: no credential,
-/// account or connection is touched. `base_url` is the run's explicit endpoint: for a model the
-/// catalog lists it only overrides the catalog's endpoint, as
-/// [`resolve_catalog_episode_at_base_url`] decides, and for any other model it is opaque
-/// (`Ok(None)`). `family_override` is the wire family the run's auth method implies, and
-/// `variant` the run's model variant, which a Code Assist route reads. An error is what
-/// resolving the run would refuse with first on the way to its limit: a model id that isn't a
-/// catalog id, no catalog, a withdrawn model, or one the catalog doesn't serve.
-pub fn episode_context_limit(
-    model: &str,
-    base_url: Option<&str>,
-    family_override: Option<WireFamilyId>,
-    variant: Option<&str>,
-) -> Result<Option<u64>, ResolutionError> {
-    let listed = model
-        .split_once('/')
-        .is_some_and(|(provider_id, model_id)| {
-            crate::catalog()
-                .ok()
-                .is_some_and(|catalog| catalog.contains_model(provider_id, model_id))
-        });
-    if base_url.is_some_and(|url| !url.is_empty()) && !listed {
-        return Ok(None);
-    }
-    let (provider_id, model_id) = model.split_once('/').ok_or_else(|| {
-        format!("model '{model}' is not a catalog id: expected '<provider>/<model>'")
-    })?;
-    let catalog = crate::catalog().map_err(|error| error.to_string())?;
-    if catalog.is_withdrawn(provider_id, model_id) {
-        return Err(
-            format!("catalog model '{provider_id}/{model_id}' was withdrawn upstream").into(),
-        );
-    }
-    if family_override.is_none() && catalog.model_for_serving(provider_id, model_id).is_none() {
-        return Err(format!("catalog has no served model '{provider_id}/{model_id}'").into());
-    }
-    Ok(catalog_context_limit(
-        &catalog,
-        provider_id,
-        model_id,
-        family_override,
-        variant,
-        None,
-    ))
-}
-
-/// The context window the catalog gives a fresh episode of `provider_id`/`model_id`. Under a
-/// wire-family override, ChatGPT uses its plane, and Code Assist uses its canonical model id.
-/// Otherwise the served model's limit answers, under `recorded_family` for an OpenCode Go resume.
-fn catalog_context_limit(
-    catalog: &crate::runtime::CatalogSnapshot,
-    provider_id: &str,
-    model_id: &str,
-    family_override: Option<WireFamilyId>,
-    variant: Option<&str>,
-    recorded_family: Option<WireFamilyId>,
-) -> Option<u64> {
-    if let Some(family) = family_override {
-        if family == WireFamilyId::OpenAiResponsesChatgpt {
-            return catalog.context_limit_for_auth_method(
-                AuthMethod::Chatgpt.as_token(),
-                provider_id,
-                model_id,
-            );
-        }
-        let canonical = (family == WireFamilyId::GoogleCodeAssist)
-            .then(|| {
-                catalog
-                    .code_assist_route(provider_id, model_id, variant)
-                    .ok()
-            })
-            .flatten()
-            .map(|route| route.0);
-        return catalog.context_limit(provider_id, canonical.as_deref().unwrap_or(model_id));
-    }
-    let serving = match recorded_family {
-        Some(family) => catalog.model_for_serving_with_family(provider_id, model_id, family),
-        None => catalog.model_for_serving(provider_id, model_id),
-    };
-    serving.and_then(|(_, model_spec)| model_spec.limits.context)
-}
-
 struct ResolveContext<'a> {
     auth: &'a AuthMode,
     opts: &'a ResolveOptions<'a>,
@@ -1090,7 +1013,9 @@ fn resolve_provider_inner(
             opts.account_id,
         )?;
         // No catalog model on this path: the endpoint is opaque, so the default is the fallback.
-        let max_tokens = max_tokens_for(WireFamilyId::OpenAiChat, None, None);
+        let max_tokens = episode_render
+            .admitted_output_cap
+            .unwrap_or_else(|| max_tokens_for(WireFamilyId::OpenAiChat, None, None));
         // Mode 1: explicit base_url override — OpenAI-Chat, model id verbatim.
         let mut frozen = openai_chat_frozen_config(model);
         frozen.repetition_after_input = true;
@@ -1208,6 +1133,8 @@ fn resolve_provider_inner(
             .base_url
             .filter(|_| catalog.contains_provider(provider_id)),
         max_output_tokens: episode_render.max_output_tokens,
+        admitted_output_cap: episode_render.admitted_output_cap,
+        admitted_context_limit: episode_render.admitted_context_limit,
         variant: episode_render.variant,
         service_tier: episode_render.service_tier,
         thinking_cross_model: episode_render.thinking_cross_model,
@@ -1280,11 +1207,13 @@ fn resolve_provider_inner(
         frozen.repetition_after_input = true;
         // Use the catalog limit even with an endpoint override. An unlisted tier alias gets
         // the fallback rather than a guess about its base model's capacity.
-        frozen.max_output_tokens = max_tokens_for(
-            family,
-            catalog.output_limit(provider_id, catalog_model_id),
-            catalog.context_limit(provider_id, catalog_model_id),
-        );
+        frozen.max_output_tokens = episode_render.admitted_output_cap.unwrap_or_else(|| {
+            max_tokens_for(
+                family,
+                catalog.output_limit(provider_id, catalog_model_id),
+                catalog.context_limit(provider_id, catalog_model_id),
+            )
+        });
         if let Some(base_url) = catalog_base_url {
             frozen.base_url = Some(catalog_override_base_url(base_url, family));
         }
@@ -1355,6 +1284,20 @@ fn resolve_provider_inner(
                 .and_then(|spec| spec.reasoning_default_effort.as_deref())
                 .filter(|_| opts.reasoning_mode.is_none()),
         )?;
+        if family == WireFamilyId::GoogleCodeAssist && episode_render.admitted_output_cap.is_some()
+        {
+            if let Some(ceiling) =
+                broca_provider::families::google_codeassist::antigravity_max_output_tokens(
+                    &frozen.wire_model_id,
+                )
+            {
+                if ceiling < frozen.max_output_tokens {
+                    tracing::debug!(admitted_output_cap = frozen.max_output_tokens, tier_ceiling = ceiling,
+                        wire_model = %frozen.wire_model_id, "bounded admitted output by the backend tier ceiling");
+                    frozen.max_output_tokens = ceiling;
+                }
+            }
+        }
         // Priced against the same catalog row the variant resolves against.
         apply_service_tier(
             &mut frozen,
@@ -1498,11 +1441,13 @@ fn resolve_provider_inner(
     }
 
     let family = provider_spec.wire_family;
-    let max_tokens = max_tokens_for(
-        family,
-        model_spec.limits.max_output,
-        model_spec.limits.context,
-    );
+    let max_tokens = episode_render.admitted_output_cap.unwrap_or_else(|| {
+        max_tokens_for(
+            family,
+            model_spec.limits.max_output,
+            model_spec.limits.context,
+        )
+    });
     let mut frozen: FrozenRenderConfig = resolve_frozen(
         &provider_spec,
         &model_spec,
@@ -1649,6 +1594,12 @@ fn resolve_provider_inner(
         opts.variant,
     )?;
     let mut frozen = freeze_tool_aliases(frozen, opts)?;
+    let fallback_cap = |output_limit, context_limit| {
+        let catalog_cap = max_tokens_for(family, output_limit, context_limit);
+        episode_render
+            .admitted_output_cap
+            .map_or(catalog_cap, |cap| cap.min(catalog_cap))
+    };
     if let Some(fallback_model) = opts.refusal_fallback_model {
         match freeze_refusal_fallback(
             &frozen,
@@ -1658,7 +1609,7 @@ fn resolve_provider_inner(
             fallback_model,
             auth_method,
             opts,
-            &|output_limit, context_limit| max_tokens_for(family, output_limit, context_limit),
+            &fallback_cap,
         ) {
             Ok(fallback) => frozen.refusal_fallback = Some(Box::new(fallback)),
             Err(reason) => tracing::info!(
@@ -1677,8 +1628,11 @@ fn resolve_provider_inner(
             model_id,
             auth_method,
             opts,
-            &|output_limit, context_limit| max_tokens_for(family, output_limit, context_limit),
+            &fallback_cap,
         );
+    }
+    if let Some(window) = episode_render.admitted_context_limit {
+        frozen.bound_fallback_limits(None, Some(window));
     }
     let resolved_base_url = frozen
         .base_url

@@ -196,6 +196,7 @@ fn a_resume_routing_gives_no_account_keeps_the_recorded_one() {
         view_digest: String::new(),
         service_tier_chosen: None,
         budget_hold: None,
+        limits: None,
     };
     assert!(matches!(
         resumed_choice(Ok(routed), &mut asks, &run_id),
@@ -427,6 +428,7 @@ async fn a_wall_offered(
         renderer_version: config.renderer_version,
         render_config: &config.frozen_render_config,
         run_config: &config,
+        routed_limits: false,
         reask: false,
         head_turn: false,
     };
@@ -719,6 +721,7 @@ async fn admit_chatgpt_resume(
         "context_epoch": 0,
         "renderer_version": frozen.renderer_version,
         "frozen_render_config": frozen,
+        "context_limit": 400_000,
         "auth_selection": {
             "credential_id": "chatgpt:openai",
             "account_ref": "chatgpt-a",
@@ -741,6 +744,7 @@ async fn admit_chatgpt_resume(
             idle: false,
             moved,
             records_account_change: records_change,
+            routed_limits: true,
         }),
         last_config: Some(&config),
         head_seq: 1,
@@ -851,6 +855,23 @@ async fn a_moved_runs_resume_takes_the_account_routing_names_now() {
     assert_eq!(asked, 1);
     assert_eq!(selection.credential_id, "chatgpt:openai:second");
     assert_eq!(selection.account_ref.as_deref(), Some("chatgpt-b"));
+}
+
+#[tokio::test]
+async fn a_paused_routed_run_lowers_output_only_when_routing_switches_its_account() {
+    for (account, credential, expected) in [
+        ("chatgpt-b", "chatgpt:openai:second", 8_000),
+        ("chatgpt-a", "chatgpt:openai", 32_000),
+    ] {
+        let mut reply = chosen(account, credential);
+        reply["result"]["limits"] = serde_json::json!({"output_tokens":8_000, "context_tokens":200_000,
+            "source":{"output_tokens":{"from":"rule"},"context_tokens":{"from":"rule"}}});
+        let (admitted, asked) = admit_chatgpt_resume("resume-routed-limits", account, true, true, Ok(reply), None, true).await;
+        assert_eq!(asked, 1);
+        let admitted = admitted.unwrap();
+        assert_eq!(admitted.resolution.selection.unwrap().account_ref.as_deref(), Some(account));
+        assert_eq!(admitted.resolved.provider.render_config_blob()["max_output_tokens"], expected);
+    }
 }
 
 /// Through the executor's admission: when routing gives the moved run's resume no account (a
@@ -1298,6 +1319,7 @@ async fn a_fresh_run_after_chatgpt_a(label: &str, moved_here: bool) -> serde_jso
             idle: true,
             moved: false,
             records_account_change: false,
+            routed_limits: false,
         }),
         last_config: Some(&config),
         head_seq: 1,

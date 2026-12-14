@@ -1311,6 +1311,7 @@ async fn a_routing_answer_names_the_credential_and_the_decision() {
         AccountChoice::Routed {
             service_tier_chosen: None,
             budget_hold: None,
+            limits: None,
             account_id: "acct-b".into(),
             credential_id: "oauth:anthropic:acct-b".into(),
             method: AuthMethod::Oauth,
@@ -3586,6 +3587,7 @@ fn continue_wall<'a>(
         renderer_version: config.renderer_version,
         render_config: &config.frozen_render_config,
         run_config: config,
+        routed_limits: false,
         reask,
         head_turn: false,
     }
