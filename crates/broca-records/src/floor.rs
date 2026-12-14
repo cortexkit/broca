@@ -81,6 +81,10 @@ pub const PERSISTENT_REASONING_FEATURE: &str = "record-fields/v8";
 /// cannot price those counters as if they were measured.
 pub const STOPPED_STEP_USAGE_FEATURE: &str = "record-fields/v9";
 
+/// A Chat run froze `arrival_order`. A build that drops the member on decode cannot reliably
+/// resume the run with the same stored message order.
+pub const CHAT_ARRIVAL_ORDER_FEATURE: &str = "record-fields/v10";
+
 /// Every feature name this build knows, which `ck-broca --known-features` prints for release
 /// placement to check against the floor.
 pub const KNOWN_FEATURES: &[&str] = &[
@@ -93,6 +97,7 @@ pub const KNOWN_FEATURES: &[&str] = &[
     RECORD_FIELDS_FEATURE_V7,
     PERSISTENT_REASONING_FEATURE,
     STOPPED_STEP_USAGE_FEATURE,
+    CHAT_ARRIVAL_ORDER_FEATURE,
     SESSION_STORAGE_FEATURE,
     TOOL_ROUTES_FEATURE,
 ];

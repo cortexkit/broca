@@ -226,6 +226,7 @@ fn with_request_body<R>(
     // without renders from `opts` unchanged.
     let turn_system = crate::turn_system::prepare(frozen, opts);
     let opts = turn_system.as_ref();
+    let episodes = &opts.render_episodes.episodes;
     let prepared = crate::structured_output::prepare(frozen, opts);
     let opts = prepared.as_ref();
     let view = crate::families::compaction_view(frozen, opts);
@@ -254,8 +255,9 @@ fn with_request_body<R>(
         })
     });
     let system = convert_system(frozen, &opts.prompt, marker_policy.is_some());
-    let messages =
-        convert_messages_with_provenance(frozen, opts, name_map, &id_map, media, provenance);
+    let messages = convert_messages_with_provenance(
+        frozen, opts, name_map, &id_map, media, provenance, episodes,
+    );
 
     body.insert(
         "inferenceConfig".to_string(),
@@ -562,6 +564,7 @@ fn convert_messages_with_provenance<'a>(
     id_map: &'a crate::tool_id_alias::ToolIdMap,
     media: Option<&crate::media_render::MediaRender<'_>>,
     mut provenance: Option<&mut broca_protocol::render_provenance::RenderProvenance>,
+    episodes: &[broca_protocol::request::EpisodeRenderInput],
 ) -> Vec<Node<'a>> {
     let mut wire_index = 0;
     opts.prompt
@@ -574,8 +577,13 @@ fn convert_messages_with_provenance<'a>(
                     message.origin.as_ref(),
                     opts.target_model.as_ref(),
                 );
-            let (role, content) =
+            let (role, mut content) =
                 convert_message(message, name_map, id_map, echo_reasoning, media)?;
+            if echo_reasoning && is_arrival_order_reply(episodes, message) {
+                // Replay marked Chat replies as Bedrock would have seen them before Chat stored
+                // text first. Keep native and imported history in their original order.
+                content.sort_by_key(|block| block.get("reasoningContent").is_none());
+            }
             if content.is_empty() {
                 return None;
             }
@@ -589,6 +597,22 @@ fn convert_messages_with_provenance<'a>(
             ]))
         })
         .collect()
+}
+
+fn is_arrival_order_reply(
+    episodes: &[broca_protocol::request::EpisodeRenderInput],
+    message: &Message,
+) -> bool {
+    let Some(ordinal) = message
+        .ordinal
+        .and_then(|ordinal| usize::try_from(ordinal).ok())
+    else {
+        return false;
+    };
+    let preceding = episodes.partition_point(|episode| episode.prompt_start <= ordinal);
+    preceding.checked_sub(1).is_some_and(|index| {
+        FrozenRenderConfig::chat_arrival_order_in(&episodes[index].frozen_config)
+    })
 }
 
 /// A message's wire role and content blocks; `None` for a system message, which renders in the

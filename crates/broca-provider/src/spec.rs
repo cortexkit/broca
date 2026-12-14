@@ -58,12 +58,12 @@ impl WireFamilyId {
     /// Whether this build announces each block of a message from this family before streaming
     /// it, in stored order (llm-runner's `block_order`). One rule serves the live stream and
     /// `session.read`'s `part_orders`, so a stored entry is called ordered exactly when its
-    /// family streams ordered messages in this build. OpenAI Chat stores reasoning ahead of text
-    /// and calls, which isn't the order a stream delivers them in, so its messages stay unordered.
+    /// run streams ordered messages in this build. OpenAI Chat only does so when the run froze
+    /// arrival order rather than grouping reasoning ahead of text.
     /// An entry stored before a build started announcing its family's blocks reads as ordered
     /// too: its orders are its stored positions, which never change afterwards.
-    pub fn announces_block_order(self) -> bool {
-        !matches!(self, Self::OpenAiChat)
+    pub fn announces_block_order(self, arrival_order: bool) -> bool {
+        !matches!(self, Self::OpenAiChat) || arrival_order
     }
     /// Anthropic rejects thinking when the preceding conversation was rewritten.
     /// Bedrock Converse drops thinking; there is no prefix-binding evidence for

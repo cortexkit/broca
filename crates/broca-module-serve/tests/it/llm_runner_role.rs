@@ -15,6 +15,8 @@ use std::time::Duration;
 
 use subc_protocol::{Frame, FrameType};
 
+mod chat_arrival_order;
+
 /// `body` with the run id and lineage id it names replaced by placeholders, so the rest of its
 /// bytes can be pinned: both are minted per run from a per-process scratch directory.
 fn normalized(body: &[u8], run_id: &str, lineage_id: &str) -> String {

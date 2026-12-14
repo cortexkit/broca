@@ -19,6 +19,7 @@ fn frozen() -> FrozenRenderConfig {
         image_notice_labels: false,
         anthropic_turn_system: false,
         family_id: WireFamilyId::OpenAiChat,
+        arrival_order: false,
         renderer_version: 1,
         wire_model_id: "m".into(),
         base_url: None,

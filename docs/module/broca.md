@@ -153,7 +153,7 @@ live state is being loaded starts once it is loaded. One that falls behind on th
 drops what it holds and gets one recovery, which goes out after the control events published
 before it: a `display_gap`, a `display_reset`, and the announcements and words of every message
 not finished yet. A message that finished meanwhile gets its `message_finished` and is not
-announced again. A message that isn't ordered (OpenAI Chat) is sent once, on the plain lane, and
+announced again. A message that isn't ordered is sent once, on the plain lane, and
 the ordered lane gets each of its events as it is sent. The ordered lane keeps, per unfinished
 message, up to 1,024 announcements and 1,024 parts and 1 MiB, announcements included; when it
 can't hold an announcement, the message's later blocks aren't streamed on the ordered lane until
@@ -162,9 +162,10 @@ streaming session about equal to the plain lane's.
 
 - **Which messages are ordered.** The wire family decides: Anthropic Messages, OpenAI Responses,
   ChatGPT Responses, Gemini, Code Assist and Bedrock Converse messages are ordered. OpenAI Chat
-  messages (and compatible providers) stay unordered for now, because Chat stores reasoning
-  ahead of the text and calls it streams first. A message is ordered or not for good, decided
-  before its first frame.
+  messages (including compatible providers) are ordered only when their run's frozen render
+  config has `arrival_order: true`. In that case the joined text and reasoning are stored in
+  the order each first appeared, with calls at the end in discovery order. Otherwise Chat
+  stores reasoning first and does not announce blocks. The decision survives a restart.
 - **Every block is announced**, including blocks that stream nothing: hidden or encrypted
   reasoning, a call whose arguments come whole, a provider item. A block that starts before an
   earlier one is announced waits, with its words, until the earlier one is.
@@ -187,10 +188,10 @@ streaming session about equal to the plain lane's.
   item with no summary is still an `other` part.
 - **Attach.** A live attach while a message streams gets the blocks announced so far right after
   its `display_reset`, before any delta.
-- **Reads.** `session.read` with `include_display_facts` serves `part_orders` on each assistant
-  entry of an ordered family: each stored part's order is its stored position. The family comes
-  from the run's frozen config, so entries stored before this release from those families read
-  with their stored positions too; nothing announced them, and their orders never change. An
+- **Reads.** `session.read` with `include_display_facts` serves `part_orders` on each ordered
+  assistant entry: each stored part's order is its stored position. The run's frozen config
+  decides which entries are ordered. Entries stored before block announcements existed in the
+  always-ordered families read with their stored positions too, though nothing announced them. An
   entry whose run has no start in the history (an import's seeded messages) or whose run config
   can't be read gets no `part_orders`, and the read goes on.
 - **Not covered.** The Model Runner never resets a message it has already stored, so it never

@@ -741,6 +741,7 @@ pub fn resolve_frozen(
         refusal_fallback_mode: None,
         refusal_fallback_plan: None,
         persistent_reasoning: None,
+        arrival_order: false,
     })
 }
 
@@ -848,6 +849,7 @@ fn frozen_from_family_defaults(
         refusal_fallback_mode: None,
         refusal_fallback_plan: None,
         persistent_reasoning: None,
+        arrival_order: false,
     }
 }
 

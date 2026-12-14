@@ -62,6 +62,8 @@ pub enum Step {
     Stream(Vec<ContentBlock>),
     /// Gemini's normalized steps have empty message ids on both lanes.
     StreamEmpty(Vec<ContentBlock>),
+    /// SSE to decode with the OpenAI Chat normalizer under the run's frozen config.
+    Chat(String),
 }
 
 impl Step {
@@ -87,6 +89,7 @@ impl Step {
             | Step::Blocks(blocks)
             | Step::Stream(blocks)
             | Step::StreamEmpty(blocks) => blocks.clone(),
+            Step::Chat(_) => unreachable!("Chat uses the run's frozen config"),
         };
         let finish_reason = match self {
             Step::Text(_) | Step::Blocks(_) => FinishReason::Stop,
@@ -102,6 +105,7 @@ impl Step {
             }
             Step::Call(_) | Step::Calls(_) => FinishReason::ToolCalls,
             Step::CutCall(_) => FinishReason::Length,
+            Step::Chat(_) => unreachable!("Chat uses the run's frozen config"),
         };
         let mut events = Vec::new();
         if let Step::CutCall(id) = self {
@@ -243,6 +247,8 @@ pub struct Script {
     pub record_sample_attempts: Mutex<bool>,
     /// Optional serving-family config for media tests; other scripts keep their legacy bytes.
     pub media_frozen: Mutex<Option<broca_provider::wire::FrozenRenderConfig>>,
+    /// An admitted Chat fixture, used only for fresh runs. Resume reads the recorded config.
+    pub chat_frozen: Mutex<Option<serde_json::Value>>,
     pub omit_media_profile: Mutex<bool>,
     /// The cache policy each fresh run was admitted with, in start order.
     pub run_caches: Mutex<Vec<RunCache>>,
@@ -288,6 +294,7 @@ struct ScriptedProvider(
     Option<broca_protocol::structured_output::FrozenStructuredOutput>,
     std::sync::RwLock<Option<Arc<broca_core::provider::MediaRequestRenderer>>>,
     Option<broca_provider::transport::LiveProvider<broca_provider::families::OpenAiChat>>,
+    Option<serde_json::Value>,
 );
 
 impl ScriptedProvider {
@@ -327,7 +334,22 @@ impl Provider for ScriptedProvider {
     }
 
     fn announces_block_order(&self) -> bool {
+        if let Some(frozen) = &self.4 {
+            let frozen = serde_json::from_value(frozen.clone()).unwrap();
+            let provider = broca_provider::transport::LiveProvider::new(
+                broca_provider::families::OpenAiChat,
+                frozen,
+                broca_provider::wire::AuthHandle::None,
+            );
+            return provider.announces_block_order();
+        }
         *self.0.block_order.lock().unwrap()
+    }
+
+    fn renderer_version(&self) -> u32 {
+        self.4.as_ref().map_or(1, |frozen| {
+            u32::try_from(frozen["renderer_version"].as_u64().unwrap()).unwrap()
+        })
     }
 
     fn reports_attempt_evidence(&self) -> bool {
@@ -389,6 +411,9 @@ impl Provider for ScriptedProvider {
         if let Some(live) = &self.3 {
             return live.render_config_blob();
         }
+        if let Some(frozen) = &self.4 {
+            return frozen.clone();
+        }
         if let Some(frozen) = self.0.media_frozen.lock().unwrap().as_ref() {
             let mut frozen = frozen.clone();
             if *self.0.omit_media_profile.lock().unwrap() {
@@ -446,13 +471,27 @@ impl Provider for ScriptedProvider {
             .unwrap()
             .pop_front()
             .unwrap_or_else(|| {
-                self.0
+                let step = self
+                    .0
                     .steps
                     .lock()
                     .unwrap()
                     .pop_front()
-                    .unwrap_or(Step::Text("done"))
-                    .events()
+                    .unwrap_or(Step::Text("done"));
+                match step {
+                    Step::Chat(sse) => {
+                        let frozen = serde_json::from_value(self.render_config_blob()).unwrap();
+                        let mut normalizer =
+                            broca_provider::families::OpenAiChat.normalizer(&frozen, step_id);
+                        let mut events = Vec::new();
+                        for chunk in sse.as_bytes().chunks(17) {
+                            events.extend(normalizer.push(chunk).unwrap());
+                        }
+                        events.extend(normalizer.finish().unwrap());
+                        events
+                    }
+                    step => step.events(),
+                }
             });
         tokio::spawn(async move {
             #[cfg(feature = "test-clock")]
@@ -768,6 +807,27 @@ impl RunExecutor for CoreExec {
                 frozen.base_url = Some(url.clone());
                 LiveProvider::new(families::OpenAiChat, frozen, AuthHandle::None)
             }),
+            if matches!(mode, StoreRunMode::Fresh) {
+                self.script.chat_frozen.lock().unwrap().clone()
+            } else {
+                let chat_step = matches!(
+                    self.script.steps.lock().unwrap().front(),
+                    Some(Step::Chat(_))
+                );
+                chat_step
+                    .then(|| {
+                        writer
+                            .operations()
+                            .run
+                            .as_ref()
+                            .and_then(|run| {
+                                broca_session_loop::run::run_config_of_run(run, parts.as_ref()).ok()
+                            })
+                            .map(|config| config.frozen_render_config)
+                            .filter(|frozen| frozen["family_id"] == "openai_chat")
+                    })
+                    .flatten()
+            },
         );
         let tools = ScriptedTools(self.script.clone());
         let approval = ScriptedApproval(self.script.clone());
@@ -1376,6 +1436,49 @@ impl Rig {
                 body["kind"] == "display" && body["event"]["type"] == "display_reset"
             })
         })
+        .await
+    }
+
+    /// Attach before releasing model output and keep reading through the run's terminal control.
+    pub async fn subscribe_live_chat(&mut self, channel: u16) -> Vec<Frame> {
+        self.bind(channel).await;
+        self.corr += 1;
+        let corr = self.corr;
+        let frame = Frame::build(
+            FrameType::Request,
+            Flags::new(false, Priority::Interactive, false),
+            channel,
+            1,
+            corr,
+            br#"{"method":"session.subscribe","params":{"block_order":true}}"#.to_vec(),
+        )
+        .unwrap();
+        write_frame(&mut self.writer, &frame).await.unwrap();
+        broca_test_support::wait_for(
+            "Chat run's subscribed terminal control",
+            async {
+                let mut attached = false;
+                let mut frames = Vec::new();
+                loop {
+                    let frame = read_frame(&mut self.reader).await.unwrap().unwrap();
+                    if frame.header.corr != corr {
+                        continue;
+                    }
+                    assert_eq!(frame.header.ty, FrameType::StreamData);
+                    let body: serde_json::Value = serde_json::from_slice(&frame.body).unwrap();
+                    if !attached && body["event"]["type"] == "display_reset" {
+                        attached = true;
+                        self.script.hold_model(false);
+                    }
+                    frames.push(frame);
+                    if body["kind"] == "control" && body["unit"]["type"] == "run_finished" {
+                        assert!(attached);
+                        return frames;
+                    }
+                }
+            },
+            || format!("waiting for run_finished on correlation {corr}"),
+        )
         .await
     }
 

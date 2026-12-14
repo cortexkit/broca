@@ -3,7 +3,7 @@ use crate::{google_codeassist_render_golden, render_golden_support::render_witho
 use broca_core::compaction_v2::entries::{project, Deliveries, EntryFacts};
 use broca_protocol::{
     content::{ContentBlock, EncryptedReasoningFormat},
-    request::{CallOptions, ModelHandle},
+    request::{CallOptions, EpisodeRenderInput, ModelHandle, RenderHistory},
     tags::{number_message, render_tags_into, ComputedRules, TagRendering},
 };
 use broca_provider::{
@@ -41,7 +41,7 @@ fn stream_cases(modes: &[ReplyMode]) -> impl Iterator<Item = StreamCase> + '_ {
 }
 
 impl StreamCase {
-    fn replay_pair(&self, frozen: &FrozenRenderConfig, source: &str) -> (CallOptions, CallOptions) {
+    fn stream(&self) -> String {
         let mut stream = String::new();
         if self.with_calls {
             stream.push_str(&record(tool_delta(0)));
@@ -59,8 +59,11 @@ impl StreamCase {
         }
         stream.push_str(&record(self.mode.reasoning_delta(1)));
         stream.push_str("data: [DONE]\n\n");
+        stream
+    }
 
-        let grouped = stored_reply(frozen, &stream);
+    fn replay_pair(&self, frozen: &FrozenRenderConfig, source: &str) -> (CallOptions, CallOptions) {
+        let grouped = stored_reply(frozen, &self.stream());
         assert_eq!(
             grouped.len(),
             if self.with_calls { 4 } else { 2 },
@@ -128,6 +131,12 @@ impl StreamCase {
     }
 }
 
+fn marked(frozen: &FrozenRenderConfig) -> Value {
+    let mut value = serde_json::to_value(frozen).unwrap();
+    value["arrival_order"] = json!(true);
+    value
+}
+
 fn chat_source(mode: ReplyMode) -> (&'static str, FrozenRenderConfig) {
     match mode {
         ReplyMode::Plain => (
@@ -169,17 +178,21 @@ fn assert_equal(before: &[u8], after: &[u8], case: &str) {
 #[test]
 fn whole_blocks_preserve_chat_bytes_with_and_without_computed_tags() {
     for (route, frozen) in chat_profiles() {
+        let arrival = serde_json::from_value(marked(&frozen)).unwrap();
         for case in stream_cases(ReplyMode::for_profile(&frozen)) {
             let (mut today, mut candidate) = case.replay_pair(&frozen, route);
             let description = format!("{route} {case:?}");
+            let actual = stored_reply(&arrival, &case.stream());
+            assert_eq!(actual, candidate.prompt[2].content, "{description}");
+            candidate.prompt[2].content = actual;
             let before = render_without_bundle(&OpenAiChat, &frozen, &today);
-            let after = render_without_bundle(&OpenAiChat, &frozen, &candidate);
+            let after = render_without_bundle(&OpenAiChat, &arrival, &candidate);
             assert_equal(&before, &after, &description);
 
             number_tags(&mut today, &frozen);
-            number_tags(&mut candidate, &frozen);
+            number_tags(&mut candidate, &arrival);
             let tagged_before = OpenAiChat.render(&frozen, &today);
-            let tagged_after = OpenAiChat.render(&frozen, &candidate);
+            let tagged_after = OpenAiChat.render(&arrival, &candidate);
             assert_ne!(
                 before, tagged_before,
                 "{description}: the model must see computed tags"
@@ -267,56 +280,56 @@ fn whole_blocks_preserve_bytes_when_a_later_episode_changes_families_and_models(
 }
 
 #[test]
-fn whole_blocks_can_change_bedrock_bytes_if_chat_origin_matches_the_target_handle() {
+fn marked_chat_whole_blocks_preserve_bedrock_bytes_for_a_matching_handle() {
     let family = WireFamilyId::BedrockConverse;
     let wire = wire_family(family).unwrap();
     for case in stream_cases(&MODES) {
         let (source, chat) = chat_source(case.mode);
-        let (today, candidate) = case.replay_pair(&chat, source);
-        // A newly resolved wire family can differ even when the provider/model handle is
-        // unchanged. Bedrock's unsigned reasoning replay has no separate source-family check.
+        let (today, mut candidate) = case.replay_pair(&chat, source);
         let mut frozen = frozen_config_for_family(family, &chat.wire_model_id);
         assert!(frozen.bedrock_reasoning);
         let before = wire.render(&frozen, &today);
-        let after = wire.render(&frozen, &candidate);
+        let mut expected = vec!["text"];
         if matches!(case.mode, ReplyMode::Plain) {
-            assert_eq!(before != after, case.text_first, "{case:?}");
-            let types = |bytes: &[u8]| {
-                let body: Value = serde_json::from_slice(bytes).unwrap();
-                let assistant = body["messages"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .find(|message| message["role"] == "assistant")
-                    .unwrap();
-                assistant["content"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|block| block.as_object().unwrap().keys().next().unwrap().to_owned())
-                    .collect::<Vec<_>>()
-            };
-            let mut expected = vec!["reasoningContent", "text"];
-            if case.with_calls {
-                expected.extend(["toolUse", "toolUse"]);
-            }
-            assert_eq!(types(&before), expected, "{case:?}");
-            if case.text_first {
+            expected.insert(0, "reasoningContent");
+        }
+        if case.with_calls {
+            expected.extend(["toolUse", "toolUse"]);
+        }
+        assert_eq!(bedrock_assistant_types(&before), expected, "{case:?}");
+        candidate.prompt[2].ordinal = Some(2);
+        let next_start = candidate.prompt.len() - 1;
+        candidate.render_episodes = std::sync::Arc::new(RenderHistory::from(vec![
+            EpisodeRenderInput {
+                prompt_start: 1,
+                first_user: Some(1),
+                frozen_config: marked(&chat),
+            },
+            EpisodeRenderInput {
+                prompt_start: next_start,
+                first_user: Some(next_start),
+                frozen_config: serde_json::to_value(&frozen).unwrap(),
+            },
+        ]));
+        assert_equal(
+            &before,
+            &wire.render(&frozen, &candidate),
+            &format!("{case:?}"),
+        );
+
+        if case.text_first && matches!(case.mode, ReplyMode::Plain) {
+            // Imported or native Bedrock history did not opt into Chat's storage permutation.
+            for source_config in [Value::Null, serde_json::to_value(&frozen).unwrap()] {
+                let mut unmarked = candidate.clone();
+                std::sync::Arc::make_mut(&mut unmarked.render_episodes).episodes[0].frozen_config =
+                    source_config;
+                let mut expected = expected.clone();
                 expected.swap(0, 1);
+                assert_eq!(
+                    bedrock_assistant_types(&wire.render(&frozen, &unmarked)),
+                    expected
+                );
             }
-            assert_eq!(types(&after), expected, "{case:?}");
-        } else {
-            assert_equal(
-                &before,
-                &after,
-                &format!("{case:?}: Bedrock must drop OpenRouter state"),
-            );
-            assert!(
-                !std::str::from_utf8(&before)
-                    .unwrap()
-                    .contains("reasoningContent"),
-                "{case:?}"
-            );
         }
         frozen.bedrock_reasoning = false;
         assert_equal(
@@ -325,6 +338,21 @@ fn whole_blocks_can_change_bedrock_bytes_if_chat_origin_matches_the_target_handl
             &format!("{case:?}: Bedrock with reasoning disabled"),
         );
     }
+}
+
+fn bedrock_assistant_types(bytes: &[u8]) -> Vec<String> {
+    let body: Value = serde_json::from_slice(bytes).unwrap();
+    body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "assistant")
+        .unwrap()["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|block| block.as_object().unwrap().keys().next().unwrap().to_owned())
+        .collect()
 }
 
 #[test]

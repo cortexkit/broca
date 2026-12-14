@@ -79,6 +79,11 @@ runner-owned sleep's wake time and `provider_item` content) takes `record-fields
 publishing such a run's start, the store raises the name in the state root and the session head
 the same way; the first note, sleep intent or provider item of a session raises it too.
 
+An OpenAI Chat run frozen with `arrival_order: true` takes `record-fields/v10`. An older build
+drops the unknown config member on decode and refuses a crash resume as
+`frozen_render_config_drift`, even though the direct Chat request bytes are unchanged. This
+build knows the floor but does not yet admit runs with the member.
+
 The floor names a build raises regardless of which records a session holds are
 `WRITTEN_RECORD_FIELDS_FEATURES` in `broca_records::floor`, a subset of the names it knows.
 This build lists `record-fields/v1` through `record-fields/v4`, `record-fields/v7` and

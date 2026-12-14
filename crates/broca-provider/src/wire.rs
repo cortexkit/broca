@@ -186,6 +186,10 @@ impl CacheTtl {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FrozenRenderConfig {
     pub family_id: WireFamilyId,
+    /// OpenAI Chat replies keep the first appearance of their whole text and reasoning blocks.
+    /// Absent on older runs, which keep reasoning first and never announce block order.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub arrival_order: bool,
     /// The family render ABI version. A change means a resume can't reproduce the
     /// original bytes, so resume must stop for review rather than re-render.
     pub renderer_version: u32,
@@ -524,15 +528,30 @@ impl FrozenRenderConfig {
     }
 
     /// Whether the messages of a run whose frozen render config is `frozen` (the config's JSON)
-    /// were streamed with their blocks announced in stored order: the run's family decides it
-    /// ([`WireFamilyId::announces_block_order`]). A refusal-fallback route streams through the
-    /// run's own normalizer, so its replies follow the run's family too. A config without a
-    /// family (a run with no provider framework) announces nothing.
+    /// were streamed with their blocks announced in stored order. A refusal-fallback route
+    /// streams through the run's own normalizer, so its replies follow the run's family too.
+    /// A config without a family (a run with no provider framework) announces nothing.
     pub fn announces_block_order_in(frozen: &Value) -> bool {
         frozen
             .get("family_id")
             .and_then(|family| WireFamilyId::deserialize(family).ok())
-            .is_some_and(WireFamilyId::announces_block_order)
+            .is_some_and(|family| {
+                family.announces_block_order(frozen[Self::ARRIVAL_ORDER_MEMBER] == true)
+            })
+    }
+
+    /// Whether this run announces its blocks live, by the same rule as stored reads.
+    pub fn announces_block_order(&self) -> bool {
+        self.family_id.announces_block_order(self.arrival_order)
+    }
+
+    /// The serialized member that opts OpenAI Chat into arrival order.
+    pub const ARRIVAL_ORDER_MEMBER: &'static str = "arrival_order";
+
+    /// Whether this recorded episode used Chat's whole-block arrival order.
+    pub fn chat_arrival_order_in(frozen: &Value) -> bool {
+        frozen["family_id"] == WireFamilyId::OpenAiChat.wire_name()
+            && frozen[Self::ARRIVAL_ORDER_MEMBER] == true
     }
 
     /// The serialized member that holds [`FrozenRenderConfig::preserved_reasoning`].

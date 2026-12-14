@@ -1394,7 +1394,7 @@ impl<F: WireFamily + 'static> Provider for LiveProvider<F> {
     /// A refusal-fallback route streams through this provider's own normalizer, so its messages
     /// are announced as the run's family announces them.
     fn announces_block_order(&self) -> bool {
-        self.frozen.family_id.announces_block_order()
+        self.frozen.announces_block_order()
     }
 
     fn structured_output_grammar_rejection(&self, error: &ProviderError) -> bool {

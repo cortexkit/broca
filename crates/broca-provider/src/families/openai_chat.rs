@@ -185,6 +185,7 @@ impl WireFamily for OpenAiChat {
     ) -> Box<dyn StreamNormalizer> {
         Box::new(
             OpenAiChatNormalizer::new(step_id, frozen.usage)
+                .with_arrival_order(frozen.arrival_order)
                 .with_reasoning_echo(frozen.reasoning_echo)
                 // The body renders the token-limit field from this same value.
                 .with_max_output_tokens(frozen.max_output_tokens)
@@ -811,6 +812,12 @@ struct ToolCallBuf {
     arguments: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReplyPart {
+    Reasoning,
+    Text,
+}
+
 /// Streaming normalizer for one OpenAI chat completion (= one step). OpenAI streams
 /// `choices[0].delta` fragments; content and refusal text accumulate in source order,
 /// and tool-call argument fragments normally accumulate by index (id+name arrive in the
@@ -823,6 +830,8 @@ struct ToolCallBuf {
 pub struct OpenAiChatNormalizer {
     response_evidence: Option<crate::normalize::SharedResponseEvidence>,
     display_parts: crate::display_parts::DisplayParts,
+    arrival_order: bool,
+    first_part: Option<ReplyPart>,
     arguments_guard: crate::wire::ToolArgsGuard,
     step_id: StepId,
     sse: SseDecoder,
@@ -860,6 +869,8 @@ impl OpenAiChatNormalizer {
         Self {
             response_evidence: None,
             display_parts: Default::default(),
+            arrival_order: false,
+            first_part: None,
             arguments_guard: Default::default(),
             step_id,
             sse: SseDecoder::for_content_family(crate::content_progress::ContentFamily::Chat),
@@ -907,6 +918,22 @@ impl OpenAiChatNormalizer {
         self.openrouter =
             policy.is_some_and(|p| p.format == ReasoningEchoFormat::OpenRouterDetails);
         self
+    }
+
+    fn with_arrival_order(mut self, enabled: bool) -> Self {
+        self.arrival_order = enabled;
+        self
+    }
+
+    /// Calls always use group 2. In an arrival-ordered reply the first non-call block to start
+    /// takes group 0, even if an earlier call already streamed in position 0 and must move.
+    fn reply_key(&mut self, part: ReplyPart) -> (u64, u64) {
+        let first = if self.arrival_order {
+            *self.first_part.get_or_insert(part)
+        } else {
+            ReplyPart::Reasoning
+        };
+        (u64::from(part != first), 0)
     }
 
     fn handle_chunk(
@@ -985,8 +1012,9 @@ impl OpenAiChatNormalizer {
             if let Some(details) = delta.get("reasoning_details").and_then(Value::as_array) {
                 self.reasoning_details.extend(details.iter().cloned());
                 if !details.is_empty() {
+                    let key = self.reply_key(ReplyPart::Reasoning);
                     self.display_parts
-                        .reserve((0, 0), "openai_chat", self.step_id, out);
+                        .reserve(key, "openai_chat", self.step_id, out);
                 }
             }
         }
@@ -998,8 +1026,9 @@ impl OpenAiChatNormalizer {
         if let Some(reasoning) = delta.get(reasoning_key).and_then(Value::as_str) {
             if !reasoning.is_empty() {
                 self.reasoning.push_str(reasoning);
+                let key = self.reply_key(ReplyPart::Reasoning);
                 self.display_parts.delta(
-                    (0, 0),
+                    key,
                     DisplayEvent::ReasoningDelta {
                         mid: None,
                         part: None,
@@ -1016,8 +1045,9 @@ impl OpenAiChatNormalizer {
         if let Some(content) = delta.get("content").and_then(Value::as_str) {
             if !content.is_empty() {
                 self.text.push_str(content);
+                let key = self.reply_key(ReplyPart::Text);
                 self.display_parts.delta(
-                    (1, 0),
+                    key,
                     DisplayEvent::TextDelta {
                         mid: None,
                         part: None,
@@ -1036,8 +1066,9 @@ impl OpenAiChatNormalizer {
             self.saw_refusal = true;
             if !refusal.is_empty() {
                 self.text.push_str(refusal);
+                let key = self.reply_key(ReplyPart::Text);
                 self.display_parts.delta(
-                    (1, 0),
+                    key,
                     DisplayEvent::TextDelta {
                         mid: None,
                         part: None,
@@ -1300,10 +1331,10 @@ impl OpenAiChatNormalizer {
         let mut content = Vec::new();
         let mut keys = Vec::new();
         if !self.reasoning.is_empty() || (self.openrouter && !self.reasoning_details.is_empty()) {
-            keys.push((0, 0));
+            keys.push(self.reply_key(ReplyPart::Reasoning));
         }
         if !self.text.is_empty() {
-            keys.push((1, 0));
+            keys.push(self.reply_key(ReplyPart::Text));
         }
         if self.openrouter && (!self.reasoning.is_empty() || !self.reasoning_details.is_empty()) {
             content.push(ContentBlock::RedactedReasoning {
@@ -1325,6 +1356,10 @@ impl OpenAiChatNormalizer {
             content.push(ContentBlock::Text {
                 text: std::mem::take(&mut self.text).into(),
             });
+        }
+        // The text and reasoning accumulators stay whole. Only their two positions can swap.
+        if self.first_part == Some(ReplyPart::Text) && content.len() == 2 {
+            content.swap(0, 1);
         }
         // Tool arguments are parsed here, from `finish()` at EOF, which is after the chunk that
         // carried `finish_reason`. So a `length` finish is already known when a buffer fails to
