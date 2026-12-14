@@ -1,0 +1,1 @@
+{"method":"session.send","params":{"content":[{"type":"upload","upload_id":"ab59b5064fced936a40e0cc0db8550ef0c4aef8148c8fc37c8a9f7292174027d"}],"delivery":["idle_start"],"prompt":"Look at the sample picture.","send_id":"chat-views-picture"}}

@@ -97,16 +97,17 @@ fn scope_fixture_stamps(reference: &str) -> (RouteStamp, RouteStamp) {
     )
 }
 
-/// Publish both records through the supervised owner's real scope.sync, then require
+/// Publish the records through the supervised owner's real scope.sync, then require
 /// its correlated daemon acknowledgement before opening any scope fixture route.
-async fn publish_scope_fixtures(path: &Path, events: &Path) -> Result<(), HarnessError> {
+async fn publish_scope_fixtures(
+    path: &Path,
+    events: &Path,
+    records: &Value,
+) -> Result<(), HarnessError> {
     let staging = path.with_extension("staging");
-    std::fs::write(
-        &staging,
-        serde_json::to_vec(&scope_fixture_records()).unwrap(),
-    )
-    .and_then(|_| std::fs::rename(&staging, path))
-    .map_err(|error| HarnessError::new(format!("publishing scope fixtures: {error}")))?;
+    std::fs::write(&staging, serde_json::to_vec(records).unwrap())
+        .and_then(|_| std::fs::rename(&staging, path))
+        .map_err(|error| HarnessError::new(format!("publishing scope fixtures: {error}")))?;
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let reply = std::fs::read_to_string(events)
@@ -122,7 +123,7 @@ async fn publish_scope_fixtures(path: &Path, events: &Path) -> Result<(), Harnes
                 && reply["body_json"]["results"]
                     .as_array()
                     .is_some_and(|results| {
-                        results.len() == 2
+                        results.len() == records.as_array().unwrap().len()
                             && results.iter().all(|result| {
                                 result["outcome"]
                                     .as_str()
@@ -157,8 +158,10 @@ fn caller_module_nonce<'a>(
         .strip_prefix("reserved:")
         .ok_or_else(|| HarnessError::new("expected a reserved module principal"))?;
     let nonce = match module {
-        OWNER_MODULE => owner_nonce.to_path_buf(),
-        SENDER_MODULE => owner_nonce.with_file_name("sender.nonce"),
+        OWNER_MODULE | quick_session_direct::OWNER => owner_nonce.to_path_buf(),
+        SENDER_MODULE | quick_session_direct::CHAT_VIEWS => {
+            owner_nonce.with_file_name("sender.nonce")
+        }
         HEAD_SENDER_MODULE => owner_nonce.with_file_name("head-sender.nonce"),
         STRANGER_MODULE => owner_nonce.with_file_name("stranger.nonce"),
         "magic-context" => owner_nonce.with_file_name("reader.nonce"),
@@ -367,6 +370,8 @@ mod held_late_results;
 mod keep_warm;
 #[path = "llm_runner_conformance/output_refs.rs"]
 mod output_refs;
+#[path = "llm_runner_conformance/quick_session_direct.rs"]
+mod quick_session_direct;
 #[path = "llm_runner_conformance/reader_identity.rs"]
 mod reader_identity;
 /// Retention deletion scenarios on the same real-daemon rig. They move the daemon's clock
@@ -2138,6 +2143,7 @@ struct BrocaSubject {
     /// bytes turns it off.
     test_tool_routes: bool,
     reserved_reader: bool,
+    quick_session_direct: bool,
     #[cfg(feature = "test-clock")]
     bus: Option<Arc<bus::BusRig>>,
 }
@@ -2166,13 +2172,19 @@ impl BrocaSubject {
             process_kills_disabled: false,
             test_tool_routes: true,
             reserved_reader: false,
+            quick_session_direct: false,
             #[cfg(feature = "test-clock")]
             bus: None,
         }
     }
 
     fn raw_bind_identity(&self, session: &str) -> broca_protocol::BindIdentity {
-        broca_protocol::BindIdentity::new(self.project_root.clone(), HARNESS, session)
+        let harness = if self.quick_session_direct {
+            "broca"
+        } else {
+            HARNESS
+        };
+        broca_protocol::BindIdentity::new(self.project_root.clone(), harness, session)
     }
 
     fn bind_identity(&self, session: &str) -> broca_protocol::BindIdentity {
@@ -2311,6 +2323,11 @@ impl BrocaSubject {
             }
         });
         let mut config = config;
+        let scopes = if self.quick_session_direct {
+            quick_session_direct::configure_callers(&mut config, &self.project_root)
+        } else {
+            scope_fixture_records()
+        };
         if self.reserved_reader {
             config["modules"]["magic-context"] = json!({
                 "program": sibling_bin("fake-aft-stub", "FAKE_AFT_STUB_BIN"),
@@ -2432,7 +2449,7 @@ impl BrocaSubject {
             .shared
             .fixture_connections
             .register_runner(connection_file.clone(), shared_fixtures && !routed);
-        publish_scope_fixtures(&scope_sync, &scope_events).await?;
+        publish_scope_fixtures(&scope_sync, &scope_events, &scopes).await?;
         Ok(Live {
             daemon: Mutex::new(Some(daemon)),
             connection_file,
@@ -7665,6 +7682,7 @@ mod held_call_tests {
             process_kills_disabled: true,
             test_tool_routes: false,
             reserved_reader: false,
+            quick_session_direct: false,
             #[cfg(feature = "test-clock")]
             bus: None,
         }
