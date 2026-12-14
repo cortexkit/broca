@@ -3,9 +3,13 @@ use super::*;
 mod projection;
 
 async fn closed_run() -> Module {
+    closed_run_with_view_cap(1).await
+}
+
+async fn closed_run_with_view_cap(bytes: u64) -> Module {
     let m = module_with_runtime(
         |gate| Arc::new(executor(vec![text_step("a1", "one")], Some(gate))),
-        |runtime| runtime.with_view_bytes_for_test(1),
+        |runtime| runtime.with_view_bytes_for_test(bytes),
     )
     .await;
     active(

@@ -53,6 +53,31 @@ pub use crate::closed_view_load::view as load_stored_view;
 mod plan_reads;
 pub(crate) use expiry::ExpiryRead;
 
+/// The pinned log length sizes the buffer freed while replaying the log. Wait until the
+/// projected ledger is also gone so the tick can reclaim both allocations.
+struct ClosedProjection<B> {
+    ledger: broca_session_store::session::ProjectedLedger<B>,
+    _relief: crate::memory_relief::AfterFree,
+}
+
+impl<B: broca_session_store::backend::SessionBackend> ClosedProjection<B> {
+    fn new(ledger: broca_session_store::session::ProjectedLedger<B>) -> Self {
+        let relief = crate::memory_relief::AfterFree::new(ledger.position().len);
+        Self {
+            ledger,
+            _relief: relief,
+        }
+    }
+}
+
+impl<B> std::ops::Deref for ClosedProjection<B> {
+    type Target = broca_session_store::session::ProjectedLedger<B>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.ledger
+    }
+}
+
 /// What the module needs to serve sessions kept in the session store. Keys are installed into
 /// the shared runtime as they arrive, so already-open sessions see new setup name spaces too.
 pub struct StoreRuntime {

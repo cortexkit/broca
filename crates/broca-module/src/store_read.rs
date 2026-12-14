@@ -497,6 +497,9 @@ pub struct StoredView<B: SessionBackend> {
     view: Box<broca_session_store::session::SessionView<B>>,
     stream_head: tokio::sync::OnceCell<ViewHead>,
     position: broca_session_store::session::Position,
+    sealed_bytes_at_load: u64,
+    // The last Arc drops the view before signalling, even if it outlives its cache entry.
+    relief: crate::memory_relief::AfterFree,
 }
 
 /// A local stored snapshot shared by expiry, recovery and page serving.
@@ -528,11 +531,21 @@ impl<B: SessionBackend> StoredView<B> {
         position: broca_session_store::session::Position,
         known: Option<Option<broca_core::Cursor>>,
     ) -> Self {
+        let held = view.held_bytes();
+        let relief = crate::memory_relief::AfterFree::new(
+            std::mem::size_of_val(view.as_ref()) as u64 + held.total() as u64,
+        );
         Self {
             view,
             stream_head: tokio::sync::OnceCell::new_with(known.map(|head| ViewHead(Ok(head)))),
             position,
+            sealed_bytes_at_load: held.sealed_entries as u64,
+            relief,
         }
+    }
+
+    pub(crate) fn counted_load_bytes(&self) -> u64 {
+        self.relief.bytes()
     }
 
     /// The probed byte position, including any harmless tail the decoder did not fold.
@@ -565,6 +578,15 @@ impl<B: SessionBackend> std::ops::Deref for StoredView<B> {
 
     fn deref(&self) -> &Self::Target {
         &self.view
+    }
+}
+
+impl<B: SessionBackend> Drop for StoredView<B> {
+    fn drop(&mut self) {
+        // Replace the initial sealed-entry size with the size at the final drop.
+        let other_bytes = self.relief.bytes() - self.sealed_bytes_at_load;
+        self.relief
+            .set_bytes(other_bytes + self.view.sealed_entries_bytes() as u64);
     }
 }
 

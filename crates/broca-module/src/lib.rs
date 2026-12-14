@@ -33,6 +33,7 @@ pub mod import_list_sources;
 pub mod late_results_puller;
 pub mod late_results_store;
 pub mod lease_sweep;
+mod memory_relief;
 pub mod memory_report;
 mod notice_yield;
 pub mod opener;

@@ -424,6 +424,7 @@ dependencies = [
  "broca-core",
  "broca-diagnostics",
  "broca-fetch-plan",
+ "broca-memory-relief",
  "broca-owner-only",
  "broca-protocol",
  "broca-provider",

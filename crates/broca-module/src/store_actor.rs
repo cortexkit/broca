@@ -872,6 +872,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             self.keep_closing_head(&life.registry).await;
         }
         let release_waiter = self.release_waiter.take();
+        let held_bytes = self.memory().session.holders.total;
         // Everything but the session is dropped here, before the lease, as the whole actor was.
         let session = self.into_session();
         if untouched {
@@ -887,6 +888,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         } else {
             drop(session);
         }
+        crate::memory_relief::note_large_free(held_bytes);
         let deleted = matches!(exit, Exit::Expired(_))
             && close.is_some()
             && expiry::delete(&life.registry, &key).await;

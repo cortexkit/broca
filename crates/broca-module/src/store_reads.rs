@@ -951,7 +951,7 @@ impl<B: broca_session_store::backend::SessionBackend> CachedBytes
     for crate::store_read::StoredView<B>
 {
     fn loaded_bytes(&self) -> u64 {
-        std::mem::size_of::<SessionView<B>>() as u64 + SessionView::<B>::loaded_bytes(self)
+        self.counted_load_bytes()
     }
 
     fn grown_bytes(&self) -> u64 {

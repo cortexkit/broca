@@ -6,7 +6,7 @@ use broca_session_store::idindex::IdKind;
 use broca_session_store::record::Record;
 use broca_session_store::session::{Position, Session, StoredLedger};
 
-use super::{stored_view_reason, triple, StoreRuntime};
+use super::{stored_view_reason, triple, ClosedProjection, StoreRuntime};
 use crate::reader_admission::{self, ReadAccess, ReadPolicy};
 use crate::store_reads::{StoreReadReply, StoreReadRequest};
 use crate::store_status::{self, StatusSource};
@@ -62,6 +62,7 @@ impl StoreRuntime {
         ))
         .await
         .ok()??;
+        let ledger = ClosedProjection::new(ledger);
         if !matches!(ledger.head().residence, Residence::Local(())) || ledger.position() != at {
             return None;
         }

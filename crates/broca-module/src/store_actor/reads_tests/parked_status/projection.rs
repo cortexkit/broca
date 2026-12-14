@@ -7,6 +7,8 @@ use broca_session_store::record::{
 };
 use serde_json::json;
 
+mod memory_relief;
+
 fn send(id: &str, key: &str, principal: Option<BindPrincipal>) -> StoreReadRequest {
     StoreReadRequest::SendStatus {
         own_run: RunId(id.into()),
@@ -399,10 +401,46 @@ async fn closed_status_projection_uses_the_carrier_key_only_for_legacy_tool_resu
     assert!(steer["delivered"].get("call_key").is_none());
 }
 
+async fn write_status_fixture(
+    m: &Module,
+    messages: usize,
+) -> broca_session_store::synthetic::Written {
+    use broca_session_store::synthetic::{self, Shape};
+
+    let mut writer = m.writer().await;
+    let mut start = writer.find_run_start("r1").await.unwrap().unwrap();
+    let mut end = writer
+        .find_id(broca_session_store::idindex::IdKind::RunId, "r1")
+        .await
+        .unwrap()
+        .into_iter()
+        .find_map(|(_, record)| match record {
+            Record::RunEnd(end) => Some(end),
+            _ => None,
+        })
+        .unwrap();
+    start.run_id = "final".into();
+    start.send_id = Some("final".into());
+    start.submission_id = None;
+    end.run_id = "final".into();
+    let written = synthetic::write(&mut writer, &Shape::production(messages))
+        .await
+        .unwrap();
+    assert!(written.messages >= messages);
+    writer
+        .append(
+            &[Record::RunStart(Box::new(start)), Record::RunEnd(end)],
+            true,
+        )
+        .await
+        .unwrap();
+    writer.close().await.unwrap();
+    written
+}
+
 #[test]
 #[ignore = "synthetic 40k-message allocation measurement"]
 fn closed_status_projection_40k_peak() {
-    use broca_session_store::synthetic::{self, Shape};
     use broca_test_support::alloc::Group;
 
     let group = Group::new();
@@ -413,21 +451,7 @@ fn closed_status_projection_40k_peak() {
         .unwrap();
     rt.block_on(async {
         let m = closed_run().await;
-        let mut writer = m.writer().await;
-        let mut start = writer.find_run_start("r1").await.unwrap().unwrap();
-        let mut end = writer.find_id(broca_session_store::idindex::IdKind::RunId, "r1").await.unwrap()
-            .into_iter().find_map(|(_, record)| match record {
-                Record::RunEnd(end) => Some(end),
-                _ => None,
-            }).unwrap();
-        start.run_id = "final".into();
-        start.send_id = Some("final".into());
-        start.submission_id = None;
-        end.run_id = "final".into();
-        let written = synthetic::write(&mut writer, &Shape::production(40_000)).await.unwrap();
-        assert!(written.messages >= 40_000);
-        writer.append(&[Record::RunStart(Box::new(start)), Record::RunEnd(end)], true).await.unwrap();
-        writer.close().await.unwrap();
+        let written = write_status_fixture(&m, 40_000).await;
 
         let before = loads(&m);
         for (operation, request) in [("run.status", run("run-0005")), ("send_status", send("final", "final", None))] {
