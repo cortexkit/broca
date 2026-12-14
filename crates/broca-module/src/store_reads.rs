@@ -161,9 +161,12 @@ impl StoreReadRequest {
         }
     }
 
-    /// Authorization that can be answered by position-checked owner and plan facts alone.
+    /// Authorization for a closed session uses projected owner, plan and send receipt facts.
     pub(crate) fn keeps_authorization(&self) -> bool {
-        matches!(self, Self::AuthorizationChecks | Self::AuthorizationRead(_))
+        matches!(
+            self,
+            Self::AuthorizationOwnership | Self::AuthorizationChecks | Self::AuthorizationRead(_)
+        )
     }
 
     pub(crate) fn is_authorization(&self) -> bool {

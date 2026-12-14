@@ -12,6 +12,8 @@ use broca_records::{
 use broca_session_loop::{owner, parts::Parts, plan};
 use broca_session_store::{
     backend::SessionBackend,
+    fold::operations::Operations,
+    head::Residence,
     held::{serde_heap_bytes, HeldBytes},
     session::{Position, Session},
 };
@@ -24,6 +26,8 @@ const MAX_ENTRIES: usize = 4096;
 // Budget 8 KiB each for 1,024 closed sessions. Most entries are smaller; sessions with many
 // principals, senders or readers can still exceed the budget for one entry.
 const MAX_BYTES: usize = 8 * 1024 * 1024;
+// Rebuild ownership for large plans from the ledger rather than retaining their full plans.
+const MAX_FULL_OWNERSHIP_BYTES: usize = 8 * 1024;
 
 #[derive(Default)]
 pub(crate) struct AuthorizationCache(Mutex<Kept>);
@@ -46,6 +50,7 @@ struct Entry {
 
 pub(crate) struct AuthorizationFacts {
     ownership: Option<OwnershipChecks>,
+    full_ownership: Option<SessionOwnershipV1>,
     read_policy: Option<ReadPolicy>,
 }
 
@@ -119,18 +124,38 @@ impl OwnershipChecks {
 }
 
 impl AuthorizationFacts {
+    pub(crate) fn read_policy(&self) -> Option<&ReadPolicy> {
+        self.read_policy.as_ref()
+    }
+
     pub(crate) fn reply(
         &self,
         session: &str,
         request: &StoreReadRequest,
     ) -> Option<StoreReadReply> {
         match request {
+            StoreReadRequest::AuthorizationOwnership => {
+                Some(StoreReadReply::AuthorizationOwnership(Ok(self
+                    .full_ownership
+                    .as_ref()?
+                    .clone())))
+            }
             StoreReadRequest::AuthorizationChecks => Some(StoreReadReply::AuthorizationChecks(Ok(
                 Box::new(self.ownership.as_ref()?.clone()),
             ))),
             StoreReadRequest::AuthorizationRead(access) => {
+                let policy = self.read_policy.as_ref()?;
                 let decision =
-                    reader_admission::decide(session, self.read_policy.as_ref()?, access, None)?;
+                    reader_admission::decide(session, policy, access, None).or_else(|| {
+                        // A caller the plan does not name cannot prove ownership of a send.
+                        crate::store_status::authorization_send_granted(
+                            access.principal.as_ref(),
+                            &policy.senders(),
+                        )
+                        .is_none()
+                        .then(|| reader_admission::decide(session, policy, access, Some(false)))
+                        .flatten()
+                    })?;
                 Some(StoreReadReply::AuthorizationRead(decision))
             }
             _ => None,
@@ -145,6 +170,7 @@ impl AuthorizationFacts {
                 .as_ref()
                 .map_or(0, OwnershipChecks::heap_bytes)
             + self.read_policy.as_ref().map_or(0, ReadPolicy::heap_bytes)
+            + self.full_ownership.as_ref().map_or(0, ownership_bytes)
     }
 }
 
@@ -187,28 +213,58 @@ impl AuthorizationCache {
         session: &Session<B>,
         parts: &dyn Parts,
         first: Option<&FirstEpisodeV1>,
-    ) -> Arc<AuthorizationFacts> {
-        let position = session.position();
-        let previous = self.get(key, class, position);
-        if let Some(facts) = &previous {
-            if facts.ownership.is_some() && facts.read_policy.is_some() {
-                return Arc::clone(facts);
-            }
+    ) {
+        if matches!(session.head().residence, Residence::Local(())) {
+            self.learn_fold(
+                key,
+                class,
+                session.position(),
+                &session.operations,
+                parts,
+                first,
+            );
         }
-        let facts = Arc::new(AuthorizationFacts {
+    }
+
+    pub(crate) fn learn_fold(
+        &self,
+        key: &BindIdentity,
+        class: StorageClass,
+        position: Position,
+        operations: &Operations,
+        parts: &dyn Parts,
+        first: Option<&FirstEpisodeV1>,
+    ) -> Arc<AuthorizationFacts> {
+        let previous = self.get(key, class, position);
+        if let Some(facts) = previous
+            .as_ref()
+            .filter(|facts| facts.full_ownership.is_some() && facts.read_policy.is_some())
+        {
+            return Arc::clone(facts);
+        }
+        let full_ownership = previous
+            .as_ref()
+            .and_then(|facts| facts.full_ownership.clone())
+            .or_else(|| ownership(operations, parts, first).ok());
+        let facts = AuthorizationFacts {
             ownership: previous
                 .as_ref()
                 .and_then(|facts| facts.ownership.clone())
-                .or_else(|| {
-                    ownership(session, parts, first)
-                        .ok()
-                        .map(OwnershipChecks::project)
-                }),
+                .or_else(|| full_ownership.clone().map(OwnershipChecks::project)),
+            full_ownership,
             read_policy: previous
                 .as_ref()
                 .and_then(|facts| facts.read_policy.clone())
-                .or_else(|| reader_admission::read_policy(session, parts).ok()),
-        });
+                .or_else(|| {
+                    reader_admission::read_policy_from_fold(
+                        &broca_core::session_addr(key),
+                        operations,
+                        parts,
+                    )
+                    .ok()
+                }),
+        };
+        let facts = Arc::new(facts);
         if facts.ownership.is_some() || facts.read_policy.is_some() {
             self.keep(key, class, position, Arc::clone(&facts));
         }
@@ -220,14 +276,26 @@ impl AuthorizationCache {
         key: &BindIdentity,
         class: StorageClass,
         position: Position,
-        facts: Arc<AuthorizationFacts>,
+        mut facts: Arc<AuthorizationFacts>,
     ) {
         let key_bytes = Self::key_bytes(key);
+        if facts.full_ownership.as_ref().is_some_and(|owner| {
+            std::mem::size_of::<SessionOwnershipV1>() + ownership_bytes(owner)
+                > MAX_FULL_OWNERSHIP_BYTES
+                || key_bytes + facts.estimated_bytes() > MAX_BYTES
+        }) {
+            facts = Arc::new(AuthorizationFacts {
+                ownership: facts.ownership.clone(),
+                full_ownership: None,
+                read_policy: facts.read_policy.clone(),
+            });
+        }
         let facts =
             if key_bytes + facts.estimated_bytes() > MAX_BYTES && facts.read_policy.is_some() {
                 // An oversized ownership summary need not displace the smaller read policy.
                 Arc::new(AuthorizationFacts {
                     ownership: None,
+                    full_ownership: None,
                     read_policy: facts.read_policy.clone(),
                 })
             } else {
@@ -289,12 +357,11 @@ impl AuthorizationCache {
     }
 }
 
-fn ownership<B: SessionBackend>(
-    session: &Session<B>,
+fn ownership(
+    operations: &Operations,
     parts: &dyn Parts,
     first: Option<&FirstEpisodeV1>,
 ) -> Result<SessionOwnershipV1, String> {
-    let operations = &session.operations;
     let Some(first) = first.filter(|first| {
         !operations.owner.awaiting_import_admission()
             && operations
@@ -317,6 +384,15 @@ fn ownership<B: SessionBackend>(
         });
     }
     Ok(ownership)
+}
+
+fn ownership_bytes(owner: &SessionOwnershipV1) -> usize {
+    serde_heap_bytes(owner)
+        + owner
+            .first_episode
+            .as_ref()
+            .and_then(|episode| episode.plan.as_deref())
+            .map_or(0, frozen_plan_bytes)
 }
 
 /// The bytes of the frozen first plan, which `FirstEpisodeV1` skips during serialization.

@@ -17,6 +17,8 @@ use broca_session_store::{
 use broca_wire::{plan_view::PlanViewResponse, BaselineReply};
 use std::sync::Arc;
 
+mod authorization;
+
 const CLASS: StorageClass = StorageClass::Ordinary;
 
 fn runtime(m: &Module) -> Arc<StoreRuntime> {

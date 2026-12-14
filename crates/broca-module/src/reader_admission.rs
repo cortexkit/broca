@@ -5,8 +5,11 @@ use std::sync::Arc;
 use broca_protocol::{BindPrincipal, RunId};
 use broca_records::record::{OpaqueJson, PlanManifest};
 use broca_session_loop::parts::Parts;
-use broca_session_store::{backend::SessionBackend, session::Session};
+use broca_session_store::{
+    backend::SessionBackend, fold::operations::Operations, session::Session,
+};
 use cortexkit_role_llm_runner::app_readers::{self, ReadAdmission};
+use cortexkit_role_llm_runner::delivery_order::PlanSender;
 use serde_json::{Map, Value};
 
 use crate::serve::ServeError;
@@ -76,7 +79,7 @@ impl ReadPlan {
             Ok(full) => full,
             Err(error) => return Self::Invalid(error.to_string().into_boxed_str()),
         };
-        // Read admission reads only each sender's `module`. A sender's notice templates can run
+        // Read admission needs only the sender module and its predecessor. Notice templates can run
         // to tens of kilobytes, and a closed session's head kept for `session.head` (see
         // `store_head::KeptHeads`) holds this policy with two plans, so keep the modules alone
         // when the stored list parses. A list that doesn't parse stays as stored, so admission
@@ -86,7 +89,11 @@ impl ReadPlan {
             .map(|senders| {
                 senders
                     .into_iter()
-                    .map(|sender| serde_json::json!({ "module": sender.module }))
+                    .map(|sender| {
+                        let mut grant = PlanSender::new(sender.module);
+                        grant.succeeds = sender.succeeds;
+                        serde_json::to_value(grant).expect("serialize sender grant")
+                    })
                     .collect::<Vec<_>>()
             });
         let mut projection = Map::new();
@@ -153,16 +160,33 @@ impl ReadPolicy {
         latest: Option<Arc<PlanManifest>>,
         accepted: Option<Arc<PlanManifest>>,
     ) -> Result<Self, ServeError> {
+        Self::from_fold(
+            &session.address().0,
+            &session.operations,
+            parts,
+            ownership,
+            latest,
+            accepted,
+        )
+    }
+
+    fn from_fold(
+        addr: &str,
+        operations: &Operations,
+        parts: &dyn Parts,
+        ownership: broca_core::SessionOwnershipV1,
+        latest: Option<Arc<PlanManifest>>,
+        accepted: Option<Arc<PlanManifest>>,
+    ) -> Result<Self, ServeError> {
         let effective = match latest {
             Some(manifest) => Some(manifest),
-            None => session
-                .operations
+            None => operations
                 .owner
                 .first_start
                 .as_ref()
                 .map(|start| {
                     broca_session_loop::run::frozen_manifest(start, parts).map_err(|error| {
-                        tracing::warn!(session = %session.address().0, run_id = %start.run_id, error = ?error, "could not read the first run's plan for read admission");
+                        tracing::warn!(session = %addr, run_id = %start.run_id, error = ?error, "could not read the first run's plan for read admission");
                         ServeError::Transient("broca could not read this session's plan. Try again.".into())
                     })
                 })
@@ -205,6 +229,16 @@ impl ReadPolicy {
             + self.effective.heap_bytes()
             + self.accepted.heap_bytes()
     }
+
+    /// Attribution uses the accepted sender list, just as a live lookup does. An invalid
+    /// list admits no sender; `decide` separately handles an invalid reader policy.
+    pub(crate) fn senders(&self) -> Vec<PlanSender> {
+        self.accepted
+            .decode()
+            .ok()
+            .and_then(|plan| cortexkit_role_llm_runner::delivery_order::plan_senders(&plan).ok())
+            .unwrap_or_default()
+    }
 }
 
 /// The read policy of `session`, as [`admit`] reads it.
@@ -212,31 +246,38 @@ pub(crate) fn read_policy<B: SessionBackend>(
     session: &Session<B>,
     parts: &dyn Parts,
 ) -> Result<ReadPolicy, ServeError> {
-    let ownership = broca_session_loop::owner::ownership(&session.operations.owner)
+    read_policy_from_fold(&session.address().0, &session.operations, parts)
+}
+
+pub(crate) fn read_policy_from_fold(
+    addr: &str,
+    operations: &Operations,
+    parts: &dyn Parts,
+) -> Result<ReadPolicy, ServeError> {
+    let ownership = broca_session_loop::owner::ownership(&operations.owner)
         .map_err(|error| {
-            tracing::warn!(session = %session.address().0, run_id = ?session.operations.run.as_ref().map(|run| &run.run_id), ?error, "read session ownership for read admission");
+             tracing::warn!(session = %addr, run_id = ?operations.run.as_ref().map(|run| &run.run_id), ?error, "read session ownership for read admission");
             ServeError::Transient("broca could not check who owns this session. Try again.".into())
         })?;
-    let latest = session
-        .operations
+    let latest = operations
         .run
         .as_ref()
         .and_then(|run| run.start.as_ref())
         .map(|start| {
             broca_session_loop::run::frozen_manifest(start, parts).map_err(|error| {
-                tracing::warn!(session = %session.address().0, run_id = %start.run_id, error = ?error, "could not read the latest run's plan for read admission");
+                tracing::warn!(session = %addr, run_id = %start.run_id, error = ?error, "could not read the latest run's plan for read admission");
                 ServeError::Transient("broca could not read this session's plan. Try again.".into())
             })
         })
         .transpose()
         ?
         .flatten();
-    let accepted = broca_session_loop::plan::sender_manifest(&session.operations, parts)
+    let accepted = broca_session_loop::plan::sender_manifest(operations, parts)
         .map_err(|error| {
-            tracing::warn!(session = %session.address().0, run_id = ?session.operations.run.as_ref().map(|run| &run.run_id), ?error, "read the accepted plan for read admission");
+            tracing::warn!(session = %addr, run_id = ?operations.run.as_ref().map(|run| &run.run_id), ?error, "read the accepted plan for read admission");
             ServeError::Transient("broca could not read this session's plan. Try again.".into())
         })?;
-    ReadPolicy::new(session, parts, ownership, latest, accepted)
+    ReadPolicy::from_fold(addr, operations, parts, ownership, latest, accepted)
 }
 
 /// Runs before page, status or stream work. A stored caller supplies the same cached view its

@@ -45,6 +45,7 @@ use crate::store_actor::{Lifecycle, StoreActor};
 /// The capacity of a store session's command channel.
 const COMMANDS: usize = 64;
 
+mod authorization;
 #[path = "store_expiry.rs"]
 mod expiry;
 mod parked_status;
@@ -833,6 +834,13 @@ impl StoreRuntime {
         .map(Box::new)?;
         if view.position() == position {
             // Hold the view on the heap before reading any ledger or setup data it needs.
+            self.authorization.learn(
+                key,
+                class,
+                &view,
+                self.parts_for(class, view.head().cipher()),
+                None,
+            );
             Box::pin(self.learn_plan_reads(key, class, &view, false)).await;
             Box::pin(self.learn_parked_status(key, class, &view)).await;
         }
@@ -1129,27 +1137,27 @@ impl StoreRuntime {
             }
             probed => probed,
         };
-        if request.keeps_authorization() && !reached_actor && registry.slot_state(key).is_none() {
-            let at = match (probed.as_ref(), expiry.unexpired_position) {
-                (Some(view), _) => Some(view.position()),
-                // Do not test authorization against a different position from the one checked
-                // by expiry when retention had to establish that it was not due.
-                (None, Some(at)) => Some(at),
-                (None, None) => Session::stored_position(
-                    &self.backend(class),
-                    &SessionAddr(broca_core::session_addr(key)),
-                    self.deployment(),
-                )
-                .await
-                .ok()
-                .flatten(),
-            };
-            position = at;
-            if let Some(at) = at.filter(|_| registry.slot_state(key).is_none()) {
-                if let Some(reply) = self
-                    .authorization
-                    .get(key, class, at)
-                    .and_then(|facts| facts.reply(&broca_core::session_addr(key), &request))
+        if request.keeps_authorization()
+            && probed.is_none()
+            && !reached_actor
+            && registry.slot_state(key).is_none()
+        {
+            let current = Session::stored_position(
+                &self.backend(class),
+                &SessionAddr(broca_core::session_addr(key)),
+                self.deployment(),
+            )
+            .await
+            .ok()
+            .flatten();
+            position = expiry.unexpired_position.or(current);
+            if let Some(at) = current.filter(|at| {
+                registry.slot_state(key).is_none()
+                    && (class != StorageClass::Ephemeral || expiry.unexpired_position == Some(*at))
+            }) {
+                if let Some(reply) =
+                    Box::pin(self.read_closed_authorization(registry, key, class, at, &request))
+                        .await
                 {
                     return Ok(Some((reply, Some(at))));
                 }
@@ -1170,8 +1178,24 @@ impl StoreRuntime {
         };
         drop(view_timing);
         let Some(view) = current else {
+            if request.keeps_authorization() && position.is_some() {
+                // A pinned session can disappear during the projection. Do not treat it
+                // as an address that never had an owner.
+                if self.policy_deleted_without_head(key) {
+                    return Err(crate::serve::ServeError::UnknownSession);
+                }
+                return Err(view_error(key, SessionError::Missing).into());
+            }
             return Ok(None);
         };
+        // A re-probe of a moved head must not authorize from a cut retention did not check.
+        if request.keeps_authorization()
+            && expiry
+                .unexpired_position
+                .is_some_and(|at| at != view.position())
+        {
+            return Err(view_error(key, SessionError::Moved).into());
+        }
         if !request.is_authorization() && recovery_changes_reads(&view) {
             // The actor closed before answering. Refuse rather than serve a pre-recovery
             // snapshot; a later read will reopen it through the same barrier.
@@ -1188,21 +1212,7 @@ impl StoreRuntime {
         {
             self.keep_parked_status(key, class, &view);
         }
-        let retained = served_at.map(|_| {
-            self.authorization.learn(
-                key,
-                class,
-                &view,
-                self.parts_for(class, view.head().cipher()),
-                None,
-            )
-        });
-        let reply = match retained
-            .and_then(|facts| facts.reply(&broca_core::session_addr(key), &request))
-        {
-            Some(reply) => reply,
-            None => self.read_stored(key, class, &view, slot, &request).await,
-        };
+        let reply = self.read_stored(key, class, &view, slot, &request).await;
         if let Some(served) = served {
             *served = Some(view);
         }

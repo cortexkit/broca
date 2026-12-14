@@ -2397,6 +2397,7 @@ async fn closed_authorization_ownership_after_idle_close_loads_no_view() {
     );
     let runtime = m.runtime();
     let before = runtime.views().memory(|_| 0).loads;
+    let log_reads = runtime.log_reads.load(Ordering::Relaxed);
     let checks = m.registry.bind_checks(&m.key).await.unwrap();
     assert_eq!(checks.owner, fresh.for_owner_access());
     assert!(checks.has_first_episode);
@@ -2408,6 +2409,16 @@ async fn closed_authorization_ownership_after_idle_close_loads_no_view() {
     assert_eq!(
         m.registry.session_ownership_for_bind(&m.key).await,
         Some(fresh)
+    );
+    assert_eq!(
+        runtime.views().memory(|_| 0).loads,
+        before,
+        "full ownership after idle close loaded a whole view"
+    );
+    assert_eq!(
+        runtime.log_reads.load(Ordering::Relaxed),
+        log_reads,
+        "actor close had already learned the full ownership"
     );
 }
 

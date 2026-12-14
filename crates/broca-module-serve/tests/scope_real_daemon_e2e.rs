@@ -2325,6 +2325,22 @@ async fn a_new_head_runs_two_turns_across_a_restart_in_the_new_storage() {
     .await
     .unwrap();
     second.sync_scope().await;
+    // The restarted daemon has no live actor for this completed chat. Attestation of a
+    // carrier allowed to open the scope does not make it the chat's first sender.
+    let carrier = second.connect_as(CARRIER, &second.carrier_nonce).await;
+    let carrier_route = open_scoped(&carrier, &session).await.unwrap();
+    for _ in 0..2 {
+        let error = carrier
+            .route_request(
+                &carrier_route,
+                serde_json::to_vec(&serde_json::json!({"method":"session.read","params":{}}))
+                    .unwrap(),
+            )
+            .await
+            .expect_err("a carrier cannot read another sender's closed chat");
+        assert!(error.to_string().contains("sender_not_owner"), "{error}");
+    }
+    drop(carrier);
     let owner = second.connect_as(OWNER, &second.owner_nonce).await;
     let route = open_scoped(&owner, &session).await.unwrap();
     let reply = scope_request(

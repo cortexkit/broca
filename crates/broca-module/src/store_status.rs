@@ -2218,25 +2218,54 @@ pub(crate) async fn authorization_own_send<B: SessionBackend>(
     };
     let senders = broca_session_loop::plan::senders(&session.operations, parts)
         .map_err(|error| plan_unreadable(&session.head().triple, run, error))?;
-    // Reject unrelated callers before looking up the send's recorded sender.
-    if !senders.iter().any(|entry| matches!(sender, broca_protocol::BindPrincipal::Reserved { module_id } if broca_protocol::same_module(module_id, &entry.module))) {
+    authorization_own_send_from(
+        &StatusSource::session(session),
+        run,
+        send_id,
+        Some(sender),
+        &senders,
+    )
+    .await
+}
+
+pub(crate) async fn authorization_own_send_from<B: SessionBackend>(
+    source: &StatusSource<'_, B>,
+    run: &RunId,
+    send_id: &str,
+    principal: Option<&broca_protocol::BindPrincipal>,
+    senders: &[cortexkit_role_llm_runner::delivery_order::PlanSender],
+) -> Result<bool, crate::serve::ServeError> {
+    let Some(sender) = authorization_send_granted(principal, senders) else {
         return Ok(false);
-    }
-    let source = StatusSource::session(session);
-    let lookup = SendLookup { source: &source };
+    };
+    let lookup = SendLookup { source };
     let Ok((run, recorded)) = lookup
-        .retry_run_id(run, send_id, sender, &senders)
+        .retry_run_id(run, send_id, sender, senders)
         .await
-        .map_err(|error| error.serve(&session.head().triple, Some(&run.0)))?
+        .map_err(|error| error.serve(&source.head().triple, Some(&run.0)))?
     else {
         return Ok(false);
     };
     Ok(lookup
         .recorded_sender(&run)
         .await
-        .map_err(|error| error.serve(&session.head().triple, Some(&run.0)))?
+        .map_err(|error| error.serve(&source.head().triple, Some(&run.0)))?
         .as_ref()
         == Some(&recorded))
+}
+
+/// Only a named, attested sender can present an own-send proof.
+pub(crate) fn authorization_send_granted<'a>(
+    principal: Option<&'a broca_protocol::BindPrincipal>,
+    senders: &[cortexkit_role_llm_runner::delivery_order::PlanSender],
+) -> Option<&'a broca_protocol::BindPrincipal> {
+    let sender @ broca_protocol::BindPrincipal::Reserved { module_id } = principal? else {
+        return None;
+    };
+    senders
+        .iter()
+        .any(|entry| broca_protocol::same_module(module_id, &entry.module))
+        .then_some(sender)
 }
 
 fn plan_unreadable(

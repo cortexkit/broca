@@ -125,13 +125,14 @@ fn closed_authorization_compacts_mason_and_head_fixtures() {
         assert_eq!(projected.first_plan_identity.as_deref(), Some("plan"));
         assert_eq!(projected.owner, full.for_owner_access());
         let weak = Arc::downgrade(&manifest);
-        drop((full, manifest));
+        drop(manifest);
         cache.keep(
             &key,
             class,
             position(),
             Arc::new(AuthorizationFacts {
                 ownership: Some(projected),
+                full_ownership: Some(full),
                 read_policy: Some(policy),
             }),
         );
@@ -175,6 +176,7 @@ fn closed_authorization_evicts_by_bytes_and_skips_oversized_ownership() {
                 first_senders: vec!["x".repeat(bytes)],
                 ..Default::default()
             }),
+            full_ownership: None,
             read_policy: Some(ReadPolicy::with_manifest(&manifest(1, 1))),
         })
     };

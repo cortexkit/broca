@@ -20,17 +20,17 @@ fn accesses() -> [ReadAccess; 3] {
 }
 
 #[tokio::test]
-async fn closed_authorization_read_without_a_display_head_loads_once() {
+async fn closed_authorization_read_without_a_display_head_never_loads_a_view() {
     let (root, runtime, registry, key) = paused_closed_read_fixture("closed-read-auth-only").await;
     let loads = || runtime.views().memory(|_| 0).loads.unwrap();
     let access = &accesses()[2];
     let first = registry.authorize_session_read(&key, access).await;
-    assert_eq!(loads(), 1, "a cold closed session must be read once");
+    assert_eq!(loads(), 0, "cold authorization must not load a whole view");
     let again = registry.authorize_session_read(&key, access).await;
     assert_eq!(format!("{again:?}"), format!("{first:?}"));
     assert_eq!(
         loads(),
-        1,
+        0,
         "the retained policy must answer a repeat without a display head"
     );
     assert!(registry.slot_state(&key).is_none());
@@ -224,9 +224,9 @@ async fn closed_authorization_never_uses_a_stale_position() {
     let updated = registry.bind_checks(&key).await.unwrap().owner;
     assert_eq!(updated.episodes, initial.episodes + 1);
     assert_eq!(updated.scope.as_ref(), Some(&scope));
-    assert_eq!(loads(), before + 1, "the new position is read once");
+    assert_eq!(loads(), before, "the new position needs no whole view");
     assert_eq!(registry.bind_checks(&key).await.unwrap().owner, updated);
-    assert_eq!(loads(), before + 1, "the new position is now retained");
+    assert_eq!(loads(), before, "the new position is now retained");
     drop(registry);
     drop(runtime);
     std::fs::remove_dir_all(root).unwrap();

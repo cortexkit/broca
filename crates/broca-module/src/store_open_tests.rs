@@ -926,11 +926,10 @@ async fn authorizing_a_read_of_a_closed_paused_session_reads_no_log() {
     assert_eq!(runtime.log_reads.load(Ordering::Relaxed), 0);
     assert_eq!(loads(), before, "read authorization must not load a view");
     let views = runtime.views().memory(|_| 0);
-    assert_eq!(
-        views.loads_by_reason.unwrap()["authorization.read"].loads,
-        1,
-        "only the first cold authorization loads a view"
-    );
+    assert!(!views
+        .loads_by_reason
+        .unwrap()
+        .contains_key("authorization.read"));
     let kept = runtime.heads().counts();
     assert_eq!(kept.held.entries, 1);
     let authorization = registry

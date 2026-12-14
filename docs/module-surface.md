@@ -2260,9 +2260,10 @@ When `readers` is present, `session.head`, `session.read`, `session.plan_view`,
 `session.history`, `run.status`, `role.describe` and `session.subscribe` admit only named
 readers, the session owner, the effective plan's compaction provider, and direct local
 operator connections. Missing, unverified and unknown caller identities do not match a
-reader string. Everyone else gets `scope_owner_mismatch` before operation dispatch; a cold
-session obtains its stored view through the shared view cache to read authorization metadata,
-but never opens an actor or builds a page for a refused caller.
+reader string. Everyone else gets `scope_owner_mismatch` before operation dispatch. A closed
+session usually checks authorization from verified owner, plan and send receipt facts without
+loading a stored view. When those facts cannot be established, the ordinary stored read path
+can still refuse the request. A refused caller never opens an actor or builds a page.
 
 A durably accepted refresh changes reader admission immediately, even during a run or when
 tools and system text must wait for a later prefix or history rebuild. Reader-only changes

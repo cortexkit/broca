@@ -1,14 +1,14 @@
 //! A closed position at which the reader need not open a recovering actor before serving status.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use broca_protocol::{BindIdentity, BindPrincipal, RunId};
 use broca_records::session_storage::StorageClass;
 use broca_session_store::backend::{SessionAddr, SessionBackend};
 use broca_session_store::head::Residence;
 use broca_session_store::idindex::IdKind;
-use broca_session_store::session::{Position, Session, StoredLedger};
+use broca_session_store::session::{Position, ProjectedLedger, Session, StoredLedger};
 
 use super::StoreRuntime;
 use crate::store_reads::{StoreReadReply, StoreReadRequest};
@@ -128,6 +128,62 @@ impl StoreRuntime {
 
     pub(crate) fn parked_send_status_memory(&self) -> broca_wire::ParkedSendStatusCounts {
         self.parked_status.lock().sends.memory()
+    }
+
+    pub(super) fn parked_status_memo(
+        &self,
+        key: &BindIdentity,
+        class: StorageClass,
+        at: Position,
+        request: &StoreReadRequest,
+    ) -> Option<Arc<StatusMemo>> {
+        let mut cache = self.parked_status.lock();
+        let matches = cache
+            .entries
+            .get(key)
+            .is_some_and(|entry| entry.class == class && entry.at == at);
+        cache.sends.get(key, request, matches).or_else(|| {
+            // Actor close may already have learned the needed receipt while preparing status.
+            let StoreReadRequest::AuthorizationRead(access) = request else {
+                return None;
+            };
+            let (own_run, send_id) = access.send.as_ref()?;
+            let status = StoreReadRequest::SendStatus {
+                own_run: own_run.clone(),
+                send_id: send_id.clone(),
+                principal: None,
+            };
+            cache.sends.get(key, &status, matches)
+        })
+    }
+
+    pub(super) fn keep_projected_status_memo<B: SessionBackend>(
+        &self,
+        key: &BindIdentity,
+        class: StorageClass,
+        ledger: &ProjectedLedger<B>,
+        request: &StoreReadRequest,
+        memo: Option<StatusMemo>,
+    ) {
+        if !ledger.operations().queue.is_empty()
+            || crate::store_actor::recovery_changes_reads(ledger.operations())
+            || !matches!(ledger.head().residence, Residence::Local(()))
+            || key.project_root.as_os_str().len() + key.harness.len() + key.session.len()
+                > MAX_KEY_BYTES
+        {
+            return;
+        }
+        let at = ledger.position();
+        let safe = SafePosition {
+            class,
+            at,
+            incarnation: ledger.head().incarnation.0,
+            history_version: ledger.head().history_version,
+        };
+        Self::keep_status_position(&mut self.parked_status.lock(), key, safe);
+        if let Some(memo) = memo {
+            self.keep_status_memo(key, class, at, request, memo);
+        }
     }
 
     /// After checking session expiry, use cached run or send facts without opening a whole view
@@ -265,21 +321,7 @@ impl StoreRuntime {
         {
             return None;
         }
-        if ledger.operations().queue.is_empty()
-            && key.project_root.as_os_str().len() + key.harness.len() + key.session.len()
-                <= MAX_KEY_BYTES
-        {
-            let safe = SafePosition {
-                class,
-                at: proved,
-                incarnation: ledger.head().incarnation.0,
-                history_version: ledger.head().history_version,
-            };
-            Self::keep_status_position(&mut self.parked_status.lock(), key, safe);
-            if let Some(facts) = source.take_memo() {
-                self.keep_status_memo(key, class, proved, request, facts);
-            }
-        }
+        self.keep_projected_status_memo(key, class, &ledger, request, source.take_memo());
         Some((reply, proved))
     }
 
