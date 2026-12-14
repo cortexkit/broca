@@ -341,6 +341,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             let media = self.media.for_run();
             let media_snapshot = self.media.pin(&self.session);
             let request_shapes = self.request_shapes.clone();
+            let restart_shapes = self.restart_shapes.clone();
             let work = work.clone();
             let runtime = tokio::runtime::Handle::current();
             let task = tokio::spawn(async move {
@@ -372,6 +373,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                                     media,
                                     media_snapshot,
                                     request_shapes: &request_shapes,
+                                    restart_shapes: restart_shapes.as_deref(),
                                 };
                                 Some(work.run(&reader, &mut phases).await)
                             }

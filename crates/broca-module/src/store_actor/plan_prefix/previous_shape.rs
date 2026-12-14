@@ -8,7 +8,10 @@ use serde_json::Value;
 use tokio::sync::watch;
 
 use super::{HistoryPreview, LastSend};
-use crate::store_actor::send_preview::HistoryPhases;
+use crate::store_actor::{
+    restart_shapes::{snapshot, Cut as SavedCut, Identity},
+    send_preview::HistoryPhases,
+};
 
 #[derive(Clone, Debug)]
 pub(in crate::store_actor) enum PreviousError {
@@ -134,6 +137,14 @@ impl<B: SessionBackend + Send + Sync + 'static> HistoryPreview<'_, B> {
         // A builder may have finished (or live rendering may have supplied the shape) between a
         // caller's cache miss and reserving the cut. Check again before doing the replay.
         let held = self.request_shapes.get_with_history(digest, replay_seq);
+        let saved = self.restart_shapes.zip(replay_seq).map(|(cache, seq)| {
+            (
+                cache,
+                Identity::of(self.session),
+                snapshot(self.session.attempt_position()),
+                SavedCut::of(attempt, seq),
+            )
+        });
         if let Some(held) = &held {
             if let Some(config) = &held.history {
                 let config = serde_json::from_str(config.render_config.get())
@@ -144,6 +155,16 @@ impl<B: SessionBackend + Send + Sync + 'static> HistoryPreview<'_, B> {
                     config: Arc::new(config),
                 });
             }
+        }
+        if let Some((cache, id, pos, cut)) = &saved {
+            if let Some(previous) =
+                cache.take(self.session.address(), id, *pos, cut, self.request_shapes)
+            {
+                phases.previous_warm += 1;
+                return Ok(previous);
+            }
+        }
+        if held.is_some() {
             phases.previous_warm += 1;
         } else {
             phases.previous_cold += 1;
@@ -163,6 +184,11 @@ impl<B: SessionBackend + Send + Sync + 'static> HistoryPreview<'_, B> {
             phases.render += started.elapsed();
             shape?
         };
+        if let Some((cache, id, pos, cut)) =
+            saved.filter(|_| replay_seq == Some(replay.attempt_seq))
+        {
+            cache.remember(self.session.address(), &id, pos, &cut);
+        }
         Ok(PreviousShape {
             shape,
             config: Arc::new(replay.request.config.frozen_render_config),

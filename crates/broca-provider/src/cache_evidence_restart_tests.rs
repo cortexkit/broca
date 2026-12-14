@@ -21,7 +21,8 @@ impl Fixture {
         };
         let sha256: [u8; 32] = Sha256::digest(&body).into();
         let source = CacheEvidenceSource {
-            file: files::path(&broca_test_support::scratch_root().join(name), "address"),
+            file: files::Kind::Evidence
+                .path(&broca_test_support::scratch_root().join(name), "address"),
             lineage: "lineage".into(),
             incarnation: "incarnation".into(),
             position: Arc::new(Mutex::new(CacheEvidencePosition {

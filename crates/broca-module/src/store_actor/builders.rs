@@ -4,35 +4,40 @@
 use super::*;
 
 impl<B: SessionBackend> StoreActor<B> {
-    pub(crate) fn with_cache_evidence(mut self, state_root: &std::path::Path) -> Self {
-        use broca_core::provider::{CacheEvidencePosition, CacheEvidenceSource};
-        use broca_session_store::{codec::hex, session::AttemptPosition};
-
-        fn snapshot(pos: AttemptPosition) -> CacheEvidencePosition {
-            CacheEvidencePosition {
-                tail_start: pos.tail_start,
-                next_seq: pos.next_seq,
-                history_version: pos.history_version,
-                last_cut: pos.last_cut,
-                synced: pos.synced,
-            }
-        }
+    pub(crate) fn with_restart_cache(
+        mut self,
+        state_root: &std::path::Path,
+        shapes: Arc<restart_shapes::RestartShapes>,
+    ) -> Self {
+        use broca_core::provider::CacheEvidenceSource;
+        use broca_provider::transport::cache_evidence_files::Kind;
+        use broca_session_store::codec::hex;
+        use restart_shapes::{snapshot, Identity};
 
         let position = Arc::new(std::sync::Mutex::new(snapshot(
             self.session.attempt_position(),
         )));
         self.cache_evidence = Some(CacheEvidenceSource {
-            file: broca_provider::transport::cache_evidence_files::path(
-                state_root,
-                &self.session.address().0,
-            ),
+            file: Kind::Evidence.path(state_root, &self.session.address().0),
             lineage: hex(&self.session.head().session_id.0),
             incarnation: hex(&self.session.head().incarnation.0),
             position: Arc::clone(&position),
         });
+        self.request_shapes = shapes.for_session(self.session.head().incarnation.0);
+        self.restart_shapes = Some(shapes.clone());
+        let address = self.session.address().clone();
+        let identity = Identity::of(&self.session);
+        shapes.observe(
+            &address,
+            &identity,
+            snapshot(self.session.attempt_position()),
+            broca_session_store::session::Appended::Synced,
+        );
         self.session
-            .add_positioned_append_observer(Box::new(move |_, at| {
-                *position.lock().unwrap() = snapshot(at.attempt_position);
+            .add_positioned_append_observer(Box::new(move |appended, at| {
+                let at = snapshot(at.attempt_position);
+                *position.lock().unwrap() = at;
+                shapes.observe(&address, &identity, at, appended);
             }));
         self
     }

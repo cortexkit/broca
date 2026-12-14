@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 pub type LiveStepProgress = Arc<Mutex<Option<broca_protocol::provider::InFlightStep>>>;
 
 /// A session writer's current position, sampled without reading its log.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct CacheEvidencePosition {
     pub tail_start: u64,
     pub next_seq: u64,

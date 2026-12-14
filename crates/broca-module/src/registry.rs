@@ -2762,13 +2762,20 @@ impl LineageRegistry {
     }
 
     /// The caller has stopped dispatch and observed all runs at a step boundary.
-    pub async fn save_cache_evidence(&self, deadline: tokio::time::Instant) {
+    pub async fn save_restart_cache(&self, deadline: tokio::time::Instant) {
         let deadline =
             deadline.min(tokio::time::Instant::now() + std::time::Duration::from_secs(1));
         if deadline > tokio::time::Instant::now() {
-            let _ =
-                tokio::time::timeout_at(deadline, self.inner.opener.save_cache_evidence(deadline))
-                    .await;
+            let evidence = self.inner.opener.save_cache_evidence(deadline);
+            let shapes = async {
+                if let Some(runtime) = self.store_runtime() {
+                    runtime.restart_shapes.clone().save(deadline).await;
+                }
+            };
+            let _ = tokio::time::timeout_at(deadline, async {
+                tokio::join!(evidence, shapes);
+            })
+            .await;
         }
     }
 
@@ -2865,7 +2872,7 @@ impl LineageRegistry {
         loop {
             let counts = self.slot_counts();
             if counts.open + counts.opening + counts.closing == 0 {
-                self.save_cache_evidence(deadline).await;
+                self.save_restart_cache(deadline).await;
                 return self.record_shutdown_report(
                     &stopping_generations,
                     first_failure,

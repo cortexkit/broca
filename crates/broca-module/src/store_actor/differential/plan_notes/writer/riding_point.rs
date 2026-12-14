@@ -178,13 +178,14 @@ async fn ordered_start(markers: bool, history: DrainHistory) -> (Vec<u8>, Vec<Ve
     } else {
         SENT_AT
     };
-    let (module, executor, frozen) = pending_anthropic_notes(
+    let (mut module, executor, frozen) = pending_anthropic_notes(
         markers,
         matches!(history, DrainHistory::DigestMismatch),
         sent_at,
     )
     .await;
     if warm {
+        module.closed().await;
         crate::store_open::recovery::register_candidate(
             &storage.store_root(&module.dir),
             &broca_session_store::backend::SessionAddr(broca_core::session_addr(&module.key)),
@@ -204,6 +205,7 @@ async fn ordered_start(markers: bool, history: DrainHistory) -> (Vec<u8>, Vec<Ve
                 .unwrap()
                 .unwrap();
         }
+        module.registry = reboot;
     }
     let session = module.load().await;
     let runtime = module.registry.store_runtime().unwrap();
@@ -222,6 +224,7 @@ async fn ordered_start(markers: bool, history: DrainHistory) -> (Vec<u8>, Vec<Ve
         Box::new(parts)
     };
     let mut actor = StoreActor::new(module.key.clone(), session, executor.clone(), parts)
+        .with_restart_cache(runtime.state_root(), runtime.restart_shapes.clone())
         .with_deployment_storage(
             runtime.backend(storage),
             runtime.deployment_shared(),
@@ -403,6 +406,7 @@ async fn racing_shape_build() {
                 media,
                 media_snapshot: None,
                 request_shapes: &shapes,
+                restart_shapes: None,
             };
             let mut phases = HistoryPhases::default();
             Box::pin(reader.cold_previous(

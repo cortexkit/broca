@@ -109,6 +109,7 @@ pub struct StoreRuntime {
     parked_pages: crate::store_read::parked_page::ParkedPages,
     parked_status: parked_status::ParkedStatus,
     startup_shapes: recovery::StartupShapes,
+    pub(crate) restart_shapes: Arc<crate::store_actor::restart_shapes::RestartShapes>,
     /// Where each session's run events go once their records are durable; none in tests and
     /// while run events are off.
     run_events: Option<Arc<dyn crate::store_run_events::RunEventSink>>,
@@ -333,7 +334,7 @@ impl StoreRuntime {
                     .any(|root| !matches!(root.head_stamp(&addr), Ok(None)))
             },
         ) {
-            tracing::debug!(target: "lifecycle", %error, "could not sweep cache evidence");
+            tracing::debug!(target: "lifecycle", %error, "could not sweep restart cache");
         }
         Ok(Self {
             state_root: state_root.to_path_buf(),
@@ -363,6 +364,9 @@ impl StoreRuntime {
             parked_pages: Default::default(),
             parked_status: Default::default(),
             startup_shapes: Default::default(),
+            restart_shapes: Arc::new(crate::store_actor::restart_shapes::RestartShapes::new(
+                state_root,
+            )),
             #[cfg(all(test, feature = "test-clock"))]
             log_reads: Arc::default(),
             #[cfg(all(test, feature = "test-clock"))]
@@ -1651,7 +1655,7 @@ impl StoreRuntime {
             Box::new(self.parts_for(class, cipher).clone()),
         )
         .with_recovery_index(class.store_root(&self.state_root))
-        .with_cache_evidence(&self.state_root)
+        .with_restart_cache(&self.state_root, self.restart_shapes.clone())
         .with_deployment_storage(self.backend(class), self.deployment_shared(), cipher)
         .with_class_placement(class, registry.backup_classes())
         .with_settled(Arc::clone(&self.settled))

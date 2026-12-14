@@ -4,19 +4,19 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use broca_core::provider::CacheEvidenceSource;
-use serde::{Deserialize, Serialize};
+use broca_core::provider::{CacheEvidencePosition, CacheEvidenceSource};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
 use super::Previous;
 
-const VERSION: &[u8] = b"broca-cache-evidence\x01";
+const VERSION: &[u8] = b"broca-restart-cache\x01";
 const MAX_BYTES: usize = 32 * 1024 * 1024;
 const MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 #[derive(Deserialize, Serialize)]
-pub(super) struct Header {
+pub struct Header {
     pub lineage: String,
     pub incarnation: String,
     pub history_version: u64,
@@ -26,22 +26,77 @@ pub(super) struct Header {
     pub request_body_sha256: [u8; 32],
 }
 
-pub fn path(state_root: &Path, address: &str) -> PathBuf {
-    state_root.join("cache-evidence").join(address)
+impl Header {
+    /// Validate the saved stop against the current tail without reading any sealed records.
+    pub fn matches_stop(
+        &self,
+        lineage: &str,
+        incarnation: &str,
+        pos: CacheEvidencePosition,
+    ) -> bool {
+        self.lineage == lineage
+            && self.incarnation == incarnation
+            && self.history_version == pos.history_version
+            && self.locator == format!("{}:{}", lineage, self.seq)
+            && self.seq < self.stop_next_seq
+            && self.stop_next_seq <= pos.next_seq
+            && pos.tail_start <= self.stop_next_seq
+            && pos.last_cut.is_none_or(|(seq, _)| seq < self.stop_next_seq)
+    }
 }
 
-pub fn remove(state_root: &Path, address: &str) {
-    let path = path(state_root, address);
-    if private_dir(path.parent().expect("cache file has a directory")).is_ok() {
-        unlink(&path);
+#[derive(Clone, Copy)]
+pub enum Kind {
+    Evidence,
+    Shapes,
+}
+
+impl Kind {
+    const ALL: [Self; 2] = [Self::Evidence, Self::Shapes];
+
+    fn dir(self, root: &Path) -> PathBuf {
+        root.join("restart-cache").join(match self {
+            Self::Evidence => "evidence",
+            Self::Shapes => "shapes",
+        })
     }
+
+    pub fn path(self, root: &Path, address: &str) -> PathBuf {
+        self.dir(root).join(address)
+    }
+
+    pub fn remove(self, root: &Path, address: &str) {
+        let path = self.path(root, address);
+        if private_parents(&path).is_ok() {
+            unlink(&path);
+            unlink(&path.with_extension("pending"));
+        }
+    }
+}
+
+pub fn remove(root: &Path, address: &str) {
+    for kind in Kind::ALL {
+        kind.remove(root, address);
+    }
+}
+
+fn private_parents(path: &Path) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("missing cache directory"))?;
+    private_dir(
+        parent
+            .parent()
+            .ok_or_else(|| io::Error::other("missing restart cache root"))?,
+    )?;
+    private_dir(parent)
 }
 
 fn private_dir(path: &Path) -> io::Result<()> {
     let metadata = std::fs::symlink_metadata(path)?;
     if !metadata.is_dir() || broca_owner_only::is_reparse(&metadata) {
         return Err(io::Error::other(
-            "cache evidence directory is not a plain directory",
+            "restart cache directory is not a plain directory",
         ));
     }
     broca_owner_only::validate(path)
@@ -50,15 +105,25 @@ fn private_dir(path: &Path) -> io::Result<()> {
 fn unlink(path: &Path) {
     if let Err(error) = std::fs::remove_file(path) {
         if error.kind() != io::ErrorKind::NotFound {
-            tracing::debug!(target: "provider", %error, "could not discard cache evidence");
+            tracing::debug!(target: "provider", %error, "could not discard restart cache file");
         }
     }
 }
 
 /// Visit only addresses with cache files, not the full session inventory on every boot.
 pub fn sweep(root: &Path, now: SystemTime, exists: impl Fn(&str) -> bool) -> io::Result<()> {
-    let dir = root.join("cache-evidence");
-    match private_dir(&dir) {
+    match private_dir(&root.join("restart-cache")) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    }
+    // An unreadable directory shouldn't keep the other kind from being swept.
+    let results = Kind::ALL.map(|kind| sweep_dir(&kind.dir(root), now, &exists));
+    results.into_iter().collect()
+}
+
+fn sweep_dir(dir: &Path, now: SystemTime, exists: &impl Fn(&str) -> bool) -> io::Result<()> {
+    match private_dir(dir) {
         Ok(()) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error),
@@ -83,43 +148,9 @@ pub fn sweep(root: &Path, now: SystemTime, exists: impl Fn(&str) -> bool) -> io:
 }
 
 pub(super) fn take(source: &CacheEvidenceSource) -> Option<(String, Previous)> {
-    private_dir(source.file.parent()?).ok()?;
-    let result = read(source);
-    unlink(&source.file);
-    result
-}
-
-fn read(source: &CacheEvidenceSource) -> Option<(String, Previous)> {
-    let metadata = std::fs::symlink_metadata(&source.file).ok()?;
-    if !metadata.is_file()
-        || broca_owner_only::is_reparse(&metadata)
-        || metadata.len() > MAX_BYTES as u64
-    {
-        return None;
-    }
-    let file = broca_owner_only::OpenOptions::new()
-        .read(true)
-        .open(&source.file)
-        .ok()?;
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.take(MAX_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    let payload = bytes.strip_prefix(VERSION)?;
-    let (check, json) = payload.split_at_checked(32)?;
-    if bytes.len() > MAX_BYTES || *check != Sha256::digest(json)[..] {
-        return None;
-    }
-    let (header, previous): (Header, Previous) = serde_json::from_slice(json).ok()?;
+    let (header, previous) = take_file(&source.file)?;
     let pos = *source.position.lock().unwrap();
-    if header.lineage != source.lineage
-        || header.incarnation != source.incarnation
-        || header.history_version != pos.history_version
-        || header.locator != format!("{}:{}", source.lineage, header.seq)
-        || header.seq >= header.stop_next_seq
-        || header.stop_next_seq > pos.next_seq
-        || pos.tail_start > header.stop_next_seq
-    {
+    if !header.matches_stop(&source.lineage, &source.incarnation, pos) {
         return None;
     }
     if let Some((seq, digest)) = pos.last_cut.filter(|(seq, _)| *seq >= pos.tail_start) {
@@ -133,18 +164,55 @@ fn read(source: &CacheEvidenceSource) -> Option<(String, Previous)> {
     Some((header.locator, previous))
 }
 
-pub(super) fn save(
+pub fn take_file<T: DeserializeOwned>(path: &Path) -> Option<(Header, T)> {
+    private_parents(path).ok()?;
+    let result = read(path);
+    unlink(path);
+    result
+}
+
+fn read<T: DeserializeOwned>(path: &Path) -> Option<(Header, T)> {
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    if !metadata.is_file()
+        || broca_owner_only::is_reparse(&metadata)
+        || metadata.len() > MAX_BYTES as u64
+    {
+        return None;
+    }
+    let file = broca_owner_only::OpenOptions::new()
+        .read(true)
+        .open(path)
+        .ok()?;
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let payload = bytes.strip_prefix(VERSION)?;
+    let (check, json) = payload.split_at_checked(32)?;
+    if bytes.len() > MAX_BYTES || *check != Sha256::digest(json)[..] {
+        return None;
+    }
+    serde_json::from_slice(json).ok()
+}
+
+pub fn save<T: Serialize>(
     path: &Path,
     header: &Header,
-    previous: &Previous,
+    payload: &T,
     deadline: Instant,
     publish: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
-    let json = serde_json::to_vec(&(header, previous))?;
+    if Instant::now() >= deadline {
+        return Ok(());
+    }
+    let json = serde_json::to_vec(&(header, payload))?;
     if json.len() > MAX_BYTES - VERSION.len() - 32 || Instant::now() >= deadline {
         return Ok(());
     }
     let parent = path.parent().expect("cache file has a directory");
+    let cache = parent.parent().expect("cache directory has a root");
+    broca_owner_only::create_dir_all(cache)?;
+    private_dir(cache)?;
     broca_owner_only::create_dir_all(parent)?;
     private_dir(parent)?;
     let temporary = path.with_extension("pending");

@@ -1,4 +1,4 @@
-//! In-memory facts about the canonical provider request, without retaining its body.
+//! Facts about the canonical provider request, without retaining its body.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -9,14 +9,39 @@ use serde_json::{value::RawValue, Value};
 
 pub type Digest = [u8; 32];
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RequestShape {
     pub leading: Digest,
+    #[serde(with = "message_digests")]
     pub messages: Box<[Digest]>,
     pub first_history: usize,
     pub markers: Box<[usize]>,
     pub endings: Box<[usize]>,
     pub marker_route: bool,
+}
+
+mod message_digests {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use serde::{de, Deserialize, Deserializer, Serializer};
+
+    use super::Digest;
+
+    pub(super) fn serialize<S: Serializer>(rows: &[Digest], out: S) -> Result<S::Ok, S::Error> {
+        // A single packed string avoids decoding thirty-two JSON numbers per message.
+        out.serialize_str(&STANDARD.encode(rows.as_flattened()))
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        input: D,
+    ) -> Result<Box<[Digest]>, D::Error> {
+        let packed = <&str>::deserialize(input)?;
+        let bytes = STANDARD.decode(packed).map_err(de::Error::custom)?;
+        let (rows, remainder) = bytes.as_chunks::<32>();
+        if !remainder.is_empty() {
+            return Err(de::Error::custom("a message digest is not 32 bytes"));
+        }
+        Ok(rows.into())
+    }
 }
 
 /// A candidate's shape and the actual fallback route used to draw it, if any.

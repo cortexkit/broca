@@ -133,6 +133,7 @@ impl Fixture {
             media: self.index.for_run(),
             media_snapshot: self.index.pin(&self.session),
             request_shapes: &self.shapes,
+            restart_shapes: None,
         }
     }
 

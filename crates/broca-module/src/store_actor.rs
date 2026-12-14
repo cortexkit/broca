@@ -145,6 +145,7 @@ pub struct StoreActor<B: SessionBackend> {
     key: BindIdentity,
     session: Session<B>,
     cache_evidence: Option<broca_core::provider::CacheEvidenceSource>,
+    restart_shapes: Option<Arc<restart_shapes::RestartShapes>>,
     executor: Arc<dyn RunExecutor>,
     /// The setup parts store. The actor stores a queued send's tool list in it while the active
     /// run holds its own handle.
@@ -551,6 +552,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             key,
             session,
             cache_evidence: None,
+            restart_shapes: None,
             executor,
             parts: SharedParts::new(parts),
             storage: None,
@@ -4763,6 +4765,7 @@ pub(crate) mod preview_warm;
 mod queued;
 pub(crate) mod recorded_warm;
 mod restart;
+pub(crate) mod restart_shapes;
 mod retention;
 mod retries;
 mod run_start;

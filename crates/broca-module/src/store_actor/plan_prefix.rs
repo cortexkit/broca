@@ -79,6 +79,7 @@ impl<B: SessionBackend + Send + Sync + 'static> super::StoreActor<B> {
             media: self.media.for_run(),
             media_snapshot: self.media.pin(&self.session),
             request_shapes: &self.request_shapes,
+            restart_shapes: self.restart_shapes.as_deref(),
         }
     }
 
@@ -111,6 +112,7 @@ pub(super) struct HistoryPreview<'a, B: SessionBackend> {
     pub(super) media: crate::store_media::RunMedia,
     pub(super) media_snapshot: Option<crate::store_media::MediaSnapshot>,
     pub(super) request_shapes: &'a broca_core::request_shape::RequestShapes,
+    pub(super) restart_shapes: Option<&'a super::restart_shapes::RestartShapes>,
 }
 
 impl<B: SessionBackend + Send + Sync + 'static> HistoryPreview<'_, B> {

@@ -40,7 +40,12 @@ async fn restart_cache_witness_does_not_read_the_log() {
         std::sync::Arc::new(crate::store_actor::tests::executor(Vec::new(), None)),
         Box::new(broca_session_loop::parts::MemoryParts::default()),
     )
-    .with_cache_evidence(&root);
+    .with_restart_cache(
+        &root,
+        std::sync::Arc::new(crate::store_actor::restart_shapes::RestartShapes::new(
+            &root,
+        )),
+    );
     let (writer, _link) = ActorWriter::new(&actor.session, None);
     let source = writer
         .with_cache_evidence(actor.cache_evidence.clone())

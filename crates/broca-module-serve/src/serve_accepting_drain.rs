@@ -188,9 +188,7 @@ impl Drain {
                 }
                 // Leave time to send readiness even when diagnostics use their entire budget.
                 if deadline.saturating_duration_since(now) > CHECK_INTERVAL {
-                    registry
-                        .save_cache_evidence(deadline - CHECK_INTERVAL)
-                        .await;
+                    registry.save_restart_cache(deadline - CHECK_INTERVAL).await;
                 }
                 let until = (Instant::now() + ACK_TIMEOUT).min(deadline);
                 self.set_phase(Phase::AwaitingAck { until, deadline });

@@ -107,7 +107,8 @@ async fn startup_request_shape_warm_spends_its_budget_on_the_newest_idle_heads()
         })
         .unwrap();
     let digest = broca_session_store::codec::hex(&attempt.request_body_sha256.0);
-    let cached = crate::store_actor::REQUEST_SHAPES
+    let cached = runtime
+        .restart_shapes
         .for_session(view.head().incarnation.0)
         .get_with_history(&digest, Some(seq))
         .unwrap();
