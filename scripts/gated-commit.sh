@@ -77,6 +77,14 @@ if [ "$#" -eq 0 ]; then
     local path="$1" name
     case "$path" in
       Cargo.lock|Cargo.toml) echo broca-subc ;;
+      # floor.rs lists the storage format names (`record-fields/vN`) this build can read.
+      # agent-data describe reports that list to the module that moves agents between
+      # computers, and a broca-wire test pins its bytes. Adding a name there breaks that
+      # pin, so a floor.rs change gates broca-wire too and the stale pin fails before CI.
+      crates/broca-records/src/floor.rs)
+        printf '%s\n' broca-records
+        if [ -f crates/broca-wire/Cargo.toml ]; then printf '%s\n' broca-wire; fi
+        ;;
       # A crate deleted outright has nothing left to check: naming it makes cargo refuse
       # the whole gate as "not a member of the workspace". Its removal still changes the
       # root manifest and lock file, which select broca-subc above.

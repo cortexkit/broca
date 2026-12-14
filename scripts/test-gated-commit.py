@@ -66,7 +66,7 @@ printf 'layout\n' >> "$LAYOUT_EVENTS"
 ''')
         self.executable(self.root / "scripts/check-file-sizes.sh", "#!/bin/sh\n")
         # The gate checks only crates that still exist: a deleted crate has no manifest left.
-        for crate in ("alpha", "beta"):
+        for crate in ("alpha", "beta", "broca-records", "broca-wire"):
             (self.root / "crates" / crate).mkdir(parents=True)
             (self.root / "crates" / crate / "Cargo.toml").write_text("")
 
@@ -96,6 +96,12 @@ printf 'layout\n' >> "$LAYOUT_EVENTS"
         # cargo refuses a package that is no longer a workspace member, so naming the deleted
         # crate would fail the whole gate; the lock file change still selects broca-subc.
         self.assert_gated([" D crates/gone/src/lib.rs", " M Cargo.lock"], ["broca-subc"])
+
+    def test_a_floor_name_change_also_gates_the_wire_pin(self):
+        # floor.rs lists the readable storage format names; broca-wire pins the describe reply
+        # that repeats them, so only a floor.rs change also selects broca-wire.
+        self.assert_gated([" M crates/broca-records/src/floor.rs"], ["broca-records", "broca-wire"])
+        self.assert_gated([" M crates/broca-records/src/record.rs"], ["broca-records"])
 
     def test_space_in_crate_path_does_not_skip_gate(self):
         self.assert_gated([" M crates/alpha/source with spaces.rs"], ["alpha"])
