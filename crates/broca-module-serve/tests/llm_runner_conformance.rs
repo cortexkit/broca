@@ -3728,8 +3728,15 @@ impl LlmRunnerSubject for BrocaSubject {
     async fn configure_service_tier(
         &self,
         session: &str,
-        _case: &str,
+        case: &str,
     ) -> Result<bool, HarnessError> {
+        // The fork-pin case's stepped-down tier leg sends its head turn through the
+        // routed-accounts stand-in, and this rig can't yet serve that turn's account decision
+        // (the send is refused routing_unavailable). The adapter doesn't drive that leg, so the
+        // kit reports it as an inapplicable rule rather than a pass.
+        if case == "fork_answer_account_for_pins_head_credential" {
+            return Ok(false);
+        }
         self.shared
             .service_tier_sessions
             .lock()

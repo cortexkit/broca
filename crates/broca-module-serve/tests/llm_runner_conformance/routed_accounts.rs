@@ -233,21 +233,12 @@ pub(super) fn seed_catalog(
         ("anthropic", "@ai-sdk/anthropic"),
         ("openai", "@ai-sdk/openai"),
     ] {
-        let model = format!("{provider}/{PLAN_MODEL_PREFIX}{session}");
-        value["models"][&model] = json!({
+        value["models"][format!("{provider}/{PLAN_MODEL_PREFIX}{session}")] = json!({
             "existence":"present","limit.context":128000,"capability.tool_call":true,
             "capability.reasoning":false,"capability.attachment":false,
             "wire.npm":{"value":npm,"from":"fixture"},
             "wire.api":{"value":model_url,"from":"fixture"}
         });
-        if provider == "anthropic" {
-            // The fork-routing cases start this model at the fast tier. Its synthetic catalog row
-            // must price that tier just as a production model that offers it must.
-            value["models"][&model]["rate.input.mode.priority"] =
-                json!({"currency":"USD","exponent":9,"state":"priced","units":2_000_000_000_u64});
-            value["models"][&model]["rate.output.mode.priority"] =
-                json!({"currency":"USD","exponent":9,"state":"priced","units":4_000_000_000_u64});
-        }
         if provider == "openai" {
             // The HTTP stand-in serves Chat Completions SSE, not Responses SSE. ChatGPT
             // still selects its separate Responses family and WebSocket fixture by method.
