@@ -1,56 +1,38 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use broca_protocol::{BindIdentity, BindPrincipal};
-use broca_session_store::held::{serde_heap_bytes, HeldBytes};
-use broca_wire::{MemoryCache, ParkedSendStatusCounts, SendReplyWire};
+use broca_protocol::BindIdentity;
+use broca_session_store::held::HeldBytes;
+use broca_wire::{MemoryCache, ParkedSendStatusCounts};
 
 use crate::store_reads::StoreReadRequest;
 
 const MAX_ENTRIES: usize = 1024;
 const MAX_BYTES: usize = 2 * 1024 * 1024;
-const MAX_ENTRY_BYTES: usize = 32 * 1024;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Key {
     session: BindIdentity,
     run_id: String,
     send_id: String,
-    principal: Principal,
-}
-
-// Do not coalesce old and new spellings of a reserved module id: the spelling can be
-// significant when the stored sender's namespace is resolved.
-#[derive(Clone, PartialEq, Eq, Hash)]
-enum Principal {
-    Absent,
-    Direct,
-    Unverified,
-    Reserved(String),
+    operation: u8,
 }
 
 impl Key {
     fn of(session: &BindIdentity, request: &StoreReadRequest) -> Option<Self> {
-        let StoreReadRequest::SendStatus {
-            own_run,
-            send_id,
-            principal,
-        } = request
-        else {
-            return None;
-        };
-        let principal = match principal {
-            None => Principal::Absent,
-            Some(BindPrincipal::Direct) => Principal::Direct,
-            Some(BindPrincipal::Unverified) => Principal::Unverified,
-            Some(BindPrincipal::Reserved { module_id }) => Principal::Reserved(module_id.clone()),
-            Some(BindPrincipal::Unknown(_)) => return None,
+        let (run, send, operation) = match request {
+            StoreReadRequest::SendStatus {
+                own_run, send_id, ..
+            } => (own_run, send_id.clone(), 0),
+            StoreReadRequest::RunStatus(run) => (run, String::new(), 1),
+            StoreReadRequest::RunStatusReply(run) => (run, String::new(), 2),
+            _ => return None,
         };
         Some(Self {
             session: session.clone(),
-            run_id: own_run.0.clone(),
-            send_id: send_id.clone(),
-            principal,
+            run_id: run.0.clone(),
+            send_id: send,
+            operation,
         })
     }
 
@@ -60,25 +42,19 @@ impl Key {
             + self.session.session.capacity()
             + self.run_id.heap_bytes()
             + self.send_id.heap_bytes()
-            + match &self.principal {
-                Principal::Reserved(module) => module.heap_bytes(),
-                _ => 0,
-            }
     }
 }
 
-struct Entry {
+struct Entry<T> {
     bytes: usize,
     used: u64,
-    reply: Arc<SendReplyWire>,
+    facts: Arc<T>,
 }
 
-/// Successful send replies belonging to the positions in the enclosing cache. A position
-/// change drops every reply for that session. The caller has to prove the position again before
-/// asking for a reply, since the stored send or original sender can change after a write.
-#[derive(Default)]
-pub(super) struct SendMemo {
-    entries: HashMap<Key, Entry>,
+/// Indexed receipts and small record ranges at the enclosing cache's verified position. The
+/// actual reply, including sender resolution and ownership, is always computed at read time.
+pub(super) struct SendMemo<T> {
+    entries: HashMap<Key, Entry<T>>,
     order: BTreeMap<u64, Key>,
     clock: u64,
     bytes: usize,
@@ -86,14 +62,27 @@ pub(super) struct SendMemo {
     misses: u64,
 }
 
-impl SendMemo {
+impl<T> Default for SendMemo<T> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: BTreeMap::new(),
+            clock: 0,
+            bytes: 0,
+            hits: 0,
+            misses: 0,
+        }
+    }
+}
+
+impl<T> SendMemo<T> {
     pub(super) fn get(
         &mut self,
         session: &BindIdentity,
         request: &StoreReadRequest,
         position_matches: bool,
-    ) -> Option<Arc<SendReplyWire>> {
-        let reply = position_matches
+    ) -> Option<Arc<T>> {
+        position_matches
             .then(|| Key::of(session, request))
             .flatten()
             .and_then(|key| {
@@ -105,32 +94,34 @@ impl SendMemo {
                     .remove_entry(&used)
                     .expect("each send reply has an order key");
                 self.order.insert(self.clock, key);
-                Some(Arc::clone(&entry.reply))
-            });
-        if reply.is_some() {
+                Some(Arc::clone(&entry.facts))
+            })
+    }
+
+    pub(super) fn count(&mut self, hit: bool) {
+        if hit {
             self.hits += 1;
         } else {
             self.misses += 1;
         }
-        reply
     }
 
     pub(super) fn keep(
         &mut self,
         session: &BindIdentity,
         request: &StoreReadRequest,
-        reply: &SendReplyWire,
+        facts: T,
+        fact_bytes: usize,
     ) {
         let Some(key) = Key::of(session, request) else {
             return;
         };
-        let bytes = std::mem::size_of::<(Key, Entry)>()
+        let bytes = std::mem::size_of::<(Key, Entry<T>)>()
             + std::mem::size_of::<(u64, Key)>()
             + 2 * key.heap_bytes()
-            + std::mem::size_of::<SendReplyWire>()
             + 2 * std::mem::size_of::<usize>()
-            + serde_heap_bytes(reply);
-        if bytes > MAX_ENTRY_BYTES {
+            + fact_bytes;
+        if bytes > MAX_BYTES {
             return;
         }
         self.clock += 1;
@@ -139,7 +130,7 @@ impl SendMemo {
             Entry {
                 bytes,
                 used: self.clock,
-                reply: Arc::new(reply.clone()),
+                facts: Arc::new(facts),
             },
         ) {
             self.order.remove(&old.used);
@@ -197,26 +188,19 @@ mod tests {
         let key = BindIdentity::new("/repo", "broca", "first");
         let other = BindIdentity::new("/repo", "broca", "second");
         let mut memo = SendMemo::default();
-        let reply = SendReplyWire {
-            result: broca_wire::SendResult::Pending {
-                submission_id: "sub-first".into(),
-            },
-            baseline: None,
-            delivered: None,
-            send_awaits: None,
-        };
         let request = |send_id| StoreReadRequest::SendStatus {
             own_run: broca_protocol::RunId("first".into()),
             send_id,
             principal: None,
         };
         let short = request("short".into());
-        memo.keep(&key, &short, &reply);
+        memo.keep(&key, &short, (), 0);
         for n in 0..(MAX_BYTES / (8 * 1024)) {
             memo.keep(
                 &key,
                 &request(format!("{n}-{}", "x".repeat(8 * 1024))),
-                &reply,
+                (),
+                0,
             );
         }
         let memory = memo.memory().held;
@@ -226,13 +210,13 @@ mod tests {
             memo.get(&key, &short, true).is_none(),
             "oldest reply was evicted"
         );
-        let oversized = request("x".repeat(MAX_ENTRY_BYTES));
-        memo.keep(&key, &oversized, &reply);
+        let oversized = request("oversized".into());
+        memo.keep(&key, &oversized, (), MAX_BYTES);
         assert!(
             memo.get(&key, &oversized, true).is_none(),
             "one request cannot take the entire cache"
         );
-        memo.keep(&other, &short, &reply);
+        memo.keep(&other, &short, (), 0);
         memo.remove_session(&key);
         assert_eq!(memo.memory().held.entries, 1);
         assert!(memo.get(&other, &short, true).is_some());

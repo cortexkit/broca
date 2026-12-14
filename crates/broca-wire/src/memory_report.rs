@@ -87,7 +87,7 @@ pub struct KeptHeadCounts {
     /// Position-checked facts used to serve sealed `session.read` pages without a view.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parked_pages: Option<ParkedPageCounts>,
-    /// Caller-specific send status replies kept for unchanged closed sessions.
+    /// Receipt and status lookup facts kept for unchanged closed sessions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parked_send_status: Option<ParkedSendStatusCounts>,
     /// Applied plans and original baseline facts kept for unchanged closed sessions.
@@ -107,11 +107,11 @@ pub struct ParkedPageCounts {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParkedSendStatusCounts {
-    /// Requests answered from a kept reply after checking the session's position.
+    /// Send status requests answered from kept facts after checking the session's position.
     pub hits: u64,
-    /// Closed requests that checked for a reply but fell back to the ordinary read path.
+    /// Closed send status requests that could not be answered from kept facts.
     pub misses: u64,
-    /// Kept replies and their byte and entry caps, including the request keys.
+    /// Kept receipt and status lookup facts and their byte and entry caps, including the keys.
     pub held: MemoryCache,
 }
 

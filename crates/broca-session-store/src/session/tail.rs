@@ -1,13 +1,14 @@
 //! Predicate-bounded ledger reads, from the open tail through sealed blocks newest first.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::backend::{BackendError, SessionAddr, SessionBackend};
 use crate::checkpoint::Checkpoint;
 use crate::codec::{Id128, Message as _};
 use crate::directory::Pages;
-use crate::fold::operations::Run;
+use crate::fold::operations::{Operations, Run};
 use crate::head::{self, Head, Residence, SessionTriple};
+use crate::idindex::{self, IdKind};
 use crate::keys::{Cipher, DataKey, DeploymentKey};
 use crate::log::LogReader;
 use crate::record::{Record, RunStart, Stream};
@@ -38,6 +39,19 @@ pub struct ReplayedLedger<B> {
     ledger: StoredLedger<B>,
     open: OpenLedger,
 }
+
+/// A checked open log with only the records needed by a reader and no conversation window.
+pub struct ProjectedLedger<B> {
+    ledger: StoredLedger<B>,
+    records: Vec<(u64, Record)>,
+    operations: Box<Operations>,
+    next_seq: u64,
+    open_ids: BTreeMap<(IdKind, String), Vec<usize>>,
+    kinds: Vec<IdKind>,
+    project: fn(Record) -> Option<Record>,
+}
+
+type OpenRead = (Vec<(u64, Record)>, Box<Checkpoint>, u64);
 
 struct OpenLedger {
     covers_through: u64,
@@ -82,6 +96,45 @@ impl<B: SessionBackend> StoredLedger<B> {
         };
         let open = ledger.read_open(true).await?;
         Ok(Some(ReplayedLedger { ledger, open }))
+    }
+
+    /// Validate the same checkpoint and folds as a view, discarding placed message bodies
+    /// between records. `project` selects records (and may trim unused fields) after validation.
+    /// It must keep the IDs on any records that readers look up by ID.
+    pub async fn project_at(
+        backend: B,
+        addr: SessionAddr,
+        triple: &SessionTriple,
+        deployment: &DeploymentKey,
+        at: Option<Position>,
+        project: fn(Record) -> Option<Record>,
+        kinds: &[IdKind],
+    ) -> Result<Option<ProjectedLedger<B>>, SessionError> {
+        let Some(ledger) = Self::pin(backend, addr, triple, deployment, false, at).await? else {
+            return Ok(None);
+        };
+        let (records, state, next_seq) = ledger.scan_open(true, Some(project)).await?;
+        let mut open_ids: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for (index, (_, record)) in records
+            .iter()
+            .enumerate()
+            .filter(|(_, (seq, _))| *seq > state.covers_through)
+        {
+            for (kind, id) in idindex::record_ids(record) {
+                if kinds.contains(&kind) {
+                    open_ids.entry((kind, id)).or_default().push(index);
+                }
+            }
+        }
+        Ok(Some(ProjectedLedger {
+            next_seq: ledger.head.next_seq.max(next_seq),
+            ledger,
+            records,
+            operations: Box::new(state.operational),
+            open_ids,
+            kinds: kinds.to_vec(),
+            project,
+        }))
     }
 
     async fn pin(
@@ -214,6 +267,29 @@ impl<B: SessionBackend> StoredLedger<B> {
     }
 
     async fn read_open(&self, replay: bool) -> Result<OpenLedger, SessionError> {
+        let (records, state, _) = self.scan_open(replay, None).await?;
+        let covers_through = state.covers_through;
+        let (run, source_lineage) = if replay {
+            (
+                state.operational.run.map(Box::new),
+                state.operational.source_lineage,
+            )
+        } else {
+            (None, None)
+        };
+        Ok(OpenLedger {
+            covers_through,
+            records,
+            run,
+            source_lineage,
+        })
+    }
+
+    async fn scan_open(
+        &self,
+        replay: bool,
+        project: Option<fn(Record) -> Option<Record>>,
+    ) -> Result<OpenRead, SessionError> {
         let bytes = self
             .backend
             .read_log(&self.addr, &self.position.log, 0..self.position.len)
@@ -226,7 +302,7 @@ impl<B: SessionBackend> StoredLedger<B> {
             .as_ref()
             .expect("pinned open log")
             .synced_len;
-        read_ledger(&bytes, &key, &bind, synced_len, replay)
+        read_ledger(&bytes, &key, &bind, synced_len, replay, project)
     }
 }
 
@@ -236,7 +312,8 @@ fn read_ledger(
     bind: &[u8],
     synced_len: u64,
     replay: bool,
-) -> Result<OpenLedger, SessionError> {
+    project: Option<fn(Record) -> Option<Record>>,
+) -> Result<OpenRead, SessionError> {
     let mut reader = LogReader::new(bytes, key, bind, synced_len, chain_base);
     let mut records = Vec::new();
     let mut checkpoint = None;
@@ -261,10 +338,19 @@ fn read_ledger(
                     ) {
                         failure = Some(SessionError::Fold(error));
                     }
+                    if project.is_some() && !ledger {
+                        state.conversation.discard_placed();
+                    }
                 }
             }
-            if ledger && failure.is_none() {
-                records.push((seq, record));
+            if failure.is_none() {
+                let record = match project {
+                    Some(project) => project(record),
+                    None => ledger.then_some(record),
+                };
+                if let Some(record) = record {
+                    records.push((seq, record));
+                }
             }
         }
     }
@@ -287,26 +373,89 @@ fn read_ledger(
     if let Some(error) = failure {
         return Err(error);
     }
+    if project.is_some() && read.complete_through != bytes.len() as u64 {
+        return Err(SessionError::NeedsRecovery);
+    }
     let state = match checkpoint {
         Some(state) => state,
         None => Box::new(Checkpoint::decode(&read.checkpoint).map_err(SessionError::Checkpoint)?),
     };
-    let Checkpoint {
-        covers_through,
-        operational,
-        ..
-    } = *state;
-    let (run, source_lineage) = if replay {
-        (operational.run.map(Box::new), operational.source_lineage)
-    } else {
-        (None, None)
-    };
-    Ok(OpenLedger {
-        covers_through,
-        records,
-        run,
-        source_lineage,
-    })
+    let next_seq = state.next_seq.max(read.last_seq.map_or(0, |seq| seq + 1));
+    Ok((records, state, next_seq))
+}
+
+impl<B: SessionBackend> ProjectedLedger<B> {
+    pub fn head(&self) -> &Head {
+        &self.ledger.head
+    }
+
+    pub fn position(&self) -> Position {
+        self.ledger.position()
+    }
+
+    pub fn operations(&self) -> &Operations {
+        &self.operations
+    }
+
+    pub fn next_seq(&self) -> u64 {
+        self.next_seq
+    }
+
+    /// Read indexed receipts from sealed blocks and match only records after the checkpoint
+    /// in the open log. Records copied into that log by a seal belong to the sealed index.
+    pub async fn find_id(
+        &self,
+        kind: IdKind,
+        id: &str,
+    ) -> Result<Vec<(u64, Record)>, SessionError> {
+        if !self.kinds.contains(&kind) {
+            return Err(SessionError::NotInMemory);
+        }
+        let mut found = Vec::new();
+        self.ledger
+            .place()
+            .visit_indexed(kind, id, |seq, kept, record| {
+                if !kept || record.stream() != Stream::Ledger {
+                    return Err(SessionError::Fold(format!("no sealed ledger record {seq}")));
+                }
+                if idindex::names(record, kind, id) {
+                    if let Some(record) = (self.project)(record.clone()) {
+                        found.push((seq, record));
+                    }
+                }
+                Ok(())
+            })
+            .await?;
+        found.extend(
+            self.open_ids
+                .get(&(kind, id.to_owned()))
+                .into_iter()
+                .flatten()
+                .map(|index| self.records[*index].clone()),
+        );
+        found.sort_by_key(|(seq, _)| *seq);
+        Ok(found)
+    }
+
+    pub async fn records_between(
+        &self,
+        first: u64,
+        last: u64,
+    ) -> Result<Vec<(u64, Record)>, SessionError> {
+        let mut records = self
+            .ledger
+            .place()
+            .sealed_projected(first, last, 0, self.project)
+            .await?;
+        let start = self.records.partition_point(|(seq, _)| *seq < first);
+        records.extend(
+            self.records[start..]
+                .iter()
+                .take_while(|(seq, _)| *seq <= last)
+                .cloned(),
+        );
+        Ok(records.into_iter().collect())
+    }
 }
 
 impl<B: SessionBackend> ReplayedLedger<B> {

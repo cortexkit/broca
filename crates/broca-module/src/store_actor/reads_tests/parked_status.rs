@@ -1,5 +1,7 @@
 use super::*;
 
+mod projection;
+
 async fn closed_run() -> Module {
     let m = module_with_runtime(
         |gate| Arc::new(executor(vec![text_step("a1", "one")], Some(gate))),
@@ -44,12 +46,15 @@ async fn closed_run_status_repeat_does_not_load_whole_view() {
         _ => panic!("expected a run status"),
     };
     let fresh = bytes(m.fresh(&request).await);
-    assert_eq!(bytes(m.served(&request).await), fresh);
     let runtime = m.runtime();
     let before = runtime.views().memory(|_| 0).loads.unwrap();
     assert_eq!(bytes(m.served(&request).await), fresh);
+    assert_eq!(bytes(m.served(&request).await), fresh);
     let after = runtime.views().memory(|_| 0).loads.unwrap();
-    assert_eq!(after, before, "repeat run status loaded the whole view");
+    assert_eq!(
+        after, before,
+        "first or repeat run status loaded the whole view"
+    );
     let internal = StoreReadRequest::RunStatus(RunId("r1".into()));
     let internal_bytes = |reply| match reply {
         StoreReadReply::RunStatus(Ok(status)) => serde_json::to_vec(&status).unwrap(),
@@ -127,12 +132,15 @@ async fn closed_send_status_repeat_does_not_load_whole_view() {
         _ => panic!("expected a send status"),
     };
     let fresh = bytes(m.fresh(&request).await);
-    assert_eq!(bytes(m.served(&request).await), fresh);
     let runtime = m.runtime();
     let before = runtime.views().memory(|_| 0).loads.unwrap();
     assert_eq!(bytes(m.served(&request).await), fresh);
+    assert_eq!(bytes(m.served(&request).await), fresh);
     let after = runtime.views().memory(|_| 0).loads.unwrap();
-    assert_eq!(after, before, "repeat send status loaded the whole view");
+    assert_eq!(
+        after, before,
+        "first or repeat send status loaded the whole view"
+    );
     let counts = m
         .registry
         .memory_report()
@@ -141,7 +149,7 @@ async fn closed_send_status_repeat_does_not_load_whole_view() {
         .unwrap()
         .parked_send_status
         .unwrap();
-    assert_eq!((counts.hits, counts.misses, counts.held.entries), (1, 1, 1));
+    assert_eq!((counts.hits, counts.misses), (2, 0));
     assert!(counts.held.counted_bytes.unwrap() > 0);
 
     let other_caller = StoreReadRequest::SendStatus {
@@ -159,7 +167,6 @@ async fn closed_send_status_repeat_does_not_load_whole_view() {
     };
     assert!(is_unknown(m.fresh(&other_caller).await));
     assert!(is_unknown(m.served(&other_caller).await));
-    assert_eq!(runtime.parked_send_status_memory().hits, 1);
 
     let mut writer = m.writer().await;
     writer
@@ -177,10 +184,15 @@ async fn closed_send_status_repeat_does_not_load_whole_view() {
     writer.close().await.unwrap();
     let fresh = bytes(m.fresh(&request).await);
     let before = runtime.views().memory(|_| 0).loads.unwrap();
+    let counts_before = runtime.parked_send_status_memory();
     assert_eq!(bytes(m.served(&request).await), fresh);
-    assert_eq!(runtime.views().memory(|_| 0).loads.unwrap(), before + 1);
     assert_eq!(bytes(m.served(&request).await), fresh);
-    assert_eq!(runtime.views().memory(|_| 0).loads.unwrap(), before + 1);
+    assert_eq!(runtime.views().memory(|_| 0).loads.unwrap(), before);
     let counts = runtime.parked_send_status_memory();
-    assert_eq!((counts.hits, counts.misses, counts.held.entries), (2, 3, 1));
+    assert_eq!(counts.hits, counts_before.hits + 1);
+    assert_eq!(
+        counts.misses,
+        counts_before.misses + 1,
+        "the changed cut must miss"
+    );
 }

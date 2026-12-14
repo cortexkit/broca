@@ -1506,7 +1506,7 @@ pub use read::{
 };
 mod stored;
 pub use stored::{replay_start, LogFrom, StoredRecords};
-pub use tail::{LedgerTail, ReplayedLedger, StoredLedger};
+pub use tail::{LedgerTail, ProjectedLedger, ReplayedLedger, StoredLedger};
 mod cold;
 pub use cold::Cold;
 mod recover;

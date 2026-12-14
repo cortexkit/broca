@@ -334,7 +334,7 @@ impl<B: SessionBackend> Place<'_, B> {
 
     /// Read only the sealed blocks the index names. A dangling index entry is damage, so visit
     /// every candidate even if an earlier one matched the requested ID.
-    async fn visit_indexed(
+    pub(super) async fn visit_indexed(
         &self,
         kind: IdKind,
         id: &str,
@@ -427,6 +427,17 @@ impl<B: SessionBackend> Place<'_, B> {
     /// The sealed records `want` asks for, by seq, reading only the directory pages, segment
     /// layouts and blocks that overlap its range.
     async fn sealed_between(&self, want: Want) -> Result<BTreeMap<u64, Record>, SessionError> {
+        self.sealed_projected(want.first, want.last, want.ledger_from, Some)
+            .await
+    }
+
+    pub(super) async fn sealed_projected(
+        &self,
+        first: u64,
+        last: u64,
+        ledger_from: u64,
+        project: fn(Record) -> Option<Record>,
+    ) -> Result<BTreeMap<u64, Record>, SessionError> {
         let key = self.key.frame_key();
         let pages = Pages {
             backend: self.backend,
@@ -437,11 +448,10 @@ impl<B: SessionBackend> Place<'_, B> {
         };
         let mut records = BTreeMap::new();
         let streams = [
-            (&self.head.ledger_dir, want.first.max(want.ledger_from)),
-            (&self.head.transcript_dir, want.first),
+            (&self.head.ledger_dir, first.max(ledger_from)),
+            (&self.head.transcript_dir, first),
         ];
         for (dir, first) in streams {
-            let last = want.last;
             if first > last || dir.as_ref().is_none_or(|root| root.last_seq < first) {
                 continue;
             }
@@ -473,7 +483,9 @@ impl<B: SessionBackend> Place<'_, B> {
                     .await?
                     {
                         if (first..=last).contains(&seq) && entry.keeps(seq) {
-                            records.insert(seq, record);
+                            if let Some(record) = project(record) {
+                                records.insert(seq, record);
+                            }
                         }
                     }
                 }

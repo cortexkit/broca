@@ -717,6 +717,7 @@ impl StoreRuntime {
             Ok(view) => {
                 let position = view.position();
                 Box::pin(self.learn_plan_reads(key, class, &view, false)).await;
+                Box::pin(self.learn_parked_status(key, class, &view)).await;
                 let view = crate::store_read::StoredView::lazy(view, position, None);
                 self.views.count_unkept(&view.address().0, reason, &view);
                 Ok(Some(Arc::new(view)))
@@ -833,6 +834,7 @@ impl StoreRuntime {
         if view.position() == position {
             // Hold the view on the heap before reading any ledger or setup data it needs.
             Box::pin(self.learn_plan_reads(key, class, &view, false)).await;
+            Box::pin(self.learn_parked_status(key, class, &view)).await;
         }
         Ok(crate::store_read::StoredView::lazy(
             view,
@@ -960,6 +962,12 @@ impl StoreRuntime {
         use crate::store_reads::media_timing::Phase;
         use crate::store_reads::StoreReadRequest;
         let head = matches!(&request, StoreReadRequest::Head);
+        let status_poll = matches!(
+            &request,
+            StoreReadRequest::SendStatus { .. }
+                | StoreReadRequest::RunStatus(_)
+                | StoreReadRequest::RunStatusReply(_)
+        );
         let run = match &request {
             crate::store_reads::StoreReadRequest::RunAdmission(run)
             | crate::store_reads::StoreReadRequest::RunStatus(run)
@@ -1004,6 +1012,17 @@ impl StoreRuntime {
             if let Some((reply, at)) = self
                 .read_parked_status(registry, key, class, expiry.unexpired_position, &request)
                 .await
+            {
+                return Ok(Some((reply, Some(at))));
+            }
+            if let Some((reply, at)) = Box::pin(self.read_cold_status(
+                registry,
+                key,
+                class,
+                expiry.unexpired_position.or(position),
+                &request,
+            ))
+            .await
             {
                 return Ok(Some((reply, Some(at))));
             }
@@ -1059,7 +1078,14 @@ impl StoreRuntime {
                     }
                     needs_actor
                 }
-                Ok(None) => return Ok(None),
+                Ok(None) => {
+                    // A cold status probe can meet the log removal, then the ordinary read
+                    // finds no head. Preserve the deletion refusal rather than an unknown ID.
+                    if status_poll && self.policy_deleted_without_head(key) {
+                        return Err(crate::serve::ServeError::UnknownSession);
+                    }
+                    return Ok(None);
+                }
                 Err(SessionError::NeedsRecovery) => true,
                 Err(error) => return Err(view_error(key, error).into()),
             };
@@ -1177,11 +1203,6 @@ impl StoreRuntime {
             Some(reply) => reply,
             None => self.read_stored(key, class, &view, slot, &request).await,
         };
-        if let (Some(at), crate::store_reads::StoreReadReply::SendStatus(Ok(answer))) =
-            (served_at, &reply)
-        {
-            self.keep_parked_send_status(key, class, at, &request, answer);
-        }
         if let Some(served) = served {
             *served = Some(view);
         }

@@ -652,6 +652,15 @@ impl Conversation {
         }
     }
 
+    /// Discard placed entries during a validation-only replay. The same fold still checks
+    /// ordinals and maintains the unfinished tool turn and repetition state. Appends to
+    /// placed results are immaterial here: a replay never has released results, and appending
+    /// to a missing result is allowed. No message can be served from this fold afterwards.
+    pub(crate) fn discard_placed(&mut self) {
+        self.messages.clear();
+        self.entries.clear();
+    }
+
     /// Empties the window, keeping the count of placed messages and any held tool turn. A
     /// checkpoint carries no window: it's rebuilt from the log's own records. Persistent notes
     /// a compaction cut carried to the window's start (anchored before its first message) are

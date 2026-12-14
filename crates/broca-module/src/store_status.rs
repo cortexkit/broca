@@ -33,7 +33,9 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 mod media_generation;
+mod source;
 pub use media_generation::MediaReadGeneration;
+pub(crate) use source::{project_record, StatusMemo, StatusSource};
 
 use broca_core::{ReconciledRunState, RunIndexState};
 use broca_protocol::{RunFinishReason, RunId, ToolCallId};
@@ -42,7 +44,7 @@ use broca_session_store::backend::SessionBackend;
 use broca_session_store::fold::operations::{CallState, Resolution, Run};
 use broca_session_store::idindex::IdKind;
 use broca_session_store::record::{CallOutcome, Placement, Record, RunStart};
-use broca_session_store::session::{Session, SessionError};
+use broca_session_store::session::{Position, Session, SessionError};
 use serde_json::Value;
 
 /// Why a run or send fact of a session kept in the session store wasn't served.
@@ -265,6 +267,7 @@ impl SettledInner {
 /// One run's facts, with their walked size (see [`settled_bytes`]).
 struct Settled {
     facts: RunFacts,
+    status_at: Option<Position>,
     bytes: usize,
 }
 
@@ -371,9 +374,10 @@ impl SettledRuns {
     pub(crate) fn parked_status(
         &self,
         key: &SettledKey,
+        at: Position,
         labels: crate::store_awaits::Labels,
     ) -> Option<Result<broca_wire::RunStatusResponse, crate::serve::ServeError>> {
-        let mut facts = self.get(key)?;
+        let mut facts = self.get_for(key, Some(at))?;
         facts.wait.set_labels(labels);
         Some(status_response(Some(facts), &key.3, None))
     }
@@ -479,17 +483,44 @@ impl SettledRuns {
         });
     }
 
+    #[cfg(test)]
     fn get(&self, key: &SettledKey) -> Option<RunFacts> {
-        Some(self.inner.lock().ok()?.facts.get(key)?.facts.clone())
+        self.get_for(key, None)
     }
 
+    fn get_for(&self, key: &SettledKey, status_at: Option<Position>) -> Option<RunFacts> {
+        let inner = self.inner.lock().ok()?;
+        let entry = inner.facts.get(key)?;
+        (entry.status_at.is_none() || entry.status_at == status_at).then(|| entry.facts.clone())
+    }
+
+    #[cfg(test)]
     fn put(&self, key: SettledKey, facts: RunFacts) {
+        self.put_for(key, facts, None);
+    }
+
+    fn put_for(&self, key: SettledKey, facts: RunFacts, status_at: Option<Position>) {
         let Ok(mut inner) = self.inner.lock() else {
             return;
         };
+        if status_at.is_some()
+            && inner
+                .facts
+                .get(&key)
+                .is_some_and(|entry| entry.status_at.is_none())
+        {
+            return;
+        }
         let bytes = settled_bytes(&key, &facts);
         inner.bytes += bytes;
-        match inner.facts.insert(key.clone(), Settled { facts, bytes }) {
+        match inner.facts.insert(
+            key.clone(),
+            Settled {
+                facts,
+                bytes,
+                status_at,
+            },
+        ) {
             Some(replaced) => inner.bytes -= replaced.bytes,
             None => inner.order.push_back(key),
         }
@@ -1226,30 +1257,50 @@ pub async fn run_facts<B: SessionBackend>(
     live: bool,
     settled: Option<(&SettledRuns, &str)>,
 ) -> Result<Option<RunFacts>, StatusError> {
+    run_facts_from(
+        &StatusSource::session(session),
+        parts,
+        run_id,
+        live,
+        settled,
+        false,
+    )
+    .await
+}
+
+async fn run_facts_from<B: SessionBackend>(
+    source: &StatusSource<'_, B>,
+    parts: &dyn Parts,
+    run_id: &str,
+    live: bool,
+    settled: Option<(&SettledRuns, &str)>,
+    status_only: bool,
+) -> Result<Option<RunFacts>, StatusError> {
+    let status_at = status_only.then(|| source.position());
     let key = settled.map(|(_, addr)| {
         (
             addr.to_owned(),
-            session.head().incarnation.0,
-            session.head().history_version,
+            source.head().incarnation.0,
+            source.head().history_version,
             run_id.to_owned(),
         )
     });
     if let (Some((cache, _)), Some(key)) = (settled, &key) {
-        if let Some(facts) = cache.get(key) {
+        if let Some(facts) = cache.get_for(key, status_at) {
             return Ok(Some(facts));
         }
     }
-    let latest = session
-        .operations
+    let latest = source
+        .operations()
         .run
         .as_ref()
         .filter(|run| run.run_id == run_id);
     // The latest run's start, when the session keeps it in memory, is the one the id index would
     // find: a run id names one run start. Reading it from memory leaves the index unread.
-    let kept_start = latest.and_then(|_| session.kept_run_start(run_id));
+    let kept_start = latest.and_then(|_| source.kept_run_start(run_id));
     let named = match kept_start {
         Some(_) => Vec::new(),
-        None => session.find_id(IdKind::RunId, run_id).await?,
+        None => source.find_id(IdKind::RunId, run_id).await?,
     };
     let first = kept_start.or_else(|| {
         named
@@ -1260,12 +1311,12 @@ pub async fn run_facts<B: SessionBackend>(
     let records = match (first, latest) {
         // No run started under this id: it may name a queued send that failed its admission.
         (None, _) => {
-            session
+            source
                 .find_id(IdKind::SubmissionId, &format!("sub-{run_id}"))
                 .await?
         }
         // The walk reads ids, kinds and counts, so content released from memory stays out.
-        (Some(first), Some(_)) => session.records_between_released(first, u64::MAX).await?,
+        (Some(first), Some(_)) => source.records_between(first, u64::MAX, true).await?,
         (Some(first), None) => {
             let last = named
                 .iter()
@@ -1277,7 +1328,7 @@ pub async fn run_facts<B: SessionBackend>(
                         "the run {run_id} has no end, yet a later run started"
                     ))
                 })?;
-            session.records_between_released(first, last).await?
+            source.records_between(first, last, true).await?
         }
     };
     let mut walk = Walk::new(run_id, parts);
@@ -1289,7 +1340,10 @@ pub async fn run_facts<B: SessionBackend>(
     let unfinished = latest.filter(|run| run.finished.is_none() && run.paused.is_none());
     let mut predicted = false;
     if let Some(run) = unfinished.filter(|_| !live) {
-        if let Some(end) = predicted_end(session, run, &mut walk)? {
+        if let Some(end) = match source.full() {
+            Some(session) => predicted_end(session, run, &mut walk)?,
+            None => None, // The closed reader has already checked the recovery barrier.
+        } {
             walk.active_zero_step_seed = false;
             walk.end(end);
             predicted = true;
@@ -1311,11 +1365,15 @@ pub async fn run_facts<B: SessionBackend>(
     if matches!(state.state, RunIndexState::Active | RunIndexState::Paused) {
         state.held_calls = held::calls(latest, &records);
     }
-    let final_message = if state.state == RunIndexState::Completed {
-        Some(final_message(session, &rest.placed, &rest.unattributed, rest.cleans_text).await)
-    } else {
-        None
-    };
+    let final_message =
+        if state.state == RunIndexState::Completed && (!status_only || rest.wake_directive) {
+            let Some(session) = source.full() else {
+                return Err(source.unavailable().into());
+            };
+            Some(final_message(session, &rest.placed, &rest.unattributed, rest.cleans_text).await)
+        } else {
+            None
+        };
     let facts = RunFacts {
         wait,
         state,
@@ -1334,7 +1392,7 @@ pub async fn run_facts<B: SessionBackend>(
     let complete = !matches!(facts.final_message, Some(Err(_)));
     if let (Some((cache, _)), Some(key)) = (settled, key) {
         if facts.settled() && !predicted && complete {
-            cache.put(key, facts.clone());
+            cache.put_for(key, facts.clone(), status_at);
         }
     }
     Ok(Some(facts))
@@ -1780,7 +1838,25 @@ impl Reader<'_> {
         session: &Session<B>,
         run_id: &str,
     ) -> Result<Option<RunFacts>, StatusError> {
-        let mut facts = run_facts(session, self.parts, run_id, self.live, self.settled).await?;
+        self.facts_from(&StatusSource::session(session), run_id, false)
+            .await
+    }
+
+    async fn facts_from<B: SessionBackend>(
+        &self,
+        source: &StatusSource<'_, B>,
+        run_id: &str,
+        status_only: bool,
+    ) -> Result<Option<RunFacts>, StatusError> {
+        let mut facts = run_facts_from(
+            source,
+            self.parts,
+            run_id,
+            self.live,
+            self.settled,
+            status_only,
+        )
+        .await?;
         if let Some(facts) = &mut facts {
             facts.wait.set_labels(self.labels.clone());
         }
@@ -1807,10 +1883,20 @@ impl Reader<'_> {
         session: &Session<B>,
         run_id: &RunId,
     ) -> Result<broca_wire::RunStatusResponse, crate::serve::ServeError> {
-        let facts = self
-            .facts(session, &run_id.0)
+        self.run_status_from(&StatusSource::session(session), run_id, false)
             .await
-            .map_err(|error| error.serve(&session.head().triple, Some(&run_id.0)))?;
+    }
+
+    pub(crate) async fn run_status_from<B: SessionBackend>(
+        &self,
+        source: &StatusSource<'_, B>,
+        run_id: &RunId,
+        status_only: bool,
+    ) -> Result<broca_wire::RunStatusResponse, crate::serve::ServeError> {
+        let facts = self
+            .facts_from(source, &run_id.0, status_only)
+            .await
+            .map_err(|error| error.serve(&source.head().triple, Some(&run_id.0)))?;
         self.status(facts, &run_id.0)
     }
 
@@ -1821,16 +1907,30 @@ impl Reader<'_> {
         session: &Session<B>,
         run_id: &RunId,
     ) -> Result<broca_wire::RunStatusReply, crate::serve::ServeError> {
+        self.run_status_reply_from(&StatusSource::session(session), run_id, false)
+            .await
+    }
+
+    pub(crate) async fn run_status_reply_from<B: SessionBackend>(
+        &self,
+        source: &StatusSource<'_, B>,
+        run_id: &RunId,
+        status_only: bool,
+    ) -> Result<broca_wire::RunStatusReply, crate::serve::ServeError> {
         use broca_core::delivery_order::QueuedSendFate;
         use broca_wire::{QueuedSendState, RunStatusReply};
-        let refused = |error: StatusError| error.serve(&session.head().triple, Some(&run_id.0));
-        if let Some(facts) = self.facts(session, &run_id.0).await.map_err(refused)? {
+        let refused = |error: StatusError| error.serve(&source.head().triple, Some(&run_id.0));
+        if let Some(facts) = self
+            .facts_from(source, &run_id.0, status_only)
+            .await
+            .map_err(refused)?
+        {
             return self.status(Some(facts), &run_id.0).map(Into::into);
         }
         // No run carries this id. It may still be the id a queued send was minted from, which
         // callers poll until the send is a run; the session's records say what became of it.
         Ok(
-            match queued_send_fate(session, &run_id.0)
+            match queued_send_fate_from(source, &run_id.0)
                 .await
                 .map_err(refused)?
             {
@@ -1846,7 +1946,7 @@ impl Reader<'_> {
                 // Delivered into a run that was already going: the send is part of that run now,
                 // so its status is that run's, with the receipt naming the run.
                 Some(QueuedSendFate::Delivered { run_id: into, .. }) => RunStatusReply::Run {
-                    status: Box::new(self.run_status(session, &into).await?),
+                    status: Box::new(self.run_status_from(source, &into, status_only).await?),
                     delivered: Some(
                         cortexkit_role_llm_runner::send::Delivered::new(
                             cortexkit_role_llm_runner::send::delivered_as::STEP,
@@ -2040,12 +2140,19 @@ pub async fn queued_send_fate<B: SessionBackend>(
     session: &Session<B>,
     run_id: &str,
 ) -> Result<Option<broca_core::delivery_order::QueuedSendFate>, StatusError> {
+    queued_send_fate_from(&StatusSource::session(session), run_id).await
+}
+
+async fn queued_send_fate_from<B: SessionBackend>(
+    source: &StatusSource<'_, B>,
+    run_id: &str,
+) -> Result<Option<broca_core::delivery_order::QueuedSendFate>, StatusError> {
     use broca_core::delivery_order::QueuedSendFate;
     let submission = format!("sub-{run_id}");
-    let mut records = session.find_id(IdKind::SubmissionId, &submission).await?;
+    let mut records = source.find_id(IdKind::SubmissionId, &submission).await?;
     // A send that started its own run directly is named by that run's start.
     records.extend(
-        session
+        source
             .find_id(IdKind::RunId, run_id)
             .await?
             .into_iter()
@@ -2093,8 +2200,8 @@ pub async fn queued_send_fate<B: SessionBackend>(
 
 /// The records `send.status` reads a send's fate from, looked up by id as they are needed: a
 /// send's queued submission, the run it started, and a steer sent under its key.
-struct SendLookup<'a, B: SessionBackend> {
-    session: &'a Session<B>,
+struct SendLookup<'a, 'b, B: SessionBackend> {
+    source: &'a StatusSource<'b, B>,
 }
 
 /// Whether a send was recorded for the caller or for the one predecessor its current plan
@@ -2110,12 +2217,13 @@ pub(crate) async fn authorization_own_send<B: SessionBackend>(
         return Ok(false);
     };
     let senders = broca_session_loop::plan::senders(&session.operations, parts)
-        .map_err(|error| plan_unreadable(session, run, error))?;
+        .map_err(|error| plan_unreadable(&session.head().triple, run, error))?;
     // Reject unrelated callers before looking up the send's recorded sender.
     if !senders.iter().any(|entry| matches!(sender, broca_protocol::BindPrincipal::Reserved { module_id } if broca_protocol::same_module(module_id, &entry.module))) {
         return Ok(false);
     }
-    let lookup = SendLookup { session };
+    let source = StatusSource::session(session);
+    let lookup = SendLookup { source: &source };
     let Ok((run, recorded)) = lookup
         .retry_run_id(run, send_id, sender, &senders)
         .await
@@ -2131,12 +2239,12 @@ pub(crate) async fn authorization_own_send<B: SessionBackend>(
         == Some(&recorded))
 }
 
-fn plan_unreadable<B: SessionBackend>(
-    session: &Session<B>,
+fn plan_unreadable(
+    triple: &broca_session_store::head::SessionTriple,
     run: &RunId,
     error: String,
 ) -> crate::serve::ServeError {
-    tracing::warn!(session = ?session.head().triple, run_id = %run.0, ?error, "read the session's sender plan");
+    tracing::warn!(session = ?triple, run_id = %run.0, ?error, "read the session's sender plan");
     crate::serve::ServeError::Transient(
         "broca could not read this session's plan. Try again.".into(),
     )
@@ -2155,7 +2263,8 @@ pub(crate) async fn sender_send_run_id<B: SessionBackend>(
     sender: &broca_protocol::BindPrincipal,
 ) -> Result<(RunId, broca_protocol::BindPrincipal), String> {
     let senders = broca_session_loop::plan::senders(&session.operations, parts)?;
-    SendLookup { session }
+    let source = StatusSource::session(session);
+    SendLookup { source: &source }
         .retry_run_id(base, send_id, sender, &senders)
         .await
         .map_err(|error| format!("{error:?}"))?
@@ -2193,11 +2302,11 @@ pub(crate) async fn authorization_submission_sender<B: SessionBackend>(
     SendLookup::<B>::submission_sender(&records, submission_id)
 }
 
-impl<B: SessionBackend> SendLookup<'_, B> {
+impl<B: SessionBackend> SendLookup<'_, '_, B> {
     /// Every record naming the queued submission minted from `run`, in seq order.
     async fn submission(&self, run: &RunId) -> Result<Vec<(u64, Record)>, StatusError> {
         Ok(self
-            .session
+            .source
             .find_id(IdKind::SubmissionId, &format!("sub-{}", run.0))
             .await?)
     }
@@ -2261,7 +2370,7 @@ impl<B: SessionBackend> SendLookup<'_, B> {
         let mut end = seq;
         loop {
             let start = end.saturating_sub(WINDOW - 1).max(1);
-            let mut window = self.session.records_between(start, end).await?;
+            let mut window = self.source.records_between(start, end, false).await?;
             window.append(&mut read);
             read = window;
             if let Some(at) = read
@@ -2280,7 +2389,7 @@ impl<B: SessionBackend> SendLookup<'_, B> {
     /// The first start of the run `run`, with its seq.
     async fn run_start(&self, run: &RunId) -> Result<Option<(u64, RunStart)>, StatusError> {
         Ok(self
-            .session
+            .source
             .find_id(IdKind::RunId, &run.0)
             .await?
             .into_iter()
@@ -2293,7 +2402,7 @@ impl<B: SessionBackend> SendLookup<'_, B> {
     /// The first steer sent under `send_id`, by its seq.
     async fn steer(&self, send_id: &str) -> Result<Option<u64>, StatusError> {
         Ok(self
-            .session
+            .source
             .find_id(IdKind::SendId, send_id)
             .await?
             .into_iter()
@@ -2319,7 +2428,7 @@ impl<B: SessionBackend> SendLookup<'_, B> {
         let mut last = seq;
         while last > 1 {
             let first = last.saturating_sub(STEP_SPAN).max(1);
-            let records = self.session.records_between(first, last - 1).await?;
+            let records = self.source.records_between(first, last - 1, false).await?;
             if let Some(start) = records.iter().rev().find_map(|(_, record)| match record {
                 Record::RunStart(start) => Some(RunId(start.run_id.clone())),
                 _ => None,
@@ -2340,11 +2449,11 @@ impl<B: SessionBackend> SendLookup<'_, B> {
         joined: &RunId,
     ) -> Result<Option<cortexkit_role_llm_runner::send::Delivered>, StatusError> {
         use cortexkit_role_llm_runner::send::{delivered_as, Delivered};
-        let end = self.session.next_seq();
+        let end = self.source.next_seq();
         let mut first = seq + 1;
         while first < end {
             let last = first.saturating_add(STEP_SPAN).min(end - 1);
-            for (_, record) in self.session.records_between(first, last).await? {
+            for (_, record) in self.source.records_between(first, last, false).await? {
                 if let Record::StepStart(step) = record {
                     let kind = if step.run_id == joined.0 {
                         delivered_as::STEP
@@ -2533,8 +2642,8 @@ impl<B: SessionBackend> SendLookup<'_, B> {
             }
         }
         principal_of(
-            self.session
-                .operations
+            self.source
+                .operations()
                 .owner
                 .first_start
                 .as_ref()
@@ -2571,30 +2680,49 @@ impl Reader<'_> {
         send_id: &str,
         principal: Option<&broca_protocol::BindPrincipal>,
     ) -> Result<broca_wire::SendReplyWire, crate::serve::ServeError> {
+        self.send_status_from(
+            &StatusSource::session(session),
+            own_run,
+            send_id,
+            principal,
+            false,
+        )
+        .await
+    }
+
+    pub(crate) async fn send_status_from<B: SessionBackend>(
+        &self,
+        source: &StatusSource<'_, B>,
+        own_run: RunId,
+        send_id: &str,
+        principal: Option<&broca_protocol::BindPrincipal>,
+        status_only: bool,
+    ) -> Result<broca_wire::SendReplyWire, crate::serve::ServeError> {
         use crate::serve::ServeError;
-        let lookup = SendLookup { session };
-        let first_start = session.operations.owner.first_start.clone();
+        let lookup = SendLookup { source };
+        let first_start = source.operations().owner.first_start.as_ref();
+        let triple = &source.head().triple;
         let admission = |start: &RunStart| {
             broca_session_loop::run::admission_of_start(start, self.parts).map_err(|error| {
                 damaged(format!("the session's first run's start: {error:?}"))
-                    .serve(&session.head().triple, Some(&start.run_id))
+                    .serve(triple, Some(&start.run_id))
             })
         };
         let (own_run, lookup_sender) =
             if let Some(sender @ broca_protocol::BindPrincipal::Reserved { .. }) = principal {
                 let admitted =
-                    broca_session_loop::plan::sender_manifest(&session.operations, self.parts)
-                        .map_err(|error| plan_unreadable(session, &own_run, error))?;
+                    broca_session_loop::plan::sender_manifest(source.operations(), self.parts)
+                        .map_err(|error| plan_unreadable(triple, &own_run, error))?;
                 let restricted = admitted.as_ref().is_some_and(|manifest| {
                     serde_json::from_str::<Value>(manifest.plan.as_json_text())
                         .ok()
                         .is_some_and(|plan| plan.get("readers").is_some())
                 });
                 let senders = if restricted {
-                    broca_session_loop::plan::senders(&session.operations, self.parts)
-                        .map_err(|error| plan_unreadable(session, &own_run, error))?
+                    broca_session_loop::plan::senders(source.operations(), self.parts)
+                        .map_err(|error| plan_unreadable(triple, &own_run, error))?
                 } else {
-                    match &first_start {
+                    match first_start {
                         Some(start) => admission(start)?
                             .manifest
                             .as_deref()
@@ -2606,13 +2734,13 @@ impl Reader<'_> {
                 let (id, sender) = lookup
                     .retry_run_id(&own_run, send_id, sender, &senders)
                     .await
-                    .map_err(|error| error.serve(&session.head().triple, Some(&own_run.0)))?
+                    .map_err(|error| error.serve(triple, Some(&own_run.0)))?
                     .map_err(|_| ServeError::UnknownSend)?;
                 (id, Some(sender))
             } else {
                 (own_run, principal.cloned())
             };
-        let refused = |error: StatusError| error.serve(&session.head().triple, Some(&own_run.0));
+        let refused = |error: StatusError| error.serve(triple, Some(&own_run.0));
         if lookup
             .recorded_sender(&own_run)
             .await
@@ -2626,14 +2754,11 @@ impl Reader<'_> {
             .await
             .map_err(refused)?;
         let outcome = self
-            .send_outcome(session, &lookup, &own_run, send_id, legacy_steers)
+            .send_outcome(&lookup, &own_run, send_id, legacy_steers, status_only)
             .await
             .map_err(refused)?
             .ok_or(ServeError::UnknownSend)?;
-        let baseline = match first_start
-            .as_ref()
-            .filter(|start| start.run_id == own_run.0)
-        {
+        let baseline = match first_start.filter(|start| start.run_id == own_run.0) {
             Some(start) => {
                 let admission = admission(start)?;
                 Some(match admission.manifest.as_deref() {
@@ -2663,8 +2788,9 @@ impl Reader<'_> {
         send_id: &str,
         legacy_steers: bool,
     ) -> Result<Option<crate::actor::SendOutcome>, StatusError> {
-        let lookup = SendLookup { session };
-        self.send_outcome(session, &lookup, own_run, send_id, legacy_steers)
+        let source = StatusSource::session(session);
+        let lookup = SendLookup { source: &source };
+        self.send_outcome(&lookup, own_run, send_id, legacy_steers, false)
             .await
     }
 
@@ -2673,11 +2799,11 @@ impl Reader<'_> {
     /// session holds no such send.
     async fn send_outcome<B: SessionBackend>(
         &self,
-        session: &Session<B>,
-        lookup: &SendLookup<'_, B>,
+        lookup: &SendLookup<'_, '_, B>,
         own_run: &RunId,
         send_id: &str,
         legacy_steers: bool,
+        status_only: bool,
     ) -> Result<Option<crate::actor::SendOutcome>, StatusError> {
         use crate::actor::SendOutcome;
         use broca_core::delivery_order::QueuedSendFate;
@@ -2689,7 +2815,8 @@ impl Reader<'_> {
                 };
                 let delivered = lookup.steer_delivery(seq, &target).await?;
                 return Ok(Some(
-                    self.run_outcome(session, &target, delivered, false).await?,
+                    self.run_outcome(lookup.source, &target, delivered, false, status_only)
+                        .await?,
                 ));
             }
         }
@@ -2707,7 +2834,8 @@ impl Reader<'_> {
                         if retraction.submission_id == submission_id.0 && &failure.run_id == own_run
                         {
                             return Ok(Some(
-                                self.run_outcome(session, own_run, None, false).await?,
+                                self.run_outcome(lookup.source, own_run, None, false, status_only)
+                                    .await?,
                             ));
                         }
                     }
@@ -2715,7 +2843,7 @@ impl Reader<'_> {
                 _ => {}
             }
         }
-        let Some(fate) = queued_send_fate(session, &own_run.0).await? else {
+        let Some(fate) = queued_send_fate_from(lookup.source, &own_run.0).await? else {
             return Ok(None);
         };
         Ok(Some(match fate {
@@ -2736,7 +2864,7 @@ impl Reader<'_> {
                 if let Some(key) = lookup.delivered_call_key(own_run, mode).await? {
                     delivered = delivered.with_call_key(key);
                 }
-                self.run_outcome(session, &run_id, Some(delivered), true)
+                self.run_outcome(lookup.source, &run_id, Some(delivered), true, status_only)
                     .await?
             }
             QueuedSendFate::Started => {
@@ -2745,7 +2873,8 @@ impl Reader<'_> {
                 });
                 let delivered =
                     ordered.then(|| Delivered::new(delivered_as::TURN).with_ref(own_run.0.clone()));
-                self.run_outcome(session, own_run, delivered, true).await?
+                self.run_outcome(lookup.source, own_run, delivered, true, status_only)
+                    .await?
             }
         }))
     }
@@ -2755,10 +2884,11 @@ impl Reader<'_> {
     /// when `report_pause`), whether or not anything is running it.
     async fn run_outcome<B: SessionBackend>(
         &self,
-        session: &Session<B>,
+        source: &StatusSource<'_, B>,
         run_id: &RunId,
         delivered: Option<cortexkit_role_llm_runner::send::Delivered>,
         report_pause: bool,
+        status_only: bool,
     ) -> Result<crate::actor::SendOutcome, StatusError> {
         use crate::actor::SendOutcome;
         // Reconciliation reads an unfinished run as running, whether or not anything runs it.
@@ -2766,7 +2896,7 @@ impl Reader<'_> {
             live: true,
             ..self.clone()
         };
-        let facts = reader.facts(session, &run_id.0).await?;
+        let facts = reader.facts_from(source, &run_id.0, status_only).await?;
         let Some(state) = facts.map(|facts| facts.state) else {
             return Ok(SendOutcome::Error(
                 "the run carrying a recorded send is missing from the session".into(),

@@ -1,4 +1,4 @@
-//! Admission for whole stored-session view builds, shared by every cache and uncached caller.
+//! Admission for expensive stored-session reads, including view builds and cold status replay.
 
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};

@@ -766,6 +766,21 @@ async fn a_crashed_run_reads_as_paused_for_the_restart_once_status_recovers_the_
     broca_test_support::pin!("the session's status as it recovers", statuses[0]);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn send_status_recovers_before_answering_for_a_crashed_run() {
+    let dir = scratch();
+    crash_with_a_queued_send(dir.clone()).await;
+    let gate = Arc::new(Notify::new());
+    let store = side_at(dir, vec![text_step("a2", "again")], Some(Arc::clone(&gate))).await;
+
+    let status = store.send_status("r1", "first").await;
+    assert_eq!(status["state"], "paused", "{status}");
+    assert_eq!(status["pause_reason"], "restart", "{status}");
+    gate.notify_one();
+    store.closed().await;
+    assert_eq!(store.send_status("r1", "first").await, status);
+}
+
 mod open_recovery {
     //! The end a read serves for a run a crash cut off is the end the session's next open
     //! records, or the read is refused until the open records it. Each case reads the session
