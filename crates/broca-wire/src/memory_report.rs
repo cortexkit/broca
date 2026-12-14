@@ -90,6 +90,9 @@ pub struct KeptHeadCounts {
     /// Caller-specific send status replies kept for unchanged closed sessions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parked_send_status: Option<ParkedSendStatusCounts>,
+    /// Applied plans and original baseline facts kept for unchanged closed sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_reads: Option<MemoryCache>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

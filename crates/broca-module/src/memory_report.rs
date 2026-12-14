@@ -156,6 +156,7 @@ impl crate::LineageRegistry {
                     authorization: Some(store.authorization().memory()),
                     parked_pages: Some(store.parked_pages().memory()),
                     parked_send_status: Some(store.parked_send_status_memory()),
+                    plan_reads: Some(store.plan_reads().memory()),
                     ..store.heads().counts()
                 }),
             ),

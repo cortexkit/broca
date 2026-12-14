@@ -49,6 +49,7 @@ const COMMANDS: usize = 64;
 mod expiry;
 mod parked_status;
 pub use crate::closed_view_load::view as load_stored_view;
+mod plan_reads;
 pub(crate) use expiry::ExpiryRead;
 
 /// What the module needs to serve sessions kept in the session store. Keys are installed into
@@ -78,6 +79,7 @@ pub struct StoreRuntime {
     /// Heads of sessions no actor holds, kept by position (see `store_head::KeptHeads`).
     heads: crate::store_head::KeptHeads,
     authorization: crate::store_authorization::AuthorizationCache,
+    plan_reads: plan_reads::PlanReads,
     parked_pages: crate::store_read::parked_page::ParkedPages,
     parked_status: parked_status::ParkedStatus,
     startup_shapes: recovery::StartupShapes,
@@ -316,6 +318,7 @@ impl StoreRuntime {
             ),
             heads: Default::default(),
             authorization: Default::default(),
+            plan_reads: Default::default(),
             parked_pages: Default::default(),
             parked_status: Default::default(),
             startup_shapes: Default::default(),
@@ -707,10 +710,14 @@ impl StoreRuntime {
             }
         }
         // Still moving: read it as it is, without keeping the view.
-        match load_stored_view(backend, &addr, &triple(key), self.deployment(), reason).await {
+        match load_stored_view(backend, &addr, &triple(key), self.deployment(), reason)
+            .await
+            .map(Box::new)
+        {
             Ok(view) => {
                 let position = view.position();
-                let view = crate::store_read::StoredView::lazy(Box::new(view), position, None);
+                Box::pin(self.learn_plan_reads(key, class, &view, false)).await;
+                let view = crate::store_read::StoredView::lazy(view, position, None);
                 self.views.count_unkept(&view.address().0, reason, &view);
                 Ok(Some(Arc::new(view)))
             }
@@ -726,6 +733,28 @@ impl StoreRuntime {
 
     pub(crate) fn authorization(&self) -> &crate::store_authorization::AuthorizationCache {
         &self.authorization
+    }
+
+    pub(crate) fn plan_reads(&self) -> &plan_reads::PlanReads {
+        &self.plan_reads
+    }
+
+    pub(crate) async fn learn_plan_reads<B: broca_session_store::backend::SessionBackend>(
+        &self,
+        key: &BindIdentity,
+        class: StorageClass,
+        session: &Session<B>,
+        closing: bool,
+    ) {
+        self.plan_reads
+            .learn(
+                key,
+                class,
+                session,
+                self.parts_for(class, session.head().cipher()),
+                closing,
+            )
+            .await;
     }
 
     pub(crate) fn parked_pages(&self) -> &crate::store_read::parked_page::ParkedPages {
@@ -799,9 +828,14 @@ impl StoreRuntime {
             self.deployment(),
             &position,
         )
-        .await?;
+        .await
+        .map(Box::new)?;
+        if view.position() == position {
+            // Hold the view on the heap before reading any ledger or setup data it needs.
+            Box::pin(self.learn_plan_reads(key, class, &view, false)).await;
+        }
         Ok(crate::store_read::StoredView::lazy(
-            Box::new(view),
+            view,
             position,
             stream_head,
         ))
@@ -951,6 +985,22 @@ impl StoreRuntime {
             return Ok(None);
         };
         if probed.is_none() {
+            if matches!(
+                request,
+                StoreReadRequest::PlanView | StoreReadRequest::Baseline
+            ) {
+                if let Some((reply, at)) = Box::pin(self.read_parked_plan(
+                    registry,
+                    key,
+                    class,
+                    expiry.unexpired_position.or(position),
+                    &request,
+                ))
+                .await
+                {
+                    return Ok(Some((reply, Some(at))));
+                }
+            }
             if let Some((reply, at)) = self
                 .read_parked_status(registry, key, class, expiry.unexpired_position, &request)
                 .await
@@ -1360,13 +1410,28 @@ impl StoreRuntime {
         slot: Option<&'static str>,
         request: &crate::store_reads::StoreReadRequest,
     ) -> crate::store_reads::StoreReadReply {
+        if slot.is_none()
+            && matches!(
+                request,
+                crate::store_reads::StoreReadRequest::PlanView
+                    | crate::store_reads::StoreReadRequest::Baseline
+            )
+        {
+            if let Some(reply) = self.plan_reads.reply(key, class, view.position(), request) {
+                return reply;
+            }
+        }
         let addr = broca_core::session_addr(key);
         let counts = self.views.token_counts(&addr);
         let mut context = self.read_context(key, &addr, class, view, request).await;
         context.held = slot.is_some();
         context.open = slot == Some("open");
         context.token_counts = Some(&counts);
-        crate::store_reads::execute(view, &context, request).await
+        let reply = crate::store_reads::execute(view, &context, request).await;
+        if slot.is_none() {
+            self.plan_reads.observe(key, class, view, &reply);
+        }
+        reply
     }
 
     /// What a read of `view`, the session `key` at address `addr` in the root of `class`, needs

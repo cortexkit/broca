@@ -18,7 +18,7 @@ use crate::actor::{LineageCmd, SendOutcome, SessionRefreshOutcome};
 use crate::store_plan_view::Error;
 use crate::store_reads::{StoreReadOutcome, StoreReadReply, StoreReadRequest};
 
-fn manifest(label: &str, extras: bool) -> broca_records::record::PlanManifest {
+pub(super) fn manifest(label: &str, extras: bool) -> broca_records::record::PlanManifest {
     let first = format!("{label}: You are π.");
     let second = "工具 café";
     let tool = |provider: &str, name: &str| {
@@ -302,7 +302,11 @@ async fn plan_view_fresh_and_empty_optional_items_match_model_bytes() {
     served.await.unwrap();
 }
 
-fn attempted_step(id: &str, text: Option<&str>, sent_at_ms: u64) -> Vec<NormalizedEvent> {
+pub(super) fn attempted_step(
+    id: &str,
+    text: Option<&str>,
+    sent_at_ms: u64,
+) -> Vec<NormalizedEvent> {
     let attempt = serde_json::from_value(json!({
         "attempt":0, "request_body_len":10, "request_body_sha256":"0".repeat(64),
         "http_status":200, "response_body_len":0, "response_body_sha256":"0".repeat(64),

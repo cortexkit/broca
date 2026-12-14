@@ -104,6 +104,24 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         if let crate::store_reads::StoreReadOutcome::Stored { compaction, .. } = &mut outcome {
             *compaction = Some(Arc::clone(&self.compaction_session));
         }
+        if matches!(
+            request,
+            crate::store_reads::StoreReadRequest::PlanView
+                | crate::store_reads::StoreReadRequest::Baseline
+        ) {
+            if let (
+                Some(registry),
+                Some(class),
+                crate::store_reads::StoreReadOutcome::Served(reply),
+            ) = (&self.registry, context.class, &outcome)
+            {
+                if let Some(store) = registry.store_runtime() {
+                    store
+                        .plan_reads()
+                        .observe(&self.key, class, &self.session, reply);
+                }
+            }
+        }
         if let (Some(latest), crate::store_reads::StoreReadOutcome::Served(reply)) =
             (self.live_spend_limit(), &mut outcome)
         {
@@ -177,6 +195,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 retention.keep_deadline(&addr, self.session.position(), deadline);
             }
         }
+        Box::pin(store.learn_plan_reads(&self.key, class, &self.session, true)).await;
         let stream_head = self.fanout.as_ref().and_then(|fanout| fanout.head());
         let context = crate::store_reads::ReadContext {
             labels: crate::store_awaits::Labels(Some(self.executor.clone()), None),

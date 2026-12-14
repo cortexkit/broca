@@ -1500,6 +1500,7 @@ mod ordered;
 mod pauses;
 mod photo_sends;
 mod plan_notes;
+mod plan_reads;
 mod refresh;
 mod restart_cut;
 #[cfg(feature = "test-clock")]

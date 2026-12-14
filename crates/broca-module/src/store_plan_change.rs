@@ -346,7 +346,7 @@ pub(crate) async fn identities<B: SessionBackend>(
 /// What `session.baseline` reads about a session kept in the session store, before the serve layer
 /// checks the caller is the owner and adds the cache declaration (see `crate::serve`'s
 /// `baseline`, which reads the same facts from the session's log).
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct BaselineFacts {
     /// The scope and principal the session's first run froze; only its owner reads the baseline.
     pub first_run: (
