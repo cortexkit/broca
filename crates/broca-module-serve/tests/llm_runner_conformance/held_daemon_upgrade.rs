@@ -2,6 +2,7 @@
 
 use super::*;
 use sha2::{Digest, Sha256};
+use std::future::Future;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::sync::atomic::{AtomicBool, Ordering};
 use subc_protocol::{Flags, Frame, FrameType, Priority};
@@ -160,6 +161,50 @@ impl DaemonUpgradeRig {
         .expect("daemon did not report Broca resumed");
     }
 
+    async fn rebind_owner(&self, live: &Live, previous_nonce: &str, receipt: &Value) {
+        // The stand-in is cold-started after exec, so a live owner on the replacement
+        // daemon is a new registration, not a carried one.
+        assert!(
+            !receipt["carried"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(OWNER_MODULE)),
+            "the fixture owner must cold-register after the upgrade: {receipt}"
+        );
+        let identity = owner_identity_after_upgrade(&live.owner_nonce, previous_nonce, || async {
+            let (kind, reply) = control(
+                &live.connection_file,
+                self.port,
+                json!({"op":"supervisor.list"}),
+            )
+            .await
+            .map_err(|error| format!("reading {OWNER_MODULE} registration: {error}"))?;
+            if kind != FrameType::Response {
+                return Err(format!(
+                    "supervisor.list refused for {OWNER_MODULE}: {reply}"
+                ));
+            }
+            let owner_live = reply["modules"].as_array().is_some_and(|modules| {
+                modules
+                    .iter()
+                    .any(|entry| entry["module_id"] == OWNER_MODULE && entry["live"] == true)
+            });
+            owner_live
+                .then_some(())
+                .ok_or_else(|| format!("{OWNER_MODULE} is not live in supervisor.list"))
+        })
+        .await;
+
+        // A socket reconnect does not replace the consumer identity captured at connect time.
+        let connection =
+            SubcConnection::connect_with_consumer_identity(&live.connection_file, Some(identity))
+                .await
+                .expect("connect as the replacement conformance-owner");
+        let mut connections = live.connections.lock().await;
+        connections.clear();
+        connections.insert(format!("reserved:{OWNER_MODULE}"), Arc::new(connection));
+    }
+
     fn print_failure(&self) {
         if self.printed_failure.swap(true, Ordering::Relaxed) {
             return;
@@ -234,6 +279,79 @@ async fn control_on(stream: &mut TcpStream, request: Value) -> std::io::Result<(
         .ok_or_else(|| std::io::Error::other("daemon closed before answering"))?;
     assert_eq!(reply.header.corr, 501);
     Ok((reply.header.ty, serde_json::from_slice(&reply.body)?))
+}
+
+async fn owner_identity_after_upgrade<Fut>(
+    nonce_path: &Path,
+    previous_nonce: &str,
+    mut owner_is_live: impl FnMut() -> Fut,
+) -> ConsumerIdentity
+where
+    Fut: Future<Output = Result<(), String>>,
+{
+    // Neither supervisor readiness nor a nonce file on its own identifies the new launch.
+    broca_test_support::wait_until(
+        "the replacement conformance-owner registration and nonce",
+        || {
+            let registration = owner_is_live();
+            async move {
+                registration.await?;
+                let publication = std::fs::read_to_string(nonce_path).map_err(|error| {
+                    format!("reading the replacement {OWNER_MODULE} nonce: {error}")
+                })?;
+                let nonce = publication.trim();
+                if nonce.is_empty() || nonce == previous_nonce.trim() {
+                    return Err(format!("{OWNER_MODULE} has not published a fresh nonce"));
+                }
+                Ok(ConsumerIdentity {
+                    module_id: OWNER_MODULE.into(),
+                    launch_nonce: nonce.to_owned(),
+                })
+            }
+        },
+    )
+    .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn owner_client_resume_waits_for_registration_and_fresh_nonce() {
+    use std::{cell::Cell, future::ready, pin::pin};
+
+    let root = broca_test_support::scratch_root().join("upgrade-owner-registration");
+    std::fs::create_dir_all(&root).unwrap();
+    let nonce_path = root.join("owner.nonce");
+    std::fs::write(&nonce_path, "before").unwrap();
+    let mut stale_nonce = pin!(owner_identity_after_upgrade(&nonce_path, "before", || {
+        ready(Ok(()))
+    }));
+    assert!(
+        futures::poll!(stale_nonce.as_mut()).is_pending(),
+        "the client must not reuse the previous launch nonce even if the owner is serving"
+    );
+
+    // Let the client try to resume after publication but before the replacement registers.
+    std::fs::write(&nonce_path, "after\n").unwrap();
+    let registered = Cell::new(false);
+    let mut early_resume = pin!(owner_identity_after_upgrade(&nonce_path, "before", || {
+        ready(if registered.get() {
+            Ok(())
+        } else {
+            Err("the replacement has not registered".into())
+        })
+    }));
+    assert!(
+        futures::poll!(early_resume.as_mut()).is_pending(),
+        "the client must wait for registration even if the replacement has published a nonce"
+    );
+    registered.set(true);
+    assert_eq!(
+        early_resume.await,
+        ConsumerIdentity {
+            module_id: OWNER_MODULE.into(),
+            launch_nonce: "after".into(),
+        }
+    );
+    broca_test_support::remove_rig_dir(&root);
 }
 
 async fn checkpoint(listener: &UnixListener, expected: u8) -> UnixStream {
@@ -487,7 +605,7 @@ async fn daemon_upgrade_preserves_broca_run_feed_and_subscription_cursor() {
         })
         .unwrap();
     case.subject.release_model_step(case.session).await.unwrap();
-    live.connections.lock().await.clear();
+    rig.rebind_owner(&live, &launch_nonce, &receipt).await;
     let route = case
         .subject
         .session_route(&live, case.session, &case.subject.owner_stamp())
@@ -655,6 +773,7 @@ async fn daemon_upgrade_resume_deadline_recovers_the_held_run_after_crash() {
     let _ = case.send(&live).await;
     let held_key = case.await_pause(&live).await;
     let pid = supervised_broca_pid(&rig.root).expect("supervised Broca pid");
+    let launch_nonce = std::fs::read_to_string(&live.owner_nonce).unwrap();
     let receipt = rig.issue(&live).await;
     let (kind, receipt) = receipt.await.unwrap();
     assert_eq!(kind, FrameType::Response, "{receipt}");
@@ -724,7 +843,7 @@ async fn daemon_upgrade_resume_deadline_recovers_the_held_run_after_crash() {
     case.publish(&held_key);
     case.assert_delivered_once(&live, true).await;
 
-    live.connections.lock().await.clear();
+    rig.rebind_owner(&live, &launch_nonce, &receipt).await;
     let route = case.send(&live).await;
     let records = case.subject.records(&live, case.session).await;
     assert_eq!(
