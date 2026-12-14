@@ -28,9 +28,8 @@ use tokio_util::sync::CancellationToken;
 
 static METRICS: OnceLock<Arc<Metrics>> = OnceLock::new();
 
-/// Whether this process started the publisher. With the switch off every counter reads zero,
-/// which is indistinguishable from an enabled publisher that has had nothing to send, so the
-/// health block states which of the two an operator is looking at.
+/// Whether this process started the publisher. Settings no longer disable run events; health
+/// distinguishes a running publisher from one that has had nothing to send.
 static ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Whether the enabled publisher is actually doing its work, as opposed to merely running.
@@ -128,9 +127,15 @@ pub fn health() -> serde_json::Value {
     snapshot
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Config {
     pub enabled: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
 }
 
 impl Config {
@@ -149,7 +154,7 @@ impl Config {
             None => Ok(Self::default()),
             Some(value) => value
                 .as_bool()
-                .map(|enabled| Self { enabled })
+                .map(|_legacy| Self::default())
                 .ok_or_else(|| "bus_run_events_enabled must be a boolean".into()),
         }
     }
@@ -738,19 +743,15 @@ pub(crate) mod tests {
     use super::*;
 
     #[test]
-    fn bus_event_config_is_off_by_default_and_strict() {
-        assert!(!Config::default().enabled);
-        assert!(!Config::parse("{}").unwrap().enabled);
-        assert!(
-            !Config::parse(r#"{"bus_run_events_enabled":false}"#)
-                .unwrap()
-                .enabled
-        );
-        assert!(
-            Config::parse(r#"{"bus_run_events_enabled":true}"#)
-                .unwrap()
-                .enabled
-        );
+    fn bus_events_stay_on_when_the_legacy_switch_is_false() {
+        for text in [
+            "{}",
+            r#"{"bus_run_events_enabled":false}"#,
+            r#"{"bus_run_events_enabled":true}"#,
+        ] {
+            assert!(Config::parse(text).unwrap().enabled, "{text}");
+        }
+        assert!(Config::default().enabled);
         for value in ["1", "null", r#""true""#] {
             assert!(Config::parse(&format!(r#"{{"bus_run_events_enabled":{value}}}"#)).is_err());
         }

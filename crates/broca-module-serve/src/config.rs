@@ -143,11 +143,18 @@ mod tool_name_aliases_config_tests {
     }
 }
 
-/// Opt-in writer policy for the `service-tier-queue/v1` representation.
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+/// Service tiers follow routing's choice. The legacy `enabled` switch is still validated when
+/// present, but no longer gates that behaviour.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ServiceTierConfig {
     pub enabled: bool,
+}
+
+impl Default for ServiceTierConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
 }
 
 impl ServiceTierConfig {
@@ -165,6 +172,7 @@ impl ServiceTierConfig {
         match file.remove("service_tier") {
             None => Ok(Self::default()),
             Some(value) => serde_json::from_value(value)
+                .map(|_legacy: Self| Self::default())
                 .map_err(|error| format!("service_tier.enabled: {error}")),
         }
     }
@@ -175,19 +183,15 @@ mod service_tier_config_tests {
     use super::ServiceTierConfig;
 
     #[test]
-    fn service_tier_defaults_off_and_refuses_malformed_switches_by_name() {
+    fn service_tier_is_always_on_and_the_legacy_switch_is_strict() {
         for text in [
             "{}",
             r#"{"service_tier":{}}"#,
             r#"{"service_tier":{"enabled":false}}"#,
+            r#"{"service_tier":{"enabled":true}}"#,
         ] {
-            assert!(!ServiceTierConfig::parse(text).unwrap().enabled);
+            assert!(ServiceTierConfig::parse(text).unwrap().enabled, "{text}");
         }
-        assert!(
-            ServiceTierConfig::parse(r#"{"service_tier":{"enabled":true}}"#)
-                .unwrap()
-                .enabled
-        );
         for text in [
             r#"{"service_tier":true}"#,
             r#"{"service_tier":{"enabled":"yes"}}"#,
@@ -212,8 +216,8 @@ pub struct LlmToolsConfig {
 impl Default for LlmToolsConfig {
     fn default() -> Self {
         Self {
-            advertise_tags: false,
-            image_references: false,
+            advertise_tags: true,
+            image_references: true,
             private_content_providers: vec!["anthropic".into(), "anthropic-platform".into()],
         }
     }
@@ -234,8 +238,8 @@ impl LlmToolsConfig {
         }
         #[derive(serde::Deserialize)]
         struct File {
-            #[serde(default)]
-            llm_tools: Tags,
+            #[serde(default, rename = "llm_tools")]
+            _llm_tools: Tags,
             private_content_providers: Option<Vec<String>>,
         }
         let text = crate::cache_routing::strip_trailing_commas(
@@ -244,8 +248,10 @@ impl LlmToolsConfig {
         let file: File = serde_json::from_str(&text)
             .map_err(|error| format!("parse model-tool config: {error}"))?;
         let config = Self {
-            advertise_tags: file.llm_tools.advertise_tags,
-            image_references: file.llm_tools.image_references,
+            // Decision-model tools always provide capability names and accept image references.
+            // Parse the legacy switches above so malformed files still fail, then ignore them.
+            advertise_tags: true,
+            image_references: true,
             private_content_providers: file
                 .private_content_providers
                 .unwrap_or_else(|| Self::default().private_content_providers),
@@ -459,6 +465,30 @@ mod anthropic_fallback_config_tests {
     }
 }
 
+#[cfg(test)]
+mod llm_tools_config_tests {
+    use super::LlmToolsConfig;
+
+    #[test]
+    fn decision_tool_capabilities_stay_on_when_the_legacy_switches_are_false() {
+        for text in [
+            "{}",
+            r#"{"llm_tools":{}}"#,
+            r#"{"llm_tools":{"advertise_tags":false,"image_references":false}}"#,
+        ] {
+            let config = LlmToolsConfig::parse(text).unwrap();
+            assert!(config.advertise_tags, "{text}");
+            assert!(config.image_references, "{text}");
+        }
+        for text in [
+            r#"{"llm_tools":{"advertise_tags":"no"}}"#,
+            r#"{"llm_tools":{"image_references":0}}"#,
+        ] {
+            assert!(LlmToolsConfig::parse(text).is_err(), "{text}");
+        }
+    }
+}
+
 /// Root-level same-account wait cap loaded at boot. Consent is frozen at admission.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AccountLimitPauseConfig {
@@ -466,22 +496,16 @@ pub struct AccountLimitPauseConfig {
 }
 
 impl AccountLimitPauseConfig {
-    /// Its section of broca's settings: `{"kind": "minutes", "minutes": n}` or
-    /// `{"kind": "max"}`.
+    /// Its section of broca's settings: a number of minutes from 0 through 60. Conversion turns
+    /// the older tagged forms into this integer before the reader sees them.
     pub fn from_settings(settings: &crate::settings::Settings) -> Result<Self, String> {
-        #[derive(serde::Deserialize)]
-        #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-        enum Wait {
-            Minutes { minutes: u64 },
-            Max,
-        }
         let max_same_account_wait = match settings.get("max_same_account_wait") {
             None => broca_core::SameAccountWait::default(),
-            Some(value) => match serde_json::from_value(value.clone())
-                .map_err(|error| format!("max_same_account_wait: {error}"))?
-            {
-                Wait::Minutes { minutes } => broca_core::SameAccountWait::Minutes(minutes),
-                Wait::Max => broca_core::SameAccountWait::Max,
+            Some(value) => match value.as_u64().filter(|minutes| *minutes <= 60) {
+                Some(minutes) => broca_core::SameAccountWait::Minutes(minutes),
+                None => {
+                    return Err("max_same_account_wait must be an integer from 0 through 60".into())
+                }
             },
         };
         Ok(Self {
@@ -515,7 +539,16 @@ mod account_limit_pause_config_tests {
         for (value, expected) in [
             ("0", broca_core::SameAccountWait::Minutes(0)),
             ("42", broca_core::SameAccountWait::Minutes(42)),
-            ("\"max\"", broca_core::SameAccountWait::Max),
+            ("60", broca_core::SameAccountWait::Minutes(60)),
+            ("\"max\"", broca_core::SameAccountWait::Minutes(60)),
+            (
+                r#"{"kind":"minutes","minutes":90}"#,
+                broca_core::SameAccountWait::Minutes(60),
+            ),
+            (
+                r#"{"kind":"max"}"#,
+                broca_core::SameAccountWait::Minutes(60),
+            ),
         ] {
             assert_eq!(
                 AccountLimitPauseConfig::parse(&format!(r#"{{"max_same_account_wait":{value}}}"#))
@@ -525,7 +558,7 @@ mod account_limit_pause_config_tests {
             );
         }
         for value in [
-            "null", "true", "false", "-1", "1.5", "1.0", "\"15\"", "\"MAX\"", "{}", "[]",
+            "null", "true", "false", "-1", "61", "1.5", "1.0", "\"15\"", "\"MAX\"", "{}", "[]",
         ] {
             assert!(AccountLimitPauseConfig::parse(&format!(
                 r#"{{"max_same_account_wait":{value}}}"#

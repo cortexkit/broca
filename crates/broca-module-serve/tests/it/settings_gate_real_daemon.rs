@@ -152,16 +152,16 @@ fn files_holding(dir: &Path, bytes: &[u8]) -> Vec<PathBuf> {
     found
 }
 
-/// broca's old file holds `max_same_account_wait` as a bare number, the shape broca's schema no
-/// longer accepts. It is copied to `<config home>/cortexkit/broca.jsonc` with that value rewritten
-/// to the tagged form the schema declares, its old bytes are saved in broca's state root, and the
+/// broca's old file holds `max_same_account_wait` in its tagged minutes form, which the new
+/// integer schema no longer accepts. It is copied to `<config home>/cortexkit/broca.jsonc` with
+/// that value rewritten to a plain number, its old bytes are saved in broca's state root, and the
 /// old file is left as it was. The send that follows is the proof the settings reached broca
 /// through the daemon: the settings turn session encryption off, and with the defaults (encrypted
 /// storage, and no vault in this rig) broca would refuse the send for want of the storage key.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_old_settings_file_moves_and_its_settings_reach_broca_through_the_gate() {
     let mut old = super::stored_log::plain_storage();
-    old["max_same_account_wait"] = serde_json::json!(30);
+    old["max_same_account_wait"] = serde_json::json!({"kind": "minutes", "minutes": 30});
     let old = serde_json::to_vec_pretty(&old).unwrap();
     let Some(rig) = Rig::start("move", &old).await else {
         return;
@@ -174,10 +174,7 @@ async fn an_old_settings_file_moves_and_its_settings_reach_broca_through_the_gat
     let new_file = rig.config_home.join("cortexkit/broca.jsonc");
     let moved: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&new_file).expect("the moved file")).unwrap();
-    assert_eq!(
-        moved["max_same_account_wait"],
-        serde_json::json!({"kind": "minutes", "minutes": 30})
-    );
+    assert_eq!(moved["max_same_account_wait"], serde_json::json!(30));
     assert_eq!(moved["session_storage"]["encryption"], "off");
     assert_eq!(
         std::fs::read(rig.config_home.join("cortexkit/broca/broca.jsonc")).unwrap(),

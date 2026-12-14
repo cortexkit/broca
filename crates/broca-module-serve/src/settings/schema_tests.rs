@@ -86,10 +86,7 @@ fn the_schema_defaults_are_the_readers_defaults() {
 #[test]
 fn the_new_shapes_default_to_what_broca_does_today() {
     let defaults = schema().defaults();
-    assert_eq!(
-        defaults["max_same_account_wait"],
-        json!({"kind": "minutes", "minutes": 15})
-    );
+    assert_eq!(defaults["max_same_account_wait"], json!(15));
     assert_eq!(
         broca_core::SameAccountWait::default(),
         broca_core::SameAccountWait::Minutes(15)
@@ -141,9 +138,9 @@ fn the_new_shapes_default_to_what_broca_does_today() {
 fn a_file_in_todays_unchanged_shapes_is_a_valid_user_layer() {
     let file = json!({
         "bus_run_events_enabled": true,
-        "service_tier": {"enabled": true},
+        "service_tier": {"enabled": false},
         "storage_sync": {"full_flush": false},
-        "llm_tools": {"advertise_tags": true, "image_references": true},
+        "llm_tools": {"advertise_tags": false, "image_references": false},
         "backup_classes": ["head", "worker"],
         "providers": {"typesafe": {"base_url": "http://127.0.0.1:9/v1"}},
         "anthropic_fallbacks": {"mode": "server"},
@@ -156,6 +153,8 @@ fn a_file_in_todays_unchanged_shapes_is_a_valid_user_layer() {
         json!({"storage_sync": {"full_flush": true, "extra": 1}}),
         json!({"no_such_key": true}),
         json!({"max_same_account_wait": "max"}),
+        json!({"max_same_account_wait": {"kind": "max"}}),
+        json!({"max_same_account_wait": 61}),
         json!({"session_storage": {"encryption": "maybe"}}),
     ] {
         assert!(
@@ -170,7 +169,7 @@ fn a_file_in_todays_unchanged_shapes_is_a_valid_user_layer() {
 #[test]
 fn every_new_shape_takes_each_of_its_forms() {
     let file = json!({
-        "max_same_account_wait": {"kind": "max"},
+        "max_same_account_wait": 60,
         "tool_name_aliases": {
             "oauth:anthropic": {"kind": "names", "names": {"read": "Read"}},
             "chatgpt:openai": {"kind": "prefix_all", "prefix": "mcp_"},
@@ -185,6 +184,168 @@ fn every_new_shape_takes_each_of_its_forms() {
     schema()
         .validate_layer(Layer::User, &file, &context())
         .unwrap();
+}
+
+#[test]
+fn visible_settings_carry_their_level_section_order_and_plain_title() {
+    let document = super::schema_document();
+    assert_eq!(document["title"], "Model Runner");
+    for (path, title, level, section, order) in [
+        (
+            "/session_storage/encryption",
+            "Encrypt saved chats",
+            "simple",
+            "Storage",
+            1,
+        ),
+        (
+            "/backup_classes",
+            "Chats kept in backups (Alfonso chats, workers, sidekicks...)",
+            "advanced",
+            "Storage",
+            2,
+        ),
+        (
+            "/storage_sync/full_flush",
+            "Flush the drive's cache on every save (macOS)",
+            "expert",
+            "Storage",
+            3,
+        ),
+        (
+            "/max_same_account_wait",
+            "Wait for an account's limit to reset (minutes)",
+            "advanced",
+            "Prompt cache",
+            1,
+        ),
+        (
+            "/cache/provider_ttl",
+            "Cache lifetime by provider",
+            "expert",
+            "Prompt cache",
+            2,
+        ),
+        (
+            "/private_content_providers",
+            "Providers trusted with private browser content",
+            "advanced",
+            "Privacy",
+            1,
+        ),
+        (
+            "/context_management",
+            "Context management (Magic Context or none), by project",
+            "advanced",
+            "Context",
+            1,
+        ),
+        (
+            "/import/roots",
+            "Folders imports may read",
+            "advanced",
+            "Importing chats",
+            1,
+        ),
+        (
+            "/account_selection/routing_module",
+            "Routing module to use when several are installed",
+            "expert",
+            "Routing",
+            1,
+        ),
+        (
+            "/anthropic_fallbacks/mode",
+            "When Claude refuses a reply (Model Runner retries / Anthropic retries / off)",
+            "advanced",
+            "Providers",
+            1,
+        ),
+        (
+            "/providers",
+            "Provider address overrides",
+            "expert",
+            "Providers",
+            2,
+        ),
+        (
+            "/chatgpt_force_https",
+            "Send ChatGPT requests over HTTPS (troubleshooting)",
+            "expert",
+            "Providers",
+            3,
+        ),
+        (
+            "/billing/charge_basis",
+            "How each sign-in's usage is valued",
+            "expert",
+            "Billing",
+            1,
+        ),
+    ] {
+        let setting = path
+            .split('/')
+            .skip(1)
+            .fold(document, |node, segment| &node["properties"][segment]);
+        assert_eq!(setting["title"], title, "{path}");
+        assert_eq!(setting["x-ck-level"], level, "{path}");
+        assert_eq!(setting["x-ck-section"], section, "{path}");
+        assert_eq!(setting["x-ck-order"], order, "{path}");
+    }
+}
+
+#[test]
+fn hidden_legacy_keys_still_load_without_changing_always_on_behaviour() {
+    let file = json!({
+        "bus_run_events_enabled": false,
+        "service_tier": {"enabled": false},
+        "llm_tools": {"advertise_tags": false, "image_references": false},
+        "tool_name_aliases": {
+            "oauth:anthropic": {"kind": "names", "names": {"read": "Read"}}
+        },
+        "session_storage": {"deployment_key_id": 7, "encryption": "on"},
+    });
+    schema()
+        .validate_layer(Layer::User, &file, &context())
+        .unwrap();
+    for path in [
+        "/bus_run_events_enabled",
+        "/service_tier/enabled",
+        "/llm_tools/advertise_tags",
+        "/llm_tools/image_references",
+        "/tool_name_aliases",
+        "/session_storage/deployment_key_id",
+    ] {
+        let setting = path
+            .split('/')
+            .skip(1)
+            .fold(super::schema_document(), |node, segment| {
+                &node["properties"][segment]
+            });
+        assert_eq!(setting["x-ck-hidden"], true, "{path}");
+    }
+    let settings = Settings::parse(&file.to_string()).unwrap();
+    assert!(
+        crate::bus_events::Config::from_settings(&settings)
+            .unwrap()
+            .enabled
+    );
+    assert!(ServiceTierConfig::from_settings(&settings).unwrap().enabled);
+    let tools = crate::config::LlmToolsConfig::from_settings(&settings).unwrap();
+    assert!(tools.advertise_tags && tools.image_references);
+    assert_eq!(
+        SessionStorageConfig::from_settings(&settings)
+            .unwrap()
+            .deployment_key_id,
+        Some(7)
+    );
+    assert_eq!(
+        crate::config::ToolNameAliasesConfig::from_settings(&settings)
+            .unwrap()
+            .0
+            .len(),
+        1
+    );
 }
 
 #[test]

@@ -1,20 +1,23 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Broca",
-  "description": "Settings for broca, the module that runs agent sessions.",
+  "title": "Model Runner",
+  "description": "Choose how Model Runner stores chats, talks to providers, and runs sessions.",
   "type": "object",
   "unevaluatedProperties": false,
   "properties": {
     "storage_sync": {
       "type": "object",
-      "title": "Storage durability",
-      "description": "How session storage makes its writes durable.",
+      "title": "Drive writes",
+      "description": "Choose how strictly chats are saved to the drive.",
       "properties": {
         "full_flush": {
           "type": "boolean",
-          "title": "Flush the drive's cache on every sync",
-          "description": "Flush the drive's own cache on every sync, for a machine that can lose power.",
+          "title": "Flush the drive's cache on every save (macOS)",
+          "description": "On a Mac that can lose power, save each chat write all the way to the drive. This makes saves slower and changes nothing on Linux or Windows.",
           "default": false,
+          "x-ck-level": "expert",
+          "x-ck-section": "Storage",
+          "x-ck-order": 3,
           "x-ck-platforms": ["macos"],
           "x-ck-apply": "module_restart",
           "x-ck-layers": [
@@ -31,13 +34,14 @@
     "service_tier": {
       "type": "object",
       "title": "Service tiers",
-      "description": "Faster service tiers.",
+      "description": "Routing chooses the service tier for each run.",
       "properties": {
         "enabled": {
           "type": "boolean",
-          "title": "Offer faster service tiers",
-          "description": "Accept a send's service_tier and offer the tiers a model has.",
-          "default": false,
+          "title": "Use routing's service tier",
+          "description": "The tier routing chooses is always used; this older switch is accepted but ignored.",
+          "default": true,
+          "x-ck-hidden": true,
           "x-ck-apply": "module_restart",
           "x-ck-layers": [
             "user"
@@ -52,9 +56,10 @@
     },
     "bus_run_events_enabled": {
       "type": "boolean",
-      "title": "Publish run events on the bus",
-      "description": "Publish run starts and ends on the message bus.",
-      "default": false,
+      "title": "Run events on the message bus",
+      "description": "Run events are always published when the Message Bus is installed; this older switch is accepted but ignored.",
+      "default": true,
+      "x-ck-hidden": true,
       "x-ck-requires": ["message-bus/v1"],
       "x-ck-apply": "module_restart",
       "x-ck-layers": [
@@ -63,9 +68,12 @@
     },
     "chatgpt_force_https": {
       "type": "boolean",
-      "title": "Send ChatGPT requests over HTTPS",
-      "description": "Send ChatGPT requests over HTTPS instead of the WebSocket.",
+      "title": "Send ChatGPT requests over HTTPS (troubleshooting)",
+      "description": "Use HTTPS instead of the usual WebSocket when ChatGPT connections have trouble.",
       "default": false,
+      "x-ck-level": "expert",
+      "x-ck-section": "Providers",
+      "x-ck-order": 3,
       "x-ck-apply": "live",
       "x-ck-layers": [
         "user"
@@ -73,11 +81,14 @@
     },
     "backup_classes": {
       "type": "array",
-      "title": "Backed-up session classes",
-      "description": "Session classes whose sessions are kept in backed-up storage.",
+      "title": "Chats kept in backups (Alfonso chats, workers, sidekicks...)",
+      "description": "Choose which kinds of chats are included in backups. Existing chats keep their current backup choice.",
       "default": [
         "head"
       ],
+      "x-ck-level": "advanced",
+      "x-ck-section": "Storage",
+      "x-ck-order": 2,
       "x-ck-requires": ["backup/v1"],
       "x-ck-apply": "module_restart",
       "x-ck-layers": [
@@ -86,19 +97,22 @@
       "items": {
         "type": "string",
         "pattern": "^[a-z0-9_-]{1,32}$",
-        "title": "Session class",
-        "description": "A session class.",
+        "title": "Chat kind",
+        "description": "The identifier for one kind of chat.",
         "x-ck-required": true
       }
     },
     "private_content_providers": {
       "type": "array",
-      "title": "Providers allowed private content",
-      "description": "Providers a run holding private browser content may be sent to without asking.",
+      "title": "Providers trusted with private browser content",
+      "description": "List providers that may receive private browser content without asking. Local providers are always trusted.",
       "default": [
         "anthropic",
         "anthropic-platform"
       ],
+      "x-ck-level": "advanced",
+      "x-ck-section": "Privacy",
+      "x-ck-order": 1,
       "x-ck-apply": "module_restart",
       "x-ck-layers": [
         "user"
@@ -107,21 +121,22 @@
         "type": "string",
         "pattern": "^[a-z0-9-]{1,64}$",
         "title": "Provider",
-        "description": "A provider id.",
+        "description": "A provider identifier.",
         "x-ck-required": true
       },
       "maxItems": 16
     },
     "llm_tools": {
       "type": "object",
-      "title": "Model tools",
-      "description": "The model tools broca serves.",
+      "title": "Decision-model tools",
+      "description": "Decision-model tools always list their capabilities and accept image references.",
       "properties": {
         "advertise_tags": {
           "type": "boolean",
-          "title": "List chat tags in tool descriptions",
-          "description": "List chat tags in the tool descriptions.",
-          "default": false,
+          "title": "List decision-tool capabilities",
+          "description": "Capability names are always listed; this older switch is accepted but ignored.",
+          "default": true,
+          "x-ck-hidden": true,
           "x-ck-apply": "module_restart",
           "x-ck-layers": [
             "user"
@@ -129,9 +144,10 @@
         },
         "image_references": {
           "type": "boolean",
-          "title": "Accept image references",
-          "description": "Accept image references as tool input.",
-          "default": false,
+          "title": "Accept images already held by a chat",
+          "description": "Image references are always accepted; this older switch is accepted but ignored.",
+          "default": true,
+          "x-ck-hidden": true,
           "x-ck-apply": "module_restart",
           "x-ck-layers": [
             "user"
@@ -146,13 +162,14 @@
     },
     "session_storage": {
       "type": "object",
-      "title": "Session storage",
-      "description": "Session storage.",
+      "title": "Chat storage",
+      "description": "Choose whether new chats are encrypted.",
       "properties": {
         "deployment_key_id": {
           "type": "integer",
-          "title": "Storage key id",
-          "description": "Vault key for new encrypted sessions, or the lowest key broca can read when unset.",
+          "title": "Storage key for new chats",
+          "description": "New encrypted chats use this vault key when set; otherwise pairing chooses the key.",
+          "x-ck-hidden": true,
           "x-ck-required": false,
           "x-ck-shown-when": {"setting": "/session_storage/encryption", "equals": "on"},
           "x-ck-apply": "module_restart",
@@ -164,9 +181,12 @@
         },
         "encryption": {
           "type": "string",
-          "title": "Encrypt new sessions",
-          "description": "Whether new sessions are encrypted.",
+          "title": "Encrypt saved chats",
+          "description": "Encrypt new chats when they are saved. Existing chats keep their current encryption.",
           "default": "on",
+          "x-ck-level": "simple",
+          "x-ck-section": "Storage",
+          "x-ck-order": 1,
           "x-ck-apply": "module_restart",
           "x-ck-layers": [
             "user"
@@ -186,13 +206,16 @@
     "account_selection": {
       "type": "object",
       "title": "Account selection",
-      "description": "How runs choose a provider account.",
+      "description": "Choose how runs select a provider account.",
       "properties": {
         "routing_module": {
           "type": "string",
-          "title": "Routing module",
-          "description": "The routing module to ask, or the only routing module when empty.",
+          "title": "Routing module to use when several are installed",
+          "description": "Choose which installed routing module selects an account. Leave blank to use the only installed routing module.",
           "default": "",
+          "x-ck-level": "expert",
+          "x-ck-section": "Routing",
+          "x-ck-order": 1,
           "x-ck-apply": "module_restart",
           "x-ck-layers": [
             "user"
@@ -207,14 +230,17 @@
     },
     "import": {
       "type": "object",
-      "title": "Session imports",
-      "description": "Session imports from files.",
+      "title": "Chat imports",
+      "description": "Choose where imported chats may be read from.",
       "properties": {
         "roots": {
           "type": "array",
-          "title": "Import folders",
-          "description": "Folders an import may read, or broca's own import folder when empty.",
+          "title": "Folders imports may read",
+          "description": "Choose which folders chat imports may read. With no folders listed, imports read only Model Runner's own import folder.",
           "default": [],
+          "x-ck-level": "advanced",
+          "x-ck-section": "Importing chats",
+          "x-ck-order": 1,
           "x-ck-apply": "module_restart",
           "x-ck-layers": [
             "user"
@@ -222,7 +248,7 @@
           "items": {
             "type": "string",
             "title": "Folder",
-            "description": "An absolute folder.",
+            "description": "An absolute folder that imports may read.",
             "x-ck-kind": "path",
             "x-ck-required": true
           }
@@ -235,75 +261,37 @@
       ]
     },
     "max_same_account_wait": {
-      "title": "Wait for the same account",
-      "description": "How long a run may wait for its own account's usage limit to reset.",
-      "default": {
-        "kind": "minutes",
-        "minutes": 15
-      },
+      "type": "integer",
+      "title": "Wait for an account's limit to reset (minutes)",
+      "description": "Wait this many minutes when the current account reaches its usage limit, which can preserve its prompt cache. Use 0 to switch accounts immediately or 60 to wait as long as the cache lasts.",
+      "default": 15,
+      "minimum": 0,
+      "maximum": 60,
+      "x-ck-level": "advanced",
+      "x-ck-section": "Prompt cache",
+      "x-ck-order": 1,
       "x-ck-apply": "module_restart",
       "x-ck-layers": [
         "user"
-      ],
-      "oneOf": [
-        {
-          "title": "A number of minutes",
-          "type": "object",
-          "properties": {
-            "kind": {
-              "const": "minutes",
-              "title": "Form",
-              "description": "Which form this is.",
-              "x-ck-required": true,
-              "type": "string"
-            },
-            "minutes": {
-              "type": "integer",
-              "minimum": 0,
-              "title": "Minutes to wait",
-              "description": "Minutes to wait.",
-              "default": 15
-            }
-          },
-          "required": [
-            "kind",
-            "minutes"
-          ],
-          "unevaluatedProperties": false
-        },
-        {
-          "title": "As long as the prompt cache lasts",
-          "type": "object",
-          "properties": {
-            "kind": {
-              "const": "max",
-              "title": "Form",
-              "description": "Which form this is.",
-              "x-ck-required": true,
-              "type": "string"
-            }
-          },
-          "required": [
-            "kind"
-          ],
-          "unevaluatedProperties": false
-        }
       ]
     },
     "providers": {
       "type": "object",
-      "title": "Provider endpoints",
-      "description": "Provider endpoint overrides, by provider id.",
+      "title": "Provider address overrides",
+      "description": "Send a provider's requests to a different address without changing its request format. Gateway sign-ins keep the address from the sign-in.",
+      "x-ck-level": "expert",
+      "x-ck-section": "Providers",
+      "x-ck-order": 2,
       "patternProperties": {
         "^[a-z0-9][a-z0-9._-]{0,63}$": {
           "type": "object",
           "title": "Provider",
-          "description": "One provider's override.",
+          "description": "One provider's address override.",
           "properties": {
             "base_url": {
               "type": "string",
-              "title": "Base URL",
-              "description": "An absolute HTTP(S) URL.",
+              "title": "Provider address",
+              "description": "The full HTTP or HTTPS address to use for this provider.",
               "x-ck-required": true
             }
           },
@@ -322,33 +310,34 @@
     },
     "tool_name_aliases": {
       "type": "object",
-      "title": "Tool name aliases",
-      "description": "Tool names sent to a provider, by credential route.",
+      "title": "Provider tool-name overrides",
+      "description": "These older overrides still apply but are hidden from the settings page.",
+      "x-ck-hidden": true,
       "patternProperties": {
         "^[a-z0-9][a-z0-9:._-]{0,127}$": {
-          "title": "Route",
-          "description": "The names for one route.",
+          "title": "Sign-in",
+          "description": "The tool names for one provider sign-in.",
           "oneOf": [
             {
-              "title": "Rename tools",
+              "title": "Rename selected tools",
               "type": "object",
               "properties": {
                 "kind": {
                   "const": "names",
-                  "title": "Form",
-                  "description": "Which form this is.",
+                  "title": "Choice",
+                  "description": "The option to use.",
                   "x-ck-required": true,
                   "type": "string"
                 },
                 "names": {
                   "type": "object",
-                  "title": "Names",
-                  "description": "Tool name to the name sent.",
+                  "title": "Replacement names",
+                  "description": "The original tool name and the replacement sent to the provider.",
                   "patternProperties": {
                     "^[A-Za-z0-9_.-]{1,128}$": {
                       "type": "string",
-                      "title": "Name sent",
-                      "description": "The name sent.",
+                      "title": "Replacement name",
+                      "description": "The name sent to the provider.",
                       "x-ck-required": true
                     }
                   },
@@ -368,15 +357,15 @@
               "properties": {
                 "kind": {
                   "const": "prefix_all",
-                  "title": "Form",
-                  "description": "Which form this is.",
+                  "title": "Choice",
+                  "description": "The option to use.",
                   "x-ck-required": true,
                   "type": "string"
                 },
                 "prefix": {
                   "type": "string",
                   "title": "Prefix",
-                  "description": "A prefix every tool name gets.",
+                  "description": "Text added to the start of every tool name.",
                   "x-ck-required": true
                 }
               },
@@ -398,13 +387,16 @@
     },
     "anthropic_fallbacks": {
       "type": "object",
-      "title": "Anthropic refusal fallbacks",
-      "description": "Fallbacks when an Anthropic model refuses a turn.",
+      "title": "Claude refusal handling",
+      "description": "Choose what happens when Claude refuses to answer.",
       "properties": {
         "mode": {
           "type": "string",
-          "title": "Refusal handling",
-          "description": "Who retries a refused turn: broca (client), Anthropic (server), or nobody (off).",
+          "title": "When Claude refuses a reply (Model Runner retries / Anthropic retries / off)",
+          "description": "Choose whether Model Runner or Anthropic retries a refusal, or leave the refusal unchanged.",
+          "x-ck-level": "advanced",
+          "x-ck-section": "Providers",
+          "x-ck-order": 1,
           "enum": [
             "client",
             "server",
@@ -426,25 +418,28 @@
     "cache": {
       "type": "object",
       "title": "Prompt cache",
-      "description": "Prompt cache lifetimes.",
+      "description": "Choose how long providers can reuse cached prompts.",
       "properties": {
         "provider_ttl": {
           "type": "object",
-          "title": "Cache lifetimes by provider",
-          "description": "Cache rows by provider id.",
+          "title": "Cache lifetime by provider",
+          "description": "Choose how long each provider may reuse a cached prompt. Providers without an entry keep their usual cache lifetime.",
+          "x-ck-level": "expert",
+          "x-ck-section": "Prompt cache",
+          "x-ck-order": 2,
           "patternProperties": {
             "^[a-z0-9][a-z0-9._-]{0,63}$": {
               "title": "Provider",
-              "description": "One provider's cache row.",
+              "description": "One provider's cache settings.",
               "oneOf": [
                 {
-                  "title": "Cache markers",
+                  "title": "Cache markers with lifetimes",
                   "type": "object",
                   "properties": {
                     "kind": {
                       "const": "markers",
-                      "title": "Form",
-                      "description": "Which form this is.",
+                      "title": "Choice",
+                      "description": "The option to use.",
                       "x-ck-required": true,
                       "type": "string"
                     },
@@ -454,8 +449,8 @@
                         "5m",
                         "1h"
                       ],
-                      "title": "Main marker lifetime",
-                      "description": "The lifetime of the main markers.",
+                      "title": "Main cache lifetime",
+                      "description": "How long the provider keeps its main cache markers.",
                       "x-ck-required": true
                     },
                     "ephemeral": {
@@ -464,8 +459,8 @@
                         "5m",
                         "1h"
                       ],
-                      "title": "Short marker lifetime",
-                      "description": "The lifetime of the short markers.",
+                      "title": "Short cache lifetime",
+                      "description": "How long the provider keeps its short-lived cache markers.",
                       "x-ck-required": true
                     }
                   },
@@ -482,15 +477,15 @@
                   "properties": {
                     "kind": {
                       "const": "retention",
-                      "title": "Form",
-                      "description": "Which form this is.",
+                      "title": "Choice",
+                      "description": "The option to use.",
                       "x-ck-required": true,
                       "type": "string"
                     },
                     "retention": {
                       "type": "string",
-                      "title": "Retention hint",
-                      "description": "The retention hint sent. Empty sends none.",
+                      "title": "Provider retention preference",
+                      "description": "How long the provider should retain cached content. Empty uses the provider's usual behaviour.",
                       "default": ""
                     }
                   },
@@ -518,23 +513,26 @@
     },
     "billing": {
       "type": "object",
-      "title": "Billing",
-      "description": "How usage is charged.",
+      "title": "Usage valuation",
+      "description": "Choose how usage records describe each sign-in's access.",
       "properties": {
         "charge_basis": {
           "type": "object",
-          "title": "Charge basis",
-          "description": "Charge basis by provider id, then by sign-in method.",
+          "title": "How each sign-in's usage is valued",
+          "description": "Record whether each provider sign-in uses metered API access or a subscription. Your entries replace the built-in values for the same provider and sign-in method.",
+          "x-ck-level": "expert",
+          "x-ck-section": "Billing",
+          "x-ck-order": 1,
           "patternProperties": {
             "^[a-z0-9][a-z0-9._-]{0,63}$": {
               "type": "object",
               "title": "Provider",
-              "description": "One provider's rows.",
+              "description": "The valuation entries for one provider.",
               "patternProperties": {
                 "^[a-z][a-z0-9_-]{0,31}$": {
                   "type": "string",
                   "title": "Sign-in method",
-                  "description": "How a run on this method is charged.",
+                  "description": "How usage through this sign-in method is valued.",
                   "enum": [
                     "metered_api",
                     "subscription_included",
@@ -562,12 +560,15 @@
     },
     "context_management": {
       "type": "object",
-      "title": "Context management",
-      "description": "How a session's prompt is kept inside the model's context window.",
+      "title": "Context management (Magic Context or none), by project",
+      "description": "Set context management for all projects or override it by project folder. Existing chats keep the choice they started with.",
+      "x-ck-level": "advanced",
+      "x-ck-section": "Context",
+      "x-ck-order": 1,
       "properties": {
         "default": {
           "title": "Default for every project",
-          "description": "The choice for every project not listed.",
+          "description": "Use this choice for every project without its own entry.",
           "default": {
             "kind": "none"
           },
@@ -582,8 +583,8 @@
               "properties": {
                 "kind": {
                   "const": "none",
-                  "title": "Form",
-                  "description": "Which form this is.",
+                  "title": "Choice",
+                  "description": "The option to use.",
                   "x-ck-required": true,
                   "type": "string"
                 }
@@ -599,15 +600,15 @@
               "properties": {
                 "kind": {
                   "const": "transform",
-                  "title": "Form",
-                  "description": "Which form this is.",
+                  "title": "Choice",
+                  "description": "The option to use.",
                   "x-ck-required": true,
                   "type": "string"
                 },
                 "provider": {
                   "type": "string",
                   "title": "Module",
-                  "description": "The module that edits the prompt.",
+                  "description": "The installed module that edits the prompt.",
                   "x-ck-required": true
                 }
               },
@@ -623,8 +624,8 @@
               "properties": {
                 "kind": {
                   "const": "compaction",
-                  "title": "Form",
-                  "description": "Which form this is.",
+                  "title": "Choice",
+                  "description": "The option to use.",
                   "x-ck-required": true,
                   "type": "string"
                 }
@@ -638,12 +639,12 @@
         },
         "projects": {
           "type": "object",
-          "title": "By project",
-          "description": "The choice by project folder.",
+          "title": "Project overrides",
+          "description": "Choose a different context manager by absolute project folder.",
           "patternProperties": {
             "^/.*$": {
               "title": "Project",
-              "description": "The choice for this project.",
+              "description": "The context management choice for this project.",
               "default": {
                 "kind": "none"
               },
@@ -658,8 +659,8 @@
                   "properties": {
                     "kind": {
                       "const": "none",
-                      "title": "Form",
-                      "description": "Which form this is.",
+                      "title": "Choice",
+                      "description": "The option to use.",
                       "x-ck-required": true,
                       "type": "string"
                     }
@@ -675,15 +676,15 @@
                   "properties": {
                     "kind": {
                       "const": "transform",
-                      "title": "Form",
-                      "description": "Which form this is.",
+                      "title": "Choice",
+                      "description": "The option to use.",
                       "x-ck-required": true,
                       "type": "string"
                     },
                     "provider": {
                       "type": "string",
                       "title": "Module",
-                      "description": "The module that edits the prompt.",
+                      "description": "The installed module that edits the prompt.",
                       "x-ck-required": true
                     }
                   },
@@ -699,8 +700,8 @@
                   "properties": {
                     "kind": {
                       "const": "compaction",
-                      "title": "Form",
-                      "description": "Which form this is.",
+                      "title": "Choice",
+                      "description": "The option to use.",
                       "x-ck-required": true,
                       "type": "string"
                     }

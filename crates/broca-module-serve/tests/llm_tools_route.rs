@@ -1555,7 +1555,7 @@ async fn memory_final_replay_checks_argument_digest_and_scope_before_returning_d
 }
 
 #[tokio::test]
-async fn memory_catalog_tag_switch_is_opt_in_and_preserves_invocation_modes() {
+async fn memory_catalog_tag_rendering_preserves_invocation_modes() {
     use broca_module_serve::system_one::{Config, ModelPin, SystemOne, LLM_CLASSIFY_STORE_ROLE};
     for advertise_tags in [false, true] {
         let system = SystemOne::new(
@@ -2291,7 +2291,7 @@ async fn catalog_and_every_declared_tool_operation_answer_on_real_daemon() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn tags_are_absent_when_advertise_tags_is_off() {
+async fn tags_are_listed_even_when_the_legacy_switch_is_off() {
     let Some(rig) = Rig::start("tags-off", false, true, Some(42_000_000), 0, false).await else {
         return;
     };
@@ -2303,8 +2303,11 @@ async fn tags_are_absent_when_advertise_tags_is_off() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(catalog["tools"][0]["capabilities"], json!([]));
-    assert!(!broca_module_serve::config::LlmToolsConfig::default().advertise_tags);
+    assert_eq!(
+        catalog["tools"][0]["capabilities"],
+        json!(["llm.classify/v1"])
+    );
+    assert!(broca_module_serve::config::LlmToolsConfig::default().advertise_tags);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

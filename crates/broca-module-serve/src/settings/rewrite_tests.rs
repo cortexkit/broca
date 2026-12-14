@@ -50,7 +50,7 @@ fn an_old_file_is_rewritten_once_keeping_its_comments() {
             "bus_run_events_enabled": true,
             "tool_name_aliases": {"oauth:anthropic": {"kind": "names", "names": {"read": "Read"}}},
             "service_tier": {"enabled": true},
-            "max_same_account_wait": {"kind": "minutes", "minutes": 30},
+            "max_same_account_wait": 30,
         })
     );
     for kept in [
@@ -64,7 +64,7 @@ fn an_old_file_is_rewritten_once_keeping_its_comments() {
         !text.contains("vault") && !text.contains("wal_archive"),
         "{text}"
     );
-    assert_eq!(notes.len(), 4, "{notes:?}");
+    assert_eq!(notes.len(), 3, "{notes:?}");
     assert_eq!(
         rewritten_text(&text).unwrap(),
         None,
@@ -111,8 +111,7 @@ fn a_new_shape_or_absent_file_is_left_alone() {
     let file = dir.join("broca.jsonc");
     let data = dir.join("data");
     assert_eq!(rewrite_old_file(&file, &data).unwrap(), None);
-    let current =
-        "{\n  // new shapes already\n  \"max_same_account_wait\": {\"kind\": \"max\"}\n}\n";
+    let current = "{\n  // new shapes already\n  \"max_same_account_wait\": 60\n}\n";
     std::fs::write(&file, current).unwrap();
     assert_eq!(rewrite_old_file(&file, &data).unwrap(), None);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), current);
@@ -214,7 +213,7 @@ fn a_file_at_both_paths_keeps_the_new_one() {
     let dir = scratch("both");
     let old = dir.join("old.jsonc");
     let new = dir.join("new.jsonc");
-    let current = "{\n  \"max_same_account_wait\": {\"kind\": \"max\"}\n}\n";
+    let current = "{\n  \"max_same_account_wait\": 60\n}\n";
     std::fs::write(&old, OLD).unwrap();
     std::fs::write(&new, current).unwrap();
     assert_eq!(

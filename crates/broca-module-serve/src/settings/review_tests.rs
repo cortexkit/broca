@@ -216,8 +216,7 @@ mod requests {
         );
         let paths = changed_paths(&reply);
         for leaf in [
-            "/max_same_account_wait/kind",
-            "/max_same_account_wait/minutes",
+            "/max_same_account_wait",
             "/context_management/default/kind",
             "/cache/provider_ttl/anthropic/primary",
             "/providers",
@@ -234,15 +233,15 @@ mod requests {
         }
     }
 
-    /// A change inside a map or a tagged choice is reported at the leaves it changes, with the
-    /// apply kind of the setting they belong to; a member the new choice drops reads null, and
-    /// a map entry the file repeats unchanged is no field.
+    /// A change inside a map is reported at the leaves it changes, with the apply kind of the
+    /// setting they belong to. The scalar wait is one field, and a map entry the file repeats
+    /// unchanged is no field.
     #[test]
     fn changes_inside_maps_and_choices_name_their_leaves() {
         let request = ConfigReviewRequest::new(
             1,
             vec![user_file(Some(
-                r#"{"max_same_account_wait": {"kind": "max"},
+                r#"{"max_same_account_wait": 60,
                     "cache": {"provider_ttl": {
                         "anthropic": {"kind": "markers", "primary": "1h", "ephemeral": "5m"},
                         "openai": {"kind": "retention", "retention": "24h"}}}}"#,
@@ -260,13 +259,12 @@ mod requests {
                 .find(|field| field.path == path)
                 .unwrap_or_else(|| panic!("{path} missing from {:?}", changed_paths(&reply)))
         };
-        let kind = field("/max_same_account_wait/kind");
-        assert_eq!(kind.apply, ApplyKind::ModuleRestart);
-        assert_eq!(kind.new_source, Layer::User);
-        let minutes = field("/max_same_account_wait/minutes");
+        let wait = field("/max_same_account_wait");
+        assert_eq!(wait.apply, ApplyKind::ModuleRestart);
+        assert_eq!(wait.new_source, Layer::User);
         assert_eq!(
-            serde_json::to_value(&minutes.new).unwrap(),
-            serde_json::to_value(subc_config::RecordedValue::new(Value::Null)).unwrap()
+            serde_json::to_value(&wait.new).unwrap(),
+            serde_json::to_value(subc_config::RecordedValue::new(json!(60))).unwrap()
         );
         let added = field("/cache/provider_ttl/openai/retention");
         assert_eq!(added.apply, ApplyKind::ModuleRestart);
@@ -280,7 +278,9 @@ mod requests {
     fn a_file_in_an_older_shape_is_refused_not_converted() {
         let request = ConfigReviewRequest::new(
             1,
-            vec![user_file(Some(r#"{"max_same_account_wait": 30}"#))],
+            vec![user_file(Some(
+                r#"{"max_same_account_wait": {"kind": "max"}}"#,
+            ))],
             Some(approved(json!({}))),
         );
         let reply = review_request(&schema(), &request);

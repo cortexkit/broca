@@ -235,9 +235,9 @@ fn rig(enabled: bool) -> Rig {
     let tools = Arc::new(LlmTools::new(
         Arc::new(system.fork_for_tools()),
         LlmToolsConfig {
+            advertise_tags: false,
             image_references: enabled,
             private_content_providers: vec!["cloudflare-workers-ai".into()],
-            ..Default::default()
         },
         Arc::new(NoPrivateContent),
     ));

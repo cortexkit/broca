@@ -78,7 +78,7 @@ pub fn convert(document: &Map<String, Value>) -> Result<Converted, String> {
     if let Some(value) = document.get_mut("max_same_account_wait") {
         if let Some(wait) = same_account_wait(value)? {
             *value = wait;
-            notes.push("rewrote max_same_account_wait in its tagged form".into());
+            notes.push("rewrote max_same_account_wait as a number of minutes".into());
         }
     }
     if let Some(routes) = document.get_mut("tool_name_aliases") {
@@ -181,18 +181,29 @@ fn tagged(value: &Value) -> bool {
     value.get("kind").is_some()
 }
 
-/// The tagged form of a `max_same_account_wait` written as minutes or `"max"`; `None` when
-/// it is tagged already.
+/// The integer form of a `max_same_account_wait` written in an older shape. New integers pass
+/// through unchanged; tagged minutes are capped at the schema's 60-minute maximum.
 fn same_account_wait(value: &Value) -> Result<Option<Value>, String> {
+    #[derive(serde::Deserialize)]
+    #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+    enum OldWait {
+        Minutes { minutes: u64 },
+        Max,
+    }
     match value {
-        value if tagged(value) => Ok(None),
-        Value::String(max) if max == "max" => Ok(Some(json!({"kind": "max"}))),
-        value => match value.as_u64() {
-            Some(minutes) => Ok(Some(json!({"kind": "minutes", "minutes": minutes}))),
-            None => Err(format!(
-                "max_same_account_wait must be a number of minutes or \"max\", got {value}"
-            )),
-        },
+        Value::Object(_) => {
+            let old: OldWait = serde_json::from_value(value.clone())
+                .map_err(|error| format!("max_same_account_wait: {error}"))?;
+            Ok(Some(json!(match old {
+                OldWait::Minutes { minutes } => minutes.min(60),
+                OldWait::Max => 60,
+            })))
+        }
+        Value::String(max) if max == "max" => Ok(Some(json!(60))),
+        Value::Number(minutes) if minutes.as_u64().is_some() => Ok(None),
+        value => Err(format!(
+            "max_same_account_wait must be a number of minutes or an older tagged wait, got {value}"
+        )),
     }
 }
 

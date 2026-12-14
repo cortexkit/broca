@@ -24,14 +24,26 @@ fn converts(old: Value, new: Value) {
 }
 
 #[test]
-fn the_same_account_wait_takes_its_tagged_form() {
+fn the_same_account_wait_converts_to_minutes() {
     converts(
         json!({"max_same_account_wait": 30}),
-        json!({"max_same_account_wait": {"kind": "minutes", "minutes": 30}}),
+        json!({"max_same_account_wait": 30}),
     );
     converts(
         json!({"max_same_account_wait": "max"}),
+        json!({"max_same_account_wait": 60}),
+    );
+    converts(
+        json!({"max_same_account_wait": {"kind": "minutes", "minutes": 30}}),
+        json!({"max_same_account_wait": 30}),
+    );
+    converts(
+        json!({"max_same_account_wait": {"kind": "minutes", "minutes": 90}}),
+        json!({"max_same_account_wait": 60}),
+    );
+    converts(
         json!({"max_same_account_wait": {"kind": "max"}}),
+        json!({"max_same_account_wait": 60}),
     );
     assert!(convert(&object(json!({"max_same_account_wait": "forever"}))).is_err());
 }

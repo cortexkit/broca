@@ -2162,7 +2162,7 @@ impl BrocaSubject {
             backup_classes: None,
             bus_events_enabled: true,
             process_kills_disabled: false,
-            service_tier_enabled: std::env::var_os("BROCA_CONFORMANCE_SERVICE_TIER").is_some(),
+            service_tier_enabled: true,
             test_tool_routes: true,
             reserved_reader: false,
             #[cfg(feature = "test-clock")]

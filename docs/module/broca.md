@@ -348,6 +348,10 @@ Invalid settings are refused, and the error or the health details name the setti
 section. When the daemon manages settings, the Model Runner may stay unready until it gets valid
 settings, or keep running with its previous ones.
 
+The app groups settings into sections. **Simple** shows the everyday choices, **Advanced** adds
+provider and project policy, and **Expert** shows every setting. A few older keys are hidden;
+they still load so existing files keep working, as their entries below explain.
+
 Older versions kept the file at `~/.config/cortexkit/broca/broca.jsonc`. If the new file is
 missing and the old one exists, the Model Runner copies it to the new place and saves the
 original bytes in its data folder. When the new file exists, edit that one.
@@ -373,21 +377,19 @@ Faster service tiers. Its one setting is [`/service_tier/enabled`](#/service_tie
 
 ### `/service_tier/enabled`
 
-Offers the faster service tiers a model has, and accepts a tier on each message: `standard`,
-`fast` or `ultrafast`. A run keeps the tier it started with. When it's off, the Model Runner
-keeps its older tier handling and doesn't offer these tiers.
+Offers the service tier routing chooses for each run. The older on/off switch is still accepted
+but hidden, and its value is ignored.
 
-- Default: off
+- Default: always on
 - Takes effect: restart
 
 ### `/bus_run_events_enabled`
 
-Publishes run notices on the message bus: when a run starts, pauses, makes progress, takes a
-steering message or ends. Other modules can then react without asking for the run's status.
-Leave it off until the message bus and its listener are set up on this machine; otherwise a
-notice can go out before anything is listening.
+Publishes run notices whenever the Message Bus is installed: when a run starts, pauses, makes
+progress, takes a steering message or ends. Other modules can then react without asking for the
+run's status. The older on/off switch is still accepted but hidden, and its value is ignored.
 
-- Default: off
+- Default: on when the Message Bus is installed
 - Takes effect: restart
 
 ### `/chatgpt_force_https`
@@ -400,11 +402,10 @@ Use it when the WebSocket connection has trouble.
 
 ### `/backup_classes`
 
-The session classes whose sessions are kept for backup, which Backup and Restore backs up. Once
-a session has a class, it keeps it. Changing the list doesn't move existing sessions.
-Short-lived sessions are never kept for backup, even when their class is listed. Imported
-sessions are kept for backup whatever this list says. Each class is 1 to 32 lowercase letters,
-digits, `_` or `-`.
+The identifiers for the kinds of chats kept for backup, which Backup and Restore backs up. Once
+a chat has a kind, it keeps it. Changing the list doesn't move existing chats. Short-lived chats
+are never kept for backup, even when their kind is listed. Imported chats are kept for backup
+whatever this list says. Each identifier is 1 to 32 lowercase letters, digits, `_` or `-`.
 
 - Default: `head`
 - Takes effect: restart
@@ -428,16 +429,18 @@ an active, readable login for a decision model the Model Runner serves.
 
 ### `/llm_tools/advertise_tags`
 
-Lists each model tool's tag in the tool list the Model Runner publishes.
+Lists each decision-model tool's capability name in the tool list the Model Runner publishes.
+The older on/off switch is still accepted but hidden, and its value is ignored.
 
-- Default: off
+- Default: always on
 - Takes effect: restart
 
 ### `/llm_tools/image_references`
 
-Lets the classify and extract tools take image references as input.
+Lets the classify and extract tools take a reference to an image the session already holds. The
+older on/off switch is still accepted but hidden, and its value is ignored.
 
-- Default: off
+- Default: always on
 - Takes effect: restart
 
 ### `/session_storage`
@@ -446,10 +449,11 @@ How new sessions are stored.
 
 ### `/session_storage/deployment_key_id`
 
-Names the vault key, from 1 to 65535, that protects the key of each new encrypted session. When
-it's unset, the Model Runner uses the lowest-numbered storage key it has loaded from the vault,
-and follows changes to the vault's list. Sessions already stored keep the key they were written
-with.
+Names the vault key, from 1 to 65535, that protects the key of each new encrypted session. This
+setting is hidden while older files continue to use it. When it's set, the Model Runner still
+honours it. When it's unset, the Model Runner uses the lowest-numbered storage key it has loaded
+from the vault, and follows changes to the vault's list. Sessions already stored keep the key they
+were written with.
 
 - Default: unset
 - Takes effect: restart
@@ -492,27 +496,15 @@ import folder, and it never deletes a Pi journal.
 
 How long a run may wait for its own account's usage limit to reset, instead of moving on.
 Waiting on the same account keeps the provider's prompt cache useful, and a run never waits
-past the point where that cache expires. Set it with
-[`/max_same_account_wait/kind`](#/max_same_account_wait/kind):
+past the point where that cache expires. Set a whole number of minutes from 0 through 60:
 
-- `minutes`: wait up to [`/max_same_account_wait/minutes`](#/max_same_account_wait/minutes).
-- `max`: wait as long as the prompt cache lasts.
+- `0`: never wait; switch accounts immediately.
+- `60`: wait as long as the prompt cache lasts.
 
-- Default: if you leave the setting out, a run waits up to 15 minutes
-- Takes effect: restart
+Older tagged values still load: `{"kind":"minutes","minutes":N}` becomes `N`, capped at
+60, and `{"kind":"max"}` becomes 60. The file is converted before the daemon reads it.
 
-### `/max_same_account_wait/kind`
-
-Which form [`/max_same_account_wait`](#/max_same_account_wait) takes: `minutes` or `max`.
-
-- Default: none; required when you set the wait
-- Takes effect: restart
-
-### `/max_same_account_wait/minutes`
-
-For the `minutes` form: the longest wait, in minutes. `0` turns the wait off.
-
-- Default: none; required for the `minutes` form
+- Default: 15 minutes
 - Takes effect: restart
 
 ### `/providers`
@@ -533,7 +525,9 @@ The address for that provider: an absolute `http://` or `https://` URL.
 
 ### `/tool_name_aliases`
 
-Renames tools in the requests sent to a provider, one entry per login route. A route is written
+Renames tools in the requests sent to a provider, one entry per login route. This setting is
+hidden while older files continue to use it; entries already present still apply. A route is
+written
 `<method>:<provider>`, such as `oauth:anthropic`. The methods are `apikey`, `oauth`,
 `antigravity`, `chatgpt` and `gateway`. The model sees the new names; your history and the
 tools themselves keep the original names. Each entry takes one form, chosen with
@@ -647,11 +641,11 @@ For the `retention` form: the retention hint a `long` cache can send. Empty send
 
 ### `/billing`
 
-How usage is charged.
+How usage records value each sign-in's access.
 
 ### `/billing/charge_basis`
 
-How usage is charged, by provider id and then by login method (`apikey`, `oauth`,
+How usage is valued, by provider id and then by login method (`apikey`, `oauth`,
 `antigravity`, `chatgpt` or `gateway`). Each value is one of:
 
 - `metered_api`: paid per token.
@@ -659,8 +653,8 @@ How usage is charged, by provider id and then by login method (`apikey`, `oauth`
 - `unknown`.
 
 The Model Runner ships a table for the common providers. Your entries replace its rows for the
-same provider and method. A pair in neither is `unknown`. The Model Runner records the charge
-basis on the usage records it writes.
+same provider and method. A pair in neither is `unknown`. The Model Runner records this valuation
+on the usage records it writes.
 
 - Default: no entries
 - Takes effect: restart
