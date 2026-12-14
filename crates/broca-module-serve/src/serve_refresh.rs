@@ -53,15 +53,8 @@ fn params_refusal(
             "required needs the refresh_relaunch group".into(),
         ));
     }
-    if let Err(field) = plan_notes::check_policy(&request.policy, &[capabilities::PLAN_NOTES]) {
-        let rungs = cortexkit_role_llm_runner::rungs::ALL.join(", ");
-        return Some((
-            field,
-            format!(
-                "policy must be one of {rungs}, or {}",
-                plan_notes::NOTES_UNTIL_REBUILD
-            ),
-        ));
+    if let Some(refusal) = policy_refusal(&request.policy) {
+        return Some(refusal);
     }
     // Whether a note is required depends on the fetched system text, which the session checks
     // where it writes; its policy and size don't.

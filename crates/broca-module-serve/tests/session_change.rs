@@ -8,6 +8,8 @@ mod mid_run_declaration;
 #[cfg(feature = "test-clock")]
 #[path = "session_change/mid_run_samples.rs"]
 mod mid_run_samples;
+#[path = "session_change/on_next_view.rs"]
+mod on_next_view;
 #[cfg(feature = "test-clock")]
 #[path = "session_change/running_pinned_call.rs"]
 mod running_pinned_call;

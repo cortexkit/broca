@@ -1179,13 +1179,23 @@ without a plan, including one seeded by `session.import`, refuses a later send's
 compaction provider as `plan_drift`, and the refused send writes nothing.
 
 The `session_change` group serves the owner-only `session.refresh`, `session.refresh_policy`
-and `session.flush_prefix` operations defined by the [llm-runner contract](https://docs.rs/crate/cortexkit-role-llm-runner/0.10.20/source/CONTRACT.md)
+and `session.flush_prefix` operations defined by the [llm-runner contract](https://docs.rs/crate/cortexkit-role-llm-runner/0.10.30/source/CONTRACT.md)
 (§10.2). Every ready baseline
 states `rungs` for tools and system text, accepted/applied generations, and any pending/effective
 change. Both surfaces support `immediately` (the next run) and `on_prefix_rebuild` (the first
 run after an applied compaction view, model switch, or prefix flush). A new run alone is not a
 rebuild. A flush is a durable rebuild boundary; with nothing pending it does not change request
 bytes or promise a provider cache miss.
+
+Both surfaces also support `on_next_view`. A pending change under this rung can apply when the
+request renders a newer compaction view than the view recorded before acceptance, or when the
+request otherwise loses its cached history prefix. A refused or deferred view does not count.
+Without `mid_run_apply`, a view rendered inside a run lets the change apply at the next run's
+first request. With the declaration, it can apply before a later step's first request. The runner
+asks the compaction provider for an updated view with cause `surface_change` and renders the
+request with the newest view it holds. A refreshed plan accepted after the original step start,
+or a view first rendered in a same-step retry, waits for the next eligible boundary, even across
+a restart.
 
 broca also declares `plan_notes`: a refresh may wait under the policy `notes_until_rebuild`,
 with a short `system_note` when it changes the requested system text. The applied plan's system

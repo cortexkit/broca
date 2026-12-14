@@ -17,10 +17,12 @@ Some(
             Rungs {
                 tools: [
                     "on_prefix_rebuild",
+                    "on_next_view",
                     "immediately",
                 ],
                 system_text: [
                     "on_prefix_rebuild",
+                    "on_next_view",
                     "immediately",
                 ],
             },
@@ -52,10 +54,12 @@ Some(
             Rungs {
                 tools: [
                     "on_prefix_rebuild",
+                    "on_next_view",
                     "immediately",
                 ],
                 system_text: [
                     "on_prefix_rebuild",
+                    "on_next_view",
                     "immediately",
                 ],
             },

@@ -8,10 +8,12 @@
             "rungs": Object {
                 "system_text": Array [
                     String("on_prefix_rebuild"),
+                    String("on_next_view"),
                     String("immediately"),
                 ],
                 "tools": Array [
                     String("on_prefix_rebuild"),
+                    String("on_next_view"),
                     String("immediately"),
                 ],
             },
@@ -36,10 +38,12 @@ Object {
         "rungs": Object {
             "system_text": Array [
                 String("on_prefix_rebuild"),
+                String("on_next_view"),
                 String("immediately"),
             ],
             "tools": Array [
                 String("on_prefix_rebuild"),
+                String("on_next_view"),
                 String("immediately"),
             ],
         },

@@ -13,10 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::request::ModelHandle;
 
-/// Apply at a newer compaction view or when the request loses its cached history prefix.
-/// A session declaring `mid_run_apply` can do either between steps.
-/// This spells `rungs::ON_NEXT_VIEW` from the llm-runner contract.
-pub const ON_NEXT_VIEW: &str = "on_next_view";
+pub use cortexkit_role_llm_runner::rungs::ON_NEXT_VIEW;
 
 /// A pending change: the highest accepted generation not yet applied, with its latest policy and
 /// the manifest it will freeze when it applies, held as `M`. The session store's fold holds a

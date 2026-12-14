@@ -1868,7 +1868,7 @@ async fn the_admitting_send_and_session_baseline_answer_the_same_baseline() {
     assert_eq!(
         result(&first)["baseline"],
         serde_json::json!({"items": [], "tool_names": ["work"], "accepted_generation": 0,
-            "applied_generation": 0, "rungs":{"tools":["on_prefix_rebuild","immediately"],"system_text":["on_prefix_rebuild","immediately"]},
+            "applied_generation": 0, "rungs":{"tools":["on_prefix_rebuild","on_next_view","immediately"],"system_text":["on_prefix_rebuild","on_next_view","immediately"]},
             "session_capabilities":{"mid_run_apply":true}})
     );
     rig.wait_for_finished(1).await;

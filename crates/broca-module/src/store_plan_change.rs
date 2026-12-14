@@ -394,6 +394,7 @@ pub(crate) fn baseline<B: SessionBackend>(
                     .iter()
                     .map(|tool| tool.name.clone())
                     .collect(),
+                crate::serve::supported_rungs(),
             ),
         },
     };
@@ -416,7 +417,6 @@ pub(crate) fn baseline<B: SessionBackend>(
                 composition_digest: effective.composition_digest.clone(),
                 absent_items: effective.absent_items.clone(),
             });
-    baseline.rungs = Some(crate::serve::supported_rungs());
     let mid_run_apply = first.declares_mid_run_apply()
         || session
             .operations

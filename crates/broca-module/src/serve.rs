@@ -830,6 +830,7 @@ fn planned_baseline_wire(facts: broca_fetch_plan::BaselineFacts) -> broca_wire::
             .collect(),
         facts.composition_digest,
         facts.tool_names,
+        supported_rungs(),
     )
 }
 
@@ -3912,13 +3913,13 @@ impl ServeHandler for crate::LineageRegistry {
                     Some(plan) => planned_baseline_wire(
                         broca_fetch_plan::baseline_facts_from_plan(&plan, first.tool_names),
                     ),
-                    None => broca_wire::BaselineWire::plan_less(first.tool_names),
+                    None => {
+                        broca_wire::BaselineWire::plan_less(first.tool_names, supported_rungs())
+                    }
                 };
                 baseline.cache = self
                     .admitted_cache(session, run_id)
                     .map(|declaration| declaration.to_wire());
-                // The admitting send carries the same rungs `session.baseline` will report.
-                baseline.rungs = Some(supported_rungs());
                 crate::plan_notes::declare_baseline(&mut baseline, first.mid_run_apply);
                 baseline
             })

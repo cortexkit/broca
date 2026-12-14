@@ -809,7 +809,10 @@ pub struct EffectiveBaselineWire {
 
 impl BaselineWire {
     /// The baseline of a session admitted without a fetch plan, running with `tool_names`.
-    pub fn plan_less(tool_names: Vec<String>) -> Self {
+    pub fn plan_less(
+        tool_names: Vec<String>,
+        rungs: cortexkit_role_llm_runner::baseline::Rungs,
+    ) -> Self {
         Self {
             items: Vec::new(),
             absent_items: Vec::new(),
@@ -819,10 +822,7 @@ impl BaselineWire {
             applied_generation: 0,
             pending: None,
             effective: None,
-            rungs: Some(cortexkit_role_llm_runner::baseline::Rungs {
-                tools: vec!["on_prefix_rebuild".into(), "immediately".into()],
-                system_text: vec!["on_prefix_rebuild".into(), "immediately".into()],
-            }),
+            rungs: Some(rungs),
             cache: None,
             session_capabilities: Default::default(),
         }
@@ -834,6 +834,7 @@ impl BaselineWire {
         absent_items: Vec<serde_json::Value>,
         composition_digest: String,
         tool_names: Vec<String>,
+        rungs: cortexkit_role_llm_runner::baseline::Rungs,
     ) -> Self {
         Self {
             items,
@@ -844,10 +845,7 @@ impl BaselineWire {
             applied_generation: 0,
             pending: None,
             effective: None,
-            rungs: Some(cortexkit_role_llm_runner::baseline::Rungs {
-                tools: vec!["on_prefix_rebuild".into(), "immediately".into()],
-                system_text: vec!["on_prefix_rebuild".into(), "immediately".into()],
-            }),
+            rungs: Some(rungs),
             cache: None,
             session_capabilities: Default::default(),
         }
@@ -1131,10 +1129,18 @@ mod pinned_reply_bytes {
         );
     }
 
+    fn sample_rungs() -> cortexkit_role_llm_runner::baseline::Rungs {
+        let rungs = vec!["on_prefix_rebuild".into(), "immediately".into()];
+        cortexkit_role_llm_runner::baseline::Rungs {
+            tools: rungs.clone(),
+            system_text: rungs,
+        }
+    }
+
     #[test]
     fn session_baseline_bytes_are_pinned() {
         assert_golden(
-            BaselineReply::ready(BaselineWire::plan_less(vec!["read".into()])),
+            BaselineReply::ready(BaselineWire::plan_less(vec!["read".into()], sample_rungs())),
             "session_baseline.ready.json",
             SESSION_BASELINE_SHA256,
         );
@@ -1147,6 +1153,7 @@ mod pinned_reply_bytes {
             vec![],
             "prefix-composition".into(),
             vec!["read".into()],
+            sample_rungs(),
         );
         baseline.accepted_generation = 2;
         baseline.applied_generation = 2;
@@ -1193,7 +1200,7 @@ mod pinned_reply_bytes {
             result: crate::SendResult::Active {
                 run_id: "run-1".into(),
             },
-            baseline: Some(BaselineWire::plan_less(vec!["read".into()])),
+            baseline: Some(BaselineWire::plan_less(vec!["read".into()], sample_rungs())),
             delivered: None,
             send_awaits: None,
         };
@@ -1815,7 +1822,7 @@ mod pinned_reply_bytes {
             "session_head.cache.json",
             SESSION_HEAD_CACHE_SHA256,
         );
-        let mut baseline = BaselineWire::plan_less(vec!["read".into()]);
+        let mut baseline = BaselineWire::plan_less(vec!["read".into()], sample_rungs());
         baseline.cache = Some(crate::CacheDeclarationWire {
             ttl_ms: Some(3_600_000),
             ttl_options_ms: vec![300_000, 3_600_000],

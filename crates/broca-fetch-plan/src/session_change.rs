@@ -11,11 +11,10 @@
 //! This module folds those records with the session's `RunStarted` episodes, its applied
 //! compaction views and its model switches into the generation counters the baseline reports.
 //! Folding writes nothing; the session actor performs acceptance and its durability barrier.
-//! Earlier episodes keep resuming from their own manifests, byte-identical: a refresh applies
-//! only when a later `RunStarted` freezes its manifest.
+//! Earlier requests keep their frozen manifests on resume, including when a refresh applies
+//! at a later step of the same run.
 //!
-//! A change never applies inside a running run. The earliest it applies is the start of the
-//! next run, and the `immediately` rung means from the next run. The `on_prefix_rebuild` rung
+//! The `immediately` rung means from the next run. The `on_prefix_rebuild` rung
 //! waits for a real frozen-prefix rebuild after its acceptance: a compaction view applied, a
 //! model switch between episodes, or a prefix flush. A new run alone is not a rebuild, because
 //! stateless requests still hit the provider's prompt cache across runs.
@@ -23,17 +22,17 @@
 use std::sync::Arc;
 
 use broca_records::record::PlanManifest;
+use cortexkit_role_llm_runner::rungs;
 
-/// The rungs this runner supports for each surface are: Both surfaces
-/// apply at the next `RunStarted` that freezes the pending manifest: `immediately` at the next
-/// run, `on_prefix_rebuild` at the next run after a real frozen-prefix rebuild (a compaction
-/// view applied, a model switch between episodes, or a prefix flush). A new run alone is not a
-/// rebuild. The finer `on_system_rebuild` and `on_history_rebuild` rungs have no separate
-/// rebuild broca can detect, so they are refused `rung_unsupported`.
-pub const TOOLS_RUNGS: &[&str] = &["on_prefix_rebuild", "immediately"];
-/// The system-text surface supports the same two rungs as the tools surface: both are frozen
-/// together on the applying `RunStarted`.
-pub const SYSTEM_TEXT_RUNGS: &[&str] = &["on_prefix_rebuild", "immediately"];
+/// Tools can change at the next run, a prefix rebuild, or a view point. At a view point,
+/// sessions declaring `mid_run_apply` can change tools before a later step's first request.
+pub const TOOLS_RUNGS: &[&str] = &[
+    rungs::ON_PREFIX_REBUILD,
+    rungs::ON_NEXT_VIEW,
+    rungs::IMMEDIATELY,
+];
+/// System text and tools apply together and support the same rungs.
+pub const SYSTEM_TEXT_RUNGS: &[&str] = TOOLS_RUNGS;
 
 /// How a refresh's plan changes the session's compaction item, compared with the latest plan
 /// the session accepted.

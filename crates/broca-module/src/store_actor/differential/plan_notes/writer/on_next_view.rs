@@ -3,10 +3,11 @@ use broca_core::compaction_v2::{
     protocol::view::{Edit, EditOp, View},
     received::ReceivedView,
 };
+use broca_core::CompactionPlane;
 use broca_session_store::record::{SessionRefresh, ViewApplied};
 use tokio::sync::{mpsc, oneshot, Notify};
 
-const POLICY: &str = "on_next_view";
+const POLICY: &str = cortexkit_role_llm_runner::rungs::ON_NEXT_VIEW;
 
 #[tokio::test]
 async fn on_next_view_renders_the_new_view_and_the_new_surface_in_the_same_step() {
@@ -123,6 +124,110 @@ async fn on_next_view_applies_at_the_same_boundary_after_store_reload() {
 #[tokio::test]
 async fn on_next_view_applies_at_run_start_when_the_waiting_view_can_render() {
     expect_run_start_apply(false, false).await;
+}
+
+#[tokio::test]
+async fn on_next_view_waits_for_a_new_step_after_a_first_step_refusal() {
+    expect_over_limit_apply(1).await;
+}
+
+#[tokio::test]
+async fn on_next_view_waits_for_a_new_step_after_a_later_step_refusal() {
+    expect_over_limit_apply(2).await;
+}
+
+async fn expect_over_limit_apply(refused_step: u64) {
+    let (module, _) = seeded_session().await;
+    let mut session = module.load().await;
+    let view = later_drop(&session).await;
+    store_pending(&module, &mut session).await;
+
+    let refusal = NormalizedEvent::Control(ProviderControl::Error {
+        error: serde_json::from_value(serde_json::json!({
+            "class": "context_overflow",
+            "message": "prompt is too long: 201000 tokens > 200000 maximum",
+            "status": 400,
+        }))
+        .unwrap(),
+        retries_used: 0,
+    });
+    let mut steps = Vec::new();
+    if refused_step == 2 {
+        steps.push(confirmed(read_step("before-refusal")));
+    }
+    steps.extend([
+        vec![refusal],
+        confirmed(read_step("refused-step-reply")),
+        confirmed(text_step("next-step-reply", "done")),
+    ]);
+    let mut executor = claude(steps);
+    executor.planes.compaction = Some(Arc::new(OverLimitView(view)));
+    let executor = Arc::new(executor);
+    in_place::start_with_writer(&module, executor.clone(), session, model(), None).await;
+
+    let calls = executor.provider.inner.calls();
+    let first_try = (refused_step - 1) as usize;
+    let [refused, retried, next] = &calls[first_try..] else {
+        panic!(
+            "expected a refusal, same-step retry and next step; got {} calls",
+            calls.len()
+        );
+    };
+    assert_eq!(refused.applied_view_version, 0);
+    assert_eq!(retried.applied_view_version, 1);
+    assert_eq!(names(refused), ["read"]);
+    assert_eq!(names(retried), ["read"]);
+    assert!(shown(retried)
+        .iter()
+        .any(|(role, turn, text)| { *role == Role::System && !*turn && text == "before" }));
+    assert_eq!(next.applied_view_version, 1);
+    assert_new_surface(next);
+
+    let applied = records_of_apply(&module).await;
+    assert_eq!(applied.len(), 1);
+    assert_eq!(applied[0].at_step, Some(refused_step + 1));
+    assert_eq!(applied[0].reason.as_deref(), Some("next_view"));
+}
+
+struct OverLimitView(View);
+
+#[async_trait::async_trait]
+impl CompactionPlane for OverLimitView {
+    async fn setup(
+        &self,
+        provider: &str,
+        bind: &BindIdentity,
+        scope: Option<&broca_protocol::SessionScope>,
+        request: broca_core::compaction_provider::setup::SetupRequest,
+    ) -> Result<
+        broca_core::compaction_provider::setup::SetupAnswer,
+        broca_core::CompactionUnavailable,
+    > {
+        in_place::Compactor
+            .setup(provider, bind, scope, request)
+            .await
+    }
+
+    async fn call_v2(
+        &self,
+        provider: &str,
+        bind: &BindIdentity,
+        scope: Option<&broca_protocol::SessionScope>,
+        method: &str,
+        params: serde_json::Value,
+        timeout_ms: u64,
+    ) -> Result<Box<serde_json::value::RawValue>, broca_core::compaction_v2::runtime::CallError>
+    {
+        if method == "compaction.ride" && params["causes"] == serde_json::json!(["over_limit"]) {
+            return Ok(serde_json::value::to_raw_value(&serde_json::json!({
+                "answer": "view", "view": self.0,
+            }))
+            .unwrap());
+        }
+        in_place::Compactor
+            .call_v2(provider, bind, scope, method, params, timeout_ms)
+            .await
+    }
 }
 
 #[tokio::test]

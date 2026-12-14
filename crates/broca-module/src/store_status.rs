@@ -2828,6 +2828,7 @@ impl Reader<'_> {
                             .iter()
                             .map(|tool| tool.name.clone())
                             .collect(),
+                        crate::serve::supported_rungs(),
                     ),
                 })
             }

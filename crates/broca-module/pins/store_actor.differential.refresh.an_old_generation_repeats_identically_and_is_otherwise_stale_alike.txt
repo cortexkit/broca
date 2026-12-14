@@ -7,7 +7,7 @@
     "Refused(GenerationStale { accepted: 2 })",
 ]
 == the baselines
-sha256:be62337ee6c1c52b8cbbdbe63ac58cbc805f78b04d3744508c2662fd8a58e324 (3091 bytes)
+sha256:ada10623abc850b45913332fa120f3a925661833286ca1cdf05b21bd0f5b84ff (3261 bytes)
 == the runs
 [
     (
