@@ -4295,6 +4295,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         run_id: &RunId,
         at: broca_records::record::RunCancelAt,
     ) -> CancelOutcome {
+        // The run's task can still be withdrawing held tool calls after its terminal is durable.
+        // If a write failed and poisoned the session, the terminal may be in memory only.
+        if !self.session.poisoned() && self.ended(run_id) {
+            return CancelOutcome::NotActive;
+        }
         if self.run.is_none() {
             let Some(run) = self.session.operations().run.as_ref().filter(|run| {
                 run.run_id == run_id.0 && run.finished.is_none() && run.paused.is_some()

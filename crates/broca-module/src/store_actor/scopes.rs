@@ -89,7 +89,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     }
 
     /// Whether the session holds the end of the run `run_id`, its latest.
-    fn ended(&self, run_id: &RunId) -> bool {
+    pub(super) fn ended(&self, run_id: &RunId) -> bool {
         self.session
             .operations()
             .run

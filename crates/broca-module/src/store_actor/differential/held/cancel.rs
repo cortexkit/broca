@@ -410,12 +410,8 @@ impl crate::held_slots::HeldWithdrawal for LateLiveWithdrawal {
     }
 }
 
-/// A kill after a cancel request is durable but before its seal leaves the seal to the next
-/// start, where the resumed run writes it while the boot withdrawal sweep may be reading the same
-/// session. A seal that lands between the sweep's two reads of the session (whether each call
-/// was cancelled, and which watches are settled) must still be withdrawn: the sweep may not
-/// retire the watch of a call it read as not cancelled while a later read shows its run ended.
-async fn a_cancel_sealed_between_the_withdrawal_sweeps_reads_is_still_withdrawn(cipher: Cipher) {
+/// Copy a parked session as if it were killed after recording a cancel but before sealing it.
+async fn restart_after_held_cancel(cipher: Cipher) -> (Side, Side, String, Arc<LateResultsStore>) {
     use broca_session_store::backend::{LocalBackend, SessionAddr};
     use broca_session_store::record::{CancelPoint, CancelRequest};
 
@@ -431,8 +427,6 @@ async fn a_cancel_sealed_between_the_withdrawal_sweeps_reads_is_still_withdrawn(
         .as_str()
         .unwrap()
         .to_owned();
-    // The process that took the cancel request died before sealing: the next start finds the
-    // request durable and the run still parked on its held call.
     let recovered = source.restarted().await;
     let runtime = recovered.registry.store_runtime().unwrap();
     let class = runtime.class_of(&recovered.key).unwrap().unwrap();
@@ -465,6 +459,61 @@ async fn a_cancel_sealed_between_the_withdrawal_sweeps_reads_is_still_withdrawn(
         routed: false,
     }])
     .unwrap();
+    (source, recovered, key, db)
+}
+
+#[tokio::test]
+async fn cancel_after_durable_recovered_end_is_not_active_during_withdrawal() {
+    let (source, recovered, key, db) = restart_after_held_cancel(Cipher::None).await;
+    let transport = Arc::new(Withdrawals::default());
+    let withdrawals = HeldWithdrawals::new(db, transport.clone());
+    withdrawals.bind_stopping_signal(CancellationToken::new());
+    withdrawals.with_store_runtime(recovered.registry.store_runtime().unwrap());
+    let live = Arc::new(LateLiveWithdrawal {
+        inner: withdrawals,
+        entered: Arc::default(),
+        release: Arc::default(),
+    });
+    recovered.executor.slots.with_withdrawals(live.clone());
+    tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, async {
+        recovered
+            .registry
+            .route_status(&recovered.key)
+            .await
+            .unwrap();
+        // The run has synced its end before entering withdrawal, but cannot exit until released.
+        live.entered.notified().await;
+        assert_eq!(terminal(&recovered).await.0, "cancelled");
+        let before = position(&recovered).await;
+        for at in [RunCancelAt::Now, RunCancelAt::StepBoundary] {
+            let reply = recovered
+                .registry
+                .route_cancel_at(&recovered.key, RunId("r1".into()), at)
+                .await
+                .unwrap();
+            assert_eq!(reply, CancelOutcome::NotActive, "at={at:?}");
+            assert_eq!(position(&recovered).await, before, "at={at:?}");
+        }
+        live.release.notify_one();
+    })
+    .await
+    .expect("the recovered run reaches withdrawal and answers cancel");
+    cancelled(&recovered).await;
+    assert_eq!(transport.0.lock().unwrap().as_slice(), [(key, false)]);
+    assert_eq!(recovered.executor.tools.0.load(Ordering::SeqCst), 1);
+    assert!(recovered.executor.provider.inner.calls().is_empty());
+    assert!(source.registry.stop_and_seal().await);
+    assert!(recovered.registry.stop_and_seal().await);
+}
+
+/// A kill after a cancel request is durable but before its seal leaves the seal to the next
+/// start, where the resumed run writes it while the boot withdrawal sweep may be reading the same
+/// session. A seal that lands between the sweep's two reads of the session (whether each call
+/// was cancelled, and which watches are settled) must still be withdrawn: the sweep may not
+/// retire the watch of a call it read as not cancelled while a later read shows its run ended.
+async fn a_cancel_sealed_between_the_withdrawal_sweeps_reads_is_still_withdrawn(cipher: Cipher) {
+    let (source, recovered, key, db) = restart_after_held_cancel(cipher).await;
+    let runtime = recovered.registry.store_runtime().unwrap();
     let transport = Arc::new(Withdrawals::default());
     let withdrawals = HeldWithdrawals::new(db.clone(), transport.clone());
     withdrawals.bind_stopping_signal(CancellationToken::new());
