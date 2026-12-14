@@ -233,17 +233,25 @@ pub(super) fn seed_catalog(
         ("anthropic", "@ai-sdk/anthropic"),
         ("openai", "@ai-sdk/openai"),
     ] {
-        value["models"][format!("{provider}/{PLAN_MODEL_PREFIX}{session}")] = json!({
+        let model = format!("{provider}/{PLAN_MODEL_PREFIX}{session}");
+        value["models"][&model] = json!({
             "existence":"present","limit.context":128000,"capability.tool_call":true,
             "capability.reasoning":false,"capability.attachment":false,
             "wire.npm":{"value":npm,"from":"fixture"},
             "wire.api":{"value":model_url,"from":"fixture"}
         });
+        if provider == "anthropic" {
+            // A fork-routing head can start at the fast tier. Its synthetic model must price
+            // that tier just as a production model offering it must.
+            value["models"][&model]["rate.input.mode.priority"] =
+                json!({"currency":"USD","exponent":9,"state":"priced","units":2_000_000_000_u64});
+            value["models"][&model]["rate.output.mode.priority"] =
+                json!({"currency":"USD","exponent":9,"state":"priced","units":4_000_000_000_u64});
+        }
         if provider == "openai" {
             // The HTTP stand-in serves Chat Completions SSE, not Responses SSE. ChatGPT
             // still selects its separate Responses family and WebSocket fixture by method.
-            value["models"][format!("{provider}/{PLAN_MODEL_PREFIX}{session}")]["wire.shape"] =
-                json!({"value":"completions","from":"fixture"});
+            value["models"][&model]["wire.shape"] = json!({"value":"completions","from":"fixture"});
         }
     }
     // Antigravity signs in to Google Code Assist, which names its backend model per reasoning
@@ -361,10 +369,12 @@ impl Router {
             ));
         }
         if request["method"] == "role.describe" {
-            return Ok(
-                json!({"result":{"majors":[{"version":"routing/v1","ops":["route.account_for","route.account_observe"],"stability":"alpha"}],
-                "implementation_version":"fixture","capabilities":[]}}),
-            );
+            // Capability discovery decodes routing's role description, not the daemon's
+            // registration description. The recording peer answers a tiered admission with
+            // the requested tier, so its description must declare that contract.
+            let describe = cortexkit_role_routing::describe::RoleDescribe::new(vec![], false)
+                .with_capability(cortexkit_role_routing::capabilities::SERVICE_TIER);
+            return Ok(json!({"result":describe}));
         }
         let peer = self
             .shared
@@ -1289,14 +1299,23 @@ mod tests {
                 module_id: "broca".into(),
             }),
         );
+        let described = router
+            .request((7, 1), &json!({"method":"role.describe","params":{}}))
+            .unwrap();
+        let described: cortexkit_role_routing::describe::RoleDescribe =
+            serde_json::from_value(described["result"].clone()).unwrap();
+        cortexkit_role_routing::describe::check_describe(&described).unwrap();
+        assert!(described.serves("service_tier"));
         let params = json!({"provider":ids["provider"],"model":MODEL,"conversation_key":"conversation",
-            "admission_id":"admission","caller":{"runner":"spoofed"},"opaque":{"preserved":true}});
+            "admission_id":"admission","caller":{"runner":"spoofed"},"opaque":{"preserved":true},
+            "service_tier":"fast"});
         let request = json!({"method":"route.account_for","params":params});
         let answer = router.request((7, 1), &request).unwrap();
         assert_eq!(
             answer["result"]["account"]["credential_id"],
             ids["credential_id"]
         );
+        assert_eq!(answer["result"]["service_tier_chosen"], "fast");
         let calls = peer.calls();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].runner, "broca");

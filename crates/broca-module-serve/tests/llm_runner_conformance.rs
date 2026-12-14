@@ -3730,15 +3730,8 @@ impl LlmRunnerSubject for BrocaSubject {
     async fn configure_service_tier(
         &self,
         session: &str,
-        case: &str,
+        _case: &str,
     ) -> Result<bool, HarnessError> {
-        // The fork-pin case's stepped-down tier leg sends its head turn through the
-        // routed-accounts stand-in, and this rig can't yet serve that turn's account decision
-        // (the send is refused routing_unavailable). The adapter doesn't drive that leg, so the
-        // kit reports it as an inapplicable rule rather than a pass.
-        if case == "fork_answer_account_for_pins_head_credential" {
-            return Ok(false);
-        }
         self.shared
             .service_tier_sessions
             .lock()
@@ -7595,6 +7588,22 @@ async fn pending_delivery_order_send_is_retracted_before_tool_result() {
 #[cfg(test)]
 mod held_call_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn fork_pin_case_configures_the_stepped_down_tier_leg() {
+        let shared = Arc::new(Shared::default());
+        let subject = subject(shared.clone());
+        let session = "cf-fork_answer_account_for_pins_head_credential-70";
+        assert!(subject
+            .configure_service_tier(session, "fork_answer_account_for_pins_head_credential")
+            .await
+            .unwrap());
+        assert!(shared
+            .service_tier_sessions
+            .lock()
+            .unwrap()
+            .contains(session));
+    }
 
     #[tokio::test]
     async fn service_tier_fixture_uses_cache_scope_identity_for_plan_sends() {
