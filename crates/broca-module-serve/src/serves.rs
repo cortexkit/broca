@@ -22,6 +22,11 @@ pub(crate) async fn describe(
         crate::RETENTION_WRITER_ENABLED,
         handler.hook_plane_available(),
     );
+    if !handler.tag_read_history_supported() {
+        describe.role.capabilities.retain(|capability| {
+            capability != cortexkit_role_llm_runner::capabilities::TAG_READ_HISTORY
+        });
+    }
     describe.session_class.backup_classes = handler.backup_classes();
     if let Some(source) = source {
         describe.role.serves = Some(source.snapshot().await);

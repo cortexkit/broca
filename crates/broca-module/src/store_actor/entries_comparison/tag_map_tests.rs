@@ -36,7 +36,7 @@ fn noting_manifest() -> broca_records::record::PlanManifest {
 pub(super) const OWNER: &str = "prefrontal-core";
 
 /// A send from [`OWNER`].
-fn owned(text: &str) -> SubmissionRequest {
+pub(super) fn owned(text: &str) -> SubmissionRequest {
     let mut request = untooled(text);
     request.principal = Some(broca_protocol::BindPrincipal::Reserved {
         module_id: OWNER.into(),
@@ -363,17 +363,10 @@ async fn input_of(session: &Session<LocalBackend>, run: &str) -> u64 {
         .expect("the run's input")
 }
 
-/// A compaction cut seals the messages before it: the map still names their numbers, and the
-/// request after the cut shows the map's numbers from the cut on. A revert then drops the
-/// newest run: its numbers leave the map, and no later message takes any of them.
-#[tokio::test]
-async fn numbers_before_a_cut_stay_and_a_revert_frees_none_for_reuse() {
-    let side = noted_session(vec![text_step("a4", "Third."), text_step("a5", "Fourth.")]).await;
-    let before = map_rows(&side).await;
-
-    // The cut keeps r2's input on; everything before it is sealed.
-    closed(&side).await;
-    let mut session = writer(&side).await;
+/// Writes a compaction cut that keeps r2's input and seals everything before it.
+pub(super) async fn seal_before_second_run(side: &Side) -> u64 {
+    closed(side).await;
+    let mut session = writer(side).await;
     let cut = input_of(&session, "r2").await;
     let (kept, mid, checkpoint) = entry_of(&session, "read a").await;
     session
@@ -397,6 +390,17 @@ async fn numbers_before_a_cut_stay_and_a_revert_frees_none_for_reuse() {
         "the messages before the cut are sealed"
     );
     session.close().await.unwrap();
+    kept
+}
+
+/// A compaction cut seals the messages before it: the map still names their numbers, and the
+/// request after the cut shows the map's numbers from the cut on. A revert then drops the
+/// newest run: its numbers leave the map, and no later message takes any of them.
+#[tokio::test]
+async fn numbers_before_a_cut_stay_and_a_revert_frees_none_for_reuse() {
+    let side = noted_session(vec![text_step("a4", "Third."), text_step("a5", "Fourth.")]).await;
+    let before = map_rows(&side).await;
+    let kept = seal_before_second_run(&side).await;
     assert_eq!(map_rows(&side).await, before, "sealed numbers stay");
     assert_eq!(triples(&before), entry_numbers(&side).await);
 

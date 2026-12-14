@@ -6,10 +6,11 @@ use std::collections::BTreeSet;
 
 use broca_session_store::record::{Placement, Record, TagRange};
 use cortexkit_role_llm_runner::errors::{UNKNOWN_CALL, UNKNOWN_TAG};
-use cortexkit_role_llm_runner::tag_read::{TagReadAnswer, TagReadRequest};
+use cortexkit_role_llm_runner::tag_read::{TagReadAnswer, TagReadRequest, TagWindow};
 
 use super::tag_map_tests::{
-    closed, entry_of, map_rows, noted_session, prompt_at, shown_numbers, writer, OWNER,
+    closed, entry_of, map_rows, noted_session, owned, prompt_at, seal_before_second_run,
+    shown_numbers, writer, OWNER,
 };
 use super::*;
 use crate::serve::ServeError;
@@ -33,13 +34,19 @@ async fn stored(
 /// The registry's answer to a tag read of `tag` in call `call_key`'s request, from the session's
 /// owner on an unstamped route.
 async fn tag_read(side: &Side, tag: u64, call_key: &str) -> Result<TagReadAnswer, ServeError> {
+    tag_read_as_owner(side, TagReadRequest::new(tag, call_key)).await
+}
+
+async fn tag_read_as_owner(
+    side: &Side,
+    request: TagReadRequest,
+) -> Result<TagReadAnswer, ServeError> {
     let owner = broca_protocol::BindPrincipal::Reserved {
         module_id: OWNER.into(),
     };
-    read_as(
+    serve_tag_read(
         side,
-        tag,
-        call_key,
+        &request,
         &owner,
         &broca_protocol::SendScope::Unstamped,
     )
@@ -54,15 +61,18 @@ async fn read_as(
     principal: &broca_protocol::BindPrincipal,
     scope: &broca_protocol::SendScope,
 ) -> Result<TagReadAnswer, ServeError> {
-    crate::serve::ServeHandler::tag_read(
-        &side.registry,
-        &side.key,
-        &TagReadRequest::new(tag, call_key),
-        Some(principal),
-        scope,
-    )
-    .await
-    .map(|answer| answer.expect("the session is kept in the new storage"))
+    serve_tag_read(side, &TagReadRequest::new(tag, call_key), principal, scope).await
+}
+
+async fn serve_tag_read(
+    side: &Side,
+    request: &TagReadRequest,
+    principal: &broca_protocol::BindPrincipal,
+    scope: &broca_protocol::SendScope,
+) -> Result<TagReadAnswer, ServeError> {
+    crate::serve::ServeHandler::tag_read(&side.registry, &side.key, request, Some(principal), scope)
+        .await
+        .map(|answer| answer.expect("the session is kept in the new storage"))
 }
 
 /// The code a refused tag read answers with.
@@ -174,6 +184,76 @@ async fn a_number_the_calls_request_did_not_show_is_unknown_tag() {
         refusal_code(tag_read(&side, beyond, &key).await),
         UNKNOWN_TAG
     );
+}
+
+#[tokio::test]
+async fn history_resolves_a_tag_below_the_citing_calls_cut() {
+    let side = side(
+        vec![
+            text_step("a1", "First reply."),
+            text_step("a2", "Second reply."),
+            tool_step("a3"),
+            text_step("a4", "Read it."),
+        ],
+        false,
+        true,
+    )
+    .await;
+    for (run, text, manifest) in [
+        ("r1", "remember this", Some(compacting_manifest(true))),
+        ("r2", "read a", None),
+        ("r3", "cite the earlier part", None),
+    ] {
+        if run == "r3" {
+            assert_eq!(seal_before_second_run(&side).await, 3);
+        }
+        let outcome = side
+            .send_request(run, owned(text), Some(planned("plan-1", manifest)))
+            .await;
+        assert!(
+            matches!(
+                outcome,
+                SendOutcome::Active { .. } | SendOutcome::Pending { .. }
+            ),
+            "{outcome:?}"
+        );
+        side.settled(run).await;
+        side.assert_completed(run).await;
+    }
+    let (key, shown) = the_call(&side).await;
+    let old = &map_rows(&side).await[0];
+    assert_eq!((old.ordinal, old.part), (1, 0));
+    assert!(shown_numbers(&prompt_at(&side, 1)).contains(&old.tag));
+    assert!(!shown.contains(&old.tag));
+    let request = TagReadRequest::new(old.tag, key);
+    let answer = tag_read_as_owner(&side, request.clone().with_window(TagWindow::History))
+        .await
+        .expect("a history read resolves below the cut");
+    assert_eq!((answer.entry.ordinal, answer.part), (1, 0));
+    assert_eq!(answer.entry.mid, old.mid);
+    assert!(answer.entry.message.to_string().contains("remember this"));
+    for request in [request.clone(), request.with_window(TagWindow::Request)] {
+        assert_eq!(
+            refusal_code(tag_read_as_owner(&side, request).await),
+            UNKNOWN_TAG
+        );
+    }
+}
+
+#[tokio::test]
+async fn history_refuses_numbers_not_assigned_when_the_call_was_rendered() {
+    let side = noted_session(vec![text_step("a4", "Noted.")]).await;
+    let (key, shown) = the_call(&side).await;
+    let rows = map_rows(&side).await;
+    let later = rows.last().unwrap().tag;
+    assert!(later > *shown.last().unwrap());
+    for tag in [later, later + 1] {
+        let request = TagReadRequest::new(tag, &key).with_window(TagWindow::History);
+        assert_eq!(
+            refusal_code(tag_read_as_owner(&side, request).await),
+            UNKNOWN_TAG
+        );
+    }
 }
 
 /// A key no call of the session has names no request.
@@ -411,6 +491,11 @@ async fn a_number_on_an_imported_message_is_unknown_tag() {
         .expect("the request showed a number on an imported message");
     assert_eq!(
         refusal_code(tag_read(&side, imported, &key).await),
+        UNKNOWN_TAG
+    );
+    let history = TagReadRequest::new(imported, &key).with_window(TagWindow::History);
+    assert_eq!(
+        refusal_code(tag_read_as_owner(&side, history).await),
         UNKNOWN_TAG
     );
     let native = shown

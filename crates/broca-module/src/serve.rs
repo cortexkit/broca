@@ -2100,8 +2100,13 @@ pub trait ServeHandler: Send + Sync {
         Ok(None)
     }
 
-    /// `session.read {tag, call_key}` (llm-runner `tag_read`): the message part the model saw as
-    /// part number `tag` in the request that produced call `call_key` (see `store_tag_read`),
+    /// Whether `session.read` tag selectors may include a `window` member.
+    fn tag_read_history_supported(&self) -> bool {
+        false
+    }
+
+    /// A tag selector in `session.read`: the part numbered `tag` when the runner rendered the
+    /// model request that produced `call_key` (see `store_tag_read`),
     /// for the session's owner alone. `principal` is the one the daemon attests opened the
     /// route and `scope` the daemon's stamp on it. `None` for a handler without the session store,
     /// which keeps no request's part numbers.
@@ -3500,6 +3505,10 @@ impl ServeHandler for crate::LineageRegistry {
         Ok(Some(broca_wire::tag_map::TagMapResponse::unnumbered()))
     }
 
+    fn tag_read_history_supported(&self) -> bool {
+        true
+    }
+
     async fn tag_read(
         &self,
         session: &LineageKey,
@@ -3522,8 +3531,7 @@ impl ServeHandler for crate::LineageRegistry {
                 message: format!("no call has key {}", request.call_key),
             });
         };
-        let resolved =
-            crate::store_tag_read::resolve(&view, request.tag, &request.call_key).await?;
+        let resolved = crate::store_tag_read::resolve(&view, request).await?;
         // The entry as `session.read` serves it, with display facts, as the contract asks.
         let mut read = SessionReadRequest::new(session.clone(), Some(resolved.ordinal), Some(1));
         read.include_display_facts = true;

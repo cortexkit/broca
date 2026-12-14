@@ -3483,6 +3483,11 @@ impl LlmRunnerSubject for BrocaSubject {
         false
     }
 
+    fn resets_unstored_messages(&self) -> bool {
+        // Cancelling the streamed partial answer withdraws it with a display reset.
+        true
+    }
+
     async fn step_event_observation(
         &self,
         handle: &Live,
@@ -3936,6 +3941,7 @@ impl LlmRunnerSubject for BrocaSubject {
             // or observe the numbers a request showed, so the resolving cases report
             // inapplicable by name; the refusal and owner cases run on ordinary routes.
             Capability::TagRead,
+            Capability::TagReadHistory,
             // role.describe declares cache_policy. Its cases drive ordinary sends with a
             // session's cache in its creating send or its plan.
             Capability::CachePolicy,
@@ -5807,6 +5813,7 @@ fn expected_native_case_pins() -> Vec<(&'static str, CaseOutcome)> {
         .chain(include_str!("golden/llm_runner_01015.applicability.txt").lines())
         .chain(include_str!("golden/llm_runner_01017.applicability.txt").lines())
         .chain(include_str!("golden/llm_runner_01025.applicability.txt").lines())
+        .chain(include_str!("golden/llm_runner_01028.applicability.txt").lines())
         .map(|line| {
             let (status, row) = line.split_once(' ').unwrap();
             let (name, reason) = row.split_once(": ").unwrap_or((row, ""));
@@ -5985,7 +5992,7 @@ fn runner_contract_cases_pin_exact_native_outcomes() {
             }
         })
         .collect();
-    assert_eq!(cases.len(), 131);
+    assert_eq!(cases.len(), 133);
     check_native_case_pins(&cases, false).unwrap();
     for index in 0..cases.len() {
         for outcome in [

@@ -35,6 +35,7 @@ use tokio::sync::mpsc;
 
 mod app_readers;
 mod send_status;
+mod tag_read_history;
 
 /// The compaction provider the planned session's plan names.
 const PROVIDER: &str = "ck-mc";
@@ -381,40 +382,7 @@ impl Rig {
             .resolve_session_address(&BindIdentity::new("", "runner", "head"), None, None)
             .await
             .unwrap();
-        let (client, server) = tokio::io::duplex(256 * 1024);
-        let (mut reader, mut writer) = tokio::io::split(client);
-        let (server_read, server_write) = tokio::io::split(server);
-        let served = registry.clone();
-        let serve = tokio::spawn(async move {
-            serve_connection(
-                server_read,
-                server_write,
-                "broca",
-                served.clone(),
-                served,
-                broca_module_serve::serve::VaultGauge::not_in_use(),
-            )
-            .await
-        });
-        let hello = read_frame(&mut reader).await.unwrap().unwrap();
-        let ack = Frame::build(
-            FrameType::HelloAck,
-            Flags::new(false, Priority::Passive, false),
-            0,
-            0,
-            hello.header.corr,
-            serde_json::to_vec(&ModuleHelloAckBody {
-                resume_token: None,
-                negotiated_ver: PROTOCOL_VERSION,
-                subc_ops: vec![],
-                subc_capabilities: vec![],
-                storage: None,
-                machine_id: None,
-            })
-            .unwrap(),
-        )
-        .unwrap();
-        write_frame(&mut writer, &ack).await.unwrap();
+        let (reader, writer, serve) = open_wire(registry.clone(), registry.clone()).await;
         Self {
             dir,
             registry,
@@ -430,14 +398,25 @@ impl Rig {
     /// Sends `text` to the session through the registry the connection serves, and waits until
     /// its run has ended.
     async fn send(&self, run_id: &str, text: &str, plan: Option<SendPlan>) {
+        self.send_request(run_id, request(text), SendKey::Minted, plan)
+            .await;
+    }
+
+    async fn send_request(
+        &self,
+        run_id: &str,
+        request: SubmissionRequest,
+        send_key: SendKey,
+        plan: Option<SendPlan>,
+    ) {
         let outcome = self
             .registry
             .route_submission_with_order(
                 &self.key,
                 RunId(run_id.into()),
-                request(text),
+                request,
                 RunKind::FreshOrResume,
-                SendKey::Minted,
+                send_key,
                 false,
                 broca_protocol::Delivery::Queue,
                 plan,
@@ -459,7 +438,55 @@ impl Rig {
         );
         self.settled(run_id).await;
     }
+}
 
+type RigWire = (
+    tokio::io::ReadHalf<tokio::io::DuplexStream>,
+    tokio::io::WriteHalf<tokio::io::DuplexStream>,
+    tokio::task::JoinHandle<Result<ServeEnd, broca_module_serve::serve::ServeIoError>>,
+);
+
+async fn open_wire<H: broca_module::serve::ServeHandler + 'static>(
+    handler: Arc<H>,
+    registry: Arc<LineageRegistry>,
+) -> RigWire {
+    let (client, server) = tokio::io::duplex(256 * 1024);
+    let (mut reader, mut writer) = tokio::io::split(client);
+    let (server_read, server_write) = tokio::io::split(server);
+    let serve = tokio::spawn(async move {
+        serve_connection(
+            server_read,
+            server_write,
+            "broca",
+            handler,
+            registry,
+            broca_module_serve::serve::VaultGauge::not_in_use(),
+        )
+        .await
+    });
+    let hello = read_frame(&mut reader).await.unwrap().unwrap();
+    let ack = Frame::build(
+        FrameType::HelloAck,
+        Flags::new(false, Priority::Passive, false),
+        0,
+        0,
+        hello.header.corr,
+        serde_json::to_vec(&ModuleHelloAckBody {
+            resume_token: None,
+            negotiated_ver: PROTOCOL_VERSION,
+            subc_ops: vec![],
+            subc_capabilities: vec![],
+            storage: None,
+            machine_id: None,
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    write_frame(&mut writer, &ack).await.unwrap();
+    (reader, writer, serve)
+}
+
+impl Rig {
     /// Creates the session in the session store by importing, through the registry the connection
     /// serves, a head whose first message carries `image`, owned by core under its head scope.
     async fn import_with_image(&self, image: &[u8]) {

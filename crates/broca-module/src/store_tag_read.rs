@@ -1,12 +1,11 @@
-//! `session.read {tag, call_key}` (llm-runner `tag_read`) for a session kept in the session store:
-//! the message part the model saw as part number `tag` in the request that produced the tool
-//! call `call_key`.
+//! `session.read {tag, call_key, window?}` for a session kept in the session store: the part
+//! numbered `tag` when the runner rendered the model request that produced `call_key`.
 //!
 //! The call fixes which request is meant. Its dispatch intent (found through the id index by its
 //! call key) names its run and batch, and the batch's start recorded the part numbers the request
-//! whose answer planned the batch showed (`BatchStart::shown_tags`). A number that request didn't
-//! show is refused, even when the session numbers a part with it: the model can't have read that
-//! part in that request.
+//! whose answer planned the batch showed (`BatchStart::shown_tags`). The default window only
+//! admits those numbers. The history window also admits parts below any compaction cut, but
+//! not parts written after the request was rendered.
 //!
 //! The number itself never names another part: numbers are given once per session from each
 //! message's recorded base and never reused, including after an undo, so the session's own
@@ -21,6 +20,7 @@ use broca_session_store::idindex::IdKind;
 use broca_session_store::record::{Record, TagRange, ToolIntent};
 use broca_session_store::session::Session;
 use cortexkit_role_llm_runner::errors::{UNKNOWN_CALL, UNKNOWN_TAG};
+use cortexkit_role_llm_runner::tag_read::{TagReadRequest, TagWindow};
 
 use crate::serve::ServeError;
 
@@ -32,12 +32,13 @@ pub struct Resolved {
     pub part: u32,
 }
 
-/// Resolves part number `tag` in the request that produced call `call_key` of `session`.
+/// Resolves the part number in the selected window of the citing call's request.
 pub async fn resolve<B: SessionBackend>(
     session: &Session<B>,
-    tag: u64,
-    call_key: &str,
+    request: &TagReadRequest,
 ) -> Result<Resolved, ServeError> {
+    let tag = request.tag;
+    let call_key = &request.call_key;
     let (intent_seq, intent) = intent_of(session, call_key).await?;
     let (shown, call_mid) = request_of(session, intent_seq, &intent).await?;
     // An undo that removed the call's message removed the request's answer with it: the call
@@ -48,13 +49,14 @@ pub async fn resolve<B: SessionBackend>(
         .map_err(|error| {
             crate::store_read::read_failed(&session.head().triple, Some(&intent.run_id), error)
         })?;
-    if present.is_empty() {
+    let Some(answer_entry) = present.first() else {
         return Err(refused(
             UNKNOWN_CALL,
             format!("call {call_key}'s message is no longer in the session"),
         ));
-    }
-    if !TagRange::holds(&shown, tag) {
+    };
+    let history = request.window == Some(TagWindow::History);
+    if !history && !TagRange::holds(&shown, tag) {
         return Err(refused(
             UNKNOWN_TAG,
             format!("the request that made call {call_key} didn't show part number {tag}"),
@@ -66,6 +68,16 @@ pub async fn resolve<B: SessionBackend>(
             format!("no part of the session has number {tag}"),
         )
     })?;
+    // Part numbers aren't reassigned. The surviving answer's ordinal bounds the history that
+    // existed at render time: neither the answer itself nor later messages were in that history.
+    if history && resolved.ordinal >= answer_entry.ordinal {
+        return Err(refused(
+            UNKNOWN_TAG,
+            format!(
+                "part number {tag} was not assigned when call {call_key}'s request was rendered"
+            ),
+        ));
+    }
     // An imported message's numbers are another runner's, which the contract never resolves.
     if let Some(receipt) = session
         .import_receipt()
@@ -185,7 +197,7 @@ async fn part_numbered<B: SessionBackend>(
 pub(crate) async fn check_owner(
     registry: &crate::LineageRegistry,
     session: &crate::LineageKey,
-    request: &cortexkit_role_llm_runner::tag_read::TagReadRequest,
+    request: &TagReadRequest,
     principal: Option<&broca_protocol::BindPrincipal>,
     scope: &broca_protocol::SendScope,
 ) -> Result<(), ServeError> {

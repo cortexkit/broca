@@ -22,11 +22,27 @@ pub(super) async fn tag_read<H: ServeHandler + 'static>(
     let request = match TagReadRequest::decode(params) {
         Ok(request) => request,
         Err(field) => {
-            let message = format!("a tag read takes exactly tag and call_key; {field} is wrong");
+            let message = if params.get("window").is_some() {
+                format!("a tag read takes tag, call_key, and an optional window; {field} is wrong")
+            } else {
+                format!("a tag read takes exactly tag and call_key; {field} is wrong")
+            };
             return send_invalid_params(writer, ver, channel, epoch, corr, Some(field), &message)
                 .await;
         }
     };
+    if let Err(field) = request.check_window_declared(handler.tag_read_history_supported()) {
+        return send_invalid_params(
+            writer,
+            ver,
+            channel,
+            epoch,
+            corr,
+            Some(field.into()),
+            "a tag read window requires tag_read_history",
+        )
+        .await;
+    }
     match handler
         .tag_read(session, &request, bind.principal.as_ref(), &bind.scope)
         .await
