@@ -140,7 +140,7 @@ fn sweep_dir(dir: &Path, now: SystemTime, exists: &impl Fn(&str) -> bool) -> io:
             .ok()
             .and_then(|modified| now.duration_since(modified).ok())
             .is_some_and(|age| age >= MAX_AGE);
-        if stale || !entry.file_name().to_str().is_some_and(&exists) {
+        if stale || !entry.file_name().to_str().is_some_and(exists) {
             unlink(&entry.path());
         }
     }
