@@ -999,6 +999,7 @@ struct EpisodeAdmission {
     context_limit: Option<u64>,
     routed_limits: bool,
     lowered_output_on_resume: bool,
+    lowered_window_on_resume: Option<u64>,
     /// The catalog provider whose rows the run borrowed, when its model's provider is one
     /// the catalog doesn't carry (`RunConfig::served_provider`).
     served_provider: Option<String>,
@@ -1421,6 +1422,7 @@ struct AccountMoves<'a> {
     spend_at_admission: Option<Box<broca_session_store::record::SpendLimitPause>>,
     recheck_spend_limit: bool,
     lowered_output_on_resume: bool,
+    lowered_window_on_resume: Option<u64>,
     sent: Option<Arc<std::sync::Mutex<SentCredentials>>>,
 }
 
@@ -1445,6 +1447,7 @@ impl<'a> AccountMoves<'a> {
             spend_at_admission: None,
             recheck_spend_limit: false,
             lowered_output_on_resume: false,
+            lowered_window_on_resume: None,
             sent: None,
         }
     }
@@ -1600,7 +1603,7 @@ impl<'a> AccountMoves<'a> {
     ) -> Result<broca_records::record::RunConfig, String> {
         let mut config = wall.run_config.clone();
         if wall.routed_limits {
-            routed_limits::bound_moved_output(&mut config, offer.limits.as_deref())?;
+            routed_limits::bound_moved(&mut config, offer.limits.as_deref())?;
         }
         config.auth_selection = Some(broca_core::AuthSelection {
             credential_id: offer.credential_id.clone(),
@@ -1736,6 +1739,9 @@ impl broca_session_loop::account_move::AccountContinue<Box<dyn broca_core::provi
             Ok(config) => config,
             Err(error) => return refuse(&error),
         };
+        let context_limit = config
+            .context_limit
+            .filter(|limit| Some(*limit) != wall.run_config.context_limit);
         let choice = AccountChoice::Routed {
             account_id: offer.account.clone(),
             credential_id: offer.credential_id.clone(),
@@ -1847,6 +1853,7 @@ impl broca_session_loop::account_move::AccountContinue<Box<dyn broca_core::provi
             account: offer.account,
             valid_until_ms: offer.valid_until_ms,
             render,
+            context_limit,
             provider,
         }))
     }
@@ -1874,6 +1881,10 @@ impl broca_session_loop::account_move::AccountContinue<Box<dyn broca_core::provi
 
     fn lowered_output_on_resume(&self) -> bool {
         self.lowered_output_on_resume
+    }
+
+    fn lowered_window_on_resume(&self) -> Option<u64> {
+        self.lowered_window_on_resume
     }
     fn probe_only(&self) -> bool {
         self.probe_only
@@ -3088,13 +3099,13 @@ impl LiveLoopExecutor {
             },
             other => other,
         };
-        let lowered_output_on_resume = match (
-            &mut recorded_render_config,
-            switched_limits.and_then(|limits| limits.output_tokens),
-        ) {
-            (Some(Ok(frozen)), Some(output)) => routed_limits::lower_output(frozen, output),
-            _ => false,
-        };
+        let (lowered_output_on_resume, lowered_window_on_resume) = routed_limits::bound_switched(
+            recorded_render_config
+                .as_mut()
+                .and_then(|config| config.as_mut().ok()),
+            prior_run.as_ref(),
+            switched_limits,
+        );
         if let Some(Ok(recorded)) = &recorded_render_config {
             persistent_admission::check_resumed(job.req, fresh_episode, Some(recorded))
                 .map_err(RunError::ReasoningModeRefused)?;
@@ -3232,6 +3243,7 @@ impl LiveLoopExecutor {
             context_limit,
             routed_limits,
             lowered_output_on_resume,
+            lowered_window_on_resume,
             served_provider,
         })
     }
@@ -3617,6 +3629,7 @@ impl LiveLoopExecutor {
             context_limit,
             routed_limits,
             lowered_output_on_resume,
+            lowered_window_on_resume,
             served_provider,
         } = admitted;
         if fresh_episode != (mode == StoreRunMode::Fresh) {
@@ -3734,6 +3747,7 @@ impl LiveLoopExecutor {
         moves.probe_only = mode == StoreRunMode::ProbeSignIn;
         moves.recheck_spend_limit = mode == StoreRunMode::RecheckSpendLimit;
         moves.lowered_output_on_resume = lowered_output_on_resume;
+        moves.lowered_window_on_resume = lowered_window_on_resume;
         moves.spend_budget = spend_budget.as_deref();
         moves.spend_at_admission = spend_at_admission;
         moves.sent = Some(sent.clone());

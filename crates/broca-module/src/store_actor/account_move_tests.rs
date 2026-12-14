@@ -142,6 +142,7 @@ impl AccountContinue<Box<dyn Provider>> for OffersB {
             account: "B".into(),
             valid_until_ms: now_ms() + 300_000,
             render: None,
+            context_limit: None,
             provider: Box::new(DiesBeforeSending(Arc::clone(&self.0))),
         }))
     }

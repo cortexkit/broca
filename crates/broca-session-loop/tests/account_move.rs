@@ -437,6 +437,7 @@ impl AccountContinue<Box<dyn Provider>> for Routing {
                 account: account.into(),
                 valid_until_ms,
                 render,
+                context_limit: None,
                 provider,
             }))
         };

@@ -40,22 +40,54 @@ pub(super) fn lower_output(frozen: &mut FrozenRenderConfig, offered: u64) -> boo
     true
 }
 
-pub(super) fn bound_moved_output(
+pub(super) fn bound_moved(
     config: &mut RunConfig,
     limits: Option<&ResolvedLimits>,
 ) -> Result<(), String> {
-    if let Some((offered, frozen)) = limits
+    let output = limits
         .and_then(|limits| limits.output_tokens)
-        .zip(config.frozen_render_config["max_output_tokens"].as_u64())
-    {
-        if offered < frozen {
-            let mut render = decode_recorded_render_config(config)?;
-            lower_output(&mut render, offered);
-            config.frozen_render_config = serde_json::to_value(render)
-                .map_err(|error| format!("the lowered render config: {error}"))?;
+        .filter(|&offered| {
+            config.frozen_render_config["max_output_tokens"]
+                .as_u64()
+                .is_some_and(|frozen| offered < frozen)
+        });
+    let window = lower_window(config.context_limit, limits);
+    if output.is_some() || window.is_some() {
+        let mut render = decode_recorded_render_config(config)?;
+        if let Some(output) = output {
+            lower_output(&mut render, output);
+        }
+        render.bound_fallback_limits(None, window);
+        config.frozen_render_config = serde_json::to_value(render)
+            .map_err(|error| format!("the lowered render config: {error}"))?;
+        if let Some(window) = window {
+            config.context_limit = Some(window);
         }
     }
     Ok(())
+}
+
+fn lower_window(frozen: Option<u64>, limits: Option<&ResolvedLimits>) -> Option<u64> {
+    limits
+        .and_then(|limits| limits.context_tokens)
+        .filter(|offered| frozen.is_none_or(|frozen| *offered < frozen))
+}
+
+/// Lower only the bounds routing changed on a switch. Leave same-account resumes alone.
+pub(super) fn bound_switched(
+    frozen: Option<&mut FrozenRenderConfig>,
+    prior: Option<&PriorRunView>,
+    limits: Option<&ResolvedLimits>,
+) -> (bool, Option<u64>) {
+    let Some(frozen) = frozen else {
+        return (false, None);
+    };
+    let output = limits
+        .and_then(|limits| limits.output_tokens)
+        .is_some_and(|output| lower_output(frozen, output));
+    let window = lower_window(prior.and_then(|prior| prior.config.context_limit), limits);
+    frozen.bound_fallback_limits(None, window);
+    (output, window)
 }
 
 #[derive(Default)]

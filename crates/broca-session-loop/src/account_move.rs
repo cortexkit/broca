@@ -128,6 +128,8 @@ pub struct Move<P> {
     /// The render config the run renders with on the new account, when it differs from the
     /// current one: a Claude Code persona names its account in the request body.
     pub render: Option<(u32, Value)>,
+    /// A smaller window supplied by routing, to be frozen with the account change.
+    pub context_limit: Option<u64>,
     /// The provider that sends on the new account.
     pub provider: P,
 }
@@ -143,6 +145,10 @@ pub trait AccountContinue<P>: Send + Sync {
     /// The executor re-admitted a paused run onto a different account and lowered its cap.
     fn lowered_output_on_resume(&self) -> bool {
         false
+    }
+    /// The lower window routing supplied when it re-admitted the run onto a new account.
+    fn lowered_window_on_resume(&self) -> Option<u64> {
+        None
     }
     /// Whether this credential re-check may ask again for an already parked sign-in pause.
     fn recheck_sign_in(&self) -> bool {
@@ -495,13 +501,17 @@ pub(crate) async fn record_move<W: Writer, P, T>(
     let now = (seams.now_ms)();
     let ts_ms = Some(now);
     let mut records = Vec::with_capacity(2);
-    if let Some((renderer_version, render_config)) = &moved.render {
+    if moved.render.is_some() || moved.context_limit.is_some() {
+        let (renderer_version, render_config) = moved.render.as_ref().map_or(
+            (admission.renderer_version, admission.render_config.as_ref()),
+            |(version, config)| (*version, config),
+        );
         records.push(Record::ConfigRefrozen(ConfigRefrozen {
             run_id: admission.run_id.clone(),
             ts_ms,
-            renderer_version: *renderer_version,
+            renderer_version,
             render_config: render_config.clone(),
-            context_limit: None,
+            context_limit: moved.context_limit,
         }));
     }
     records.push(Record::AuthRefrozen(AuthRefrozen {

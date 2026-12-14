@@ -820,6 +820,7 @@ where
     };
     let mut refrozen = Vec::new();
     if let Resolution::Paused(reason) = resolution {
+        let same_renderer = seams.provider.renderer_version() == admission.renderer_version;
         // A new account has none of the old one's cache, so its request can use a refrozen persona.
         let persona_follows_account = crate::account_move::resumed_persona_account_changed(
             if reason == PauseReason::SpendLimit && (moved.is_some() || spend_admitted) {
@@ -829,11 +830,18 @@ where
             },
             seams.auth_selection.as_ref(),
             admission.auth_selection.as_ref(),
-        ) && seams.provider.renderer_version()
-            == admission.renderer_version
+        ) && same_renderer
             && differs_only_in_persona(&seams.provider.render_config_blob(), &provider_config);
+        let lowered_window = if let Some(moved) = &moved {
+            moved.context_limit
+        } else {
+            seams
+                .account_continue
+                .and_then(|routing| routing.lowered_window_on_resume())
+        }
+        .filter(|_| seams.pause_for_auth_at_start.is_none());
         let limits_follow_account = admission.routed_limits
-            && seams.provider.renderer_version() == admission.renderer_version
+            && same_renderer
             && (seams
                 .account_continue
                 .is_some_and(|routing| routing.lowered_output_on_resume())
@@ -854,7 +862,8 @@ where
             // run can't go on.
             if (run_state(writer).provider_call_started
                 && !persona_follows_account
-                && !limits_follow_account)
+                && !limits_follow_account
+                && !(same_renderer && lowered_window.is_some()))
                 || error.provider_code.as_deref() == Some("frozen_render_config_unverifiable")
             {
                 return end_with_error(
@@ -866,13 +875,15 @@ where
                 )
                 .await;
             }
+        }
+        if drift.is_some() || lowered_window.is_some() {
             refrozen.push(Record::ConfigRefrozen(
                 broca_session_store::record::ConfigRefrozen {
                     run_id: admission.run_id.clone(),
                     ts_ms: Some((seams.now_ms)()),
                     renderer_version: seams.provider.renderer_version(),
                     render_config: seams.provider.render_config_blob(),
-                    context_limit: None,
+                    context_limit: lowered_window,
                 },
             ));
         }

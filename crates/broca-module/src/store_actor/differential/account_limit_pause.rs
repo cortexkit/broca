@@ -234,6 +234,7 @@ impl AccountContinue<Limited> for Executor {
                     account: "acct-b".into(),
                     valid_until_ms: self.provider.clock.now_ms() + 60_000,
                     render: None,
+                    context_limit: None,
                     provider,
                 }))
             }

@@ -98,6 +98,7 @@ impl AccountContinue<Box<dyn Provider>> for Continuation<'_> {
                 account: "B".into(),
                 valid_until_ms: self.executor.clock.now_ms() + 600_000,
                 render: None,
+                context_limit: None,
                 provider: if self.executor.fail_after_move.load(Ordering::SeqCst) {
                     Box::new(PendingModel(self.executor.reached_model.clone()))
                 } else {

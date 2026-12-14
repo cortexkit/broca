@@ -1083,6 +1083,13 @@ impl<B: SessionBackend> Session<B> {
         }
         if records
             .iter()
+            .any(store_features::record_has_refrozen_window)
+        {
+            self.require_record_feature(broca_records::floor::ROUTED_CONTEXT_WINDOW_FEATURE)
+                .await?;
+        }
+        if records
+            .iter()
             .any(store_features::record_has_stopped_step_usage)
         {
             self.require_record_feature(broca_records::floor::STOPPED_STEP_USAGE_FEATURE)

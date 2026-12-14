@@ -192,6 +192,7 @@ impl AccountContinue<Model> for Accounts<'_> {
                 account: "next-sign-in".into(),
                 valid_until_ms: RESET + 600_000,
                 render: None,
+                context_limit: None,
                 provider: Model {
                     first_tool: false,
                     requests: self.executor.requests.clone(),
