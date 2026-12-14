@@ -499,6 +499,9 @@ struct Shared {
     mid_run_stamps: Mutex<HashMap<String, Vec<cortexkit_role_llm_runner::rich_ui::RichUiStamp>>>,
     attachment_models: Mutex<HashMap<String, bool>>,
     session_roots: Mutex<HashMap<String, PathBuf>>,
+    /// The absolute deadline from each session's last successful retention clock move.
+    #[cfg(feature = "test-clock")]
+    retention_clock_deadlines: Mutex<HashMap<String, Instant>>,
     session_bindings: Mutex<HashMap<String, broca_protocol::BindIdentity>>,
     /// Each session's scripted model.
     scripts: Mutex<HashMap<String, Script>>,
@@ -5215,8 +5218,19 @@ impl LlmRunnerSubject for BrocaSubject {
         handle: &Live,
         session: &str,
     ) -> Result<bool, HarnessError> {
-        retention_clock::deletion_finished(&handle.state_root, &self.bind_identity(session))
-            .map_err(|error| HarnessError::new(format!("checking deletion of {session}: {error}")))
+        let deadline = self
+            .shared
+            .retention_clock_deadlines
+            .lock()
+            .unwrap()
+            .get(session)
+            .copied();
+        let key = self.bind_identity(session);
+        retention_clock::inspect_deletion(deadline, cfg!(windows), || {
+            retention_clock::deletion_finished(&handle.state_root, &key)
+        })
+        .await
+        .map_err(|error| HarnessError::new(format!("checking deletion of {session}: {error}")))
     }
     fn retention_probe_params(
         &self,

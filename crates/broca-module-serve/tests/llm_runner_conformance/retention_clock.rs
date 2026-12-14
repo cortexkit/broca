@@ -2,9 +2,11 @@
 //! gone from the session store.
 
 use super::*;
+use std::io;
 
 /// How long a clock move waits for the retention pass to delete a session that came due.
 const DELETION_WAIT: Duration = Duration::from_secs(60);
+const DELETION_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 fn wall_ms() -> u64 {
     std::time::SystemTime::now()
@@ -142,6 +144,13 @@ impl BrocaSubject {
                         HarnessError::new(format!("checking deletion of {session}: {error}"))
                     })?)
             {
+                if retained {
+                    self.shared
+                        .retention_clock_deadlines
+                        .lock()
+                        .unwrap()
+                        .insert(session.to_owned(), deadline);
+                }
                 return Ok(());
             }
             if Instant::now() >= deadline {
@@ -152,7 +161,7 @@ impl BrocaSubject {
                 }
                 return Err(HarnessError::new(message));
             }
-            sleep(Duration::from_millis(25)).await;
+            sleep(DELETION_POLL_INTERVAL).await;
         }
     }
 }
@@ -392,18 +401,118 @@ fn deletion_poll_refuses_a_session_in_two_classes() {
     broca_test_support::remove_rig_dir(root);
 }
 
+#[tokio::test(start_paused = true)]
+async fn deletion_inspection_retries_windows_access_denied_until_absent() {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let mut probes = [Err(io::Error::from_raw_os_error(5)), Ok(true)].into_iter();
+    assert!(
+        inspect_deletion(Some(deadline), true, || probes.next().unwrap())
+            .await
+            .unwrap()
+    );
+    assert!(probes.next().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn deletion_inspection_does_not_retry_other_errors() {
+    for (windows, error) in [
+        (false, io::Error::from_raw_os_error(5)),
+        (true, io::Error::from(io::ErrorKind::PermissionDenied)),
+        (true, io::Error::from_raw_os_error(32)),
+        (true, io::Error::from_raw_os_error(303)),
+    ] {
+        let expected = (error.kind(), error.raw_os_error());
+        let mut error = Some(error);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let actual = inspect_deletion(Some(deadline), windows, || {
+            Err(error.take().expect("a terminal error must not be retried"))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!((actual.kind(), actual.raw_os_error()), expected);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn deletion_inspection_stops_at_the_clock_deadline() {
+    let deadline = Instant::now() + Duration::from_millis(40);
+    let mut probes = 0;
+    let error = inspect_deletion(Some(deadline), true, || {
+        assert!(Instant::now() < deadline);
+        probes += 1;
+        Err(io::Error::from_raw_os_error(5))
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(error.raw_os_error(), Some(5));
+    assert_eq!(probes, 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn deletion_inspection_without_time_left_is_one_shot() {
+    for deadline in [None, Some(Instant::now())] {
+        let mut error = Some(io::Error::from_raw_os_error(5));
+        let actual = inspect_deletion(deadline, true, || {
+            Err(error.take().expect("no retry budget remains"))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(actual.raw_os_error(), Some(5));
+    }
+}
+
+pub(super) async fn inspect_deletion(
+    deadline: Option<Instant>,
+    windows: bool,
+    mut probe: impl FnMut() -> io::Result<bool>,
+) -> io::Result<bool> {
+    loop {
+        let mut last_probe_error = None;
+        let finished = classify_deletion_probe(probe(), windows, false, &mut last_probe_error)?;
+        let Some(error) = last_probe_error else {
+            return Ok(finished);
+        };
+        let now = Instant::now();
+        let Some(deadline) = deadline.filter(|deadline| now < *deadline) else {
+            return Err(error);
+        };
+        tokio::time::sleep_until((now + DELETION_POLL_INTERVAL).min(deadline)).await;
+        if Instant::now() >= deadline {
+            return Err(error);
+        }
+    }
+}
+
 fn poll_deletion(
     state: &Path,
     key: &broca_protocol::BindIdentity,
-    last_probe_error: &mut Option<std::io::Error>,
-) -> std::io::Result<bool> {
+    last_probe_error: &mut Option<io::Error>,
+) -> io::Result<bool> {
+    classify_deletion_probe(
+        deletion_finished(state, key),
+        cfg!(windows),
+        true,
+        last_probe_error,
+    )
+}
+
+fn classify_deletion_probe(
+    result: io::Result<bool>,
+    windows: bool,
+    during_clock_advance: bool,
+    last_probe_error: &mut Option<io::Error>,
+) -> io::Result<bool> {
+    const ACCESS_DENIED: i32 = 5;
+    const DELETE_PENDING: i32 = 303;
     *last_probe_error = None;
-    match deletion_finished(state, key) {
-        #[cfg(windows)]
-        Err(error) if matches!(error.raw_os_error(), Some(5 | 303)) => {
-            // Windows can refuse a head lookup while its address directory is pending
-            // deletion. Neither ERROR_ACCESS_DENIED nor ERROR_DELETE_PENDING proves the
-            // head is gone. Keep polling and report the error if it persists to the deadline.
+    match result {
+        Err(error)
+            if windows
+                && (error.raw_os_error() == Some(ACCESS_DENIED)
+                    || (during_clock_advance && error.raw_os_error() == Some(DELETE_PENDING))) =>
+        {
+            // Windows can refuse a head lookup while the session's directory is pending
+            // deletion. That refusal does not prove that the head is gone.
             *last_probe_error = Some(error);
             Ok(false)
         }
