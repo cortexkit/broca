@@ -67,10 +67,19 @@ fn fork_chosen(
 }
 
 fn fork_job(root: &std::path::Path, url: &str) -> ForkCallJob {
+    fork_job_with_render(root, url, |_| {})
+}
+
+fn fork_job_with_render(
+    root: &std::path::Path,
+    url: &str,
+    configure: impl FnOnce(&mut broca_provider::wire::FrozenRenderConfig),
+) -> ForkCallJob {
     let req = drift_request(root);
     let mut config = plain_run_config();
     let mut frozen = broca_provider::families::anthropic_frozen_config("claude-test");
     frozen.base_url = Some(url.into());
+    configure(&mut frozen);
     config.model = broca_protocol::ModelHandle::new("anthropic", "claude-test");
     config.renderer_version = frozen.renderer_version;
     config.frozen_render_config = serde_json::to_value(&frozen).unwrap();
@@ -293,6 +302,106 @@ fork_mismatch_test!(
     Some("fast"),
     "service_tier"
 );
+
+#[tokio::test]
+async fn fork_refuses_a_step_down_from_the_heads_frozen_fast_tier() {
+    let router = fork_routing(fork_chosen(
+        "head-account",
+        "apikey:anthropic",
+        Some("standard"),
+    ));
+    let (root, _vault, executor, server) = fork_fixture("tier-step-down", router.clone()).await;
+    // A send at fast records its speed in the provider render config, not the legacy tier field.
+    let job = fork_job_with_render(&root, &server.url, |frozen| {
+        frozen.speed = Some("fast".into());
+    });
+    assert_eq!(job.base.config.service_tier, None);
+
+    let outcome = executor.fork_call(job).await;
+    let asked_tier = router.requests.lock().unwrap()[0]["params"]
+        .get("service_tier")
+        .cloned();
+    let wire_speeds: Vec<_> = server
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|request| {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            body["speed"].clone()
+        })
+        .collect();
+    assert_eq!(
+        outcome,
+        ForkCallOutcome::Refused(ForkCallRefusal::AccountHeld {
+            routing_code: None,
+            mismatch: Some("service_tier".into()),
+        }),
+        "fork admission asked for {asked_tier:?}; model speeds sent: {wire_speeds:?}"
+    );
+    assert_eq!(asked_tier, Some(serde_json::json!("fast")));
+    assert!(wire_speeds.is_empty(), "the refusal must not call the model");
+    assert_fork_release(&router, 1);
+}
+
+#[tokio::test]
+async fn fork_sends_at_the_heads_frozen_fast_tier_when_routing_matches() {
+    let router = fork_routing(fork_chosen(
+        "head-account",
+        "apikey:anthropic",
+        Some("fast"),
+    ));
+    let (root, _vault, executor, server) = fork_fixture("tier-fast", router.clone()).await;
+    let job = fork_job_with_render(&root, &server.url, |frozen| {
+        frozen.speed = Some("fast".into());
+    });
+
+    assert!(matches!(
+        executor.fork_call(job).await,
+        ForkCallOutcome::Answered { .. }
+    ));
+    assert_eq!(
+        router.requests.lock().unwrap()[0]["params"]["service_tier"],
+        "fast"
+    );
+    assert_fork_release(&router, 1);
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+    assert_eq!(body["speed"], "fast");
+}
+
+#[tokio::test]
+async fn fork_on_a_standard_head_omits_service_tier() {
+    let router = fork_routing(fork_chosen(
+        "head-account",
+        "apikey:anthropic",
+        Some("standard"),
+    ));
+    let (root, _vault, executor, server) = fork_fixture("tier-standard", router.clone()).await;
+
+    assert!(matches!(
+        executor.fork_call(fork_job(&root, &server.url)).await,
+        ForkCallOutcome::Answered { .. }
+    ));
+    assert!(router.requests.lock().unwrap()[0]["params"]
+        .get("service_tier")
+        .is_none());
+    assert_fork_release(&router, 1);
+    let requests = server.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+    assert!(body.get("speed").is_none());
+}
+
+#[test]
+fn fork_keeps_a_legacy_service_tier_spelling() {
+    let mut config = plain_run_config();
+    config.service_tier = Some(broca_protocol::request::ServiceTier::Priority);
+    config.frozen_render_config = serde_json::json!({"speed":"fast"});
+
+    assert_eq!(fork_service_tier(&config), Some("priority"));
+}
 
 fn assert_fork_release(router: &ForkRouting, admissions: usize) {
     let requests = router.requests.lock().unwrap();

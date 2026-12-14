@@ -53,12 +53,7 @@ impl LiveLoopExecutor {
                     } else if credential_id != selection.credential_id {
                         Some("credential")
                     } else if service_tier_chosen.as_deref().unwrap_or("standard")
-                        != job
-                            .base
-                            .config
-                            .service_tier
-                            .map(|tier| tier.as_str())
-                            .unwrap_or("standard")
+                        != fork_service_tier(&job.base.config).unwrap_or("standard")
                     {
                         Some("service_tier")
                     } else {
@@ -253,6 +248,15 @@ fn fork_is_routed(config: &broca_records::record::RunConfig) -> bool {
         .is_some_and(|decision| decision.path == broca_records::record::ACCOUNT_DECISION_ROUTED)
 }
 
+fn fork_service_tier(config: &broca_records::record::RunConfig) -> Option<&'static str> {
+    // Older runs recorded flex, default or priority directly; preserve their routing spelling.
+    // Otherwise read the tier from the frozen provider request. Standard needs no tier member.
+    config.service_tier.map(|tier| tier.as_str()).or_else(|| {
+        let tier = broca_protocol::frozen_service_tier(&config.frozen_render_config);
+        (tier != "standard").then_some(tier)
+    })
+}
+
 /// The fork's `route.account_for` admission. With `fork_of` (the router declares
 /// `account_fork_of`) and the head's admission id recorded, it names that admission instead of
 /// an account, so routing gives the fork the head's exact account and never another; the
@@ -275,7 +279,7 @@ fn fork_account_params(
     let mut params = account_for_params(&AccountForRequest {
         account_route: config.account_route.as_ref(),
         decision_id: None,
-        service_tier: config.service_tier.map(|tier| tier.as_str()),
+        service_tier: fork_service_tier(config),
         pool: None,
         credential_id: None,
         provider: &config.model.provider_module_id,
