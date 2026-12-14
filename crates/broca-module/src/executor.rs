@@ -210,6 +210,9 @@ pub trait RunExecutor: Send + Sync + 'static {
     /// Discard idle and borrowed connections after the module's shutdown grace period.
     fn retire_all_transports(&self) {}
 
+    /// Best-effort transport diagnostics after the store's runs have stopped.
+    async fn save_cache_evidence(&self, _deadline: tokio::time::Instant) {}
+
     /// Quote the next cache-refresh request and one uncached request from the in-memory model
     /// catalog, current at decision time. The frozen provider/model selects the rate row;
     /// the frozen account method selects subscription or metered pricing. Missing rates refuse

@@ -305,6 +305,7 @@ pub trait LineageOpener: Send + Sync {
     fn retire_session_transport(&self, _session: &LineageKey) {}
     fn retire_idle_session_transport(&self, _session: &LineageKey) {}
     fn retire_all_transports(&self) {}
+    async fn save_cache_evidence(&self, _deadline: tokio::time::Instant) {}
 
     async fn media_profile(
         &self,
@@ -2760,6 +2761,17 @@ impl LineageRegistry {
         self.inner.accepting_drain.cancel();
     }
 
+    /// The caller has stopped dispatch and observed all runs at a step boundary.
+    pub async fn save_cache_evidence(&self, deadline: tokio::time::Instant) {
+        let deadline =
+            deadline.min(tokio::time::Instant::now() + std::time::Duration::from_secs(1));
+        if deadline > tokio::time::Instant::now() {
+            let _ =
+                tokio::time::timeout_at(deadline, self.inner.opener.save_cache_evidence(deadline))
+                    .await;
+        }
+    }
+
     /// Stop admission and queued dispatch, asking active runs to stop at their next step boundary.
     /// This does not seal actors or start a deadline: the daemon's drain window belongs to
     /// in-flight work. Its channel-0 GOODBYE (or connection loss) starts the final seal budget.
@@ -2853,6 +2865,7 @@ impl LineageRegistry {
         loop {
             let counts = self.slot_counts();
             if counts.open + counts.opening + counts.closing == 0 {
+                self.save_cache_evidence(deadline).await;
                 return self.record_shutdown_report(
                     &stopping_generations,
                     first_failure,
@@ -3676,6 +3689,8 @@ mod tests {
         retired: Mutex<Vec<LineageKey>>,
         shutdowns: AtomicUsize,
         route_deletions: AtomicUsize,
+        cache_saves: AtomicUsize,
+        stall_cache_save: bool,
     }
 
     #[async_trait]
@@ -3704,6 +3719,13 @@ mod tests {
 
         fn retire_all_transports(&self) {
             self.shutdowns.fetch_add(1, Ordering::SeqCst);
+        }
+
+        async fn save_cache_evidence(&self, _: tokio::time::Instant) {
+            self.cache_saves.fetch_add(1, Ordering::SeqCst);
+            if self.stall_cache_save {
+                std::future::pending::<()>().await;
+            }
         }
 
         async fn open(
@@ -3747,6 +3769,26 @@ mod tests {
                 .await
         );
         assert_eq!(opener.shutdowns.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_cache_save_cannot_spend_the_rest_of_the_shutdown_budget() {
+        use std::time::Duration;
+        let opener = Arc::new(TransportOpener {
+            stall_cache_save: true,
+            ..Default::default()
+        });
+        let registry = LineageRegistry::new(opener.clone());
+        let began = tokio::time::Instant::now();
+        let stopped = tokio::time::timeout(
+            Duration::from_secs(2),
+            registry.stop_and_seal_with_budget(Duration::ZERO, Duration::from_secs(20)),
+        )
+        .await
+        .expect("a stalled diagnostics save cannot delay shutdown");
+        assert!(stopped);
+        assert_eq!(opener.cache_saves.load(Ordering::SeqCst), 1);
+        assert_eq!(began.elapsed(), Duration::from_secs(1));
     }
 
     /// An opener whose actors accept nothing: these tests only watch who opened them.

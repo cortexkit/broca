@@ -559,6 +559,7 @@ impl<B: SessionBackend> Session<B> {
         let mut conversation = at_cut;
         let mut window =
             OpenLogIndex::from_checkpoint(self.window.newest_activity_ms, self.encoder.next_seq());
+        window.last_cut = self.window.last_cut;
         let mut open_ids = OpenIds::new(idindex::hash_key(&self.key));
         for batch in batches {
             let kept: Vec<(u64, Record)> = records[batch.clone()]

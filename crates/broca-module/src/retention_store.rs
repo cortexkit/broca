@@ -505,6 +505,7 @@ impl RetentionService {
         )
         .map_err(|error| error.to_string())?;
         if backend.finish_deletion(addr).map_err(described)? {
+            broca_provider::transport::cache_evidence_files::remove(runtime.state_root(), &addr.0);
             tracing::info!(target: "retention", session = %addr.0,
                 "finished a deletion a crash had cut short");
         }
@@ -1100,6 +1101,7 @@ impl RetentionService {
         if let Some(evict) = self.evict.get() {
             evict(key, deleted_at_ms);
         }
+        broca_provider::transport::cache_evidence_files::remove(state_root, &addr.0);
         crate::diagnostics::retention_deleted(key);
         Ok(())
     }

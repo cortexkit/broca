@@ -18,19 +18,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         mailbox: Option<&mut Commands>,
         phases: &mut PreviewPhases,
     ) {
-        match request {
-            Request::CachePredecessor { reply } => {
-                let _ = reply.send(self.cache_predecessor().await);
-                return;
-            }
-            Request::RidingRefresh { candidate, reply } => {
-                let _ = reply.send(Ok(Box::pin(
-                    self.riding_refresh(candidate, mailbox, phases),
-                )
-                .await));
-                return;
-            }
-            _ => {}
+        if let Request::RidingRefresh { candidate, reply } = request {
+            let _ = reply.send(Ok(Box::pin(
+                self.riding_refresh(candidate, mailbox, phases),
+            )
+            .await));
+            return;
         }
         // A seal's own deletions come due a grace period after it, but earlier ones may be due.
         let seals = matches!(request, Request::Seal { .. });

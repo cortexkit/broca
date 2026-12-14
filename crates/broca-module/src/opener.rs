@@ -121,6 +121,10 @@ impl<L: LeaseStore + 'static> LineageOpener for DefaultOpener<L> {
     fn retire_all_transports(&self) {
         self.executor.retire_all_transports();
     }
+
+    async fn save_cache_evidence(&self, deadline: tokio::time::Instant) {
+        self.executor.save_cache_evidence(deadline).await;
+    }
     async fn media_profile(
         &self,
         request: &broca_protocol::request::SubmissionRequest,

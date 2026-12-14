@@ -144,6 +144,7 @@ pub struct StoreActor<B: SessionBackend> {
     held_release_pending: Option<broca_core::tool_plane::SteerYield>,
     key: BindIdentity,
     session: Session<B>,
+    cache_evidence: Option<broca_core::provider::CacheEvidenceSource>,
     executor: Arc<dyn RunExecutor>,
     /// The setup parts store. The actor stores a queued send's tool list in it while the active
     /// run holds its own handle.
@@ -549,6 +550,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         Self {
             key,
             session,
+            cache_evidence: None,
             executor,
             parts: SharedParts::new(parts),
             storage: None,

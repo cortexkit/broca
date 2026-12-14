@@ -1058,6 +1058,7 @@ mod tests {
                     log: broca_session_store::codec::Id128([0; 16]),
                     written_through: 0,
                     synced_through: 0,
+                    attempt_position: Default::default(),
                 },
             );
             std::iter::from_fn(|| self.rx.try_recv().ok()).collect()

@@ -24,6 +24,10 @@ use crate::record::{ChangeKind, InputMedia, MediaObject, Record, SendMedia, Stre
 /// replaced and kept current on every append.
 #[derive(Debug, Default)]
 pub(crate) struct OpenLogIndex {
+    /// Next seq at the checkpoint, excluding older transcript records carried into this log.
+    pub tail_start: u64,
+    /// Newest cut attempt observed by this writer. Ordinary seals preserve this in memory.
+    pub last_cut: Option<(u64, crate::codec::Digest)>,
     /// The ordinal each `EntryFacts` record names, by that record's seq and, for a message whose
     /// id an earlier record announced (a step's or a batch's start), by that record's seq too,
     /// so `find_message` finds a new message's id before it's sealed.
@@ -41,6 +45,7 @@ pub(crate) struct OpenLogIndex {
 impl OpenLogIndex {
     pub fn from_checkpoint(activity_ms: Option<u64>, next_seq: u64) -> Self {
         Self {
+            tail_start: next_seq,
             newest_activity_ms: activity_ms,
             activity_from_seq: if activity_ms.is_some() { next_seq } else { 0 },
             ..Self::default()
@@ -49,6 +54,13 @@ impl OpenLogIndex {
 
     /// Takes in one record of the open log.
     pub fn note(&mut self, seq: u64, record: &Record) {
+        if seq >= self.tail_start {
+            if let Record::Attempt(attempt) = record {
+                if attempt.is_cut() {
+                    self.last_cut = Some((seq, attempt.request_body_sha256));
+                }
+            }
+        }
         if seq >= self.activity_from_seq {
             if let Record::Moved(moved) = record {
                 // The move freezes the served activity time, so times in records converted from

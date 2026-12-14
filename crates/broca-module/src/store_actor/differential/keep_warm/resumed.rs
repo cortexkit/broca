@@ -26,7 +26,6 @@ cipher_tests!(
     first_resumed_wait_warms_the_recorded_base,
     resumed_warm_waits_for_the_media_fold,
     mismatched_recorded_digest_never_warms,
-    cold_cache_predecessor_rebuilds_the_previous_run_lazily
 );
 
 mod idle;
@@ -43,54 +42,6 @@ struct Warming {
     /// When set, each warm signals the first notification as it starts, then waits for the
     /// second before it sends.
     gate: Option<(Arc<Notify>, Arc<Notify>)>,
-}
-
-async fn cold_cache_predecessor_rebuilds_the_previous_run_lazily(cipher: Cipher) {
-    let side = super::side(cipher).await;
-    // Run r1's two tool steps, then a run r2 that started and sent nothing yet.
-    let history = converted("cold-predecessor");
-    let expected = history.recorded_sha256.clone().unwrap();
-    let actor = reopened(&side, history, cipher, Arc::new(Warming::default())).await;
-    let (writer, mut link) = broca_session_loop::shared::ActorWriter::new(&actor.session, None);
-    let loader = writer.cache_predecessor_loader();
-    assert!(
-        futures::poll!(Box::pin(link.next())).is_pending(),
-        "installing a loader sends no read"
-    );
-    let loaded = loader.load();
-    tokio::pin!(loaded);
-    assert!(futures::poll!(&mut loaded).is_pending());
-    let broca_session_loop::shared::Request::CachePredecessor { reply } =
-        link.next().await.unwrap()
-    else {
-        panic!("the comparison asks its owner for a predecessor");
-    };
-    let _ = reply.send(actor.cache_predecessor().await);
-    let recovered = loaded.await.unwrap().unwrap();
-    assert_eq!(
-        recovered.request.run_id.0, "r1",
-        "the new run has no durable attempt yet"
-    );
-    assert_eq!(recovered.request.step_id.0, 2);
-    assert_eq!(recovered.request.request_body_sha256, expected);
-    let live = broca_provider::LiveProvider::new(
-        broca_provider::families::AnthropicMessages,
-        serde_json::from_value(recovered.request.config.frozen_render_config).unwrap(),
-        broca_provider::wire::AuthHandle::None,
-    );
-    let bytes = broca_core::provider::Provider::render_request(&live, &recovered.request.opts);
-    assert_eq!(broca_core::render::request_digest_hex(&bytes), expected);
-    assert!(recovered.locator.ends_with(&format!(
-        ":{}",
-        actor
-            .session
-            .ledger_tail_until(|r| matches!(r, Record::Attempt(_)))
-            .await
-            .unwrap()
-            .last()
-            .unwrap()
-            .0
-    )));
 }
 
 #[async_trait]

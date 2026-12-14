@@ -514,6 +514,17 @@ pub struct AppendPosition {
     pub log: Id128,
     pub written_through: u64,
     pub synced_through: u64,
+    pub attempt_position: AttemptPosition,
+}
+
+/// A read-free observation of the writer's cut. Older sealed attempts need not be present.
+#[derive(Clone, Copy, Default)]
+pub struct AttemptPosition {
+    pub tail_start: u64,
+    pub next_seq: u64,
+    pub history_version: u64,
+    pub last_cut: Option<(u64, [u8; 32])>,
+    pub synced: bool,
 }
 
 pub type PositionedAppendObserver = Box<dyn FnMut(Appended<'_>, AppendPosition) + Send + Sync>;
@@ -675,7 +686,7 @@ impl<B: SessionBackend> Session<B> {
             conversation,
             operations: Box::new(operations),
             open_ids: OpenIds::new(idindex::hash_key(key)),
-            window: OpenLogIndex::default(),
+            window: OpenLogIndex::from_checkpoint(None, next_seq),
             imported: Default::default(),
             enrollment: Default::default(),
             sealed_entries: Default::default(),
@@ -1198,6 +1209,7 @@ impl<B: SessionBackend> Session<B> {
     }
 
     fn observed(&mut self, appended: Appended<'_>) {
+        let attempt_position = self.attempt_position();
         if let Some(observer) = self.observer.as_mut() {
             observer(
                 appended,
@@ -1205,8 +1217,19 @@ impl<B: SessionBackend> Session<B> {
                     log: self.log,
                     written_through: self.encoder.offset(),
                     synced_through: self.encoder.synced_through(),
+                    attempt_position,
                 },
             );
+        }
+    }
+
+    pub fn attempt_position(&self) -> AttemptPosition {
+        AttemptPosition {
+            tail_start: self.window.tail_start,
+            next_seq: self.next_seq(),
+            history_version: self.head.history_version,
+            last_cut: self.window.last_cut.map(|(seq, digest)| (seq, digest.0)),
+            synced: !self.poisoned && self.encoder.synced_through() == self.encoder.offset(),
         }
     }
 

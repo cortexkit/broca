@@ -209,43 +209,6 @@ where
 }
 
 impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> super::StoreActor<B> {
-    /// Called before the newest attempt is appended. Locate the preceding attempt first, then
-    /// rebuild it at that cut rather than inheriting the active run's plan.
-    pub(super) async fn cache_predecessor(
-        &self,
-    ) -> Result<Option<broca_core::provider::CachePredecessor>, String> {
-        let tail = self
-            .session
-            .ledger_tail_until(broca_session_loop::writer::is_cut_attempt)
-            .await
-            .map_err(|error| format!("read the cache predecessor: {error:?}"))?;
-        let Some((seq, attempt)) = tail.iter().find_map(|(seq, record)| match record {
-            Record::Attempt(attempt) if broca_session_loop::writer::is_cut_attempt(record) => {
-                Some((*seq, attempt))
-            }
-            _ => None,
-        }) else {
-            return Ok(None);
-        };
-        let replay = recorded_request(
-            &self.session,
-            self.readers.as_ref().map(|readers| readers()),
-            &self.parts,
-            &self.key,
-            &attempt.run_id,
-            Some(attempt.step_id),
-            Through::Request,
-        )
-        .await?;
-        Ok(Some(broca_core::provider::CachePredecessor {
-            request: replay.request,
-            sent_at_ms: attempt.sent_at_ms,
-            account: attempt.served_account_ref.clone(),
-            locator: format!("{}:{seq}", self.session.session_id()),
-            view: None,
-        }))
-    }
-
     pub(super) async fn recorded_warm_request(&self) -> Result<RecordedRequest, String> {
         Box::pin(self.recorded_warm_classified())
             .await

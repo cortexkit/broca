@@ -10,6 +10,52 @@ use broca_session_store::{
 };
 
 #[tokio::test]
+async fn restart_cache_witness_does_not_read_the_log() {
+    use broca_session_store::synthetic;
+    let key = bind();
+    let triple = SessionTriple {
+        project_root: key.project_root.to_string_lossy().into_owned(),
+        harness: key.harness.clone(),
+        session: key.session.clone(),
+    };
+    let addr = SessionAddr("0123456789abcdef".into());
+    let deployment = DeploymentKey::new(1, &[7; 32]);
+    let backend: &'static MemoryBackend = Box::leak(Box::default());
+    let mut store = Session::create(backend, addr.clone(), triple.clone(), &deployment, true)
+        .await
+        .unwrap();
+    synthetic::write(&mut store, &Shape::production(12))
+        .await
+        .unwrap();
+    let last = store.attempt_position().last_cut.unwrap();
+    drop(store);
+    let store = Session::load(backend, addr, &triple, &deployment)
+        .await
+        .unwrap();
+    let reads_before = backend.log_reads();
+    let root = broca_test_support::scratch_root().join("restart-cache-witness");
+    let actor = super::super::StoreActor::new(
+        key,
+        store,
+        std::sync::Arc::new(crate::store_actor::tests::executor(Vec::new(), None)),
+        Box::new(broca_session_loop::parts::MemoryParts::default()),
+    )
+    .with_cache_evidence(&root);
+    let (writer, _link) = ActorWriter::new(&actor.session, None);
+    let source = writer
+        .with_cache_evidence(actor.cache_evidence.clone())
+        .cache_evidence_source()
+        .unwrap();
+    assert!(!source.file.exists(), "a crash left no cache file");
+    assert_eq!(source.position.lock().unwrap().last_cut, Some(last));
+    assert_eq!(
+        backend.log_reads(),
+        reads_before,
+        "the cut is supplied without a log read"
+    );
+}
+
+#[tokio::test]
 async fn a_newer_ineligible_refresh_prevents_the_earlier_refresh_from_committing() {
     let key = bind();
     let triple = SessionTriple {

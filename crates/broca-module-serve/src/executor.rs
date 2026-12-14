@@ -28,6 +28,7 @@ mod move_setup;
 mod persistent_admission;
 mod plan_selection;
 mod routed_limits;
+mod session_transport;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EpisodeAuthContext {
@@ -3753,7 +3754,7 @@ impl LiveLoopExecutor {
         seams.keep_warm = keep_warm;
         resolved
             .provider
-            .set_cache_predecessor_loader(writer.cache_predecessor_loader());
+            .set_cache_evidence_source(writer.cache_evidence_source());
         seams.account_continue = Some(&moves);
         let execution_start_seq = writer.next_seq();
         let finished = match fresh_admission {
@@ -4947,17 +4948,11 @@ impl RunExecutor for LiveLoopExecutor {
 
     async fn on_session_close(&self, session: &BindIdentity) {
         self.retire_session_transport(session);
-        // Retire this session's tool and role routes on their shared consumer connections.
-        self.plane.close_session_routes(session).await;
-        if let Some(hooks) = &self.hooks {
-            hooks.close_session_routes(session).await;
-        }
-        if let Some(plane) = &self.compaction_plane {
-            plane.close_session_routes(session).await;
-        }
+        self.close_session_routes(session).await;
     }
 
     fn on_session_deleted(&self, session: &BindIdentity) {
+        self.provider_client.forget_cache_evidence(session);
         // Route ownership is removed synchronously; wire teardown survives the sweeper.
         let close = self.plane.close_session_routes(session);
         tokio::spawn(close);
@@ -4971,6 +4966,10 @@ impl RunExecutor for LiveLoopExecutor {
 
     fn retire_all_transports(&self) {
         self.provider_client.chatgpt_connections().clear();
+    }
+
+    async fn save_cache_evidence(&self, deadline: tokio::time::Instant) {
+        self.provider_client.save_cache_evidence(deadline).await;
     }
 
     fn retire_idle_session_transport(&self, session: &BindIdentity) {

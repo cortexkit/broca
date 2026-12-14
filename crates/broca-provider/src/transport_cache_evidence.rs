@@ -1,13 +1,62 @@
-//! Runtime-only prefix hashes shared by project root, harness, and session name.
+//! Request-prefix comparisons shared by project root, harness, and session name.
 
 use super::*;
 use crate::cache_evidence::{compare_fingerprints, fingerprint, RequestFingerprint, TtlKind, View};
 use crate::wire::{CacheClass, CacheTtl};
+use broca_core::provider::CacheEvidenceSource;
 use broca_records::account_identity::same_account;
 use std::{collections::HashMap, sync::Mutex};
 
+#[path = "cache_evidence_file.rs"]
+pub mod files;
+
+impl ProviderHttpClient {
+    pub fn session_accepted_send_evidence(
+        &self,
+        session: &broca_protocol::BindIdentity,
+        account: &str,
+    ) -> broca_core::provider::AcceptedSendEvidence {
+        self.cache_sessions.evidence(session, account)
+    }
+
+    /// Seed one account before routing admission, without acquiring its WebSocket lease.
+    pub fn seed_session_accepted_send(
+        &self,
+        session: &broca_protocol::BindIdentity,
+        account: &str,
+        evidence: broca_core::provider::AcceptedSendEvidence,
+    ) {
+        self.cache_sessions
+            .bind(session)
+            .seed_accepted_send(account, evidence);
+    }
+
+    /// Read accepted-attempt evidence without loading a session or reading its log.
+    /// `None` means not loaded in this process; `Some(None)` means loaded with no accepted
+    /// send on this account. This distinction lets admission count conservative cold starts.
+    pub fn session_last_accepted_at_ms(
+        &self,
+        session: &broca_protocol::BindIdentity,
+        account: &str,
+    ) -> Option<Option<u64>> {
+        self.cache_sessions.accepted_at_ms(session, account)
+    }
+
+    /// Save restart diagnostics without holding up shutdown past its deadline.
+    pub async fn save_cache_evidence(&self, deadline: tokio::time::Instant) {
+        self.cache_sessions.save(deadline).await;
+    }
+
+    pub fn forget_cache_evidence(&self, session: &broca_protocol::BindIdentity) {
+        self.cache_sessions.forget(session);
+    }
+}
+
 #[derive(Clone, Default)]
-pub(super) struct Sessions(Arc<Mutex<HashMap<broca_protocol::BindIdentity, Arc<Session>>>>);
+pub(super) struct Sessions(
+    Arc<Mutex<HashMap<broca_protocol::BindIdentity, Arc<Session>>>>,
+    Arc<AtomicBool>,
+);
 
 impl std::fmt::Debug for Sessions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -46,6 +95,29 @@ impl Sessions {
             .entry(bind.clone())
             .or_default()
             .clone()
+    }
+
+    pub(super) async fn save(&self, deadline: tokio::time::Instant) {
+        if tokio::time::Instant::now() >= deadline || self.1.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let sessions = self.clone();
+        let work = tokio::task::spawn_blocking(move || {
+            let sessions: Vec<_> = sessions.0.lock().unwrap().values().cloned().collect();
+            for session in sessions {
+                if tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+                session.save(deadline);
+            }
+        });
+        let _ = tokio::time::timeout_at(deadline, work).await;
+    }
+
+    pub(super) fn forget(&self, bind: &broca_protocol::BindIdentity) {
+        if let Some(session) = self.0.lock().unwrap().remove(bind) {
+            session.0.lock().unwrap().source = None;
+        }
     }
 }
 
@@ -88,11 +160,12 @@ impl Gate {
 
 #[derive(Default)]
 struct State {
-    loader: Option<Arc<dyn broca_core::provider::CachePredecessorLoader>>,
-    seeded: bool,
+    source: Option<CacheEvidenceSource>,
+    cold: bool,
     locator: Option<String>,
     view: Option<u64>,
-    previous: Option<Previous>,
+    previous: Option<Arc<Previous>>,
+    digest: Option<String>,
     accepted_by_account: HashMap<String, u64>,
     accepted_evidence: HashMap<String, broca_core::provider::AcceptedSendEvidence>,
 }
@@ -124,6 +197,7 @@ impl State {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Previous {
     fingerprint: RequestFingerprint,
     family: crate::spec::WireFamilyId,
@@ -166,11 +240,65 @@ fn ttl(frozen: &FrozenRenderConfig) -> (Option<u64>, TtlKind) {
 }
 
 impl Session {
-    pub(super) fn set_loader(
-        &self,
-        loader: Option<Arc<dyn broca_core::provider::CachePredecessorLoader>>,
-    ) {
-        self.0.lock().unwrap().loader = loader;
+    pub(super) fn set_source(&self, source: CacheEvidenceSource) {
+        let mut state = self.0.lock().unwrap();
+        if state.source.as_ref().is_none_or(|prior| {
+            prior.lineage != source.lineage || prior.incarnation != source.incarnation
+        }) {
+            state.cold = true;
+            state.previous = None;
+            state.locator = None;
+        }
+        state.source = Some(source);
+    }
+
+    fn save(&self, deadline: tokio::time::Instant) {
+        let snapshot = {
+            let state = self.0.lock().unwrap();
+            let Some(source) = &state.source else { return };
+            let pos = *source.position.lock().unwrap();
+            let Some((seq, sha256)) = pos.last_cut else {
+                return;
+            };
+            let Some((locator, previous)) = state.locator.as_ref().zip(state.previous.as_ref())
+            else {
+                return;
+            };
+            if !pos.synced
+                || locator != &format!("{}:{seq}", source.lineage)
+                || state.digest.as_deref() != Some(lower_hex(&sha256).as_str())
+            {
+                return;
+            }
+            (
+                source.clone(),
+                files::Header {
+                    lineage: source.lineage.clone(),
+                    incarnation: source.incarnation.clone(),
+                    history_version: pos.history_version,
+                    stop_next_seq: pos.next_seq,
+                    seq,
+                    locator: locator.clone(),
+                    request_body_sha256: sha256,
+                },
+                Arc::clone(previous),
+            )
+        };
+        let (source, header, previous) = snapshot;
+        if let Err(error) = files::save(&source.file, &header, &previous, deadline, |temporary| {
+            // Retention and moves can disown a session while the blocking write is in flight.
+            let state = self.0.lock().unwrap();
+            if state
+                .source
+                .as_ref()
+                .is_some_and(|active| Arc::ptr_eq(&active.position, &source.position))
+            {
+                std::fs::rename(temporary, &source.file)?;
+            }
+            Ok(())
+        }) {
+            tracing::debug!(target: "provider", %error, "could not save cache evidence");
+        }
     }
     pub(super) fn accepted_send_evidence(
         &self,
@@ -224,22 +352,24 @@ impl Session {
 
     fn finish(
         &self,
-        previous: Option<Previous>,
-        fingerprint: Result<RequestFingerprint, String>,
+        previous: Option<Arc<Previous>>,
+        (fingerprint, digest): (Result<RequestFingerprint, String>, Option<String>),
         frozen: &FrozenRenderConfig,
         model: &str,
         sent: Option<u64>,
         account: Option<String>,
     ) -> Option<Box<Value>> {
         let mut state = self.0.lock().unwrap();
-        let current = fingerprint.ok().map(|fingerprint| Previous {
-            fingerprint,
-            family: frozen.family_id,
-            sent,
-            model: model.to_owned(),
-            account,
-            ttl: ttl(frozen),
-            view: state.view,
+        let current = fingerprint.ok().map(|fingerprint| {
+            Arc::new(Previous {
+                fingerprint,
+                family: frozen.family_id,
+                sent,
+                model: model.to_owned(),
+                account,
+                ttl: ttl(frozen),
+                view: state.view,
+            })
         });
         let evidence = previous
             .as_ref()
@@ -271,7 +401,7 @@ impl Session {
         // source model after a fallback refresh provider caches, but record no evidence
         // and never replace this predecessor.
         state.previous = current;
-        state.seeded = state.previous.is_some();
+        state.digest = digest;
         evidence
     }
 }
@@ -364,8 +494,8 @@ impl StepFingerprint {
 
 #[derive(Default)]
 struct InFlight {
-    loader: Option<Arc<dyn broca_core::provider::CachePredecessorLoader>>,
-    previous: Option<Previous>,
+    cold: Option<CacheEvidenceSource>,
+    previous: Option<Arc<Previous>>,
     prepared: bool,
 }
 #[derive(Clone, Default)]
@@ -378,8 +508,9 @@ struct Finishing {
     frozen: Arc<FrozenRenderConfig>,
     model: String,
     fingerprint: StepFingerprint,
-    previous: Option<Previous>,
-    loader: Option<Arc<dyn broca_core::provider::CachePredecessorLoader>>,
+    previous: Option<Arc<Previous>>,
+    cold: Option<CacheEvidenceSource>,
+    digest: Option<String>,
     sent: Option<u64>,
     account: Option<String>,
 }
@@ -392,30 +523,21 @@ impl Finishing {
             model,
             fingerprint,
             mut previous,
-            loader,
+            cold,
+            digest,
             sent,
             account,
         } = self;
-        if let Some(loader) = loader {
-            match loader.load().await {
-                Ok(Some(recorded)) => {
-                    let locator = recorded.locator.clone();
-                    previous = tokio::task::spawn_blocking(move || rebuild_predecessor(recorded))
-                        .await
-                        .ok()
-                        .flatten();
-                    if previous.is_some() {
-                        session.recorded(Some(locator));
-                    }
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    tracing::debug!(target: "provider", error, "cold cache predecessor is unknown")
-                }
+        if let Some(source) = cold {
+            if let Ok(Some((locator, loaded))) =
+                tokio::task::spawn_blocking(move || files::take(&source)).await
+            {
+                session.recorded(Some(locator));
+                previous = Some(Arc::new(loaded));
             }
         }
         let result = fingerprint.result().await;
-        session.finish(previous, result, &frozen, &model, sent, account)
+        session.finish(previous, (result, digest), &frozen, &model, sent, account)
     }
 }
 
@@ -432,13 +554,13 @@ impl Pending {
         let mut pending = self.0.lock().unwrap();
         if !pending.prepared {
             // Remove the predecessor while a request is in flight. An aborted task must not
-            // let a later run silently skip over it; that run reconstructs the log instead.
+            // let a later run silently skip over it by comparing with an older attempt.
             let mut state = session.0.lock().unwrap();
-            if !state.seeded && state.previous.is_none() {
-                pending.loader = state.loader.take();
+            if std::mem::take(&mut state.cold) && state.previous.is_none() {
+                pending.cold = state.source.clone();
             }
             pending.previous = state.previous.take();
-            state.seeded = false;
+            state.digest = None;
             pending.prepared = true;
         }
     }
@@ -454,6 +576,7 @@ impl Pending {
     fn finishing(
         &self,
         request: &PreparedHttpRequest,
+        digest: Option<String>,
         sent: Option<u64>,
         account: Option<String>,
     ) -> Option<Finishing> {
@@ -470,7 +593,8 @@ impl Pending {
                 .unwrap_or_else(|| frozen.wire_model_id.clone()),
             fingerprint: self.1.clone(),
             previous: pending.previous.take(),
-            loader: pending.loader.take(),
+            cold: pending.cold.take(),
+            digest,
             sent,
             account,
         })
@@ -479,10 +603,13 @@ impl Pending {
     pub(super) async fn finish(
         &self,
         request: &PreparedHttpRequest,
+        digest: &str,
         sent: Option<u64>,
         account: Option<String>,
     ) -> Option<Box<Value>> {
-        self.finishing(request, sent, account)?.complete().await
+        self.finishing(request, Some(digest.to_owned()), sent, account)?
+            .complete()
+            .await
     }
 
     /// [`Self::finish`] for an attempt the caller cancelled, which must not wait for hashing or
@@ -495,11 +622,13 @@ impl Pending {
         sent: Option<u64>,
         account: Option<String>,
     ) -> Option<Box<Value>> {
-        let finishing = self.finishing(request, sent, account)?;
+        // A cancelled or sealed attempt can finish hashing after the run has stopped. Without
+        // the digest bound to the finish, its fingerprint is not eligible for a restart file.
+        let finishing = self.finishing(request, None, sent, account)?;
         match finishing.fingerprint.ready() {
-            Some(result) if finishing.loader.is_none() => finishing.session.finish(
+            Some(result) if finishing.cold.is_none() => finishing.session.finish(
                 finishing.previous,
-                result,
+                (result, None),
                 &finishing.frozen,
                 &finishing.model,
                 finishing.sent,
@@ -513,184 +642,14 @@ impl Pending {
     }
 }
 
-fn rebuild_predecessor(recorded: broca_core::provider::CachePredecessor) -> Option<Previous> {
-    let request = recorded.request;
-    let provider = request
-        .route
-        .as_ref()
-        .map_or(&request.config.model, |route| &route.model)
-        .provider_module_id
-        .clone();
-    let frozen: FrozenRenderConfig =
-        serde_json::from_value(request.config.frozen_render_config).ok()?;
-    let frozen = match &request.route {
-        Some(route) => frozen.routed(&route.model)?.clone(),
-        None => frozen,
-    };
-    let mut provenance = broca_protocol::render_provenance::RenderProvenance::default();
-    let body = crate::registry::wire_family(frozen.family_id)?.render_with_provenance(
-        &frozen,
-        &request.opts,
-        Some(&mut provenance),
-    );
-    if RequestDigest::of(&body).sha256 != request.request_body_sha256 {
-        tracing::debug!(target: "provider", "cold cache predecessor digest mismatch; comparison is unknown");
-        return None;
-    }
-    Some(Previous {
-        fingerprint: fingerprint(frozen.family_id, &body)
-            .ok()?
-            .with_provenance(&provenance),
-        family: frozen.family_id,
-        sent: recorded.sent_at_ms,
-        model: format!("{provider}/{}", frozen.wire_model_id),
-        account: recorded.account,
-        ttl: ttl(&frozen),
-        view: recorded.view,
-    })
-}
+#[cfg(test)]
+#[path = "cache_evidence_restart_tests.rs"]
+mod restart_tests;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
-
-    struct ColdLoader {
-        calls: std::sync::atomic::AtomicUsize,
-        request: Mutex<Option<broca_core::provider::CachePredecessor>>,
-    }
-
-    #[async_trait::async_trait]
-    impl broca_core::provider::CachePredecessorLoader for ColdLoader {
-        async fn load(&self) -> Result<Option<broca_core::provider::CachePredecessor>, String> {
-            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(self.request.lock().unwrap().take())
-        }
-    }
-
-    async fn cold_comparison(valid_digest: bool) -> Option<Box<Value>> {
-        let frozen = Arc::new(crate::families::openai_responses_frozen_config(
-            "cold-model",
-        ));
-        let opts = serde_json::from_value(
-            json!({"prompt":[{"role":"user", "content":[{"type":"text","text":"stable prefix"}]}]}),
-        )
-        .unwrap();
-        let body = crate::registry::wire_family(frozen.family_id)
-            .unwrap()
-            .render(&frozen, &opts);
-        let config = broca_records::record::RunConfig {
-            account_route: None,
-            global_system: None,
-            route_decision_id: None,
-            served_provider: None,
-            account_limit_pause: false,
-            turn_directives_v1: None,
-            render_tags: false,
-            computed_tags: None,
-            model: broca_protocol::request::ModelHandle {
-                provider_module_id: "openai".into(),
-                model_id: "cold-model".into(),
-            },
-            tools: vec![].into(),
-            tool_choice: Default::default(),
-            generation: Default::default(),
-            response_format: Default::default(),
-            provider_options: Value::Null,
-            cache_tiers: Value::Null,
-            context_epoch: 0,
-            renderer_version: 1,
-            frozen_render_config: serde_json::to_value(&*frozen).unwrap(),
-            auth_selection: None,
-            tools_were_omitted: false,
-            budget: None,
-            context_limit: None,
-            work_class: None,
-            variant: None,
-            service_tier: None,
-            stop_when: vec![],
-            context_management: None,
-        };
-        let loader = Arc::new(ColdLoader {
-            calls: Default::default(),
-            request: Mutex::new(Some(broca_core::provider::CachePredecessor {
-                request: broca_core::RecordedRequest {
-                    run_id: broca_protocol::RunId("previous".into()),
-                    step_id: broca_protocol::StepId(1),
-                    config,
-                    opts,
-                    request_body_sha256: if valid_digest {
-                        RequestDigest::of(&body).sha256
-                    } else {
-                        "0".repeat(64)
-                    },
-                    route: None,
-                },
-                sent_at_ms: Some(100),
-                account: Some("account".into()),
-                locator: "lineage:42".into(),
-                view: None,
-            })),
-        });
-        let session = Arc::new(Session::default());
-        session.seed_accepted_send(
-            "account",
-            broca_core::provider::AcceptedSendEvidence::At(100),
-        );
-        session.set_loader(Some(loader.clone()));
-        let mut request = PreparedHttpRequest::from(HttpRequest {
-            method: crate::wire::HttpMethod::Post,
-            url: "http://synthetic.invalid".into(),
-            headers: vec![],
-            body,
-        });
-        request.cache_session = Some((session.clone(), frozen));
-        let pending = Pending::default();
-        pending.prepare(&request);
-        assert_eq!(
-            loader.calls.load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "no read during preparation"
-        );
-        pending.start(&request);
-        assert_eq!(
-            loader.calls.load(std::sync::atomic::Ordering::SeqCst),
-            0,
-            "no read until the comparison"
-        );
-        let evidence = pending
-            .finish(&request, Some(200), Some("account".into()))
-            .await;
-        assert_eq!(loader.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert_eq!(
-            session.last_accepted_at_ms("account"),
-            Some(100),
-            "diagnostic recovery preserves accepted-send evidence"
-        );
-        let again = Pending::default()
-            .finish(&request, Some(300), Some("account".into()))
-            .await
-            .unwrap();
-        assert_eq!(again["extends_previous"], true);
-        assert_eq!(
-            loader.calls.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "only the cold comparison loads history"
-        );
-        evidence
-    }
-
-    #[tokio::test]
-    async fn cold_cache_predecessor_is_loaded_only_for_the_first_comparison() {
-        let evidence = cold_comparison(true).await.unwrap();
-        assert_eq!(evidence["extends_previous"], true);
-        assert_eq!(evidence["idle_gap_ms"], 100);
-    }
-
-    #[tokio::test]
-    async fn cold_cache_predecessor_digest_mismatch_is_unknown() {
-        assert!(cold_comparison(false).await.is_none());
-    }
 
     #[test]
     fn accepted_account_clock_distinguishes_unloaded_from_known_empty_without_a_read() {
@@ -739,8 +698,8 @@ mod tests {
         let body = br#"{"model":"old","input":[{"role":"user","content":"A"}]}"#;
         let evidence = session
             .finish(
-                Some(before),
-                fingerprint(frozen.family_id, body),
+                Some(Arc::new(before)),
+                (fingerprint(frozen.family_id, body), None),
                 &frozen,
                 "second/old",
                 Some(200),
@@ -753,7 +712,7 @@ mod tests {
         let stable = session
             .finish(
                 before,
-                fingerprint(frozen.family_id, body),
+                (fingerprint(frozen.family_id, body), None),
                 &frozen,
                 "second/old",
                 Some(300),
@@ -770,8 +729,7 @@ mod tests {
             "new",
         ));
         let session = Arc::new(Session::default());
-        session.0.lock().unwrap().seeded = true;
-        session.0.lock().unwrap().previous = Some(previous());
+        session.0.lock().unwrap().previous = Some(Arc::new(previous()));
         session.set_view(Some(2));
         let mut request = PreparedHttpRequest::from(HttpRequest {
             method: crate::wire::HttpMethod::Post,
@@ -786,15 +744,15 @@ mod tests {
         let pending = Pending::default();
         pending.prepare(&request);
         assert!(
-            !session.0.lock().unwrap().seeded,
+            session.0.lock().unwrap().previous.is_none(),
             "an aborted task cannot leave an older predecessor reusable"
         );
         drop(pending);
-        assert!(!session.0.lock().unwrap().seeded);
+        assert!(session.0.lock().unwrap().previous.is_none());
         let evidence = session
             .finish(
-                Some(previous()),
-                fingerprint(frozen.family_id, &request.body),
+                Some(Arc::new(previous())),
+                (fingerprint(frozen.family_id, &request.body), None),
                 &frozen,
                 "new",
                 Some(350),
@@ -811,16 +769,23 @@ mod tests {
         assert_eq!(evidence["account_changed"], true);
         assert_eq!(evidence["view"], json!({"previous":1,"applied":2}));
         session.recorded(Some("lineage:42".into()));
-        assert!(session.0.lock().unwrap().seeded);
+        assert!(session.0.lock().unwrap().previous.is_some());
         let old = session.0.lock().unwrap().previous.take();
         assert!(session
-            .finish(old, Err("unavailable".into()), &frozen, "new", None, None)
+            .finish(
+                old,
+                (Err("unavailable".into()), None),
+                &frozen,
+                "new",
+                None,
+                None
+            )
             .is_none());
         assert!(
             session
                 .finish(
                     None,
-                    fingerprint(frozen.family_id, &request.body),
+                    (fingerprint(frozen.family_id, &request.body), None),
                     &frozen,
                     "new",
                     Some(500),

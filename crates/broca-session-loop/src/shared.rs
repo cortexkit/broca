@@ -121,11 +121,6 @@ pub enum Request {
         since_ms: u64,
         reply: Reply<broca_core::provider::AcceptedSendEvidence>,
     },
-    CachePredecessor {
-        reply: tokio::sync::oneshot::Sender<
-            Result<Option<broca_core::provider::CachePredecessor>, String>,
-        >,
-    },
     RidingRefresh {
         candidate: crate::writer::RidingCandidate,
         reply: Reply<Option<crate::writer::RidingRefresh>>,
@@ -196,6 +191,7 @@ pub enum Request {
 
 /// The run's writer: a client of the actor that owns the session.
 pub struct ActorWriter {
+    cache_evidence: Option<broca_core::provider::CacheEvidenceSource>,
     attempt_evidence: Option<Arc<std::sync::atomic::AtomicBool>>,
     message_ids: Option<crate::entries::MessageIds>,
     attempt_requests: Option<AttemptRequests>,
@@ -232,24 +228,6 @@ pub struct RunLink {
     display: Option<mpsc::Sender<broca_core::output_events::OutputEvent>>,
 }
 
-struct PredecessorLoader(mpsc::Sender<Request>);
-
-#[async_trait::async_trait]
-impl broca_core::provider::CachePredecessorLoader for PredecessorLoader {
-    async fn load(&self) -> Result<Option<broca_core::provider::CachePredecessor>, String> {
-        let (reply, receive) = tokio::sync::oneshot::channel();
-        self.0
-            .send(Request::CachePredecessor { reply })
-            .await
-            .map_err(|_| {
-                "the session owner closed before reading the cache predecessor".to_owned()
-            })?;
-        receive
-            .await
-            .map_err(|_| "the session owner dropped the cache predecessor read".to_owned())?
-    }
-}
-
 impl ActorWriter {
     pub fn with_attempt_evidence(
         mut self,
@@ -259,12 +237,16 @@ impl ActorWriter {
         self
     }
 
-    /// A deferred read through the owning actor. The provider consumes it before recording
-    /// its first attempt, so the newest durable attempt is still its predecessor.
-    pub fn cache_predecessor_loader(
-        &self,
-    ) -> Arc<dyn broca_core::provider::CachePredecessorLoader> {
-        Arc::new(PredecessorLoader(self.requests.clone()))
+    pub fn with_cache_evidence(
+        mut self,
+        source: Option<broca_core::provider::CacheEvidenceSource>,
+    ) -> Self {
+        self.cache_evidence = source;
+        self
+    }
+
+    pub fn cache_evidence_source(&self) -> Option<broca_core::provider::CacheEvidenceSource> {
+        self.cache_evidence.clone()
     }
     /// Shares final entry ids with the actor's live-event observer, without writing records.
     pub fn with_message_ids(mut self, ids: Option<crate::entries::MessageIds>) -> Self {
@@ -295,6 +277,7 @@ impl ActorWriter {
         let (sender, receiver) = mpsc::channel(1);
         (
             Self {
+                cache_evidence: None,
                 attempt_evidence: None,
                 message_ids: None,
                 attempt_requests: None,
@@ -919,11 +902,6 @@ impl RunLink {
             } => {
                 let _ = reply.send(session.accepted_send(&account, since_ms).await);
             }
-            Request::CachePredecessor { reply } => {
-                let _ = reply.send(Err(
-                    "the session owner does not rebuild recorded requests".into()
-                ));
-            }
             Request::RidingRefresh { reply, .. } => {
                 let _ = reply.send(Ok(None));
             }
@@ -1202,45 +1180,6 @@ mod tests {
             writer.conversation().encode(),
             session.conversation().encode()
         );
-    }
-
-    #[tokio::test]
-    async fn a_cache_read_queued_during_a_hold_does_not_interrupt_the_batch() {
-        let backend = MemoryBackend::default();
-        let mut session = session(&backend).await;
-        let (mut writer, mut link) = ActorWriter::new(&session, None);
-        let loader = writer.cache_predecessor_loader();
-        let mut load = pin!(loader.load());
-        {
-            let mut build = |_: &Conversation, _: &Operations, _| vec![input("built")];
-            let mut append = pin!(writer.append_with(&mut build, true));
-            assert!(poll_once(append.as_mut()).await.is_pending());
-            let hold = link.next().await.unwrap();
-            assert!(matches!(hold, Request::Hold { .. }));
-            {
-                let mut serve = pin!(link.serve(&mut session, hold));
-                assert!(poll_once(serve.as_mut()).await.is_pending());
-                assert!(poll_once(load.as_mut()).await.is_pending());
-                assert!(
-                    poll_once(serve.as_mut()).await.is_pending(),
-                    "queuing a cache read must not end the hold"
-                );
-                assert!(poll_once(append.as_mut()).await.is_pending());
-                serve.await;
-            }
-            assert_eq!(append.await.unwrap().len(), 1);
-        }
-        assert_eq!(texts(&session), ["built"]);
-        assert_eq!(texts(&writer), ["built"]);
-
-        // The owning actor answers cache reads outside RunLink::serve.
-        let mut next = pin!(link.next());
-        let Poll::Ready(Some(Request::CachePredecessor { reply })) = poll_once(next.as_mut()).await
-        else {
-            panic!("the cache read must still be queued after the hold");
-        };
-        assert!(reply.send(Ok(None)).is_ok());
-        assert!(load.await.unwrap().is_none());
     }
 
     #[tokio::test]

@@ -178,9 +178,19 @@ async fn swept_retained_reads_and_fresh_sends_match(cipher: Cipher) {
     let new = retained(cipher, Duration::from_millis(1), None).await;
     broca_test_support::pin!("alike", new.send("r1", Some(SECONDS)).await.unwrap());
     new.module.closed().await;
+    let evidence = broca_provider::transport::cache_evidence_files::path(
+        new.runtime.state_root(),
+        &broca_core::session_addr(&new.module.key),
+    );
+    std::fs::create_dir_all(evidence.parent().unwrap()).unwrap();
+    std::fs::write(&evidence, b"disposable diagnostics").unwrap();
     let deadline = NOW + SECONDS * 1000;
     new.advance(deadline);
     assert_eq!(new.module.registry.sweep_once(deadline).await.unwrap(), 1);
+    assert!(
+        !evidence.exists(),
+        "retention also removes restart diagnostics"
+    );
     new.expired_read(deadline).await;
     broca_test_support::pin!("alike", new.send("r2", Some(SECONDS)).await.unwrap());
     assert!(new.runtime.holds(&new.module.key).unwrap());

@@ -3,6 +3,41 @@
 
 use super::*;
 
+impl<B: SessionBackend> StoreActor<B> {
+    pub(crate) fn with_cache_evidence(mut self, state_root: &std::path::Path) -> Self {
+        use broca_core::provider::{CacheEvidencePosition, CacheEvidenceSource};
+        use broca_session_store::{codec::hex, session::AttemptPosition};
+
+        fn snapshot(pos: AttemptPosition) -> CacheEvidencePosition {
+            CacheEvidencePosition {
+                tail_start: pos.tail_start,
+                next_seq: pos.next_seq,
+                history_version: pos.history_version,
+                last_cut: pos.last_cut,
+                synced: pos.synced,
+            }
+        }
+
+        let position = Arc::new(std::sync::Mutex::new(snapshot(
+            self.session.attempt_position(),
+        )));
+        self.cache_evidence = Some(CacheEvidenceSource {
+            file: broca_provider::transport::cache_evidence_files::path(
+                state_root,
+                &self.session.address().0,
+            ),
+            lineage: hex(&self.session.head().session_id.0),
+            incarnation: hex(&self.session.head().incarnation.0),
+            position: Arc::clone(&position),
+        });
+        self.session
+            .add_positioned_append_observer(Box::new(move |_, at| {
+                *position.lock().unwrap() = snapshot(at.attempt_position);
+            }));
+        self
+    }
+}
+
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     #[cfg(feature = "test-clock")]
     pub(crate) fn disable_new_mid_run_declarations_for_test(&mut self) {

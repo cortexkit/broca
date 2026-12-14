@@ -320,6 +320,21 @@ impl StoreRuntime {
         let roots: [RootParts; 3] = roots
             .try_into()
             .unwrap_or_else(|_| unreachable!("one entry per class"));
+        let roots_for_cache =
+            StorageClass::ALL.map(|class| LocalBackend::new(class.store_root(state_root)));
+        if let Err(error) = broca_provider::transport::cache_evidence_files::sweep(
+            state_root,
+            std::time::SystemTime::now(),
+            |name| {
+                let addr = SessionAddr(name.to_owned());
+                // An unreadable head is not evidence that the session is gone.
+                roots_for_cache
+                    .iter()
+                    .any(|root| !matches!(root.head_stamp(&addr), Ok(None)))
+            },
+        ) {
+            tracing::debug!(target: "lifecycle", %error, "could not sweep cache evidence");
+        }
         Ok(Self {
             state_root: state_root.to_path_buf(),
             new_sessions,
@@ -1635,6 +1650,7 @@ impl StoreRuntime {
             Box::new(self.parts_for(class, cipher).clone()),
         )
         .with_recovery_index(class.store_root(&self.state_root))
+        .with_cache_evidence(&self.state_root)
         .with_deployment_storage(self.backend(class), self.deployment_shared(), cipher)
         .with_class_placement(class, registry.backup_classes())
         .with_settled(Arc::clone(&self.settled))

@@ -1008,6 +1008,16 @@ message! {
     }
 }
 
+impl Attempt {
+    /// Cache warming can write a reservation, but does not advance the model request cut.
+    pub fn is_cut(&self) -> bool {
+        !self
+            .billing
+            .as_ref()
+            .is_some_and(|billing| billing.parse()["reservation"]["warm"] == true)
+    }
+}
+
 message! {
     /// One reasoning block a request left out: the entry it belongs to, by id, and its position
     /// among that message's content blocks.

@@ -77,7 +77,7 @@ pub struct CacheEvidence {
 }
 
 /// Owned evidence contains only coordinates and hashes, never request or segment bytes.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RequestFingerprint {
     family: WireFamilyId,
     segments: Vec<(Divergence, [u8; 32])>,

@@ -148,7 +148,6 @@ fn request_kind(request: &broca_session_loop::shared::Request) -> &'static str {
         Request::LogBefore { .. } => "read log before a boundary",
         Request::AcceptedSend { .. } => "accepted send",
         Request::ResponsesReasoningRemovals { .. } => "responses reasoning removals",
-        Request::CachePredecessor { .. } => "cache predecessor",
         Request::RidingRefresh { .. } => "riding refresh",
         Request::CommitRidingRefresh { .. } => "commit riding refresh",
         Request::RunStart { .. } => "run start",

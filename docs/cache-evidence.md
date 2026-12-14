@@ -7,10 +7,12 @@ coordinates, never a verdict.
 
 The first attempt, or one without a verified predecessor, omits it. Per-session memory keeps
 only the preceding request's segment hashes and coordinates, breakpoint, send time, and
-diagnostic identity, policy and view metadata, never its body. On the first run after a
-restart, broca rebuilds the last request once from the session's records and accepts it only if
-its canonical digest matches the one recorded. An unavailable rebuild is a gap, never a
-comparison against an older attempt. Hashing runs on the blocking pool after transport handoff,
+diagnostic identity, policy and view metadata, never its body. At a planned stop, broca may
+save that fingerprint for the first attempt after restart, including for chats with historical
+media. It consumes the private local file only if the session still matches and the log position
+shows there is no newer attempt. A crash without a file, or an invalid file, leaves a gap; broca
+does not rebuild the request or compare against an older attempt. These files are not included in
+moves or backups. Hashing runs on the blocking pool after transport handoff,
 concurrently with the response, and is joined before the attempt is written. It never changes
 request bytes.
 

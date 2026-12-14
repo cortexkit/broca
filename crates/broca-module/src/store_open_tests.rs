@@ -54,6 +54,38 @@ async fn runtime(root: &Path) -> Arc<StoreRuntime> {
     )
 }
 
+#[tokio::test]
+async fn startup_sweeps_stale_and_orphaned_cache_evidence() {
+    let root = state_root("cache-evidence");
+    let fresh = key(&root, "fresh");
+    let stale = key(&root, "stale");
+    let orphan = key(&root, "orphan");
+    create_in(&root, StorageClass::Durable, &fresh).await;
+    create_in(&root, StorageClass::Ephemeral, &stale).await;
+    let plant = |bind| {
+        let path = broca_provider::transport::cache_evidence_files::path(
+            &root,
+            &broca_core::session_addr(bind),
+        );
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"disposable diagnostics").unwrap();
+        path
+    };
+    let fresh = plant(&fresh);
+    let stale = plant(&stale);
+    let orphan = plant(&orphan);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&stale)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(8 * 24 * 60 * 60))
+        .unwrap();
+    let _runtime = runtime(&root).await;
+    assert!(fresh.is_file());
+    assert!(!stale.exists());
+    assert!(!orphan.exists());
+}
+
 /// A module over `root` whose storage `runtime` creates sessions: its opener, and the registry
 /// over it.
 fn module(

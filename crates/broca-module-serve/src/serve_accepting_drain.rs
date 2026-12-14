@@ -186,7 +186,13 @@ impl Drain {
                     });
                     return;
                 }
-                let until = (now + ACK_TIMEOUT).min(deadline);
+                // Leave time to send readiness even when diagnostics use their entire budget.
+                if deadline.saturating_duration_since(now) > CHECK_INTERVAL {
+                    registry
+                        .save_cache_evidence(deadline - CHECK_INTERVAL)
+                        .await;
+                }
+                let until = (Instant::now() + ACK_TIMEOUT).min(deadline);
                 self.set_phase(Phase::AwaitingAck { until, deadline });
                 let body = serde_json::to_vec(&ModuleDrainReady::Ready {})
                     .expect("drain readiness encodes");

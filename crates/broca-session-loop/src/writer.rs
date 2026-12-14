@@ -955,7 +955,7 @@ fn step_boundary(records: &[(u64, Record)], step_seq: u64) -> Result<StepBoundar
 
 /// A recorded model attempt, excluding reservations for cache warming.
 pub fn is_cut_attempt(record: &Record) -> bool {
-    matches!(record, Record::Attempt(attempt) if !attempt.billing.as_ref().is_some_and(|billing| billing.parse()["reservation"]["warm"] == true))
+    matches!(record, Record::Attempt(attempt) if attempt.is_cut())
 }
 
 fn is_cut_record(record: &Record) -> bool {

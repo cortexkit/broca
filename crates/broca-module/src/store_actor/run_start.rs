@@ -310,6 +310,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             Some(Arc::clone(&tool_media) as Arc<dyn broca_core::tool_media::MediaCapture>),
         );
         let writer = writer
+            .with_cache_evidence(self.cache_evidence.clone())
             .sharing_window(Arc::clone(&window))
             .with_message_ids(self.step_message_ids.clone())
             .with_attempt_requests(self.step_attempt_requests.clone())

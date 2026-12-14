@@ -16,18 +16,23 @@ use tokio_util::sync::CancellationToken;
 
 pub type LiveStepProgress = Arc<Mutex<Option<broca_protocol::provider::InFlightStep>>>;
 
-/// A recorded model attempt and the request reconstructed from its durable inputs.
-pub struct CachePredecessor {
-    pub request: crate::RecordedRequest,
-    pub sent_at_ms: Option<u64>,
-    pub account: Option<String>,
-    pub locator: String,
-    pub view: Option<u64>,
+/// A session writer's current position, sampled without reading its log.
+#[derive(Clone, Copy)]
+pub struct CacheEvidencePosition {
+    pub tail_start: u64,
+    pub next_seq: u64,
+    pub history_version: u64,
+    pub last_cut: Option<(u64, [u8; 32])>,
+    pub synced: bool,
 }
 
-#[async_trait]
-pub trait CachePredecessorLoader: Send + Sync {
-    async fn load(&self) -> Result<Option<CachePredecessor>, String>;
+/// Identifies the local cache file and the authoritative writer position against which it is used.
+#[derive(Clone)]
+pub struct CacheEvidenceSource {
+    pub file: std::path::PathBuf,
+    pub lineage: String,
+    pub incarnation: String,
+    pub position: Arc<Mutex<CacheEvidencePosition>>,
 }
 
 /// What a session's history proves about accepted model sends on one account.
@@ -165,9 +170,8 @@ pub trait Provider: Send + Sync {
         None
     }
 
-    /// Install a read of the last recorded request, used only when a cache diagnostic
-    /// comparison after a restart needs its predecessor. Installing it performs no history reads.
-    fn set_cache_predecessor_loader(&self, _loader: Arc<dyn CachePredecessorLoader>) {}
+    /// Supply the private restart cache path and the session writer's current position.
+    fn set_cache_evidence_source(&self, _source: Option<CacheEvidenceSource>) {}
 
     /// The applied Magic Context compaction view version is diagnostic, not rendered input.
     fn set_cache_evidence_view(&self, _view: Option<u64>) {}
@@ -571,8 +575,8 @@ impl Provider for Box<dyn Provider> {
         (**self).draft_request_shape(opts).await
     }
 
-    fn set_cache_predecessor_loader(&self, loader: Arc<dyn CachePredecessorLoader>) {
-        (**self).set_cache_predecessor_loader(loader)
+    fn set_cache_evidence_source(&self, source: Option<CacheEvidenceSource>) {
+        (**self).set_cache_evidence_source(source)
     }
 
     fn set_cache_evidence_view(&self, view: Option<u64>) {

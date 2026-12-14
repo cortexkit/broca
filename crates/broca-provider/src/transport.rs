@@ -125,6 +125,7 @@ use account_identity::{
 
 #[path = "transport_cache_evidence.rs"]
 mod cache_runtime;
+pub use cache_runtime::files as cache_evidence_files;
 
 #[path = "transport/content_deadline.rs"]
 mod content_deadline;
@@ -250,37 +251,6 @@ fn build_http_pool(builder: reqwest::ClientBuilder, decode: bool) -> reqwest::Cl
 }
 
 impl ProviderHttpClient {
-    pub fn session_accepted_send_evidence(
-        &self,
-        session: &broca_protocol::BindIdentity,
-        account: &str,
-    ) -> broca_core::provider::AcceptedSendEvidence {
-        self.cache_sessions.evidence(session, account)
-    }
-
-    /// Seed one account before routing admission, without acquiring its WebSocket lease.
-    pub fn seed_session_accepted_send(
-        &self,
-        session: &broca_protocol::BindIdentity,
-        account: &str,
-        evidence: broca_core::provider::AcceptedSendEvidence,
-    ) {
-        self.cache_sessions
-            .bind(session)
-            .seed_accepted_send(account, evidence);
-    }
-
-    /// Read accepted-attempt evidence without loading a session or reading its log.
-    /// `None` means not loaded in this process; `Some(None)` means loaded with no accepted
-    /// send on this account. This distinction lets admission count conservative cold starts.
-    pub fn session_last_accepted_at_ms(
-        &self,
-        session: &broca_protocol::BindIdentity,
-        account: &str,
-    ) -> Option<Option<u64>> {
-        self.cache_sessions.accepted_at_ms(session, account)
-    }
-
     fn build(
         builder: impl Fn() -> reqwest::ClientBuilder + Send + Sync + 'static,
         request_gzip: request_gzip::RequestGzipPolicy,
@@ -444,8 +414,7 @@ pub struct LiveProvider<F: WireFamily + 'static> {
     cache_session: std::sync::Mutex<Option<Arc<cache_runtime::Session>>>,
     request_shapes: std::sync::Mutex<Option<broca_core::request_shape::RequestShapes>>,
     drafted: std::sync::Mutex<Option<DraftedBody>>,
-    cache_predecessor_loader:
-        std::sync::Mutex<Option<Arc<dyn broca_core::provider::CachePredecessorLoader>>>,
+    cache_evidence_source: std::sync::Mutex<Option<broca_core::provider::CacheEvidenceSource>>,
     /// The last request body of a step, kept for its credited retry (see [`credited_retry`]).
     refused_requests: credited_retry::KeptRequests,
     /// The plan target (its catalog handle and config) a fallback-routed step goes to, when the run
@@ -1041,7 +1010,7 @@ impl<F: WireFamily + 'static> LiveProvider<F> {
             cache_session: std::sync::Mutex::new(None),
             request_shapes: std::sync::Mutex::new(None),
             drafted: std::sync::Mutex::new(None),
-            cache_predecessor_loader: std::sync::Mutex::new(None),
+            cache_evidence_source: std::sync::Mutex::new(None),
             refused_requests: Default::default(),
             target: std::sync::RwLock::new(None),
             #[cfg(test)]
@@ -1310,7 +1279,9 @@ impl<F: WireFamily + 'static> Provider for LiveProvider<F> {
 
     fn bind_run_transport(&self, session: &broca_protocol::BindIdentity) {
         let cache = self.client.cache_sessions.bind(session);
-        cache.set_loader(self.cache_predecessor_loader.lock().unwrap().take());
+        if let Some(source) = self.cache_evidence_source.lock().unwrap().take() {
+            cache.set_source(source);
+        }
         *self.cache_session.lock().unwrap() = Some(cache);
         if self.frozen.family_id == crate::spec::WireFamilyId::OpenAiResponsesChatgpt
             && self.frozen.chatgpt_wire.is_some()
@@ -1325,11 +1296,8 @@ impl<F: WireFamily + 'static> Provider for LiveProvider<F> {
         }
     }
 
-    fn set_cache_predecessor_loader(
-        &self,
-        loader: Arc<dyn broca_core::provider::CachePredecessorLoader>,
-    ) {
-        *self.cache_predecessor_loader.lock().unwrap() = Some(loader);
+    fn set_cache_evidence_source(&self, source: Option<broca_core::provider::CacheEvidenceSource>) {
+        *self.cache_evidence_source.lock().unwrap() = source;
     }
 
     fn set_request_shapes(&self, shapes: Option<&broca_core::request_shape::RequestShapes>) {
@@ -1433,17 +1401,11 @@ impl<F: WireFamily + 'static> Provider for LiveProvider<F> {
         )
     }
     fn close_run_transport(&self) {
-        if let Some(session) = self.cache_session.lock().unwrap().as_ref() {
-            session.set_loader(None);
-        }
         self.websocket.close();
         self.websocket_lease.lock().unwrap().take();
     }
 
     fn complete_run_transport(&self) {
-        if let Some(session) = self.cache_session.lock().unwrap().as_ref() {
-            session.set_loader(None);
-        }
         if let Some(lease) = self.websocket_lease.lock().unwrap().take() {
             lease.complete(&self.websocket);
         }
@@ -3309,7 +3271,12 @@ where
         } else {
             trace
                 .cache_work
-                .finish(&request, trace.sent_at_ms, trace.served_account_ref.clone())
+                .finish(
+                    &request,
+                    &request_digest.sha256,
+                    trace.sent_at_ms,
+                    trace.served_account_ref.clone(),
+                )
                 .await
         };
         let result = match stop {
@@ -4083,13 +4050,19 @@ async fn drive_http_attempt(
             content_gaps::log_sse_attempt(trace, true);
             if trace.attempt_hook.is_some() {
                 trace.http_status = Some(status);
+                let digest = RequestDigest::of(&request.body);
                 trace.cache_evidence = trace
                     .cache_work
-                    .finish(request, trace.sent_at_ms, trace.served_account_ref.clone())
+                    .finish(
+                        request,
+                        &digest.sha256,
+                        trace.sent_at_ms,
+                        trace.served_account_ref.clone(),
+                    )
                     .await;
                 trace
                     .settle_send(
-                        &RequestDigest::of(&request.body),
+                        &digest,
                         AttemptOutcome::HttpError,
                         Some(BillingAttemptOutcome::CompressionRefused),
                     )

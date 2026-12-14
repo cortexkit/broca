@@ -175,7 +175,6 @@ pub(crate) fn run_request_kind(request: &broca_session_loop::shared::Request) ->
         OpenRunTail { .. } => "RunRequest::OpenRunTail",
         LogBefore { .. } => "RunRequest::LogBefore",
         AcceptedSend { .. } => "RunRequest::AcceptedSend",
-        CachePredecessor { .. } => "RunRequest::CachePredecessor",
         RidingRefresh { .. } => "RunRequest::RidingRefresh",
         CommitRidingRefresh { .. } => "RunRequest::CommitRidingRefresh",
         RunStart { .. } => "RunRequest::RunStart",
