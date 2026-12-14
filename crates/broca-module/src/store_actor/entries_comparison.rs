@@ -26,6 +26,8 @@ use crate::executor::{
 };
 use crate::registry::LineageRegistry;
 
+mod imported_replies;
+
 /// A compaction provider that is always ready and never hands over a view.
 struct ReadyProvider;
 

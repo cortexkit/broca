@@ -192,9 +192,8 @@ pub struct StorePage {
     /// ordinal: that run's id and the number before the message's first part
     /// (`EntryFacts::runner_tag_base`).
     pub numbering: BTreeMap<u64, (String, u64)>,
-    /// The zero-based ordinals of the page's assistant messages whose entry facts say their run
-    /// cleans replies (`EntryFacts::clean_reply`), which a served read shows cleaned
-    /// (`crate::store_exposure::served_message`).
+    /// The zero-based ordinals of the page's assistant messages that a served read shows cleaned
+    /// (`crate::store_exposure::clean_entry`).
     pub clean_replies: std::collections::BTreeSet<u64>,
 }
 
@@ -245,6 +244,7 @@ async fn read_page_with_facts<B: SessionBackend>(
     let mut summaries = crate::serve::RecordedSummaries::new();
     let mut stamps = BTreeMap::new();
     let mut numbering = BTreeMap::new();
+    let clean_imports = source.clean_imports();
     let mut clean_replies = std::collections::BTreeSet::new();
     for (index, entry) in entries.iter().enumerate() {
         let next = entries.get(index + 1).or(after.as_ref());
@@ -280,7 +280,9 @@ async fn read_page_with_facts<B: SessionBackend>(
             if let (Some(run), Some(base)) = (&facts.run_id, facts.runner_tag_base) {
                 numbering.insert(entry.ordinal - 1, (run.to_string(), base));
             }
-            if facts.clean_reply && entry.message.role == Role::Assistant {
+            if entry.message.role == Role::Assistant
+                && crate::store_exposure::clean_entry(facts, clean_imports)
+            {
                 clean_replies.insert(entry.ordinal - 1);
             }
             if facts.run_id.is_some() && entry.message.role == Role::Assistant {
@@ -698,7 +700,10 @@ async fn page_from<B: SessionBackend>(
         }
     };
     let refused = |error| refused(&head.triple, run_id, error, warn);
-    let served_version = crate::store_exposure::served_history_version(head.history_version);
+    let served_version = crate::store_exposure::display_history_version(
+        head.history_version,
+        source.clean_imports(),
+    );
     if request
         .history_version
         .is_some_and(|requested| requested != served_version)

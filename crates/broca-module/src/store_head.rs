@@ -412,7 +412,10 @@ pub(crate) async fn build_with_retry<B: SessionBackend>(
         }
     }
     let head = session.head();
-    reply.history_version = crate::store_exposure::served_history_version(head.history_version);
+    reply.history_version = crate::store_exposure::display_history_version(
+        head.history_version,
+        crate::store_exposure::clean_imports(&session.operations),
+    );
     reply.incarnation = broca_session_store::codec::hex(&head.incarnation.0);
     Ok(StoreHead {
         reply,

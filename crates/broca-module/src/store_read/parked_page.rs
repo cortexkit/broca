@@ -42,6 +42,7 @@ struct Entry {
 pub(crate) struct PageContext {
     lineage: SessionReadLineageState,
     start: Option<Box<RunStart>>,
+    clean_imports: bool,
     latest_finished: bool,
     has_reply_fallbacks: bool,
     prompt_len: u64,
@@ -89,6 +90,7 @@ impl ParkedPages {
         let mut facts = PageContext {
             lineage: lineage_state(session),
             start: None,
+            clean_imports: crate::store_exposure::clean_imports(&session.operations),
             latest_finished: run.is_some_and(|run| run.finished.is_some()),
             has_reply_fallbacks: session.has_reply_model_fallbacks(),
             prompt_len: transcript_len(session),
@@ -298,6 +300,13 @@ impl<'a, B: SessionBackend> PageSource<'a, B> {
                 .as_ref()
                 .map(|run| (run.run_id.as_str(), run.start.as_ref())),
             Self::Sealed { facts, .. } => self.latest().map(|(id, _)| (id, facts.start.as_deref())),
+        }
+    }
+
+    pub(super) fn clean_imports(&self) -> bool {
+        match self {
+            Self::Folded(session) => crate::store_exposure::clean_imports(&session.operations),
+            Self::Sealed { facts, .. } => facts.clean_imports,
         }
     }
 

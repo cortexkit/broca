@@ -268,6 +268,7 @@ impl SettledInner {
 struct Settled {
     facts: RunFacts,
     status_at: Option<Position>,
+    clean_imports: bool,
     bytes: usize,
 }
 
@@ -377,7 +378,7 @@ impl SettledRuns {
         at: Position,
         labels: crate::store_awaits::Labels,
     ) -> Option<Result<broca_wire::RunStatusResponse, crate::serve::ServeError>> {
-        let mut facts = self.get_for(key, Some(at))?;
+        let mut facts = self.get_for(key, Some(at), None)?;
         facts.wait.set_labels(labels);
         Some(status_response(Some(facts), &key.3, None))
     }
@@ -485,21 +486,34 @@ impl SettledRuns {
 
     #[cfg(test)]
     fn get(&self, key: &SettledKey) -> Option<RunFacts> {
-        self.get_for(key, None)
+        self.get_for(key, None, None)
     }
 
-    fn get_for(&self, key: &SettledKey, status_at: Option<Position>) -> Option<RunFacts> {
+    fn get_for(
+        &self,
+        key: &SettledKey,
+        status_at: Option<Position>,
+        clean_imports: Option<bool>,
+    ) -> Option<RunFacts> {
         let inner = self.inner.lock().ok()?;
         let entry = inner.facts.get(key)?;
-        (entry.status_at.is_none() || entry.status_at == status_at).then(|| entry.facts.clone())
+        ((entry.status_at.is_none() || entry.status_at == status_at)
+            && clean_imports.is_none_or(|clean| clean == entry.clean_imports))
+        .then(|| entry.facts.clone())
     }
 
     #[cfg(test)]
     fn put(&self, key: SettledKey, facts: RunFacts) {
-        self.put_for(key, facts, None);
+        self.put_for(key, facts, None, false);
     }
 
-    fn put_for(&self, key: SettledKey, facts: RunFacts, status_at: Option<Position>) {
+    fn put_for(
+        &self,
+        key: SettledKey,
+        facts: RunFacts,
+        status_at: Option<Position>,
+        clean_imports: bool,
+    ) {
         let Ok(mut inner) = self.inner.lock() else {
             return;
         };
@@ -519,6 +533,7 @@ impl SettledRuns {
                 facts,
                 bytes,
                 status_at,
+                clean_imports,
             },
         ) {
             Some(replaced) => inner.bytes -= replaced.bytes,
@@ -1277,6 +1292,9 @@ async fn run_facts_from<B: SessionBackend>(
     status_only: bool,
 ) -> Result<Option<RunFacts>, StatusError> {
     let status_at = status_only.then(|| source.position());
+    // The import's final reply can read differently once a view is installed or a later run
+    // starts. Don't reuse a cached result from the other display policy.
+    let clean_imports = crate::store_exposure::clean_imports(source.operations());
     let key = settled.map(|(_, addr)| {
         (
             addr.to_owned(),
@@ -1286,7 +1304,7 @@ async fn run_facts_from<B: SessionBackend>(
         )
     });
     if let (Some((cache, _)), Some(key)) = (settled, &key) {
-        if let Some(facts) = cache.get_for(key, status_at) {
+        if let Some(facts) = cache.get_for(key, status_at, Some(clean_imports)) {
             return Ok(Some(facts));
         }
     }
@@ -1371,7 +1389,16 @@ async fn run_facts_from<B: SessionBackend>(
             let Some(session) = source.full() else {
                 return Err(source.unavailable().into());
             };
-            Some(final_message(session, &rest.placed, &rest.unattributed, rest.cleans_text).await)
+            Some(
+                final_message(
+                    session,
+                    &rest.placed,
+                    &rest.unattributed,
+                    rest.cleans_text,
+                    clean_imports,
+                )
+                .await,
+            )
         } else {
             None
         };
@@ -1393,7 +1420,7 @@ async fn run_facts_from<B: SessionBackend>(
     let complete = !matches!(facts.final_message, Some(Err(_)));
     if let (Some((cache, _)), Some(key)) = (settled, key) {
         if facts.settled() && !predicted && complete {
-            cache.put_for(key, facts.clone(), status_at);
+            cache.put_for(key, facts.clone(), status_at, clean_imports);
         }
     }
     Ok(Some(facts))
@@ -1518,6 +1545,7 @@ async fn final_message<B: SessionBackend>(
     placed: &std::collections::BTreeMap<u64, String>,
     unattributed: &std::collections::BTreeMap<u64, String>,
     cleans_text: bool,
+    clean_imports: bool,
 ) -> Result<broca_wire::FinalMessage, FinalError> {
     let read = |error: SessionError| FinalError::Damaged(format!("{error:?}"));
     // The lowest ordinal the search may read: the run's first run-less message when it placed
@@ -1560,7 +1588,8 @@ async fn final_message<B: SessionBackend>(
                 let ours = placed.contains_key(&entry.ordinal);
                 let served = crate::store_exposure::served_message(
                     &entry.message,
-                    facts.clean_reply || (ours && cleans_text),
+                    crate::store_exposure::clean_entry(facts, clean_imports)
+                        || (ours && cleans_text),
                 );
                 return Ok(broca_wire::FinalMessage {
                     ordinal: entry.ordinal,

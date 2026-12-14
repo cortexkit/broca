@@ -57,13 +57,13 @@ fn deployment() -> DeploymentKey {
     DeploymentKey::new(1, &[9; 32])
 }
 
-fn core() -> BindPrincipal {
+pub(super) fn core() -> BindPrincipal {
     BindPrincipal::Reserved {
         module_id: "prefrontal-core".into(),
     }
 }
 
-fn scope() -> SessionScope {
+pub(super) fn scope() -> SessionScope {
     SessionScope {
         owner: core(),
         scope_ref: "agent:a1".into(),
@@ -114,7 +114,7 @@ fn sends() -> Vec<u8> {
 }
 
 /// A folder holding the export and its side file, as Thalamus writes them.
-struct Source {
+pub(super) struct Source {
     dir: PathBuf,
     roots: Arc<ImportRoots>,
     /// The export's bytes.
@@ -129,7 +129,7 @@ impl Source {
     }
 
     /// A source holding `export`, with the side file `sends` beside it when given.
-    fn of(name: &str, export: Vec<u8>, sends: Option<Vec<u8>>) -> Self {
+    pub(super) fn of(name: &str, export: Vec<u8>, sends: Option<Vec<u8>>) -> Self {
         use std::sync::atomic::{AtomicU64, Ordering};
         static N: AtomicU64 = AtomicU64::new(0);
         let dir = broca_test_support::scratch_root().join(format!(
@@ -161,7 +161,7 @@ impl Source {
         }
     }
 
-    fn params(&self, import_id: &str) -> FileImportParams {
+    pub(super) fn params(&self, import_id: &str) -> FileImportParams {
         FileImportParams {
             import_id: import_id.into(),
             source: ImportSource {
@@ -181,7 +181,7 @@ impl Source {
         }
     }
 
-    fn import(&self, params: FileImportParams) -> StoreCommand {
+    pub(super) fn import(&self, params: FileImportParams) -> StoreCommand {
         StoreCommand::Import(Box::new(ImportCommand {
             params,
             principal: core(),
@@ -1103,7 +1103,7 @@ fn view_of(version: u64, edits: Vec<(u64, EditOp)>) -> View {
     )
 }
 
-fn install_view(view: &View) -> StoreCommand {
+pub(super) fn install_view(view: &View) -> StoreCommand {
     StoreCommand::InstallView(Box::new(InstallViewCommand {
         tag_checkpoint: None,
         view: serde_json::value::to_raw_value(view).unwrap(),

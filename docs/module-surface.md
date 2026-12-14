@@ -2102,12 +2102,15 @@ address-keyed high-water row survives log retention and recreation. An absent lo
 `unwritten`, without creating a log, lease or history row. Destructive same-lineage recovery
 fences reads with retryable `history_rewriting` until its writer has durably finished.
 `session.resolve`, tag rows and model-view read pages are not served in llm-runner 0.8.
-On the new storage, every llm-runner surface serves `history_version` one above the head's
-stored version (`store_exposure::EXPOSURE_EPOCH`), because this build serves replies cleaned of
-tag notation where their run cleans them (`EntryFacts::clean_reply`), which earlier builds
-served with their tags; nothing stored changes, so an older build opens every session and
-serves the raw text at the stored version again, which is what that version meant. The
-compaction provider's route carries no history version and is unchanged.
+On the new storage, the base llm-runner `history_version` is one above the head's stored version
+because replies are cleaned of tag notation where their writing run says to clean them
+(`EntryFacts::clean_reply`). Imported replies are also cleaned on display while the session uses
+an installed import view or its latest run renders part numbers. In that case `session.read`,
+`session.history` and `session.head` serve an additional display-only offset so a client discards
+pages cached with raw replies. Clients compare these versions for equality, not order: if the
+session stops cleaning imported replies without reverting, it serves the base version and raw
+imported replies again. Stored history versions, output-reference ids, compaction entries and
+run notices are unchanged.
 
 **Display facts (opt-in).** Broca declares `read_display_facts`. On transcript reads,
 `include_display_facts: true` also exposes the recorded assistant `completed_at` and readable Responses `reasoning_summaries` indexed by stored content part, never opaque or encrypted reasoning; default message bytes and digests are unchanged.
