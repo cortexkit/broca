@@ -133,6 +133,9 @@ where
     };
     // The schedule is read first, so a session whose schedule can't be read stores no part.
     let refusal_schedule = refusal_schedule(&*writer, &admission)?;
+    if broca_provider::wire::FrozenRenderConfig::chat_arrival_order_in(&admission.render_config) {
+        writer.require_chat_arrival_order().await?;
+    }
     // From here the run holds the decoded values of the parts its start names, as its resume
     // and the session's next run read them, so all of them render the same requests.
     let setup = store_setup(parts, &mut admission)?;

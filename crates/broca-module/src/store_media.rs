@@ -931,6 +931,10 @@ impl<B: SessionBackend> broca_session_loop::Writer for RunAppends<'_, B> {
         self.session.require_persistent_reasoning().await
     }
 
+    async fn require_chat_arrival_order(&mut self) -> Result<(), SessionError> {
+        self.session.require_chat_arrival_order().await
+    }
+
     async fn log_before(
         &self,
         seq: u64,

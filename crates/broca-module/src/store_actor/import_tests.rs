@@ -1220,6 +1220,10 @@ impl Writer for Unsealed<'_> {
         self.0.require_persistent_reasoning().await
     }
 
+    async fn require_chat_arrival_order(&mut self) -> Result<(), SessionError> {
+        self.0.require_chat_arrival_order().await
+    }
+
     async fn append(&mut self, records: &[Record], barrier: bool) -> Result<u64, SessionError> {
         Writer::append(&mut *self.0, records, barrier).await
     }

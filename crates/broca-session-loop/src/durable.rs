@@ -102,6 +102,10 @@ impl<W: Writer, S: PartStore> Writer for Durable<'_, W, S> {
         self.writer.require_persistent_reasoning().await
     }
 
+    async fn require_chat_arrival_order(&mut self) -> Result<(), SessionError> {
+        self.writer.require_chat_arrival_order().await
+    }
+
     async fn log_before(
         &self,
         seq: u64,

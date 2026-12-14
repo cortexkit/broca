@@ -825,14 +825,14 @@ impl EpisodeRenderConfig<'_> {
             config.chatgpt_effort_updates = self.chatgpt_effort_updates.unwrap_or(true);
             config.chatgpt_wire = self.chatgpt_wire.cloned();
         }
-        if let (Some(recorded), WireFamilyId::OpenAiChat) =
-            (self.reasoning_content_required, config.family_id)
-        {
-            config.reasoning_content_required = recorded;
-        }
-        if let (Some(recorded), WireFamilyId::OpenAiChat) = (self.reasoning_echo, config.family_id)
-        {
-            config.reasoning_echo = recorded;
+        if config.family_id == WireFamilyId::OpenAiChat {
+            config.arrival_order = true;
+            if let Some(recorded) = self.reasoning_content_required {
+                config.reasoning_content_required = recorded;
+            }
+            if let Some(recorded) = self.reasoning_echo {
+                config.reasoning_echo = recorded;
+            }
         }
         if let Some(recorded) = self.provider_text_state {
             config.provider_text_state = recorded;

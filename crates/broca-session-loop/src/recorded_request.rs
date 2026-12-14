@@ -410,6 +410,10 @@ impl<W: Writer> Writer for Before<'_, W> {
         Err(SessionError::OwnerGone)
     }
 
+    async fn require_chat_arrival_order(&mut self) -> Result<(), SessionError> {
+        Err(SessionError::OwnerGone)
+    }
+
     async fn mid_run_applies(
         &self,
         run_id: &str,

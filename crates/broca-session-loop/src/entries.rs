@@ -361,6 +361,10 @@ impl<W: Writer> Writer for Placed<'_, W> {
         self.inner.require_persistent_reasoning().await
     }
 
+    async fn require_chat_arrival_order(&mut self) -> Result<(), SessionError> {
+        self.inner.require_chat_arrival_order().await
+    }
+
     async fn log_before(
         &self,
         seq: u64,

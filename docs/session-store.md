@@ -81,8 +81,9 @@ the same way; the first note, sleep intent or provider item of a session raises 
 
 An OpenAI Chat run frozen with `arrival_order: true` takes `record-fields/v10`. An older build
 drops the unknown config member on decode and refuses a crash resume as
-`frozen_render_config_drift`, even though the direct Chat request bytes are unchanged. This
-build knows the floor but does not yet admit runs with the member.
+`frozen_render_config_drift`, even though the direct Chat request bytes are unchanged. New Chat
+admissions freeze the mark. Before persisting it, the store requires this floor in the state
+root and the authenticated session head. Other families and unmarked runs do not raise it.
 
 The floor names a build raises regardless of which records a session holds are
 `WRITTEN_RECORD_FIELDS_FEATURES` in `broca_records::floor`, a subset of the names it knows.

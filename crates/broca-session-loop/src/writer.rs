@@ -68,6 +68,9 @@ pub trait Writer {
     /// (`record-fields/v8`) in the state-root floor and the authenticated session head.
     async fn require_persistent_reasoning(&mut self) -> Result<(), SessionError>;
 
+    /// Require the reader floor before storing a marked Chat run's render config.
+    async fn require_chat_arrival_order(&mut self) -> Result<(), SessionError>;
+
     /// Appends `records` as one all-or-nothing batch and returns the first record's seq. With
     /// `barrier`, it returns only once the batch is durable.
     async fn append(&mut self, records: &[Record], barrier: bool) -> Result<u64, SessionError>;
@@ -422,6 +425,10 @@ impl<B: SessionBackend> Writer for Session<B> {
 
     async fn require_persistent_reasoning(&mut self) -> Result<(), SessionError> {
         Session::require_persistent_reasoning(self).await
+    }
+
+    async fn require_chat_arrival_order(&mut self) -> Result<(), SessionError> {
+        Session::require_chat_arrival_order(self).await
     }
 
     async fn mid_run_applies(

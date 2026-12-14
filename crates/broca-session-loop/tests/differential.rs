@@ -2630,6 +2630,10 @@ impl Writer for Recording<'_, '_> {
         self.session.require_persistent_reasoning().await
     }
 
+    async fn require_chat_arrival_order(&mut self) -> Result<(), SessionError> {
+        self.session.require_chat_arrival_order().await
+    }
+
     async fn mid_run_applies(
         &self,
         run_id: &str,

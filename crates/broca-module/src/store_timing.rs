@@ -164,6 +164,7 @@ pub(crate) fn run_request_kind(request: &broca_session_loop::shared::Request) ->
         Hold { .. } => "RunRequest::Hold",
         RequireCycleGuidance { .. } => "RunRequest::RequireCycleGuidance",
         RequirePersistentReasoning { .. } => "RunRequest::RequirePersistentReasoning",
+        RequireChatArrivalOrder { .. } => "RunRequest::RequireChatArrivalOrder",
         CaughtUp { .. } => "RunRequest::CaughtUp",
         SendRecords { .. } => "RunRequest::SendRecords",
         OpenLogRecords { .. } => "RunRequest::OpenLogRecords",

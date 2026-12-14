@@ -580,6 +580,10 @@ impl Writer for Logging<'_, '_> {
         self.session.require_persistent_reasoning().await
     }
 
+    async fn require_chat_arrival_order(&mut self) -> Result<(), SessionError> {
+        self.session.require_chat_arrival_order().await
+    }
+
     async fn append(&mut self, records: &[Record], barrier: bool) -> Result<u64, SessionError> {
         if self.refuse_moves
             && records

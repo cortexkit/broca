@@ -241,3 +241,51 @@ async fn chat_arrival_order_survives_restart_and_the_next_step_boundary() {
         rig.finish().await;
     }
 }
+
+#[tokio::test]
+async fn chat_arrival_order_fences_only_marked_admissions() {
+    use broca_records::floor::{read_floor, CHAT_ARRIVAL_ORDER_FEATURE, FEATURE_FLOOR_FILENAME};
+
+    for marked in [false, true] {
+        let mut rig = Rig::start("chat-arrival-order-floor").await;
+        freeze_chat(&rig, marked);
+        let floor = rig.dir.join(FEATURE_FLOOR_FILENAME);
+        assert!(!read_floor(&floor)
+            .unwrap()
+            .contains(CHAT_ARRIVAL_ORDER_FEATURE));
+        rig.script.push(&[chat(&[text(), reasoning()], false)]);
+        rig.script.hold_model(true);
+        let _ = result(&rig.send("floor", "Please do the work.", None).await);
+        rig.wait_entered().await;
+        assert_eq!(
+            read_floor(&floor)
+                .unwrap()
+                .contains(CHAT_ARRIVAL_ORDER_FEATURE),
+            marked
+        );
+        let view = rig
+            .registry()
+            .store_runtime()
+            .unwrap()
+            .current_view(&rig.session)
+            .await
+            .unwrap()
+            .expect("the run start is durable before the model is called");
+        assert_eq!(
+            view.head()
+                .features
+                .iter()
+                .any(|name| name == CHAT_ARRIVAL_ORDER_FEATURE),
+            marked
+        );
+        assert!(view
+            .open_log_records()
+            .await
+            .unwrap()
+            .iter()
+            .any(|(_, record)| matches!(record, Record::RunStart(_))));
+        rig.script.hold_model(false);
+        rig.wait_for_finished(1).await;
+        rig.finish().await;
+    }
+}

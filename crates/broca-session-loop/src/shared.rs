@@ -66,6 +66,9 @@ pub enum Request {
     RequirePersistentReasoning {
         reply: Reply<()>,
     },
+    RequireChatArrivalOrder {
+        reply: Reply<()>,
+    },
     Append {
         records: Vec<Record>,
         barrier: bool,
@@ -395,6 +398,11 @@ impl Writer for ActorWriter {
 
     async fn require_persistent_reasoning(&mut self) -> Result<(), SessionError> {
         self.ask(|reply| Request::RequirePersistentReasoning { reply })
+            .await
+    }
+
+    async fn require_chat_arrival_order(&mut self) -> Result<(), SessionError> {
+        self.ask(|reply| Request::RequireChatArrivalOrder { reply })
             .await
     }
 
@@ -809,6 +817,9 @@ impl RunLink {
             }
             Request::RequirePersistentReasoning { reply } => {
                 let _ = reply.send(session.require_persistent_reasoning().await);
+            }
+            Request::RequireChatArrivalOrder { reply } => {
+                let _ = reply.send(session.require_chat_arrival_order().await);
             }
             Request::Append {
                 records,
