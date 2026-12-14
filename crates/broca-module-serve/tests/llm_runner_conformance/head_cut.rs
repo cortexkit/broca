@@ -117,8 +117,9 @@ pub(super) async fn seed_person(
             index,
             ScriptedTurn::new(vec![ScriptedPart::Text("Person message stored.".into())]),
         );
+    // The session's plan names no model, so a later send must carry the run's model as a
+    // caller does; without it admission refuses `invalid_params` before anything is stored.
     let mut send = send_fields(subject, session, false);
-    send.remove("model");
     send.extend([
         ("client_message_id".into(), json!(marker)),
         ("send_id".into(), json!(marker)),
