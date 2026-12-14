@@ -190,7 +190,7 @@ async fn run_with_pending_preview(
 
     let (commands, receiver) = mpsc::channel(1);
     let serving = tokio::spawn(actor.serve_with_idle(receiver, None));
-    start_run(&commands).await;
+    start_run(&commands, None).await;
     guarded(hold.reached.notified(), "step one reaches the provider").await;
 
     let (reply, accepted) = oneshot::channel();
@@ -314,9 +314,10 @@ async fn run_with_pending_preview(
     (applied, body, preview_readers)
 }
 
-async fn start_run(commands: &mpsc::Sender<LineageCmd>) {
+pub(super) async fn start_run(commands: &mpsc::Sender<LineageCmd>, context_limit: Option<u64>) {
     let mut next = request("run");
     next.model = ModelHandle::new("anthropic", "claude-opus-5-5");
+    next.context_limit = context_limit;
     next.principal = Some(core());
     next.tools = None;
     next.policy_allowed = Default::default();

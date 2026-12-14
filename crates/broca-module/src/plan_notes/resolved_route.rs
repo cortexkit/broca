@@ -86,7 +86,7 @@ pub fn reconcile_note_route(
         control.plan_notes = None;
         return Ok(());
     }
-    let change = EffectiveState::of(
+    let mut change = EffectiveState::of(
         &manifest,
         Applying {
             generation: pending.generation,
@@ -94,6 +94,9 @@ pub fn reconcile_note_route(
         },
     )
     .applied_change();
+    if pending.policy == broca_protocol::session_change::ON_NEXT_VIEW {
+        change.reason = Some(crate::plan_change::NEXT_VIEW_REASON.into());
+    }
     req.tools = manifest.tools.as_ref().clone();
     req.policy_allowed = req.tools.iter().map(|tool| tool.name.clone()).collect();
     control.new_log_compaction_plan_version =

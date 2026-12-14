@@ -22,7 +22,7 @@ pub(super) fn declared(operations: &broca_session_store::fold::operations::Opera
             .is_some_and(broca_session_store::record::RunStart::declares_mid_run_apply)
 }
 
-/// Whether this run and pending change are eligible for a mid-run riding decision.
+/// Whether this run and pending change may apply at a later step's first request.
 pub fn tests_mid_run_refresh(
     operations: &broca_session_store::fold::operations::Operations,
     step: u64,
@@ -40,7 +40,23 @@ pub fn tests_mid_run_refresh(
             .plan
             .as_ref()
             .and_then(|plan| plan.pending.as_ref())
-            .is_some_and(|pending| pending.policy == broca_core::plan_notes::NOTES_UNTIL_REBUILD)
+            .is_some_and(|pending| {
+                matches!(
+                    pending.policy.as_str(),
+                    broca_core::plan_notes::NOTES_UNTIL_REBUILD
+                        | broca_protocol::session_change::ON_NEXT_VIEW
+                )
+            })
+}
+
+pub(super) fn waits_for_view(
+    operations: &broca_session_store::fold::operations::Operations,
+) -> bool {
+    operations
+        .plan
+        .as_ref()
+        .and_then(|plan| plan.pending.as_ref())
+        .is_some_and(|pending| pending.policy == broca_protocol::session_change::ON_NEXT_VIEW)
 }
 
 pub(super) async fn after_refreeze<W: Writer>(
@@ -68,17 +84,21 @@ pub(super) async fn apply<W: Writer, P: Provider>(
     if !tests_mid_run_refresh(writer.operations(), step) {
         return Ok(None);
     }
-    let Some(draft) = provider.draft_request_shape(opts).await else {
+    let draft = provider.draft_request_shape(opts).await;
+    let view_candidate = opts.applied_view_version > 0 && waits_for_view(writer.operations());
+    if draft.is_none() && !view_candidate {
         return Ok(None);
-    };
+    }
     let Some(refresh) = writer
         .riding_refresh(crate::writer::RidingCandidate {
             run_id: admission.run_id.clone(),
             step,
             model: draft
-                .routed_model
+                .as_ref()
+                .and_then(|draft| draft.routed_model.clone())
                 .unwrap_or_else(|| admission.model.clone()),
-            shape: draft.shape,
+            view_version: opts.applied_view_version,
+            shape: draft.map(|draft| draft.shape),
         })
         .await?
     else {

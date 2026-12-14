@@ -8,9 +8,11 @@ use super::{
     send_preview::{HistoryPhases, PreviewPhases},
     Commands, StoreActor,
 };
+use crate::plan_change::NEXT_VIEW_REASON;
+use broca_protocol::session_change::ON_NEXT_VIEW;
 use broca_records::record::PlanManifest;
 use broca_session_loop::writer::{RidingCandidate, RidingRefresh};
-use broca_session_store::backend::SessionBackend;
+use broca_session_store::{backend::SessionBackend, record::Record};
 use serde_json::Value;
 
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
@@ -41,18 +43,14 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         };
         if start.run_id != candidate.run_id
             || !start.declares_mid_run_apply()
-            || candidate.step <= 1
+            || !broca_session_loop::run::tests_mid_run_refresh(operations, candidate.step)
         {
             return Ok(None);
         }
         let Some(plan) = &operations.plan else {
             return Ok(None);
         };
-        let Some(pending) = plan
-            .pending
-            .as_ref()
-            .filter(|pending| pending.policy == broca_core::plan_notes::NOTES_UNTIL_REBUILD)
-        else {
+        let Some(pending) = &plan.pending else {
             return Ok(None);
         };
         let read = |manifest| {
@@ -72,6 +70,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
 
         let generation = pending.generation;
+        let policy = pending.policy.clone();
+        let reason = (policy == ON_NEXT_VIEW).then(|| NEXT_VIEW_REASON.into());
         let run_id = candidate.run_id.clone();
         let step = candidate.step;
         if !self
@@ -90,13 +90,14 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         .applied_change();
         Ok(Some(RidingRefresh {
             run_id,
+            policy,
             applied: broca_session_store::record::RefreshApplied {
                 generation: effective.generation,
                 applied_by: effective.applied_by,
                 manifest_digest: effective.manifest_digest,
                 composition_digest: effective.composition_digest,
                 absent_items: effective.absent_items,
-                reason: None,
+                reason,
                 at_step: Some(step),
             },
         }))
@@ -104,11 +105,136 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
 }
 
 impl<B: SessionBackend + Send + Sync + 'static> HistoryPreview<'_, B> {
+    /// The view at acceptance. Returns `None` if the step had already started at acceptance
+    /// or has sent an attempt. Resuming the step does not move the original StepStart cutoff.
+    async fn view_baseline(
+        &self,
+        generation: u64,
+        step: Option<&RidingCandidate>,
+    ) -> Result<Option<u64>, String> {
+        // Use the last ViewApplied before the refresh, even if the associated model attempt
+        // hasn't been recorded. A crash between ViewApplied and the send can delay the apply
+        // until a newer view. A refused or deferred view has no ViewApplied to count.
+        let mut accepted = false;
+        let mut version = None;
+        let mut step_started = step.is_none();
+        let mut before_step = step.is_none();
+        let mut ineligible = false;
+        self.session
+            .ledger_tail_until(|record| {
+                match record {
+                    Record::SessionRefresh(refresh) if refresh.generation == generation => {
+                        accepted = true;
+                    }
+                    Record::ViewApplied(view) if accepted && version.is_none() => {
+                        version = Some(view.version);
+                    }
+                    Record::StepStart(start)
+                        if step.is_some_and(|step| step.run_id == start.run_id) =>
+                    {
+                        let step = step.expect("matched the candidate run");
+                        if start.step_id == step.step {
+                            step_started = true;
+                            ineligible = accepted;
+                        } else if start.step_id < step.step {
+                            before_step = true;
+                        }
+                    }
+                    Record::RunStart(start)
+                        if step.is_some_and(|step| step.run_id == start.run_id) =>
+                    {
+                        before_step = true;
+                    }
+                    Record::Attempt(attempt)
+                        if step.is_some_and(|step| {
+                            step.run_id == attempt.run_id
+                                && step.step == attempt.step_id
+                                && attempt.sent_at_ms.is_some()
+                                && attempt.is_cut()
+                        }) =>
+                    {
+                        ineligible = true
+                    }
+                    _ => {}
+                }
+                ineligible || (accepted && version.is_some() && before_step)
+            })
+            .await
+            .map_err(|error| format!("read the refresh's view baseline: {error:?}"))?;
+        if ineligible {
+            return Ok(None);
+        }
+        if !accepted {
+            return Err(format!(
+                "the pending refresh {generation} has no acceptance record"
+            ));
+        }
+        if !step_started {
+            return Err("the candidate request has no step start".into());
+        }
+        Ok(Some(version.unwrap_or(0)))
+    }
+
+    pub(super) async fn next_view_at_run_start(&self, generation: u64) -> Result<bool, String> {
+        let operations = &self.session.operations;
+        let accepted = operations
+            .view_accepted
+            .as_ref()
+            .map_or(0, |view| view.version);
+        let applied = operations
+            .view_applied
+            .as_ref()
+            .map_or(0, |view| view.view.version);
+        if accepted.max(applied) == 0 {
+            return Ok(false);
+        }
+        let baseline = self.view_baseline(generation, None).await?.unwrap_or(0);
+        if applied > baseline {
+            return Ok(true);
+        }
+        if accepted <= baseline {
+            return Ok(false);
+        }
+        // Publication alone isn't a view point. Preview which view the next request can render:
+        // a view can become invalid between its acceptance and the step boundary.
+        let (opts, _, _) = Box::pin(broca_session_loop::run::next_history_request(
+            self.session,
+            self.parts,
+            self.key,
+            None,
+            None,
+        ))
+        .await
+        .map_err(|error| format!("preview the next request's view: {error:?}"))?;
+        Ok(opts.applied_view_version > baseline)
+    }
+
     pub(super) async fn riding_refresh_history(
         &self,
         candidate: &RidingCandidate,
         phases: &mut HistoryPhases,
     ) -> Result<bool, String> {
+        if let Some(pending) = self
+            .session
+            .operations
+            .plan
+            .as_ref()
+            .and_then(|plan| plan.pending.as_ref())
+            .filter(|pending| pending.policy == ON_NEXT_VIEW)
+        {
+            let Some(baseline) = self
+                .view_baseline(pending.generation, Some(candidate))
+                .await?
+            else {
+                return Ok(false);
+            };
+            if candidate.view_version > baseline {
+                return Ok(true);
+            }
+        }
+        let Some(candidate_shape) = &candidate.shape else {
+            return Ok(false);
+        };
         let started = Instant::now();
         let last = self.last_send().await;
         phases.replay += started.elapsed();
@@ -148,7 +274,7 @@ impl<B: SessionBackend + Send + Sync + 'static> HistoryPreview<'_, B> {
                 .shape
         };
         let started = Instant::now();
-        let rides = shape.rides(&candidate.shape, 0);
+        let rides = shape.rides(candidate_shape, 0);
         phases.render += started.elapsed();
         Ok(rides)
     }
@@ -257,7 +383,8 @@ mod tests {
             run_id: "same-run".into(),
             step: 2,
             model: broca_protocol::ModelHandle::new("anthropic", "current"),
-            shape: Arc::new(shape),
+            view_version: 0,
+            shape: Some(Arc::new(shape)),
         };
         let start = broca_protocol::ModelHandle::new("anthropic", "start");
         assert!(!route_changed_before_step(

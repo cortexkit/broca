@@ -458,6 +458,19 @@ async fn a_reported_cache_lapse_reconciles_the_pending_plan() {
 }
 
 #[tokio::test]
+async fn on_next_view_applies_on_a_reported_cache_lapse_without_a_view() {
+    cache_lapse_for_policy(
+        Lifetime::Reported,
+        SENT_AT + TTL_MS + 1,
+        None,
+        true,
+        false,
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn a_reported_lifetime_has_not_lapsed_at_its_boundary() {
     cache_lapse(Lifetime::Reported, SENT_AT + TTL_MS, None, false, false).await;
 }
@@ -676,6 +689,15 @@ async fn a_new_logical_model_reconciles_the_pending_plan() {
 
 #[tokio::test]
 async fn a_changed_wire_model_reconciles_even_without_a_note_form() {
+    wire_model_change_reconciles(false).await;
+}
+
+#[tokio::test]
+async fn on_next_view_applies_on_late_wire_model_change() {
+    wire_model_change_reconciles(true).await;
+}
+
+async fn wire_model_change_reconciles(next_view: bool) {
     let first = manifest(&plan("before", &["read"], None, None), "plan-1");
     let pending = manifest(&plan("after", &[], None, None), "plan-2");
     let mut exec = executor(
@@ -686,10 +708,26 @@ async fn a_changed_wire_model_reconciles_even_without_a_note_form() {
     exec.provider.render_config = Some(serde_json::to_value(initial).unwrap());
     let (module, executor) = module_with_executor(exec, false, false).await;
     send_on_same_model(&module, "r1", Some(&first)).await;
-    refresh(&module, 1, pending, Some(NOTE)).await;
     let next = openai_chat_frozen_config("gpt-5");
     *executor.next_render_config.lock().unwrap() = Some(serde_json::to_value(next).unwrap());
-    send_on_same_model(&module, "r2", None).await;
+    if next_view {
+        let mut session = module.load().await;
+        on_next_view::store_next_view(&module, &mut session, &pending).await;
+        in_place::start_with_writer(
+            &module,
+            executor.clone(),
+            session,
+            ModelHandle::new("openai", "gpt-6-luna"),
+            None,
+        )
+        .await;
+        assert!(records(&module).await.iter().any(|record| matches!(record,
+            Record::RefreshApplied(apply) if apply.reason.as_deref() == Some("next_view")
+        )));
+    } else {
+        refresh(&module, 1, pending, Some(NOTE)).await;
+        send_on_same_model(&module, "r2", None).await;
+    }
     assert_applied_on_second_call(&module, &executor).await;
 }
 
@@ -717,6 +755,17 @@ async fn cache_lapse(
     warm_at: Option<u64>,
     apply: bool,
     capture: bool,
+) {
+    cache_lapse_for_policy(lifetime, now, warm_at, apply, capture, false).await;
+}
+
+async fn cache_lapse_for_policy(
+    lifetime: Lifetime,
+    now: u64,
+    warm_at: Option<u64>,
+    apply: bool,
+    capture: bool,
+    next_view: bool,
 ) {
     use broca_provider::{
         families::anthropic_frozen_config,
@@ -798,9 +847,14 @@ async fn cache_lapse(
     let mut req = request("r1");
     req.model = model.clone();
     send_request(&module, "r1", Some(&first), &mut req).await;
-    refresh(&module, 1, pending, Some(NOTE)).await;
+    if !next_view {
+        refresh(&module, 1, pending.clone(), Some(NOTE)).await;
+    }
 
     let mut session = module.load().await;
+    if next_view {
+        on_next_view::store_next_view(&module, &mut session, &pending).await;
+    }
     let cache_send = session.operations().last_cache_send.as_ref().unwrap();
     assert_eq!(cache_send.sent_at_ms, SENT_AT);
     if !with_fallback {
@@ -864,12 +918,23 @@ async fn cache_lapse(
         .await
         .into_iter()
         .find_map(|record| match record {
-            Record::RefreshApplied(applied) => {
-                Some((applied.generation, applied.applied_by, applied.at_step))
-            }
+            Record::RefreshApplied(applied) => Some((
+                applied.generation,
+                applied.applied_by,
+                applied.at_step,
+                applied.reason,
+            )),
             _ => None,
         });
-    assert_eq!(applied, apply.then(|| (1, "fold".to_owned(), None)));
+    assert_eq!(
+        applied,
+        apply.then(|| (
+            1,
+            "fold".to_owned(),
+            None,
+            next_view.then(|| "next_view".into())
+        ))
+    );
     let requests = executor.provider.inner.calls();
     let expected = if apply { "after" } else { "before" };
     assert!(shown(&requests[1])

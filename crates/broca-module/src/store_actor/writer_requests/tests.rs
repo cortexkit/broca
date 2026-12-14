@@ -62,6 +62,15 @@ async fn restart_cache_witness_does_not_read_the_log() {
 
 #[tokio::test]
 async fn a_newer_ineligible_refresh_prevents_the_earlier_refresh_from_committing() {
+    stale_refresh_cannot_commit(false).await;
+}
+
+#[tokio::test]
+async fn a_policy_change_invalidates_a_preview_under_on_next_view() {
+    stale_refresh_cannot_commit(true).await;
+}
+
+async fn stale_refresh_cannot_commit(change_policy: bool) {
     let key = bind();
     let triple = SessionTriple {
         project_root: key.project_root.to_string_lossy().into_owned(),
@@ -124,7 +133,12 @@ async fn a_newer_ineligible_refresh_prevents_the_earlier_refresh_from_committing
             accepted_at_ms: None,
         })
     };
-    records.push(accept(1, broca_core::plan_notes::NOTES_UNTIL_REBUILD));
+    let policy = if change_policy {
+        broca_protocol::session_change::ON_NEXT_VIEW
+    } else {
+        broca_core::plan_notes::NOTES_UNTIL_REBUILD
+    };
+    records.push(accept(1, policy));
     let mut session = create().await.unwrap();
     session.append(&records, true).await.unwrap();
     let (mut writer, mut link) = ActorWriter::new(&session, None);
@@ -134,6 +148,7 @@ async fn a_newer_ineligible_refresh_prevents_the_earlier_refresh_from_committing
     ));
     let refresh = RidingRefresh {
         run_id: start.run_id.clone(),
+        policy: policy.into(),
         applied: RefreshApplied {
             generation: 1,
             applied_by: "fold".into(),
@@ -149,14 +164,21 @@ async fn a_newer_ineligible_refresh_prevents_the_earlier_refresh_from_committing
         .await
         .unwrap()
         .unwrap();
-    session
-        .append(&[accept(2, "on_prefix_rebuild")], true)
-        .await
-        .unwrap();
+    let change = if change_policy {
+        Record::RefreshPolicy(broca_session_store::record::RefreshPolicy {
+            generation: 1,
+            policy: broca_core::plan_notes::NOTES_UNTIL_REBUILD.into(),
+            send_id: "wait-for-rebuild".into(),
+        })
+    } else {
+        accept(2, "on_prefix_rebuild")
+    };
+    session.append(&[change], true).await.unwrap();
     let operations = &session.operations;
-    assert!(!broca_session_loop::run::tests_mid_run_refresh(
-        operations, 2
-    ));
+    assert_eq!(
+        broca_session_loop::run::tests_mid_run_refresh(operations, 2),
+        change_policy
+    );
     assert_eq!(
         operations
             .plan
@@ -166,12 +188,12 @@ async fn a_newer_ineligible_refresh_prevents_the_earlier_refresh_from_committing
             .as_ref()
             .unwrap()
             .generation,
-        2
+        if change_policy { 1 } else { 2 }
     );
     link.serve(&mut session, request).await;
     let decision = run.await.unwrap();
     assert!(
         matches!(decision, Ok(None)),
-        "a superseded pending change must not commit or fail the next model step"
+        "a stale preview must not commit or fail the next model step"
     );
 }

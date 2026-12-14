@@ -2643,12 +2643,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         variant: Option<&str>,
         scoped: bool,
         input: &[broca_protocol::Message],
-        mailbox: Option<&mut Commands>,
+        mut mailbox: Option<&mut Commands>,
         phases: &mut send_preview::SendPhases,
     ) -> Result<crate::plan_change::RunPlan, SendOutcome> {
         use broca_fetch_plan::session_change::{
             applies_at_run_start, model_key, Applying, EffectiveState, PendingState,
         };
+        use broca_protocol::session_change::ON_NEXT_VIEW;
         let plan = self.session.operations().plan.clone().unwrap_or_default();
         let stored = |manifest| {
             broca_session_loop::run::stored_manifest(manifest, &self.parts).map_err(|error| {
@@ -2764,10 +2765,22 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         };
         let mut history_reconcile = None;
         let mut notes_route = None;
-        let notes = if let Some(pending) = pending
+        let next_view = pending
             .as_ref()
-            .filter(|pending| pending.policy == broca_core::plan_notes::NOTES_UNTIL_REBUILD)
-        {
+            .filter(|pending| pending.policy == ON_NEXT_VIEW);
+        let view_point = match next_view {
+            Some(pending) if self.session.operations().view_accepted.is_some() => {
+                Box::pin(self.preview_next_view(pending.generation, mailbox.as_deref_mut(), phases))
+                    .await
+            }
+            _ => false,
+        };
+        let riding = if let Some(pending) = pending.as_ref().filter(|pending| {
+            matches!(
+                pending.policy.as_str(),
+                broca_core::plan_notes::NOTES_UNTIL_REBUILD | ON_NEXT_VIEW
+            )
+        }) {
             let last = self.last_send().await.unwrap_or_else(|_| {
                 plan_prefix::report_failure(
                     self.session.head().incarnation.0,
@@ -2788,7 +2801,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 },
             );
             notes_route = Some((last_model.map(model_key), sent_effort_rebuild));
-            let cache_lost = plan.flushed_since_accept
+            let cache_lost = view_point
+                || plan.flushed_since_accept
                 || sent_effort_rebuild
                 || last_model.is_some_and(|previous| model_key(previous) != model_key(model))
                 || adds_compaction
@@ -2806,8 +2820,14 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 }
                 _ => false,
             };
+            Some((cache_lost || rewrites_history, rewrites_history))
+        } else {
+            None
+        };
+        let notes = if let Some((pending, (cache_lost, rewrites_history))) =
+            pending.as_ref().filter(|_| next_view.is_none()).zip(riding)
+        {
             history_reconcile = rewrites_history.then_some(pending.generation);
-            let cache_lost = cache_lost || rewrites_history;
             let mut noted_system = if cache_lost {
                 None
             } else {
@@ -2868,6 +2888,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         } else {
             None
         };
+        let rebuild = if next_view.is_some() {
+            riding.is_some_and(|(ready, _)| ready)
+        } else {
+            rebuild
+        };
         let applying = match &notes {
             Some((_, crate::plan_notes::AtStart::Apply)) => pending.as_ref(),
             Some((_, crate::plan_notes::AtStart::Wait(_))) => None,
@@ -2907,14 +2932,18 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 )
                 .expect("the pending change applies at this run"),
             };
-            EffectiveState::of(
+            let mut applied = EffectiveState::of(
                 &pending.manifest,
                 Applying {
                     generation: pending.generation,
                     applied_by,
                 },
             )
-            .applied_change()
+            .applied_change();
+            if pending.policy == ON_NEXT_VIEW {
+                applied.reason = Some(crate::plan_change::NEXT_VIEW_REASON.into());
+            }
+            applied
         });
         let delivery = match notes {
             Some((_, crate::plan_notes::AtStart::Wait(delivery))) => delivery,

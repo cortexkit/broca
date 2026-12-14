@@ -28,7 +28,8 @@ pub struct RidingCandidate {
     pub run_id: String,
     pub step: u64,
     pub model: broca_protocol::ModelHandle,
-    pub shape: Arc<broca_core::request_shape::RequestShape>,
+    pub view_version: u64,
+    pub shape: Option<Arc<broca_core::request_shape::RequestShape>>,
 }
 
 struct PendingRequest {

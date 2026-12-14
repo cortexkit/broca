@@ -1371,10 +1371,9 @@ message! {
         4 opt composition_digest: String,
         /// Owned by the fetch-plan code: each absent item as the baseline reports it.
         5 rep absent_items: serde_json::Value,
-        /// Why a change under `notes_until_rebuild` applied in full at a run with no flush, no
-        /// model change, no lost prompt cache and no six-hour wait behind it, the runs where such
-        /// a change applies: `no_note_form` when it changes the system text and the run's route
-        /// has no system-role turn a note could use. Absent otherwise. A reader without it would
+        /// `next_view` for an application under `on_next_view`. Older records can use
+        /// `no_note_form` when the route had no system-role turn a plan note could use.
+        /// Absent otherwise. A reader without it would
         /// report the apply as an ordinary one, so it is must-understand.
         6 opt [must] reason: String,
         /// The first step whose request renders this plan; absent for a run-start apply.

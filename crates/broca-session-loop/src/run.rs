@@ -2109,6 +2109,8 @@ where
         } else {
             Default::default()
         };
+        // A view first rendered by a same-step retry waits for the next eligible boundary:
+        // every attempt of an already sent step keeps its plan.
         let next_boundary = entering.is_none() && !replaying_boundary && !ending;
         let replaying_apply = next_boundary
             && durable_media_step == Some(step_id)
@@ -2340,6 +2342,13 @@ where
         let call_ready = readiness.is_ok();
         drop(media_timing);
         request_timing.resume();
+        // A refresh accepted just before StepStart is eligible, even if the run only saw it
+        // while appending the boundary. The actor checks acceptance against the original start.
+        let test_mid_run = test_mid_run
+            || (next_boundary
+                && !replaying_apply
+                && mid_run::waits_for_view(writer.operations())
+                && tests_mid_run_refresh(writer.operations(), step_id));
         let live_before_apply = test_mid_run.then(|| opts.clone());
         // The part numbers the step's request shows, recorded on each of its attempts so a
         // citation of a number in its answer can be resolved later (`tag_read`). Only a request

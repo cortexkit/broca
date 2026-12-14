@@ -269,7 +269,8 @@ async fn elapsed_ttl_does_not_prove_a_ride_inside_the_same_run() {
         run_id: "r1".into(),
         step: 2,
         model: model.clone(),
-        shape: shape(text),
+        view_version: 0,
+        shape: Some(shape(text)),
     };
     assert!(
         actor
@@ -348,7 +349,8 @@ pub(super) async fn assert_mid_run_fallback_keeps_the_plan_waiting(
         run_id: "r1".into(),
         step: 2,
         model,
-        shape: Arc::clone(&shape),
+        view_version: 0,
+        shape: Some(Arc::clone(&shape)),
     };
     assert!(
         actor

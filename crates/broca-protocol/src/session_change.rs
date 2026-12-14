@@ -4,8 +4,7 @@
 //! They live here so the session store's fold crate can depend on this one. Nothing here reads
 //! or writes anything.
 //!
-//! A change never applies inside a running run. The earliest it applies is the start of the next
-//! run, and the `immediately` rung means from the next run. The `on_prefix_rebuild` rung waits
+//! The `immediately` rung applies from the next run. The `on_prefix_rebuild` rung waits
 //! for a real frozen-prefix rebuild after its acceptance: a compaction view applied, a model
 //! switch between runs, or a prefix flush. A new run alone is not a rebuild, because stateless
 //! requests still hit the provider's prompt cache across runs.
@@ -13,6 +12,11 @@
 use serde::{Deserialize, Serialize};
 
 use crate::request::ModelHandle;
+
+/// Apply at a newer compaction view or when the request loses its cached history prefix.
+/// A session declaring `mid_run_apply` can do either between steps.
+/// This spells `rungs::ON_NEXT_VIEW` from the llm-runner contract.
+pub const ON_NEXT_VIEW: &str = "on_next_view";
 
 /// A pending change: the highest accepted generation not yet applied, with its latest policy and
 /// the manifest it will freeze when it applies, held as `M`. The session store's fold holds a
@@ -44,9 +48,8 @@ pub struct AppliedChange {
     pub manifest_digest: String,
     pub composition_digest: Option<String>,
     pub absent_items: Vec<serde_json::Value>,
-    /// Why a change under `notes_until_rebuild` applied in full at a run that is no flush,
-    /// model change, lost prompt cache or six-hour wait: `no_note_form` when it changes the
-    /// system text and the run's route has no system-role turn a note could use.
+    /// `next_view` for an application under `on_next_view`. Older records can use
+    /// `no_note_form` for a plan change the model could not receive in a system-role turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
@@ -98,8 +101,8 @@ pub fn model_key(model: &ModelHandle) -> String {
 /// flush happened since the change was accepted, and `last_model` is the previous run's model
 /// key: a run on another model is a rebuild too. `immediately` applies at the next run, and
 /// `on_prefix_rebuild` once a rebuild happened; a flush applies the change whatever its policy.
-/// A policy the session doesn't support never applies, so a record carrying one can't change a
-/// run.
+/// For `on_next_view`, `rebuild` instead says this request renders a newer view or loses its
+/// cached history prefix.
 pub fn applies_at_run_start(
     policy: &str,
     rebuild: bool,
@@ -107,6 +110,11 @@ pub fn applies_at_run_start(
     last_model: Option<&str>,
     model: &str,
 ) -> Option<&'static str> {
+    // A reader predating this rung leaves it pending as an unknown policy. After rollback, the
+    // owner can flush the prefix or change the policy to `immediately` to apply the plan.
+    if policy == ON_NEXT_VIEW {
+        return (rebuild || flushed).then_some("fold");
+    }
     let rebuild = rebuild || last_model.is_some_and(|previous| previous != model);
     let applies = flushed
         || match policy {

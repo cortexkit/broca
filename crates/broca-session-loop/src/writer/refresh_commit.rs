@@ -1,8 +1,9 @@
 use super::*;
 
-/// A checked mid-run refresh, still subject to the actor's current run and pending generation.
+/// A checked mid-run refresh, still subject to the actor's current run, generation and policy.
 pub struct RidingRefresh {
     pub run_id: String,
+    pub policy: String,
     pub applied: broca_session_store::record::RefreshApplied,
 }
 
@@ -21,8 +22,7 @@ impl RidingRefresh {
             .as_ref()
             .and_then(|plan| plan.pending.as_ref())
             .is_some_and(|pending| {
-                pending.generation == self.applied.generation
-                    && pending.policy == broca_core::plan_notes::NOTES_UNTIL_REBUILD
+                pending.generation == self.applied.generation && pending.policy == self.policy
             });
         if !still_waiting {
             return Ok(None);

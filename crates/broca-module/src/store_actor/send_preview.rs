@@ -176,12 +176,14 @@ enum Work {
     Compare(Arc<(LastSend, Vec<Message>)>),
     NoteRoute,
     RidingRefresh(Arc<RidingCandidate>),
+    NextView(u64),
 }
 
 enum Answer {
     Compared(Result<bool, ComparisonError>),
     NoteRoute(NoteRouteApply),
     RidingRefresh(Result<bool, String>),
+    NextView(Result<bool, String>),
 }
 
 impl Work {
@@ -212,6 +214,12 @@ impl Work {
             Self::RidingRefresh(candidate) => Answer::RidingRefresh(
                 Box::pin(reader.riding_refresh_history(candidate, phases)).await,
             ),
+            Self::NextView(generation) => {
+                let started = Instant::now();
+                let ready = Box::pin(reader.next_view_at_run_start(*generation)).await;
+                phases.replay += started.elapsed();
+                Answer::NextView(ready)
+            }
         }
     }
 }
@@ -295,6 +303,28 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         match Box::pin(self.history_preview_work(work, mailbox, phases)).await {
             Answer::RidingRefresh(ride) => ride,
             _ => unreachable!("a refresh preview returns a ride decision"),
+        }
+    }
+
+    pub(super) async fn preview_next_view(
+        &mut self,
+        generation: u64,
+        mailbox: Option<&mut Commands>,
+        phases: &mut SendPhases,
+    ) -> bool {
+        match Box::pin(self.history_preview_work(
+            Work::NextView(generation),
+            mailbox,
+            &mut phases.preview,
+        ))
+        .await
+        {
+            Answer::NextView(Ok(ready)) => ready,
+            Answer::NextView(Err(error)) => {
+                tracing::debug!(session = %self.key.session, %error, "the next compaction view cannot be determined");
+                false
+            }
+            _ => unreachable!("a view preview returns a view decision"),
         }
     }
 

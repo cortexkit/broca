@@ -232,7 +232,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 .as_ref()
                 .and_then(|plan| plan.pending.as_ref())
                 .is_some_and(|pending| {
-                    pending.policy == broca_core::plan_notes::NOTES_UNTIL_REBUILD
+                    matches!(
+                        pending.policy.as_str(),
+                        broca_core::plan_notes::NOTES_UNTIL_REBUILD
+                            | broca_protocol::session_change::ON_NEXT_VIEW
+                    )
                 }) {
             Some(Box::pin(self.preview_note_route(mailbox, phases)).await)
         } else {

@@ -204,7 +204,11 @@ async fn only_a_durable_apply_projects_even_if_the_appender_loses_its_reply_read
         link.serve(
             &mut target,
             Request::CommitRidingRefresh {
-                refresh: RidingRefresh { run_id, applied },
+                refresh: RidingRefresh {
+                    run_id,
+                    policy: broca_core::plan_notes::NOTES_UNTIL_REBUILD.into(),
+                    applied,
+                },
                 reply,
             },
         )

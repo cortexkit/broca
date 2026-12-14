@@ -11,6 +11,8 @@ use broca_records::record::PlanManifest;
 
 use crate::serve::SessionChangeError;
 
+pub(crate) const NEXT_VIEW_REASON: &str = "next_view";
+
 /// What one refresh was accepted with: its plan's identity and policy, and the reply flags it
 /// was answered with, which an identical repeat is answered with again.
 #[derive(Debug, Clone, PartialEq)]
