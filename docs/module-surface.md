@@ -2000,15 +2000,15 @@ times appear as `next_ms` only while future. The old `reason`, `deadline_ms` and
 
 In-step provider retry waits are actor-held memory, never durable records. They appear once
 the wait has lasted a second, or immediately when a delay of at least a second is known.
-Subscribe carries these snapshots as display events, `event.type: run_status`, so they have
-no durable cursor and are never replayed as history. A subscriber joining during a wait gets
-the current display snapshot, rebuilt from the actor-held retry slot rather than a captured
-frame; a cleared wait or a passed `next_ms` cannot reappear on replay. Older readers decode
-an unfamiliar display event as
-`DisplayReset`, clearing their buffered token text. Broca emits retry snapshots only after
-abandoning a failed generation and before another attempt produces text. An old reader's
-`DisplayReset` therefore clears only abandoned or empty text, never a live generation.
-The snapshot is cleared before the next attempt and when the step ends.
+Subscribe carries live wait changes as display events, `event.type: run_status`, with no durable
+cursor. A plain subscriber attaching during a wait also gets a status snapshot rebuilt from the
+actor-held retry slot; a cleared wait or a passed `next_ms` cannot reappear on replay. A subscriber
+that opts in to `block_order` gets only the reset, announcements and deltas in its display
+snapshot; it can read the current wait on `session.head`. Older readers decode an unfamiliar
+display event as `DisplayReset`, clearing their buffered token text. Broca emits retry status only
+after abandoning a failed generation and before another attempt produces text. An old reader's
+`DisplayReset` therefore clears only abandoned or empty text, never a live generation. The retry
+slot is cleared before the next attempt and when the step ends.
 
 Terminal errors carry the same ending `awaits` on status, head, error/run-finished controls
 and `run.result`, using the recorded run-end time. Other terminals omit it, and nonterminal

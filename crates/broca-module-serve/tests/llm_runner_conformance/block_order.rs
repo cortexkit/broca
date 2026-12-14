@@ -12,7 +12,7 @@
 use super::*;
 use cortexkit_role_llm_runner::live::LiveSubscribeRequest;
 use cortexkit_role_llm_runner_conformance::block_order::{
-    Observation, Replay, ReplaySource, StoredMessage,
+    check_replay, Observation, Replay, ReplaySource, StoredMessage,
 };
 use cortexkit_role_llm_runner_conformance::ScriptedTurn;
 
@@ -23,6 +23,12 @@ const QUIET: Duration = Duration::from_millis(500);
 struct Recording {
     route: RouteHandle,
     stream: broca_subc::SubscribeStream,
+    attached_at: Instant,
+}
+
+struct RecordedFrame {
+    frame: Value,
+    arrival: Duration,
 }
 
 impl Recording {
@@ -37,6 +43,7 @@ impl Recording {
             .await
             .map_err(|error| fail(error.to_string()))?;
         let params = serde_json::to_value(request).map_err(|error| fail(error.to_string()))?;
+        let attached_at = Instant::now();
         let stream = route
             .connection
             .subscribe(
@@ -48,12 +55,13 @@ impl Recording {
         Ok(Self {
             route: handle,
             stream,
+            attached_at,
         })
     }
 
     /// The next frame carrying a live event; a control unit with no lifecycle event of its own is
     /// skipped, since the kit's checks read events. `None` once the stream is quiet for `quiet`.
-    async fn next(&mut self, quiet: Duration) -> Result<Option<Value>, HarnessError> {
+    async fn next(&mut self, quiet: Duration) -> Result<Option<RecordedFrame>, HarnessError> {
         loop {
             let frame = match tokio::time::timeout(quiet, self.stream.next()).await {
                 Err(_) => return Ok(None),
@@ -63,21 +71,25 @@ impl Recording {
                 }
                 Ok(Ok(Some(frame))) => frame,
             };
+            let arrival = self.attached_at.elapsed();
             let frame: Value = serde_json::from_slice(&frame)
                 .map_err(|error| HarnessError::new(format!("an undecodable frame: {error}")))?;
             if frame.get("event").is_some() {
-                return Ok(Some(frame));
+                return Ok(Some(RecordedFrame { frame, arrival }));
             }
         }
     }
 
     /// Frames until one matches `until`, which is included, within the shared hang guard.
-    async fn until(&mut self, until: impl Fn(&Value) -> bool) -> Result<Vec<Value>, HarnessError> {
+    async fn until(
+        &mut self,
+        until: impl Fn(&Value) -> bool,
+    ) -> Result<Vec<RecordedFrame>, HarnessError> {
         let mut frames = Vec::new();
         let deadline = Instant::now() + broca_test_support::EVENT_HANG_GUARD;
         while Instant::now() < deadline {
             if let Some(frame) = self.next(QUIET).await? {
-                let done = until(&frame);
+                let done = until(&frame.frame);
                 frames.push(frame);
                 if done {
                     return Ok(frames);
@@ -90,7 +102,7 @@ impl Recording {
     }
 
     /// Frames until the stream is quiet.
-    async fn quiet(&mut self) -> Result<Vec<Value>, HarnessError> {
+    async fn quiet(&mut self) -> Result<Vec<RecordedFrame>, HarnessError> {
         let mut frames = Vec::new();
         while let Some(frame) = self.next(QUIET).await? {
             frames.push(frame);
@@ -106,6 +118,28 @@ impl Recording {
 
 fn event_type(frame: &Value) -> &str {
     frame["event"]["type"].as_str().unwrap_or_default()
+}
+
+fn replay(before: Vec<Value>, snapshot: Vec<RecordedFrame>, source: ReplaySource) -> Replay {
+    let (snapshot, arrivals): (Vec<_>, Vec<_>) = snapshot
+        .into_iter()
+        .map(|record| (record.frame, record.arrival))
+        .unzip();
+    let replay = Replay::new(before, snapshot, source);
+    if check_replay(&replay).is_err() {
+        eprintln!("block-order snapshot rejected by rule 8 ({source:?}):");
+        for (index, (frame, arrival)) in replay.snapshot.iter().zip(arrivals).enumerate() {
+            eprintln!(
+                "  index={index} seq={} kind={} event={} order={} attach_elapsed_us={}",
+                frame["seq"],
+                frame["kind"],
+                event_type(frame),
+                frame["event"]["order"],
+                arrival.as_micros(),
+            );
+        }
+    }
+    replay
 }
 
 fn send(session: &str, n: u32) -> Value {
@@ -222,7 +256,10 @@ pub(super) async fn observe(
     started(&route, send(&session, 1)).await?;
     let frames = recorder
         .until(|frame| event_type(frame) == "run_finished")
-        .await?;
+        .await?
+        .into_iter()
+        .map(|record| record.frame)
+        .collect::<Vec<_>>();
     let mid = frames
         .iter()
         .find(|frame| event_type(frame) == "tool_started")
@@ -237,15 +274,18 @@ pub(super) async fn observe(
     subject.await_model_step(&session).await?;
     let held = recorder
         .until(|frame| event_type(frame) == "text_delta")
-        .await?;
+        .await?
+        .into_iter()
+        .map(|record| record.frame)
+        .collect::<Vec<_>>();
     let mut attacher = Recording::open(&route, &request).await?;
     let snapshot = attacher.quiet().await?;
     attacher.close(&route).await;
     let replayed_control = snapshot
         .iter()
-        .take_while(|frame| frame["kind"] == "control")
+        .take_while(|record| record.frame["kind"] == "control")
         .count();
-    let attach = Replay::new(
+    let attach = replay(
         held.clone(),
         snapshot,
         ReplaySource::LiveAttach { replayed_control },
@@ -255,20 +295,20 @@ pub(super) async fn observe(
         Ok(Reply::Response(_)) => {}
         other => return Err(HarnessError::new(format!("run.cancel: {other:?}"))),
     }
-    let reset = recorder
+    let mut before_reset = recorder
         .until(|frame| event_type(frame) == "display_reset")
         .await?;
-    let mut reset_snapshot = vec![reset.last().cloned().expect("the reset was recorded")];
+    let mut reset_snapshot = vec![before_reset.pop().expect("the reset was recorded")];
     reset_snapshot.extend(
         recorder
             .quiet()
             .await?
             .into_iter()
-            .filter(|frame| frame["kind"] == "display"),
+            .filter(|record| record.frame["kind"] == "display"),
     );
     let mut before = held;
-    before.extend(reset[..reset.len() - 1].iter().cloned());
-    let withdrawn = Replay::new(
+    before.extend(before_reset.into_iter().map(|record| record.frame));
+    let withdrawn = replay(
         before,
         reset_snapshot,
         ReplaySource::Reset {
@@ -289,7 +329,7 @@ pub(super) async fn observe(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_block_order_fixture_passes_the_kit_checks() {
     use cortexkit_role_llm_runner_conformance::block_order::{
-        check_announcement_order, check_replay, check_storage,
+        check_announcement_order, check_storage,
     };
     assert!(
         sibling_bin("ck-subc", "SUBC_CORE_BIN").exists(),

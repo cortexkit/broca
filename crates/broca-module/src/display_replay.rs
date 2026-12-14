@@ -337,8 +337,9 @@ impl DisplaySender {
         }
     }
 
-    /// Registers an ordered-lane receiver and returns the ordered replay: a reset, the run's
-    /// status, then every unfinished message's announcements and words. Under the same lock as
+    /// Registers an ordered-lane receiver and returns the ordered replay: a reset, then every
+    /// unfinished message's announcements and words. A retry status isn't part of block replay;
+    /// `session.head` carries the current wait. Registration and replay take the same lock as
     /// publication, so the replay ends exactly where the receiver starts.
     pub(crate) fn subscribe_ordered_snapshot(
         &self,
@@ -346,7 +347,6 @@ impl DisplaySender {
         let state = self.state.lock().unwrap();
         let rx = self.ordered.subscribe();
         let mut events = vec![DisplayEvent::DisplayReset];
-        events.extend(state.run_status());
         state.ordered.replay(&mut events);
         (rx, events)
     }
@@ -515,13 +515,12 @@ mod tests {
     }
 
     use super::*;
+    use broca_core::provider::LiveStepProgress;
+    use broca_protocol::provider::{AwaitParty, RunAwaits};
 
-    #[test]
-    fn run_awaits_snapshot_reads_the_current_slot_without_retaining_a_finished_step() {
-        use broca_protocol::provider::{AwaitParty, RunAwaits};
-        let display = DisplaySender::new(16);
-        let progress = Arc::new(Mutex::new(Some(broca_protocol::provider::InFlightStep {
-            retry_awaits: None,
+    fn step_progress(wait: Option<RunAwaits>) -> LiveStepProgress {
+        Arc::new(Mutex::new(Some(broca_protocol::provider::InFlightStep {
+            retry_awaits: wait.map(Box::new),
             report_awaits: true,
             step_id: broca_protocol::StepId(1),
             started_at_ms: 1,
@@ -532,7 +531,13 @@ mod tests {
             max_content_gap_ms: None,
             max_content_gap_ended_at_ms: None,
             request: Default::default(),
-        })));
+        })))
+    }
+
+    #[test]
+    fn run_awaits_snapshot_reads_the_current_slot_without_retaining_a_finished_step() {
+        let display = DisplaySender::new(16);
+        let progress = step_progress(None);
         display.set_run_status_source(broca_protocol::RunId("r1".into()), &progress);
         let _ = display.send(Arc::new(DisplayEvent::DisplayReset));
         let now = crate::store_awaits::now_ms();
@@ -564,6 +569,28 @@ mod tests {
             .iter()
             .all(|event| !matches!(event, DisplayEvent::RunStatus { .. })));
     }
+
+    #[test]
+    fn ordered_attach_during_a_retry_wait_does_not_replay_run_status() {
+        let display = DisplaySender::new(8);
+        let mut wait = RunAwaits::new(AwaitParty::Runner, 1);
+        wait.next_ms = Some(2_001);
+        let progress = step_progress(Some(wait));
+        let run_id = broca_protocol::RunId("r1".into());
+        display.set_run_status_source(run_id.clone(), &progress);
+
+        // The retry slot is already visible when the receiver and its replay are taken.
+        let (mut live, snapshot) = display.subscribe_ordered_snapshot();
+        assert_eq!(snapshot, [DisplayEvent::DisplayReset]);
+
+        progress.lock().unwrap().as_mut().unwrap().retry_awaits = None;
+        let status = Arc::new(broca_protocol::provider::retry_status_display(
+            run_id, None, 2_001,
+        ));
+        send_ordered_to(&display, 0, Arc::clone(&status));
+        assert_eq!(live.try_recv().unwrap(), (0, status));
+    }
+
     fn text(part: u64, delta: &str) -> Arc<DisplayEvent> {
         Arc::new(DisplayEvent::TextDelta {
             mid: Some("m7".into()),
