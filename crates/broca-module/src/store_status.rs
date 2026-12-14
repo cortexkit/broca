@@ -1292,8 +1292,7 @@ async fn run_facts_from<B: SessionBackend>(
     status_only: bool,
 ) -> Result<Option<RunFacts>, StatusError> {
     let status_at = status_only.then(|| source.position());
-    // The import's final reply can read differently once a view is installed or a later run
-    // starts. Don't reuse a cached result from the other display policy.
+    // Keep cached results tied to the import display policy used to build their reply.
     let clean_imports = crate::store_exposure::clean_imports(source.operations());
     let key = settled.map(|(_, addr)| {
         (

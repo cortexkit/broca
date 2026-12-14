@@ -1331,8 +1331,8 @@ fn shape_name(shape: MoveListShape) -> &'static str {
     }
 }
 
-/// The reply an import's receipt stands for, with the session's history version as the
-/// llm-runner surface serves it (from `stored_history_version`, the head's) and incarnation.
+/// The reply an import's receipt stands for, with the base llm-runner history version and the
+/// session's incarnation. The offset for displaying imported replies applies to history reads.
 pub fn reply_of(
     receipt: &ImportReceipt,
     stored_history_version: u64,

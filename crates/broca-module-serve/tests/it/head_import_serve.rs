@@ -47,6 +47,9 @@ fn stamp(owner: Principal) -> ScopeStamp {
 struct HeadRunner {
     calls: Arc<std::sync::Mutex<Vec<broca_protocol::request::CallOptions>>>,
     setups: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    next_model_gate:
+        Arc<std::sync::Mutex<Option<Arc<dyn broca_session_loop::run::ModelCallReady>>>>,
+    reply_text: Arc<std::sync::Mutex<Option<&'static str>>>,
 }
 
 #[async_trait]
@@ -87,6 +90,9 @@ impl RunExecutor for HeadRunner {
         out: mpsc::Sender<OutputEvent>,
     ) -> broca_module::executor::StoreRunEnd {
         use broca_module::executor::{StoreRunEnd, StoreRunError};
+        use broca_protocol::{
+            AssistantMessage, ContentBlock, MessageId, NormalizedEvent, ProviderControl,
+        };
         let broca_module::executor::StoreRunJob {
             mut req,
             mut control,
@@ -95,13 +101,27 @@ impl RunExecutor for HeadRunner {
             ..
         } = job;
         control.admitted_context_limit = Some(200_000);
-        let provider = broca_core::provider::StubProvider::new(vec![vec![
-            broca_protocol::NormalizedEvent::Control(broca_protocol::ProviderControl::Finished {
-                usage: Default::default(),
-                finish_reason: broca_protocol::content::FinishReason::Stop,
-                retries_used: 0,
-            }),
-        ]]);
+        let model_call_ready = self.next_model_gate.lock().unwrap().take();
+        let mut reply = Vec::new();
+        if let Some(text) = *self.reply_text.lock().unwrap() {
+            reply.push(NormalizedEvent::Control(
+                ProviderControl::AssistantMessage {
+                    message: AssistantMessage {
+                        message_id: MessageId(format!(
+                            "native-{}",
+                            self.calls.lock().unwrap().len()
+                        )),
+                        content: vec![ContentBlock::Text { text: text.into() }],
+                    },
+                },
+            ));
+        }
+        reply.push(NormalizedEvent::Control(ProviderControl::Finished {
+            usage: Default::default(),
+            finish_reason: broca_protocol::content::FinishReason::Stop,
+            retries_used: 0,
+        }));
+        let provider = broca_core::provider::StubProvider::new(vec![reply]);
         let result = async {
             let admission = broca_session_loop::admit::admission(
                 &mut req,
@@ -136,7 +156,7 @@ impl RunExecutor for HeadRunner {
                 auth_selection: None,
                 step_progress: None,
                 accepting_drain: None,
-                model_call_ready: None,
+                model_call_ready,
                 shutdown_seal: None,
                 pause_for_auth_at_start: None,
                 account_continue: None,

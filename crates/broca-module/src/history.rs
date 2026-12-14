@@ -51,7 +51,7 @@ struct Cursor {
 }
 
 /// A `session.history` page cursor, bound to `history_version` as the page serves it. On the new
-/// storage that is the served version (`store_exposure::served_history_version`), never the
+/// storage that is the displayed version (`store_exposure::display_history_version`), never the
 /// stored one: a cursor taken before replies were served cleaned, used after, would join a page
 /// of uncleaned text to a page of cleaned text, so it expires (`cursor_expired`) and the client
 /// starts its paged read again, as the raised version asks of its cache.

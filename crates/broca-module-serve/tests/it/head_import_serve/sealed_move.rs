@@ -6,6 +6,8 @@ use tokio::io::AsyncWriteExt as _;
 
 const PAGE: &str = OP_HARNESS_MOVE_LIST_PAGE;
 
+mod imported_display;
+
 fn write_json(path: &Path, value: &Value) -> String {
     let bytes = serde_json::to_vec(value).unwrap();
     std::fs::write(path, &bytes).unwrap();
@@ -13,8 +15,11 @@ fn write_json(path: &Path, value: &Value) -> String {
 }
 
 fn move_params(rig: &Rig, extra: usize) -> Value {
+    move_params_with_export(rig, extra, serde_json::from_slice(&export()).unwrap())
+}
+
+fn move_params_with_export(rig: &Rig, extra: usize, mut export: Value) -> Value {
     let mut params = rig.import_params("move-1");
-    let mut export: Value = serde_json::from_slice(&export()).unwrap();
     let messages = export["messages"].as_array_mut().unwrap();
     messages.insert(2, json!({"id":"msg_idle","type":"idle"}));
     for i in 0..extra {

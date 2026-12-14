@@ -3,7 +3,7 @@
 //! **Replies.** The model is shown a number in front of each part (`§N§`) and often starts its
 //! own reply with one. The stored message keeps what the model wrote; every caller-facing
 //! exposure of it serves the text cleaned of tag notation when its run cleans replies, or when
-//! an imported reply is shown in a session using part numbers. [`served_message`] cleans for
+//! the reply came from a file import. [`served_message`] cleans for
 //! `session.read` in every mode, `session.history` (whose pages are `session.read` pages), and
 //! the final message `run.result` and `send.status` carry. Only the model's text parts change;
 //! ids, ordinals, part keys and tags don't. Subscribers' `assistant_message` units still carry
@@ -40,18 +40,16 @@ const IMPORT_DISPLAY_EPOCH: u64 = 1 << 52;
 
 /// The base llm-runner history version for a session whose head stores `stored`.
 ///
-/// Use it only where a client caches what it reads by version: the `history_version` that
-/// `session.read`, `session.head`, `session.history` (and its cursors) and an import's reply
-/// serve, and the version a caller sends back with `after_mid`. Never use it for anything that
-/// scopes an id or names stored state: output-reference ids, subscribe cursors and compaction
-/// entries name the stored transcript and keep the stored version.
+/// An import reply carries this base version. Reads that cache the displayed history, such as
+/// `session.read`, `session.head` and `session.history`, use [`display_history_version`] instead.
+/// Neither version scopes an id or names stored state: output-reference ids, subscribe cursors
+/// and compaction entries name the stored transcript and keep the stored version.
 pub fn served_history_version(stored: u64) -> u64 {
     stored.saturating_add(EXPOSURE_EPOCH)
 }
 
-/// A policy flip changes the displayed version even without a revert. Turning cleaning off can
-/// revisit an earlier value if the stored version did not advance; at that value the same stored
-/// bytes are served again, and the client sees a version change at each flip.
+/// An imported session serves the additional offset for the lifetime of that history. It stays
+/// in the same version range when runs start or end and when the compaction view changes.
 pub(crate) fn display_history_version(stored: u64, clean_imports: bool) -> u64 {
     let version = served_history_version(stored);
     if clean_imports {
@@ -70,22 +68,11 @@ pub fn stored_history_version(served: u64) -> Option<u64> {
     base.checked_sub(EXPOSURE_EPOCH)
 }
 
-/// An import seed has no render plan. A view installed before the first model step lets a
-/// moved session show clean replies before its first run. A real run freezes its `render_tags`
-/// choice, including the plan's setting, directly on its start record.
+/// Imported replies can contain part numbers from the original chat. Cleaning them is a
+/// display rule for file imports, independent of how this runner numbers parts. The import's
+/// id map still identifies that history after the seed run is replaced.
 pub(crate) fn clean_imports(operations: &Operations) -> bool {
     operations.imported_ids.is_some()
-        && (operations
-            .view_applied
-            .as_ref()
-            .is_some_and(|view| view.step_id == 0 && view.view.version == 1)
-            || operations
-                .run
-                .as_ref()
-                .and_then(|run| run.start.as_ref())
-                .and_then(|start| start.run_choices.as_ref())
-                .and_then(|choices| choices["config"]["render_tags"].as_bool())
-                == Some(true))
 }
 
 /// This policy is for display only. Imported entries have no writing run; native entries

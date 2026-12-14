@@ -121,13 +121,24 @@ async fn stored_reply(store: &Side) -> (Vec<u8>, String, Value, u64) {
 }
 
 #[tokio::test]
-async fn an_installed_view_cleans_imported_replies_without_rewriting_history() {
+async fn imported_replies_stay_clean_when_a_view_is_installed_without_rewriting_history() {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+
     let store = side(Vec::new(), false, true).await;
     let _source = import(&store).await;
-    let raw_version = assert_display(&store, &RAW).await;
+    let clean_version = assert_display(&store, &CLEAN).await;
+    let original = stored_reply(&store).await;
+    let raw_version = crate::store_exposure::served_history_version(original.3);
+    assert_eq!(clean_version, raw_version + (1 << 52));
+
+    // A client may still hold a page or cursor from when the same history was served raw.
     let page = store.history(json!({"limit": 1})).await.unwrap();
     let older = page["older"].as_str().expect("there is an older message");
-    let original = stored_reply(&store).await;
+    let mut raw_cursor: Value =
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(older).unwrap()).unwrap();
+    raw_cursor["history_version"] = json!(raw_version);
+    let raw_cursor = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&raw_cursor).unwrap());
+
     let view = broca_core::compaction_v2::protocol::view::View::seal(1, Vec::new());
     assert!(matches!(
         store
@@ -138,8 +149,7 @@ async fn an_installed_view_cleans_imported_replies_without_rewriting_history() {
         StoreOutcome::ViewInstalled(_)
     ));
 
-    let clean_version = assert_display(&store, &CLEAN).await;
-    assert!(clean_version > raw_version);
+    assert_eq!(assert_display(&store, &CLEAN).await, clean_version);
     assert_eq!(stored_reply(&store).await, original);
     assert_eq!(
         crate::store_exposure::stored_history_version(raw_version),
@@ -157,7 +167,7 @@ async fn an_installed_view_cleans_imported_replies_without_rewriting_history() {
         Err(ServeError::HistoryChanged)
     ));
     assert!(matches!(
-        store.history(json!({"cursor": older})).await,
+        store.history(json!({"cursor": raw_cursor})).await,
         Err(crate::history::HistoryError::Refused {
             code: "cursor_expired",
             ..
@@ -176,7 +186,7 @@ async fn a_numbered_run_reprefixes_imported_replies_only_in_the_request() {
     )
     .await;
     let _source = import(&store).await;
-    let raw_version = assert_display(&store, &RAW).await;
+    let clean_version = assert_display(&store, &CLEAN).await;
     let mut submission = untooled("Continue.");
     submission.principal = Some(core());
     submission.scope = broca_protocol::SendScope::Stamped(broca_protocol::BindScope {
@@ -216,7 +226,7 @@ async fn a_numbered_run_reprefixes_imported_replies_only_in_the_request() {
         .collect();
     assert_eq!(reply, ["§42§ Kept.", "§43§ Renumbered."], "{request}");
 
-    assert!(assert_display(&store, &CLEAN).await > raw_version);
+    assert_eq!(assert_display(&store, &CLEAN).await, clean_version);
     let result = store
         .registry
         .run_result(&store.key, RunId("r-native".into()))

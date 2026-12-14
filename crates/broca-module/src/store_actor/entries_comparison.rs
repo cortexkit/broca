@@ -1686,6 +1686,10 @@ async fn a_reply_its_run_doesnt_clean_is_served_as_stored() {
         .read(SessionReadRequest::new(store.key.clone(), Some(1), None))
         .await
         .unwrap();
+    assert_eq!(
+        read.history_version, 1,
+        "a native session keeps the base version"
+    );
     let read = serde_json::to_value(&read).unwrap();
     assert_eq!(
         assistant_texts(read["messages"].as_array().unwrap()),
