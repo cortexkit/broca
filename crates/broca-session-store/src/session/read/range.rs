@@ -6,6 +6,9 @@ use crate::record::EntryFacts;
 use crate::session::stored::{read_block, read_layout, Place};
 use crate::session::StoredLedger;
 
+mod batch;
+use batch::BlockBatch;
+
 type BlockFacts = Arc<[(u64, Arc<EntryFacts>)]>;
 
 /// A batch seeks announcing seqs in order. Keep the facts from a few adjacent blocks so that
@@ -95,6 +98,8 @@ impl<'a, B: SessionBackend> SealedRange<'a, B> {
             key: &key,
             fanout: crate::directory::FANOUT,
         };
+        // A request for all entries of a short transcript is still a small read.
+        let batch_reads = limit >= 1024 && self.window - next >= 1024;
         while next < self.window && out.len() < limit {
             let sought = next;
             let damaged =
@@ -109,6 +114,7 @@ impl<'a, B: SessionBackend> SealedRange<'a, B> {
                 .await?
                 .ok_or_else(damaged)?;
             let mut position = segment.block_for_ordinal(next).ok_or_else(damaged)?;
+            let mut batch: Option<BlockBatch> = None;
             // Read on through the segment's blocks while the page wants more.
             while position < segment.index.blocks.len() && next < self.window && out.len() < limit {
                 let first = segment.index.blocks[position]
@@ -116,18 +122,38 @@ impl<'a, B: SessionBackend> SealedRange<'a, B> {
                     .expect("block_for_ordinal only answers when every block has an ordinal");
                 let mut conversation = self.rules.empty();
                 conversation.placed = first - 1;
-                for (_, record) in read_block(
-                    self.place.backend,
-                    self.place.addr,
-                    &entry.object,
-                    &segment,
-                    position,
-                    &key,
-                )
-                .await?
-                .into_iter()
-                .filter(|(seq, _)| entry.keeps(*seq))
-                {
+                let records = if batch_reads {
+                    if batch.as_ref().is_none_or(|batch| batch.end == position) {
+                        let before = self
+                            .window
+                            .min(next.saturating_add((limit - out.len()) as u64));
+                        batch = Some(
+                            BlockBatch::read(
+                                &self.place,
+                                &entry.object,
+                                &segment,
+                                position,
+                                before,
+                            )
+                            .await?,
+                        );
+                    }
+                    batch
+                        .as_ref()
+                        .unwrap()
+                        .block(&segment, position, &key, &entry.object)?
+                } else {
+                    read_block(
+                        self.place.backend,
+                        self.place.addr,
+                        &entry.object,
+                        &segment,
+                        position,
+                        &key,
+                    )
+                    .await?
+                };
+                for (_, record) in records.into_iter().filter(|(seq, _)| entry.keeps(*seq)) {
                     conversation
                         .apply(&record)
                         .map_err(|e| SessionError::Fold(format!("conversation: {e:?}")))?;

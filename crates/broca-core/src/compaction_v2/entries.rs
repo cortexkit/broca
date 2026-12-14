@@ -308,12 +308,24 @@ pub fn project(
                     Seal::None,
                 ),
             };
-            parts.push(Part::new(index.to_string(), body).with_seal(seal));
+            let part = Part::new(index.to_string(), body);
+            parts.push(if seal.is_none() {
+                part
+            } else {
+                part.with_seal(seal)
+            });
         }
-        let mut entry = Entry::new(facts.ordinal, &facts.mid, role, facts.written_at, parts);
-        if let Some(notice) = &facts.notice {
-            entry = entry.with_notice(notice.clone());
-        }
+        // Numbering computes the checksum of the finished entry. Don't hash the full bodies
+        // before their tags and notice are in place.
+        let mut entry = Entry::new(
+            facts.ordinal,
+            &facts.mid,
+            role,
+            facts.written_at,
+            Vec::new(),
+        );
+        entry.parts = parts;
+        entry.notice.clone_from(&facts.notice);
         // Attribution is outside every checksum, so setting it never moves the digest.
         entry.speaks_for = facts.speaks_for.clone();
         entry.completed_at =

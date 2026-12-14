@@ -14,22 +14,44 @@ use tokio::sync::oneshot;
 use super::super::tests::{bind, deployment, send_planned, triple, Commands, Hold, ADDR};
 use super::super::StoreActor;
 
+#[path = "apply_view_reads/broad.rs"]
+mod broad;
+
 const SEALED: u64 = 24_576;
 const NAMED: usize = 256;
 
+#[derive(Clone, Copy, Debug)]
+enum ViewCut {
+    Window,
+    Sealed,
+    None,
+}
+
 /// A long sealed transcript with native message IDs and a small open window. Write directly so
 /// this test measures view acceptance, not thousands of model calls to seed the history.
-async fn history(session: &mut Session<&MemoryBackend>) -> Vec<Edit> {
+async fn history(
+    session: &mut Session<&MemoryBackend>,
+    sealed: u64,
+    named: usize,
+    shape: ViewCut,
+) -> Vec<Edit> {
     use broca_protocol::content::{Message, Role};
 
     let placed = session.conversation.placed;
     let mut mids = vec![String::new(); placed as usize];
     let mut cut = 0;
-    let text = "an older conversation message with some content to compact ".repeat(12);
-    let batches = (placed + 1..=SEALED)
+    let text = if sealed == SEALED {
+        "an older conversation message with some content to compact ".repeat(12)
+    } else {
+        "Earlier context.".to_owned()
+    };
+    let batches = (placed + 1..=sealed)
         .step_by(256)
-        .map(|first| (first, (first + 255).min(SEALED)))
-        .chain([(SEALED + 1, SEALED + 8)]);
+        .map(|first| (first, (first + 255).min(sealed)))
+        .chain([(
+            sealed + 1,
+            sealed + if sealed == SEALED { 8 } else { 6_380 },
+        )]);
     for (first, last) in batches {
         let mut records = Vec::new();
         for ordinal in first..=last {
@@ -82,7 +104,7 @@ async fn history(session: &mut Session<&MemoryBackend>) -> Vec<Edit> {
             })));
         }
         let seq = session.append(&records, false).await.unwrap();
-        if first == SEALED + 1 {
+        if first == sealed + 1 {
             cut = seq;
         }
     }
@@ -91,7 +113,7 @@ async fn history(session: &mut Session<&MemoryBackend>) -> Vec<Edit> {
         vec![Edit::new(
             1,
             EditOp::Cut {
-                through: mids[SEALED as usize - 1].clone(),
+                through: mids[sealed as usize - 1].clone(),
             },
         )],
     );
@@ -117,8 +139,8 @@ async fn history(session: &mut Session<&MemoryBackend>) -> Vec<Edit> {
         .append(
             &[Record::Marker(Marker {
                 view_version: first_view.version,
-                first_kept_mid: mids[SEALED as usize].clone(),
-                first_kept_ordinal: SEALED + 1,
+                first_kept_mid: mids[sealed as usize].clone(),
+                first_kept_ordinal: sealed + 1,
                 checkpoint: 0,
                 harness: Some(key.harness),
                 session: Some(key.session),
@@ -127,15 +149,20 @@ async fn history(session: &mut Session<&MemoryBackend>) -> Vec<Edit> {
         )
         .await
         .unwrap();
-    let first = SEALED / 2;
+    let first = sealed / 2;
     let replaced =
-        broca_session_loop::entries::project(&session.entries(SEALED + 3, 1).await.unwrap()[0])
+        broca_session_loop::entries::project(&session.entries(sealed + 3, 1).await.unwrap()[0])
             .unwrap();
     let mut edits = vec![
         Edit::new(
             2,
             EditOp::Cut {
-                through: mids[SEALED as usize + 1].clone(),
+                through: mids[if matches!(shape, ViewCut::Sealed) {
+                    sealed as usize - 1
+                } else {
+                    sealed as usize + 1
+                }]
+                .clone(),
             },
         ),
         Edit::new(
@@ -151,13 +178,13 @@ async fn history(session: &mut Session<&MemoryBackend>) -> Vec<Edit> {
         Edit::new(
             2,
             EditOp::Insert {
-                at: InsertAt::Before(mids[SEALED as usize + 3].clone()),
+                at: InsertAt::Before(mids[sealed as usize + 3].clone()),
                 message: InsertedMessage::new("summary", ViewRole::User, vec!["Summary.".into()]),
             },
         ),
     ];
     edits.extend(
-        mids[first as usize - 1..][..NAMED]
+        mids[first as usize - 1..][..named]
             .iter()
             .cloned()
             .map(|mid| Edit::new(2, EditOp::Drop { mid, part: None })),
@@ -173,7 +200,25 @@ async fn history(session: &mut Session<&MemoryBackend>) -> Vec<Edit> {
         )
         .await
         .unwrap();
-    assert_eq!(session.conversation.window_start(), SEALED + 1);
+    assert_eq!(session.conversation.window_start(), sealed + 1);
+    if matches!(shape, ViewCut::None) {
+        edits.remove(0);
+    }
+    if sealed > SEALED {
+        edits.extend((0..165).map(|i| {
+            Edit::new(
+                2,
+                EditOp::Insert {
+                    at: InsertAt::Before(mids[sealed as usize + 3 + i].clone()),
+                    message: InsertedMessage::new(
+                        format!("summary-{i}"),
+                        ViewRole::User,
+                        vec!["Summary.".into()],
+                    ),
+                },
+            )
+        }));
+    }
     edits
 }
 
@@ -262,7 +307,7 @@ async fn apply_view_batches_named_sealed_reads_while_active_and_idle() {
     completed(&commands, "seed").await;
     drop(commands);
     let mut session = seeded.await.unwrap();
-    let edits = history(&mut session).await;
+    let edits = history(&mut session, SEALED, NAMED, ViewCut::Window).await;
     let names = backend.object_names(&addr);
     let transcript = names.iter().find(|name| name.ends_with("/t")).unwrap();
     let segment = backend
@@ -347,4 +392,67 @@ async fn apply_view_batches_named_sealed_reads_while_active_and_idle() {
         assert!(decodes <= 2 * distinct && pages <= 1,
             "{phase}: {decodes} decodes for {distinct} blocks, {pages} reads of the transcript directory page");
     }
+}
+
+#[tokio::test]
+#[ignore = "seeds 400,000 encrypted messages to measure apply latency and peak memory"]
+async fn apply_view_measure_large_encrypted_history() {
+    let backend: &'static MemoryBackend = Box::leak(Box::default());
+    let session = Session::create(
+        backend,
+        SessionAddr(ADDR.into()),
+        triple(),
+        &deployment().creating(broca_session_store::keys::Cipher::XChaCha20Poly1305),
+        false,
+    )
+    .await
+    .unwrap();
+    let parts = SharedParts::new(Box::<MemoryParts>::default());
+    let (commands, seeded) = spawn(session, parts.clone(), None, None);
+    let sent = send_planned(
+        &commands,
+        "seed",
+        untooled("start"),
+        "plan-1",
+        Some(compacting_manifest(false)),
+    )
+    .await;
+    assert!(matches!(sent, SendOutcome::Active { .. }), "{sent:?}");
+    completed(&commands, "seed").await;
+    drop(commands);
+    let mut session = seeded.await.unwrap();
+    let shape = match std::env::var("BROCA_MEASURE_SHAPE").as_deref() {
+        Ok("none") => ViewCut::None,
+        Ok("window") => ViewCut::Window,
+        Ok("sealed") | Err(_) => ViewCut::Sealed,
+        Ok(other) => panic!("unknown cut shape {other}"),
+    };
+    let edits = history(&mut session, 393_620, 403, shape).await;
+    let (commands, served) = spawn(session, parts, None, None);
+    backend.trace_object_reads();
+    let started = std::time::Instant::now();
+    let (reply, answer) = oneshot::channel();
+    commands
+        .send(LineageCmd::Store {
+            command: StoreCommand::ApplyView(Box::new(ApplyViewCommand {
+                view: to_raw_value(&View::seal(2, edits)).unwrap(),
+                caller: Some("ck-mc".into()),
+            })),
+            reply,
+        })
+        .unwrap();
+    let outcome = answer.await.unwrap();
+    let elapsed = started.elapsed();
+    let trace = backend.take_object_read_trace();
+    let ranges = trace
+        .iter()
+        .filter(|read| read.range.is_some() && read.name.ends_with("/t"))
+        .count();
+    assert!(
+        matches!(&outcome, StoreOutcome::ViewApplied(answer) if answer == r#"{"answer":"accepted"}"#),
+        "{outcome:?}"
+    );
+    eprintln!("{shape:?}: {outcome:?}, {ranges} sealed transcript range reads in {elapsed:?}");
+    drop(commands);
+    served.await.unwrap();
 }

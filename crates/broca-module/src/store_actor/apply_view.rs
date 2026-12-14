@@ -246,7 +246,19 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let plan_version = v2::conditions::ViewPlanVersion::of_run(start.compaction_plan_version);
         let started = Instant::now();
         let prepared = async {
+            #[cfg(test)]
+            let substep = Instant::now();
             let entries = self.entries_to_check(received.view()).await?;
+            #[cfg(test)]
+            if crate::store_read::transcript_len(&self.session) > 300_000 {
+                eprintln!(
+                    "entries_to_check {:?} ({})",
+                    substep.elapsed(),
+                    entries.len()
+                );
+            }
+            #[cfg(test)]
+            let substep = Instant::now();
             let floor = broca_session_loop::run::signed_floor(
                 &self.session,
                 &self.parts,
@@ -254,12 +266,28 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             )
             .await
             .map_err(|error| format!("{error:?}"))?;
+            #[cfg(test)]
+            if crate::store_read::transcript_len(&self.session) > 300_000 {
+                eprintln!("signed_floor {:?} ({floor:?})", substep.elapsed());
+            }
+            #[cfg(test)]
+            let substep = Instant::now();
             let floor =
                 broca_session_loop::compaction::floor_through(&self.session, &entries, floor)
                     .await
                     .map_err(|error| format!("{error:?}"))?;
+            #[cfg(test)]
+            if crate::store_read::transcript_len(&self.session) > 300_000 {
+                eprintln!("floor_through {:?} ({floor:?})", substep.elapsed());
+            }
+            #[cfg(test)]
+            let substep = Instant::now();
             let conditions =
                 v2::host::conditions(&config, &entries, false, None, floor.as_deref())?;
+            #[cfg(test)]
+            if crate::store_read::transcript_len(&self.session) > 300_000 {
+                eprintln!("conditions {:?}", substep.elapsed());
+            }
             #[cfg(test)]
             self.check_alike_against_every_entry(
                 &entries,
@@ -337,14 +365,23 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let Some(cut) = cut.filter(|_| window_start > 1) else {
             return crate::store_entries::all_entries(&self.session).await;
         };
-        let entries = self.window_and_named(named_mids([view])).await?;
-        if entries
-            .iter()
-            .any(|entry| &entry.mid == cut && entry.ordinal < window_start)
-        {
-            return crate::store_entries::all_entries(&self.session).await;
+        // Resolve just the cut before choosing a read. If it lands in sealed history, the full
+        // scan covers the other named entries too; reading and projecting them first is wasted.
+        let target = crate::store_read::served_compaction_entries_by_mid(
+            &self.session,
+            std::slice::from_ref(cut),
+        )
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+        if let Some(target) = target.iter().find(|entry| entry.ordinal < window_start) {
+            if &broca_session_loop::entries::project(target)?.mid == cut {
+                return crate::store_entries::all_entries(&self.session).await;
+            }
         }
-        Ok(entries)
+        let mut named = named_mids([view]);
+        // The cut target is either in the window, which is read in full, or missing.
+        named.retain(|mid| mid != cut);
+        self.window_and_named(named).await
     }
 
     /// The window's entries, after the earlier entries among `named`, in ordinal order: a
@@ -356,24 +393,22 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         named: Vec<String>,
     ) -> Result<Vec<v2::protocol::read::Entry>, String> {
         let window_start = self.session.conversation.window_start();
-        let project = |stored: Vec<broca_session_store::session::StoredEntry>| {
-            stored
-                .iter()
-                .map(broca_session_loop::entries::project)
-                .collect::<Result<Vec<_>, _>>()
-        };
         let read_error = |error| format!("{error:?}");
-        let mut entries = project(
-            crate::store_read::served_compaction_entries_by_mid(&self.session, &named)
-                .await
-                .map_err(read_error)?,
-        )?;
-        entries.retain(|entry| entry.ordinal < window_start);
-        entries.extend(project(
+        let sealed = crate::store_read::served_compaction_entries_by_mid(&self.session, &named)
+            .await
+            .map_err(read_error)?;
+        let mut entries = sealed
+            .iter()
+            .filter(|entry| entry.ordinal < window_start)
+            .map(broca_session_loop::entries::project)
+            .collect::<Result<Vec<_>, _>>()?;
+        for entry in
             crate::store_read::served_compaction_entries(&self.session, window_start, usize::MAX)
                 .await
-                .map_err(read_error)?,
-        )?);
+                .map_err(read_error)?
+        {
+            entries.push(broca_session_loop::entries::project(&entry)?);
+        }
         entries.sort_by_key(|entry| entry.ordinal);
         entries.dedup_by_key(|entry| entry.ordinal);
         Ok(entries)

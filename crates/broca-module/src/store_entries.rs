@@ -502,12 +502,64 @@ thread_local! {
 pub async fn all_entries<B: SessionBackend>(session: &Session<B>) -> Result<Vec<Entry>, String> {
     #[cfg(test)]
     WHOLE_READS.with(|reads| reads.set(reads.get() + 1));
-    crate::store_read::served_compaction_entries(session, 1, usize::MAX)
-        .await
-        .map_err(|error| format!("{error:?}"))?
-        .iter()
-        .map(project)
-        .collect()
+    #[cfg(test)]
+    let (mut read_time, mut project_time) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
+    // Keep the finished projection for the check, not a second copy of the entire decoded
+    // transcript alongside it. Each read still joins split tool turns before projection.
+    const SEALED_BATCH: usize = 8192;
+    let window = session.conversation.window_start();
+    let mut from = 1;
+    let mut entries = Vec::new();
+    let mut projection_error = None;
+    loop {
+        let limit = if from < window {
+            (window - from).min(SEALED_BATCH as u64) as usize
+        } else {
+            usize::MAX
+        };
+        #[cfg(test)]
+        let started = std::time::Instant::now();
+        let stored = crate::store_read::served_compaction_entries(session, from, limit)
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        #[cfg(test)]
+        {
+            read_time += started.elapsed();
+        }
+        let next = stored.last().map_or(window, |last| last.ordinal + 1);
+        #[cfg(test)]
+        let started = std::time::Instant::now();
+        // As with a single read, a storage error takes precedence over a projection error.
+        if projection_error.is_none() {
+            for entry in stored {
+                match project(&entry) {
+                    Ok(entry) => entries.push(entry),
+                    Err(error) => {
+                        projection_error = Some(error);
+                        break;
+                    }
+                }
+            }
+        }
+        #[cfg(test)]
+        {
+            project_time += started.elapsed();
+        }
+        if from >= window {
+            break;
+        }
+        from = next;
+    }
+    #[cfg(test)]
+    if entries.len() > 300_000 {
+        let structs = std::mem::size_of_val(entries.as_slice())
+            + entries
+                .iter()
+                .map(|entry| std::mem::size_of_val(entry.parts.as_slice()))
+                .sum::<usize>();
+        eprintln!("full read/fold: {read_time:?}; projection: {project_time:?}; entry and part structs: {structs} bytes");
+    }
+    projection_error.map_or(Ok(entries), Err)
 }
 
 #[cfg(test)]
