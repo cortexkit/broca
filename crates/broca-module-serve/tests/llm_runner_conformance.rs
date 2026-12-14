@@ -345,6 +345,8 @@ mod plan_notes;
 #[path = "llm_runner_conformance/tool_routes.rs"]
 mod tool_routes;
 
+#[path = "llm_runner_conformance/around_message.rs"]
+mod around_message;
 #[path = "llm_runner_conformance/block_order.rs"]
 mod block_order;
 #[path = "llm_runner_conformance/boundary_cancel.rs"]
