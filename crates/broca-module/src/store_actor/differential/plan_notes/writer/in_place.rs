@@ -2,7 +2,11 @@ use super::*;
 use broca_provider::{families::AnthropicMessages, wire::WireFamily};
 use broca_session_loop::Writer as _;
 
-fn compacted(text: &str, tools: &[&str], id: &str) -> broca_records::record::PlanManifest {
+pub(super) fn compacted(
+    text: &str,
+    tools: &[&str],
+    id: &str,
+) -> broca_records::record::PlanManifest {
     let mut value = plan(text, tools, None, None);
     value["compaction_item"] =
         serde_json::json!({"provider":"z-compactor", "preset":"default", "params":{}});
@@ -1207,7 +1211,7 @@ async fn preview_after_seal(read_fails: bool) {
     assert_eq!(sent["messages"].to_string().contains(NOTE), !read_fails);
 }
 
-struct Compactor;
+pub(super) struct Compactor;
 
 #[async_trait::async_trait]
 impl broca_core::CompactionPlane for Compactor {
@@ -1244,7 +1248,7 @@ impl broca_core::CompactionPlane for Compactor {
     }
 }
 
-async fn send_limited(
+pub(super) async fn send_limited(
     module: &Module,
     run: &str,
     first: Option<&broca_records::record::PlanManifest>,

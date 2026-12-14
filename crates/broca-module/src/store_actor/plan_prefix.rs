@@ -176,12 +176,14 @@ impl<B: SessionBackend + Send + Sync + 'static> HistoryPreview<'_, B> {
         {
             let config = broca_session_loop::run::run_config_of_start(&start, self.parts)
                 .map_err(|error| format!("read last sending run's render config: {error:?}"))?;
-            let configured_fallback = ["refusal_fallback", "refusal_fallback_plan"]
-                .into_iter()
-                .any(|field| !config.frozen_render_config[field].is_null());
-            // Before source sends had their own marker, absence did not distinguish a source
-            // send from a fallback. Neither route is evidence that the cache is lost.
-            if configured_fallback {
+            let frozen = &config.frozen_render_config;
+            let legacy_fallback = !frozen["refusal_fallback"].is_null();
+            let client_fallback =
+                !frozen[FrozenRenderConfig::REFUSAL_FALLBACK_PLAN_MEMBER].is_null();
+            // Client fallback attempts have named their target since the client plan was
+            // introduced, so an ordinary unmarked attempt sent on the primary route. Older
+            // legacy fallback attempts and early shutdown handovers did not name the target.
+            if legacy_fallback || (client_fallback && attempt.outcome == "sealed_in_flight") {
                 return Ok(None);
             }
         }
@@ -551,19 +553,34 @@ impl<B: SessionBackend + Send + Sync + 'static> super::StoreActor<B> {
             }
             let frozen = self.cache_send_render(send, &start).await?;
             // A model request or a cache-warming send can refresh the timestamp. The stored
-            // fact identifies its run but not which route reached the cache. If that run could
-            // use a refusal fallback, the primary route's reported lifetime is not enough.
-            if frozen.refusal_fallback.is_some() || frozen.refusal_fallback_plan.is_some() {
-                return None;
-            }
-            cache_lifetime(
-                frozen.cache.as_ref(),
-                frozen.family_id,
-                &start.model.provider_module_id,
-            )
+            // fact identifies its run but not the route. Expiry must hold even for the longest
+            // lived cache the run could have touched; an unknown lifetime prevents that proof.
+            let explicit_ttl =
+                |config: &FrozenRenderConfig, model: &ModelHandle| match cache_lifetime(
+                    config.cache.as_ref(),
+                    config.family_id,
+                    &model.provider_module_id,
+                ) {
+                    Some(CacheLifetime::Explicit(ttl)) => Some(ttl),
+                    Some(CacheLifetime::Implicit) | None => None,
+                };
+            let primary = explicit_ttl(&frozen, &start.model)?;
+            frozen
+                .refusal_fallback
+                .iter()
+                .map(Box::as_ref)
+                .chain(
+                    frozen
+                        .refusal_fallback_plan
+                        .iter()
+                        .flat_map(|plan| &plan.targets),
+                )
+                .try_fold(primary, |longest, fallback| {
+                    Some(longest.max(explicit_ttl(&fallback.frozen, &fallback.model)?))
+                })
         }
         .await;
-        matches!(lifetime, Some(CacheLifetime::Explicit(ttl)) if now_ms.saturating_sub(send.sent_at_ms) > ttl)
+        lifetime.is_some_and(|ttl| now_ms.saturating_sub(send.sent_at_ms) > ttl)
     }
 
     /// Walk back to the configuration in force when the cached prefix was sent, not when

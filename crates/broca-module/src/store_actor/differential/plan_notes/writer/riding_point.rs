@@ -444,6 +444,8 @@ enum Lifetime {
     Reported,
     Unreported,
     Implicit,
+    LegacyFallback(CacheTtl),
+    ClientFallback(Option<CacheTtl>),
 }
 
 #[tokio::test]
@@ -483,6 +485,37 @@ async fn a_recent_warm_prevents_a_run_start_cache_lapse() {
         false,
     )
     .await;
+}
+
+#[tokio::test]
+async fn a_reported_lapse_including_the_legacy_fallback_reconciles_the_pending_plan() {
+    cache_lapse(
+        Lifetime::LegacyFallback(CacheTtl::OneHour),
+        SENT_AT + 3_600_001,
+        None,
+        true,
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_reported_lapse_waits_for_the_longest_frozen_client_fallback_lifetime() {
+    for (elapsed, apply) in [(3_600_000, false), (3_600_001, true)] {
+        cache_lapse(
+            Lifetime::ClientFallback(Some(CacheTtl::OneHour)),
+            SENT_AT + elapsed,
+            None,
+            apply,
+            false,
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn a_client_fallback_without_a_reported_lifetime_cannot_prove_a_lapse() {
+    cache_lapse(Lifetime::ClientFallback(None), u64::MAX, None, false, false).await;
 }
 
 #[tokio::test]
@@ -681,11 +714,23 @@ async fn cache_lapse(
     apply: bool,
     capture: bool,
 ) {
-    use broca_provider::wire::{CacheClass, CachePolicy, CacheTtl, MarkerSyntax};
+    use broca_provider::{
+        families::anthropic_frozen_config,
+        wire::{RefusalFallbackConfig, RefusalFallbackPlan, RefusalFallbackRoute},
+    };
 
     let first = manifest(&plan("before", &["read"], None, None), "plan-1");
     let pending = manifest(&plan("after", &["read"], None, None), "plan-2");
-    let (model, mut frozen) = if matches!(lifetime, Lifetime::Implicit) {
+    let with_fallback = matches!(
+        lifetime,
+        Lifetime::LegacyFallback(_) | Lifetime::ClientFallback(_)
+    );
+    let (model, mut frozen) = if with_fallback {
+        (
+            ModelHandle::new("anthropic", "claude-opus-5-5"),
+            anthropic_frozen_config("claude-opus-5-5"),
+        )
+    } else if matches!(lifetime, Lifetime::Implicit) {
         (
             ModelHandle::new("openai", "gpt-4o"),
             openai_chat_frozen_config("gpt-4o"),
@@ -696,17 +741,50 @@ async fn cache_lapse(
             broca_provider::families::bedrock_frozen_config("claude-opus-5-5"),
         )
     };
-    frozen.cache = matches!(lifetime, Lifetime::Reported).then_some(CachePolicy {
+    let cache = |syntax, ttl| CachePolicy {
         version: 1,
         class: CacheClass::Markers {
-            syntax: MarkerSyntax::BedrockCachePoint,
-            ttl: CacheTtl::FiveMinutes,
+            syntax,
+            ttl,
             max_breakpoints: 4,
             lookback_blocks: 20,
             tail: None,
             omit_ttl: false,
         },
-    });
+    };
+    frozen.cache = if with_fallback {
+        let primary_ttl = match lifetime {
+            Lifetime::LegacyFallback(ttl) => ttl,
+            _ => CacheTtl::FiveMinutes,
+        };
+        let policy = |ttl| cache(MarkerSyntax::AnthropicCacheControl, ttl);
+        let mut fallback = anthropic_frozen_config("claude-opus-4-5");
+        fallback.cache = match lifetime {
+            Lifetime::LegacyFallback(ttl) => Some(policy(ttl)),
+            Lifetime::ClientFallback(ttl) => ttl.map(policy),
+            _ => unreachable!(),
+        };
+        let target = RefusalFallbackConfig {
+            model: ModelHandle::new("anthropic", "claude-opus-4-5"),
+            context_limit: None,
+            frozen: fallback,
+        };
+        if matches!(lifetime, Lifetime::LegacyFallback(_)) {
+            frozen.refusal_fallback = Some(Box::new(target));
+        } else {
+            frozen.refusal_fallback_plan = Some(Box::new(RefusalFallbackPlan {
+                routes: vec![RefusalFallbackRoute {
+                    category: "safety".into(),
+                    targets: vec![target.model.model_id.clone()],
+                }],
+                targets: vec![target],
+            }));
+        }
+        Some(policy(primary_ttl))
+    } else {
+        matches!(lifetime, Lifetime::Reported)
+            .then(|| cache(MarkerSyntax::BedrockCachePoint, CacheTtl::FiveMinutes))
+    };
     let mut exec = executor(
         vec![confirmed(text_step("a1", "ready")), text_step("a3", "done")],
         None,
@@ -721,10 +799,12 @@ async fn cache_lapse(
     let mut session = module.load().await;
     let cache_send = session.operations().last_cache_send.as_ref().unwrap();
     assert_eq!(cache_send.sent_at_ms, SENT_AT);
-    assert_eq!(
-        cache_send.requested_ttl_ms, None,
-        "the fixture does not carry a first-party cache-expired proof"
-    );
+    if !with_fallback {
+        assert_eq!(
+            cache_send.requested_ttl_ms, None,
+            "the fixture does not carry a first-party cache-expired proof"
+        );
+    }
     if let Some(sent_at_ms) = warm_at {
         use broca_session_store::{codec::Digest, record::Warmed};
         session
