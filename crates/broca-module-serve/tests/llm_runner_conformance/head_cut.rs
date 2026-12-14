@@ -32,9 +32,11 @@ pub(super) fn send_fields(
     let mut fields = subject
         .send_fields_with_plan(session, first, &Map::new())
         .unwrap();
+    // The mock model has no catalog context window, so every send of a compaction session
+    // names one; admission refuses a send without it before anything is stored.
+    fields.insert("context_limit".into(), json!(32_000));
     if first {
         fields.insert("session_class".into(), json!("head"));
-        fields.insert("context_limit".into(), json!(32_000));
         let plan = fields.get_mut("plan").unwrap();
         plan["render_tags"] = json!(true);
         plan["compaction_item"] = json!({"provider":TOOL_MODULE,"preset":"head","params":{}});
