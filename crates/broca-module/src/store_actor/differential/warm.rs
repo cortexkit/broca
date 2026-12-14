@@ -208,6 +208,18 @@ pub(super) async fn registry_at(
     sent: &Arc<Mutex<Vec<Vec<u8>>>>,
     cipher: Cipher,
 ) -> LineageRegistry {
+    registry_at_with(dir, declares, config, steps, sent, cipher, |_| {}).await
+}
+
+pub(super) async fn registry_at_with(
+    dir: &std::path::Path,
+    declares: bool,
+    config: Option<&FrozenRenderConfig>,
+    steps: Vec<Vec<NormalizedEvent>>,
+    sent: &Arc<Mutex<Vec<Vec<u8>>>>,
+    cipher: Cipher,
+    configure: impl FnOnce(&mut crate::store_actor::tests::LoopExecutor),
+) -> LineageRegistry {
     let render_config = config.map(|config| {
         let mut stored = serde_json::to_value(config).unwrap();
         if LEGACY_ECHO.try_with(|_| ()).is_ok() {
@@ -239,6 +251,7 @@ pub(super) async fn registry_at(
             ))
         }) as crate::store_actor::tests::AttemptDigest
     });
+    configure(&mut store_loop);
     let executor: Arc<dyn RunExecutor> = Arc::new(Loops {
         store: store_loop,
         sent: Arc::clone(sent),

@@ -1,12 +1,17 @@
 //! Offline fixture for measuring a restart with several large chats and comparing its decisions.
 
 use super::*;
-use crate::store_actor::differential::warm::{attempted_step, registry_at, warmable};
+use crate::store_actor::differential::warm::{
+    attempted_step, registry_at, registry_at_with, warmable,
+};
+use crate::store_actor::tests::Hold;
 use crate::store_open::{recovery::register_candidate, recovery_index, triple};
+use broca_provider::wire::FrozenRenderConfig;
 use broca_records::session_storage::StorageClass;
 use broca_session_store::backend::{LocalBackend, SessionAddr};
 use broca_session_store::synthetic::{write, Shape};
 use broca_test_support::{alloc::Group, LogCapture};
+use std::{path::Path, time::Duration};
 
 const DURABLE: StorageClass = StorageClass::Durable;
 
@@ -70,48 +75,11 @@ async fn measure(group: &'static Group) {
     cancelled(&held).await;
     assert!(held.registry.stop_and_seal().await);
 
-    let restart = Side::at(
-        held.dir.clone(),
-        fixture_key("restart"),
-        true,
-        Cipher::None,
-        vec![super::super::super::super::tests::auth_failure()],
-        Arc::default(),
-        None,
-    )
-    .await;
-    *restart.executor.pause_as.lock().unwrap() = Some(PauseReason::Restart);
-    let mut resume_on_restart = request("resume me");
-    resume_on_restart.on_restart = Some(broca_protocol::request::OnRestart::Resume);
-    assert!(matches!(
-        restart
-            .registry
-            .route_submission_with_order(
-                &restart.key,
-                RunId("r1".into()),
-                resume_on_restart,
-                RunKind::FreshOrResume,
-                SendKey::Minted,
-                false,
-                broca_protocol::Delivery::Queue,
-                None,
-                None,
-                None,
-                None,
-                None,
-                false,
-                None,
-            )
-            .await
-            .unwrap(),
-        SendOutcome::Active { .. }
-    ));
-    restart.idle().await;
-    assert_eq!(restart.status().await["reason"], "restart");
-    assert!(restart.registry.stop_and_seal().await);
+    let config = warmable();
+    let restart_key = fixture_key("restart");
+    seed_restart_pause(&held.dir, &restart_key, &config).await;
 
     let now = crate::actor::epoch_ms();
-    let config = warmable();
     let sent = Arc::default();
     let original = registry_at(
         &held.dir,
@@ -335,7 +303,6 @@ async fn measure(group: &'static Group) {
                 .unwrap()
                 .unwrap()
                 .is_empty());
-            assert!(reboot.slot_state(&restart.key).is_some());
             assert!(reboot.slot_state(&held.key).is_none());
             let (opened, failed);
             if serial {
@@ -371,6 +338,7 @@ async fn measure(group: &'static Group) {
                 db.withdrawal_state("tools", &held_key).unwrap(),
                 Some(("done".into(), 1))
             );
+            assert_restart_completed_after_close(&reboot, &restart_key).await;
             assert!(reboot.stop_and_seal().await);
         }))
         .await;
@@ -398,4 +366,97 @@ async fn measure(group: &'static Group) {
         .count();
     eprintln!("projection_fallbacks={fallbacks}");
     assert_eq!(fallbacks, 0, "clean fixture");
+}
+
+async fn seed_restart_pause(dir: &Path, key: &BindIdentity, config: &FrozenRenderConfig) {
+    let hold = Arc::new(Hold::default());
+    let seed = registry_at_with(
+        dir,
+        false,
+        Some(config),
+        Vec::new(),
+        &Arc::default(),
+        Cipher::None,
+        |executor| {
+            executor.provider.gate = Some(Arc::new(tokio::sync::Notify::new()));
+            executor.provider.hold = Some(hold.clone());
+        },
+    )
+    .await;
+    let mut resume_on_restart = request("resume me");
+    resume_on_restart.model = broca_protocol::ModelHandle::new("anthropic", &config.wire_model_id);
+    resume_on_restart.on_restart = Some(broca_protocol::request::OnRestart::Resume);
+    let run_id = RunId("r1".into());
+    assert!(matches!(
+        seed.route_submission_with_order(
+            key,
+            run_id.clone(),
+            resume_on_restart,
+            RunKind::FreshOrResume,
+            SendKey::Minted,
+            false,
+            broca_protocol::Delivery::Queue,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            None,
+        )
+        .await
+        .unwrap(),
+        SendOutcome::Active { .. }
+    ));
+    // Keep the first model call in flight so shutdown writes a real restart pause.
+    broca_test_support::wait_for("the seed model call", hold.reached.notified(), || {
+        "the restart seed has not reached its provider".into()
+    })
+    .await;
+    assert!(
+        seed.stop_and_seal_with_budget(Duration::ZERO, Duration::from_secs(20))
+            .await
+    );
+    let view = seed
+        .store_runtime()
+        .unwrap()
+        .current_view(key)
+        .await
+        .unwrap()
+        .unwrap();
+    let run = view.operations.run.as_ref().unwrap();
+    assert_eq!(run.run_id, run_id.0);
+    assert_eq!(run.paused, Some(PauseReason::Restart));
+    assert_eq!(run.finished, None);
+}
+
+async fn assert_restart_completed_after_close(reboot: &LineageRegistry, key: &BindIdentity) {
+    // The scripted reply can finish during the sweep. Observe the run after idle eviction,
+    // outside the heap measurements and before shutdown can close the actor itself.
+    broca_test_support::wait_until("the recovered actor closes idle", || async {
+        reboot
+            .slot_state(key)
+            .map_or(Ok(()), |state| Err(state.to_owned()))
+    })
+    .await;
+    let view = reboot
+        .store_runtime()
+        .unwrap()
+        .current_view(key)
+        .await
+        .unwrap()
+        .unwrap();
+    let records = view.records_from(0).await.unwrap();
+    let mut records = records.iter().map(|(_, record)| record);
+    assert!(
+        records.any(|record| matches!(record, Record::Resumed(resume) if resume.run_id == "r1")),
+        "startup durably resumed the restart-paused run"
+    );
+    let end = records
+        .find_map(|record| match record {
+            Record::RunEnd(end) if end.run_id == "r1" => Some(end),
+            _ => None,
+        })
+        .expect("the resumed run durably ended");
+    assert_eq!(end.reason, broca_protocol::RunFinishReason::Completed);
 }
