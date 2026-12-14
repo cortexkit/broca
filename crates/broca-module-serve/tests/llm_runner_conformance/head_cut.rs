@@ -73,7 +73,8 @@ pub(super) async fn compact(
     })
     .await;
     let mut store = Session::load(
-        LocalBackend::new(class.store_root(&handle.state_root)),
+        // Sealing raises the state root's feature floor, which a bare class-store backend can't find.
+        LocalBackend::for_state_root(class.store_root(&handle.state_root), &handle.state_root),
         SessionAddr(addr),
         &SessionTriple {
             project_root: identity.project_root.display().to_string(),
