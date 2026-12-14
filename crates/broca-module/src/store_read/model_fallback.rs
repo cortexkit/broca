@@ -28,9 +28,16 @@ pub(super) fn attach<B: SessionBackend>(
         if recorded.answered != format!("{}/{}", origin.provider_module_id, origin.model_id) {
             continue;
         }
-        let Ok(fact) = ModelFallback::new(&recorded.requested, &recorded.answered) else {
+        let Ok(mut fact) = ModelFallback::new(&recorded.requested, &recorded.answered) else {
             continue;
         };
+        fact.by = Some(recorded.by.into());
+        fact.cause = Some(recorded.cause.into());
+        fact.category.clone_from(&recorded.category);
+        if fact.check("assistant").is_err() {
+            // A category outside the wire grammar doesn't invalidate the recorded route.
+            fact.category = None;
+        }
         // The shared validator checks the known role without interpreting the opaque body.
         let checked = ReadMessage::new(entry.ordinal, &entry.mid, serde_json::Value::Null)
             .with_model_fallback(fact);

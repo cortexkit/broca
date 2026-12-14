@@ -51,6 +51,8 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const MODEL: &str = "claude-opus-4-8";
+#[cfg(feature = "test-clock")]
+mod head_fallback;
 const ROUTING: &str = "routing-stand-in";
 const VAULT: &str = "claustrum";
 
@@ -724,6 +726,8 @@ fn output_ceiling_sse() -> Vec<u8> {
 
 #[derive(Default)]
 struct Upstream {
+    #[cfg(feature = "test-clock")]
+    head_fallback: Mutex<Option<head_fallback::ProviderFixture>>,
     /// Refuse this credential with a weekly quota wall; other credentials still complete.
     quota_wall_credential: Mutex<Option<String>>,
     /// Whether each request's authorization carried the token of each credential, by id.
@@ -974,7 +978,24 @@ async fn serve_upstream(upstream: Arc<Upstream>) -> String {
                     socket.shutdown().await.unwrap();
                     return;
                 }
-                let body = if upstream
+                #[cfg(feature = "test-clock")]
+                let fallback_reply =
+                    upstream
+                        .head_fallback
+                        .lock()
+                        .unwrap()
+                        .as_mut()
+                        .map(|fixture| {
+                            let request =
+                                serde_json::from_slice(&request[header_end..header_end + length])
+                                    .unwrap();
+                            fixture.answer(&request)
+                        });
+                #[cfg(not(feature = "test-clock"))]
+                let fallback_reply: Option<Vec<u8>> = None;
+                let body = if let Some(reply) = fallback_reply {
+                    reply
+                } else if upstream
                     .output_ceiling
                     .swap(false, std::sync::atomic::Ordering::SeqCst)
                 {
@@ -1154,6 +1175,14 @@ impl Rig {
                 "models": {
                     format!("anthropic/{MODEL}"): {
                         "capability.structured_output": true,
+                        "capability.attachment": false,
+                        "capability.reasoning": false,
+                        "capability.tool_call": true,
+                        "existence": "present",
+                        "limit.context": 200000,
+                        "limit.output": 8192,
+                    },
+                    "anthropic/claude-opus-5": {
                         "capability.attachment": false,
                         "capability.reasoning": false,
                         "capability.tool_call": true,

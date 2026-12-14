@@ -927,7 +927,8 @@ fn client_mode_records() -> Vec<Record> {
 /// The checkpoint a client-mode session's next log starts with, folded from
 /// [`client_mode_records`]: its conversation holds the answer with the fallback model's reasoning
 /// marked (the window entry's `fallback_reasoning`, field 4), and its run state was stamped by a
-/// client-mode step (`client_step`, field 35).
+/// client-mode step (`client_step`, field 35). The operational state also keeps the round's
+/// original refusal time (`refusal_round_started_at_ms`, field 35).
 fn client_mode_checkpoint() -> crate::checkpoint::Checkpoint {
     let records = client_mode_records();
     let mut conversation = crate::fold::conversation::Conversation::new(false);
@@ -945,6 +946,10 @@ fn client_mode_checkpoint() -> crate::checkpoint::Checkpoint {
     }
     let run = operational.run.as_ref().expect("a run");
     assert_eq!(run.client_step, Some(true), "the step's stamp folded");
+    assert_eq!(
+        operational.refusal_round_started_at_ms,
+        Some(1_800_000_000_000)
+    );
     assert!(
         conversation
             .entries
@@ -968,10 +973,9 @@ fn client_mode_checkpoint() -> crate::checkpoint::Checkpoint {
 /// The bytes of [`client_mode_records`], one `kind hex-body` line each, and of
 /// [`client_mode_checkpoint`] on a last `checkpoint hex-body` line. The fixture is what an older
 /// build is checked against: 0.4.183 decodes every line, folds the records and loads the
-/// checkpoint, with that release's own codec. A change to these bytes needs that check again
-/// before it ships. To re-run it: set `BROCA_WRITE_ROLLBACK_FIXTURE` to a path and run this test
-/// to write the fixture there, then run `.cortexkit/scripts/rollback-0.4.183-check.sh` from the
-/// worktree root on a Linux build host (it builds 0.4.183 from its tag and checks the file).
+/// checkpoint, with that release's own codec. The round-start extension is also checked with
+/// the 0.4.236 release reader opening a sealed session. Set `BROCA_WRITE_ROLLBACK_FIXTURE` to
+/// write the pinned fixture from this test when its record or checkpoint bytes change.
 #[test]
 fn client_mode_records_keep_the_bytes_an_older_reader_was_checked_on() {
     use crate::codec::Message as _;

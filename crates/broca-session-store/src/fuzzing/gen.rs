@@ -276,10 +276,13 @@ macro_rules! variants {
 
 /// A generated value of a struct, field by field, every field generated for its own type.
 macro_rules! fields {
-    ($ty:ident { $($field:ident),* $(,)? }) => {
+    ($ty:ident { $($field:ident),* $(,)? } $(runtime { $($runtime:ident),* $(,)? })?) => {
         impl $crate::fuzzing::gen::Gen for $ty {
             fn gen(g: &mut $crate::fuzzing::gen::G<'_>) -> Self {
-                $ty { $($field: $crate::fuzzing::gen::gen(g)),* }
+                $ty {
+                    $($field: $crate::fuzzing::gen::gen(g),)*
+                    $($($runtime: Default::default(),)*)?
+                }
             }
         }
     };
@@ -1426,7 +1429,10 @@ mod operations {
         ordered_next_expires_at_ms,
         move_cut,
         retention_policy,
-        released_at_ms
+        released_at_ms,
+        refusal_round_started_at_ms,
+    } runtime {
+        pending_refusal_time,
     });
     crate::fuzzing::gen::fields!(Enrollment {
         through_ordinal,

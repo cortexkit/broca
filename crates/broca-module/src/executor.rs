@@ -142,6 +142,17 @@ pub trait RunExecutor: Send + Sync + 'static {
     ) -> Option<String> {
         None
     }
+    /// Whether current settings or cached sign-in facts rule out a refusal round. Read paths
+    /// never ask routing or refresh the vault to make this comparison.
+    fn fallback_round_ended(
+        &self,
+        _provider: &str,
+        _account: Option<&str>,
+        _resolved_credential: Option<&str>,
+        _live: bool,
+    ) -> bool {
+        false
+    }
     /// Quote current catalog media facts for enqueue and read-only fresh-send preflight.
     /// Actual admission checks again against the provider's frozen render config.
     async fn media_profile(

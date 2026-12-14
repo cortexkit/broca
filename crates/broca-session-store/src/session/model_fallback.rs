@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use broca_protocol::ModelHandle;
+use broca_records::record::StepRouteReason;
 use serde::Deserialize;
 
 use crate::fold::operations::Operations;
@@ -18,12 +19,15 @@ use crate::backend::SessionBackend;
 pub struct ReplyModelFallback {
     pub requested: String,
     pub answered: String,
+    pub by: &'static str,
+    pub cause: &'static str,
+    pub category: Option<String>,
     seq: u64,
 }
 
 impl HeldBytes for ReplyModelFallback {
     fn heap_bytes(&self) -> usize {
-        self.requested.heap_bytes() + self.answered.heap_bytes()
+        self.requested.heap_bytes() + self.answered.heap_bytes() + self.category.heap_bytes()
     }
 }
 
@@ -41,11 +45,19 @@ pub(super) struct ReplyFallbacks {
 struct Fallback {
     route: Option<Route>,
     served_model: Option<String>,
+    usage_iterations: Option<Vec<broca_records::record::UsageIteration>>,
+    refusal_fallback: Option<ScheduleReason>,
 }
 
 #[derive(Deserialize)]
 struct Route {
     model: ModelHandle,
+    reason: StepRouteReason,
+}
+
+#[derive(Deserialize)]
+struct ScheduleReason {
+    category: Option<String>,
 }
 
 impl ReplyFallbacks {
@@ -88,17 +100,39 @@ impl ReplyFallbacks {
                 }) else {
                     return;
                 };
-                // A schedule or usage alone cannot prove the step was replaced.
-                let Some(route) = fallback.route else { return };
-                let provider = &route.model.provider_module_id;
-                let answered = fallback
-                    .served_model
-                    .as_deref()
-                    .unwrap_or(&route.model.model_id);
+                let provider = &requested.provider_module_id;
+                let (answered, by, cause) = if let Some(route) = &fallback.route {
+                    if route.model.provider_module_id != *provider
+                        || route.model.model_id.is_empty()
+                    {
+                        return;
+                    }
+                    let cause = match route.reason {
+                        StepRouteReason::Refusal => "refused_here",
+                        StepRouteReason::Schedule => "round",
+                    };
+                    (
+                        fallback
+                            .served_model
+                            .as_deref()
+                            .unwrap_or(&route.model.model_id),
+                        "client",
+                        cause,
+                    )
+                } else if let Some(answered) = fallback.served_model.as_deref().filter(|answered| {
+                    // A provider can report a canonical model name without a refusal. Require
+                    // a recorded fallback iteration, not just a different model string.
+                    fallback.usage_iterations.iter().flatten().any(|iteration| {
+                        iteration.kind.as_deref() == Some("fallback_message")
+                            && iteration.model.as_deref() == Some(*answered)
+                    })
+                }) {
+                    (answered, "provider", "refused_here")
+                } else {
+                    return;
+                };
                 if provider.is_empty()
-                    || requested.provider_module_id != *provider
                     || requested.model_id.is_empty()
-                    || route.model.model_id.is_empty()
                     || answered.is_empty()
                     || requested.model_id == answered
                 {
@@ -109,6 +143,13 @@ impl ReplyFallbacks {
                     ReplyModelFallback {
                         requested: format!("{provider}/{}", requested.model_id),
                         answered: format!("{provider}/{answered}"),
+                        by,
+                        cause,
+                        category: fallback
+                            .route
+                            .as_ref()
+                            .and(fallback.refusal_fallback)
+                            .and_then(|schedule| schedule.category),
                         seq,
                     },
                 );
@@ -201,12 +242,12 @@ mod tests {
 
     #[test]
     fn only_a_recorded_replacement_of_this_step_creates_a_fact() {
-        let route = json!({"model": {"provider_module_id": "provider", "model_id": "fallback"}});
+        let route = json!({"model": {"provider_module_id": "provider", "model_id": "fallback"}, "reason": "refusal"});
         for fallback in [
             json!({"served_model": "fallback"}),
             json!({"refusal_fallback": {"source": "source", "fallback": "fallback"}}),
             json!({"route": route, "served_model": "source"}),
-            json!({"route": {"model": {"provider_module_id": "provider", "model_id": ""}}}),
+            json!({"route": {"model": {"provider_module_id": "provider", "model_id": ""}, "reason": "refusal"}}),
         ] {
             let mut facts = facts();
             facts.note(10, &end(fallback));
@@ -224,7 +265,7 @@ mod tests {
         facts.note(
             10,
             &end(json!({
-                "route": {"model": {"provider_module_id": "provider", "model_id": "fallback"}},
+                "route": {"model": {"provider_module_id": "provider", "model_id": "fallback"}, "reason": "refusal"},
                 "served_model": "served"
             })),
         );
@@ -238,10 +279,25 @@ mod tests {
     }
 
     #[test]
+    fn a_recorded_provider_fallback_iteration_supplies_the_handoff_reason() {
+        let mut facts = facts();
+        facts.note(
+            10,
+            &end(json!({
+                "served_model": "served",
+                "usage_iterations": [{"type": "fallback_message", "model": "served"}],
+            })),
+        );
+        let reply = &facts.by_mid["reply"];
+        assert_eq!((reply.by, reply.cause), ("provider", "refused_here"));
+        assert_eq!(reply.category, None);
+    }
+
+    #[test]
     fn retained_reply_facts_are_bounded_without_fetching_older_evidence() {
         let mut facts = facts();
         let end = end(json!({
-            "route": {"model": {"provider_module_id": "provider", "model_id": "x".repeat(8192)}}
+            "route": {"model": {"provider_module_id": "provider", "model_id": "x".repeat(8192)}, "reason": "refusal"}
         }));
         for seq in 0..64 {
             facts.step.as_mut().unwrap().mid = Some(format!("reply-{seq}"));

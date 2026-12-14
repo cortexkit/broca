@@ -85,10 +85,12 @@ async fn refused_reply_exposes_recorded_model_fallback_on_read_and_history() {
         text_step("ordinary", "claude-opus-4-8 is only text here."),
         refused(),
         text_step("fallback", "The fallback answer."),
+        text_step("round", "A later fallback answer."),
     ])
     .await;
     send(&store, "ordinary").await;
     send(&store, "fallback").await;
+    send(&store, "round").await;
     let mut reads = Vec::new();
     for include_display_facts in [false, true] {
         let mut request = SessionReadRequest::new(store.key.clone(), Some(1), None);
@@ -126,18 +128,25 @@ async fn refused_reply_exposes_recorded_model_fallback_on_read_and_history() {
         .iter()
         .filter(|entry| entry["row"]["role"] == "assistant")
         .collect();
-    assert_eq!(plain.len(), 2, "the refused response is discarded");
-    assert_eq!(facts.len(), 2);
-    assert_eq!(rows.len(), 2);
+    assert_eq!(plain.len(), 3, "the refused response is discarded");
+    assert_eq!(facts.len(), 3);
+    assert_eq!(rows.len(), 3);
     assert!(plain
         .iter()
         .all(|entry| entry.get("model_fallback").is_none()));
     assert!(facts[0].get("model_fallback").is_none());
     assert!(rows[0]["row"].get("model_fallback").is_none());
-    let expected = json!({"requested": "stub/m", "answered": "stub/claude-opus-4-8"});
+    let expected = json!({
+        "requested": "stub/m", "answered": "stub/claude-opus-4-8",
+        "by": "client", "cause": "refused_here",
+    });
     assert_eq!(facts[1]["model_fallback"], expected);
     assert_eq!(rows[1]["row"]["model_fallback"], expected);
     assert_eq!(rows[1]["row"]["model"], "stub/claude-opus-4-8");
+    let mut round = expected.clone();
+    round["cause"] = json!("round");
+    assert_eq!(facts[2]["model_fallback"], round);
+    assert_eq!(rows[2]["row"]["model_fallback"], round);
     let view = store
         .registry
         .store_runtime()
@@ -165,8 +174,6 @@ async fn refused_reply_exposes_recorded_model_fallback_on_read_and_history() {
     // Readers can also receive refusal reasons from a runner that supplies them.
     for category in [None, Some("test_category")] {
         let mut reason = expected.clone();
-        reason["by"] = json!("client");
-        reason["cause"] = json!("refused_here");
         if let Some(category) = category {
             reason["category"] = json!(category);
         }

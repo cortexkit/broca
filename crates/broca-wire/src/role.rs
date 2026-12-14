@@ -169,6 +169,9 @@ pub struct HeadResponse {
     pub input: Option<cortexkit_role_llm_runner::read::HeadInput>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<cortexkit_role_llm_runner::read::HeadModel>,
+    /// The refusal round routing the next reply, if it is still in force when read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<cortexkit_role_llm_runner::read::HeadFallback>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -211,6 +214,7 @@ impl Default for HeadResponse {
             title: None,
             input: None,
             model: None,
+            fallback: None,
             service_tier: None,
             usage: None,
             sender: None,
@@ -429,6 +433,7 @@ pub fn broca_role_describe_with_writers(
         cortexkit_role_llm_runner::capabilities::SESSION_USAGE,
         cortexkit_role_llm_runner::capabilities::HEAD_SENDER,
         cortexkit_role_llm_runner::capabilities::HEAD_SELECTION,
+        cortexkit_role_llm_runner::capabilities::HEAD_FALLBACK,
         cortexkit_role_llm_runner::capabilities::ROUTED_ACCOUNTS,
         cortexkit_role_llm_runner::capabilities::ACCOUNT_ROUTE,
         cortexkit_role_llm_runner::capabilities::ADMISSION_REPORTS,
@@ -963,6 +968,7 @@ mod pinned_reply_bytes {
                 last_run_rich_ui: None,
                 last_run_spend_limit: None,
                 model: None,
+                fallback: None,
                 usage: None,
                 sender: None,
                 incarnation: "00112233445566778899aabbccddeeff".into(),
@@ -1004,6 +1010,7 @@ mod pinned_reply_bytes {
                 last_run_rich_ui: None,
                 last_run_spend_limit: None,
                 model: None,
+                fallback: None,
                 usage: None,
                 sender: None,
                 incarnation: "00112233445566778899aabbccddeeff".into(),
@@ -1082,6 +1089,7 @@ mod pinned_reply_bytes {
             last_run_rich_ui: None,
             last_run_spend_limit: None,
             model: None,
+            fallback: None,
             usage: None,
             sender: None,
             incarnation: "00112233445566778899aabbccddeeff".into(),
@@ -1638,7 +1646,7 @@ mod pinned_reply_bytes {
         assert_golden(
             broca_role_describe("0.0.0-reader-golden"),
             "role_describe_reader.json",
-            "cb6cd991e78c45b06b5fab26966de0af40f7c65d9e2adf33bd06f06fe94d79f7",
+            "806f771157b4e95c8756fda0808fe69760a7731b3ff8bd4b33cf7676d692e4ce",
         );
     }
 
@@ -1772,6 +1780,7 @@ mod pinned_reply_bytes {
                 last_run_rich_ui: None,
                 last_run_spend_limit: None,
                 model: None,
+                fallback: None,
                 usage: None,
                 sender: None,
                 incarnation: "00112233445566778899aabbccddeeff".into(),
@@ -1840,7 +1849,7 @@ mod pinned_reply_bytes {
     const SEND_REPLY_PENDING_SHA256: &str =
         "64757351eb175035f70b80cb349f0ecc17f83549bd912d17a739a5351f628772";
     const ROLE_DESCRIBE_SHA256: &str =
-        "7219b150107500ba199e9222eb78bf8c061bf03d9e4513e89dfdf718f2f8c170";
+        "8678e3321907d60e58840a3b542548f6b87c410952833c13f6863f407db073c3";
     const RUN_TOOL_CALLS_PAGE_SHA256: &str =
         "6978763bd48c30edffbf61a4b4a0966d7efdfc146b94023f4a36cca4bda0881d";
     const DELIVERED_STEP_SHA256: &str =

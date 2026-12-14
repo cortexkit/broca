@@ -22,7 +22,10 @@ use broca_catalog::live::WireFamilyId;
 use broca_module_serve::account_routing::{AccountChoice, RoutingClient, SPEND_LIMIT_REACHED};
 use broca_module_serve::{AuthMethod, CacheTtlTable};
 
+mod account_listing;
 mod account_persona;
+pub use account_listing::refresh_listing;
+use account_listing::{latest_listing, vault_login_is_missing};
 use account_persona::{persona_for_resumed_account, refreeze_persona};
 mod move_setup;
 mod persistent_admission;
@@ -2035,60 +2038,6 @@ pub struct VaultAuth {
     /// The latest `credential.list_scoped` answer: the candidate accounts broca offers
     /// routing when it asks which account a run should use.
     pub listing: Arc<broca_module_serve::account_routing::ListingCache>,
-}
-
-/// List the vault's credentials now and keep the answer as the latest listing.
-pub async fn refresh_listing(vault: &VaultAuth) -> Option<Arc<broca_subc::vault::ScopedList>> {
-    match vault.client.list_scoped().await {
-        Ok(listing) => Some(vault.listing.store(listing)),
-        Err(error) => {
-            tracing::warn!(
-                target: "accounts",
-                "credential.list_scoped failed; account candidates keep the previous listing: {error}"
-            );
-            None
-        }
-    }
-}
-
-/// Return cached rows immediately, refreshing in the background if absent or stale.
-async fn latest_listing(vault: Arc<VaultAuth>) -> Option<Arc<broca_subc::vault::ScopedList>> {
-    match vault.listing.get() {
-        Some((listing, stale)) => {
-            if stale && vault.listing.begin_refresh() {
-                tokio::spawn(async move {
-                    refresh_listing(&vault).await;
-                    vault.listing.end_refresh();
-                });
-            }
-            Some(listing)
-        }
-        None => {
-            if vault.listing.begin_refresh() {
-                tokio::spawn(async move {
-                    refresh_listing(&vault).await;
-                    vault.listing.end_refresh();
-                });
-            }
-            None
-        }
-    }
-}
-
-async fn vault_login_is_missing(vault: &Arc<VaultAuth>, id: &str) -> bool {
-    if vault.listing.get().is_none() {
-        let _ = latest_listing(Arc::clone(vault)).await;
-        return false;
-    }
-    // The cached rows can still be used for routing, but never to end a run. An empty
-    // scoped view or a failed refresh cannot prove the credential is gone either.
-    refresh_listing(vault).await.is_some_and(|listing| {
-        !listing.credentials.is_empty()
-            && !listing
-                .credentials
-                .iter()
-                .any(|row| row.id == id && !matches!(row.state.as_str(), "retired" | "removed"))
-    })
 }
 
 impl broca_module_serve::vault_audit::VaultAuditor for VaultAuth {
@@ -4714,6 +4663,15 @@ impl RunExecutor for LiveLoopExecutor {
             .find(|row| row.id == id)?
             .email
             .clone()
+    }
+    fn fallback_round_ended(
+        &self,
+        provider: &str,
+        account: Option<&str>,
+        resolved_credential: Option<&str>,
+        live: bool,
+    ) -> bool {
+        self.head_fallback_round_ended(provider, account, resolved_credential, live)
     }
     async fn media_profile(
         &self,

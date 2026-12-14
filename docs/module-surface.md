@@ -408,6 +408,7 @@ session.output_ref_read { ref_id, offset, length } → { format, size, data }
 session.head {} → { incarnation, history_version, first_ordinal?, last_ordinal?, cut?: { mid, digest, written_at },
                        head?, last_run_state?, updated_at?,
                        cache?: { last_sent_at_ms, ttl_ms?, expires_at_ms?, expiry_basis },
+                       fallback?: { requested, answered, since_ms, until, until_ms?, category?, remaining_replies? },
                        title?, model?: { provider, model, variant? }, usage?,
                        sender?: { modes, interrupt, owner?: true }, last_run_rich_ui? }
 session.warm { lineage_id? }
@@ -484,6 +485,15 @@ durably accepted refresh select
 immediately, regardless of when the refresh applies its text or tools. An absent model member
 leaves the selection alone; a present model's omitted tier means standard. Top-level
 `session.head.service_tier` reports the non-standard default; absence means standard.
+
+Broca declares `head_fallback`: `session.head.fallback` says that the next reply is due to go
+to a refusal round's answering model. The two model ids are provider-qualified. `since_ms` is
+the original recorded refusal time. `until: "idle"` carries the idle deadline in `until_ms`;
+`until: "probe"` describes an older round with a reply count but no recorded idle clock. The
+head tests the deadline when read, even if the session has not changed. It omits a spent round or
+one whose recorded account no longer matches. It does not ask routing about a future send: if
+the account isn't decided yet, a known round stays visible unless a move or sign-out is known.
+Provider handoffs that do not start a round are visible on reply entries, not in the head.
 
 A run-starting send's own model wins over that recorded selection. Its tier is its explicit
 `service_tier`, otherwise the latest recorded selection's default, otherwise standard. A send's
@@ -2133,13 +2143,15 @@ use the same stored strings, not a current tool catalog. A prepared call decline
 dispatch keeps its key but has no dispatch schema pin.
 
 For sessions held by `broca-session-store`, an assistant reply routed to the refusal fallback
-carries `model_fallback: {requested, answered}` on a `session.read` entry with
-`include_display_facts: true` and on its display-history row. The requested id comes from the durable `RunStart.model`; `StepStart.mid` links the
-reply to `StepEnd.fallback.route`, with `served_model` taking precedence for a recorded
-provider handoff. Both ids are provider-qualified like the row's `model`, and the answered
-id must match the reply's stored origin. No route, missing ids or an answer from the requested
-model means no fact; a schedule, usage or model names in text never supply one. This changes
-no stored or model-bound bytes, content digests, tags, compaction or message identity.
+carries `model_fallback: {requested, answered, by, cause, category?}` on a `session.read` entry
+with `include_display_facts: true` and on its display-history row. The requested id comes from
+`RunStart.model`; `StepStart.mid` links the reply to its `StepEnd`. A recorded client route
+distinguishes `refused_here` (a retry of this step) from `round` (a prior refusal). A recorded
+provider fallback iteration can also establish a handoff. Both ids are provider-qualified like
+the row's `model`, and the answered id must match the reply's stored origin. The category is
+omitted if the provider did not record one; a schedule alone or model names in text never prove
+a fallback. This changes no stored messages, model-bound bytes, content digests, tags,
+compaction or message identity.
 The fact is a bounded, non-encoded session projection populated while existing append,
 open-log load/view and recovery folds pass the evidence. Reads never fetch ledger records
 to establish it. A sealed transcript or checkpoint alone lacks that evidence, so a fresh

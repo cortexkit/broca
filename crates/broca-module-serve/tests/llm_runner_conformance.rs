@@ -5841,6 +5841,7 @@ fn expected_native_case_pins() -> Vec<(&'static str, CaseOutcome)> {
         .chain(include_str!("golden/llm_runner_01017.applicability.txt").lines())
         .chain(include_str!("golden/llm_runner_01025.applicability.txt").lines())
         .chain(include_str!("golden/llm_runner_01028.applicability.txt").lines())
+        .chain(include_str!("golden/llm_runner_01029.applicability.txt").lines())
         .map(|line| {
             let (status, row) = line.split_once(' ').unwrap();
             let (name, reason) = row.split_once(": ").unwrap_or((row, ""));
@@ -6019,7 +6020,7 @@ fn runner_contract_cases_pin_exact_native_outcomes() {
             }
         })
         .collect();
-    assert_eq!(cases.len(), 134);
+    assert_eq!(cases.len(), 135);
     check_native_case_pins(&cases, false).unwrap();
     for index in 0..cases.len() {
         for outcome in [

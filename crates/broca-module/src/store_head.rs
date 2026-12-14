@@ -36,6 +36,8 @@ use cortexkit_role_llm_runner::usage::SessionUsage;
 use std::sync::Arc;
 use tokio::sync::OnceCell;
 
+mod fallback;
+
 /// Where a head's `input` comes from. Only the serving module can quote the catalog, so the
 /// head built from the session names the source and the module resolves it.
 #[derive(Debug, Clone, PartialEq)]
@@ -105,6 +107,7 @@ pub struct StoreHead {
     ownership: broca_core::SessionOwnershipV1,
     senders: Vec<PlanSender>,
     clock: crate::store_awaits::HeadClock,
+    round: Option<Arc<fallback::Round>>,
 }
 
 /// The delivery modes a head's sender grants are drawn from: every mode the serve layer offers.
@@ -417,12 +420,14 @@ pub(crate) async fn build_with_retry<B: SessionBackend>(
         crate::store_exposure::clean_imports(&session.operations),
     );
     reply.incarnation = broca_session_store::codec::hex(&head.incarnation.0);
+    let round = fallback::Round::from_fold(operations, reply.model.as_ref(), live).map(Arc::new);
     Ok(StoreHead {
         reply,
         input,
         ownership,
         senders,
         clock,
+        round,
     })
 }
 
@@ -534,8 +539,18 @@ pub(crate) async fn serve_head(
         }
     };
     let sender = built.sender(principal, scope);
+    let fallback = built.round.as_ref().and_then(|round| {
+        let now_ms = registry
+            .handle()
+            .retention_service()
+            .map_or_else(crate::store_awaits::now_ms, |retention| {
+                retention.clock.now_ms()
+            });
+        round.at(now_ms, store.executor().as_ref())
+    });
     let mut reply = built.reply;
     reply.sender = sender;
+    reply.fallback = fallback;
     reply.input = Some(match built.input {
         InputSource::Unknown => HeadInput::new("unknown"),
         InputSource::Catalog => registry.quoted_media_head(reply.model.as_ref()).await,
@@ -731,6 +746,12 @@ impl KeptHeads {
                 add("ownership", serde_heap_bytes(&head.ownership));
                 add("senders", serde_heap_bytes(&head.senders));
                 add("wait_clock", head.clock.heap_bytes());
+                if let Some(round) = &head.round {
+                    add(
+                        "fallback_round",
+                        std::mem::size_of_val(round.as_ref()) + round.as_ref().heap_bytes(),
+                    );
+                }
             }
             if let Some((_, cell)) = &entry.cut {
                 add(

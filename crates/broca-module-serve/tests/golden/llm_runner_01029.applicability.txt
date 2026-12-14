@@ -1,0 +1,1 @@
+PASS head_fallback_valid_and_declared

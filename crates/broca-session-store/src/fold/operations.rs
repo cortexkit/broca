@@ -1048,6 +1048,22 @@ state! {
             reset: "never",
             bound: Bound::Fixed,
         },
+        /// When the refusal that armed the active round was recorded, not when a later reply
+        /// refreshed its idle clock. Only head readers need this; older readers may skip it.
+        35 opt pub refusal_round_started_at_ms: u64 => {
+            owner: "refusal fallback",
+            reset: "the round ends",
+            bound: Bound::Fixed,
+        },
+    }
+    runtime {
+        /// A credited retry is only pending until its matching step commits. Reopening before
+        /// that commit sends the source step again, whose own refusal will carry a fresh time.
+        pub pending_refusal_time: Option<(u64, u64)> => {
+            owner: "refusal fallback",
+            reset: "step start or end",
+            bound: Bound::Fixed,
+        },
     }
 }
 
@@ -1767,6 +1783,17 @@ fn cut_through(edits: &serde_json::Value) -> Option<String> {
     })
 }
 
+fn active_refusal_round(schedule: &serde_json::Value) -> bool {
+    schedule
+        .pointer("/phase/kind")
+        .and_then(serde_json::Value::as_str)
+        == Some("fallback")
+        && schedule
+            .pointer("/phase/remaining")
+            .and_then(serde_json::Value::as_u64)
+            .is_some_and(|remaining| remaining > 0)
+}
+
 impl Operations {
     /// A queued send joins the queue; a run that consumes it, a retraction, an ended send or a
     /// delivery into a running run removes it.
@@ -2171,6 +2198,10 @@ impl Operations {
         Plan::apply(&mut self.plan, record);
         if let Record::RunStart(start) = record {
             self.run = Some(Run::new(start));
+            if self.refusal_schedule != start.refusal_schedule {
+                self.refusal_round_started_at_ms = None;
+            }
+            self.pending_refusal_time = None;
             self.refusal_schedule = start.refusal_schedule.clone();
             if let Some(ids) = &start.imported_ids {
                 self.imported_ids = Some(ids.clone());
@@ -2183,11 +2214,25 @@ impl Operations {
             });
             return Ok(());
         }
+        if matches!(record, Record::StepStart(_) | Record::Resumed(_)) {
+            self.pending_refusal_time = None;
+        }
         if let Record::StepRefused(refused) = record {
             // A refusal with a pending credited retry arms nothing: the retry's own step end
             // carries the schedule, and a resume starts the step over on the run's own model.
             if refused.credited != Some(true) {
+                self.refusal_round_started_at_ms = active_refusal_round(&refused.schedule)
+                    .then_some(refused.ts_ms)
+                    .flatten();
                 self.refusal_schedule = Some(refused.schedule.clone());
+            } else if refused.category.is_some()
+                && self
+                    .run
+                    .as_ref()
+                    .is_some_and(|run| run.run_id == refused.run_id)
+            {
+                // Only the source attempt records the category; a refused retry does not.
+                self.pending_refusal_time = refused.ts_ms.map(|at| (refused.step_id, at));
             }
             SessionUsage::record_step(&mut self.session_usage, &refused.run_id, &refused.by_model);
         }
@@ -2196,14 +2241,41 @@ impl Operations {
             _ => None,
         } {
             SessionUsage::record_step(&mut self.session_usage, &step.run_id, &step.by_model);
-            if let Some(next) = step
+            let pending = self.pending_refusal_time.take();
+            if let Some(fallback) = step
                 .fallback
                 .as_ref()
                 .map(broca_protocol::json::Json::parse)
-                .and_then(|fallback| fallback.get("refusal_fallback").cloned())
-                .filter(|next| !next.is_null())
             {
-                self.refusal_schedule = Some(next);
+                if let Some(next) = fallback
+                    .get("refusal_fallback")
+                    .filter(|next| !next.is_null())
+                {
+                    if !active_refusal_round(next) {
+                        self.refusal_round_started_at_ms = None;
+                    } else if next.get("deferred").and_then(serde_json::Value::as_bool)
+                        == Some(true)
+                    {
+                        // The refused reply stood without a retry. The record that arms it also
+                        // starts the idle clock, which has not yet been refreshed by a reply.
+                        self.refusal_round_started_at_ms = next
+                            .get("idle_since_ms")
+                            .and_then(serde_json::Value::as_u64);
+                    } else if fallback
+                        .pointer("/route/reason")
+                        .and_then(serde_json::Value::as_str)
+                        == Some("refusal")
+                    {
+                        // An older uncredited refusal already wrote its new schedule. A pending
+                        // credited refusal arms nothing until this step end proves it was served.
+                        if let Some((_, at)) = pending.filter(|(id, _)| *id == step.step_id) {
+                            self.refusal_round_started_at_ms = Some(at);
+                        } else if next.get("category").is_some() {
+                            self.refusal_round_started_at_ms = None;
+                        }
+                    }
+                    self.refusal_schedule = Some(next.clone());
+                }
             }
         }
         if let Record::Event(event) = record {
