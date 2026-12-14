@@ -664,6 +664,34 @@ mod tests {
         path
     }
 
+    fn write_launch_probe(path: &Path) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        if cfg!(target_os = "linux") {
+            // A small script stays runnable after ckdev renames it. A coreutils applet might
+            // dispatch based on its file name, and a copy of the test harness is much larger.
+            fs::write(path, b"#!/bin/sh\nprintf '%s\\n' \"$1\"\n").unwrap();
+        } else {
+            // Keep the native image for macOS signing and Windows executable checks.
+            fs::copy(std::env::current_exe().unwrap(), path).unwrap();
+        }
+    }
+
+    fn assert_launch_probe_output(output: std::process::Output, expected_test: &str) {
+        assert!(
+            output.status.success(),
+            "published executable failed ({}): {}",
+            crate::process::describe_exit_status(output.status),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        if cfg!(target_os = "linux") {
+            // The script prints the same argument that asks the harness to list its tests.
+            assert_eq!(stdout, "--list\n");
+        } else {
+            assert!(stdout.contains(expected_test), "{stdout}");
+        }
+    }
+
     fn publish_pruning_once(built: &Path, once: &OnceLock<()>) -> PathBuf {
         publish_binaries_with_pruning(&[(built, dev_file_name(built))], once).remove(0)
     }
@@ -871,7 +899,7 @@ mod tests {
     fn concurrent_launch_recovers_after_pruning() {
         let scratch = fixture("prune-launch-race");
         let built = scratch.join(format!("ck-probe{}", std::env::consts::EXE_SUFFIX));
-        fs::copy(std::env::current_exe().unwrap(), &built).unwrap();
+        write_launch_probe(&built);
         let published = ckdev_binary(&built, &scratch);
         let directory = published.parent().unwrap();
         age_directory(directory);
@@ -906,14 +934,10 @@ mod tests {
             let output =
                 retry_executable_file_busy(|| Command::new(&recreated).arg("--list").output())
                     .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
+            assert_launch_probe_output(
+                output,
+                "ckdev::tests::concurrent_launch_recovers_after_pruning: test",
             );
-            assert!(String::from_utf8(output.stdout)
-                .unwrap()
-                .contains("ckdev::tests::concurrent_launch_recovers_after_pruning: test"));
         });
     }
 
@@ -1374,7 +1398,9 @@ mod tests {
 
         let scratch = fixture("etxtbsy");
         let test_executable = std::env::current_exe().unwrap();
-        let published = ckdev_binary(&test_executable, &scratch);
+        let built = scratch.join("ck-probe");
+        write_launch_probe(&built);
+        let published = ckdev_binary(&built, &scratch);
         let ready = scratch.join("writer-ready");
         let release = scratch.join("writer-release");
         let writer = OpenOptions::new().write(true).open(&published).unwrap();
@@ -1409,6 +1435,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
 
+        // Execute the script directly, not as an argument to sh, so the kernel must open the
+        // script as an executable and reject it while the other process holds its writer.
         let raw_error = Command::new(&published)
             .arg("--list")
             .stdout(Stdio::null())
@@ -1461,6 +1489,48 @@ mod tests {
                 "parent never released the writer"
             );
             std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn launch_races_fit_a_small_file_budget() {
+        let cases = [
+            "ckdev::tests::concurrent_launch_recovers_after_pruning",
+            "ckdev::tests::concurrent_publishers_only_expose_complete_executables",
+            "ckdev::tests::published_executables_retry_etxtbsy_after_an_inherited_writer_closes",
+        ];
+        // The child can run the original harness, but should not need to write it to scratch.
+        // Limit only the child, turning oversized writes into file-too-large errors.
+        let output = Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"trap '' XFSZ && ulimit -f 2048 && exec "$@""#,
+                "ckdev-file-budget",
+            ])
+            .arg(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "--test-threads=1",
+                "--format=pretty",
+                "--color=never",
+            ])
+            .args(cases)
+            // The script's printf must work without finding an external command on PATH.
+            .env("PATH", "")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "launch tests failed under the file-size limit ({}):\n{stdout}\n{}",
+            crate::process::describe_exit_status(output.status),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // Libtest can exit successfully without running anything if a filter matches nothing.
+        for case in cases {
+            let expected = format!("test {case} ... ok");
+            assert!(stdout.lines().any(|line| line == expected), "{stdout}");
         }
     }
 
@@ -1523,8 +1593,7 @@ mod tests {
             "target/debug/ck-probe{}",
             std::env::consts::EXE_SUFFIX
         ));
-        fs::create_dir_all(built.parent().unwrap()).unwrap();
-        fs::copy(std::env::current_exe().unwrap(), &built).unwrap();
+        write_launch_probe(&built);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1614,13 +1683,9 @@ mod tests {
         );
         let output =
             retry_executable_file_busy(|| Command::new(&paths[0]).arg("--list").output()).unwrap();
-        assert!(
-            output.status.success(),
-            "published executable failed: {}",
-            crate::process::describe_exit_status(output.status)
+        assert_launch_probe_output(
+            output,
+            "ckdev::tests::concurrent_publishers_only_expose_complete_executables: test",
         );
-        assert!(String::from_utf8(output.stdout).unwrap().contains(
-            "ckdev::tests::concurrent_publishers_only_expose_complete_executables: test"
-        ));
     }
 }
