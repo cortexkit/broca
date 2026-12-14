@@ -18,7 +18,7 @@ use broca_session_store::session::Session;
 use super::store_policy;
 use crate::executor::RunExecutor;
 use crate::opener::DefaultOpener;
-use crate::registry::{LineageOpener as _, StoreCreation};
+use crate::registry::StoreCreation;
 use crate::retention::RetentionService;
 use crate::store_open::StoreRuntime;
 use crate::LineageRegistry;
@@ -61,7 +61,6 @@ struct Rig {
     root: PathBuf,
     service: Arc<RetentionService>,
     runtime: Arc<StoreRuntime>,
-    opener: Arc<DefaultOpener<FileLeaseStore>>,
     registry: LineageRegistry,
 }
 
@@ -94,13 +93,12 @@ impl Rig {
             executor,
             std::sync::Arc::new(crate::store_open::StoreSlot::loaded(runtime.clone())),
         ));
-        let registry = LineageRegistry::new(opener.clone());
+        let registry = LineageRegistry::new(opener);
         registry.set_retention_service(service.clone());
         Self {
             root,
             service,
             runtime,
-            opener,
             registry,
         }
     }
@@ -142,6 +140,20 @@ impl Rig {
 
     fn holds(&self, key: &BindIdentity) -> bool {
         self.runtime.class_of(key).unwrap() == Some(StorageClass::Ephemeral)
+    }
+
+    /// Open as a retained send would, waiting for the registry to publish the actor. The registry
+    /// keeps a command sender while the test reads the empty session; a direct open would let the
+    /// actor discard it as soon as the last sender is dropped.
+    async fn open_for_retained_send(&self, key: &BindIdentity) {
+        self.registry
+            .handle()
+            .mark_store_eligible(key, StoreCreation::Send);
+        self.registry
+            .actor_for_mode(key, Some(SECONDS), None, false)
+            .await
+            .unwrap();
+        assert!(self.registry.open_sessions().contains(key));
     }
 
     /// The folders of the session `key` in the ephemeral root.
@@ -417,12 +429,7 @@ async fn an_expired_session_in_the_new_storage_is_deleted_with_everything_it_own
     assert!(rig.runtime.current_view(&key).await.unwrap().is_none());
 
     // A later send at the address starts a new session, with none of the deleted one's history.
-    let handle = rig.registry.handle();
-    handle.mark_store_eligible(&key, StoreCreation::Send);
-    rig.opener
-        .open_with_class(&key, 1, handle, Some(SECONDS), None)
-        .await
-        .unwrap();
+    rig.open_for_retained_send(&key).await;
     assert!(rig.holds(&key));
     let view = rig.runtime.current_view(&key).await.unwrap().unwrap();
     assert!(view.operations.owner.first_start.is_none(), "a new session");
@@ -437,6 +444,7 @@ async fn an_expired_session_in_the_new_storage_is_deleted_with_everything_it_own
         .unwrap()
         .is_none());
     assert_eq!(cache.full_builds(), 2);
+    assert!(rig.registry.stop_and_seal().await);
 }
 
 #[cfg(feature = "test-clock")]
@@ -1224,18 +1232,14 @@ async fn a_deletion_a_crash_cut_short_is_finished_by_the_next_sweep_or_a_new_ses
                 assert!(!path.exists(), "{} is left", path.display());
             }
         } else {
-            let handle = rig.registry.handle();
-            handle.mark_store_eligible(&key, StoreCreation::Send);
-            rig.opener
-                .open_with_class(&key, 1, handle, Some(SECONDS), None)
-                .await
-                .unwrap();
+            rig.open_for_retained_send(&key).await;
             assert!(
                 !heads.join("head.deleting").exists(),
                 "the deletion mark is left"
             );
             let view = rig.runtime.current_view(&key).await.unwrap().unwrap();
             assert!(view.operations.owner.first_start.is_none(), "a new session");
+            assert!(rig.registry.stop_and_seal().await);
         }
     }
 }
