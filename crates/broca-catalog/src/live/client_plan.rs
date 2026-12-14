@@ -76,3 +76,32 @@ pub(super) fn freeze_client_fallback_plan(
         targets,
     }));
 }
+
+pub(super) fn freeze_fallback_schema(
+    source: &FrozenRenderConfig,
+    fallback: &mut FrozenRenderConfig,
+    requested: Option<&broca_protocol::structured_output::StructuredOutput>,
+    provider_id: &str,
+    catalog: CapabilityFlag,
+) -> Result<(), String> {
+    use broca_protocol::structured_output::{SchemaDelivery, GRAMMAR_TOO_LARGE};
+
+    apply_structured_output(fallback, None, requested, provider_id, catalog)
+        .map_err(|error| error.to_string())?;
+    // The fallback retries the source request, so it must not re-enable strict delivery.
+    // The grammar refusal memo may downgrade the source but have no entry for the fallback
+    // model. Carry the downgrade over so both render the same schema delivery.
+    let source_downgraded = source
+        .structured_output
+        .as_ref()
+        .and_then(|so| so.reason.as_deref())
+        == Some(GRAMMAR_TOO_LARGE);
+    if let Some(target) = fallback
+        .structured_output
+        .as_mut()
+        .filter(|so| source_downgraded && so.delivery == SchemaDelivery::Strict)
+    {
+        target.downgrade_grammar();
+    }
+    Ok(())
+}

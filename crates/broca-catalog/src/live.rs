@@ -1982,14 +1982,13 @@ fn freeze_refusal_fallback(
             return Err("fallback cannot apply the queued service_tier_level".into());
         }
     }
-    apply_structured_output(
+    client_plan::freeze_fallback_schema(
+        source,
         &mut fallback,
-        None,
         opts.structured_output,
         provider_id,
         model_spec.capabilities.structured_output,
-    )
-    .map_err(|error| error.to_string())?;
+    )?;
     if fallback.structured_output != source.structured_output {
         return Err("structured output would render differently on the fallback model".into());
     }

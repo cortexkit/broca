@@ -76,6 +76,89 @@ fn a_client_mode_table_episode_freezes_its_targets_in_table_order() {
     assert_eq!(stripped, plain);
 }
 
+#[test]
+fn a_client_mode_episode_keeps_its_plan_and_beta_after_a_grammar_memo_hit() {
+    use broca_protocol::structured_output::{SchemaDelivery, StructuredOutput, GRAMMAR_TOO_LARGE};
+    use serde_json::json;
+
+    let _catalog = crate::test_catalog_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let row = json!({"tool_call": true, "structured_output": true, "reasoning": true});
+    let catalog = crate::Catalog::from_json_str(
+        &json!({"anthropic": {
+            "npm": "@ai-sdk/anthropic",
+            "api": "https://api.anthropic.com/v1",
+            "models": {"claude-opus-5-5": row, "claude-opus-5": row, "claude-opus-4-8": row}
+        }})
+        .to_string(),
+        "{}",
+    )
+    .unwrap();
+    let cache = Arc::new(crate::CatalogCache::empty());
+    cache.install_parsed_for_test(&catalog, 0, crate::CatalogSource::Fusiform);
+    crate::install_global_catalog_cache(cache);
+
+    let persona = test_persona();
+    let output: StructuredOutput = serde_json::from_value(json!({
+        "mode": "submit_tool",
+        "schema": {
+            "type": "object",
+            "properties": {"client_fallback_answer": {"type": "string"}},
+            "required": ["client_fallback_answer"],
+            "additionalProperties": false
+        }
+    }))
+    .unwrap();
+    let resolve = || -> FrozenRenderConfig {
+        let resolved = resolve_catalog_episode_with_client(
+            "anthropic/claude-opus-5-5",
+            None,
+            &AuthMode::Secret("test-secret".into()),
+            &ResolveOptions {
+                auth_method: Some(AuthMethod::Oauth),
+                claude_code_persona: Some(&persona),
+                refusal_fallback_client: true,
+                structured_output: Some(&output),
+                ..ResolveOptions::default()
+            },
+            broca_provider::build_provider_http_client(),
+            EpisodeRenderConfig::default(),
+        )
+        .unwrap();
+        serde_json::from_value(resolved.provider.render_config_blob()).unwrap()
+    };
+
+    let strict = resolve();
+    let schema = strict.structured_output.as_ref().unwrap();
+    assert_eq!(schema.delivery, SchemaDelivery::Strict);
+    let strict_plan = strict.refusal_fallback_plan.as_ref().unwrap();
+    assert_eq!(strict_plan.targets.len(), 2);
+    broca_provider::structured_output::remember_grammar_refusal(
+        &strict.wire_model_id,
+        &schema.schema_jcs,
+    );
+
+    let downgraded = resolve();
+    let schema = downgraded.structured_output.as_ref().unwrap();
+    assert_eq!(schema.delivery, SchemaDelivery::Unconstrained);
+    assert_eq!(schema.reason.as_deref(), Some(GRAMMAR_TOO_LARGE));
+    let plan = downgraded
+        .refusal_fallback_plan
+        .as_ref()
+        .expect("a memo hit must not drop the client fallback plan");
+    assert_eq!(plan.routes, strict_plan.routes);
+    for target in &plan.targets {
+        assert_eq!(target.frozen.structured_output.as_ref(), Some(schema));
+    }
+    let request = anthropic_endpoint(AuthMethod::Oauth, &downgraded);
+    assert!(header(&request, "anthropic-beta").is_some_and(|betas| {
+        betas
+            .split(',')
+            .any(|beta| beta.trim() == "server-side-fallback-2026-07-01")
+    }));
+}
+
 /// A model with no table entry, or an API-key episode, freezes no plan whatever the mode,
 /// so its config and request are the ones it has with the fallback switched off.
 #[test]
