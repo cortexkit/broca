@@ -573,6 +573,14 @@ each view); each read of such a session while it is closed loads it again. `memo
 the same count for its process under `closed_session_views.views_over_cap`, and each such view
 logs one INFO line with the session address and its counted size. Counts reset on restart.
 
+At most two whole closed-session view builds can run at once in the process. An actor that
+delegates a read to the stored view shares these slots; live writer work and in-memory transfer
+checks do not. A read joining an existing load of the same view does not take a slot.
+`memory.report.closed_session_views` shows the process-wide `loads_in_flight`, `loads_waiting`,
+and `longest_load_wait_ms`, the longest finished or cancelled slot wait since restart. A wait
+over one second logs the session address and the reason for the load. The slot is released once
+a view is built, so these counts do not include readers holding completed views.
+
 `health.check.metrics.usage_observe` reports best-effort raw quota forwarding to insula:
 `rows_sent` and `batches_sent` count rows and batches handed to the management transport
 (not insula's accepted readings), `transport_failures` counts failed, refused, timed-out or

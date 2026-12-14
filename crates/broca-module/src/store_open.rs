@@ -37,6 +37,7 @@ use broca_session_store::record::{PartKind, PartRef};
 use broca_session_store::session::{Position, Session, SessionError};
 use tokio::sync::mpsc;
 
+use crate::closed_view_load;
 use crate::executor::RunExecutor;
 use crate::registry::{ActorHandle, OpenError, RegistryHandle};
 use crate::store_actor::{Lifecycle, StoreActor};
@@ -47,6 +48,7 @@ const COMMANDS: usize = 64;
 #[path = "store_expiry.rs"]
 mod expiry;
 mod parked_status;
+pub use crate::closed_view_load::view as load_stored_view;
 pub(crate) use expiry::ExpiryRead;
 
 /// What the module needs to serve sessions kept in the session store. Keys are installed into
@@ -705,7 +707,7 @@ impl StoreRuntime {
             }
         }
         // Still moving: read it as it is, without keeping the view.
-        match Session::view(backend, addr, &triple(key), self.deployment()).await {
+        match load_stored_view(backend, &addr, &triple(key), self.deployment(), reason).await {
             Ok(view) => {
                 let position = view.position();
                 let view = crate::store_read::StoredView::lazy(Box::new(view), position, None);
@@ -1305,12 +1307,16 @@ impl StoreRuntime {
                         // position still serves.
                         match self.views.kept(&addr, position, reason) {
                             Some(view) => Ok(view),
-                            None => self.load_view(key, class, position, stream_head).await.map(
-                                |view| {
-                                    self.views.count_unkept(&addr, reason, &view);
-                                    Arc::new(view)
-                                },
-                            ),
+                            None => closed_view_load::load(
+                                &addr,
+                                reason,
+                                self.load_view(key, class, position, stream_head),
+                            )
+                            .await
+                            .map(|view| {
+                                self.views.count_unkept(&addr, reason, &view);
+                                Arc::new(view)
+                            }),
                         }
                     };
                     drop(view_timing);

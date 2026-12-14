@@ -29,6 +29,7 @@ use broca_session_store::record::Record;
 use broca_session_store::session::{Position, Session, SessionError};
 
 use super::{policy_of, PolicyEvent, RetentionService};
+use crate::closed_view_load;
 use crate::store_open::StoreRuntime;
 
 #[path = "retention_store_counters.rs"]
@@ -248,6 +249,7 @@ impl RetentionService {
             key,
             &crate::store_open::triple(key),
             now_ms,
+            None,
         )
         .await
     }
@@ -555,6 +557,7 @@ impl RetentionService {
         if deadline > now_ms {
             return Ok(None);
         }
+        let slot = closed_view_load::acquire(&addr.0, "retention.delete").await;
         let lease = match self.lease(&key) {
             Ok(lease) => lease,
             Err(_) => {
@@ -566,7 +569,16 @@ impl RetentionService {
         };
         let deleting = Deleting::start(&self.store.deleting, &key);
         let deleted = self
-            .delete_expired_store_session(runtime, backend, class, addr, &key, &triple, now_ms)
+            .delete_expired_store_session(
+                runtime,
+                backend,
+                class,
+                addr,
+                &key,
+                &triple,
+                now_ms,
+                Some(slot),
+            )
             .await;
         drop(deleting);
         drop(lease);
@@ -620,16 +632,21 @@ impl RetentionService {
             }
         }
         // A writer moved the head between the probe and the read: decided on the next pass.
-        let deadline =
-            match Session::view_at(backend, addr.clone(), triple, deployment, &position).await {
-                Ok(view) => match view.records_from(0).await {
-                    Ok(records) => session_deadline(&records, &view.operations)?,
-                    Err(SessionError::Moved) => return Ok(None),
-                    Err(error) => return Err(self.unreadable_store_session(addr, error)),
-                },
+        let deadline = match closed_view_load::load(
+            &addr.0,
+            "retention.deadline",
+            Session::view_at(backend, addr.clone(), triple, deployment, &position),
+        )
+        .await
+        {
+            Ok(view) => match view.records_from(0).await {
+                Ok(records) => session_deadline(&records, &view.operations)?,
                 Err(SessionError::Moved) => return Ok(None),
                 Err(error) => return Err(self.unreadable_store_session(addr, error)),
-            };
+            },
+            Err(SessionError::Moved) => return Ok(None),
+            Err(error) => return Err(self.unreadable_store_session(addr, error)),
+        };
         self.keep_deadline(&addr.0, position, deadline);
         Ok(deadline)
     }
@@ -711,12 +728,17 @@ impl RetentionService {
         else {
             return Ok(());
         };
-        let view = Session::view_at(backend, addr.clone(), &triple, deployment, &position)
-            .await
-            .map_err(described)?;
+        let view = closed_view_load::load(
+            &addr.0,
+            "retention.unmark",
+            Session::view_at(backend, addr.clone(), &triple, deployment, &position),
+        )
+        .await
+        .map_err(described)?;
         if marks::needs_mark(class, &view.operations) {
             return Ok(());
         }
+        drop(view);
         // A writer marks the session before the batch that gives it a deadline, and holds the
         // session's lease while it writes: what was read above may be from before that batch.
         // So the mark goes only under the lease, when the session read again still needs none.
@@ -729,6 +751,7 @@ impl RetentionService {
         if broca_core::session_addr(&key) != addr.0 {
             return Err("the session's head names a session filed under another address".into());
         }
+        let slot = closed_view_load::acquire(&addr.0, "retention.unmark").await;
         let Ok(_lease) = self.lease(&key) else {
             return Ok(());
         };
@@ -741,7 +764,14 @@ impl RetentionService {
         else {
             return Ok(());
         };
-        let view = Session::view_at(backend, addr.clone(), &triple, deployment, &position)
+        let view = slot
+            .load(Session::view_at(
+                backend,
+                addr.clone(),
+                &triple,
+                deployment,
+                &position,
+            ))
             .await
             .map_err(described)?;
         if !marks::needs_mark(class, &view.operations) {
@@ -768,6 +798,7 @@ impl RetentionService {
         key: &BindIdentity,
         triple: &SessionTriple,
         now_ms: u64,
+        slot: Option<closed_view_load::Slot>,
     ) -> Result<bool, String> {
         let state_root = runtime.state_root();
         // A head in two roots is damage, which is never resolved by deleting one of them.
@@ -793,7 +824,20 @@ impl RetentionService {
         else {
             return Ok(false);
         };
-        let view = Session::view_at(backend, addr.clone(), triple, deployment, &position)
+        // The opener and the expiring actor already hold the lease. They can wait for admission:
+        // a view build reads the store without needing that lease or asking the actor to answer.
+        let slot = match slot {
+            Some(slot) => slot,
+            None => closed_view_load::acquire(&addr.0, "retention.delete").await,
+        };
+        let view = slot
+            .load(Session::view_at(
+                backend,
+                addr.clone(),
+                triple,
+                deployment,
+                &position,
+            ))
             .await
             .map_err(described)?;
         let records = view
@@ -858,6 +902,7 @@ impl RetentionService {
         if let Some(why) = residence_blocks_deletion(runtime, key)? {
             return Ok(OperatorDeletion::Busy(why));
         }
+        let slot = closed_view_load::acquire(&addr.0, "retention.operator_delete").await;
         let Ok(lease) = self.lease(key) else {
             return Ok(OperatorDeletion::Held);
         };
@@ -871,7 +916,14 @@ impl RetentionService {
         else {
             return Ok(OperatorDeletion::Absent);
         };
-        let view = Session::view_at(&backend, addr.clone(), &triple, deployment, &position)
+        let view = slot
+            .load(Session::view_at(
+                &backend,
+                addr.clone(),
+                &triple,
+                deployment,
+                &position,
+            ))
             .await
             .map_err(described)?;
         let operations = &view.operations;

@@ -270,6 +270,17 @@ pub struct MemoryCache {
     /// other caches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loads: Option<u64>,
+    /// For closed-session views: process-wide loads holding a build slot now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loads_in_flight: Option<u64>,
+    /// For closed-session views: process-wide loads waiting for a slot now. Readers sharing a
+    /// load do not wait for their own slot and are not counted here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loads_waiting: Option<u64>,
+    /// For closed-session views: the longest finished or cancelled slot wait since restart, in
+    /// milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub longest_load_wait_ms: Option<u64>,
     /// The walked bytes of views loaded from storage since broca started. Absent for other caches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loaded_bytes: Option<u64>,
@@ -337,6 +348,42 @@ pub struct ViewLoads {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closed_view_load_admission_round_trips_and_is_optional() {
+        let report = MemoryReport {
+            closed_session_views: MemoryCache {
+                loads_in_flight: Some(2),
+                loads_waiting: Some(3),
+                longest_load_wait_ms: Some(1_234),
+                ..MemoryCache::default()
+            },
+            ..MemoryReport::default()
+        };
+        let wire = serde_json::to_value(&report).unwrap();
+        for (field, value) in [
+            ("loads_in_flight", 2),
+            ("loads_waiting", 3),
+            ("longest_load_wait_ms", 1_234),
+        ] {
+            assert_eq!(wire["closed_session_views"][field], value);
+            assert!(wire["settled_runs"].get(field).is_none());
+        }
+        assert_eq!(
+            serde_json::from_value::<MemoryReport>(wire).unwrap(),
+            report
+        );
+        let older = serde_json::json!({"entries": 0, "max_entries": 64, "estimated_bytes": 0});
+        let older: MemoryCache = serde_json::from_value(older).unwrap();
+        assert_eq!(
+            (
+                older.loads_in_flight,
+                older.loads_waiting,
+                older.longest_load_wait_ms
+            ),
+            (None, None, None)
+        );
+    }
 
     #[test]
     fn parking_counts_round_trip_and_default_for_older_memory_reports() {

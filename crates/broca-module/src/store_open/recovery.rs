@@ -400,11 +400,12 @@ impl crate::registry::LineageRegistry {
                     // opening the session.
                     let before_shapes = sweep.shape_candidates.len();
                     let mut warm_due = None;
-                    let owed = match Session::view(
+                    let owed = match super::load_stored_view(
                         runtime.backend(class),
-                        addr.clone(),
+                        &addr,
                         &triple,
                         runtime.deployment(),
+                        "startup.recovery",
                     )
                     .await
                     {

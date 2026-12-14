@@ -23,6 +23,9 @@ use crate::retention::RetentionService;
 use crate::store_open::StoreRuntime;
 use crate::LineageRegistry;
 
+#[path = "retention_store_tests/closed_view_slots.rs"]
+mod closed_view_slots;
+
 /// An executor for sessions whose tests run nothing.
 struct NoRuns;
 

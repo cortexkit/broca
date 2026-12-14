@@ -455,11 +455,12 @@ impl Driver {
         addr: &SessionAddr,
         deployment: &broca_session_store::keys::DeploymentKey,
     ) -> Result<PlannedSession, ErrorBody> {
-        let view = Session::view(
+        let view = broca_module::store_open::load_stored_view(
             backend,
-            addr.clone(),
+            addr,
             &broca_module::store_open::triple(session),
             deployment,
+            "agent_data.busy",
         )
         .await
         .map_err(|e| unavailable(format!("{e:?}")))?;

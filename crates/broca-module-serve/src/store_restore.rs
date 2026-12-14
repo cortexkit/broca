@@ -124,14 +124,15 @@ impl StoreRestore {
         }
         match restore::check(&store, addr, deployment).await {
             Ok(None) => {
-                let view = broca_session_store::session::Session::view(
+                let view = broca_module::store_open::load_stored_view(
                     LocalBackend::for_state_root(
                         class.store_root(&self.state_root),
                         &self.state_root,
                     ),
-                    addr.clone(),
+                    addr,
                     &triple,
                     deployment,
+                    "restore.inspect",
                 )
                 .await;
                 let pending = view.map_or(true, |view| {

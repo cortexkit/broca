@@ -13,7 +13,7 @@ use broca_session_store::{
 use tokio::{sync::SemaphorePermit, time::Instant};
 use tokio_util::sync::CancellationToken;
 
-use crate::store_open::StoreRuntime;
+use crate::{closed_view_load, store_open::StoreRuntime};
 
 use super::{
     plan_prefix::{HistoryPreview, LastSend},
@@ -51,6 +51,22 @@ async fn slot(deadline: Instant, stopping: &CancellationToken) -> Option<Semapho
     (Instant::now() < deadline && !stopping.is_cancelled()).then_some(permit)
 }
 
+/// Bound the wait for a view slot as well as for preview admission. Take preview admission first
+/// so a view slot never waits for a replay slot.
+async fn view_slot(
+    candidate: &Candidate,
+    reason: &'static str,
+    deadline: Instant,
+    stopping: &CancellationToken,
+) -> Option<closed_view_load::Slot> {
+    let slot = tokio::select! {
+        biased;
+        _ = stopping.cancelled() => return None,
+        slot = tokio::time::timeout_at(deadline, closed_view_load::acquire(&candidate.addr.0, reason)) => slot.ok()?,
+    };
+    (Instant::now() < deadline && !stopping.is_cancelled()).then_some(slot)
+}
+
 /// Verify the age against the actual attempt, not the recovery prefilter (which might name a
 /// newer cache-only warm or a run started without sending). Keep no open views in the list.
 pub(crate) async fn rank(
@@ -61,18 +77,20 @@ pub(crate) async fn rank(
     stopping: &CancellationToken,
 ) -> Option<Ranked> {
     let slot = slot(deadline, stopping).await?;
+    let view_slot = view_slot(&candidate, "startup.shape.rank", deadline, stopping).await?;
     let handle = tokio::runtime::Handle::current();
     spawn_blocking(JobKind::Projection, move || {
         let _slot = slot;
         handle.block_on(async {
-            let view = Box::pin(Session::view(
-                runtime.backend(candidate.class),
-                candidate.addr.clone(),
-                &candidate.triple,
-                runtime.deployment(),
-            ))
-            .await
-            .ok()?;
+            let view = view_slot
+                .load(Box::pin(Session::view(
+                    runtime.backend(candidate.class),
+                    candidate.addr.clone(),
+                    &candidate.triple,
+                    runtime.deployment(),
+                )))
+                .await
+                .ok()?;
             let last = reader(&runtime, &candidate, &view, async |reader| {
                 reader.last_send().await.ok().flatten()
             })
@@ -100,6 +118,13 @@ pub(crate) async fn prepare(
     stopping: &CancellationToken,
 ) -> Option<bool> {
     let slot = slot(deadline, stopping).await?;
+    let view_slot = view_slot(
+        &ranked.candidate,
+        "startup.shape.prepare",
+        deadline,
+        stopping,
+    )
+    .await?;
     let handle = tokio::runtime::Handle::current();
     let prepared = spawn_blocking(JobKind::Projection, move || {
         let _slot = slot;
@@ -110,14 +135,15 @@ pub(crate) async fn prepare(
                 last,
                 ..
             } = ranked;
-            let Ok(view) = Box::pin(Session::view_at(
-                runtime.backend(candidate.class),
-                candidate.addr.clone(),
-                &candidate.triple,
-                runtime.deployment(),
-                &position,
-            ))
-            .await
+            let Ok(view) = view_slot
+                .load(Box::pin(Session::view_at(
+                    runtime.backend(candidate.class),
+                    candidate.addr.clone(),
+                    &candidate.triple,
+                    runtime.deployment(),
+                    &position,
+                )))
+                .await
             else {
                 return false;
             };

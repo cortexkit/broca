@@ -1047,7 +1047,12 @@ impl<V: CachedBytes> ViewCache<V> {
             }
         };
         let view = match cell
-            .get_or_try_init(|| async { load.await.map(Arc::new) })
+            .get_or_try_init(|| async {
+                // Only the initializer takes a slot. Joining a cell never waits with a slot held.
+                crate::closed_view_load::load(addr, reason, load)
+                    .await
+                    .map(Arc::new)
+            })
             .await
         {
             Ok(view) => view.clone(),
@@ -1099,6 +1104,7 @@ impl<V: CachedBytes> ViewCache<V> {
             .values()
             .filter_map(|entry| Some(estimate(entry.cell.get()?) as u64 + entry.token_bytes))
             .sum::<u64>();
+        let admission = crate::closed_view_load::counts();
         broca_wire::MemoryCache {
             entries: inner.entries.len() as u64,
             max_entries: self.max_entries as u64,
@@ -1107,6 +1113,9 @@ impl<V: CachedBytes> ViewCache<V> {
             estimated_bytes: estimated,
             views_over_cap: Some(inner.over_cap),
             loads: Some(inner.loads),
+            loads_in_flight: Some(admission.in_flight),
+            loads_waiting: Some(admission.waiting),
+            longest_load_wait_ms: Some(admission.longest_wait_ms),
             loaded_bytes: Some(inner.loaded_bytes),
             reloads: Some(inner.reloads),
             hits: Some(inner.hits),
@@ -1351,6 +1360,85 @@ mod tests {
             log: Id128([1; 16]),
             len,
         }
+    }
+
+    #[tokio::test]
+    async fn closed_view_loads_share_two_slots_across_caches() {
+        use broca_test_support::wait_for;
+        use std::{
+            cell::Cell,
+            future::{poll_fn, Future},
+            task::Poll,
+        };
+
+        let _capacity_test = crate::closed_view_load::CAPACITY_TEST.lock().await;
+        let first = ViewCache::new(4, u64::MAX);
+        let second = ViewCache::new(4, u64::MAX);
+        let other_runtime = ViewCache::new(4, u64::MAX);
+        let entered = &Cell::new(0);
+        let build = |release: tokio::sync::oneshot::Receiver<()>| async move {
+            entered.set(entered.get() + 1);
+            release.await.unwrap();
+            Ok::<_, ()>(7_u64)
+        };
+        let (release_a, gate_a) = tokio::sync::oneshot::channel();
+        let (release_b, gate_b) = tokio::sync::oneshot::channel();
+        let (release_c, gate_c) = tokio::sync::oneshot::channel();
+        let mut a = std::pin::pin!(first.view("a", at(1, 1), "test", build(gate_a)));
+        let mut b = std::pin::pin!(second.view("b", at(1, 1), "test", build(gate_b)));
+        let mut c = std::pin::pin!(other_runtime.view("c", at(1, 1), "test", build(gate_c)));
+        wait_for(
+            "both builders to reach their gates",
+            poll_fn(|cx| {
+                assert!(a.as_mut().poll(cx).is_pending());
+                assert!(b.as_mut().poll(cx).is_pending());
+                if entered.get() == 2 {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }),
+            || format!("{} builders entered", entered.get()),
+        )
+        .await;
+        assert!(futures::poll!(&mut c).is_pending());
+        assert_eq!(
+            entered.get(),
+            2,
+            "the third load started while two were building"
+        );
+        let report = other_runtime.memory(|_| 0);
+        assert_eq!(report.loads_in_flight, Some(2));
+        assert!(report.loads_waiting.unwrap() >= 1);
+
+        // A same-cell reader already has its builder; it must not wait behind c for a slot.
+        let never_build = poll_fn(|_| -> Poll<Result<u64, ()>> {
+            panic!("a reader of the same cell tried to build its own view");
+        });
+        let mut joined = std::pin::pin!(first.view("a", at(1, 1), "test", never_build));
+        assert!(futures::poll!(&mut joined).is_pending());
+        release_a.send(()).unwrap();
+        let first_view = a.await.unwrap();
+        wait_for(
+            "the third builder to reach its gate",
+            poll_fn(|cx| {
+                assert!(c.as_mut().poll(cx).is_pending());
+                if entered.get() == 3 {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            }),
+            || format!("{} builders entered", entered.get()),
+        )
+        .await;
+        let Poll::Ready(Ok(joined_view)) = futures::poll!(&mut joined) else {
+            panic!("the same-cell reader waited for a load slot");
+        };
+        assert!(Arc::ptr_eq(&first_view, &joined_view));
+        release_b.send(()).unwrap();
+        release_c.send(()).unwrap();
+        assert_eq!((*b.await.unwrap(), *c.await.unwrap()), (7, 7));
     }
 
     /// A test view that holds `loaded` bytes when it loads and has kept `grown` since.
