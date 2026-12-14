@@ -1342,7 +1342,8 @@ async fn run_facts_from<B: SessionBackend>(
     if let Some(run) = unfinished.filter(|_| !live) {
         if let Some(end) = match source.full() {
             Some(session) => predicted_end(session, run, &mut walk)?,
-            None => None, // The closed reader has already checked the recovery barrier.
+            // The closed reader has already checked that recovery wouldn't change this read.
+            None => None,
         } {
             walk.active_zero_step_seed = false;
             walk.end(end);

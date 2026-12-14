@@ -1213,7 +1213,8 @@ impl StoreRuntime {
             }
             return Ok(None);
         };
-        // A re-probe of a moved head must not authorize from a cut retention did not check.
+        // The head may have changed since retention checked it for expiry. Authorize only at the
+        // position that check saw, never at a newer one it didn't check.
         if request.keeps_authorization()
             && expiry
                 .unexpired_position

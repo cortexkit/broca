@@ -312,7 +312,8 @@ impl StoreRuntime {
         }
         let source = StatusSource::ledger(&ledger);
         let reply = Box::pin(self.read_status_source(class, &addr.0, &source, request)).await?;
-        // A queue can start needing recovery with the clock alone. Do not retain that cut.
+        // A queued send can come to need recovery just because time passed (it expires), with no
+        // new record. Don't keep status facts read at a position where that can happen.
         if crate::store_actor::recovery_changes_reads(ledger.operations())
             || Session::stored_position(&backend, &addr, self.deployment())
                 .await
