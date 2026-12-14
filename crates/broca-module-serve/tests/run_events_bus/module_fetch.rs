@@ -54,6 +54,11 @@ impl DaemonLink {
     }
 
     async fn request(&mut self, channel: u16, body: Value) -> Frame {
+        self.request_raw(channel, serde_json::to_vec(&body).unwrap())
+            .await
+    }
+
+    async fn request_raw(&mut self, channel: u16, body: Vec<u8>) -> Frame {
         self.corr += 1;
         let frame = Frame::build(
             FrameType::Request,
@@ -61,7 +66,7 @@ impl DaemonLink {
             channel,
             u32::from(channel != 0),
             self.corr,
-            serde_json::to_vec(&body).unwrap(),
+            body,
         )
         .unwrap();
         write_frame(&mut self.stream, &frame).await.unwrap();
@@ -194,7 +199,10 @@ async fn run_event_get_uses_stamped_module_and_stored_subject_after_session_chec
         })
     };
     let unrelated = "synthetic-unrelated";
-    daemon.bind(1, unrelated, reserved("astrocyte")).await;
+    // Replay the daemon's exact bind for the Spending Tracker rather than re-encoding it.
+    let claim_bind = br#"{"op":"route.bind","route_channel":1,"epoch":1,"target":{"kind":"management_surface","module_id":"broca"},"identity":{"project_root":"/","harness":"astrocyte","session":"runs-reader"},"principal":{"kind":"reserved","module_id":"astrocyte"}}"#;
+    let reply = daemon.request_raw(0, claim_bind.to_vec()).await;
+    assert_eq!(reply.header.ty, FrameType::Response, "{}", body(&reply));
     daemon.bind(2, unrelated, reserved("not-a-reader")).await;
     daemon.bind(3, &owner.session, reserved("astrocyte")).await;
     daemon.bind(4, unrelated, Some(Principal::Direct)).await;
