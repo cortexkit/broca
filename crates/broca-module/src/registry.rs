@@ -18,8 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use broca_protocol::{BindIdentity, RunId};
-use cortexkit_bus_naming::may_fetch_event_body;
+use broca_protocol::{BindIdentity, BindPrincipal, RunId};
 use tokio::sync::{broadcast, mpsc};
 
 fn spawn_blocking<F, T>(kind: JobKind, work: F) -> tokio::task::JoinHandle<T>
@@ -434,6 +433,7 @@ pub trait SessionInventoryReadiness: Send + Sync {
 mod idle_warm;
 pub(crate) mod media_head;
 mod parked;
+mod run_event_fetch;
 pub mod store_move;
 pub mod store_restore;
 
@@ -1064,37 +1064,32 @@ impl LineageRegistry {
         &self,
         session: &LineageKey,
         event_key: &str,
-        caller_module: Option<&str>,
+        principal: Option<&BindPrincipal>,
     ) -> Result<broca_wire::RunEventGetResponse, crate::serve::ServeError> {
-        let store = self.inner.run_index.clone();
-        if store.is_none() {
-            return Ok(broca_wire::RunEventGetResponse::Absent);
-        }
-        let event_key = event_key.to_owned();
-        let key = event_key.clone();
-        let row = spawn_blocking(broca_diagnostics::JobKind::StoreRead, move || {
-            store
-                .ok_or_else(|| "run-event reader unavailable".to_string())?
-                .read_run_event(&key)
-        })
-        .await
-        .map_err(|e| crate::serve::ServeError::Open(e.to_string(), None))?
-        .map_err(|e| crate::serve::ServeError::Open(e, None))?;
-        match row {
-            Some(event)
-                if &event.owner == session
-                    || caller_module
-                        .zip(event.account_relative_subject.as_deref())
-                        .is_some_and(|(module, subject)| may_fetch_event_body(module, subject)) =>
-            {
-                Ok(broca_wire::RunEventGetResponse::Found {
-                    event_key,
-                    jcs: String::from_utf8(event.body)
-                        .map_err(|e| crate::serve::ServeError::Open(e.to_string(), None))?,
-                })
+        let row = if let Some(store) = self.inner.run_index.clone() {
+            let key = event_key.to_owned();
+            spawn_blocking(JobKind::StoreRead, move || store.read_run_event(&key))
+                .await
+                .map_err(|e| crate::serve::ServeError::Open(e.to_string(), None))?
+                .map_err(|e| crate::serve::ServeError::Open(e, None))?
+        } else {
+            None
+        };
+        let caller = run_event_fetch::Caller::from(principal);
+        let event = match run_event_fetch::authorize(row, session, &caller) {
+            Ok(event) => event,
+            Err(absence) => {
+                self.inner
+                    .run_event_absences
+                    .record(&caller, absence, event_key);
+                return Ok(broca_wire::RunEventGetResponse::Absent);
             }
-            _ => Ok(broca_wire::RunEventGetResponse::Absent),
-        }
+        };
+        Ok(broca_wire::RunEventGetResponse::Found {
+            event_key: event_key.to_owned(),
+            jcs: String::from_utf8(event.body)
+                .map_err(|e| crate::serve::ServeError::Open(e.to_string(), None))?,
+        })
     }
     fn cut_gate(&self, key: &LineageKey) -> Arc<tokio::sync::Mutex<()>> {
         let reference = broca_core::session_refs::legacy_session_ref(
@@ -1329,6 +1324,7 @@ impl LineageRegistry {
                 store_eligible: Mutex::new(HashMap::new()),
                 opener,
                 run_index,
+                run_event_absences: run_event_fetch::AbsenceLog::default(),
                 stopping: tokio_util::sync::CancellationToken::new(),
                 accepting_drain: tokio_util::sync::CancellationToken::new(),
                 accepting_drain_deadline_ms: std::sync::OnceLock::new(),
@@ -3649,6 +3645,7 @@ struct Inner {
     store_eligible: Mutex<HashMap<LineageKey, StoreCreation>>,
     opener: Arc<dyn LineageOpener>,
     run_index: Option<Arc<dyn broca_core::RunEventBodies>>,
+    run_event_absences: run_event_fetch::AbsenceLog,
     stopping: tokio_util::sync::CancellationToken,
     accepting_drain: tokio_util::sync::CancellationToken,
     accepting_drain_deadline_ms: std::sync::OnceLock<u64>,

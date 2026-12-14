@@ -1442,7 +1442,7 @@ where
                 .await;
             }
             match handler
-                .run_event_get(session, &params.event_key, caller_module(bind))
+                .run_event_get(session, &params.event_key, bind.principal.as_ref())
                 .await
             {
                 Ok(response) => {

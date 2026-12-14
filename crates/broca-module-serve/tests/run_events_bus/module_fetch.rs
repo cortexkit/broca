@@ -1,6 +1,7 @@
 use super::{now_ms, record, run_events, scratch, NoActor};
 use broca_module::LineageRegistry;
 use broca_store::{bus_events::Publication, session_refs, SqliteStore};
+use broca_test_support::LogCapture;
 use cortexkit_bus_trait::PublishReceipt;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -120,8 +121,12 @@ fn expect_body(reply: &Frame, event: &Publication) {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn run_event_get_uses_stamped_module_and_stored_subject_after_session_check() {
+    let serving_thread = std::thread::current().id();
+    let logs = LogCapture::observe(move |event| {
+        event.target == "run_event_fetch" && std::thread::current().id() == serving_thread
+    });
     let temp = scratch();
     let db = temp.path().join("run-index.db");
     let store = Arc::new(SqliteStore::open(&db).unwrap());
@@ -143,12 +148,24 @@ async fn run_event_get_uses_stamped_module_and_stored_subject_after_session_chec
         event
     };
     let started = publication(1);
-    let _steer = publication(2);
+    let malformed = publication(2);
     let paused = publication(3);
     let ended = publication(4);
     assert_eq!(started.subject, "ck.box_samples.event.broca.run.started.v1");
     assert_eq!(paused.subject, "ck.box_samples.event.broca.run.paused.v1");
     assert_eq!(ended.subject, "ck.box_samples.event.broca.run.ended.v1");
+    // Use a subject Astrocyte could read if it had the account prefix.
+    let fixture_writer = rusqlite::Connection::open(&db).unwrap();
+    assert_eq!(
+        fixture_writer
+            .execute(
+                "UPDATE bus_event_outbox SET subject = ?1 WHERE event_key = ?2",
+                (&"event.broca.run.started.v1", &malformed.event_key),
+            )
+            .unwrap(),
+        1
+    );
+    drop(fixture_writer);
 
     let registry = Arc::new(LineageRegistry::new_with_run_index(
         Arc::new(NoActor),
@@ -207,7 +224,14 @@ async fn run_event_get_uses_stamped_module_and_stored_subject_after_session_chec
     assert_eq!(body(&missing), json!({"result": {"state": "absent"}}));
     let unlisted_reply = daemon.fetch(1, &paused.event_key).await;
     let unknown_module_reply = daemon.fetch(2, &started.event_key).await;
-    for reply in [&unlisted_reply, &unknown_module_reply] {
+    let malformed_subject_reply = daemon.fetch(1, &malformed.event_key).await;
+    let repeat_missing = daemon.fetch(1, &"1".repeat(64)).await;
+    for reply in [
+        &unlisted_reply,
+        &unknown_module_reply,
+        &malformed_subject_reply,
+        &repeat_missing,
+    ] {
         assert_eq!(reply.header.ty, missing.header.ty);
         assert_eq!(reply.body, missing.body);
     }
@@ -235,11 +259,95 @@ async fn run_event_get_uses_stamped_module_and_stored_subject_after_session_chec
 
     // The same Astrocyte principal can read a non-listed kind on its owning session.
     expect_body(&daemon.fetch(3, &paused.event_key).await, &paused);
+    expect_body(&daemon.fetch(3, &malformed.event_key).await, &malformed);
     assert_eq!(data_version(), before_reads, "claim checks write nothing");
     assert_eq!(registry.slot_counts().open, 0);
 
     drop(daemon);
     serve.await.unwrap();
+    let expected_logs = [
+        (
+            "not_stored",
+            "reserved",
+            Some("astrocyte"),
+            None,
+            "000000000000",
+        ),
+        (
+            "module_not_listed",
+            "reserved",
+            Some("astrocyte"),
+            Some("event.broca.run.paused.v1"),
+            &paused.event_key[..12],
+        ),
+        (
+            "module_not_listed",
+            "reserved",
+            Some("not-a-reader"),
+            Some("event.broca.run.started.v1"),
+            &started.event_key[..12],
+        ),
+        (
+            "subject_missing_account_prefix",
+            "reserved",
+            Some("astrocyte"),
+            None,
+            &malformed.event_key[..12],
+        ),
+        (
+            "non_reserved_caller",
+            "direct",
+            None,
+            None,
+            &started.event_key[..12],
+        ),
+        (
+            "non_reserved_caller",
+            "unverified",
+            None,
+            None,
+            &started.event_key[..12],
+        ),
+        (
+            "non_reserved_caller",
+            "none",
+            None,
+            None,
+            &started.event_key[..12],
+        ),
+        (
+            "module_not_listed",
+            "reserved",
+            Some("magic-context"),
+            Some("event.broca.run.started.v1"),
+            &started.event_key[..12],
+        ),
+    ]
+    .map(|(reason, kind, module, subject, prefix)| {
+        let mut log = json!({
+            "message": "run.event.get returned absent",
+            "reason": reason,
+            "principal_kind": kind,
+            "event_key_prefix": prefix,
+            "count": "1",
+        });
+        if let Some(module) = module {
+            log["caller_module"] = json!(module);
+        }
+        if let Some(subject) = subject {
+            log["account_relative_subject"] = json!(subject);
+        }
+        log
+    });
+    let actual_logs: Vec<_> = logs
+        .events()
+        .into_iter()
+        .map(|event| {
+            assert_eq!(event.level, tracing::Level::INFO);
+            json!(event.fields)
+        })
+        .collect();
+    assert_eq!(actual_logs, expected_logs);
     write_samples([
         ("astrocyte-run-started.json", start_reply),
         ("astrocyte-run-ended.json", end_reply),
