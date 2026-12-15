@@ -20,9 +20,9 @@ leak-timeout = { period = "2s", result = "fail" }
 slow-timeout = { period = "60s", terminate-after = 5 }
 
 [[profile.ci.overrides]]
-# This test repeatedly starts and kills real daemon fixtures, which can take more than five
-# minutes on hosted Windows. Keep it in the integration shards with its own deadline.
-platform = 'cfg(windows)'
+# This test runs the whole llm-runner conformance kit, which repeatedly starts and kills real
+# daemon fixtures: about 290 seconds on hosted Linux and more than five minutes on hosted
+# Windows. Keep it in the integration shards with its own deadline on every platform.
 filter = 'package(=broca-module-serve) and binary(=llm_runner_conformance) and test(=ck_broca_passes_the_llm_runner_conformance_suite)'
 slow-timeout = { period = "60s", terminate-after = 10 }
 
