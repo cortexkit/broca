@@ -30,4 +30,5 @@ tracing.workspace = true
 
 [dev-dependencies]
 broca-test-support = { path = "../broca-test-support" }
+cortexkit-role-llm-runner = { workspace = true, features = ["test-vectors"] }
 tokio = { workspace = true, features = ["test-util"] }
