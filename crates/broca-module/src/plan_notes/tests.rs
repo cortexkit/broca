@@ -33,6 +33,7 @@ fn facts<'a>(current: &'a PlanManifest, pending: &'a PlanManifest) -> Facts<'a> 
         system_note: Some("Answer in French."),
         delivered: &[],
         rendering_anchors: None,
+        removal_anchors: None,
         redelivery_enabled: true,
         window_start: 1,
         cache_lost: false,

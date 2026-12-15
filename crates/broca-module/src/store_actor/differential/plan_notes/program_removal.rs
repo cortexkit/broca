@@ -36,6 +36,10 @@ fn moved_surface() -> PlanManifest {
 }
 
 async fn import_moved(module: &Module, model: &str) {
+    append_moved(module, model, None).await;
+}
+
+async fn append_moved(module: &Module, model: &str, blocks: Option<bool>) {
     let mut session = module.load().await;
     let anchor = session
         .entries(1, usize::MAX)
@@ -60,7 +64,7 @@ async fn import_moved(module: &Module, model: &str) {
                 refused_tools: vec!["read".into()],
                 moved_tools: vec!["read".into()],
                 model_key: model.into(),
-                blocks: None,
+                blocks,
             })],
             true,
         )
@@ -79,6 +83,101 @@ async fn flush(module: &Module) {
         )
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn program_removal_direct_return_after_an_unanswered_correction() {
+    let direct = program_surface("plan-1", &["read"], json!({}));
+    let (module, executor) = module_with_executor(
+        writer::claude(vec![
+            text_step("a1", "ready"),
+            writer::failed_without_reply(),
+            read_step("refused"),
+            text_step("a3", "done"),
+            text_step("a4", "done"),
+        ]),
+        true,
+        true,
+    )
+    .await;
+    writer::send_claude(&module, "r1", Some(&direct)).await;
+    assert_accepts(
+        note_refresh(&module, 1, &moved_surface(), None).await,
+        false,
+    );
+    append_moved(&module, "anthropic:claude-opus-5-5", Some(true)).await;
+    writer::refresh(&module, 2, direct, None).await;
+    // The correction at r2 is legal until the next user message follows it without an
+    // intervening assistant reply. The earlier move at r1 is still visible.
+    for id in ["r2", "r3", "r4"] {
+        writer::send_claude(&module, id, None).await;
+    }
+    let calls = executor.provider.inner.calls();
+    assert_eq!(calls.len(), 5);
+    for request in [&calls[1], &calls[2], &calls[4]] {
+        let notes: Vec<_> = shown(request)
+            .into_iter()
+            .filter_map(|(_, turn, text)| turn.then_some(text))
+            .collect();
+        assert_eq!(notes, [MOVED, PLAIN]);
+    }
+    let log = records(&module).await;
+    assert!(!log
+        .iter()
+        .any(|r| matches!(r, Record::ToolIntent(_) | Record::RefreshApplied(_))));
+    assert!(log.iter().any(
+        |r| matches!(r, Record::ToolReply(reply) if reply.result.is_error
+        && matches!(&reply.result.output, ToolOutput::Error { message, .. } if message == PLAIN))
+    ));
+    assert_eq!(
+        log.iter()
+            .filter(|r| matches!(r, Record::PlanNotes(_)))
+            .count(),
+        3
+    );
+}
+
+#[tokio::test]
+async fn program_removal_responses_keeps_the_correction_at_its_original_input() {
+    let direct = program_surface("plan-1", &["read"], json!({}));
+    let (module, executor) = module_with_executor(
+        writer::responses(vec![
+            text_step("a1", "ready"),
+            writer::failed_without_reply(),
+            text_step("a3", "done"),
+        ]),
+        true,
+        true,
+    )
+    .await;
+    writer::send_on_same_model(&module, "r1", Some(&direct)).await;
+    assert_accepts(
+        note_refresh(&module, 1, &moved_surface(), None).await,
+        false,
+    );
+    append_moved(&module, "openai:gpt-6-luna", Some(true)).await;
+    writer::refresh(&module, 2, direct, None).await;
+    for id in ["r2", "r3"] {
+        writer::send_on_same_model(&module, id, None).await;
+    }
+    let calls = executor.provider.inner.calls();
+    assert_eq!(calls.len(), 3);
+    let previous = shown(&calls[1]);
+    let next = shown(&calls[2]);
+    assert_eq!(previous.last().unwrap().2, PLAIN);
+    assert!(previous
+        .iter()
+        .any(|(_, turn, text)| *turn && text == MOVED));
+    assert!(next.starts_with(&previous));
+    assert_eq!(next.len(), previous.len() + 1);
+    assert_eq!(
+        records(&module)
+            .await
+            .iter()
+            .filter(|r| matches!(r, Record::PlanNotes(_)))
+            .count(),
+        2
+    );
 }
 
 #[tokio::test]

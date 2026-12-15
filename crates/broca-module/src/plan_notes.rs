@@ -62,6 +62,10 @@ pub(crate) struct Facts<'a> {
     /// Anchors that the next request's projected view and renderer can carry. Without that
     /// projection, only anchors before `window_start` are known to be cut.
     pub rendering_anchors: Option<&'a BTreeSet<u64>>,
+    /// The removal notes the next request can show. Until the renderer is known,
+    /// `rendering_anchors` can be empty to force a backup copy of a tool definition.
+    /// That does not mean the model can no longer see an old removal instruction.
+    pub removal_anchors: Option<&'a BTreeSet<u64>>,
     pub redelivery_enabled: bool,
     /// This run loses the prompt cache anyway: a flush, a model change, an effort change that
     /// loses the cache, a proven lapse of the cache, or a compaction provider joining.
@@ -166,7 +170,11 @@ pub(crate) fn at_start(facts: &Facts<'_>) -> AtStart {
     for name in offered.names() {
         let gate = gates.get(name).copied();
         let absent = !kept.contains(name);
-        if !absent && !gate.is_some_and(|gate| gate.moved) && !last_note_was_moved(facts, name) {
+        if !absent
+            && !gate.is_some_and(|gate| {
+                gate.moved || (gate.was_moved && visible_move_needs_correction(facts, name))
+            })
+        {
             continue;
         }
         // A direct return cannot lift a pending refusal. A newer plain gate also cannot
@@ -250,11 +258,34 @@ pub(crate) fn at_start(facts: &Facts<'_>) -> AtStart {
     }))
 }
 
-fn last_note_was_moved(facts: &Facts<'_>, name: &str) -> bool {
-    last_tool_note(facts.delivered, name).is_some_and(|(delivery, note)| {
-        note.kind == PlanNoteKind::ToolRemoval
-            && delivery.moved_tools.iter().any(|moved| moved == name)
-    })
+fn removal_renders(facts: &Facts<'_>, delivery: &PlanNotes) -> bool {
+    delivery.anchor >= facts.window_start
+        && (delivery.blocks != Some(true)
+            || facts
+                .removal_anchors
+                .or(facts.rendering_anchors)
+                .is_none_or(|anchors| anchors.contains(&delivery.anchor)))
+}
+
+/// A view can hide the correction but keep the earlier move. Direct calls stay blocked
+/// until the pending plan replaces the old tool list. Only the instruction needs repeating.
+fn visible_move_needs_correction(facts: &Facts<'_>, name: &str) -> bool {
+    for delivery in facts.delivered.iter().rev() {
+        for note in delivery
+            .notes
+            .iter()
+            .rev()
+            .filter(|note| note.named_tool() == Some(name))
+        {
+            if note.kind != PlanNoteKind::ToolRemoval {
+                return false;
+            }
+            if removal_renders(facts, delivery) {
+                return delivery.moved_tools.iter().any(|moved| moved == name);
+            }
+        }
+    }
+    false
 }
 
 fn current_removal_renders(facts: &Facts<'_>, name: &str, text: &str) -> bool {
@@ -273,13 +304,7 @@ fn current_removal_renders(facts: &Facts<'_>, name: &str, text: &str) -> bool {
         })
         .filter(|(_, note)| note.named_tool() == Some(name))
         .take_while(|(_, note)| note.kind == PlanNoteKind::ToolRemoval && note.text == text)
-        .any(|(delivery, _)| {
-            if delivery.blocks == Some(true) {
-                renders(facts, delivery.anchor)
-            } else {
-                delivery.anchor >= facts.window_start
-            }
-        })
+        .any(|(delivery, _)| removal_renders(facts, delivery))
 }
 
 fn renders(facts: &Facts<'_>, anchor: u64) -> bool {

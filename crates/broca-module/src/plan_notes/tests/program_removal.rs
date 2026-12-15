@@ -245,6 +245,56 @@ fn program_removal_gate_only_plain_correction_reanchors_without_reviving_the_mov
 }
 
 #[test]
+fn program_removal_direct_return_repeats_a_hidden_correction_when_the_move_is_visible() {
+    let direct = surface(&["read"], json!({}), answered());
+    let history = [
+        prior_move(),
+        delivered(6, &[(PlanNoteKind::ToolRemoval, PLAIN)], &["read"]),
+    ];
+    for (visible, correction) in [
+        (vec![4, 6], false),
+        (vec![6], false),
+        (vec![], false),
+        (vec![4], true),
+    ] {
+        let anchors = visible.into_iter().collect();
+        let input = Facts {
+            delivered: &history,
+            rendering_anchors: Some(&anchors),
+            ..facts(&direct, &direct)
+        };
+        if correction {
+            let delivery = waiting(&input);
+            assert_eq!(delivery.refused_tools, ["read"]);
+            assert!(delivery.moved_tools.is_empty());
+            assert_eq!(delivery.notes.len(), 1);
+            assert_eq!(delivery.notes[0].text, PLAIN);
+        } else {
+            assert_eq!(at_start(&input), AtStart::Wait(None), "{anchors:?}");
+        }
+    }
+}
+
+#[test]
+fn program_removal_direct_return_does_not_correct_an_invisible_move_twice() {
+    let direct = surface(&["read"], json!({}), answered());
+    let history = [prior_move(), delivered(6, &[], &["read"])];
+    let input = Facts {
+        delivered: &history,
+        window_start: 5,
+        ..facts(&direct, &direct)
+    };
+    assert_eq!(at_start(&input), AtStart::Wait(None));
+    assert_eq!(
+        texts(&at_start(&Facts {
+            window_start: 1,
+            ..input
+        })),
+        [PLAIN]
+    );
+}
+
+#[test]
 fn program_removal_full_apply_carries_a_corrected_chain_but_not_legacy_or_restored_history() {
     let current = surface(&["read"], json!({}), answered());
     let pending = moved_surface();

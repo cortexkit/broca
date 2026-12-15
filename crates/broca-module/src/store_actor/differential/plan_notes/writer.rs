@@ -12,14 +12,14 @@ mod riding_point;
 use broca_protocol::{ModelHandle, NormalizedEvent, ProviderControl};
 use broca_provider::families::{openai_chat_frozen_config, openai_responses_frozen_config};
 
-fn responses(steps: Vec<Vec<NormalizedEvent>>) -> LoopExecutor {
+pub(super) fn responses(steps: Vec<Vec<NormalizedEvent>>) -> LoopExecutor {
     let mut executor = executor(steps, None);
     executor.provider.render_config =
         Some(serde_json::to_value(openai_responses_frozen_config("gpt-6-luna")).unwrap());
     executor
 }
 
-async fn send_on_same_model(
+pub(super) async fn send_on_same_model(
     module: &Module,
     run: &str,
     first: Option<&broca_records::record::PlanManifest>,
@@ -186,7 +186,7 @@ async fn late_incompatible_route(ordered: bool) {
     );
 }
 
-fn failed_without_reply() -> Vec<NormalizedEvent> {
+pub(super) fn failed_without_reply() -> Vec<NormalizedEvent> {
     vec![NormalizedEvent::Control(ProviderControl::Error {
         error: serde_json::from_value(
             serde_json::json!({"class":"permanent", "message":"request ended before the reply"}),

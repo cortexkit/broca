@@ -2734,6 +2734,15 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .notes
             .iter()
             .any(|delivery| !delivery.moved_tools.is_empty());
+        // The generic preview requests a spare copy on non-Claude routes. For a tool move
+        // we also need the actual text anchors, to spot a hidden correction. Use the same
+        // preview for both and preserve the conservative result for unrelated notes.
+        let removal_route = latest
+            .as_ref()
+            .filter(|last| {
+                tracks_removal_copies && last.render_config["family_id"] != "anthropic_messages"
+            })
+            .map(|last| (&last.model, last.render_config.as_ref()));
         let rendering_anchors = if (writes_additions || tracks_removal_copies)
             && plan
                 .notes
@@ -2741,10 +2750,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 .any(|delivery| delivery.blocks == Some(true))
         {
             let read = || {
-                Box::pin(broca_session_loop::run::next_note_anchors(
+                Box::pin(broca_session_loop::run::next_note_anchors_for(
                     &self.session,
                     &self.parts,
                     &self.key,
+                    removal_route,
                 ))
             };
             match read().await {
@@ -2870,6 +2880,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             } else {
                 None
             };
+            let spare = std::collections::BTreeSet::new();
             let at_start = crate::plan_notes::at_start(&crate::plan_notes::Facts {
                 current: current.as_deref(),
                 noted_system: noted_system.as_deref(),
@@ -2881,7 +2892,14 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 cache_lost,
                 turn_system,
                 model_key: model_key(model),
-                rendering_anchors: rendering_anchors.as_ref(),
+                rendering_anchors: rendering_anchors.as_ref().map(|anchors| {
+                    if removal_route.is_some() {
+                        &spare
+                    } else {
+                        anchors
+                    }
+                }),
+                removal_anchors: rendering_anchors.as_ref(),
                 redelivery_enabled: writes_additions,
                 tool_addition_form: resolved
                     .filter(|_| writes_additions)
