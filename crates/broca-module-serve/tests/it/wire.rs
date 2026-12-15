@@ -1569,9 +1569,7 @@ async fn session_send_refuses_an_unknown_context_management_value_before_startin
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// An unknown `service_tier` value, `"fast"` included, is refused on the wire before anything
-/// runs, naming the three accepted tiers. `fast` is OpenAI's marketing name for priority and is
-/// deliberately not an alias.
+/// Unknown service tiers, including provider-specific names, are refused before a run starts.
 #[tokio::test]
 async fn session_send_refuses_an_unknown_service_tier_before_starting_a_run() {
     let dir = tmpdir("service-tier-unknown");
@@ -1632,9 +1630,9 @@ async fn session_send_refuses_an_unknown_service_tier_before_starting_a_run() {
     let _ = read_one(&mut creader).await;
 
     for (corr, value) in [
-        (11, serde_json::json!("fast")),
+        (11, serde_json::json!("priority")),
         (12, serde_json::json!("auto")),
-        (13, serde_json::json!("PRIORITY")),
+        (13, serde_json::json!("FAST")),
     ] {
         write_req(
             &mut cwriter,
@@ -1660,11 +1658,11 @@ async fn session_send_refuses_an_unknown_service_tier_before_starting_a_run() {
         assert_eq!(error.code, "invalid_params", "{value}: {error:?}");
         assert_eq!(
             error.detail,
-            Some(serde_json::json!({"field": "service_tier"}))
+            Some(serde_json::json!({"field": "service_tier", "reason": "unsupported_tier"}))
         );
         assert_eq!(
             error.message,
-            "Choose a service tier of flex, default, or priority and try again."
+            "Choose a service tier of standard, fast, or ultrafast and try again."
         );
         assert!(!error.message.contains(['(', '{']) && !error.message.contains("::"));
     }

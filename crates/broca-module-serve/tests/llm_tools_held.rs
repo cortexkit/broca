@@ -19,6 +19,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 const SEVEN_DAYS_MS: i64 = 604_800_000;
+const JEV: &str = "typesafe/jev-1.13.0";
 
 fn scope() -> ScopeIdentity {
     ScopeIdentity {
@@ -58,7 +59,7 @@ fn hash(value: Value) -> String {
 }
 
 fn arguments() -> Value {
-    json!({"model":"typesafe/jev-1.13.0","questions":{"q":{"type":"noul","instructions":"Is this likely?"}},"item":{"state":"hello"},"max_cost_usd":1})
+    json!({"model":JEV,"questions":{"q":{"type":"noul","instructions":"Is this likely?"}},"item":{"state":"hello"},"max_cost_usd":1})
 }
 
 fn request(who: &str, key: &str, at: i64) -> HoldRequest {
@@ -68,7 +69,7 @@ fn request(who: &str, key: &str, at: i64) -> HoldRequest {
     );
     let params = json!({"batch_id":batch_id,"model":args["model"],"questions":args["questions"],"items":[args["item"].clone()],"max_cost_usd":args["max_cost_usd"]}).to_string();
     HoldRequest { project_id: None, batch_id, scope: scope(), batch_scope: BatchScope::Run { agent_id: "agent".into(), run_id: "run".into() },
-        principal: format!("reserved:{who}"), call_key: key.into(), agent_id: "agent".into(), provider: "typesafe".into(), model: "typesafe/jev-1.13.0".into(),
+        principal: format!("reserved:{who}"), call_key: key.into(), agent_id: "agent".into(), provider: "typesafe".into(), model: JEV.into(),
         request: params, args_digest: hash(args), frozen_row: json!({"input_rate_nanos":42_000_000,"output_rate_nanos":0,"charge_basis":"metered_api"}).to_string(),
         dedup_key: "one-card".into(), admitted_at_ms: at }
 }
@@ -580,6 +581,21 @@ impl BatchCatalog for AbsentCatalog {
     }
 }
 
+struct JevCatalog;
+impl BatchCatalog for JevCatalog {
+    fn row(&self, model: &str) -> Option<broca_catalog::ModelBatchRow> {
+        (model == JEV).then(|| broca_catalog::ModelBatchRow {
+            kind: Some("decision".into()),
+            model_name: Some("Jev 1.13".into()),
+            provider_name: Some("TypeSafe".into()),
+            context_tokens: None,
+            attachment: false,
+            input_rate_nanos: Some(42_000_000),
+            output_rate_nanos: Some(0),
+        })
+    }
+}
+
 #[derive(Default)]
 struct Provider(AtomicUsize);
 #[async_trait::async_trait]
@@ -597,6 +613,7 @@ impl ClassifierProvider for Provider {
 }
 
 fn tools(
+    catalog: impl BatchCatalog + 'static,
     held: Arc<HeldCalls>,
     provider: Arc<dyn ClassifierProvider>,
     batches: Arc<broca_store::SystemOneStore>,
@@ -605,7 +622,7 @@ fn tools(
     let system = SystemOne::new(
         batches,
         "held-tests",
-        Arc::new(AbsentCatalog),
+        Arc::new(catalog),
         vec![ModelPin::jev(provider)],
         Config::default(),
         Arc::default(),
@@ -664,6 +681,7 @@ async fn two_principals_restart_authorize_and_deliver_under_raw_keys() {
             .unwrap();
     }
     let tools = tools(
+        AbsentCatalog,
         held.clone(),
         Arc::new(Provider::default()),
         Arc::new(broca_store::SystemOneStore::open_in_memory().unwrap()),
@@ -720,6 +738,7 @@ async fn held_and_final_replay_precede_catalog_and_keep_original_bytes() {
     let held = Arc::new(HeldCalls::new(store.clone(), "start".into()));
     let provider = Arc::new(Provider::default());
     let tools = tools(
+        AbsentCatalog,
         held,
         provider.clone(),
         Arc::new(broca_store::SystemOneStore::open_in_memory().unwrap()),
@@ -803,6 +822,7 @@ async fn authorized_recovery_executes_frozen_request_after_deadline_and_preserve
     let batches = Arc::new(broca_store::SystemOneStore::open_in_memory().unwrap());
     let clock = Arc::new(AtomicI64::new(86_401_000));
     let tools = tools(
+        JevCatalog,
         held.clone(),
         provider.clone(),
         batches.clone(),
@@ -977,6 +997,7 @@ async fn approval_before_deadline_allows_slow_execution_past_deadline() {
         release: tokio::sync::Semaphore::new(0),
     });
     let tools = tools(
+        JevCatalog,
         held.clone(),
         provider.clone(),
         Arc::new(broca_store::SystemOneStore::open_in_memory().unwrap()),
@@ -1065,6 +1086,7 @@ async fn authorized_permanent_failure_is_final_replayed_and_delivered_as_result(
     authorize(&store, &row.batch_id, 2000);
     let held = Arc::new(HeldCalls::new(store, "start".into()));
     let tools = tools(
+        JevCatalog,
         held.clone(),
         Arc::new(UnmeasuredProvider),
         Arc::new(broca_store::SystemOneStore::open_in_memory().unwrap()),
@@ -1195,6 +1217,7 @@ async fn authorized_replay_uses_first_admitted_request_bytes() {
     authorize(&store, &row.batch_id, 2000);
     let provider = Arc::new(CapturedProvider::default());
     let tools = tools(
+        JevCatalog,
         Arc::new(HeldCalls::new(store, "start".into())),
         provider.clone(),
         Arc::new(broca_store::SystemOneStore::open_in_memory().unwrap()),
@@ -1285,6 +1308,7 @@ async fn a_recorded_transient_refusal_is_the_authorized_calls_late_result() {
     let provider = Arc::new(RateLimitedOnce::default());
     let clock = Arc::new(AtomicI64::new(2000));
     let tools = tools(
+        JevCatalog,
         held.clone(),
         provider.clone(),
         Arc::new(broca_store::SystemOneStore::open_in_memory().unwrap()),
@@ -1337,6 +1361,7 @@ async fn an_authorized_call_that_recorded_nothing_is_retried_by_the_timer_after_
     let provider = Arc::new(EndsFirstCall::default());
     let clock = Arc::new(AtomicI64::new(2000));
     let tools = tools(
+        JevCatalog,
         held.clone(),
         provider.clone(),
         Arc::new(broca_store::SystemOneStore::open_in_memory().unwrap()),

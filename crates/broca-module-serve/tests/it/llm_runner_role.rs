@@ -1635,11 +1635,11 @@ async fn an_idle_start_only_list_does_not_inherit_an_existing_episode() {
         "session.send",
         serde_json::json!({
             "prompt": "first", "send_id": "first",
-            "model": {"provider": "fake", "model": "fake"},
+            "model": {"provider": "fake", "model": "tiered"},
             "generation": {"temperature": 0.25},
             "budget": {"nudges": [{"at_tool_calls": 5, "text": "finish soon"}]},
             "context_limit": 32000,
-            "service_tier": "priority"
+            "service_tier": "fast"
         }),
     )
     .await;
@@ -1649,6 +1649,10 @@ async fn an_idle_start_only_list_does_not_inherit_an_existing_episode() {
     let frozen = frozen_all.first().unwrap();
     assert!(frozen.budget.is_some());
     assert_eq!(frozen.generation.temperature, Some(0.25));
+    assert_eq!(
+        broca_protocol::frozen_service_tier(&frozen.frozen_render_config),
+        "fast"
+    );
     rig.wait_idle().await;
     let missing_model = refused_writing_nothing(
         &mut rig,
@@ -1664,7 +1668,7 @@ async fn an_idle_start_only_list_does_not_inherit_an_existing_episode() {
         "session.send",
         serde_json::json!({
             "prompt": "next", "send_id": "next", "delivery": ["idle_start"],
-            "model": {"provider": "fake", "model": "fake"}
+            "model": {"provider": "fake", "model": "tiered"}
         }),
     )
     .await;
@@ -1674,7 +1678,10 @@ async fn an_idle_start_only_list_does_not_inherit_an_existing_episode() {
     let config = &config_all[1];
     assert_eq!(config.budget, None);
     assert_eq!(config.context_limit, None);
-    assert_eq!(config.service_tier, None);
+    assert_eq!(
+        broca_protocol::frozen_service_tier(&config.frozen_render_config),
+        "standard"
+    );
     assert_eq!(config.generation.temperature, None);
     rig.finish().await;
 }

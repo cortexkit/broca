@@ -382,6 +382,7 @@ struct Vault {
     anthropic_apikey_listed: bool,
     openai_apikey_listed: bool,
     openrouter_listed: bool,
+    deployment_key_listed: bool,
     /// The value of the session store's deployment-key record (`opaque:broca-deployment:<id>`).
     /// `None` answers `not_found`, as a vault without the record or its grant does.
     deployment_key: Mutex<Option<Vec<u8>>>,
@@ -573,6 +574,17 @@ impl subc_client_rs::ModuleHandler for VaultModule {
                 }
                 if !relisted {
                     rows.push(listed("oauth:anthropic:work", "acct-w"));
+                }
+                if self.deployment_key_listed {
+                    rows.push(json!({
+                        "id": format!("{DEPLOYMENT_KEY_RECORD}1"),
+                        "categories": [],
+                        "type": "opaque",
+                        "serves": [],
+                        "state": "active",
+                        "record_version": 1,
+                        "operations": ["read"],
+                    }));
                 }
                 json!({
                     "credentials": rows,
@@ -1347,6 +1359,7 @@ impl Rig {
             anthropic_apikey_listed: Default::default(),
             openai_apikey_listed: Default::default(),
             openrouter_listed: Default::default(),
+            deployment_key_listed: false,
             deployment_key: Mutex::new(None),
             antigravity_without_project: Default::default(),
         };
@@ -4857,25 +4870,27 @@ async fn the_real_daemon_creating_plain_sessions_still_refuses_an_encrypted_one_
 }
 
 /// The real `ck-broca`, supervised by the real `ck-subc` with `session_storage.encryption` set to
-/// `encryption`, retries its pinned `opaque:broca-deployment:1` even while the `claustrum`
-/// stand-in does not list that record.
+/// `encryption`, discovers key 1 through the stand-in vault's scoped listing and retries the
+/// read while the listed key's payload is unavailable.
 ///
 /// Both held sessions are written at the identity the daemon itself recorded for them when their
 /// routes bound ([`Rig::served_identity`]), with each head checked at the path the daemon reads
 /// ([`Rig::create_held`]). While the stand-in answers `not_found`, every read of the encrypted
 /// session (`session.head`, `session.read`, raw and display `session.history`, `run.status`,
-/// `run.result`, `session.send_status` and `session.subscribe`) is refused `open_failed`, class
-/// transient, its reason naming `key_unavailable`. The daemon refuses so only a session it found
-/// in the session store, so each refusal also shows it found the head written here. None of those
-/// reads leaves a log in today's storage. The plain session is
-/// served from the session store meanwhile, and a session on today's storage is served too. Once
-/// the record exists, the daemon reads it again without being asked and serves the encrypted
-/// session from the session store (its own incarnation, not today's empty answer), with no restart.
+/// `run.result`, `session.send_status` and `session.subscribe`) is refused as `transient`, with
+/// cause `key_unavailable`. Each refusal shows the daemon found the head in the session store
+/// rather than opening a log in today's storage. The plain session is served from the session
+/// store meanwhile, and a session on today's storage is served too. Once the key can be read,
+/// the daemon loads it without being asked and serves the encrypted session from the session
+/// store (its own incarnation, not today's empty answer), with no restart.
 /// The missing record is never reported to the vault as an auth failure.
 async fn held_sessions_across_the_deployment_key(encryption: &str) {
-    let Some(rig) = Rig::start_with(json!({
-        "session_storage": {"encryption": encryption}
-    }))
+    let Some(rig) = Rig::start_configured(
+        json!({"session_storage": {"encryption": encryption}}),
+        ROUTING,
+        None,
+        |_, vault, _| vault.deployment_key_listed = true,
+    )
     .await
     else {
         return;

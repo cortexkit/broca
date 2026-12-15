@@ -295,6 +295,7 @@ struct ScriptedProvider(
     std::sync::RwLock<Option<Arc<broca_core::provider::MediaRequestRenderer>>>,
     Option<broca_provider::transport::LiveProvider<broca_provider::families::OpenAiChat>>,
     Option<serde_json::Value>,
+    Option<String>,
 );
 
 impl ScriptedProvider {
@@ -432,6 +433,10 @@ impl Provider for ScriptedProvider {
         // of its run's messages learns that from.
         if *self.0.block_order.lock().unwrap() {
             blob["family_id"] = "anthropic_messages".into();
+        }
+        // Like a live provider, the tiered fake freezes the level chosen for this run.
+        if let Some(tier) = &self.5 {
+            blob["service_tier"] = serde_json::json!(tier);
         }
         blob
     }
@@ -676,6 +681,13 @@ struct CoreExec {
 
 #[async_trait]
 impl RunExecutor for CoreExec {
+    fn head_selection_wire(
+        &self,
+        model: &cortexkit_role_llm_runner::head_selection::PlanModel,
+    ) -> Option<String> {
+        (model.provider == "fake" && model.model == "tiered").then(|| "openai.responses".into())
+    }
+
     fn provider_held_lifecycle(
         &self,
     ) -> Option<Arc<dyn broca_core::tool_plane::ProviderHeldLifecycle>> {
@@ -733,6 +745,7 @@ impl RunExecutor for CoreExec {
             mut parts,
             mode,
             media,
+            queued_service_tier,
             ..
         } = job;
         control.hook_plane = self.hook_plane();
@@ -828,6 +841,7 @@ impl RunExecutor for CoreExec {
                     })
                     .flatten()
             },
+            queued_service_tier,
         );
         let tools = ScriptedTools(self.script.clone());
         let approval = ScriptedApproval(self.script.clone());
