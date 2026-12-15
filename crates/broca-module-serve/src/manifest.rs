@@ -580,6 +580,10 @@ pub fn manifest_configured(module_id: &str, consumer_routes: &ConsumerRoutes) ->
     // name "Broca" rather than the lowercase module id "broca".
     .module_name(Some("Broca".into()))
     .expect("broca's module name is trimmed plain text within bounds")
+    // The Settings row and module lists draw this Lucide icon beside the name; without one
+    // the apps leave the row's icon blank.
+    .icon("bot")
+    .expect("bot is a valid Lucide icon name")
     .trust_tier(Some(TrustTier::FirstParty))
     .bindings(Some(Bindings {
         // broca owns the per-session log + materialized store (its own schema).
@@ -923,6 +927,7 @@ mod provenance_tests {
                 "events",
                 "flow_operations",
                 "hosts_third_party_code",
+                "icon",
                 "module_id",
                 "module_name",
                 "module_version",
@@ -980,6 +985,13 @@ mod provenance_tests {
         let hello = serde_json::json!({ "manifest": encoded });
         subc_protocol::manifest::validate_hello_display_name(&hello)
             .expect("the daemon accepts the declared display name");
+    }
+
+    /// The apps draw the declared Lucide icon beside the module's name.
+    #[test]
+    fn the_manifest_declares_its_lucide_icon() {
+        let encoded = serde_json::to_value(manifest("broca")).expect("manifest serialises");
+        assert_eq!(encoded["icon"], "bot");
     }
 
     /// The Settings row shows the module name as is, so the manifest states the
