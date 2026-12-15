@@ -467,6 +467,11 @@ pub fn parse_plan_with(
     compaction: CompactionSupport,
     output_refs: OutputRefsSupport,
 ) -> Result<Plan, Refusal> {
+    // Broca does not declare turn_end_word. Check incoming plans without revalidating stored ones.
+    if let Some(object) = plan.as_object() {
+        cortexkit_role_llm_runner::turn_end_word::check_plan::<&str>(object, &[])
+            .map_err(Refusal::invalid)?;
+    }
     parse_plan_supporting_routes(
         plan,
         compaction,

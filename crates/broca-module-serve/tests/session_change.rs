@@ -196,6 +196,35 @@ fn capture(name: &str, frame: &Frame) {
 }
 
 #[tokio::test]
+async fn undeclared_turn_end_word_refuses_refresh_before_fetch_or_write() {
+    let (mut rig, admitter, _) = ready("turn-end-word-refresh").await;
+    let plan = plan(&[], "refreshed system");
+    let mut undeclared = plan.clone();
+    undeclared["turn_end_word"] = json!("sent");
+    let records = rig.records().await;
+    let admissions = admitter.0.load(Ordering::SeqCst);
+
+    let refused = error(&refresh(&mut rig, &undeclared, "immediately", 1).await);
+    assert_eq!(refused["code"], "invalid_params", "{refused}");
+    assert_eq!(refused["detail"]["field"], "plan.turn_end_word");
+    assert_eq!(
+        admitter.0.load(Ordering::SeqCst),
+        admissions,
+        "did not enter the admitter that fetches providers"
+    );
+    assert_eq!(
+        rig.records().await,
+        records,
+        "no session record was written"
+    );
+
+    let accepted = refresh(&mut rig, &plan, "immediately", 1).await;
+    assert_eq!(result(&accepted)["accepted_generation"], 1);
+    assert_eq!(admitter.0.load(Ordering::SeqCst), admissions + 1);
+    rig.finish().await;
+}
+
+#[tokio::test]
 async fn refresh_applies_once_and_keeps_later_episodes_on_the_effective_manifest() {
     let (mut rig, admitter, _) = ready("change-next-run").await;
     let describe = call(&mut rig, "role.describe", json!({})).await;

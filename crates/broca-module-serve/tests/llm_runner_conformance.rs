@@ -1842,6 +1842,21 @@ fn cache_policy_session(session: &str) -> bool {
 }
 
 #[test]
+fn turn_end_word_refusal_fixture_supplies_a_plan_without_declaring_the_group() {
+    let subject = held_call_tests::subject(Arc::new(Shared::default()));
+    let declared = subject.capabilities();
+    assert!(declared.contains(&Capability::Plans));
+    assert!(declared.contains(&Capability::Queue));
+    assert!(!declared.contains(&Capability::TurnEndWord));
+
+    let fields = subject.send_fields("cf-turn-end-word-refused-1", true);
+    let plan = fields["plan"]
+        .as_object()
+        .expect("an admission plan for the kit to amend");
+    assert!(!plan.contains_key("turn_end_word"));
+}
+
+#[test]
 fn plan_view_heads_start_as_heads_with_or_without_a_plan() {
     let subject = held_call_tests::subject(Arc::new(Shared::default()));
     let session = "cf-plan-view-12";
@@ -3318,8 +3333,11 @@ impl BrocaSubject {
                 .send_fields_with_plan(session, first, &Map::new())
                 .unwrap();
         }
-        // A plan_view case needs a plan in its params; the case that sends none removes it.
-        if (session_change_kit_session(session) || plan_view_session(session))
+        // These conformance fixtures need an initial plan. The turn_end_word refusal case
+        // inserts the member into that plan, while plan_view_no_plan removes the whole plan.
+        if (session_change_kit_session(session)
+            || plan_view_session(session)
+            || session.starts_with("cf-turn-end-word-refused-"))
             && !self.shared.plan_sessions.lock().unwrap().contains(session)
         {
             return self
@@ -5866,6 +5884,7 @@ fn expected_native_case_pins() -> Vec<(&'static str, CaseOutcome)> {
         .chain(include_str!("golden/llm_runner_01025.applicability.txt").lines())
         .chain(include_str!("golden/llm_runner_01028.applicability.txt").lines())
         .chain(include_str!("golden/llm_runner_01029.applicability.txt").lines())
+        .chain(include_str!("golden/llm_runner_01033.applicability.txt").lines())
         .map(|line| {
             let (status, row) = line.split_once(' ').unwrap();
             let (name, reason) = row.split_once(": ").unwrap_or((row, ""));
@@ -6044,7 +6063,7 @@ fn runner_contract_cases_pin_exact_native_outcomes() {
             }
         })
         .collect();
-    assert_eq!(cases.len(), 135);
+    assert_eq!(cases.len(), 139);
     check_native_case_pins(&cases, false).unwrap();
     for index in 0..cases.len() {
         for outcome in [

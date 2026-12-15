@@ -334,6 +334,32 @@ async fn a_worker_preset_plan_requires_a_scoped_route() {
 }
 
 #[tokio::test]
+async fn undeclared_turn_end_word_refuses_first_send_before_fetch_or_write() {
+    let (mut rig, admitter) = plan_rig("turn-end-word-first-send").await;
+    let plan = vector("plans/broca-head-no-compaction.json");
+    let mut undeclared = plan.clone();
+    undeclared["turn_end_word"] = json!("sent");
+    rig.script.push(&[Step::Text("answer")]);
+
+    let refused = send_plan(&mut rig, 7, "first", "hi", Some(&undeclared), json!({})).await;
+    let body = error_body(&refused);
+    assert_eq!(body["code"], "invalid_params", "{body}");
+    assert_eq!(body["detail"]["field"], "plan.turn_end_word");
+    assert!(admitter.calls().is_empty(), "no provider was fetched");
+    assert!(
+        rig.records().await.is_empty(),
+        "no session record was written"
+    );
+
+    let accepted = send_plan(&mut rig, 7, "first", "hi", Some(&plan), json!({})).await;
+    result(&accepted);
+    rig.wait_for_finished(1).await;
+    assert!(!admitter.calls().is_empty());
+    assert_eq!(rig.admissions().await.len(), 1);
+    rig.finish().await;
+}
+
+#[tokio::test]
 async fn absent_system_text_preset_refuses_before_fetch_or_wal_write() {
     let (mut rig, admitter) = plan_rig("no-default-system-text").await;
     let mut plan = vector("plans/broca-head-no-compaction.json");
@@ -936,6 +962,47 @@ async fn a_queued_send_on_a_planned_session_drains_with_the_frozen_manifest() {
         "the drained send fetches nothing"
     );
     assert_later_episode_renders_the_frozen_manifest(&rig, "queued").await;
+    rig.finish().await;
+}
+
+#[tokio::test]
+async fn undeclared_turn_end_word_refuses_queued_send_before_write() {
+    let (mut rig, admitter) = plan_rig("turn-end-word-queued-send").await;
+    let plan = vector("plans/broca-head-no-compaction.json");
+    rig.script
+        .push(&[Step::Text("first"), Step::Text("second")]);
+    rig.script.hold_model(true);
+    result(&send_plan(&mut rig, 7, "first", "hi", Some(&plan), json!({})).await);
+    rig.wait_entered().await;
+    let fetched = admitter.calls();
+    let records = rig.records().await;
+
+    let mut undeclared = plan.clone();
+    undeclared["turn_end_word"] = json!("sent");
+    let delivery = json!({"delivery": "queue"});
+    let refused = send_plan(
+        &mut rig,
+        7,
+        "next",
+        "hi",
+        Some(&undeclared),
+        delivery.clone(),
+    )
+    .await;
+    let body = error_body(&refused);
+    assert_eq!(body["code"], "invalid_params", "{body}");
+    assert_eq!(body["detail"]["field"], "plan.turn_end_word");
+    assert_eq!(admitter.calls(), fetched, "no provider was fetched again");
+    assert_eq!(
+        rig.records().await,
+        records,
+        "no session record was written"
+    );
+
+    let accepted = send_plan(&mut rig, 7, "next", "hi", Some(&plan), delivery).await;
+    assert!(result(&accepted)["submission_id"].is_string());
+    rig.script.hold_model(false);
+    rig.wait_for_finished(2).await;
     rig.finish().await;
 }
 
