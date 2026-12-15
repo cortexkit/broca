@@ -8,11 +8,12 @@ use broca_provider::{
     cache_evidence::request_shape,
     wire::{cache_lifetime, CacheLifetime, FrozenRenderConfig},
 };
-use broca_session_loop::{run::HistoryRequestConfig, Writer};
+use broca_session_loop::{parts::Parts, run::HistoryRequestConfig, Writer};
 use broca_session_store::{
     backend::SessionBackend,
     fold::operations::CacheSend,
-    record::{PartKind, Record},
+    record::{Attempt, PartKind, Record, RunStart},
+    session::{Session, SessionError},
 };
 use serde_json::Value;
 
@@ -57,6 +58,109 @@ impl LastSend {
         self.ran_on_primary
             .then_some((&self.model, self.variant.as_deref()))
     }
+}
+
+pub(super) fn is_real_send(record: &Record) -> bool {
+    matches!(record, Record::Attempt(attempt) if attempt.sent_at_ms.is_some())
+        && broca_session_loop::writer::is_cut_attempt(record)
+}
+
+/// The real send and the sequence replay would select, before resolving the sending route.
+pub(super) struct SentCut {
+    attempt: Box<Attempt>,
+    seq: u64,
+    replay_seq: Option<u64>,
+}
+
+impl SentCut {
+    pub(super) fn from_tail(mut tail: Vec<(u64, Record)>) -> Option<Self> {
+        let (seq, Record::Attempt(attempt)) =
+            tail.pop().filter(|(_, record)| is_real_send(record))?
+        else {
+            return None;
+        };
+        // Replay selects the step's last attempt, which may be a later attempt that did not send.
+        let replay_seq = (!tail.iter().any(|(_, record)| {
+            matches!(record, Record::Attempt(later)
+                if later.run_id == attempt.run_id && later.step_id == attempt.step_id)
+                && broca_session_loop::writer::is_cut_attempt(record)
+        }))
+        .then_some(seq);
+        Some(Self {
+            attempt,
+            seq,
+            replay_seq,
+        })
+    }
+
+    pub(super) fn run_id(&self) -> &str {
+        &self.attempt.run_id
+    }
+
+    pub(super) fn with_start(
+        self,
+        start: Result<Option<RunStart>, SessionError>,
+        parts: &dyn Parts,
+    ) -> Result<Option<LastSend>, String> {
+        let Self {
+            attempt,
+            seq,
+            replay_seq,
+        } = self;
+        let start = start
+            .map_err(|error| format!("read start of last sending run: {error:?}"))?
+            .ok_or("the last sending run has no start")?;
+        let routed = routed_model(&attempt)?;
+        if routed.is_none()
+            && !attempt
+                .telemetry
+                .as_ref()
+                .is_some_and(|telemetry| telemetry.parse()["sent_on_primary"] == true)
+        {
+            let config = broca_session_loop::run::run_config_of_start(&start, parts)
+                .map_err(|error| format!("read last sending run's render config: {error:?}"))?;
+            let frozen = &config.frozen_render_config;
+            let legacy_fallback = !frozen["refusal_fallback"].is_null();
+            let client_fallback =
+                !frozen[FrozenRenderConfig::REFUSAL_FALLBACK_PLAN_MEMBER].is_null();
+            // A client-side fallback records its target, so an ordinary attempt without one
+            // used the primary route. Older fallback and shutdown records can omit the target
+            // even when a different model answered. Don't reuse a shape we can't identify.
+            if legacy_fallback || (client_fallback && attempt.outcome == "sealed_in_flight") {
+                return Ok(None);
+            }
+        }
+        let ran_on_primary = routed.is_none();
+        let model = routed.unwrap_or(start.model);
+        let variant = start
+            .run_choices
+            .as_ref()
+            .and_then(|choices| choices["config"]["variant"].as_str())
+            .map(str::to_owned);
+        Ok(Some(LastSend {
+            attempt: *attempt,
+            model,
+            replay_seq,
+            attempt_seq: seq,
+            variant,
+            ran_on_primary,
+        }))
+    }
+}
+
+pub(super) async fn last_send_from_view<B: SessionBackend>(
+    session: &Session<B>,
+    parts: &dyn Parts,
+) -> Result<Option<LastSend>, String> {
+    // Box the scan so preview does not reserve its space on the polling thread's stack.
+    let tail = Box::pin(session.ledger_tail_until(is_real_send))
+        .await
+        .map_err(|error| format!("read last sent attempt: {error:?}"))?;
+    let Some(cut) = SentCut::from_tail(tail) else {
+        return Ok(None);
+    };
+    let start = session.find_run_start(cut.run_id()).await;
+    cut.with_start(start, parts)
 }
 
 pub(super) fn report_reconcile(key: &broca_protocol::BindIdentity, generation: Option<u64>) {
@@ -149,68 +253,7 @@ impl<B: SessionBackend + Send + Sync + 'static> HistoryPreview<'_, B> {
     }
 
     pub(super) async fn last_send(&self) -> Result<Option<LastSend>, String> {
-        let is_real = |record: &Record| {
-            matches!(record, Record::Attempt(attempt) if attempt.sent_at_ms.is_some())
-                && broca_session_loop::writer::is_cut_attempt(record)
-        };
-        // Both preview paths scan the ledger for the last send. Box the scan so neither
-        // preview reserves its space on the polling thread's stack.
-        let mut tail = Box::pin(self.session.ledger_tail_until(is_real))
-            .await
-            .map_err(|error| format!("read last sent attempt: {error:?}"))?;
-        let Some((seq, Record::Attempt(attempt))) =
-            tail.pop().filter(|(_, record)| is_real(record))
-        else {
-            return Ok(None);
-        };
-        let start = self
-            .session
-            .find_run_start(&attempt.run_id)
-            .await
-            .map_err(|error| format!("read start of last sending run: {error:?}"))?
-            .ok_or("the last sending run has no start")?;
-        let routed = routed_model(&attempt)?;
-        if routed.is_none()
-            && !attempt
-                .telemetry
-                .as_ref()
-                .is_some_and(|telemetry| telemetry.parse()["sent_on_primary"] == true)
-        {
-            let config = broca_session_loop::run::run_config_of_start(&start, self.parts)
-                .map_err(|error| format!("read last sending run's render config: {error:?}"))?;
-            let frozen = &config.frozen_render_config;
-            let legacy_fallback = !frozen["refusal_fallback"].is_null();
-            let client_fallback =
-                !frozen[FrozenRenderConfig::REFUSAL_FALLBACK_PLAN_MEMBER].is_null();
-            // Client fallback attempts have named their target since the client plan was
-            // introduced, so an ordinary unmarked attempt sent on the primary route. Older
-            // legacy fallback attempts and early shutdown handovers did not name the target.
-            if legacy_fallback || (client_fallback && attempt.outcome == "sealed_in_flight") {
-                return Ok(None);
-            }
-        }
-        let ran_on_primary = routed.is_none();
-        let model = routed.unwrap_or(start.model);
-        let variant = start
-            .run_choices
-            .as_ref()
-            .and_then(|choices| choices["config"]["variant"].as_str())
-            .map(str::to_owned);
-        // Replay selects the step's last attempt, which may be a later attempt that did not send.
-        let replay_seq = (!tail.iter().any(|(_, record)| {
-            matches!(record, Record::Attempt(later)
-                if later.run_id == attempt.run_id && later.step_id == attempt.step_id)
-                && broca_session_loop::writer::is_cut_attempt(record)
-        }))
-        .then_some(seq);
-        Ok(Some(LastSend {
-            attempt: *attempt,
-            model,
-            replay_seq,
-            attempt_seq: seq,
-            variant,
-            ran_on_primary,
-        }))
+        last_send_from_view(self.session, self.parts).await
     }
 
     #[cfg(test)]

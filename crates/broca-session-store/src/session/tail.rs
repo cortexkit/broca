@@ -14,8 +14,11 @@ use crate::log::LogReader;
 use crate::record::{Record, RunStart, Stream};
 use crate::segment::Segment;
 
+use super::media::AttemptTail;
 use super::stored::{Kept, Place};
-use super::{chain_base, log_bind, Position, Session, SessionError};
+use super::{
+    chain_base, log_bind, replay_next_seq, AttemptPosition, Position, Session, SessionError,
+};
 
 /// A read-only ledger pinned to one head version and one open-log byte boundary.
 pub struct StoredLedger<B> {
@@ -47,12 +50,18 @@ pub struct ProjectedLedger<B> {
     operations: Box<Operations>,
     covers_through: u64,
     next_seq: u64,
+    attempts: AttemptTail,
     open_ids: BTreeMap<(IdKind, String), Vec<usize>>,
     kinds: Vec<IdKind>,
     project: fn(Record) -> Option<Record>,
 }
 
-type OpenRead = (Vec<(u64, Record)>, Box<Checkpoint>, u64);
+struct OpenRead {
+    records: Vec<(u64, Record)>,
+    state: Box<Checkpoint>,
+    last_seq: Option<u64>,
+    attempts: AttemptTail,
+}
 
 struct OpenLedger {
     covers_through: u64,
@@ -114,7 +123,12 @@ impl<B: SessionBackend> StoredLedger<B> {
         let Some(ledger) = Self::pin(backend, addr, triple, deployment, false, at).await? else {
             return Ok(None);
         };
-        let (records, state, next_seq) = ledger.scan_open(true, Some(project)).await?;
+        let OpenRead {
+            records,
+            state,
+            last_seq,
+            attempts,
+        } = ledger.scan_open(true, Some(project)).await?;
         let mut open_ids: BTreeMap<_, Vec<_>> = BTreeMap::new();
         for (index, (_, record)) in records
             .iter()
@@ -128,11 +142,12 @@ impl<B: SessionBackend> StoredLedger<B> {
             }
         }
         Ok(Some(ProjectedLedger {
-            next_seq: ledger.head.next_seq.max(next_seq),
+            next_seq: replay_next_seq(&ledger.head, state.next_seq, last_seq),
             ledger,
             records,
             operations: Box::new(state.operational),
             covers_through: state.covers_through,
+            attempts,
             open_ids,
             kinds: kinds.to_vec(),
             project,
@@ -280,7 +295,7 @@ impl<B: SessionBackend> StoredLedger<B> {
     }
 
     async fn read_open(&self, replay: bool) -> Result<OpenLedger, SessionError> {
-        let (records, state, _) = self.scan_open(replay, None).await?;
+        let OpenRead { records, state, .. } = self.scan_open(replay, None).await?;
         let covers_through = state.covers_through;
         let (run, source_lineage) = if replay {
             (
@@ -331,10 +346,14 @@ fn read_ledger(
     let mut records = Vec::new();
     let mut checkpoint = None;
     let mut failure = None;
+    let mut attempts = AttemptTail::default();
     while let Some(batch) = reader.next_batch()? {
         if replay && checkpoint.is_none() && failure.is_none() {
             match Checkpoint::decode(reader.checkpoint()) {
-                Ok(state) => checkpoint = Some(Box::new(state)),
+                Ok(state) => {
+                    attempts = AttemptTail::new(state.next_seq);
+                    checkpoint = Some(Box::new(state));
+                }
                 Err(error) => failure = Some(SessionError::Checkpoint(error)),
             }
         }
@@ -358,7 +377,10 @@ fn read_ledger(
             }
             if failure.is_none() {
                 let record = match project {
-                    Some(project) => project(record),
+                    Some(project) => {
+                        attempts.note(seq, &record);
+                        project(record)
+                    }
                     None => ledger.then_some(record),
                 };
                 if let Some(record) = record {
@@ -391,10 +413,18 @@ fn read_ledger(
     }
     let state = match checkpoint {
         Some(state) => state,
-        None => Box::new(Checkpoint::decode(&read.checkpoint).map_err(SessionError::Checkpoint)?),
+        None => {
+            let state = Checkpoint::decode(&read.checkpoint).map_err(SessionError::Checkpoint)?;
+            attempts = AttemptTail::new(state.next_seq);
+            Box::new(state)
+        }
     };
-    let next_seq = state.next_seq.max(read.last_seq.map_or(0, |seq| seq + 1));
-    Ok((records, state, next_seq))
+    Ok(OpenRead {
+        records,
+        state,
+        last_seq: read.last_seq,
+        attempts,
+    })
 }
 
 impl<B: SessionBackend> ProjectedLedger<B> {
@@ -416,6 +446,12 @@ impl<B: SessionBackend> ProjectedLedger<B> {
 
     pub fn next_seq(&self) -> u64 {
         self.next_seq
+    }
+
+    /// Attempt evidence at this clean cut. Like a session view, a projection cannot attest
+    /// to the writer's sync state.
+    pub fn attempt_position(&self) -> AttemptPosition {
+        self.attempts.position(self.head(), self.next_seq(), false)
     }
 
     /// Intent keys kept by this projection and filed in the open part of the id index.
@@ -542,6 +578,11 @@ fn open_call_intents(records: &[(u64, Record)], covers_through: u64) -> impl Ite
 impl<B: SessionBackend> LedgerTail<B> {
     pub fn into_records(self) -> Vec<(u64, Record)> {
         self.records
+    }
+
+    /// Take the records while retaining the pinned context for looking up their run starts.
+    pub fn take_records(&mut self) -> Vec<(u64, Record)> {
+        std::mem::take(&mut self.records)
     }
 
     pub fn position(&self) -> Position {

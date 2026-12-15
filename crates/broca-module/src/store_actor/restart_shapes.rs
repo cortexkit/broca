@@ -18,6 +18,7 @@ use broca_records::session_storage::StorageClass;
 use broca_session_store::{
     backend::{LocalBackend, SessionAddr, SessionBackend},
     codec::hex,
+    head::Head,
     record::{Attempt, Record},
     session::{Appended, AttemptPosition, Session},
 };
@@ -48,9 +49,13 @@ pub(super) struct Identity {
 
 impl Identity {
     pub(super) fn of<B: SessionBackend>(session: &Session<B>) -> Self {
+        Self::from_head(session.head())
+    }
+
+    pub(super) fn from_head(head: &Head) -> Self {
         Self {
-            lineage: hex(&session.head().session_id.0),
-            incarnation: session.head().incarnation.0,
+            lineage: hex(&head.session_id.0),
+            incarnation: head.incarnation.0,
         }
     }
 }

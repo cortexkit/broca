@@ -527,6 +527,12 @@ pub struct AttemptPosition {
     pub synced: bool,
 }
 
+fn replay_next_seq(head: &Head, checkpoint_next_seq: u64, last_seq: Option<u64>) -> u64 {
+    head.next_seq
+        .max(checkpoint_next_seq)
+        .max(last_seq.map_or(0, |seq| seq + 1))
+}
+
 pub type PositionedAppendObserver = Box<dyn FnMut(Appended<'_>, AppendPosition) + Send + Sync>;
 
 impl<B: SessionBackend> Session<B> {
@@ -919,10 +925,7 @@ impl<B: SessionBackend> Session<B> {
             reply_fallbacks,
             ..
         } = *folds;
-        let next_seq = head
-            .next_seq
-            .max(checkpoint_next_seq)
-            .max(read.last_seq.map_or(0, |seq| seq + 1));
+        let next_seq = replay_next_seq(&head, checkpoint_next_seq, read.last_seq);
         kept.loaded(next_seq);
         let session = Self {
             backend,
@@ -1231,13 +1234,11 @@ impl<B: SessionBackend> Session<B> {
     }
 
     pub fn attempt_position(&self) -> AttemptPosition {
-        AttemptPosition {
-            tail_start: self.window.tail_start,
-            next_seq: self.next_seq(),
-            history_version: self.head.history_version,
-            last_cut: self.window.last_cut.map(|(seq, digest)| (seq, digest.0)),
-            synced: !self.poisoned && self.encoder.synced_through() == self.encoder.offset(),
-        }
+        self.window.attempts.position(
+            &self.head,
+            self.next_seq(),
+            !self.poisoned && self.encoder.synced_through() == self.encoder.offset(),
+        )
     }
 
     /// The log holding `seq`, from its start through `last` (see

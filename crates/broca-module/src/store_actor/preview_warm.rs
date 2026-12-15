@@ -9,18 +9,24 @@ use broca_records::session_storage::StorageClass;
 use broca_session_store::{
     backend::{LocalBackend, SessionAddr},
     head::SessionTriple,
-    session::{Position, Session},
+    record::Record,
+    session::{Position, Session, StoredLedger},
 };
 use tokio::{sync::SemaphorePermit, time::Instant};
 use tokio_util::sync::CancellationToken;
 
-use crate::{closed_view_load, startup_memory::Pass, store_open::StoreRuntime};
+use crate::{
+    closed_view_load,
+    startup_memory::{SessionMemory, ShapeStage},
+    store_open::StoreRuntime,
+};
 
 use super::{
     plan_prefix::{
+        is_real_send, last_send_from_view,
         previous_shape::{reserve_previous, PreviousFlight, PreviousShape},
         remember_history, remember_shape, shape_render_config, HistoryPreview, LastSend,
-        PreviousError,
+        PreviousError, SentCut,
     },
     restart_shapes::{snapshot, Cut, Identity},
     send_preview::HistoryPhases,
@@ -36,12 +42,16 @@ pub(crate) struct Candidate {
 
 pub(crate) struct Ranked {
     candidate: Candidate,
+    cut: RankedCut,
+    pub(crate) sent_at_ms: u64,
+    growth_logged: bool,
+}
+
+struct RankedCut {
     position: Position,
     witness: CacheEvidencePosition,
     identity: Identity,
     last: LastSend,
-    pub(crate) sent_at_ms: u64,
-    growth_logged: bool,
 }
 
 impl Ranked {
@@ -91,29 +101,19 @@ pub(crate) async fn rank(
         let _slot = slot;
         handle.block_on(async {
             let _view_slot = view_slot;
-            let mut memory = Pass::RequestShapeWarm.session(&candidate.addr.0);
-            let view = Box::pin(Session::view(
-                runtime.backend(candidate.class),
-                candidate.addr.clone(),
-                &candidate.triple,
-                runtime.deployment(),
-            ))
-            .await
-            .ok()?;
-            memory.open_log_bytes(view.open_log().1);
-            let last = reader(&runtime, &candidate, &view, async |reader| {
-                reader.last_send().await.ok().flatten()
-            })
-            .await?;
-            let sent_at_ms = last.attempt.sent_at_ms?;
-            let growth_logged = memory.report();
+            let mut memory = ShapeStage::Rank.session(&candidate.addr.0, true);
+            let (cut, growth_logged) =
+                match Box::pin(project_rank(&runtime, &candidate, &mut memory)).await {
+                    Ok(cut) => (cut?, memory.report()),
+                    // A projection is stricter about a torn tail and may be unable to resolve
+                    // an indexed run start that an ordinary view can read.
+                    Err(_) => Box::pin(view_rank(&runtime, &candidate, &mut memory)).await?,
+                };
+            let sent_at_ms = cut.last.attempt.sent_at_ms?;
             drop(memory);
-            (sent_at_ms >= oldest_ms && last.replay_seq.is_some()).then(|| Ranked {
+            (sent_at_ms >= oldest_ms && cut.last.replay_seq.is_some()).then_some(Ranked {
                 candidate,
-                position: view.position(),
-                witness: snapshot(view.attempt_position()),
-                identity: Identity::of(&view),
-                last,
+                cut,
                 sent_at_ms,
                 growth_logged,
             })
@@ -122,6 +122,77 @@ pub(crate) async fn rank(
     .await
     .ok()
     .flatten()
+}
+
+async fn project_rank(
+    runtime: &StoreRuntime,
+    candidate: &Candidate,
+    memory: &mut SessionMemory<'_>,
+) -> Result<Option<RankedCut>, String> {
+    let Some(ledger) = Box::pin(StoredLedger::project_at(
+        runtime.backend(candidate.class),
+        candidate.addr.clone(),
+        &candidate.triple,
+        runtime.deployment(),
+        None,
+        |record| {
+            (matches!(record, Record::RunStart(_))
+                || broca_session_loop::writer::is_cut_attempt(&record))
+            .then_some(record)
+        },
+        &[],
+    ))
+    .await
+    .map_err(|error| format!("project last sent attempt: {error:?}"))?
+    else {
+        return Ok(None);
+    };
+    let position = ledger.position();
+    memory.open_log_bytes(position.len);
+    let witness = snapshot(ledger.attempt_position());
+    let identity = Identity::from_head(ledger.head());
+    let parts = runtime.parts_for(candidate.class, ledger.head().cipher());
+    let mut tail = Box::pin(ledger.ledger_tail_until(is_real_send))
+        .await
+        .map_err(|error| format!("read last sent attempt: {error:?}"))?;
+    let Some(cut) = SentCut::from_tail(tail.take_records()) else {
+        return Ok(None);
+    };
+    let start = Box::pin(tail.find_run_start(cut.run_id())).await;
+    Ok(cut.with_start(start, parts)?.map(|last| RankedCut {
+        position,
+        witness,
+        identity,
+        last,
+    }))
+}
+
+async fn view_rank(
+    runtime: &StoreRuntime,
+    candidate: &Candidate,
+    memory: &mut SessionMemory<'_>,
+) -> Option<(RankedCut, bool)> {
+    let view = Box::pin(Session::view(
+        runtime.backend(candidate.class),
+        candidate.addr.clone(),
+        &candidate.triple,
+        runtime.deployment(),
+    ))
+    .await
+    .ok()?;
+    memory.open_log_bytes(view.open_log().1);
+    let parts = runtime.parts_for(candidate.class, view.head().cipher());
+    let last = Box::pin(last_send_from_view(&view, parts)).await.ok()??;
+    let growth_logged = memory.report();
+    Some((
+        RankedCut {
+            position: view.position(),
+            witness: snapshot(view.attempt_position()),
+            identity: Identity::of(&view),
+            last,
+        },
+        growth_logged,
+    ))
 }
 
 /// Warm precisely the cut that was ranked. The position is read-only, and a moved or
@@ -175,19 +246,19 @@ async fn prepare_ranked(
 ) -> bool {
     let Ranked {
         candidate,
-        position,
-        witness,
-        identity,
-        last,
+        cut:
+            RankedCut {
+                position,
+                witness,
+                identity,
+                last,
+            },
         growth_logged,
         ..
     } = ranked;
     let candidate = &candidate;
-    let _memory = (!growth_logged).then(|| {
-        let mut memory = Pass::RequestShapeWarm.session(&candidate.addr.0);
-        memory.open_log_bytes(position.len);
-        memory
-    });
+    let mut memory = ShapeStage::Prepare.session(&candidate.addr.0, !growth_logged);
+    memory.open_log_bytes(position.len);
     let incarnation = identity.incarnation;
     let cache = &runtime.restart_shapes;
     let shapes = cache.for_session(incarnation);
@@ -324,7 +395,39 @@ async fn reader<T>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
+    use super::*;
+
+    pub(in crate::store_actor) async fn rank_with_full_view(
+        runtime: &StoreRuntime,
+        ranked: &Ranked,
+        model: &broca_protocol::ModelHandle,
+    ) -> Ranked {
+        let candidate = &ranked.candidate;
+        let mut memory = ShapeStage::Rank.session(&candidate.addr.0, true);
+        let (cut, growth_logged) = Box::pin(view_rank(runtime, candidate, &mut memory))
+            .await
+            .unwrap();
+        assert_eq!(&cut.last.model, model);
+        assert_eq!(&ranked.cut.last.model, model);
+        assert_eq!(ranked.cut.last.attempt_seq, cut.last.attempt_seq);
+        assert_eq!(ranked.cut.last.replay_seq, cut.last.replay_seq);
+        assert_eq!(ranked.cut.position, cut.position);
+        assert!(ranked.cut.witness == cut.witness);
+        assert!(ranked.cut.identity == cut.identity);
+        Ranked {
+            candidate: Candidate {
+                class: candidate.class,
+                addr: candidate.addr.clone(),
+                key: candidate.key.clone(),
+                triple: candidate.triple.clone(),
+            },
+            sent_at_ms: cut.last.attempt.sent_at_ms.unwrap(),
+            cut,
+            growth_logged,
+        }
+    }
+
     #[tokio::test]
     async fn startup_request_shape_warm_does_not_take_a_slot_at_the_deadline() {
         let stopping = super::CancellationToken::new();

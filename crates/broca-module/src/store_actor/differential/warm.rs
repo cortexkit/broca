@@ -741,4 +741,47 @@ async fn an_error_ended_fallback_attempt_is_warmed_using_its_actual_route() {
     let outcome = store.warm(None).await;
     assert!(matches!(outcome, WarmOutcome::Warmed(_)), "{outcome:?}");
     assert_eq!(store.sent.lock().unwrap().len(), 1);
+    assert!(store.registry.stop_and_seal().await);
+
+    let reboot = registry_at(
+        &store.dir,
+        false,
+        Some(&config),
+        Vec::new(),
+        &store.sent,
+        Cipher::XChaCha20Poly1305,
+    )
+    .await;
+    let runtime = reboot.store_runtime().unwrap();
+    let candidate = crate::store_actor::preview_warm::Candidate {
+        class: runtime.class_of(&store.key).unwrap().unwrap(),
+        addr: broca_session_store::backend::SessionAddr(broca_core::session_addr(&store.key)),
+        triple: crate::store_open::triple(&store.key),
+        key: store.key.clone(),
+    };
+    let ranked = restart_shapes::rank(&runtime, &candidate).await;
+    assert_eq!(
+        ranked.sent_at_ms,
+        now - 30_000,
+        "rank the real fallback send, not the cache warm"
+    );
+    let full = crate::store_actor::preview_warm::tests::rank_with_full_view(
+        &runtime,
+        &ranked,
+        &ModelHandle::new("anthropic", "claude-opus-4-5"),
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + broca_test_support::EVENT_HANG_GUARD;
+    let stopping = reboot.stopping_signal();
+    let projected_ready =
+        crate::store_actor::preview_warm::prepare(runtime.clone(), ranked, deadline, &stopping)
+            .await
+            .unwrap();
+    let full_ready = crate::store_actor::preview_warm::prepare(runtime, full, deadline, &stopping)
+        .await
+        .unwrap();
+    assert_eq!(
+        projected_ready, full_ready,
+        "startup preparation makes the same decision for the fallback route"
+    );
 }
