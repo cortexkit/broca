@@ -35,6 +35,10 @@ pub fn upload_refusal(
     if let Some(received) = error.received {
         detail["received"] = received.into();
     }
+    if let Some(retry) = &error.reservation_retry {
+        detail["cause"] = retry.cause.into();
+        detail["retry_after_ms"] = retry.retry_after_ms.into();
+    }
     if for_send || error.error_class() == ErrorClass::Transient {
         detail["class"] = serde_json::to_value(error.error_class().shared_class()).unwrap();
     }
@@ -46,6 +50,9 @@ pub fn upload_refusal(
 }
 
 pub(super) fn upload_message(error: &broca_core::media_uploads::UploadError) -> String {
+    if error.reservation_retry.is_some() {
+        return "There is not enough room for this upload right now. Try again later.".into();
+    }
     let subject = error.subject.as_str();
     let digest = subject.len() == 64 && subject.bytes().all(|byte| byte.is_ascii_hexdigit());
     // Some codes also carry diagnostic prose. Use the ID only in the arms whose subject
@@ -70,7 +77,6 @@ pub(super) fn upload_message(error: &broca_core::media_uploads::UploadError) -> 
         "upload_offset_mismatch" => "The uploaded data does not start at the next expected position. Continue from the position broca returned.".into(),
         "upload_sha256_mismatch" if upload_id => format!("The data for upload {subject} does not match the declared checksum. Correct it and try again."),
         "upload_chunk_too_large" if upload_id => format!("This piece of upload {subject} is too large. Send smaller pieces and try again."),
-        "upload_staging_full" | "upload_session_full" => "There is not enough room for this upload right now. Try again later.".into(),
         "upload_store_failed" => "broca could not store this upload. Try again.".into(),
         "invalid_params" => match error.field {
             Some("data") if upload_id => format!("The data field for upload {subject} must be valid base64. Correct it and try again."),
@@ -355,6 +361,43 @@ pub(crate) fn queued_admission_error(error: RunError) -> (ProviderError, Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_upload_staging_uses_the_retryable_runner_code() {
+        use broca_core::media_uploads::{
+            create_upload_directories, Uploads, OPEN_TTL_SECONDS, SESSION_MAX, UPLOAD_MAX,
+        };
+        use cortexkit_role_llm_runner::{attachments::UploadBeginRequest, errors};
+
+        let root = broca_test_support::scratch_root().join("upload-refusal");
+        std::fs::create_dir(&root).unwrap();
+        create_upload_directories(&root).unwrap();
+        let uploads = Uploads::at(&root);
+        let session = broca_protocol::BindIdentity {
+            project_root: "/project".into(),
+            harness: "harness".into(),
+            session: "private-session".into(),
+        };
+        let request = UploadBeginRequest::new("application/pdf", UPLOAD_MAX, "0".repeat(64));
+        for n in 0..SESSION_MAX / UPLOAD_MAX {
+            uploads.begin(&session, &request, n).unwrap();
+        }
+
+        let error = uploads
+            .begin(&session, &request, OPEN_TTL_SECONDS - 2)
+            .unwrap_err();
+        let body = serde_json::to_value(upload_refusal(&error, false)).unwrap();
+        assert_eq!(body["code"], errors::TRANSIENT);
+        assert!(errors::is_retryable(body["code"].as_str().unwrap()));
+        assert_eq!(
+            body["detail"],
+            json!({"class":"transient", "cause":"upload_session_full", "retry_after_ms":2000})
+        );
+        assert_eq!(
+            body["message"],
+            "There is not enough room for this upload right now. Try again later."
+        );
+    }
 
     #[test]
     fn upload_messages_echo_request_identifiers_but_not_storage_errors() {

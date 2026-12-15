@@ -1,7 +1,7 @@
 //! Session-owned staging. Uploads never publish objects or write the session's log.
 
 use broca_protocol::BindIdentity;
-use cortexkit_role_llm_runner::attachments as wire;
+use cortexkit_role_llm_runner::{attachments as wire, errors as wire_errors};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 
 // The upload maximum is derived from the largest media-store maximum (video).
 // Session bytes, upload count and global bytes are operator safety bounds, not
-// limits imposed by cortexkit_role_llm_runner::attachments. Reservations include
-// expired uploads until maintenance releases them.
+// limits imposed by cortexkit_role_llm_runner::attachments. Begin prunes expired
+// staging across all sessions before checking either quota.
 pub const UPLOAD_MAX: u64 = largest_store_maximum();
 pub const SESSION_MAX: u64 = 512 * 1024 * 1024;
 pub const SESSION_UPLOAD_MAX: u64 = 128;
@@ -47,6 +47,13 @@ pub struct UploadError {
     pub subject: String,
     pub field: Option<&'static str>,
     pub received: Option<u64>,
+    pub reservation_retry: Option<ReservationRetry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReservationRetry {
+    pub cause: &'static str,
+    pub retry_after_ms: u64,
 }
 
 impl std::fmt::Display for UploadError {
@@ -63,9 +70,7 @@ impl From<io::Error> for UploadError {
 impl UploadError {
     pub fn error_class(&self) -> broca_protocol::ErrorClass {
         match self.code {
-            "upload_staging_full" | "upload_session_full" | "upload_store_failed" => {
-                broca_protocol::ErrorClass::Transient
-            }
+            wire_errors::TRANSIENT | "upload_store_failed" => broca_protocol::ErrorClass::Transient,
             _ => broca_protocol::ErrorClass::Permanent,
         }
     }
@@ -75,6 +80,7 @@ impl UploadError {
             subject: subject.into(),
             field: None,
             received: None,
+            reservation_retry: None,
         }
     }
     pub fn invalid(field: &'static str, subject: impl Into<String>) -> Self {
@@ -177,8 +183,13 @@ impl Uploads {
         self.root.join("objects").join(id)
     }
 
-    fn inventory(&self) -> Result<Vec<(String, Metadata)>, UploadError> {
+    fn live_inventory(
+        &self,
+        now: u64,
+        mut read_ref: impl FnMut(&Path) -> io::Result<Vec<u8>>,
+    ) -> Result<Vec<Metadata>, UploadError> {
         let mut entries = Vec::new();
+        let mut expired = Vec::new();
         for entry in fs::read_dir(self.root.join("refs"))? {
             let entry = entry?;
             let id = entry
@@ -188,14 +199,39 @@ impl Uploads {
             if !valid_id(&id) {
                 return Err(io::Error::other("invalid upload filename").into());
             }
-            let meta: Metadata =
-                serde_json::from_slice(&fs::read(entry.path())?).map_err(io::Error::other)?;
+            let bytes = match read_ref(&entry.path()) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            let meta: Metadata = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
             if meta.bytes > UPLOAD_MAX || meta.sha256.len() != 64 {
                 return Err(io::Error::other(format!("invalid upload metadata {id}")).into());
             }
-            entries.push((id, meta));
+            if now >= meta.expires {
+                expired.push(id);
+            } else if self.data_path(&id).try_exists()? {
+                entries.push(meta);
+            }
         }
+        self.prune_expired(&expired)?;
         Ok(entries)
+    }
+
+    fn prune_expired(&self, expired: &[String]) -> io::Result<()> {
+        if expired.is_empty() {
+            return Ok(());
+        }
+        // Make the data unlinks durable first. If interrupted, the refs still
+        // name the expired uploads, so the next begin can finish removing them.
+        for id in expired {
+            remove_if_present(&self.data_path(id))?;
+        }
+        broca_records::move_fence::sync_dir(&self.root.join("objects"))?;
+        for id in expired {
+            remove_if_present(&self.metadata_path(id))?;
+        }
+        broca_records::move_fence::sync_dir(&self.root.join("refs"))
     }
 
     fn load(&self, identity: &BindIdentity, id: &str, now: u64) -> Result<Metadata, UploadError> {
@@ -236,6 +272,16 @@ impl Uploads {
         request: &wire::UploadBeginRequest,
         now: u64,
     ) -> Result<wire::UploadBeginReply, UploadError> {
+        self.begin_with_ref_reader(identity, request, now, |path| fs::read(path))
+    }
+
+    fn begin_with_ref_reader(
+        &self,
+        identity: &BindIdentity,
+        request: &wire::UploadBeginRequest,
+        now: u64,
+        read_ref: impl FnMut(&Path) -> io::Result<Vec<u8>>,
+    ) -> Result<wire::UploadBeginReply, UploadError> {
         request.check().map_err(|field| {
             UploadError::invalid(field, format!("upload for {}", identity.session))
         })?;
@@ -246,23 +292,38 @@ impl Uploads {
             ));
         }
         let _lock = self.lock()?;
-        let inventory = self.inventory()?;
+        let inventory = self.live_inventory(now, read_ref)?;
         let mut session_bytes = 0u64;
         let mut session_count = 0u64;
         let mut global = 0u64;
-        for (id, meta) in &inventory {
-            if meta.gone && !self.data_path(id).try_exists()? {
-                continue;
-            }
+        let mut session_expires = u64::MAX;
+        let mut global_expires = u64::MAX;
+        for meta in inventory {
             global = global.saturating_add(meta.bytes);
+            global_expires = global_expires.min(meta.expires);
             if meta.identity == *identity {
                 session_bytes = session_bytes.saturating_add(meta.bytes);
                 session_count += 1;
+                session_expires = session_expires.min(meta.expires);
             }
         }
-        check_reservation(request.bytes, session_bytes, session_count, global).map_err(|code| {
-            UploadError::new(code, format!("upload staging for {}", identity.session))
-        })?;
+        check_reservation(request.bytes, session_bytes, session_count, global).map_err(
+            |cause| {
+                let subject = format!("upload staging for {}", identity.session);
+                let expires = match cause {
+                    "upload_session_full" => session_expires,
+                    "upload_staging_full" => global_expires,
+                    _ => return UploadError::new(cause, subject),
+                };
+                UploadError {
+                    reservation_retry: Some(ReservationRetry {
+                        cause,
+                        retry_after_ms: (expires - now).saturating_mul(1000),
+                    }),
+                    ..UploadError::new(wire_errors::TRANSIENT, subject)
+                }
+            },
+        )?;
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let nonce = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let id = format!(
@@ -394,6 +455,13 @@ impl Uploads {
             }
             Err(error) => Err(error),
         }
+    }
+}
+
+fn remove_if_present(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
     }
 }
 

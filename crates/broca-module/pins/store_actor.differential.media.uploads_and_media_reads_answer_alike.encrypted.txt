@@ -1,6 +1,6 @@
 == an upload before the session's first send
 Err(
-    "Upload(UploadError { code: \"unknown_session\", subject: \"s1\", field: None, received: None })",
+    "Upload(UploadError { code: \"unknown_session\", subject: \"s1\", field: None, received: None, reservation_retry: None })",
 )
 == upload_begin
 Ok(
@@ -17,7 +17,7 @@ Ok(
 )
 == session.upload_append Object {"data": String("iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAIAAAASFvFNAAAAEElEQVR4nGP4z8AAQQxwFgBB0gX7h/C5SAAAAABJRU5ErkJggg=="), "offset": Number(3), "upload_id": String("a2af10f5151ac07507544fa2f8a5b6c2fd412ce613eaf05825c34842785ecf13")}
 Err(
-    "Upload(UploadError { code: \"upload_offset_mismatch\", subject: \"<upload>\", field: None, received: Some(0) })",
+    "Upload(UploadError { code: \"upload_offset_mismatch\", subject: \"<upload>\", field: None, received: Some(0), reservation_retry: None })",
 )
 == session.upload_append Object {"data": String("iVBORw0KGgoAAA=="), "offset": Number(0), "upload_id": String("a2af10f5151ac07507544fa2f8a5b6c2fd412ce613eaf05825c34842785ecf13")}
 Ok(
@@ -27,7 +27,7 @@ Ok(
 )
 == session.upload_commit Object {"upload_id": String("a2af10f5151ac07507544fa2f8a5b6c2fd412ce613eaf05825c34842785ecf13")}
 Err(
-    "Upload(UploadError { code: \"upload_size_mismatch\", subject: \"<upload>\", field: None, received: None })",
+    "Upload(UploadError { code: \"upload_size_mismatch\", subject: \"<upload>\", field: None, received: None, reservation_retry: None })",
 )
 == session.upload_append Object {"data": String("AA1JSERSAAAAAwAAAAIIAgAAABIW8U0AAAAQSURBVHicY/jPwABBDHAWAEHSBfuH8LlIAAAAAElFTkSuQmCC"), "offset": Number(10), "upload_id": String("a2af10f5151ac07507544fa2f8a5b6c2fd412ce613eaf05825c34842785ecf13")}
 Ok(
@@ -53,7 +53,7 @@ Ok(
 )
 == session.upload_commit Object {"upload_id": String("no-such-upload")}
 Err(
-    "Upload(UploadError { code: \"unknown_upload\", subject: \"no-such-upload\", field: None, received: None })",
+    "Upload(UploadError { code: \"unknown_upload\", subject: \"no-such-upload\", field: None, received: None, reservation_retry: None })",
 )
 == session.upload_status Object {"upload_id": String("no-such-upload")}
 Ok(
@@ -111,23 +111,23 @@ Ok(
 )
 == media_read {"length":10,"offset":70,"sha256":"b1ff9c8ea3a780bad09b346c423d2d0e46815926879b18e841d928376a946640"}
 Err(
-    "Upload(UploadError { code: \"invalid_params\", subject: \"b1ff9c8ea3a780bad09b346c423d2d0e46815926879b18e841d928376a946640\", field: Some(\"offset\"), received: None })",
+    "Upload(UploadError { code: \"invalid_params\", subject: \"b1ff9c8ea3a780bad09b346c423d2d0e46815926879b18e841d928376a946640\", field: Some(\"offset\"), received: None, reservation_retry: None })",
 )
 == media_read {"length":2097153,"offset":0,"sha256":"b1ff9c8ea3a780bad09b346c423d2d0e46815926879b18e841d928376a946640"}
 Err(
-    "Upload(UploadError { code: \"invalid_params\", subject: \"b1ff9c8ea3a780bad09b346c423d2d0e46815926879b18e841d928376a946640\", field: Some(\"length\"), received: None })",
+    "Upload(UploadError { code: \"invalid_params\", subject: \"b1ff9c8ea3a780bad09b346c423d2d0e46815926879b18e841d928376a946640\", field: Some(\"length\"), received: None, reservation_retry: None })",
 )
 == media_read {"length":10,"offset":0,"sha256":"074522f5bcd75c5832b201d72d7286411c8e1a5bf6d73a3d779e606c24e68789"}
 Err(
-    "Upload(UploadError { code: \"unknown_media\", subject: \"074522f5bcd75c5832b201d72d7286411c8e1a5bf6d73a3d779e606c24e68789\", field: None, received: None })",
+    "Upload(UploadError { code: \"unknown_media\", subject: \"074522f5bcd75c5832b201d72d7286411c8e1a5bf6d73a3d779e606c24e68789\", field: None, received: None, reservation_retry: None })",
 )
 == media_read {"length":10,"offset":0,"sha256":"b68565cf5699273f6a21847b3fe44726374cbd6c3bfdc829527f1db2a0504341"}
 Err(
-    "Upload(UploadError { code: \"unknown_media\", subject: \"b68565cf5699273f6a21847b3fe44726374cbd6c3bfdc829527f1db2a0504341\", field: None, received: None })",
+    "Upload(UploadError { code: \"unknown_media\", subject: \"b68565cf5699273f6a21847b3fe44726374cbd6c3bfdc829527f1db2a0504341\", field: None, received: None, reservation_retry: None })",
 )
 == media_read {"length":10,"offset":0,"sha256":"not-a-digest"}
 Err(
-    "Upload(UploadError { code: \"unknown_media\", subject: \"not-a-digest\", field: None, received: None })",
+    "Upload(UploadError { code: \"unknown_media\", subject: \"not-a-digest\", field: None, received: None, reservation_retry: None })",
 )
 == media_read {"offset":0,"sha256":"b1ff9c8ea3a780bad09b346c423d2d0e46815926879b18e841d928376a946640"}
 Err(

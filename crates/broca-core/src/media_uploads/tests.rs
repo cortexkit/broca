@@ -66,6 +66,7 @@ fn reservation_limits_include_global_capacity() {
         Err("upload_staging_full")
     );
     let (root, uploads) = fixture();
+    let mut oldest = String::new();
     for n in 0..GLOBAL_MAX / UPLOAD_MAX {
         let owner = BindIdentity {
             session: n.to_string(),
@@ -73,21 +74,32 @@ fn reservation_limits_include_global_capacity() {
         };
         let mut req = request(b"");
         req.bytes = UPLOAD_MAX;
-        uploads.begin(&owner, &req, 0).unwrap();
+        let id = uploads.begin(&owner, &req, n).unwrap().upload_id;
+        if n == 0 {
+            oldest = id;
+        }
     }
     let before = snapshot(&root);
+    let req = request(b"x");
+    let refusal = uploads.begin(&identity(), &req, 100).unwrap_err();
+    assert_eq!(refusal.code, "transient");
     assert_eq!(
-        uploads
-            .begin(&identity(), &request(b"x"), 0)
-            .unwrap_err()
-            .code,
-        "upload_staging_full"
+        refusal.reservation_retry,
+        Some(ReservationRetry {
+            cause: "upload_staging_full",
+            retry_after_ms: 3_500_000,
+        })
     );
     assert_eq!(snapshot(&root), before);
+
+    uploads.begin(&identity(), &req, OPEN_TTL_SECONDS).unwrap();
+    assert!(!uploads.data_path(&oldest).exists());
+    assert!(!uploads.metadata_path(&oldest).exists());
+    assert_eq!(snapshot(&root).len(), before.len());
 }
 
 #[test]
-fn begin_reserves_session_bytes_and_count_before_creating_files() {
+fn begin_reserves_session_bytes_before_creating_files() {
     let (root, uploads) = fixture();
     let mut req = request(b"");
     req.bytes = UPLOAD_MAX + 1;
@@ -107,22 +119,125 @@ fn begin_reserves_session_bytes_and_count_before_creating_files() {
             .begin(&identity(), &request(b"x"), 0)
             .unwrap_err()
             .code,
-        "upload_session_full"
+        "transient"
     );
     assert_eq!(snapshot(&root), before);
+}
+
+#[test]
+fn begin_refuses_a_session_with_128_live_uploads() {
+    let (root, uploads) = fixture();
     let other = BindIdentity {
-        session: "count".into(),
+        session: "other".into(),
         ..identity()
     };
-    for _ in 0..SESSION_UPLOAD_MAX {
-        uploads.begin(&other, &request(b""), 0).unwrap();
+    uploads.begin(&other, &request(b""), 8).unwrap();
+    for n in 0..128 {
+        uploads.begin(&identity(), &request(b""), 10 + n).unwrap();
     }
     let before = snapshot(&root);
+    let refusal = uploads
+        .begin(&identity(), &request(b""), OPEN_TTL_SECONDS + 4)
+        .unwrap_err();
+    assert_eq!(refusal.code, "transient");
     assert_eq!(
-        uploads.begin(&other, &request(b""), 0).unwrap_err().code,
-        "upload_session_full"
+        refusal.reservation_retry,
+        Some(ReservationRetry {
+            cause: "upload_session_full",
+            retry_after_ms: 6000,
+        })
     );
     assert_eq!(snapshot(&root), before);
+}
+
+#[test]
+fn begin_reclaims_128_expired_committed_uploads() {
+    let (root, uploads) = fixture();
+    let owner = identity();
+    let req = request(b"x");
+    for _ in 0..128 {
+        let id = uploads.begin(&owner, &req, 0).unwrap().upload_id;
+        uploads.append(&owner, &id, 0, b"x", 1).unwrap();
+        uploads.commit(&owner, &id, 2).unwrap();
+    }
+    let id = uploads
+        .begin(&owner, &req, 2 + RETENTION_SECONDS)
+        .unwrap()
+        .upload_id;
+    let remaining: Vec<_> = snapshot(&root).into_iter().map(|(path, _)| path).collect();
+    assert_eq!(
+        remaining,
+        [uploads.data_path(&id), uploads.metadata_path(&id)]
+    );
+}
+
+#[test]
+fn begin_counts_only_live_uploads_in_a_mixed_session() {
+    let (root, uploads) = fixture();
+    let owner = identity();
+    let req = request(b"");
+    let expired = uploads.begin(&owner, &req, 0).unwrap().upload_id;
+    fs::remove_file(uploads.data_path(&expired)).unwrap();
+    for _ in 0..127 {
+        uploads.begin(&owner, &req, 1).unwrap();
+    }
+    let mut before = snapshot(&root);
+    let expired_ref = uploads.metadata_path(&expired);
+    before.retain(|(path, _)| *path != expired_ref);
+
+    let added = uploads
+        .begin(&owner, &req, OPEN_TTL_SECONDS)
+        .unwrap()
+        .upload_id;
+    let mut after = snapshot(&root);
+    let new_paths = [uploads.data_path(&added), uploads.metadata_path(&added)];
+    after.retain(|(path, _)| !new_paths.contains(path));
+    assert_eq!(after, before);
+    assert_eq!(
+        uploads
+            .begin(&owner, &req, OPEN_TTL_SECONDS)
+            .unwrap_err()
+            .code,
+        "transient"
+    );
+}
+
+#[test]
+fn begin_ignores_a_ref_with_no_data() {
+    let (root, uploads) = fixture();
+    let owner = identity();
+    let mut req = request(b"");
+    req.bytes = UPLOAD_MAX;
+    let missing = uploads.begin(&owner, &req, 0).unwrap().upload_id;
+    for _ in 1..SESSION_MAX / UPLOAD_MAX {
+        uploads.begin(&owner, &req, 0).unwrap();
+    }
+    fs::remove_file(uploads.data_path(&missing)).unwrap();
+    Uploads::at(&root).begin(&owner, &req, 1).unwrap();
+}
+
+#[test]
+fn begin_skips_a_ref_removed_after_listing() {
+    let (root, uploads) = fixture();
+    let owner = identity();
+    let mut req = request(b"");
+    req.bytes = UPLOAD_MAX;
+    let vanished = uploads.begin(&owner, &req, 0).unwrap().upload_id;
+    for _ in 1..SESSION_MAX / UPLOAD_MAX {
+        uploads.begin(&owner, &req, 0).unwrap();
+    }
+    let vanished_ref = uploads.metadata_path(&vanished);
+    let mut saw_vanished_ref = false;
+    let result = uploads.begin_with_ref_reader(&owner, &req, 1, |path| {
+        if path == vanished_ref {
+            saw_vanished_ref = true;
+            fs::remove_file(path).unwrap();
+        }
+        fs::read(path)
+    });
+    assert!(saw_vanished_ref);
+    result.unwrap();
+    Uploads::at(&root).begin(&owner, &request(b""), 2).unwrap();
 }
 
 #[test]
