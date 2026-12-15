@@ -10,6 +10,7 @@ use broca_protocol::{
     tool_addition::{ToolAdditionForm, ToolDefinition},
 };
 use broca_session_store::record::{PlanNote, PlanNoteKind, PlanNotes};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// The records of `admission`'s plan change, which its start's batch writes after the run's
 /// input so the start is still followed directly by its input: the pending change the run
@@ -52,7 +53,7 @@ fn record(delivery: &NotesDelivery, anchor: u64, write_new_fields: bool) -> Plan
         generation: delivery.generation,
         anchor,
         blocks: (write_new_fields && !delivery.notes.is_empty()).then_some(true),
-        moved_tools: Vec::new(),
+        moved_tools: delivery.moved_tools.clone(),
         notes: delivery
             .notes
             .iter()
@@ -94,28 +95,46 @@ pub(crate) fn refresh_applied(
         absent_items: applied.absent_items.clone(),
         reason: applied.reason.clone(),
         at_step: None,
-        removals: Vec::new(),
+        removals: applied.removals.clone(),
     }
 }
 
 // Enable new ledger fields only after deployed readers understand them.
 const WRITE_NOTE_FIELDS: bool = true;
 
-/// The tools the newest delivery naming each tool says to refuse. Older removal notes still
-/// render after a correction, but their tools become callable again. Reading the deliveries in
-/// order keeps the gate the same on resume (llm-runner `plan_notes`).
-pub(super) fn removed_tools(
-    operations: &broca_session_store::fold::operations::Operations,
-) -> std::collections::BTreeSet<String> {
-    operations
-        .plan
-        .as_ref()
-        .map_or_else(Default::default, |plan| {
-            PlanNotes::refusals(&plan.notes)
-                .into_iter()
-                .map(str::to_owned)
-                .collect()
-        })
+/// Direct-call refusals and whether each uses moved wording. A full apply clears the pending
+/// deliveries and installs its run's snapshot. Pending refusals still gate tools in the frozen
+/// manifest; full-apply refusals never veto a definition that the run validly reoffers.
+pub(super) fn removed_tools<'a>(
+    operations: &'a broca_session_store::fold::operations::Operations,
+    legacy_mid_run: &'a BTreeSet<String>,
+    manifest: &ToolManifest,
+) -> BTreeMap<&'a str, bool> {
+    let mut removed: BTreeMap<_, _> = legacy_mid_run
+        .iter()
+        .map(|name| (name.as_str(), false))
+        .collect();
+    if let Some(run) = &operations.run {
+        for removal in &run.removals {
+            if manifest.get(&removal.name).is_none() {
+                removed.insert(&removal.name, removal.moved);
+            }
+        }
+    }
+    if let Some(plan) = &operations.plan {
+        let mut pending = BTreeMap::new();
+        for delivery in &plan.notes {
+            let moved: BTreeSet<_> = delivery.moved_tools.iter().map(String::as_str).collect();
+            for name in &delivery.refused_tools {
+                pending.insert(name.as_str(), moved.contains(name.as_str()));
+            }
+            for name in delivery.notes.iter().filter_map(PlanNote::restored_tool) {
+                pending.remove(name);
+            }
+        }
+        removed.extend(pending);
+    }
+    removed
 }
 
 /// Place durable notes after their recorded entries. A cut entry is absent from this request;
@@ -404,6 +423,7 @@ mod write_tests {
             model_key: "anthropic:claude-opus-5-5".into(),
             notes: vec![note, native],
             refused_tools: vec![],
+            moved_tools: vec![],
         };
         let encoded = record(&delivery, 2, false);
         assert_eq!(encoded.notes.len(), 1);

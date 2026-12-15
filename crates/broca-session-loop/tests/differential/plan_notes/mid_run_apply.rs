@@ -1,5 +1,7 @@
+use super::removal_replay::{assert_direct_calls, assert_removal, READ_MOVED, READ_PLAIN};
 use super::revision14::{body, route, signed};
 use super::*;
+use broca_protocol::session_change::ToolRemoval;
 use broca_records::record::PlanManifest;
 use broca_session_store::record::{RefreshApplied, SessionRefresh};
 
@@ -21,14 +23,24 @@ async fn mid_run_apply_renders_and_dispatches_from_the_sealed_plan_at_its_step()
             (model, wire.clone()),
             Box::pin(async {
                 for layout in LAYOUTS {
-                    LAYOUT.scope(layout, Box::pin(mid_run_apply(&wire))).await;
+                    LAYOUT
+                        .scope(layout, Box::pin(mid_run_apply(&wire, false)))
+                        .await;
                 }
             }),
         )
         .await;
 }
 
-async fn mid_run_apply(wire: &FrozenRenderConfig) -> Source {
+#[tokio::test]
+async fn mid_run_recorded_removal_overrides_legacy_plain_after_restart() {
+    let (model, wire) = route("claude-opus-5-5", 4);
+    ROUTE
+        .scope((model, wire.clone()), Box::pin(mid_run_apply(&wire, true)))
+        .await;
+}
+
+async fn mid_run_apply(wire: &FrozenRenderConfig, recorded_removal: bool) -> Source {
     let mut scenario = reader_scenario(vec![
         signed("first", true),
         attempted(
@@ -69,7 +81,10 @@ async fn mid_run_apply(wire: &FrozenRenderConfig) -> Source {
         .unwrap();
     let mut cut = original.cut(at);
     let mut parts = MemoryParts { parts: cut.parts };
-    let applied_tools = vec![tool("search", ExecutionMode::Sequential)];
+    let mut applied_tools = vec![tool("search", ExecutionMode::Sequential)];
+    if recorded_removal {
+        applied_tools.push(tool("codemode", ExecutionMode::Sequential));
+    }
     let applied = manifest(NEW_SYSTEM, applied_tools.clone());
     let mut setup = Vec::new();
     let rest = broca_session_loop::run::manifest_parts(&applied, &mut parts, &mut setup).unwrap();
@@ -114,7 +129,16 @@ async fn mid_run_apply(wire: &FrozenRenderConfig) -> Source {
             absent_items: Vec::new(),
             reason: None,
             at_step: Some(2),
-            removals: Vec::new(),
+            removals: if recorded_removal {
+                vec![ToolRemoval {
+                    name: "read".into(),
+                    provider: Some("provider".into()),
+                    preset: None,
+                    moved: true,
+                }]
+            } else {
+                Vec::new()
+            },
         }),
     ];
     session.append(&batch, true).await.unwrap();
@@ -152,7 +176,14 @@ async fn mid_run_apply(wire: &FrozenRenderConfig) -> Source {
         body(wire, &original.outcome.requests[0])
     );
 
-    let resumed = new_source(&scenario, Some(cut), scenario.steps[1..].to_vec()).await;
+    let plane = Spy::new(StubToolPlane::new().with_canned_text("search", "found"));
+    let resumed = Box::pin(new_source_with_plane(
+        &scenario,
+        Some(cut),
+        scenario.steps[1..].to_vec(),
+        &plane,
+    ))
+    .await;
     let sent = &resumed.outcome.requests[0];
     let mut expected = original.outcome.requests[1].clone();
     expected.tools = Arc::new(applied_tools);
@@ -170,21 +201,16 @@ async fn mid_run_apply(wire: &FrozenRenderConfig) -> Source {
     );
     assert_eq!(sent.render_episodes.signed_floor, Some(through));
     assert!(!body(wire, sent).contains("signature-first"));
-    let refusal = resumed
-        .records
-        .iter()
-        .find_map(|record| match record {
-            Record::ToolReply(reply) if reply.result.tool_call_id.0 == "third" => {
-                Some(&reply.result)
-            }
-            _ => None,
-        })
-        .expect("step 3's call was answered");
-    assert!(refusal.is_error);
-    assert!(
-        matches!(&refusal.output, ToolOutput::Error { message, .. } if message == &broca_core::plan_notes::tool_removal("read")),
-        "{refusal:?}"
+    assert_removal(
+        &resumed,
+        "third",
+        if recorded_removal {
+            READ_MOVED
+        } else {
+            READ_PLAIN
+        },
     );
+    assert_direct_calls(&resumed, &plane, &["c2"]);
     resumed
 }
 
@@ -195,7 +221,7 @@ async fn mid_run_apply_is_the_signing_baseline_for_the_next_run() {
         .scope(
             (model, wire.clone()),
             Box::pin(async {
-                let prior = mid_run_apply(&wire).await;
+                let prior = mid_run_apply(&wire, false).await;
                 let search = tool("search", ExecutionMode::Sequential);
                 let read = tool("read", ExecutionMode::Sequential);
                 for (tools, system, retains_reasoning) in [

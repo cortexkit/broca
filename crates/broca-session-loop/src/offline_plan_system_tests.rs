@@ -142,6 +142,7 @@ async fn a_rebuilt_step_renders_the_applied_plans_system_text_as_sent() {
             composition_digest: None,
             absent_items: Vec::new(),
             reason: None,
+            removals: Vec::new(),
         }),
         ..Default::default()
     };

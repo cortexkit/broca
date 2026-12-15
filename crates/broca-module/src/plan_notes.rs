@@ -216,6 +216,7 @@ pub(crate) fn at_start(facts: &Facts<'_>) -> AtStart {
         generation: facts.generation,
         notes,
         refused_tools: removed.into_iter().map(str::to_owned).collect(),
+        moved_tools: Vec::new(),
         model_key: facts.model_key.clone(),
     }))
 }

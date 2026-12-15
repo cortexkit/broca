@@ -107,3 +107,63 @@ pub fn reconcile_note_route(
     control.rebuild_point = true;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use broca_core::run::NoteRouteApply;
+    use broca_protocol::session_change::{DeliveredNote, NotesDelivery, NOTE_FORM_TURN_SYSTEM};
+
+    #[test]
+    fn late_route_without_note_form_preserves_a_recorded_pending_moved_refusal() {
+        let config = broca_provider::families::anthropic_apikey_frozen_config("claude-opus-5-5");
+        assert!(!turn_system::supported(&config));
+        let frozen = serde_json::to_value(&config).unwrap();
+        let mut req = broca_core::RunRequest::from_submission(
+            serde_json::from_value(serde_json::json!({
+                "model": {"provider_module_id": "anthropic", "model_id": "claude-opus-5-5"},
+                "input": [{"role": "user", "content": [{"type": "text", "text": "Read a file"}]}]
+            }))
+            .unwrap(),
+            broca_protocol::RunId("late-route".into()),
+            broca_protocol::BindIdentity::new("/synthetic", "tests", "replay"),
+            broca_protocol::SubmissionId("submission".into()),
+        );
+        let mut control = RunControl {
+            note_route: Some(NoteRouteApply {
+                family: Some(frozen["family_id"].as_str().unwrap().into()),
+                wire_model_id: Some(config.wire_model_id),
+            }),
+            plan_notes: Some(NotesDelivery {
+                generation: 1,
+                model_key: "anthropic:claude-opus-5-5".into(),
+                refused_tools: vec!["read".into()],
+                moved_tools: vec!["read".into()],
+                notes: vec![DeliveredNote {
+                    kind: NoteKind::ToolRemoval,
+                    text: "Tool \"read\" is now available only inside code programs. \
+                           Call it as tools.read from codemode, not directly."
+                        .into(),
+                    form: NOTE_FORM_TURN_SYSTEM.into(),
+                    tool: None,
+                    tool_dispatch: None,
+                }],
+            }),
+            ..Default::default()
+        };
+        reconcile_note_route(
+            &mut control,
+            &mut req,
+            None,
+            &broca_session_loop::parts::MemoryParts::default(),
+            &frozen,
+        )
+        .unwrap();
+        assert!(control.note_route.is_none());
+        assert!(control.applies_refresh.is_none());
+        let pending = control.plan_notes.unwrap();
+        assert!(pending.notes.is_empty());
+        assert_eq!(pending.refused_tools, ["read"]);
+        assert_eq!(pending.moved_tools, ["read"]);
+    }
+}

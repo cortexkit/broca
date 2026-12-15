@@ -4153,8 +4153,11 @@ where
                 .collect()
         })
         .unwrap_or_default();
-    let mut removed = removed_tools(writer.operations());
-    removed.extend(admission.mid_run.removed_tools.iter().cloned());
+    let removed = removed_tools(
+        writer.operations(),
+        &admission.mid_run.removed_tools,
+        manifest,
+    );
     let clock_now_ms = persistent::serves_clock(admission).then(|| (seams.now_ms)());
     let Some(plans) = plan_calls(
         &mut calls,

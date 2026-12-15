@@ -195,6 +195,7 @@ impl EffectiveState {
                 .map(|item| serde_json::to_value(item).expect("an absent item encodes"))
                 .collect(),
             reason: None,
+            removals: Vec::new(),
         }
     }
 }

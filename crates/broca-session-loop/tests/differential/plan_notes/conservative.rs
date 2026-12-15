@@ -50,6 +50,7 @@ pub(super) fn apply(generation: u64, notes: Option<NotesDelivery>) -> Change {
             composition_digest: None,
             absent_items: vec![],
             reason: None,
+            removals: vec![],
         },
         notes,
     )

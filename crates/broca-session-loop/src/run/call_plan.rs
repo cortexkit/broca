@@ -85,9 +85,9 @@ pub(super) fn clock_plan(call: &ToolCall, known: &[Known], now_ms: u64) -> Optio
 
 /// Decides each call's plan in the message's order, or `None` when a stop or the caller's
 /// cancel cuts a pre-tool hook short: a repeated call id gets an error; a call a resume already
-/// knows is sent as recorded; a call to a tool a pending plan change removes (`removed`) is
-/// refused with its removal wording; a refused batch refuses
-/// every call; a call the run's manifest doesn't allow is never sent. A valid call then goes
+/// knows is sent as recorded; a tool removed by a pending or applied plan change (`removed`) is
+/// refused with its removal wording; a refused batch refuses every call; a call the run's
+/// manifest doesn't allow is never sent. A valid call then goes
 /// through the pre-tool mutate hooks, a second manifest check, the approval policy and the
 /// validate hooks; its input in `calls` becomes what those left, so its intent records it.
 #[allow(clippy::too_many_arguments)]
@@ -99,7 +99,7 @@ pub(super) async fn plan_calls(
     approval: &dyn ApprovalPolicy,
     hooks: Option<&broca_core::hooks::HookRuntime<'_>>,
     step_id: u64,
-    removed: &std::collections::BTreeSet<String>,
+    removed: &std::collections::BTreeMap<&str, bool>,
     // Ids whose first planned copy already has its result, so every copy of them planned here is
     // a repeat.
     answered_first: &std::collections::HashSet<ToolCallId>,
@@ -298,7 +298,7 @@ pub(super) fn gate_call(
     known: &[Known],
     refusal: Option<&broca_core::tool_plane::ToolPlaneError>,
     manifest: &ToolManifest,
-    removed: &std::collections::BTreeSet<String>,
+    removed: &std::collections::BTreeMap<&str, bool>,
 ) -> Option<CallPlan> {
     use broca_core::tool_plane::ToolPlaneError;
     // A repeat of an id is never sent, even when a resume knows the id: what it knows is the
@@ -312,14 +312,13 @@ pub(super) fn gate_call(
     if known.iter().any(|known| known.id == call.tool_call_id) {
         return Some(CallPlan::Dispatch(None));
     }
-    // The applied plan's tool list still renders a tool its pending change removes, until the
-    // change applies in full; the model was told not to call it, and a call is refused with the
-    // same words (llm-runner `plan_notes`).
-    if removed.contains(&call.tool_name) {
+    // A pending refusal can name a tool still offered by the applied plan. Both pending
+    // and full-apply refusals use the wording of the effective decision.
+    if let Some(&moved) = removed.get(call.tool_name.as_str()) {
         return Some(CallPlan::Synthetic {
             result: error_result(
                 &call.tool_call_id,
-                &broca_core::plan_notes::tool_removal(&call.tool_name),
+                &broca_protocol::session_change::tool_removal_text(&call.tool_name, moved),
             ),
             reason: None,
         });

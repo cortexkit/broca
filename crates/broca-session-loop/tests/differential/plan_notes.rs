@@ -586,6 +586,8 @@ mod corrections;
 mod canonical_floor;
 #[path = "plan_notes/mid_run_apply.rs"]
 mod mid_run_apply;
+#[path = "plan_notes/removal_replay.rs"]
+mod removal_replay;
 
 #[path = "plan_notes/preserved_reasoning.rs"]
 mod preserved_reasoning;

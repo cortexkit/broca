@@ -99,7 +99,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 absent_items: effective.absent_items,
                 reason,
                 at_step: Some(step),
-                removals: Vec::new(),
+                removals: effective.removals,
             },
         }))
     }

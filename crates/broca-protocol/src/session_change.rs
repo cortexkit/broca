@@ -71,6 +71,9 @@ pub struct AppliedChange {
     /// `no_note_form` for a plan change the model could not receive in a system-role turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Recorded direct-call removals for the applying run, omitted from the serialized summary.
+    #[serde(skip)]
+    pub removals: Vec<ToolRemoval>,
 }
 
 /// What a run start tells the model about the change pending under `notes_until_rebuild`
@@ -82,6 +85,8 @@ pub struct NotesDelivery {
     pub generation: u64,
     pub notes: Vec<DeliveredNote>,
     pub refused_tools: Vec<String>,
+    /// Names in `refused_tools` whose refusal directs calls to code programs.
+    pub moved_tools: Vec<String>,
     pub model_key: String,
 }
 
