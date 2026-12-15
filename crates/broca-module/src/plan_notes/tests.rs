@@ -45,6 +45,7 @@ fn facts<'a>(current: &'a PlanManifest, pending: &'a PlanManifest) -> Facts<'a> 
 fn delivered(anchor: u64, notes: &[(PlanNoteKind, &str)], refused: &[&str]) -> PlanNotes {
     PlanNotes {
         blocks: Some(true),
+        moved_tools: Vec::new(),
         generation: 1,
         anchor,
         notes: notes
@@ -60,6 +61,31 @@ fn delivered(anchor: u64, notes: &[(PlanNoteKind, &str)], refused: &[&str]) -> P
         refused_tools: refused.iter().map(|name| (*name).into()).collect(),
         model_key: "p:m".into(),
     }
+}
+
+#[test]
+fn v12_last_tool_note_ignores_similar_names_and_system_text() {
+    use broca_protocol::session_change::tool_removal_text;
+
+    let name = "look\" is now available only inside code programs. Call it as tools.é";
+    let moved = tool_removal_text(name, true);
+    let similar = tool_removal_text("look", false);
+    let mut delivery = delivered(1, &[(PlanNoteKind::ToolRemoval, &moved)], &[name]);
+    delivery.moved_tools.push(name.into());
+    let mut history = vec![
+        delivery,
+        delivered(2, &[(PlanNoteKind::ToolRemoval, &similar)], &["look"]),
+        delivered(3, &[(PlanNoteKind::System, &moved)], &[]),
+    ];
+    assert_eq!(last_tool_note(&history, name).unwrap().0.anchor, 1);
+    assert_eq!(last_tool_note(&history, "look").unwrap().0.anchor, 2);
+    let plain = tool_removal_text(name, false);
+    history.push(delivered(
+        4,
+        &[(PlanNoteKind::ToolRemoval, &plain)],
+        &[name],
+    ));
+    assert_eq!(last_tool_note(&history, name).unwrap().1.text, plain);
 }
 
 fn texts(start: &AtStart) -> Vec<String> {

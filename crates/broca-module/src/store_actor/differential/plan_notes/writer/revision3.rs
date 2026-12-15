@@ -229,6 +229,7 @@ async fn an_unmarked_note_at_a_held_anchor_survives_the_writer_upgrade() {
                 generation: 1,
                 anchor: session.conversation.placed,
                 blocks: None,
+                moved_tools: Vec::new(),
                 model_key: "anthropic:claude-opus-5-5".into(),
                 refused_tools: vec![],
                 notes: vec![broca_session_store::record::PlanNote {

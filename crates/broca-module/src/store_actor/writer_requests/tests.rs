@@ -157,6 +157,7 @@ async fn stale_refresh_cannot_commit(change_policy: bool) {
             absent_items: Vec::new(),
             reason: None,
             at_step: Some(2),
+            removals: Vec::new(),
         },
     };
     let run = tokio::spawn(async move { writer.commit_riding_refresh(refresh).await });

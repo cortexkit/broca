@@ -899,6 +899,7 @@ fn plan_notes_last_until_the_change_applies_and_survive_a_checkpoint() {
     let notes = |generation, anchor| {
         Record::PlanNotes(PlanNotes {
             blocks: None,
+            moved_tools: Vec::new(),
             generation,
             anchor,
             notes: vec![PlanNote {
@@ -960,6 +961,7 @@ fn plan_notes_last_until_the_change_applies_and_survive_a_checkpoint() {
             absent_items: Vec::new(),
             reason: None,
             at_step: None,
+            removals: Vec::new(),
         }),
     ])
     .unwrap();
@@ -983,6 +985,7 @@ fn a_mid_run_apply_makes_its_manifest_current_and_clears_the_pending_change() {
         refresh(2, "replacement", None),
         Record::PlanNotes(crate::record::PlanNotes {
             blocks: None,
+            moved_tools: Vec::new(),
             generation: 2,
             anchor: 1,
             notes: Vec::new(),
@@ -998,6 +1001,7 @@ fn a_mid_run_apply_makes_its_manifest_current_and_clears_the_pending_change() {
             absent_items: Vec::new(),
             reason: None,
             at_step: Some(2),
+            removals: Vec::new(),
         }),
     ])
     .unwrap();

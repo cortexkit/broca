@@ -50,6 +50,7 @@ fn apply(step: Option<u64>) -> Record {
         absent_items: vec![],
         reason: None,
         at_step: step,
+        removals: Vec::new(),
     })
 }
 

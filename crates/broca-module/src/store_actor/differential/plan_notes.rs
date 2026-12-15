@@ -531,6 +531,7 @@ async fn import_writer_note(module: &Module, added: &broca_records::record::Plan
                 generation: 1,
                 anchor,
                 blocks: Some(true),
+                moved_tools: Vec::new(),
                 model_key: "anthropic:claude-opus-5-5".into(),
                 refused_tools: vec![],
                 notes: vec![PlanNote {
@@ -712,6 +713,7 @@ async fn a_dangling_system_note_uses_the_applied_plan_after_restart() {
             &[Record::PlanNotes(PlanNotes {
                 generation: 999,
                 blocks: None,
+                moved_tools: Vec::new(),
                 anchor: 1,
                 notes: vec![PlanNote {
                     kind: PlanNoteKind::System,

@@ -35,6 +35,11 @@ use crate::codec::{
 use crate::interned::{Interned, SharedJson};
 use crate::{message, values};
 
+mod tool_removals;
+use broca_protocol::session_change::ToolRemoval;
+use tool_removals::{moved_subject, validate_refresh_applied};
+pub(crate) use tool_removals::{validate_plan_notes, validate_removals};
+
 /// Which stream a record belongs to. Stored in every frame header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum Stream {
@@ -1379,7 +1384,10 @@ message! {
         /// The first step whose request renders this plan; absent for a run-start apply.
         #[serde(skip_serializing_if = "Option::is_none")]
         7 opt [must] at_step: u64,
-    }
+        /// Replaces the run's snapshot of which tools this apply left removed.
+        #[serde(skip_serializing)]
+        8 rep [must] removals: ToolRemoval,
+    } => validate_refresh_applied
 }
 
 values! {
@@ -1455,17 +1463,22 @@ impl PlanNote {
     }
 
     /// The tool named by the stored declaration or by llm-runner's fixed correction text.
-    pub(crate) fn named_tool(&self) -> Option<&str> {
+    pub fn named_tool(&self) -> Option<&str> {
         match self.kind {
             PlanNoteKind::System => None,
             PlanNoteKind::ToolAddition => self.tool.as_ref().map(|tool| tool.name.as_str()),
             PlanNoteKind::ToolRestored => self.restored_tool(),
             PlanNoteKind::ToolRemoval => self
-                .text
-                .strip_prefix("Tool \"")?
-                .strip_suffix("\" is no longer available. Do not call it.")
-                .filter(|name| !name.is_empty()),
+                .plain_removal_subject()
+                .or_else(|| moved_subject(&self.text).filter(|name| !name.is_empty())),
         }
+    }
+
+    fn plain_removal_subject(&self) -> Option<&str> {
+        self.text
+            .strip_prefix("Tool \"")?
+            .strip_suffix("\" is no longer available. Do not call it.")
+            .filter(|name| !name.is_empty())
     }
 }
 
@@ -1489,6 +1502,19 @@ message! {
         /// rather than the original separate system turns with string content.
         #[serde(skip_serializing_if = "Option::is_none")]
         6 opt [must] blocks: bool,
+        /// Refused names whose wording directs calls to code programs instead.
+        #[serde(skip_serializing)]
+        7 rep [must] moved_tools: String,
+    } => validate_plan_notes
+}
+
+impl Record {
+    pub(crate) fn validate_tool_removal_facts(&self) -> Result<(), DecodeError> {
+        match self {
+            Self::PlanNotes(notes) => validate_plan_notes(notes),
+            Self::RefreshApplied(applied) => validate_refresh_applied(applied),
+            _ => Ok(()),
+        }
     }
 }
 

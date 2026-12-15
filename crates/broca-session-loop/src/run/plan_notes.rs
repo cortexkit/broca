@@ -52,6 +52,7 @@ fn record(delivery: &NotesDelivery, anchor: u64, write_new_fields: bool) -> Plan
         generation: delivery.generation,
         anchor,
         blocks: (write_new_fields && !delivery.notes.is_empty()).then_some(true),
+        moved_tools: Vec::new(),
         notes: delivery
             .notes
             .iter()
@@ -93,6 +94,7 @@ pub(crate) fn refresh_applied(
         absent_items: applied.absent_items.clone(),
         reason: applied.reason.clone(),
         at_step: None,
+        removals: Vec::new(),
     }
 }
 

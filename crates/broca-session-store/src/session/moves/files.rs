@@ -97,10 +97,22 @@ impl Export {
         deployment: &DeploymentKey,
         state_root: &Path,
     ) -> Result<(), Error> {
+        self.activate_with_features(staged, root, addr, deployment, state_root, KNOWN_FEATURES)
+    }
+
+    pub(super) fn activate_with_features(
+        &self,
+        staged: &Path,
+        root: &Path,
+        addr: &SessionAddr,
+        deployment: &DeploymentKey,
+        state_root: &Path,
+        supported: &[&str],
+    ) -> Result<(), Error> {
         let (incoming, _) = self.head(addr, deployment)?;
         let mut features: Vec<_> = incoming.features.iter().map(String::as_str).collect();
         for feature in &features {
-            if !KNOWN_FEATURES.contains(feature) {
+            if !supported.contains(feature) {
                 return Err(invalid(format!(
                     "unsupported reader feature in store format: {feature}"
                 )));

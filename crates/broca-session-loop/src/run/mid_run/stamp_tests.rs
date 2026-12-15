@@ -91,6 +91,7 @@ async fn reopening_a_durable_apply_recovers_the_stamp_for_its_resumed_step_only(
             absent_items: Vec::new(),
             reason: None,
             at_step: Some(2),
+            removals: Vec::new(),
         }),
     ]);
     let backend = MemoryBackend::default();

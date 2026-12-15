@@ -19,6 +19,7 @@ fn applied_refresh() -> Record {
         absent_items: Vec::new(),
         reason: None,
         at_step: Some(2),
+        removals: Vec::new(),
     })
 }
 

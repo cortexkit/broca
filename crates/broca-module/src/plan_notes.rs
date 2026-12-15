@@ -84,7 +84,6 @@ pub(crate) fn last_system_note(delivered: &[PlanNotes]) -> Option<(&PlanNotes, &
 fn last_tool_note<'a>(
     delivered: &'a [PlanNotes],
     name: &str,
-    removal: &str,
 ) -> Option<(&'a PlanNotes, &'a PlanNote)> {
     delivered.iter().rev().find_map(|delivery| {
         delivery
@@ -92,8 +91,10 @@ fn last_tool_note<'a>(
             .iter()
             .rev()
             .find(|note| {
-                (note.kind == PlanNoteKind::ToolRemoval && note.text == removal)
-                    || note.restored_tool() == Some(name)
+                matches!(
+                    note.kind,
+                    PlanNoteKind::ToolRemoval | PlanNoteKind::ToolRestored
+                ) && note.named_tool() == Some(name)
             })
             .map(|note| (delivery, note))
     })
@@ -164,8 +165,10 @@ pub(crate) fn at_start(facts: &Facts<'_>) -> AtStart {
         for name in &removed {
             let text = broca_core::plan_notes::tool_removal(name);
             let already_rendering =
-                last_tool_note(facts.delivered, name, &text).is_some_and(|(delivery, note)| {
-                    delivery_renders(facts, delivery) && note.kind == PlanNoteKind::ToolRemoval
+                last_tool_note(facts.delivered, name).is_some_and(|(delivery, note)| {
+                    delivery_renders(facts, delivery)
+                        && note.kind == PlanNoteKind::ToolRemoval
+                        && note.text == text
                 });
             if !already_rendering {
                 notes.push(DeliveredNote {
@@ -187,13 +190,11 @@ pub(crate) fn at_start(facts: &Facts<'_>) -> AtStart {
                 .map(|tool| tool.name.as_str())
                 .collect();
             for name in restorable {
-                let removal = broca_core::plan_notes::tool_removal(name);
-                let reanchor = last_tool_note(facts.delivered, name, &removal).is_some_and(
-                    |(delivery, note)| {
+                let reanchor =
+                    last_tool_note(facts.delivered, name).is_some_and(|(delivery, note)| {
                         !delivery_renders(facts, delivery)
                             && note.kind == PlanNoteKind::ToolRestored
-                    },
-                );
+                    });
                 if refused.contains(name) || reanchor {
                     notes.push(DeliveredNote {
                         kind: NoteKind::ToolRestored,

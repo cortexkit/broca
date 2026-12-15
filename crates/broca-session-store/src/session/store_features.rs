@@ -4,7 +4,7 @@ use super::*;
 use broca_records::floor::{
     CHAT_ARRIVAL_ORDER_FEATURE, PERSISTENT_REASONING_FEATURE, RECORD_FIELDS_FEATURE_V5,
     RECORD_FIELDS_FEATURE_V6, RECORD_FIELDS_FEATURE_V7, ROUTED_CONTEXT_WINDOW_FEATURE,
-    STOPPED_STEP_USAGE_FEATURE, TOOL_ROUTES_FEATURE,
+    STOPPED_STEP_USAGE_FEATURE, TOOL_REMOVALS_FEATURE, TOOL_ROUTES_FEATURE,
 };
 
 pub(super) fn record_has_mid_run_apply(record: &Record) -> bool {
@@ -116,6 +116,27 @@ fn mark_required(head: &mut Head, required: &str) {
 }
 
 impl<B: SessionBackend> Session<B> {
+    pub(super) async fn fence_tool_removal_records(
+        &mut self,
+        records: &[Record],
+    ) -> Result<(), SessionError> {
+        let mut required = false;
+        for record in records {
+            record
+                .validate_tool_removal_facts()
+                .map_err(SessionError::InvalidToolRemovalFacts)?;
+            required |= match record {
+                Record::PlanNotes(notes) => !notes.moved_tools.is_empty(),
+                Record::RefreshApplied(applied) => !applied.removals.is_empty(),
+                _ => false,
+            };
+        }
+        if required {
+            self.require_record_feature(TOOL_REMOVALS_FEATURE).await?;
+        }
+        Ok(())
+    }
+
     /// Fence a run start whose frozen render config enables cycle guidance. Keep the floor
     /// in the session's authenticated head as well, so it travels with the session on a move.
     pub async fn require_cycle_guidance(&mut self) -> Result<(), SessionError> {
@@ -161,6 +182,29 @@ impl<B: SessionBackend> Session<B> {
     }
 
     pub(super) fn fence_checkpoint(&mut self, state: &Operations) -> Result<(), SessionError> {
+        let mut removals_required = false;
+        if let Some(run) = &state.run {
+            crate::record::validate_removals(&run.removals, "Run.removals")
+                .map_err(SessionError::InvalidToolRemovalFacts)?;
+            removals_required |= !run.removals.is_empty();
+        }
+        if let Some(plan) = &state.plan {
+            for delivery in &plan.notes {
+                crate::record::validate_plan_notes(delivery)
+                    .map_err(SessionError::InvalidToolRemovalFacts)?;
+                removals_required |= !delivery.moved_tools.is_empty();
+            }
+        }
+        if removals_required
+            || self
+                .head
+                .features
+                .iter()
+                .any(|feature| feature == TOOL_REMOVALS_FEATURE)
+        {
+            self.backend.require_features(&[TOOL_REMOVALS_FEATURE])?;
+            mark_required(&mut self.head, TOOL_REMOVALS_FEATURE);
+        }
         if state_has_routes(state)
             || self
                 .head

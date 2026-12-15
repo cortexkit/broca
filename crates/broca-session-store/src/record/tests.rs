@@ -419,6 +419,7 @@ fn one_of_each() -> Vec<Record> {
             absent_items: vec![serde_json::json!({"provider": "p", "kind": "tool"})],
             reason: Some("no_note_form".into()),
             at_step: None,
+            removals: Vec::new(),
         }),
         Record::StructuredResult(StructuredResult {
             run_id: "run-1".into(),
@@ -543,6 +544,7 @@ fn plan_notes_keep_their_kind_number_and_bytes() {
     // field numbers in order, each note a nested message with its kind as its declared number.
     let record = Record::PlanNotes(PlanNotes {
         blocks: None,
+        moved_tools: Vec::new(),
         generation: 2,
         anchor: 7,
         notes: vec![PlanNote {
@@ -651,6 +653,7 @@ fn a_system_note_and_an_apply_reason_are_must_understand() {
                 absent_items: vec![],
                 reason: Some("no_note_form".into()),
                 at_step: None,
+                removals: Vec::new(),
             }),
             6,
         ),
@@ -663,6 +666,7 @@ fn a_system_note_and_an_apply_reason_are_must_understand() {
                 absent_items: vec![],
                 reason: None,
                 at_step: Some(2),
+                removals: Vec::new(),
             }),
             7,
         ),

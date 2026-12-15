@@ -114,6 +114,7 @@ async fn mid_run_apply(wire: &FrozenRenderConfig) -> Source {
             absent_items: Vec::new(),
             reason: None,
             at_step: Some(2),
+            removals: Vec::new(),
         }),
     ];
     session.append(&batch, true).await.unwrap();

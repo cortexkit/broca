@@ -182,6 +182,7 @@ async fn reopened_apply(
                 model_key: "anthropic/primary".into(),
                 refused_tools: Vec::new(),
                 blocks: None,
+                moved_tools: Vec::new(),
                 notes: vec![PlanNote {
                     kind: PlanNoteKind::System,
                     text: "pending note".into(),
@@ -219,6 +220,7 @@ async fn reopened_apply(
             absent_items: Vec::new(),
             reason: None,
             at_step: Some(2),
+            removals: Vec::new(),
         }),
     ]);
     let mut writer = Session::create(

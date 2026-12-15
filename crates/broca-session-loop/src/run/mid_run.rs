@@ -545,6 +545,7 @@ mod tests {
             absent_items: Vec::new(),
             reason: None,
             at_step: Some(2),
+            removals: Vec::new(),
         });
         let mut records = vec![(1, view())];
         assert_eq!(recovery_ride_in(&records, "run", 2), AfterApply::None);

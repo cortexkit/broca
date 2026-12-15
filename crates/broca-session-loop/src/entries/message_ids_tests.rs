@@ -207,6 +207,7 @@ fn message_ids_copy_rebased_facts_not_a_converted_steps_earlier_announcement() {
             end_usage: None,
             step_mid: Some("m1".into()),
             client_step: None,
+            removals: Vec::new(),
             warms: Vec::new(),
             keep_warm: None,
             on_restart: None,

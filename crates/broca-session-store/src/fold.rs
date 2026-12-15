@@ -81,6 +81,7 @@ macro_rules! state {
                 )*
             }
         )?
+        $(=> $validate:path)?
     ) => {
         $(#[$meta])*
         $vis struct $name {
@@ -136,7 +137,7 @@ macro_rules! state {
                         _ => $crate::codec::skip_unknown(field, at)?,
                     }
                 }
-                Ok(Self {
+                let decoded = Self {
                     $(
                         $field: $crate::__codec_finish!(
                             $card,
@@ -147,7 +148,9 @@ macro_rules! state {
                     $($(
                         $runtime: ::std::default::Default::default(),
                     )*)?
-                })
+                };
+                $($validate(&decoded)?;)?
+                Ok(decoded)
             }
         }
 

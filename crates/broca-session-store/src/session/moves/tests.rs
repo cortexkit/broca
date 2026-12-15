@@ -10,6 +10,8 @@ use broca_protocol::{
 };
 use futures::executor::block_on;
 
+mod tool_removals;
+
 struct Root(std::path::PathBuf);
 impl Root {
     fn new() -> Self {

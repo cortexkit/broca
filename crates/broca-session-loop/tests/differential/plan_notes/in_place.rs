@@ -143,6 +143,7 @@ async fn server_default_fallback_stays_on_with_notes() {
 fn text_delivery(anchor: u64, parts: &[(PlanNoteKind, &str)]) -> Record {
     Record::PlanNotes(PlanNotes {
         blocks: Some(true),
+        moved_tools: Vec::new(),
         generation: 1,
         anchor,
         refused_tools: vec![],

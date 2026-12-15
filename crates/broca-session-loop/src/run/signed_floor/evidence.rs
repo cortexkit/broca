@@ -72,6 +72,7 @@ impl FloorEvidence {
             SessionError::Head(HeadError::Format(_))
             | SessionError::Log(LogError::BatchTooLarge(_))
             | SessionError::TripleMismatch
+            | SessionError::InvalidToolRemovalFacts(_)
             | SessionError::BadCut(_)
             | SessionError::ViewNotCarried
             | SessionError::EnrollmentNotCarried

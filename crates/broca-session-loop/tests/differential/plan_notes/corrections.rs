@@ -68,6 +68,7 @@ async fn repeat_change(notes: [PlanNote; 3], remove_again: bool) -> Source {
                     .map(|(i, note)| {
                         Record::PlanNotes(PlanNotes {
                             blocks: Some(true),
+                            moved_tools: Vec::new(),
                             generation: i as u64 + 1,
                             anchor: i as u64 * 2 + 1,
                             refused_tools: if note.kind == PlanNoteKind::ToolRemoval {

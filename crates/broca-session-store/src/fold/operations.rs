@@ -21,7 +21,7 @@ use broca_protocol::usage::Usage;
 use crate::fold::Bound;
 use crate::record::{BudgetFiring, CallOutcome, CancelPoint, Record, Stream};
 use broca_protocol::session_change::{
-    model_key, Applying, Pending as PendingTransition, Transitions,
+    model_key, Applying, Pending as PendingTransition, ToolRemoval, Transitions,
 };
 
 /// Why the ledger can't be folded.
@@ -523,7 +523,17 @@ state! {
             reset: "step_start",
             bound: Bound::Fixed,
         },
-    }
+        /// The latest full apply's removal decisions, with the original routing facts.
+        36 rep pub [must] removals: ToolRemoval => {
+            owner: "run loop",
+            reset: "run_start or refresh_applied",
+            bound: Bound::PerRun("tools removed by plan applies"),
+        },
+    } => validate_run_removals
+}
+
+fn validate_run_removals(run: &Run) -> Result<(), crate::codec::DecodeError> {
+    crate::record::validate_removals(&run.removals, "Run.removals")
 }
 
 crate::message! {
@@ -635,6 +645,7 @@ impl Run {
             end_usage: None,
             step_mid: None,
             client_step: None,
+            removals: Vec::new(),
             warms: Vec::new(),
             keep_warm: start.keep_warm.clone(),
             on_restart: start.on_restart.clone(),
@@ -2287,6 +2298,9 @@ impl Operations {
         let Some(run) = self.run.as_mut() else {
             return Ok(());
         };
+        if let Record::RefreshApplied(applied) = record {
+            run.removals.clone_from(&applied.removals);
+        }
         if let Record::Attempt(attempt) = record {
             if attempt.run_id == run.run_id {
                 if let Some(usage) = attempt.stopped_usage {

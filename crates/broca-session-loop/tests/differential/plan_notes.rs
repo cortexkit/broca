@@ -74,6 +74,7 @@ async fn plan_note_gate_after_resume(restore: bool) {
                     let mut start = source.cut(started);
                     let mut deliveries = vec![Record::PlanNotes(PlanNotes {
                         blocks: None,
+                        moved_tools: Vec::new(),
                         generation: 1,
                         anchor: 1,
                         notes: vec![
@@ -98,6 +99,7 @@ async fn plan_note_gate_after_resume(restore: bool) {
                     if restore {
                         deliveries.push(Record::PlanNotes(PlanNotes {
                             blocks: None,
+                            moved_tools: Vec::new(),
                             generation: 2,
                             anchor: 1,
                             notes: vec![PlanNote {
@@ -247,6 +249,7 @@ async fn inline_tool_dispatch() {
             };
             let delivery = PlanNotes {
                 blocks: Some(true),
+                moved_tools: Vec::new(),
                 generation: 1, anchor: 1, refused_tools: Vec::new(), model_key: "p:m".into(),
                 notes: vec![PlanNote {
                     kind: PlanNoteKind::ToolAddition, text: String::new(),
@@ -289,6 +292,7 @@ fn writer_start(source: &Source, form: &str, anchor: u64) -> Start {
     let mut records = source.records[..before].to_vec();
     records.push(Record::PlanNotes(PlanNotes {
         blocks: Some(true),
+        moved_tools: Vec::new(),
         generation: 1,
         anchor,
         notes: vec![PlanNote {

@@ -433,6 +433,7 @@ mod tests {
                 &[
                     Record::PlanNotes(PlanNotes {
                         blocks: Some(true),
+                        moved_tools: Vec::new(),
                         generation: 1,
                         anchor: session.conversation.placed,
                         notes: vec![PlanNote {

@@ -45,6 +45,8 @@ pub enum SessionError {
     TripleMismatch,
     /// The checkpoint authenticated but doesn't decode.
     Checkpoint(DecodeError),
+    /// Invalid tool removal facts supplied for a write. Nothing was published.
+    InvalidToolRemovalFacts(DecodeError),
     /// The open log is damaged, or acknowledged bytes are missing from it. Nothing was changed.
     Damaged(LogEnd),
     /// The records don't fold. The writer is poisoned.
@@ -1072,6 +1074,7 @@ impl<B: SessionBackend> Session<B> {
         {
             return Err(SessionError::ChangeOpen);
         }
+        self.fence_tool_removal_records(records).await?;
         if records.iter().any(store_features::record_has_routes) {
             self.require_record_feature(broca_records::floor::TOOL_ROUTES_FEATURE)
                 .await?;

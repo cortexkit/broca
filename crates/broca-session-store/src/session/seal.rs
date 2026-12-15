@@ -281,6 +281,7 @@ impl<B: SessionBackend> Session<B> {
         now_ms: u64,
     ) -> Result<Sealed, SessionError> {
         let (records, batches, checkpoint) = open;
+        self.fence_tool_removal_records(carry.records).await?;
         let addr = self.addr.clone();
         let _timing = crate::metrics::Phase::Seal
             .start()

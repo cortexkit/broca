@@ -1117,7 +1117,7 @@ mod records {
         absent_items,
         reason,
         at_step,
-    });
+    } runtime { removals });
     crate::fuzzing::gen::fields!(CompactionEnrolled {
         through_ordinal,
         tag_floor,
@@ -1182,7 +1182,7 @@ mod records {
         refused_tools,
         model_key,
         blocks,
-    });
+    } runtime { moved_tools });
     crate::fuzzing::gen::fields!(PersistentNote {
         run_id,
         anchor,
@@ -1365,7 +1365,7 @@ mod operations {
         end_usage,
         step_mid,
         client_step
-    });
+    } runtime { removals });
     crate::fuzzing::gen::fields!(StepAttempt { step_id, ts_ms });
     crate::fuzzing::gen::fields!(StepRequest {
         step_id,

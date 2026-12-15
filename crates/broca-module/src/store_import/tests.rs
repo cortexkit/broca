@@ -369,6 +369,21 @@ fn seeded(history: HeadHistory, floor: Option<u64>) -> Result<Seed, ImportRefusa
     )
 }
 
+#[test]
+fn v12_foreign_transcript_import_does_not_infer_tool_removal_records() {
+    let mut source = history();
+    let wording = broca_protocol::session_change::tool_removal_text("read", true);
+    source.messages[0].message = text(Role::User, &wording);
+    let seed = seeded(source, None).unwrap();
+    assert!(seed.records.iter().any(|record| matches!(record,
+        Record::Input(input) if input.message.content.iter().any(|block| matches!(block,
+            ContentBlock::Text { text } if text.as_str() == wording)))));
+    assert!(seed
+        .records
+        .iter()
+        .all(|record| !matches!(record, Record::PlanNotes(_) | Record::RefreshApplied(_))));
+}
+
 fn facts(seed: &Seed) -> Vec<&broca_session_store::record::EntryFacts> {
     seed.records
         .iter()

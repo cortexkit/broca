@@ -153,6 +153,7 @@ async fn a_full_apply_does_not_treat_already_projected_system_text_as_the_origin
                     generation: 2,
                     anchor,
                     blocks: Some(true),
+                    moved_tools: Vec::new(),
                     model_key: "anthropic:claude-opus-5-5".into(),
                     refused_tools: vec![],
                     notes: vec![PlanNote {

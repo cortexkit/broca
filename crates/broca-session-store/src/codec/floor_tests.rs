@@ -10,7 +10,8 @@ use broca_records::floor::{
     RECORD_FIELDS_FEATURE_V1 as V1, RECORD_FIELDS_FEATURE_V2 as V2, RECORD_FIELDS_FEATURE_V3 as V3,
     RECORD_FIELDS_FEATURE_V4 as V4, RECORD_FIELDS_FEATURE_V5 as V5, RECORD_FIELDS_FEATURE_V6 as V6,
     RECORD_FIELDS_FEATURE_V7 as V7, ROUTED_CONTEXT_WINDOW_FEATURE as V11,
-    STOPPED_STEP_USAGE_FEATURE as V9, TOOL_ROUTES_FEATURE, WRITTEN_RECORD_FIELDS_FEATURES,
+    STOPPED_STEP_USAGE_FEATURE as V9, TOOL_REMOVALS_FEATURE as V12, TOOL_ROUTES_FEATURE,
+    WRITTEN_RECORD_FIELDS_FEATURES,
 };
 use std::any::TypeId;
 use std::collections::BTreeSet;
@@ -73,9 +74,13 @@ const MESSAGES: &[MessageCoverage] = &[
         (13, "kept_notice", V1),
     ]),
     message::<record::SessionRefresh>(&[(9, "system_note", V1)]),
-    message::<record::RefreshApplied>(&[(6, "reason", V1), (7, "at_step", V5)]),
+    message::<record::RefreshApplied>(&[
+        (6, "reason", V1),
+        (7, "at_step", V5),
+        (8, "removals", V12),
+    ]),
     message::<record::PlanNote>(&[(4, "tool", V1), (5, "tool_dispatch", V1)]),
-    message::<record::PlanNotes>(&[(6, "blocks", V1)]),
+    message::<record::PlanNotes>(&[(6, "blocks", V1), (7, "moved_tools", V12)]),
     message::<record::Moved>(&[(3, "source_lineage", V1)]),
     message::<record::Steer>(&[
         (5, "media", V1),
@@ -103,6 +108,7 @@ const MESSAGES: &[MessageCoverage] = &[
         (34, "released_at_ms", V1),
     ]),
     message::<Plan>(&[(13, "notes", V1)]),
+    message::<crate::fold::operations::Run>(&[(36, "removals", V12)]),
     message::<crate::fold::operations::Call>(&[(9, "wake_at_ms", V8), (10, "slept_from_ms", V8)]),
     message::<crate::fold::conversation::Conversation>(&[
         (17, "persistent_notes", V8),

@@ -111,6 +111,7 @@ async fn the_head_keeps_the_latest_step_stamp_even_when_it_clears_the_run_start_
                         absent_items: Vec::new(),
                         reason: None,
                         at_step: Some(step),
+                        removals: Vec::new(),
                     }),
                 ],
                 true,

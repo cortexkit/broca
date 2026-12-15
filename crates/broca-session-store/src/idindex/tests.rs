@@ -204,6 +204,7 @@ fn records_name_their_ids() {
         absent_items: Vec::new(),
         reason: None,
         at_step: None,
+        removals: Vec::new(),
     });
     assert_eq!(
         ids(&applied),
