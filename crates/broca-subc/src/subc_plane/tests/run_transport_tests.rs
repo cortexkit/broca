@@ -19,13 +19,15 @@ pub(in crate::subc_plane) fn catalog(tagged: bool, pinned: bool) -> serde_json::
 }
 
 pub(in crate::subc_plane) fn plan(provider: &str, pinned: bool) -> PlanManifest {
-    let (catalog, declarations) = broca_fetch_plan::admit::decode_transport_catalog(
-        provider,
-        catalog(false, pinned),
-        true,
-        true,
-    )
-    .unwrap();
+    plan_from_catalog(provider, catalog(false, pinned))
+}
+
+pub(in crate::subc_plane) fn plan_from_catalog(
+    provider: &str,
+    answer: serde_json::Value,
+) -> PlanManifest {
+    let (catalog, declarations) =
+        broca_fetch_plan::admit::decode_transport_catalog(provider, answer, true, true).unwrap();
     PlanManifest {
         route_providers: Vec::new(),
         rich_ui: None,

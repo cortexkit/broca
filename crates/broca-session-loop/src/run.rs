@@ -4280,9 +4280,9 @@ where
                             CallPlan::Dispatch(hooks),
                             Some((digest, args, module_id, schema_pin)),
                         ) => {
-                            // The key names the intent record itself, so it never repeats in
-                            // this session and a late result or withdrawal finds exactly this
-                            // call.
+                            // The key names the durable intent, so a late result or withdrawal
+                            // finds this call. Restoring an older backup can reuse a sequence
+                            // in the same session while the provider still holds the old key.
                             let seq = first_seq + records.len() as u64;
                             records.push(Record::ToolIntent(ToolIntent {
                                 run_id: run_id.into(),

@@ -1065,6 +1065,8 @@ fn frozen_provider_declarations(
         })
         .filter(|tools: &BTreeSet<String>| !tools.is_empty()),
         call_keepalive: call_keepalive.then_some(true),
+        call_key: answer
+            .declares(cortexkit_role_tool_provider::catalog::session_capabilities::CALL_KEY),
         schema_pins: (!answer.tools.is_empty()).then(|| {
             answer
                 .tools

@@ -269,13 +269,30 @@ struct Session {
 }
 
 async fn session(tag: &str, steps: Vec<Vec<NormalizedEvent>>, tagged: bool) -> Session {
-    let (wire, provider) = wire();
-    *wire.catalog.lock().unwrap() = Some(crate::subc_plane::tests::run_transport_tests::catalog(
-        tagged, true,
-    ));
-    let holding = Arc::new(Holding);
-    let plane = SubcToolPlane::with_connection(wire.clone(), "aft")
-        .with_provider_held_support(holding.clone(), holding);
+    session_with_catalog(
+        tag,
+        steps,
+        crate::subc_plane::tests::run_transport_tests::catalog(tagged, true),
+        true,
+    )
+    .await
+}
+
+async fn session_with_catalog(
+    tag: &str,
+    steps: Vec<Vec<NormalizedEvent>>,
+    catalog: serde_json::Value,
+    held_support: bool,
+) -> Session {
+    let (wire, provider) = wire_with_consumer_module(held_support.then_some("broca"));
+    *wire.catalog.lock().unwrap() = Some(catalog);
+    let plane = SubcToolPlane::with_connection(wire.clone(), "aft");
+    let plane = if held_support {
+        let holding = Arc::new(Holding);
+        plane.with_provider_held_support(holding.clone(), holding)
+    } else {
+        plane
+    };
     plane.set_scope_describer(Arc::new(LiveScope));
     let executor = Arc::new(Executor {
         plane,
@@ -323,6 +340,103 @@ async fn starts(executor: &Executor, count: usize) {
         })
     })
     .await;
+}
+
+fn keyed_catalog(call_key: bool) -> serde_json::Value {
+    let mut catalog = crate::subc_plane::tests::run_transport_tests::catalog(false, true);
+    catalog["capabilities"] = if call_key {
+        json!({"call_key":true})
+    } else {
+        json!({})
+    };
+    catalog
+}
+
+async fn dispatched_key(session: &mut Session) -> Option<String> {
+    let request = broca_test_support::wait_for(
+        "provider receives the tool call",
+        session.provider.next_request(),
+        || "the tool call has not reached the provider".into(),
+    )
+    .await;
+    let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+    assert_eq!(body["name"], "bash");
+    assert!(body["schema_pin"].is_string());
+    assert!(session
+        .provider
+        .reply(&request, br#"{"content":[]}"#.to_vec()));
+    body.get("call_key")
+        .map(|key| key.as_str().unwrap().to_owned())
+}
+
+async fn fresh_call_key(tag: &str, declared: bool) -> Option<String> {
+    use crate::subc_plane::tests::run_transport_tests::plan_from_catalog;
+
+    let catalog = keyed_catalog(declared);
+    let plan = plan_from_catalog("aft", catalog.clone());
+    let mut session =
+        session_with_catalog(tag, vec![step(true), step(false)], catalog, false).await;
+    send(&session.registry, &session.bind, "keyed-run", Some(plan)).await;
+    let key = dispatched_key(&mut session).await;
+    starts(&session.executor, 1).await;
+    assert!(session.registry.stop_and_seal().await);
+    key
+}
+
+#[tokio::test]
+async fn call_key_only_provider_receives_a_distinct_key_in_each_session() {
+    let _serial = AFT_SESSION_TESTS.lock().await;
+    let first = fresh_call_key("keyed-first", true).await.expect(
+        "a call_key-only provider receives a key without held support or consumer module id",
+    );
+    let second = fresh_call_key("keyed-second", true).await.unwrap();
+    assert_ne!(first, second, "both runs used the same model tool call id");
+}
+
+#[tokio::test]
+async fn provider_without_call_key_or_late_results_receives_no_key() {
+    let _serial = AFT_SESSION_TESTS.lock().await;
+    assert!(fresh_call_key("unkeyed", false).await.is_none());
+}
+
+#[tokio::test]
+async fn resume_dispatch_keeps_the_frozen_call_key_decision() {
+    use crate::subc_plane::tests::run_transport_tests::plan_from_catalog;
+
+    let _serial = AFT_SESSION_TESTS.lock().await;
+    for (tag, declared) in [("resume-keyed", true), ("resume-unkeyed", false)] {
+        let mut session = session_with_catalog(
+            tag,
+            vec![step(true), step(false)],
+            keyed_catalog(declared),
+            false,
+        )
+        .await;
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        *session.executor.resume_gate.lock().unwrap() = Some((reached.clone(), release.clone()));
+        session.executor.pause_once.store(true, Ordering::SeqCst);
+        // The catalog read at admission differs from the plan, so resume must use the
+        // recorded run transport rather than the plan's baseline or the live catalog.
+        let plan = plan_from_catalog("aft", keyed_catalog(!declared));
+        send(&session.registry, &session.bind, "resume-run", Some(plan)).await;
+        broca_test_support::wait_for("run pauses before dispatch", reached.notified(), || {
+            "run has not reached the resume gate".into()
+        })
+        .await;
+        *session.wire.catalog.lock().unwrap() = Some(keyed_catalog(!declared));
+        session.executor.plane.invalidate_route(&session.bind);
+        release.notify_one();
+        let key = dispatched_key(&mut session).await;
+        starts(&session.executor, 2).await;
+        assert!(session.registry.stop_and_seal().await);
+        assert_eq!(
+            key.is_some(),
+            declared,
+            "use the key decision frozen at admission"
+        );
+        assert_eq!(session.wire.catalog_reads.load(Ordering::SeqCst), 1);
+    }
 }
 
 #[tokio::test]

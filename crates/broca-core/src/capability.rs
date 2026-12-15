@@ -189,6 +189,7 @@ impl ToolManifest {
                 .or_default();
             frozen.call_keepalive = facts.call_keepalive;
             frozen.late_results = facts.late_results;
+            frozen.call_key = facts.call_key;
             frozen.result_formats.clone_from(&facts.result_formats);
             frozen.yield_tools.clone_from(&facts.yield_tools);
         }

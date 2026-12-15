@@ -66,6 +66,9 @@ pub struct FrozenProviderDeclarations {
     /// answered yes. Absent means the provider cannot settle a call after its reply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub late_results: Option<bool>,
+    /// The provider accepts keyed calls. Older manifests did not record this capability.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub call_key: bool,
     /// Actual tool.catalog identities frozen at admission. Old manifests and
     /// non-plan tools carry none; a later catalog must not fill the missing facts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -91,6 +94,7 @@ impl FrozenProviderDeclarations {
         self.call_keepalive.is_none()
             && self.result_formats.is_none()
             && self.late_results.is_none()
+            && !self.call_key
             && self.schema_pins.is_none()
             && no_yield_tools(&self.yield_tools)
             && self.routed_tools.is_none()

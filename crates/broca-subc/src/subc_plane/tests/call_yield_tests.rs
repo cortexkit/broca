@@ -48,6 +48,7 @@ fn assert_yield_log(
 struct Wire {
     conn: SubcConnection,
     route: RouteHandle,
+    consumer_module_id: Option<&'static str>,
     catalog: Mutex<Option<serde_json::Value>>,
     catalog_reads: AtomicUsize,
 }
@@ -55,7 +56,7 @@ struct Wire {
 #[async_trait]
 impl ToolPlaneConnection for Wire {
     fn consumer_module_id(&self) -> Option<&str> {
-        Some("broca")
+        self.consumer_module_id
     }
     fn took_steer_yield(&self, call_key: &str) -> bool {
         self.conn.took_steer_yield(call_key)
@@ -149,11 +150,18 @@ impl ToolPlaneConnection for Wire {
 }
 
 fn wire() -> (Arc<Wire>, InProcessModuleEnd) {
+    wire_with_consumer_module(Some("broca"))
+}
+
+fn wire_with_consumer_module(
+    consumer_module_id: Option<&'static str>,
+) -> (Arc<Wire>, InProcessModuleEnd) {
     let (conn, route, module) = SubcConnection::in_process_for_test(7, 1);
     (
         Arc::new(Wire {
             conn,
             route,
+            consumer_module_id,
             catalog: Mutex::default(),
             catalog_reads: AtomicUsize::new(0),
         }),

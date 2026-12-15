@@ -2538,11 +2538,11 @@ an undeclared route becomes a malformed-reply error result with reason
 
 With the capabilities declared, the core batch passes durable intent keys through its keyed
 dispatch methods and registers each dispatch group in one synced intake transaction before
-sending it. Plain keys (`<lineage_id>:<seq of the call's ToolIntent>`) go only to
-providers whose frozen plan manifest declares `late_results`, on a consumer-identity
-connection; approved calls keep their deferred key and exact argument bytes. Routing and
-decoding read only the provider declarations frozen into the session's plan manifest (on a
-fresh run the admitted manifest, on a resume the one its `RunStart` recorded), never a live
+sending it. For providers that declare `late_results`, plain keys (`<lineage_id>:<seq of the
+call's ToolIntent>`) go only on a consumer-identity connection with held replies enabled.
+A provider that declares `call_key` without `late_results` also gets the plain key, without
+registering with the intake. Approved calls keep their deferred key and exact argument bytes.
+Dispatch uses the run's frozen plan manifest and recorded transport overrides, never a live
 catalog. An accepted held reply first syncs a `ToolHeld` record, then waits in its slot; when
 every remaining call is held the run pauses `tool_held` (an internal `Pause` record) and sends
 nothing to the model. This provider-owned wait remains `active` on `run.status`; it does not

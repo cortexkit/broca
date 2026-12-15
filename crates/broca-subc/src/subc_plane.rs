@@ -930,15 +930,16 @@ impl Drop for SubcToolPlane {
 }
 
 /// What the batch's frozen plan declared about one provider: result formats, keepalives,
-/// and whether it may settle a call after its reply. Read from the run's frozen manifest
+/// keyed calls, and whether it may settle a call after its reply. Read from the run's frozen manifest
 /// and transport override, never from a live catalog at dispatch or caller-declared tools,
-/// so provider changes cannot alter how a resumed run reads a reply.
+/// so provider changes cannot alter how a resumed run sends a call or reads its reply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FrozenContract {
     pub call_keepalive: bool,
     pub content_v1: bool,
     pub tool_result_v1: bool,
     pub late_results: bool,
+    pub call_key: bool,
     /// The plan fetch answered this provider's catalog. The daemon manifest independently
     /// decides whether the route declares `tool-provider: v1`, including unplanned sessions.
     pub fetched: bool,
@@ -1300,8 +1301,7 @@ impl SubcToolPlane {
 
     /// Whether this plane's tool routes declare `held-reply/v1` (with `tool-result/v1`). Only then
     /// does a plain call carry its key to a `late_results` provider, and only then is any call
-    /// registered with the intake: without the declaration no provider may hold a call, so a key
-    /// or a registration would change the wire and the store for nothing.
+    /// registered with the intake: without the declaration no provider may hold a call.
     fn held_reply_declared(&self) -> bool {
         self.provider_held.is_some()
     }
@@ -1321,6 +1321,7 @@ impl SubcToolPlane {
             late_results: declarations
                 .and_then(|declarations| declarations.late_results)
                 .unwrap_or(false),
+            call_key: declarations.is_some_and(|declarations| declarations.call_key),
             content_v1: declarations
                 .and_then(|declarations| declarations.result_formats.as_ref())
                 .is_some_and(|formats| {
@@ -1373,9 +1374,16 @@ impl SubcToolPlane {
         let schema_pin = self
             .dispatch_schema_pin(ctx, &call.tool_call_id, &call.tool_name)
             .and_then(|pin| broca_core::projection::schema_pin_text(&call.tool_name, &pin));
-        let late_results = self.frozen_contract(ctx, &default).late_results;
+        let frozen = self.frozen_contract(ctx, &default);
+        let late_results = frozen.late_results;
         let plain_key = key.filter(|_| {
-            self.held_reply_declared() && late_results && self.conn.consumer_module_id().is_some()
+            if late_results {
+                self.held_reply_declared() && self.conn.consumer_module_id().is_some()
+            } else {
+                // A provider that only accepts keyed calls still answers inline. It needs no
+                // held-reply bind or registered consumer identity for late-result intake.
+                frozen.call_key
+            }
         });
         let sent_key = args
             .as_ref()

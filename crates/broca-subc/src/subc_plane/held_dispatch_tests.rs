@@ -303,6 +303,7 @@ fn manifest_with_yield(format: Option<&str>, late_results: bool, yieldable: bool
             )])
         }),
         late_results: late_results.then_some(true),
+        call_key: false,
         schema_pins: None,
     };
     let plan = PlanManifest {
@@ -404,7 +405,7 @@ fn completed(result: DispatchResult) -> ToolResult {
 }
 
 #[tokio::test]
-async fn plain_keys_require_late_results_identity_and_installed_seams() {
+async fn late_results_plain_keys_require_identity_and_installed_seams() {
     for installed in [false, true] {
         for identity in [false, true] {
             for late in [false, true] {
