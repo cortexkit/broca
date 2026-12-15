@@ -311,23 +311,6 @@ impl std::fmt::Display for ReasoningModeRefusal {
 
 impl std::error::Error for ReasoningModeRefusal {}
 
-/// An operator alias cannot be used for the declared tool on the selected provider wire.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ToolAliasInvalid {
-    pub tool: String,
-    pub reason: String,
-}
-
-impl std::fmt::Display for ToolAliasInvalid {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "tool_alias_invalid: tool {:?}: {}",
-            self.tool, self.reason
-        )
-    }
-}
-
 #[derive(Debug, Clone)]
 pub enum RunError {
     /// The session is already held by a live writer (only one writer per session).
@@ -366,7 +349,6 @@ pub enum RunError {
     VariantUnsupported(VariantRefusal),
     /// A reasoning mode the run can't be admitted with, refused before durable admission.
     ReasoningModeRefused(ReasoningModeRefusal),
-    ToolAliasInvalid(ToolAliasInvalid),
     /// Admission failed because a required dependency is temporarily unavailable. Nothing
     /// durable was written, so callers may retry the same send through their standard
     /// transient-error policy.
@@ -516,7 +498,6 @@ impl RunError {
             | Self::MediaUnsupported(_)
             | Self::MediaTooLarge(_)
             | Self::VariantUnsupported(_)
-            | Self::ToolAliasInvalid(_)
             | Self::SendIdReuse { .. }
             | Self::SystemPromptChanged
             | Self::ContextManagementChanged { .. }
@@ -547,7 +528,6 @@ impl std::fmt::Display for RunError {
             RunError::TagNumbering(overflow) => write!(f, "{overflow}"),
             RunError::VariantUnsupported(s) => write!(f, "run resolution failed: {s}"),
             RunError::ReasoningModeRefused(s) => write!(f, "run resolution failed: {s}"),
-            RunError::ToolAliasInvalid(s) => write!(f, "{s}"),
             RunError::ProviderUrlUnresolved(s) => write!(f, "{s}"),
             RunError::Config(s) => write!(f, "run resolution failed: {s}"),
             RunError::CompactionContextLimitMissing => write!(f, "context_limit is required for mode-3 compaction"),

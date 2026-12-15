@@ -1578,7 +1578,6 @@ pub enum ServeError {
     VariantUnsupported(broca_core::run::VariantRefusal),
     /// A reasoning mode the run can't be admitted with; nothing was written.
     ReasoningModeRefused(broca_core::run::ReasoningModeRefusal),
-    ToolAliasInvalid(broca_core::run::ToolAliasInvalid),
     ProviderUrlUnresolved(broca_core::run::ProviderUrlUnresolved),
     ServiceTierInvalid {
         reason: &'static str,
@@ -1750,7 +1749,6 @@ impl std::fmt::Display for ServeError {
             ServeError::SessionHeld(s) => write!(f, "session '{s}' held by a live writer"),
             ServeError::VariantUnsupported(e) => write!(f, "open failed: run resolution failed: {e}"),
             ServeError::ReasoningModeRefused(e) => write!(f, "open failed: run resolution failed: {e}"),
-            ServeError::ToolAliasInvalid(e) => write!(f, "{e}"),
             ServeError::ProviderUrlUnresolved(e) => write!(f, "{e}"),
             ServeError::ServiceTierInvalid { message, .. } => f.write_str(message),
             ServeError::Open(s, _) => write!(f, "open failed: {s}"),
@@ -3319,7 +3317,6 @@ impl ServeHandler for crate::LineageRegistry {
             }),
             SendOutcome::VariantUnsupported(e) => Err(ServeError::VariantUnsupported(e)),
             SendOutcome::ReasoningModeRefused(e) => Err(ServeError::ReasoningModeRefused(e)),
-            SendOutcome::ToolAliasInvalid(e) => Err(ServeError::ToolAliasInvalid(e)),
             SendOutcome::ProviderUrlUnresolved(e) => Err(ServeError::ProviderUrlUnresolved(e)),
             SendOutcome::RouteDecisionFixed => Err(ServeError::InvalidParams {
                 field: "route_decision_id".into(),

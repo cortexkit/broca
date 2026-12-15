@@ -32,17 +32,39 @@ fn boot(tag: &str, configure: impl FnOnce(&mut std::process::Command)) -> std::p
 }
 
 #[test]
-fn malformed_service_tier_switch_refuses_boot_by_name() {
+fn retired_settings_refuse_boot_by_name_before_opening_a_store() {
     let root = broca_test_support::scratch_root()
-        .join(format!("service-tier-boot-{}", std::process::id()));
+        .join(format!("retired-settings-boot-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
     let path = root.join("broca.jsonc");
-    for value in [
-        serde_json::json!(true),
-        serde_json::json!({"enabled":"yes"}),
+    for (key, file) in [
+        (
+            "bus_run_events_enabled",
+            r#"{"bus_run_events_enabled":false}"#,
+        ),
+        (
+            "service_tier.enabled",
+            r#"{"service_tier":{"enabled":true}}"#,
+        ),
+        (
+            "llm_tools.advertise_tags",
+            r#"{"llm_tools":{"advertise_tags":true}}"#,
+        ),
+        (
+            "llm_tools.image_references",
+            r#"{"llm_tools":{"image_references":true}}"#,
+        ),
+        (
+            "tool_name_aliases",
+            r#"{"tool_name_aliases":{"apikey:deepseek":{"prefix_all":"client_"}}}"#,
+        ),
+        (
+            "deployment_key_id",
+            r#"{"session_storage":{"deployment_key_id":1}}"#,
+        ),
     ] {
-        std::fs::write(&path, serde_json::json!({"service_tier":value}).to_string()).unwrap();
-        let output = boot("service-tier", |command| {
+        std::fs::write(&path, file).unwrap();
+        let output = boot("retired-setting", |command| {
             command
                 .env("BROCA_CONFIG_PATH", &path)
                 .env("XDG_DATA_HOME", root.join("data"))
@@ -51,7 +73,7 @@ fn malformed_service_tier_switch_refuses_boot_by_name() {
         });
         assert!(!output.status.success());
         let error = String::from_utf8_lossy(&output.stderr);
-        assert!(error.contains("service_tier.enabled"), "{error}");
+        assert!(error.contains(key), "{file}: {error}");
         // broca locks its state root before it connects, but opens no session store until its
         // settings are good.
         for store in [
@@ -61,7 +83,7 @@ fn malformed_service_tier_switch_refuses_boot_by_name() {
         ] {
             assert!(
                 !root.join("state").join(store).exists(),
-                "refuse malformed policy before opening {store}"
+                "refuse {key} before opening {store}"
             );
         }
     }

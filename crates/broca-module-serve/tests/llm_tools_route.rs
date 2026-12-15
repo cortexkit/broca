@@ -1007,7 +1007,6 @@ fn direct_tools_with_private_content(
         Arc::new(system),
         broca_module_serve::config::LlmToolsConfig {
             private_content_providers,
-            ..Default::default()
         },
         asks,
     ))
@@ -1416,7 +1415,6 @@ fn tools_with_catalog(
             } else {
                 vec![]
             },
-            ..Default::default()
         },
         Arc::new(broca_module_serve::llm_tools::NoPrivateContent),
     ))
@@ -1611,7 +1609,6 @@ async fn memory_unmeasured_cost_is_a_stored_permanent_failure_without_an_answer(
         Arc::new(system),
         broca_module_serve::config::LlmToolsConfig {
             private_content_providers: vec!["typesafe".into()],
-            ..Default::default()
         },
         Arc::new(broca_module_serve::llm_tools::NoPrivateContent),
     ));
@@ -1687,7 +1684,6 @@ async fn memory_in_process_single_flight_waiters_receive_the_same_answer() {
         Arc::new(system),
         broca_module_serve::config::LlmToolsConfig {
             private_content_providers: vec!["typesafe".into()],
-            ..Default::default()
         },
         Arc::new(broca_module_serve::llm_tools::NoPrivateContent),
     ));
@@ -1788,7 +1784,7 @@ async fn memory_schema_pins_are_checked_before_provider_execution() {
         Arc::new(broca_store::SqliteStore::open_in_memory().unwrap()),
     );
     let digest = cortexkit_role_tool_provider::catalog::schema_digest(
-        &cortexkit_llm_tools::classify::input_schema(),
+        &cortexkit_llm_tools::classify::input_schema_with_image_references(),
     )
     .unwrap();
     for (digest, semantics, code) in [
@@ -2408,7 +2404,6 @@ async fn memory_transient_outcome_is_final_for_its_call_key() {
         Arc::new(system),
         broca_module_serve::config::LlmToolsConfig {
             private_content_providers: vec!["typesafe".into()],
-            ..Default::default()
         },
         Arc::new(broca_module_serve::llm_tools::NoPrivateContent),
     ));
@@ -2471,7 +2466,6 @@ async fn memory_question_order_and_raw_json_survive_the_tool_adapter() {
         Arc::new(system),
         broca_module_serve::config::LlmToolsConfig {
             private_content_providers: vec!["typesafe".into()],
-            ..Default::default()
         },
         Arc::new(broca_module_serve::llm_tools::NoPrivateContent),
     ));

@@ -38,12 +38,8 @@ pub struct Announced {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history_edit_cost: Option<String>,
-    #[serde(default, skip_serializing_if = "hidden_service_tier")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<String>,
-}
-
-fn hidden_service_tier(value: &Option<String>) -> bool {
-    !broca_protocol::service_tier_enabled() || value.is_none()
 }
 
 /// The transcript messages of `prompt`: every message with an ordinal, in order, except

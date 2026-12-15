@@ -79,6 +79,11 @@ pub async fn offline_next_media_request<W: Writer>(
             broca_core::provider_errors::LEGACY_ANTHROPIC_ECHO,
         ));
     }
+    if broca_core::provider_errors::legacy_tool_name_aliases_on_route(route) {
+        return Err(LoopError::Unsupported(
+            broca_core::provider_errors::LEGACY_TOOL_NAME_ALIASES,
+        ));
+    }
     Ok(opts)
 }
 
@@ -179,6 +184,11 @@ async fn offline_request_for<W: Writer>(
     if broca_core::provider_errors::legacy_anthropic_echo_on_route(route) {
         return Err(LoopError::Unsupported(
             broca_core::provider_errors::LEGACY_ANTHROPIC_ECHO,
+        ));
+    }
+    if broca_core::provider_errors::legacy_tool_name_aliases_on_route(route) {
+        return Err(LoopError::Unsupported(
+            broca_core::provider_errors::LEGACY_TOOL_NAME_ALIASES,
         ));
     }
     Ok(opts)

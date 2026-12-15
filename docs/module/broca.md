@@ -246,9 +246,9 @@ On every platform:
   HTTP, and a gateway login supplies its own address.
 - **Other modules, through the CortexKit daemon.** The daemon tells the Model Runner who is
   calling, and decides which calls reach it.
-- **The message broker**, when [`/bus_run_events_enabled`](#/bus_run_events_enabled) is on. The
-  Model Runner gets its bus credentials from the Message Bus module. It reaches that module
-  through the daemon and connects to the broker directly.
+- **The message broker**, when the Message Bus is installed. The Model Runner publishes run
+  notices there so other modules can react without polling. It gets bus credentials through
+  the daemon and then connects to the broker directly.
 - **Credential Vault.** The Model Runner reads a login only when the vault has granted it access
   to that login. Knowing a login's id is not enough.
 - **Files.** It keeps session data in its data folder. Its settings file, the daemon's
@@ -341,16 +341,16 @@ Each setting below says when a change takes effect:
 - **At once:** a change to this setting on its own takes effect without a restart. If it comes
   together with a change that needs a restart, it waits for that restart.
 
-A setting that a run has already fixed in place, such as its tool names or its address, keeps
-its old value for that run.
+A setting that a run has already fixed in place, such as its provider address, keeps its old
+value for that run.
 
 Invalid settings are refused, and the error or the health details name the setting or the
 section. When the daemon manages settings, the Model Runner may stay unready until it gets valid
 settings, or keep running with its previous ones.
 
 The app groups settings into sections. **Simple** shows the everyday choices, **Advanced** adds
-provider and project policy, and **Expert** shows every setting. A few older keys are hidden;
-they still load so existing files keep working, as their entries below explain.
+provider and project policy, and **Expert** shows every setting. See [settings](../settings.md)
+for keys that must be removed from older files.
 
 Older versions kept the file at `~/.config/cortexkit/broca/broca.jsonc`. If the new file is
 missing and the old one exists, the Model Runner copies it to the new place and saves the
@@ -369,27 +369,6 @@ on for a Mac that can lose power without warning, such as one with no battery. I
 nothing on Linux or Windows.
 
 - Default: off
-- Takes effect: restart
-
-### `/service_tier`
-
-Faster service tiers. Its one setting is [`/service_tier/enabled`](#/service_tier/enabled).
-
-### `/service_tier/enabled`
-
-Offers the service tier routing chooses for each run. The older on/off switch is still accepted
-but hidden, and its value is ignored.
-
-- Default: always on
-- Takes effect: restart
-
-### `/bus_run_events_enabled`
-
-Publishes run notices whenever the Message Bus is installed: when a run starts, pauses, makes
-progress, takes a steering message or ends. Other modules can then react without asking for the
-run's status. The older on/off switch is still accepted but hidden, and its value is ignored.
-
-- Default: on when the Message Bus is installed
 - Takes effect: restart
 
 ### `/chatgpt_force_https`
@@ -420,43 +399,10 @@ a place in its approved version. Up to 16 provider ids.
 - Default: `anthropic`, `anthropic-platform`
 - Takes effect: restart
 
-### `/llm_tools`
-
-The one-off model tools the Model Runner offers to programs and flows: `llm_classify`,
-`llm_complete` and `llm_extract`.
-Once the vault listing has loaded, `tool.catalog` includes `llm_classify` only if the listing has
-an active, readable login for a decision model the Model Runner serves.
-
-### `/llm_tools/advertise_tags`
-
-Lists each decision-model tool's capability name in the tool list the Model Runner publishes.
-The older on/off switch is still accepted but hidden, and its value is ignored.
-
-- Default: always on
-- Takes effect: restart
-
-### `/llm_tools/image_references`
-
-Lets the classify and extract tools take a reference to an image the session already holds. The
-older on/off switch is still accepted but hidden, and its value is ignored.
-
-- Default: always on
-- Takes effect: restart
-
 ### `/session_storage`
 
-How new sessions are stored.
-
-### `/session_storage/deployment_key_id`
-
-Names the vault key, from 1 to 65535, that protects the key of each new encrypted session. This
-setting is hidden while older files continue to use it. When it's set, the Model Runner still
-honours it. When it's unset, the Model Runner uses the lowest-numbered storage key it has loaded
-from the vault, and follows changes to the vault's list. Sessions already stored keep the key they
-were written with.
-
-- Default: unset
-- Takes effect: restart
+How new sessions are stored. For new encrypted data, the Model Runner uses the lowest-numbered
+key it can read from the vault. Stored sessions keep the keys they were written with.
 
 ### `/session_storage/encryption`
 
@@ -521,48 +467,6 @@ Gateway logins still use the address on the login.
 The address for that provider: an absolute `http://` or `https://` URL.
 
 - Default: none; required in each entry
-- Takes effect: restart
-
-### `/tool_name_aliases`
-
-Renames tools in the requests sent to a provider, one entry per login route. This setting is
-hidden while older files continue to use it; entries already present still apply. A route is
-written
-`<method>:<provider>`, such as `oauth:anthropic`. The methods are `apikey`, `oauth`,
-`antigravity`, `chatgpt` and `gateway`. The model sees the new names; your history and the
-tools themselves keep the original names. Each entry takes one form, chosen with
-[`/tool_name_aliases/kind`](#/tool_name_aliases/kind):
-
-- `names`: rename the tools listed in [`/tool_name_aliases/names`](#/tool_name_aliases/names).
-- `prefix_all`: put [`/tool_name_aliases/prefix`](#/tool_name_aliases/prefix) before every
-  tool name.
-
-A run keeps the names it started with. A name that is invalid or clashes with another refuses
-the message before anything is written.
-
-- Default: no entries
-- Takes effect: restart
-
-### `/tool_name_aliases/kind`
-
-Which form the entry takes: `names` or `prefix_all`.
-
-- Default: none; required in each entry
-- Takes effect: restart
-
-### `/tool_name_aliases/names`
-
-For the `names` form: each tool's name, mapped to the name sent to the provider. Use an empty
-object to rename no tools.
-
-- Default: none; required for the `names` form
-- Takes effect: restart
-
-### `/tool_name_aliases/prefix`
-
-For the `prefix_all` form: the text put before every tool name.
-
-- Default: none; required for this form
 - Takes effect: restart
 
 ### `/anthropic_fallbacks`

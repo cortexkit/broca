@@ -60,7 +60,7 @@ async fn key_rig(name: &str) -> KeyRig {
     )
     .await
     .unwrap();
-    let slot = Arc::new(broca_module::store_open::StoreSlot::awaiting_key(&root, 1));
+    let slot = Arc::new(broca_module::store_open::StoreSlot::awaiting_key(&root, None));
     let registry = broca_module::LineageRegistry::new(Arc::new(
         broca_module::DefaultOpener::new(
             Arc::new(broca_core::FileLeaseStore::new(root.join("leases"))),
@@ -83,6 +83,17 @@ impl KeyRig {
         &self,
         daemon: &CapturingVaultDaemon,
     ) -> broca_module_serve::store_key::KeyLoader {
+        daemon.record.lock().unwrap().listing = Some(ListingReply::Listed {
+            listing: Arc::new(serde_json::from_value(serde_json::json!({
+                "credentials": [{
+                    "id": DEPLOYMENT_KEY_RECORD, "categories": [], "type": "opaque",
+                    "serves": [], "state": "active", "record_version": 1,
+                    "operations": ["read"]
+                }],
+                "grants": 1, "grant_tuples": [], "view": "store-key"
+            })).unwrap()),
+            release: None,
+        });
         broca_module_serve::store_key::KeyLoader {
             source: Some(key_source(&self.root, daemon).await),
             slot: Arc::clone(&self.slot),
@@ -230,9 +241,9 @@ fn files_holding_the_key(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
 
 /// THE DAEMON READS ITS DEPLOYMENT KEY BY GRANT AND SERVES A SESSION KEPT IN THE NEW STORAGE.
 ///
-/// The read is exactly one `credential.get_scoped` naming `opaque:broca-deployment:1`, with no
-/// lifetime demand, as the stand-in captured it off the socket, and nothing else is asked of the
-/// vault. Health reports the key loaded.
+/// A scoped listing is followed by one read naming `opaque:broca-deployment:1`. The read
+/// does not request a minimum remaining lifetime, because deployment keys do not expire.
+/// Health reports the key loaded.
 #[tokio::test]
 async fn a_vault_serving_the_deployment_key_loads_it_and_a_held_session_opens() {
     let rig = key_rig("served").await;
@@ -246,7 +257,7 @@ async fn a_vault_serving_the_deployment_key_loads_it_and_a_held_session_opens() 
     );
     assert_eq!(
         health,
-        serde_json::json!({"key_id": 1, "loaded": false, "new_sessions": "encrypted"})
+        serde_json::json!({"key_id": null, "loaded": false, "new_sessions": "encrypted"})
     );
     let loading = tokio::spawn(rig.loader(&daemon).await.run(rig.registry.clone()));
     broca_test_support::wait_until("the deployment key loaded", || async {
@@ -257,7 +268,6 @@ async fn a_vault_serving_the_deployment_key_loads_it_and_a_held_session_opens() 
         }
     })
     .await;
-    loading.await.unwrap();
     rig.open_held()
         .await
         .expect("the held session opens under the vault's key");
@@ -272,12 +282,12 @@ async fn a_vault_serving_the_deployment_key_loads_it_and_a_held_session_opens() 
         serde_json::json!({"key_id": 1, "loaded": true, "new_sessions": "encrypted"})
     );
     assert_eq!(
-        daemon.requests(),
-        vec![(
-            "credential.get_scoped".to_string(),
-            serde_json::json!({"credential_id": DEPLOYMENT_KEY_RECORD}),
-        )]
+        daemon.scoped_reads(),
+        [serde_json::json!({"credential_id": DEPLOYMENT_KEY_RECORD})]
     );
+    assert_eq!(daemon.requests().first().unwrap().0, "credential.list_scoped");
+    assert!(rig.registry.stop_and_seal().await);
+    loading.await.unwrap();
     daemon.assert_healthy();
 }
 
@@ -306,13 +316,16 @@ async fn with_the_record_missing_a_held_session_is_refused_until_the_key_arrives
         daemon
             .requests()
             .iter()
-            .all(|(method, _)| method == "credential.get_scoped"),
+            .all(|(method, _)| matches!(method.as_str(), "credential.get_scoped" | "credential.list_scoped")),
         "a missing deployment key is never reported to the vault: {:?}",
         daemon.requests()
     );
 
     daemon.serve_deployment_key(DEPLOYMENT_KEY_RECORD, Some(deployment_key_hex().into_bytes()));
-    loading.await.unwrap();
+    broca_test_support::wait_until("the loader to reopen the refused session", || async {
+        (rig.registry.slot_state(&rig.held) == Some("open"))
+            .then_some(()).ok_or_else(|| "the refused session is not open yet".into())
+    }).await;
     assert!(rig.slot.key_loaded());
     assert_eq!(
         rig.registry.slot_state(&rig.held),
@@ -322,6 +335,8 @@ async fn with_the_record_missing_a_held_session_is_refused_until_the_key_arrives
     rig.open_held()
         .await
         .expect("the held session is served once the key has loaded");
+    assert!(rig.registry.stop_and_seal().await);
+    loading.await.unwrap();
     daemon.assert_healthy();
 }
 
@@ -405,7 +420,9 @@ async fn the_deployment_key_never_reaches_disk_or_a_log() {
     .await;
     assert_key_unavailable(rig.open_held().await);
     daemon.serve_deployment_key(DEPLOYMENT_KEY_RECORD, Some(deployment_key_hex().into_bytes()));
-    loading.await.unwrap();
+    broca_test_support::wait_until("the deployment key to load", || async {
+        rig.slot.key_loaded().then_some(()).ok_or_else(|| "the key is not loaded yet".into())
+    }).await;
     rig.open_held().await.expect("the held session opens");
     let runtime = rig.slot.runtime().unwrap();
     runtime
@@ -413,6 +430,8 @@ async fn the_deployment_key_never_reaches_disk_or_a_log() {
         .await
         .expect("the held session reads")
         .expect("the held session holds its creation");
+    assert!(rig.registry.stop_and_seal().await);
+    loading.await.unwrap();
     drop(_capture);
 
     assert_eq!(
@@ -435,7 +454,7 @@ async fn the_deployment_key_never_reaches_disk_or_a_log() {
     let loaded: Vec<_> = logs
         .at(tracing::Level::INFO)
         .into_iter()
-        .filter(|fields| fields.contains("has loaded"))
+        .filter(|fields| fields.contains("new encrypted storage uses deployment key"))
         .collect();
     assert_eq!(loaded.len(), 1, "one INFO when the key arrives: {loaded:?}");
     assert!(loaded[0].contains("key_id=1"), "{}", loaded[0]);

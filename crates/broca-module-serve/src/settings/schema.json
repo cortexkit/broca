@@ -31,41 +31,6 @@
         "user"
       ]
     },
-    "service_tier": {
-      "type": "object",
-      "title": "Service tiers",
-      "description": "Routing chooses the service tier for each run.",
-      "properties": {
-        "enabled": {
-          "type": "boolean",
-          "title": "Use routing's service tier",
-          "description": "The tier routing chooses is always used; this older switch is accepted but ignored.",
-          "default": true,
-          "x-ck-hidden": true,
-          "x-ck-apply": "module_restart",
-          "x-ck-layers": [
-            "user"
-          ]
-        }
-      },
-      "unevaluatedProperties": false,
-      "x-ck-apply": "module_restart",
-      "x-ck-layers": [
-        "user"
-      ]
-    },
-    "bus_run_events_enabled": {
-      "type": "boolean",
-      "title": "Run events on the message bus",
-      "description": "Run events are always published when the Message Bus is installed; this older switch is accepted but ignored.",
-      "default": true,
-      "x-ck-hidden": true,
-      "x-ck-requires": ["message-bus/v1"],
-      "x-ck-apply": "module_restart",
-      "x-ck-layers": [
-        "user"
-      ]
-    },
     "chatgpt_force_https": {
       "type": "boolean",
       "title": "Send ChatGPT requests over HTTPS (troubleshooting)",
@@ -126,59 +91,11 @@
       },
       "maxItems": 16
     },
-    "llm_tools": {
-      "type": "object",
-      "title": "Decision-model tools",
-      "description": "Decision-model tools always list their capabilities and accept image references.",
-      "properties": {
-        "advertise_tags": {
-          "type": "boolean",
-          "title": "List decision-tool capabilities",
-          "description": "Capability names are always listed; this older switch is accepted but ignored.",
-          "default": true,
-          "x-ck-hidden": true,
-          "x-ck-apply": "module_restart",
-          "x-ck-layers": [
-            "user"
-          ]
-        },
-        "image_references": {
-          "type": "boolean",
-          "title": "Accept images already held by a chat",
-          "description": "Image references are always accepted; this older switch is accepted but ignored.",
-          "default": true,
-          "x-ck-hidden": true,
-          "x-ck-apply": "module_restart",
-          "x-ck-layers": [
-            "user"
-          ]
-        }
-      },
-      "unevaluatedProperties": false,
-      "x-ck-apply": "module_restart",
-      "x-ck-layers": [
-        "user"
-      ]
-    },
     "session_storage": {
       "type": "object",
       "title": "Chat storage",
       "description": "Choose whether new chats are encrypted.",
       "properties": {
-        "deployment_key_id": {
-          "type": "integer",
-          "title": "Storage key for new chats",
-          "description": "New encrypted chats use this vault key when set; otherwise pairing chooses the key.",
-          "x-ck-hidden": true,
-          "x-ck-required": false,
-          "x-ck-shown-when": {"setting": "/session_storage/encryption", "equals": "on"},
-          "x-ck-apply": "module_restart",
-          "x-ck-layers": [
-            "user"
-          ],
-          "minimum": 1,
-          "maximum": 65535
-        },
         "encryption": {
           "type": "string",
           "title": "Encrypt saved chats",
@@ -299,83 +216,6 @@
             "base_url"
           ],
           "unevaluatedProperties": false
-        }
-      },
-      "unevaluatedProperties": false,
-      "default": {},
-      "x-ck-apply": "module_restart",
-      "x-ck-layers": [
-        "user"
-      ]
-    },
-    "tool_name_aliases": {
-      "type": "object",
-      "title": "Provider tool-name overrides",
-      "description": "These older overrides still apply but are hidden from the settings page.",
-      "x-ck-hidden": true,
-      "patternProperties": {
-        "^[a-z0-9][a-z0-9:._-]{0,127}$": {
-          "title": "Sign-in",
-          "description": "The tool names for one provider sign-in.",
-          "oneOf": [
-            {
-              "title": "Rename selected tools",
-              "type": "object",
-              "properties": {
-                "kind": {
-                  "const": "names",
-                  "title": "Choice",
-                  "description": "The option to use.",
-                  "x-ck-required": true,
-                  "type": "string"
-                },
-                "names": {
-                  "type": "object",
-                  "title": "Replacement names",
-                  "description": "The original tool name and the replacement sent to the provider.",
-                  "patternProperties": {
-                    "^[A-Za-z0-9_.-]{1,128}$": {
-                      "type": "string",
-                      "title": "Replacement name",
-                      "description": "The name sent to the provider.",
-                      "x-ck-required": true
-                    }
-                  },
-                  "unevaluatedProperties": false,
-                  "default": {}
-                }
-              },
-              "required": [
-                "kind",
-                "names"
-              ],
-              "unevaluatedProperties": false
-            },
-            {
-              "title": "Prefix every tool",
-              "type": "object",
-              "properties": {
-                "kind": {
-                  "const": "prefix_all",
-                  "title": "Choice",
-                  "description": "The option to use.",
-                  "x-ck-required": true,
-                  "type": "string"
-                },
-                "prefix": {
-                  "type": "string",
-                  "title": "Prefix",
-                  "description": "Text added to the start of every tool name.",
-                  "x-ck-required": true
-                }
-              },
-              "required": [
-                "kind",
-                "prefix"
-              ],
-              "unevaluatedProperties": false
-            }
-          ]
         }
       },
       "unevaluatedProperties": false,

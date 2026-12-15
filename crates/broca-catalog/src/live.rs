@@ -74,12 +74,6 @@ impl CodeAssistRoute<'_> {
 pub struct ResolveOptions<'a> {
     /// An optional runtime-only raw quota tap, never part of the render bundle.
     pub quota_observer: Option<Arc<dyn broca_provider::quota::QuotaObserver>>,
-    /// Fresh admission's concrete operator aliases and complete canonical tool declarations.
-    /// Recorded episodes use only their frozen bundle.
-    pub tool_name_aliases: Option<(
-        &'a [broca_protocol::request::Tool],
-        &'a std::collections::BTreeMap<String, String>,
-    )>,
     /// Consider media facts for a fresh, media-enabled episode. A tool can return media even
     /// when the caller's input is text; models with no known media modality keep no profile.
     pub media: bool,
@@ -163,22 +157,6 @@ pub struct ResolveOptions<'a> {
     /// (see [`apply_reasoning_mode`]). `None` admits the episode exactly as before; a resume
     /// renders the mode its recorded config froze.
     pub reasoning_mode: Option<ReasoningModeAdmission<'a>>,
-}
-
-fn freeze_tool_aliases(
-    mut frozen: FrozenRenderConfig,
-    opts: &ResolveOptions<'_>,
-) -> Result<FrozenRenderConfig, ResolutionError> {
-    if let Some((tools, aliases)) = opts.tool_name_aliases {
-        broca_provider::tool_name_alias::validate_operator_aliases(
-            frozen.family_id,
-            tools,
-            aliases,
-        )
-        .map_err(ResolutionError::ToolAliasInvalid)?;
-        frozen.tool_name_aliases = aliases.clone();
-    }
-    Ok(frozen)
 }
 
 /// The Claude Code persona an episode renders with, as the code starting it knows it.
@@ -267,7 +245,6 @@ pub struct ProviderResolution {
 pub enum ResolutionError {
     Config(String),
     ProviderUrlUnresolved(broca_core::run::ProviderUrlUnresolved),
-    ToolAliasInvalid(broca_core::run::ToolAliasInvalid),
     VariantUnsupported(broca_provider::variant::VariantRefusal),
     ReasoningModeRefused(broca_core::run::ReasoningModeRefusal),
 }
@@ -286,7 +263,6 @@ impl std::fmt::Display for ResolutionError {
         match self {
             Self::Config(s) => f.write_str(s),
             Self::ProviderUrlUnresolved(e) => e.fmt(f),
-            Self::ToolAliasInvalid(e) => e.fmt(f),
             Self::VariantUnsupported(e) => e.fmt(f),
             Self::ReasoningModeRefused(e) => e.fmt(f),
         }
@@ -322,7 +298,6 @@ impl From<ResolutionError> for broca_core::RunError {
         match value {
             ResolutionError::Config(s) => Self::Config(s),
             ResolutionError::ProviderUrlUnresolved(e) => Self::ProviderUrlUnresolved(e),
-            ResolutionError::ToolAliasInvalid(e) => Self::ToolAliasInvalid(e),
             ResolutionError::VariantUnsupported(e) => Self::VariantUnsupported(e),
             ResolutionError::ReasoningModeRefused(e) => Self::ReasoningModeRefused(e),
         }
@@ -1081,7 +1056,7 @@ fn resolve_provider_inner(
         );
         // Opaque endpoints share fresh-episode render rules with catalog routes.
         // Recorded episodes take the earlier recorded-config branch instead.
-        let frozen = freeze_tool_aliases(episode_render.apply(frozen), opts)?;
+        let frozen = episode_render.apply(frozen);
         let provider = resolved_live_provider(
             http_client,
             frozen,
@@ -1349,7 +1324,6 @@ fn resolve_provider_inner(
             catalog.persistent_reasoning(provider_id, catalog_model_id),
             opts.variant,
         )?;
-        let frozen = freeze_tool_aliases(frozen, opts)?;
         let resolved_base_url = frozen
             .base_url
             .clone()
@@ -1593,7 +1567,6 @@ fn resolve_provider_inner(
         model_spec.persistent_reasoning,
         opts.variant,
     )?;
-    let mut frozen = freeze_tool_aliases(frozen, opts)?;
     let fallback_cap = |output_limit, context_limit| {
         let catalog_cap = max_tokens_for(family, output_limit, context_limit);
         episode_render
@@ -1888,7 +1861,6 @@ fn freeze_refusal_fallback(
     }
     fallback.max_output_tokens = max_tokens;
     fallback.image_notice_labels = source.image_notice_labels;
-    fallback.tool_name_aliases = source.tool_name_aliases.clone();
     fallback.base_url = source.base_url.clone();
     fallback.cache = source.cache.clone();
     fallback.prompt_cache_key = source.prompt_cache_key.clone();

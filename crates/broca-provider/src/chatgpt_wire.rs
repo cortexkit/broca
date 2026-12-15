@@ -98,7 +98,6 @@ impl ChatgptWire {
         &self,
         whole: &mut crate::families::openai_responses::ResponsesBody<'_>,
         opts: &broca_protocol::CallOptions,
-        aliases: &std::collections::BTreeMap<String, String>,
         provenance: Option<&mut broca_protocol::render_provenance::RenderProvenance>,
     ) {
         let body = &mut whole.rest;
@@ -140,11 +139,9 @@ impl ChatgptWire {
             object.entry("tools").or_insert_with(|| json!([]));
         }
         object.entry("tool_choice").or_insert_with(|| {
-            let names = crate::tool_name_alias::ToolNameMap::build_with_aliases(
-                &opts.tools,
-                &opts.prompt,
-                aliases,
-            );
+            use crate::tool_name_alias::{NameGrammar, ToolNameMap};
+            let names =
+                ToolNameMap::build_with_inline_in(&opts.tools, &opts.prompt, NameGrammar::Any);
             crate::families::openai_responses::convert_tool_choice(&opts.tool_choice, &names)
         });
         // Explicit caller choices stay as they are, schema output included. A summary the run

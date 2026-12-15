@@ -262,35 +262,31 @@ where
                 .await;
             }
             let mut send_params = req.params.clone();
-            let service_tier_level = if broca_protocol::service_tier_enabled() {
-                match cortexkit_role_llm_runner::service_tier::parse_request(
-                    req.params.get("service_tier"),
-                ) {
-                    Ok(level) => {
-                        if let Some(object) = send_params.as_object_mut() {
-                            object.remove("service_tier");
-                        }
-                        level.map(|level| level.as_str().to_owned())
+            let service_tier_level = match cortexkit_role_llm_runner::service_tier::parse_request(
+                req.params.get("service_tier"),
+            ) {
+                Ok(level) => {
+                    if let Some(object) = send_params.as_object_mut() {
+                        object.remove("service_tier");
                     }
-                    Err(problem) => {
-                        tracing::warn!(?session, error = ?problem.detail(), service_tier = ?req.params.get("service_tier"), "invalid requested service tier");
-                        return send_error_body(
-                            writer,
-                            ver,
-                            channel,
-                            epoch,
-                            corr,
-                            ErrorBody::new(
-                                "invalid_params",
-                                "Choose a service tier of standard, fast, or ultrafast and try again.",
-                            )
-                            .with_detail(problem.detail()),
-                        )
-                        .await;
-                    }
+                    level.map(|level| level.as_str().to_owned())
                 }
-            } else {
-                None
+                Err(problem) => {
+                    tracing::warn!(?session, error = ?problem.detail(), service_tier = ?req.params.get("service_tier"), "invalid requested service tier");
+                    return send_error_body(
+                        writer,
+                        ver,
+                        channel,
+                        epoch,
+                        corr,
+                        ErrorBody::new(
+                            "invalid_params",
+                            "Choose a service tier of standard, fast, or ultrafast and try again.",
+                        )
+                        .with_detail(problem.detail()),
+                    )
+                    .await;
+                }
             };
             if let Some(body) = crate::cache_routing::send_cache_refusal(&req.params) {
                 let error = ErrorBody::new(body.code, body.message).with_detail(body.detail);
@@ -715,13 +711,11 @@ where
                 })
                 .collect();
             send_req.request.inherit_frozen = inherit_frozen;
-            if broca_protocol::service_tier_enabled() {
-                send_req.request.service_tier_level = service_tier_level;
-                send_req
-                    .request
-                    .inherit_frozen
-                    .retain(|param| *param != broca_protocol::request::InheritedParam::ServiceTier);
-            }
+            send_req.request.service_tier_level = service_tier_level;
+            send_req
+                .request
+                .inherit_frozen
+                .retain(|param| *param != broca_protocol::request::InheritedParam::ServiceTier);
             send_req.stop_sequences_named =
                 req.params.pointer("/generation/stop_sequences").is_some();
             send_req.request.principal = bind.principal.clone();

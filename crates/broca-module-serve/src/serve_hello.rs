@@ -2,29 +2,15 @@
 
 use super::*;
 
-/// broca's manifest. The classify tool's input schema takes image references when
-/// `image_references` is on (`llm_tools.image_references`).
+/// The manifest this process presents at registration.
 pub fn hello_manifest(
     module_id: &str,
     consumer_routes: &crate::consumer_routes::ConsumerRoutes,
-    image_references: bool,
 ) -> subc_protocol::manifest::ModuleManifest {
     let mut manifest = crate::manifest::manifest_configured(module_id, consumer_routes);
     // Says broca registers over the daemon's registration channel, as it does when given one.
     if broca_subc::registration::adopted() {
         manifest.registration_channel = Some(true);
-    }
-    if image_references {
-        for role in &mut manifest.provides {
-            if let subc_protocol::manifest::ProviderRole::ToolProvider { tools, .. } = role {
-                for tool in tools {
-                    if tool.name == crate::llm_tools::CLASSIFY_TOOL_NAME {
-                        tool.schema =
-                            cortexkit_llm_tools::classify::input_schema_with_image_references();
-                    }
-                }
-            }
-        }
     }
     manifest
 }
@@ -44,7 +30,7 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let mut manifest = hello_manifest(module_id, consumer_routes, false);
+    let mut manifest = hello_manifest(module_id, consumer_routes);
     manifest.ready = Some(false);
     let frame = gated_hello(manifest, hello_launch_nonce()?, None)?;
     write_frame(writer, &frame)
@@ -91,9 +77,8 @@ pub(super) async fn send_hello(
     writer: &EgressSender<Frame>,
     module_id: &str,
     consumer_routes: &crate::consumer_routes::ConsumerRoutes,
-    image_references: bool,
 ) -> Result<(), ServeIoError> {
-    let manifest = hello_manifest(module_id, consumer_routes, image_references);
+    let manifest = hello_manifest(module_id, consumer_routes);
     let body = serde_json::to_vec(&ModuleHelloBody {
         module_capabilities: None,
         resume_token: None,

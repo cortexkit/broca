@@ -234,7 +234,6 @@ fn rig() -> Rig {
         Arc::new(system.fork_for_tools()),
         LlmToolsConfig {
             private_content_providers: vec!["cloudflare-workers-ai".into()],
-            ..Default::default()
         },
         Arc::new(NoPrivateContent),
     ));

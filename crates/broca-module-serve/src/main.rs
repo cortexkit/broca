@@ -133,7 +133,6 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
             let manifest = broca_module_serve::serve::hello_manifest(
                 &launch_module_id(),
                 &launch_consumer_routes(launch_mock_provider_path()),
-                false,
             );
             println!(
                 "{}",
@@ -239,18 +238,15 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
         None => return Ok(()),
     };
     settings.log_conversion();
-    let service_tier = broca_module_serve::config::ServiceTierConfig::from_settings(&settings)
-        .map_err(ServeIoError)?;
-    broca_protocol::configure_service_tier(service_tier.enabled)
-        .map_err(|error| ServeIoError(error.into()))?;
+    let session_storage =
+        broca_module_serve::config::SessionStorageConfig::from_settings(&settings)
+            .map_err(ServeIoError)?;
     // Before any session opens: every sync the session store makes follows it.
     broca_session_store::durable::configure_full_flush(
         broca_module_serve::config::StorageSyncConfig::from_settings(&settings)
             .map_err(ServeIoError)?
             .full_flush,
     );
-    let bus_event_config =
-        broca_module_serve::bus_events::Config::from_settings(&settings).map_err(ServeIoError)?;
     let backup_classes = broca_module_serve::session_class::BackupClasses::from_settings(&settings)
         .map_err(ServeIoError)?;
     let provider_overrides =
@@ -306,20 +302,6 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     let anthropic_fallbacks =
         broca_module_serve::config::AnthropicFallbackConfig::from_settings(&settings)
             .map_err(ServeIoError)?;
-    let tool_name_aliases =
-        broca_module_serve::config::ToolNameAliasesConfig::from_settings(&settings)
-            .map_err(ServeIoError)?;
-    for (route, aliases) in &tool_name_aliases.0 {
-        match aliases {
-            broca_module_serve::config::ToolAliasRoute::Names { names } if !names.is_empty() => {
-                tracing::info!(credential_route = %route, alias_count = names.len(), "tool name aliases configured");
-            }
-            broca_module_serve::config::ToolAliasRoute::PrefixAll { prefix } => {
-                tracing::info!(credential_route = %route, alias_count = "all", prefix = %prefix, "tool name aliases configured; concrete count resolved at admission");
-            }
-            _ => {}
-        }
-    }
     let account_limit_pause =
         broca_module_serve::config::AccountLimitPauseConfig::from_settings(&settings)
             .map_err(ServeIoError)?;
@@ -522,7 +504,6 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     // Both content-filter fallback switches, read above with the other early config so the
     // refusal mapping can take its own switch from the same block.
     executor_impl = executor_impl.with_anthropic_fallbacks(anthropic_fallbacks);
-    executor_impl = executor_impl.with_tool_name_aliases(tool_name_aliases);
     executor_impl =
         executor_impl.with_max_same_account_wait(account_limit_pause.max_same_account_wait);
     let charge_basis_table =
@@ -745,22 +726,14 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     // The session store. Its runtime opens here, without the deployment key, and serves plain sessions from the
     // start; each encrypted session is served once its key loads from the vault. Without a
     // configured id, `store_key` follows the scoped listing for new encrypted data.
-    let session_storage =
-        broca_module_serve::config::SessionStorageConfig::from_settings(&settings)
-            .map_err(ServeIoError)?;
     let store_slot = Arc::new(
-        broca_module::store_open::StoreSlot::awaiting_key(
-            &state_root,
-            session_storage.deployment_key_id,
-        )
-        .creating(session_storage.new_sessions()),
+        broca_module::store_open::StoreSlot::awaiting_key(&state_root, None)
+            .creating(session_storage.new_sessions()),
     );
     broca_module_serve::store_key::publish(Arc::clone(&store_slot));
-    // With run events on, a session in the session store hands the events of its durable records
-    // to the outbox the publisher drains.
-    let store_run_events = bus_event_config.enabled.then(|| {
-        broca_module_serve::bus_events::StoreRunEvents::new(run_index.as_ref().unwrap().clone())
-    });
+    // Session writers hand durable run events to the bus service, which queues them for publication.
+    let store_run_events =
+        broca_module_serve::bus_events::StoreRunEvents::new(run_index.as_ref().unwrap().clone());
     let store_setup = broca_module::store_open::StoreRuntimeSetup {
         state_root: state_root.clone(),
         executor: executor.clone(),
@@ -780,12 +753,8 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
                 index: legacy.clone(),
                 resolver: charge_basis_table.clone(),
             }),
-        run_events: store_run_events
-            .clone()
-            .map(|events| events as Arc<dyn broca_module::store_run_events::RunEventSink>),
-        send_states: store_run_events
-            .clone()
-            .map(|events| events as Arc<dyn broca_module::store_send_states::SendStateSink>),
+        run_events: Some(store_run_events.clone()),
+        send_states: Some(store_run_events.clone()),
     };
     if let Err(error) = store_slot.open_without_key(&store_setup).await {
         // Plain sessions stay unserved until the key loads, which opens the runtime again.
@@ -807,9 +776,9 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     // also stores its `run_finished` fact in the outbox, and routing's answer settles it there.
     if let Some(routing) = &classifier_router {
         routing.client.set_route_facts(bus_connector.clone());
-        if let Some(events) = &store_run_events {
-            routing.client.set_route_fact_outbox(events.clone());
-        }
+        routing
+            .client
+            .set_route_fact_outbox(store_run_events.clone());
     }
     let mut opener_builder =
         broca_module::DefaultOpener::new(lease_store, executor, Arc::clone(&store_slot))
@@ -927,11 +896,7 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
         } else {
             service
         };
-        let service = if llm_tools_config.image_references {
-            service.with_image_resolver(cerebellum.clone())
-        } else {
-            service
-        };
+        let service = service.with_image_resolver(cerebellum.clone());
         let service = Arc::new(
             service
                 .with_export(run_index.as_ref().unwrap().clone(), charge_basis_table)
@@ -1075,10 +1040,9 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     let event_store: Arc<dyn broca_store::bus_events::RunEventStore> =
         run_index.as_ref().unwrap().clone();
     let _bus_events = broca_module_serve::bus_events::Service {
-        config: bus_event_config,
         store: event_store,
         registry: registry.as_ref().clone(),
-        connector: Some(bus_connector.clone()),
+        connector: bus_connector.clone(),
         store_events: store_run_events,
         stop: bus_stop,
     }
@@ -1108,8 +1072,8 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
                 backoff: Default::default(),
             };
             if let Some(listing) = store_key_listing {
-                // A pending cut can depend on any of the loaded keys, not just on the key
-                // configured for new sessions on this computer.
+                // Finishing a pending session move may need the key that encrypted the moved
+                // data, not the current write key.
                 loader.run_following(registry, listing, || async {
                     if let Err(error) = agent_data.reconcile_pending_cuts().await {
                         tracing::warn!(target: "lifecycle", error = %error.message,
@@ -1817,7 +1781,7 @@ fn launch_consumer_routes(mock_provider_path: bool) -> ConsumerRoutes {
             .as_deref(),
         !mock_provider_path,
     )
-    .with_bus_events(true)
+    .with_bus_events()
 }
 
 /// What `ck-broca --help` prints. The daemon starts `ck-broca`; a person runs `ck-broca` only for

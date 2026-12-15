@@ -126,7 +126,7 @@ async fn broca_answers_while_it_waits_and_starts_from_the_pending_view() {
         "broca",
         ConfigLayer::User,
         "/config/broca.jsonc",
-        Some(br#"{"service_tier": {"enabled": true}}"#.to_vec()),
+        Some(br#"{"storage_sync": {"full_flush": true}}"#.to_vec()),
     );
     let review = ConfigReviewRequest::new(0, vec![proposed], None);
     daemon
@@ -147,18 +147,18 @@ async fn broca_answers_while_it_waits_and_starts_from_the_pending_view() {
         .filter(|field| field["new_source"] == "user")
         .collect();
     assert_eq!(from_user.len(), 1, "{review}");
-    assert_eq!(from_user[0]["path"], "/service_tier/enabled");
+    assert_eq!(from_user[0]["path"], "/storage_sync/full_flush");
 
     let active = view(
         1,
         1,
-        json!({"service_tier": {"enabled": false}}),
+        json!({"storage_sync": {"full_flush": false}}),
         ConfigStatus::Active,
     );
     let pending = view(
         2,
         3,
-        json!({"service_tier": {"enabled": true}}),
+        json!({"storage_sync": {"full_flush": true}}),
         ConfigStatus::Pending,
     );
     daemon
@@ -172,8 +172,8 @@ async fn broca_answers_while_it_waits_and_starts_from_the_pending_view() {
         panic!("broca did not start");
     };
     assert_eq!(
-        settings.get("service_tier"),
-        Some(&json!({"enabled": true}))
+        settings.get("storage_sync"),
+        Some(&json!({"full_flush": true}))
     );
 }
 
@@ -218,14 +218,14 @@ async fn broca_waits_for_approved_settings_and_asks_again_on_a_change() {
         .send(
             FrameType::Push,
             0,
-            json!({"op": "config.changed", "generation": 1, "fields": ["/service_tier/enabled"]}),
+            json!({"op": "config.changed", "generation": 1, "fields": ["/storage_sync/full_flush"]}),
         )
         .await;
     let get = daemon.request("config.get").await.0;
     let active = view(
         1,
         1,
-        json!({"service_tier": {"enabled": true}}),
+        json!({"storage_sync": {"full_flush": true}}),
         ConfigStatus::Active,
     );
     daemon
@@ -235,8 +235,8 @@ async fn broca_waits_for_approved_settings_and_asks_again_on_a_change() {
         panic!("broca did not start");
     };
     assert_eq!(
-        settings.get("service_tier"),
-        Some(&json!({"enabled": true}))
+        settings.get("storage_sync"),
+        Some(&json!({"full_flush": true}))
     );
 }
 
@@ -460,7 +460,7 @@ async fn the_gate_makes_broca_ready_then_applies_only_in_place_changes() {
         .await
     });
     let get = daemon.accept_declaration().await;
-    let started = json!({"service_tier": {"enabled": true}});
+    let started = json!({"storage_sync": {"full_flush": true}});
     let pending = view(2, 3, started.clone(), ConfigStatus::Pending);
     daemon
         .send(FrameType::Response, get, get_reply(None, Some(pending)))
@@ -521,9 +521,9 @@ async fn the_gate_makes_broca_ready_then_applies_only_in_place_changes() {
 
     // A field read at start changes: nothing is applied or acknowledged.
     let mut restart = live.clone();
-    restart["service_tier"]["enabled"] = json!(false);
+    restart["storage_sync"]["full_flush"] = json!(false);
     let push = serde_json::to_vec(&json!({"op": "config.changed", "generation": 4,
-        "fields": ["/service_tier/enabled"]}))
+        "fields": ["/storage_sync/full_flush"]}))
     .unwrap();
     let changed = tokio::spawn({
         let gate = served.gate.clone();
@@ -559,7 +559,7 @@ async fn an_unstamped_change_is_compared_by_its_settings_and_never_acknowledged(
     let get = daemon.accept_declaration().await;
     // `chatgpt_force_https` stays true throughout: the policy it sets is process-wide, and the
     // test above asserts it true. `MANAGED_TEST_LOCK` keeps the two from running at once.
-    let started = json!({"service_tier": {"enabled": true}, "chatgpt_force_https": true});
+    let started = json!({"storage_sync": {"full_flush": true}, "chatgpt_force_https": true});
     let unstamped = |effective: Value| {
         ConfigView::new(
             0,
@@ -598,24 +598,24 @@ async fn an_unstamped_change_is_compared_by_its_settings_and_never_acknowledged(
         tokio::spawn(async move { gate.on_changed(&push).await })
     };
     let mut edited = started.clone();
-    edited["service_tier"]["enabled"] = json!(false);
+    edited["storage_sync"]["full_flush"] = json!(false);
     for (offered, waiting, refused_at) in [
         // A field read at start changes: it waits for the next start.
         (
             edited.clone(),
-            json!(["/service_tier/enabled"]),
+            json!(["/storage_sync/full_flush"]),
             json!(null),
         ),
         // The same settings again: nothing changes.
         (
             edited.clone(),
-            json!(["/service_tier/enabled"]),
+            json!(["/storage_sync/full_flush"]),
             json!(null),
         ),
         // A view broca refuses is kept out, and broca keeps the settings it runs on.
         (
             json!({"providers": {"deepseek": {"base_url": "not-a-url"}}}),
-            json!(["/service_tier/enabled"]),
+            json!(["/storage_sync/full_flush"]),
             json!("/providers"),
         ),
         // Back to the settings it started from: nothing waits any more.
@@ -687,7 +687,7 @@ async fn the_frames_the_gate_exchanges_are_what_readers_were_shown() {
 
     let user = br#"{
   // broca.jsonc after the one-time conversion
-  "service_tier": {"enabled": true},
+  "storage_sync": {"full_flush": true},
   "chatgpt_force_https": true,
 }
 "#;
@@ -701,9 +701,10 @@ async fn the_frames_the_gate_exchanges_are_what_readers_were_shown() {
     };
     // The view the daemon serves from that file, built as the daemon builds it: the reviewed
     // tuple's effective settings and sources, and the file it came from.
-    let user_value: Value =
-        serde_json::from_str(r#"{"service_tier": {"enabled": true}, "chatgpt_force_https": true}"#)
-            .unwrap();
+    let user_value: Value = serde_json::from_str(
+        r#"{"storage_sync": {"full_flush": true}, "chatgpt_force_https": true}"#,
+    )
+    .unwrap();
     let tuple = super::super::schema()
         .review_tuple(
             &[subc_config::LayerValue::new(
@@ -732,7 +733,7 @@ async fn the_frames_the_gate_exchanges_are_what_readers_were_shown() {
             ConfigReviewRequest::new(
                 1,
                 user_layer(
-                    br#"{"service_tier": {"enabled": false}, "chatgpt_force_https": false}"#,
+                    br#"{"storage_sync": {"full_flush": false}, "chatgpt_force_https": false}"#,
                 ),
                 Some(base.clone()),
             ),
@@ -794,12 +795,9 @@ async fn the_frames_the_gate_exchanges_are_what_readers_were_shown() {
     };
     let (tx, mut sent) = tokio::sync::mpsc::channel(8);
     // The roles broca really registers with: the daemon refuses an update that empties them.
-    let provides = crate::serve::hello_manifest(
-        "broca",
-        &crate::consumer_routes::ConsumerRoutes::default(),
-        false,
-    )
-    .provides;
+    let provides =
+        crate::serve::hello_manifest("broca", &crate::consumer_routes::ConsumerRoutes::default())
+            .provides;
     assert!(!provides.is_empty());
     let ready = tokio::spawn({
         let gate = gate.clone();
@@ -839,7 +837,7 @@ pub(super) fn after_freshness_check() {
 #[test]
 fn an_older_view_never_overwrites_a_newer_one_taken_after_its_freshness_check() {
     let _policy = crate::transport_config::MANAGED_TEST_LOCK.blocking_lock();
-    let started = json!({"service_tier": {"enabled": true}});
+    let started = json!({"storage_sync": {"full_flush": true}});
     let gate = std::sync::Arc::new(super::Gate {
         calls: super::Calls::new(subc_protocol::PROTOCOL_VERSION),
         schema: crate::settings::schema(),

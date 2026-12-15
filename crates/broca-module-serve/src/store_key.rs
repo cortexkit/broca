@@ -3,9 +3,8 @@
 //!
 //! Each deployment key is a static vault record, `opaque:broca-deployment:<key-id>`. The
 //! operator grants `reserved:broca` an exact `read` on it. Its value is 32 random bytes written
-//! as 64 lowercase hex characters. `session_storage.deployment_key_id` in `broca.jsonc` names the
-//! key the module uses for new encrypted data. Without it, the module follows the lowest
-//! readable key in its scoped vault listing (see `config::SessionStorageConfig`).
+//! as 64 lowercase hex characters. New encrypted data uses the lowest readable key in the
+//! scoped vault listing; existing sessions open under the key that wrapped them.
 //!
 //! The module starts without waiting for the key. Until the key loads, an encrypted session kept
 //! in the session store is refused `key_unavailable`, a transient refusal, while plain sessions
@@ -177,152 +176,17 @@ pub struct KeyLoader {
 }
 
 impl KeyLoader {
-    /// Loads the configured key directly, or follows the scoped listing if no id was configured.
     pub async fn run(self, registry: broca_module::LineageRegistry) {
-        if self.slot.configured_key_id().is_none() && self.source.is_some() {
-            self.run_following(registry, Arc::default(), || async {})
-                .await;
-        } else {
-            self.run_direct(registry).await;
-        }
+        self.run_following(registry, Arc::default(), || async {})
+            .await;
     }
 
-    /// Reads the key, at once and then with backoff until it loads or the module stops. It logs
-    /// one WARN while the key is missing and one INFO when it arrives, each naming the key id
-    /// only. Once the key has loaded, every session refused meanwhile is opened, so the recovery
-    /// its store actor runs on open (a crashed run sealed, an owed run billed, a queued send
-    /// drained) runs then, not only at that session's next command.
-    async fn run_direct(self, registry: broca_module::LineageRegistry) {
-        let key_id = self.slot.configured_key_id();
-        let stopping = registry.stopping_signal();
-        let runtime_ready = match self.slot.open_without_key(&self.setup).await {
-            Ok(()) => true,
-            Err(error) => {
-                tracing::warn!(target: "lifecycle", %error, "could not open store recovery runtime");
-                false
-            }
-        };
-        // Plain sessions need no vault. Encrypted candidates stay registered until the
-        // second pass can read them; refusals from client traffic are not our inventory. The
-        // first pass runs beside the key read rather than before it: it reads every stored head
-        // of the durable class, and every encrypted session would wait for that walk to end.
-        let first_pass = tokio::spawn({
-            let registry = registry.clone();
-            async move { recover_sessions(&registry, None).await }
-        });
-        let stop_deferred = || {
-            tracing::info!(target: "lifecycle", "store recovery deferred until next startup: module stopping before deployment key recovery");
-        };
-        let loaded = async {
-            if stopping.is_cancelled() {
-                stop_deferred();
-                return None;
-            }
-            let Some(source) = self.source.as_ref() else {
-                if let Some(key_id) = key_id {
-                    warn_missing(key_id, KeyUnavailable::NoVault);
-                } else {
-                    warn_no_key(KeyUnavailable::NoVault);
-                }
-                return None;
-            };
-            let key_id = key_id.expect("a direct vault read needs a configured key id");
-            let mut wait = self.backoff.first;
-            let mut warned = false;
-            loop {
-                if stopping.is_cancelled() {
-                    stop_deferred();
-                    return None;
-                }
-                let read = tokio::select! {
-                    biased;
-                    _ = stopping.cancelled() => {
-                        stop_deferred();
-                        return None;
-                    }
-                    read = read_key(source.as_ref(), key_id) => read,
-                };
-                let loaded = match read {
-                    Ok(key) => self
-                        .slot
-                        .load(&self.setup, key)
-                        .await
-                        .map_err(|_| KeyUnavailable::Open),
-                    Err(reason) => Err(reason),
-                };
-                match loaded {
-                    Ok(()) => return Some(key_id),
-                    Err(reason) if !warned => {
-                        warn_missing(key_id, reason);
-                        warned = true;
-                    }
-                    Err(reason) => tracing::debug!(
-                        target: "session_storage",
-                        key_id,
-                        reason = reason.as_str(),
-                        "the new storage's deployment key is still not loaded"
-                    ),
-                }
-                tokio::select! {
-                    biased;
-                    _ = stopping.cancelled() => {
-                        stop_deferred();
-                        return None;
-                    },
-                    _ = tokio::time::sleep(wait) => {}
-                }
-                wait = (wait * 2).min(self.backoff.max);
-            }
+    async fn recover_without_vault(&self, registry: &broca_module::LineageRegistry) {
+        if let Err(error) = self.slot.open_without_key(&self.setup).await {
+            tracing::warn!(target: "lifecycle", %error, "could not open store recovery runtime");
         }
-        .await;
-        // The first pass always finishes, key or no key: plain sessions need none. The second
-        // pass waits for it, so the two never recover one session at once.
-        let deferred = first_pass.await.unwrap_or(Left::Everything);
-        let deferred = if runtime_ready {
-            deferred
-        } else {
-            Left::Everything
-        };
-        let Some(key_id) = loaded else {
-            return;
-        };
-        tracing::info!(
-            target: "session_storage",
-            key_id,
-            "the new storage's deployment key {key_id} has loaded; sessions kept in the new \
-             storage are served"
-        );
-        let refused = self.slot.take_refused();
-        if stopping.is_cancelled() {
-            stop_deferred();
-            return;
-        }
-        match deferred {
-            Left::Nothing => {}
-            Left::Sessions(left) => {
-                recover_sessions(&registry, Some(&left)).await;
-            }
-            Left::Everything => {
-                recover_sessions(&registry, None).await;
-            }
-        }
-        if refused.is_empty() {
-            return;
-        }
-        let (opened, failed) = registry.reopen_key_deferred_sessions(refused, 4).await;
-        tracing::info!(
-            target: "session_storage",
-            opened,
-            failed = failed.len(),
-            "opened the sessions refused before the deployment key loaded, so their recovery ran"
-        );
-        for (session, error) in failed {
-            tracing::warn!(
-                target: "session_storage",
-                session = %session.session,
-                "a session refused before the deployment key loaded could not be opened: {error}"
-            );
-        }
+        warn_no_key(KeyUnavailable::NoVault);
+        recover_sessions(registry, None).await;
     }
 }
 
@@ -383,8 +247,8 @@ fn warn_missing(key_id: u16, reason: KeyUnavailable) {
         target: "session_storage",
         key_id,
         reason = reason.as_str(),
-        "the new storage's deployment key {key_id} is not loaded; encrypted sessions kept in the \
-         new storage are refused key_unavailable until it loads"
+        "deployment key {key_id} is not loaded; sessions wrapped with it are refused \
+         key_unavailable until it loads"
     );
 }
 

@@ -5,22 +5,17 @@ use serde_json::{json, Value};
 
 use super::{move_old_file, rewrite_old_file, rewritten_text, Moved};
 
-/// A file in today's shapes, as broca.jsonc on a long-running computer looks: obsolete keys,
-/// an untagged alias row, comments inside and between members.
+/// A settings file with obsolete keys and comments inside and between members.
 const OLD: &str = r#"{
-  // Publish run events on the bus.
-  "bus_run_events_enabled": true,
+  // Keep the Head and worker chats.
+  "backup_classes": ["head", "worker"],
   "vault": {"module": "claustrum"}, // obsolete
   "wal_archive_idle_retention_days": 30,
-  "tool_name_aliases": {
-    // Claude Code's spellings.
-    "oauth:anthropic": {"names": {"read": "Read"}},
-  },
-  "service_tier": {
+  "storage_sync": {
     // Kept as written.
-    "enabled": true
+    "full_flush": true
   },
-  "max_same_account_wait": 30,
+  "max_same_account_wait": {"kind": "minutes", "minutes": 30},
 }
 "#;
 
@@ -47,17 +42,12 @@ fn an_old_file_is_rewritten_once_keeping_its_comments() {
     assert_eq!(
         parsed(&text),
         json!({
-            "bus_run_events_enabled": true,
-            "tool_name_aliases": {"oauth:anthropic": {"kind": "names", "names": {"read": "Read"}}},
-            "service_tier": {"enabled": true},
+            "backup_classes": ["head", "worker"],
+            "storage_sync": {"full_flush": true},
             "max_same_account_wait": 30,
         })
     );
-    for kept in [
-        "// Publish run events on the bus.",
-        "// Claude Code's spellings.",
-        "// Kept as written.",
-    ] {
+    for kept in ["// Keep the Head and worker chats.", "// Kept as written."] {
         assert!(text.contains(kept), "{kept} is lost:\n{text}");
     }
     assert!(

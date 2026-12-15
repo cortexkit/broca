@@ -744,7 +744,7 @@ pub fn manifest_configured(module_id: &str, consumer_routes: &ConsumerRoutes) ->
                     name: crate::llm_tools::CLASSIFY_TOOL_NAME.into(),
                     description: Some("Classify one item with a decision model.".into()),
                     execution_mode: subc_protocol::manifest::ExecutionMode::Pure,
-                    schema: cortexkit_llm_tools::classify::input_schema(),
+                    schema: cortexkit_llm_tools::classify::input_schema_with_image_references(),
                 },
                 subc_protocol::manifest::Tool {
                     name: crate::llm_tools::complete::COMPLETE_TOOL_NAME.into(),
@@ -756,7 +756,7 @@ pub fn manifest_configured(module_id: &str, consumer_routes: &ConsumerRoutes) ->
                     name: crate::llm_tools::extract::NAME.into(),
                     description: Some(crate::llm_tools::extract::DESCRIPTION.into()),
                     execution_mode: subc_protocol::manifest::ExecutionMode::Pure,
-                    schema: cortexkit_llm_tools::extract::input_schema(),
+                    schema: cortexkit_llm_tools::extract::input_schema_with_image_references(),
                 },
             ],
             identity_scope: vec![IdentityScope::Project, IdentityScope::Session],
@@ -1067,7 +1067,7 @@ mod provenance_tests {
             [
                 (
                     crate::llm_tools::CLASSIFY_TOOL_NAME.to_owned(),
-                    cortexkit_llm_tools::classify::input_schema()
+                    cortexkit_llm_tools::classify::input_schema_with_image_references()
                 ),
                 (
                     crate::llm_tools::complete::COMPLETE_TOOL_NAME.to_owned(),
@@ -1075,7 +1075,7 @@ mod provenance_tests {
                 ),
                 (
                     "llm_extract".to_owned(),
-                    cortexkit_llm_tools::extract::input_schema()
+                    cortexkit_llm_tools::extract::input_schema_with_image_references()
                 ),
             ]
         );

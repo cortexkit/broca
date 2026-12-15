@@ -1895,11 +1895,6 @@ impl StoreSlot {
         slot
     }
 
-    /// The configured write key, if the operator pinned one.
-    pub fn configured_key_id(&self) -> Option<u16> {
-        self.configured_id
-    }
-
     /// The deployment key id for new encrypted data, if one is configured or selected.
     pub fn key_id(&self) -> Option<u16> {
         self.write_key_state().0

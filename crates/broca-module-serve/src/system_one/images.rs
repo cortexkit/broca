@@ -9,9 +9,7 @@ use cortexkit_model_batch::image::{
 };
 use cortexkit_role_classifier::{
     errors::Refusal,
-    request::{
-        check_request, check_request_with_references, check_resolved_item_images, parse_request,
-    },
+    request::{check_request_with_references, check_resolved_item_images, parse_request},
 };
 use zeroize::Zeroize;
 
@@ -66,20 +64,12 @@ impl SystemOne {
         self
     }
 
-    pub(crate) fn image_references(&self) -> bool {
-        self.image_resolver.is_some()
-    }
-
     pub(super) fn check_images_request(
         &self,
         request: &cortexkit_role_classifier::request::ClassifyRequest,
         entry: &cortexkit_role_classifier::describe::ModelEntry,
     ) -> Result<(), Refusal> {
-        if self.image_references() {
-            check_request_with_references(request, entry)
-        } else {
-            check_request(request, entry)
-        }
+        check_request_with_references(request, entry)
     }
 
     pub(crate) async fn prepare_images(
@@ -108,9 +98,6 @@ impl SystemOne {
         stored: Option<&broca_store::system_one::StoredBatch>,
         chosen: Option<&cortexkit_role_classifier::describe::ModelEntry>,
     ) -> Result<PreparedImages, Refusal> {
-        if !self.image_references() {
-            return Ok(PreparedImages::default());
-        }
         cortexkit_role_classifier::request::check_request_bytes(
             params.len(),
             &cortexkit_role_classifier::describe::Limits::new(

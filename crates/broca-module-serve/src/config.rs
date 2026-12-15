@@ -62,162 +62,15 @@ mod storage_sync_config_tests {
     }
 }
 
-/// Operator-selected wire names, keyed by credential routing key rather than account identity.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ToolNameAliasesConfig(pub std::collections::BTreeMap<String, ToolAliasRoute>);
-
-/// The tool names one credential route sends: each listed tool under its alias, or every tool
-/// under one prefix.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum ToolAliasRoute {
-    Names {
-        names: std::collections::BTreeMap<String, String>,
-    },
-    PrefixAll {
-        prefix: String,
-    },
-}
-
-impl ToolNameAliasesConfig {
-    /// Its section of broca's settings.
-    pub fn from_settings(settings: &crate::settings::Settings) -> Result<Self, String> {
-        match settings.get("tool_name_aliases") {
-            None => Ok(Self::default()),
-            Some(value) => serde_json::from_value(value.clone())
-                .map(Self)
-                .map_err(|error| format!("tool_name_aliases: {error}")),
-        }
-    }
-
-    pub fn parse(text: &str) -> Result<Self, String> {
-        Self::from_settings(&crate::settings::Settings::parse(text)?)
-    }
-
-    pub fn for_tools(
-        &self,
-        route: &str,
-        tools: &[broca_protocol::request::Tool],
-    ) -> std::collections::BTreeMap<String, String> {
-        tools
-            .iter()
-            .filter_map(|tool| match self.0.get(route)? {
-                ToolAliasRoute::Names { names } => names
-                    .get(&tool.name)
-                    .map(|alias| (tool.name.clone(), alias.clone())),
-                ToolAliasRoute::PrefixAll { prefix } => {
-                    Some((tool.name.clone(), format!("{prefix}{}", tool.name)))
-                }
-            })
-            .collect()
-    }
-}
-
-#[cfg(test)]
-mod tool_name_aliases_config_tests {
-    use super::*;
-
-    #[test]
-    fn tool_name_aliases_config_shape_is_strict() {
-        assert!(ToolNameAliasesConfig::parse("{}").unwrap().0.is_empty());
-        for text in [
-            r#"{"tool_name_aliases":null}"#,
-            r#"{"tool_name_aliases":{"oauth:p":{"bash":"client_bash"}}}"#,
-            r#"{"tool_name_aliases":{"oauth:p":{"names":{},"prefix_all":"client_"}}}"#,
-            r#"{"tool_name_aliases":{"oauth:p":{"prefix_all":"client_","unknown":true}}}"#,
-            r#"{"tool_name_aliases":{"oauth:p":{"names":{"bash":1}}}}"#,
-        ] {
-            assert!(
-                ToolNameAliasesConfig::parse(text)
-                    .unwrap_err()
-                    .contains("tool_name_aliases"),
-                "{text}"
-            );
-        }
-        for text in [
-            r#"{"tool_name_aliases":{"oauth:p":{"names":{"bash":"client_bash"}}}}"#,
-            r#"{"tool_name_aliases":{"oauth:p":{"prefix_all":"client_"}}}"#,
-        ] {
-            assert_eq!(ToolNameAliasesConfig::parse(text).unwrap().0.len(), 1);
-        }
-    }
-}
-
-/// Service tiers follow routing's choice. The legacy `enabled` switch is still validated when
-/// present, but no longer gates that behaviour.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct ServiceTierConfig {
-    pub enabled: bool,
-}
-
-impl Default for ServiceTierConfig {
-    fn default() -> Self {
-        Self { enabled: true }
-    }
-}
-
-impl ServiceTierConfig {
-    /// Its section of broca's settings.
-    pub fn from_settings(settings: &crate::settings::Settings) -> Result<Self, String> {
-        Self::parse(settings.text())
-    }
-
-    pub fn parse(text: &str) -> Result<Self, String> {
-        let text = crate::cache_routing::strip_trailing_commas(
-            &crate::cache_routing::strip_jsonc_comments(text),
-        );
-        let mut file: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&text)
-            .map_err(|error| format!("parse service_tier.enabled: {error}"))?;
-        match file.remove("service_tier") {
-            None => Ok(Self::default()),
-            Some(value) => serde_json::from_value(value)
-                .map(|_legacy: Self| Self::default())
-                .map_err(|error| format!("service_tier.enabled: {error}")),
-        }
-    }
-}
-
-#[cfg(test)]
-mod service_tier_config_tests {
-    use super::ServiceTierConfig;
-
-    #[test]
-    fn service_tier_is_always_on_and_the_legacy_switch_is_strict() {
-        for text in [
-            "{}",
-            r#"{"service_tier":{}}"#,
-            r#"{"service_tier":{"enabled":false}}"#,
-            r#"{"service_tier":{"enabled":true}}"#,
-        ] {
-            assert!(ServiceTierConfig::parse(text).unwrap().enabled, "{text}");
-        }
-        for text in [
-            r#"{"service_tier":true}"#,
-            r#"{"service_tier":{"enabled":"yes"}}"#,
-            r#"{"service_tier":null}"#,
-            r#"{"service_tier":{"enable":true}}"#,
-        ] {
-            assert!(ServiceTierConfig::parse(text)
-                .unwrap_err()
-                .contains("service_tier.enabled"));
-        }
-    }
-}
-
 #[derive(Clone, Debug, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LlmToolsConfig {
-    pub advertise_tags: bool,
-    pub image_references: bool,
     pub private_content_providers: Vec<String>,
 }
 
 impl Default for LlmToolsConfig {
     fn default() -> Self {
         Self {
-            advertise_tags: true,
-            image_references: true,
             private_content_providers: vec!["anthropic".into(), "anthropic-platform".into()],
         }
     }
@@ -230,16 +83,8 @@ impl LlmToolsConfig {
     }
 
     pub fn parse(text: &str) -> Result<Self, String> {
-        #[derive(Default, serde::Deserialize)]
-        #[serde(default, deny_unknown_fields)]
-        struct Tags {
-            advertise_tags: bool,
-            image_references: bool,
-        }
         #[derive(serde::Deserialize)]
         struct File {
-            #[serde(default, rename = "llm_tools")]
-            _llm_tools: Tags,
             private_content_providers: Option<Vec<String>>,
         }
         let text = crate::cache_routing::strip_trailing_commas(
@@ -248,10 +93,6 @@ impl LlmToolsConfig {
         let file: File = serde_json::from_str(&text)
             .map_err(|error| format!("parse model-tool config: {error}"))?;
         let config = Self {
-            // Decision-model tools always provide capability names and accept image references.
-            // Parse the legacy switches above so malformed files still fail, then ignore them.
-            advertise_tags: true,
-            image_references: true,
             private_content_providers: file
                 .private_content_providers
                 .unwrap_or_else(|| Self::default().private_content_providers),
@@ -465,30 +306,6 @@ mod anthropic_fallback_config_tests {
     }
 }
 
-#[cfg(test)]
-mod llm_tools_config_tests {
-    use super::LlmToolsConfig;
-
-    #[test]
-    fn decision_tool_capabilities_stay_on_when_the_legacy_switches_are_false() {
-        for text in [
-            "{}",
-            r#"{"llm_tools":{}}"#,
-            r#"{"llm_tools":{"advertise_tags":false,"image_references":false}}"#,
-        ] {
-            let config = LlmToolsConfig::parse(text).unwrap();
-            assert!(config.advertise_tags, "{text}");
-            assert!(config.image_references, "{text}");
-        }
-        for text in [
-            r#"{"llm_tools":{"advertise_tags":"no"}}"#,
-            r#"{"llm_tools":{"image_references":0}}"#,
-        ] {
-            assert!(LlmToolsConfig::parse(text).is_err(), "{text}");
-        }
-    }
-}
-
 /// Root-level same-account wait cap loaded at boot. Consent is frozen at admission.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AccountLimitPauseConfig {
@@ -527,7 +344,7 @@ mod account_limit_pause_config_tests {
         for text in [
             "{}",
             r#"{"account_limit_pause":false}"#,
-            r#"{"other":true}"#,
+            r#"{"storage_sync":{"full_flush":true}}"#,
         ] {
             assert_eq!(
                 AccountLimitPauseConfig::parse(text)
@@ -631,18 +448,12 @@ impl ImportConfig {
 
 /// How the session store is configured: `session_storage` in `broca.jsonc`.
 ///
-/// `deployment_key_id` pins the key for new encrypted data. When absent, the store uses the
-/// lowest readable deployment key in the scoped vault listing. Keys are vault records named
-/// `opaque:broca-deployment:<id>` (see `store_key`); rotation adds a record rather than rewriting
-/// one.
-///
 /// `encryption`, `"on"` (the default) or `"off"`, chooses the mode of the sessions created from
 /// now on: encrypted, or plain, stored without encryption and served without the deployment key.
 /// A session keeps the mode it was created in, so changing it leaves existing sessions as they
 /// are, and a deployment can hold both kinds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SessionStorageConfig {
-    pub deployment_key_id: Option<u16>,
     pub encryption: Encryption,
 }
 
@@ -679,8 +490,6 @@ impl SessionStorageConfig {
         #[serde(deny_unknown_fields)]
         struct Section {
             #[serde(default)]
-            deployment_key_id: Option<u16>,
-            #[serde(default)]
             encryption: Option<Encryption>,
         }
         let text = crate::cache_routing::strip_trailing_commas(
@@ -691,9 +500,6 @@ impl SessionStorageConfig {
         let section = file.session_storage;
         let defaults = Self::default();
         Ok(Self {
-            deployment_key_id: section
-                .as_ref()
-                .and_then(|section| section.deployment_key_id),
             encryption: section
                 .and_then(|section| section.encryption)
                 .unwrap_or(defaults.encryption),
@@ -706,28 +512,6 @@ mod session_storage_config_tests {
     use super::{Encryption, SessionStorageConfig};
     use broca_session_store::keys::Cipher;
 
-    #[test]
-    fn the_deployment_key_id_is_optional_and_can_be_pinned_by_session_storage() {
-        assert_eq!(
-            SessionStorageConfig::parse("{}").unwrap(),
-            SessionStorageConfig {
-                deployment_key_id: None,
-                encryption: Encryption::On,
-            }
-        );
-        let config = SessionStorageConfig::parse(
-            r#"{"session_storage": {"deployment_key_id": 2,}, // the rotated key
-            }"#,
-        )
-        .unwrap();
-        assert_eq!(config.deployment_key_id, Some(2));
-        assert!(SessionStorageConfig::parse(r#"{"session_storage": {"key_id": 2}}"#).is_err());
-        assert!(
-            SessionStorageConfig::parse(r#"{"session_storage": {"deployment_key_id": -1}}"#)
-                .is_err()
-        );
-    }
-
     /// Encryption is on unless `session_storage.encryption` turns it off, which makes the
     /// sessions created from then on plain. Any other value refuses the configuration.
     #[test]
@@ -738,17 +522,9 @@ mod session_storage_config_tests {
         let on =
             SessionStorageConfig::parse(r#"{"session_storage": {"encryption": "on"}}"#).unwrap();
         assert_eq!(on.new_sessions(), Cipher::XChaCha20Poly1305);
-        let off = SessionStorageConfig::parse(
-            r#"{"session_storage": {"deployment_key_id": 3, "encryption": "off"}}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            off,
-            SessionStorageConfig {
-                deployment_key_id: Some(3),
-                encryption: Encryption::Off,
-            }
-        );
+        let off =
+            SessionStorageConfig::parse(r#"{"session_storage": {"encryption": "off"}}"#).unwrap();
+        assert_eq!(off.encryption, Encryption::Off);
         assert_eq!(off.new_sessions(), Cipher::None);
         for refused in [r#""none""#, r#""OFF""#, "false", "0"] {
             assert!(

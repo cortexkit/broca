@@ -16,12 +16,8 @@ pub(super) fn is_key(batch_id: &str) -> bool {
     batch_id.starts_with(BATCH_PREFIX)
 }
 
-pub(super) fn input_schema(references: bool) -> Value {
-    if references {
-        contract::input_schema_with_image_references()
-    } else {
-        contract::input_schema()
-    }
+pub(super) fn input_schema() -> Value {
+    contract::input_schema_with_image_references()
 }
 
 pub(super) fn admit(
@@ -29,7 +25,6 @@ pub(super) fn admit(
     scope: &SendScope,
     arguments: &RawValue,
     call_key: Option<&str>,
-    references: bool,
 ) -> Result<Admission, Refusal> {
     let (scope, stamped) = admit_scope(principal, scope)?;
     let invalid = |e: serde_json::Error| Refusal::invalid_params("arguments", e.to_string());
@@ -41,12 +36,7 @@ pub(super) fn admit(
         ));
     }
     let request: contract::Request = serde_json::from_str(arguments.get()).map_err(invalid)?;
-    (if references {
-        contract::validate_request_with_image_references(&request)
-    } else {
-        contract::validate_request(&request)
-    })
-    .map_err(|error| match error {
+    contract::validate_request_with_image_references(&request).map_err(|error| match error {
         ValidationError::Role(refusal) => refusal,
         ValidationError::EmptyModel => Refusal::invalid_params("model", "model must not be empty"),
         ValidationError::NegativeCost { field } => {

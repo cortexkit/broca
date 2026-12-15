@@ -26,22 +26,20 @@ impl RunUsageSteps {
         usage: &mut broca_protocol::usage::RunUsage,
         frozen_render_config: &serde_json::Value,
     ) {
-        if broca_protocol::service_tier_enabled() {
-            let level = broca_protocol::frozen_service_tier(frozen_render_config);
-            usage.service_tier_applied = (level != "standard").then(|| level.to_owned());
-            self.tier_reported = matches!(
-                frozen_render_config
-                    .get("family_id")
-                    .and_then(serde_json::Value::as_str),
-                Some(
-                    "openai_chat"
-                        | "openai_responses"
-                        | "openai_responses_chatgpt"
-                        | "anthropic_messages"
-                        | "gemini"
-                )
-            );
-        }
+        let level = broca_protocol::frozen_service_tier(frozen_render_config);
+        usage.service_tier_applied = (level != "standard").then(|| level.to_owned());
+        self.tier_reported = matches!(
+            frozen_render_config
+                .get("family_id")
+                .and_then(serde_json::Value::as_str),
+            Some(
+                "openai_chat"
+                    | "openai_responses"
+                    | "openai_responses_chatgpt"
+                    | "anthropic_messages"
+                    | "gemini"
+            )
+        );
     }
 
     /// A boundary no attempt is carried across: any run's start, and each of this run's steps'
@@ -70,7 +68,7 @@ impl RunUsageSteps {
             first: first_content_at_ms,
             last: last_content_at_ms,
         });
-        self.final_tier_report = if broca_protocol::service_tier_enabled() && self.tier_reported {
+        self.final_tier_report = if self.tier_reported {
             served_tier.map(abstract_served_tier)
         } else {
             None
@@ -86,27 +84,25 @@ impl RunUsageSteps {
         served: Option<StepServed<'_>>,
         by_model: Option<&[ModelShare<'_>]>,
     ) {
-        if broca_protocol::service_tier_enabled() {
-            let mut step = cortexkit_role_llm_runner::service_tier::ServiceTierUsage::default();
-            step.service_tier_applied
-                .clone_from(&usage.service_tier_applied);
-            if self.tier_reported {
-                if let Some(served) = served {
-                    step.service_tier_served = served
-                        .speed_used
-                        .or(served.service_tier_used)
-                        .map(abstract_served_tier);
-                } else {
-                    // Refused calls are billed too; only a recorded attempt envelope can
-                    // supply their service-tier report because older refusal records have no tier.
-                    step.service_tier_served = self.final_tier_report.take();
-                }
+        let mut step = cortexkit_role_llm_runner::service_tier::ServiceTierUsage::default();
+        step.service_tier_applied
+            .clone_from(&usage.service_tier_applied);
+        if self.tier_reported {
+            if let Some(served) = served {
+                step.service_tier_served = served
+                    .speed_used
+                    .or(served.service_tier_used)
+                    .map(abstract_served_tier);
+            } else {
+                // Refused calls are billed too; only a recorded attempt envelope can
+                // supply their service-tier report because older refusal records have no tier.
+                step.service_tier_served = self.final_tier_report.take();
             }
-            self.tier_usage
-                .record_step(&step)
-                .expect("applied tier is a known non-standard level or absent");
-            usage.service_tier_served = self.tier_usage.usage().service_tier_served;
         }
+        self.tier_usage
+            .record_step(&step)
+            .expect("applied tier is a known non-standard level or absent");
+        usage.service_tier_served = self.tier_usage.usage().service_tier_served;
         self.final_tier_report = None;
         // A refused call was billed, so it counts as a call of the model that refused.
         if let Some(by_model) = by_model {

@@ -37,9 +37,6 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 SendOutcome::Transient(super::READ_PLAN_RETRY.into())
             })?
         };
-        if !broca_protocol::service_tier_enabled() && selection.is_none() {
-            return Ok(());
-        }
         if request
             .service_tier_level
             .as_deref()
@@ -56,10 +53,15 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 message: "broca does not recognize the requested service tier. Choose a supported tier and try again.".into(),
             });
         }
-        let latest = match operations.run.as_ref() {
-            Some(run) => match run.start.as_ref() {
-                Some(start) => Some(super::warm::run_config(run, start, &self.parts).map_err(
-                    |error| {
+        // A fresh send with explicit parameters has no previous settings or fixed tier to read.
+        let running = self.running().is_some();
+        let latest = if running || !request.inherit_frozen.is_empty() {
+            operations
+                .run
+                .as_ref()
+                .and_then(|run| run.start.as_ref().map(|start| (run, start)))
+                .map(|(run, start)| {
+                    super::warm::run_config(run, start, &self.parts).map_err(|error| {
                         super::warn_refusal(
                             &self.key,
                             Some(&run.run_id),
@@ -67,24 +69,21 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                             error,
                         );
                         SendOutcome::Error(super::READ_RUN_FAILED.into())
-                    },
-                )?),
-                None => None,
-            },
-            None => None,
+                    })
+                })
+                .transpose()?
+        } else {
+            None
         };
         let mut effective = request.clone();
         if let Some(config) = &latest {
             crate::actor::inherit_frozen_parameters(&mut effective, config);
         }
-        let fixed = latest
-            .as_ref()
-            .filter(|_| self.running().is_some())
-            .and_then(|config| {
-                ServiceTier::parse(broca_protocol::frozen_service_tier(
-                    &config.frozen_render_config,
-                ))
-            });
+        let fixed = latest.as_ref().filter(|_| running).and_then(|config| {
+            ServiceTier::parse(broca_protocol::frozen_service_tier(
+                &config.frozen_render_config,
+            ))
+        });
         let model = head_selection::PlanModel::new(
             &effective.model.provider_module_id,
             &effective.model.model_id,

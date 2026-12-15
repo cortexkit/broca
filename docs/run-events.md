@@ -4,13 +4,9 @@ Run notifications use ck-bus's **claim-check** transport: the broker carries an
 identifier, SHA-256 digest and routing headers, **not** a record body. This is an
 optional acceleration of `run.status`, not a replacement for authoritative reads.
 
-## Enablement
+## Message Bus connection
 
-`bus_run_events_enabled` in `broca.jsonc` is a boolean, **false by default**. Leave
-it false until the subconscious daemon/bus owner (SUBC) confirms that ck-bus
-0.4.4 or later is installed and prefrontal-core's durable EVENT consumer has been created
-for this machine account. Otherwise an event could be published before its
-intended consumer exists.
+Model Runner publishes run events whenever the Message Bus is installed.
 The daemon obtains its account, JWT, server URL and inbox prefix from
 `ckbus.credential` over its daemon-attested `reserved:broca` route; the private
 key stays in ck-bus. Nonces use `ckbus.nonce_sign`; JWTs renew five minutes
@@ -212,4 +208,4 @@ whether an enabled publisher is doing its work:
   for the account.
 - `bus_loop_pass_age_ms`: milliseconds since the publisher loop began its latest
   pass. A running loop begins one every 250 ms; a value that keeps growing means a
-  pass is stuck. Null when `bus_run_events_enabled` is off.
+  pass is stuck. Null before the first pass.

@@ -46,26 +46,20 @@ const READERS: &[Reader] = &[
     ),
     reader!(["backup_classes"], crate::session_class::BackupClasses),
     reader!(["billing"], crate::billing_routing::ChargeBasisTable),
-    reader!(["bus_run_events_enabled"], crate::bus_events::Config),
     reader!(["cache"], crate::CacheTtlTable),
     reader!(
         ["context_management"],
         crate::context_management::ContextManagementConfig
     ),
     reader!(["import"], crate::config::ImportConfig),
-    reader!(
-        ["llm_tools", "private_content_providers"],
-        crate::config::LlmToolsConfig
-    ),
+    reader!(["private_content_providers"], crate::config::LlmToolsConfig),
     reader!(
         ["max_same_account_wait"],
         crate::config::AccountLimitPauseConfig
     ),
     reader!(["providers"], crate::provider_overrides::ProviderOverrides),
-    reader!(["service_tier"], crate::config::ServiceTierConfig),
     reader!(["session_storage"], crate::config::SessionStorageConfig),
     reader!(["storage_sync"], crate::config::StorageSyncConfig),
-    reader!(["tool_name_aliases"], crate::config::ToolNameAliasesConfig),
 ];
 
 /// Keys the schema alone checks. Only the coverage test reads this list.

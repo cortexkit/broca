@@ -346,15 +346,9 @@ async fn describe_and_reply_frame_vectors_use_the_admission_bounds() {
     // The contract's exact-frame vectors use an illustrative per-answer cap of 65,480 bytes.
     let mut fixture_model = model.clone();
     fixture_model.max_answer_bytes = 65_480;
-    check_request_limits(&file.at_the_frame, &fixture_model, &described.limits, false).unwrap();
+    check_request_limits(&file.at_the_frame, &fixture_model, &described.limits).unwrap();
     assert_eq!(
-        check_request_limits(
-            &file.over_the_frame,
-            &fixture_model,
-            &described.limits,
-            false
-        )
-        .unwrap_err(),
+        check_request_limits(&file.over_the_frame, &fixture_model, &described.limits,).unwrap_err(),
         file.refusal
     );
 

@@ -288,12 +288,7 @@ fn with_request_body<R>(
                 body["service_tier"] = serde_json::Value::String(service_tier.clone());
             }
             if let Some(wire) = &frozen.chatgpt_wire {
-                wire.apply_with_provenance(
-                    &mut whole,
-                    prepared,
-                    &frozen.tool_name_aliases,
-                    provenance,
-                );
+                wire.apply_with_provenance(&mut whole, prepared, provenance);
             }
             use_body(&whole.into_node())
         },

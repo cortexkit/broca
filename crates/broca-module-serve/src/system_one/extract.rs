@@ -218,12 +218,7 @@ impl Extractor {
             .map(|row| self.model_entry(Some(&row)))
             .into_iter()
             .collect();
-        let describe = RoleDescribe::new(self.limits(), models);
-        if self.service.image_references() {
-            describe.with_image_reference(ImageReferenceSupport::new())
-        } else {
-            describe
-        }
+        RoleDescribe::new(self.limits(), models).with_image_reference(ImageReferenceSupport::new())
     }
 
     async fn run(
@@ -348,7 +343,7 @@ impl Extractor {
             Some(self.live_row(&request.model)?)
         };
         let model = self.model_entry(row.as_ref());
-        check_request_limits(request, &model, limits, service.image_references())?;
+        check_request_limits(request, &model, limits)?;
         let identity =
             BatchIdentity::of(request).map_err(|e| Refusal::invalid_params("items", e.0))?;
         if let Some(stored) = &snapshot {
@@ -874,13 +869,8 @@ fn check_request_limits(
     request: &ExtractRequest,
     model: &ModelEntry,
     limits: &Limits,
-    references: bool,
 ) -> Result<(), Refusal> {
-    if references {
-        request::check_request_with_references(request, model, limits)?;
-    } else {
-        request::check_request(request, model, limits)?;
-    }
+    request::check_request_with_references(request, model, limits)?;
     provider::check_provider_bodies(request, clairic_limits::MAX_BODY_BYTES)?;
     request::check_reply_size(request, model)
 }

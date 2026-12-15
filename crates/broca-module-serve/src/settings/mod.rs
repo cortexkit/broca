@@ -84,6 +84,29 @@ impl Settings {
             .map_err(|error| format!("parse broca config {source}: {error}"))?;
         let converted =
             convert::convert(&root).map_err(|error| format!("broca config {source}: {error}"))?;
+        // A daemon without managed settings does not validate the file against the schema.
+        // Refuse unknown root keys here too, before any section reader can ignore them.
+        let declared = &schema_document()["properties"];
+        if let Some((key, value)) = converted
+            .document
+            .iter()
+            .find(|(key, _)| declared.get(*key).is_none())
+        {
+            let members = value
+                .as_object()
+                .into_iter()
+                .flatten()
+                .map(|(member, _)| format!("{key}.{member}"))
+                .collect::<Vec<_>>();
+            let members = if members.is_empty() {
+                String::new()
+            } else {
+                format!(" (contains {})", members.join(", "))
+            };
+            return Err(format!(
+                "broca config {source}: unknown setting {key}{members}"
+            ));
+        }
         let mut settings = Self::from_root(converted.document, source);
         settings.notes = converted.notes;
         Ok(settings)
@@ -155,8 +178,8 @@ impl Settings {
 }
 
 /// The schema broca declares to the daemon's managed settings ([`gate`]). Several keys have a
-/// new shape or meaning in it (`max_same_account_wait`, `tool_name_aliases`,
-/// `cache.provider_ttl`, `billing.charge_basis`, `context_management`, `import.roots`,
+/// new shape or meaning in it (`max_same_account_wait`, `cache.provider_ttl`,
+/// `billing.charge_basis`, `context_management`, `import.roots`,
 /// `account_selection.routing_module`); broca rewrites a file in the older shapes once at start
 /// (`rewrite`), so the daemon only ever reads these.
 const SCHEMA: &str = include_str!("schema.json");

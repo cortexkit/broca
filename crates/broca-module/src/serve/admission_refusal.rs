@@ -171,10 +171,6 @@ pub fn admission_refusal(error: &ServeError) -> Option<AdmissionRefusal> {
                 ("transient", Some(detail))
             }
         },
-        ServeError::ToolAliasInvalid(refusal) => (
-            "tool_alias_invalid",
-            Some(json!({"tool": refusal.tool, "class": "permanent"})),
-        ),
         ServeError::ProviderUrlUnresolved(refusal) => (
             broca_core::run::ProviderUrlUnresolved::CODE,
             Some(json!({
@@ -271,7 +267,6 @@ pub(crate) fn queued_admission_error(error: RunError) -> (ProviderError, Option<
         },
         RunError::VariantUnsupported(refusal) => ServeError::VariantUnsupported(refusal),
         RunError::ReasoningModeRefused(refusal) => ServeError::ReasoningModeRefused(refusal),
-        RunError::ToolAliasInvalid(refusal) => ServeError::ToolAliasInvalid(refusal),
         RunError::ProviderUrlUnresolved(refusal) => ServeError::ProviderUrlUnresolved(refusal),
         RunError::AccountSelectionRefused(refusal) => ServeError::AccountSelectionRefused(refusal),
         RunError::RoutingUnavailable(unavailable) => ServeError::RoutingUnavailable(unavailable),

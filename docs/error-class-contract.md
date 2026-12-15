@@ -207,7 +207,6 @@ broca specifics:
   | Code | Class | Detail |
   |---|---|---|
   | `variant_unsupported` | `permanent` | `{model, variant, defined, class: "permanent"}` |
-  | `tool_alias_invalid` | `permanent` | `{tool, class: "permanent"}` |
   | `agent_run_scopes_unsupported` | `permanent` | `{<session scope>}` |
   | `projection_not_ready` | `detail.class: transient` | `{class}`; the provider catalog that decides compaction entry attribution could not be read, so `session.entries` may succeed on retry |
   | `transient` | `detail.class: transient` | `{class, cause?}`; a dependency the request needs has not answered or loaded yet (for a send: the model catalog, a credential lookup), so the same request may succeed on retry. Callers retry by this code alone. `cause` is present only where broca names the dependency: `cause: "credentials_unavailable"` means broca's vault credential listing has not loaded yet; `cause: "module_stopping"` means broca refused the request because it is stopping, the request did nothing and may be repeated after the restart (it says nothing about whether an earlier request with the same `send_id` was admitted) |

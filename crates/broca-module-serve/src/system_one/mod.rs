@@ -898,16 +898,11 @@ impl SystemOne {
             .classifier_models()
             .map(|(pin, row)| self.model_entry(pin, &row))
             .collect();
-        let describe = RoleDescribe::new(
+        RoleDescribe::new(
             Limits::new(self.config.max_items, self.config.max_request_bytes),
             models,
-        );
-        if self.image_references() {
-            describe
-                .with_image_reference(cortexkit_model_batch::image::ImageReferenceSupport::new())
-        } else {
-            describe
-        }
+        )
+        .with_image_reference(cortexkit_model_batch::image::ImageReferenceSupport::new())
     }
 
     /// A fresh routing probe precedes the declaration. A previously reachable router is not
@@ -967,21 +962,16 @@ impl SystemOne {
                         .batches_failed += 1;
                     refusal_body(&e)
                 })?;
-                let stored = if self.image_references() {
-                    let request = cortexkit_role_classifier::request::parse_request(params)
-                        .map_err(|e| refusal_body(&e))?;
-                    self.stored_batch(&request.batch_id)
-                        .await
-                        .map_err(|_| {
-                            refusal_body(&internal_refusal("batch replay is unavailable"))
-                        })?
-                        .filter(|stored| {
-                            (self.clock)().saturating_sub(stored.admitted_at_ms)
-                                < broca_store::system_one::RETENTION_MS
-                        })
-                } else {
-                    None
-                };
+                let request = cortexkit_role_classifier::request::parse_request(params)
+                    .map_err(|e| refusal_body(&e))?;
+                let stored = self
+                    .stored_batch(&request.batch_id)
+                    .await
+                    .map_err(|_| refusal_body(&internal_refusal("batch replay is unavailable")))?
+                    .filter(|stored| {
+                        (self.clock)().saturating_sub(stored.admitted_at_ms)
+                            < broca_store::system_one::RETENTION_MS
+                    });
                 let images = self
                     .prepare_images(params, send, stored.as_ref())
                     .await

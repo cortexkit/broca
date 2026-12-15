@@ -176,9 +176,9 @@ An extraction batch names its model, typed fields, and items. Broca serves only
 it as `extraction`. There is no routing or model substitution. It uses the same
 Workers AI credential and account as Clef. `role.describe` lists the nine field
 types in `cortexkit-role-extractor` 0.3.0, up to 64 fields and 16 items, and an
-8,192-byte limit per answer. When `llm_tools.image_references` is enabled, both
-batch roles declare `image_reference` and resolve handles under the caller's
-scope before dispatch. Clairic receives the image bytes, not the handle.
+8,192-byte limit per answer. Both batch roles declare `image_reference` and
+resolve handles under the caller’s scope before dispatch. Clairic receives the
+image bytes, not the handle.
 
 `extract.run` validates the request and its worst-case reply size before dispatch.
 The spend guard checks each item against the retained batch ceiling using byte

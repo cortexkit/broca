@@ -645,12 +645,10 @@ sessions as they are, and a deployment can hold both kinds.
 broca loads every deployment key in its scoped vault listing that it can read. Each static
 record is `opaque:broca-deployment:<key_id>` and holds 32 bytes as 64 lowercase hex characters.
 Grant `reserved:broca` exact `read` on each record; the value is read with `credential.get_scoped`.
-The root `broca.jsonc` setting `"session_storage": {"deployment_key_id": 1}` pins the key for
-new encrypted data, including new sessions and newly stored setup parts. If the setting is
-omitted, broca uses the lowest-numbered readable key in its scoped vault listing and switches
-without a restart when a lower key becomes readable. On a single computer with key 1 as the
-lowest readable key, nothing changes. A rotation adds a record under a new id and never rewrites
-one. Existing data stays locked with its original key.
+For new encrypted data, including new sessions and newly stored setup parts, broca uses the
+lowest-numbered readable key in its scoped vault listing. It switches without restarting when
+a lower key becomes readable. Rotation adds a record under a new id and never rewrites one.
+Existing data stays locked with its original key.
 
 Startup never waits for or fails on a key. When no key is available for new encrypted data, or
 a session's key hasn't loaded, broca refuses the open with `open_failed`, class `transient`, and
@@ -932,20 +930,9 @@ receive no tier member and their absent chosen tier is not treated as confirmati
 non-standard level. Broca does not report `service_tier_applied` or
 `service_tier_served` to account routing.
 
-#### Service-tier writer switch
+#### Service-tier admission and reporting
 
-The boot-only root setting in `broca.jsonc` is `"service_tier": {"enabled": true}`.
-An absent block, an empty block or `"enabled": false` leaves it **off**. A bare boolean,
-an unknown member in the block, or a non-boolean `enabled` refuses boot naming
-`service_tier.enabled`. Other root settings remain owned by their existing loaders.
-Like `anthropic_fallbacks.mode`, changing this switch requires a restart.
-
-Off preserves the legacy `flex`/`default`/`priority` admission and frozen bundles, record bytes,
-discovery, default replies and provider requests. It does not declare the `service_tier`
-group or add tier members to default run usage. Queue reading remains available
-even when the writer switch is off.
-
-On declares `service_tier` and `role.describe.service_tiers`, and accepts only the abstract
+broca declares `service_tier` and `role.describe.service_tiers`, and accepts only the abstract
 `standard`, `fast` and `ultrafast` levels on `session.send`. A new run without the member
 takes the latest recorded plan default, or standard when none was selected; a send into an
 unfinished run inherits its fixed tier when absent.
@@ -966,8 +953,8 @@ supporting `service-tier-queue/v1`, available since broca 0.3.298. Admitted runs
 without consulting the current catalog for tier eligibility. The legacy closed
 `service_tier_request` decoder stays for old render bundles; it does not gain abstract variants.
 
-With the switch on, `run.status` and `run.result` add optional
-`usage.service_tier_applied` (non-standard only) and `usage.service_tier_served`. Served comes
+`run.status` and `run.result` can include `usage.service_tier_applied` (non-standard only) and
+`usage.service_tier_served`. Served comes
 only from provider statements, including an explicitly reported standard. Missing reports do
 not vote; conflicting reports leave served absent, including after restart. Unmapped served
 strings remain verbatim. For new ChatGPT sign-in attempts, the reply's `service_tier` echo
@@ -979,14 +966,16 @@ cause `tier_change` before the first changed-tier request,
 including a return to standard, and its next notice
 carries the change event and non-standard condition. Unchanged tiers do not ride.
 
-The service-tier switch does not depend on role-routing's route-selection and reporting
-contract. Broca uses its own `route.account_for` / `route.account_observe` protocol instead.
+broca uses its own `route.account_for` / `route.account_observe` protocol for account routing.
 Account requests carry the requested level only to tier-aware routers as described above;
 observations still carry neither applied nor served tier. There is no second account-routing path.
 
 #### Tool-name aliases
 
-The operator's `broca.jsonc` may set `"tool_name_aliases": {"oauth:example": {"names": {"bash": "client_bash"}}}` or use `{"prefix_all": "client_"}` for that credential route to rename every declared tool. Each route accepts exactly one form and no other members; malformed shapes refuse boot. Keys are credential routing keys (`<method>:<provider>`), not account IDs. Aliases affect only provider requests and are restored on replies; stored tools, history and dispatch remain canonical. Invalid names or collisions refuse admission as permanent `tool_alias_invalid` with `detail.tool` naming the tool, before any write. The resolved map is frozen into each new run; resume and retry retain it even after the config changes or is removed. Restart to load operator config changes.
+Provider adapters translate tool names only as needed for the provider’s name grammar, and
+restore echoed names before dispatch. Stored tools and history keep their canonical names. An
+older run that recorded operator-selected aliases remains readable, but cannot resume: the
+runner cannot reproduce its original request names.
 
 #### Session input-token cap
 

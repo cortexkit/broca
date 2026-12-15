@@ -126,7 +126,6 @@ enum Pricing {
 pub struct LlmTools {
     system: Arc<crate::system_one::SystemOne>,
     listing: Option<Arc<crate::account_routing::ListingCache>>,
-    config: crate::config::LlmToolsConfig,
     private_content: PrivateContent,
     flights: Mutex<HashMap<String, Flight>>,
     routing_calls: Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>,
@@ -170,11 +169,10 @@ impl LlmTools {
             system.store_role(),
             crate::system_one::LLM_CLASSIFY_STORE_ROLE
         );
-        let private_content = PrivateContent::new(config.clone(), asks);
+        let private_content = PrivateContent::new(config, asks);
         Self {
             system,
             listing: None,
-            config,
             private_content,
             flights: Mutex::new(HashMap::new()),
             routing_calls: Mutex::new(HashMap::new()),
@@ -537,13 +535,12 @@ impl LlmTools {
                     scope,
                     envelope.arguments,
                     call.call_key.as_deref(),
-                    self.system.image_references(),
                 )
                 .map_err(unspent)?;
                 let schema = if is_extract {
-                    extract::input_schema(self.system.image_references())
+                    extract::input_schema()
                 } else {
-                    self.input_schema()
+                    classify::input_schema_with_image_references()
                 };
                 self.check_pin(&call, &schema)?;
                 // Serialize repeats before the held and batch lookups, so overlapping calls
@@ -693,45 +690,36 @@ impl LlmTools {
             .is_none_or(|(listing, _)| self.system.has_classifier_login(&listing));
         let mut tools = Vec::new();
         if include_classify {
-            let schema = self.input_schema();
-            let mut tool = json!({
+            let schema = classify::input_schema_with_image_references();
+            let tool = json!({
                 "name":CLASSIFY_TOOL_NAME, "schema_digest": cortexkit_role_tool_provider::catalog::schema_digest(&schema).expect("contract schema has a digest"),
-                "semantics":1, "capabilities":[], "description":"Classify one item with a decision model.",
+                "semantics":1, "capabilities":[classify::TAG], "description":"Classify one item with a decision model.",
                 "input_schema":schema,
                 "modes":cortexkit_llm_tools::MODES,
                 "result_format":result_format.unwrap_or(CONTENT_V1),
             });
-            if self.config.advertise_tags {
-                tool["capabilities"] = json!([classify::TAG]);
-            }
             tools.push(tool);
         }
         if self.complete.is_some() {
             let schema = super::complete::Complete::input_schema();
-            let mut complete = json!({
+            let complete = json!({
                 "name":super::complete::COMPLETE_TOOL_NAME, "schema_digest": cortexkit_role_tool_provider::catalog::schema_digest(&schema).expect("contract schema has a digest"),
-                "semantics":1, "capabilities":[], "description":super::complete::COMPLETE_DESCRIPTION,
+                "semantics":1, "capabilities":[cortexkit_llm_tools::complete::TAG], "description":super::complete::COMPLETE_DESCRIPTION,
                 "input_schema":schema,
                 "modes":cortexkit_llm_tools::MODES,
                 "result_format":result_format.unwrap_or(CONTENT_V1),
             });
-            if self.config.advertise_tags {
-                complete["capabilities"] = json!([cortexkit_llm_tools::complete::TAG]);
-            }
             tools.push(complete);
         }
         if self.system.tool_extractor().is_some() {
-            let schema = extract::input_schema(self.system.image_references());
-            let mut tool = json!({
+            let schema = extract::input_schema();
+            let tool = json!({
                 "name":extract::NAME, "schema_digest": cortexkit_role_tool_provider::catalog::schema_digest(&schema).expect("contract schema has a digest"),
-                "semantics":1, "capabilities":[], "description":extract::DESCRIPTION,
+                "semantics":1, "capabilities":[cortexkit_llm_tools::extract::TAG], "description":extract::DESCRIPTION,
                 "input_schema":schema,
                 "modes":cortexkit_llm_tools::MODES,
                 "result_format":result_format.unwrap_or(CONTENT_V1),
             });
-            if self.config.advertise_tags {
-                tool["capabilities"] = json!([cortexkit_llm_tools::extract::TAG]);
-            }
             tools.push(tool);
         }
         // Preserve the original single-classify generation for consumers that pinned it.
@@ -755,14 +743,6 @@ impl LlmTools {
         }
         answer["catalog_digest"] = json!(digest);
         raw(None, answer)
-    }
-
-    fn input_schema(&self) -> Value {
-        if self.system.image_references() {
-            classify::input_schema_with_image_references()
-        } else {
-            classify::input_schema()
-        }
     }
 
     /// One attempt at a model-tool call. An authorized held call that is still authorized

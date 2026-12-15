@@ -7244,7 +7244,7 @@ async fn production_executor_installs_hooks_and_describes_ordered_phases() {
     let served = route.describe_golden_bytes().await;
     let golden = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../broca-wire/tests/golden")
-        .join("role_describe_service_tier.json");
+        .join("role_describe.json");
     if std::env::var_os("BROCA_REGENERATE_ROLE_DESCRIBE_GOLDEN").is_some() {
         std::fs::write(&golden, &served).unwrap();
         println!("role_describe.json: {}", String::from_utf8_lossy(&served));
@@ -8803,40 +8803,10 @@ async fn conformance_subject_notices_follow_the_served_writer_declaration() {
 
 #[test]
 fn conformance_describe_golden_declares_always_on_service_tiers() {
-    const CHILD: &str = "BROCA_DESCRIBE_GOLDEN_CHILD";
-    if std::env::var_os(CHILD).is_some() {
-        broca_protocol::configure_service_tier(true).unwrap();
-        let actual =
-            broca_wire::broca_role_describe_with_writers("0.0.0-writer-golden", true, true, true);
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../broca-wire/tests/golden/role_describe_service_tier.json");
-        if std::env::var_os("BROCA_REGENERATE_ROLE_REPLIES").is_some() {
-            std::fs::write(&path, serde_json::to_vec(&actual).unwrap()).unwrap();
-        }
-        let expected = std::fs::read(path).unwrap();
-        assert_eq!(
-            serde_json::to_vec(&actual).unwrap(),
-            expected,
-            "the discovery golden must match the daemon's always-on service-tier declaration"
-        );
-        let value: Value = serde_json::from_slice(&expected).unwrap();
-        let describe = cortexkit_role_llm_runner::describe::check_describe(&value).unwrap();
-        assert!(describe.declares(cortexkit_role_llm_runner::capabilities::SERVICE_TIER));
-        return;
-    }
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "conformance_describe_golden_declares_always_on_service_tiers",
-            "--nocapture",
-        ])
-        .env(CHILD, "1")
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let value = serde_json::from_str(include_str!(
+        "../../broca-wire/tests/golden/role_describe.json"
+    ))
+    .unwrap();
+    let describe = cortexkit_role_llm_runner::describe::check_describe(&value).unwrap();
+    assert!(describe.declares(cortexkit_role_llm_runner::capabilities::SERVICE_TIER));
 }

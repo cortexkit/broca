@@ -63,7 +63,7 @@ impl Selection {
     async fn start(name: &str, config: &str, grants: &[u16]) -> Self {
         let config = SessionStorageConfig::parse(config).unwrap();
         let rig = Rig::with_slot(name, |root| {
-            StoreSlot::awaiting_key(root, config.deployment_key_id).creating(config.new_sessions())
+            StoreSlot::awaiting_key(root, None).creating(config.new_sessions())
         })
         .await;
         let listing = Arc::new(ListingCache::default());
@@ -148,7 +148,7 @@ async fn absent_id_uses_the_lowest_readable_key_not_key_one() {
 }
 
 #[tokio::test]
-async fn absent_id_follows_the_listing_and_existing_sessions_keep_their_key() {
+async fn new_sessions_follow_the_lowest_granted_key_and_existing_sessions_keep_their_key() {
     let selection = Selection::start("switch-lowest", "{}", &[2]).await;
     selection.wait_for_keys(&[2]).await;
     let before = selection.create("before", 2).await;
@@ -186,25 +186,7 @@ async fn absent_id_follows_the_listing_and_existing_sessions_keep_their_key() {
 }
 
 #[tokio::test]
-async fn explicit_id_wins_over_a_lower_readable_key() {
-    let config = r#"{"session_storage":{"deployment_key_id":3}}"#;
-    let selection = Selection::start("pinned-three", config, &[1]).await;
-    selection.wait_for_keys(&[1]).await;
-    let Err(error) = selection.rig.opener.store_creating() else {
-        panic!("a lower key cannot replace the pinned key while it is missing");
-    };
-    assert!(is_key_unavailable(&error), "{error:?}");
-    let health = health_of(&selection.rig.slot);
-    assert_eq!(health["key_id"], 3);
-    assert_eq!(health["loaded"], false);
-    grant(&selection.listing, &[1, 3]);
-    selection.wait_for_keys(&[3]).await;
-    selection.create("new", 3).await;
-    selection.stop().await;
-}
-
-#[tokio::test]
-async fn absent_id_without_grants_refuses_creation_until_a_key_becomes_readable() {
+async fn without_grants_encrypted_creation_waits_for_a_readable_key() {
     let selection = Selection::start("no-grants", "{}", &[]).await;
     let Err(error) = selection.rig.opener.store_creating() else {
         panic!("creation should require a readable deployment key");

@@ -182,7 +182,6 @@ impl Subject {
         write_json(
             &config.join("cortexkit/broca.jsonc"),
             &json!({
-                "session_storage": {"deployment_key_id": 1},
                 "providers": {"cloudflare-workers-ai": {"base_url": base}},
             }),
         );

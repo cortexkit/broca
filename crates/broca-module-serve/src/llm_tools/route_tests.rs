@@ -91,7 +91,6 @@ impl Rig {
             Arc::new(system),
             crate::config::LlmToolsConfig {
                 private_content_providers: vec!["typesafe".into()],
-                ..Default::default()
             },
             Arc::new(NoPrivateContent),
         ));
@@ -256,7 +255,6 @@ fn catalog_rig() -> (LlmTools, Arc<crate::account_routing::ListingCache>) {
         Arc::new(system),
         crate::config::LlmToolsConfig {
             private_content_providers: vec![],
-            ..Default::default()
         },
         Arc::new(NoPrivateContent),
     )
@@ -302,14 +300,12 @@ fn classify_catalog_omits_tool_with_an_unusable_decision_model_login() {
 }
 
 #[test]
-fn classify_catalog_keeps_legacy_bytes_until_first_listing_and_with_a_usable_login() {
+fn classify_catalog_bytes_match_before_first_listing_and_with_a_usable_login() {
     let (tools, cache) = catalog_rig();
-    let legacy =
-        include_str!("../../tests/fixtures/llm-tools/catalog-before-image-references.json")
-            .trim_end();
-    assert_eq!(tools.catalog(&json!({}), None).unwrap().get(), legacy);
+    let expected = include_str!("../../tests/fixtures/llm-tools/classify-catalog.json").trim_end();
+    assert_eq!(tools.catalog(&json!({}), None).unwrap().get(), expected);
     cache.store(listing(vec![credential("typesafe", "active", &["read"])]));
-    assert_eq!(tools.catalog(&json!({}), None).unwrap().get(), legacy);
+    assert_eq!(tools.catalog(&json!({}), None).unwrap().get(), expected);
     cache.store(listing(vec![]));
     assert_eq!(catalog_answer(&tools, false)["tools"], json!([]));
 }

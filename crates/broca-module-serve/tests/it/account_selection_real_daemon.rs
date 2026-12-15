@@ -4874,7 +4874,7 @@ async fn the_real_daemon_creating_plain_sessions_still_refuses_an_encrypted_one_
 /// The missing record is never reported to the vault as an auth failure.
 async fn held_sessions_across_the_deployment_key(encryption: &str) {
     let Some(rig) = Rig::start_with(json!({
-        "session_storage": {"encryption": encryption, "deployment_key_id": 1}
+        "session_storage": {"encryption": encryption}
     }))
     .await
     else {

@@ -377,7 +377,7 @@ async fn legacy_pinned_batch_replays_captured_bytes_on_the_classifier() {
     })).unwrap();
     assert_eq!(
         describe,
-        r#"{"role":"classifier/v1","limits":{"max_items":16,"max_request_bytes":1048576},"models":[{"model":"typesafe/jev-1.13.0","max_questions":64,"max_items":16,"images":null,"price":{"input_per_mtok_usd":0.042,"output_per_mtok_usd":0},"egress_host":"stand-in.invalid"}]}"#
+        r#"{"role":"classifier/v1","limits":{"max_items":16,"max_request_bytes":1048576},"models":[{"model":"typesafe/jev-1.13.0","max_questions":64,"max_items":16,"images":null,"price":{"input_per_mtok_usd":0.042,"output_per_mtok_usd":0},"egress_host":"stand-in.invalid"}],"image_reference":{}}"#
     );
     assert_eq!(
         reply,

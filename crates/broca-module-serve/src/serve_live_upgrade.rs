@@ -217,13 +217,7 @@ pub async fn serve_supervised<H: ServeHandler + 'static>(
         };
         let resume = async {
             check_resume(notice, &result, stop.is_cancelled(), Instant::now())?;
-            let image_references = gate.ready()
-                && services
-                    .system_one
-                    .as_ref()
-                    .is_some_and(|system| system.image_references());
-            let mut manifest =
-                hello_manifest(module_id, &services.consumer_routes, image_references);
+            let mut manifest = hello_manifest(module_id, &services.consumer_routes);
             manifest.ready = Some(gate.ready());
             reconnect(
                 connection_file,

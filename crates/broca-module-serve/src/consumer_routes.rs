@@ -71,8 +71,8 @@ impl ConsumerRoutes {
         ]
     }
 
-    pub fn with_bus_events(mut self, enabled: bool) -> Self {
-        self.bus_events = enabled;
+    pub fn with_bus_events(mut self) -> Self {
+        self.bus_events = true;
         self
     }
 }

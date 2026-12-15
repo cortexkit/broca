@@ -3579,7 +3579,6 @@ fn refused_send_code(error: &ServeError) -> String {
             broca_core::run::ReasoningModeRefusalKind::Problem(problem) => problem.code().into(),
             broca_core::run::ReasoningModeRefusalKind::Transient { .. } => "transient".into(),
         },
-        ServeError::ToolAliasInvalid(_) => "tool_alias_invalid".into(),
         ServeError::ProviderUrlUnresolved(_) => broca_core::run::ProviderUrlUnresolved::CODE.into(),
         ServeError::ServiceTierInvalid { .. } => "invalid_params".into(),
         ServeError::SessionHeld(_) => "session_held".into(),
@@ -3864,7 +3863,6 @@ async fn send_serve_error(
         | ServeError::Open(_, _)
         | ServeError::VariantUnsupported(_)
         | ServeError::ReasoningModeRefused(_)
-        | ServeError::ToolAliasInvalid(_)
         | ServeError::ProviderUrlUnresolved(_)
         | ServeError::DeliveryRefused { .. }
         | ServeError::MoveModelMismatch(_)

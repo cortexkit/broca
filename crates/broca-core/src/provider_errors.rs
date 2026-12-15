@@ -6,6 +6,21 @@ use broca_protocol::{ErrorClass, ProviderError};
 pub const ANTHROPIC_ECHO_SCOPE: &str = "all_assistant_messages";
 pub const LEGACY_ANTHROPIC_ECHO: &str =
     "the frozen Anthropic run uses the retired last-assistant thinking echo";
+pub const LEGACY_TOOL_NAME_ALIASES: &str =
+    "the run recorded operator tool-name aliases that this runner no longer renders";
+
+pub fn legacy_tool_name_aliases_on_route(frozen: &serde_json::Value) -> bool {
+    frozen["tool_name_aliases"]
+        .as_object()
+        .is_some_and(|aliases| !aliases.is_empty())
+}
+
+fn legacy_tool_name_aliases(frozen: &serde_json::Value) -> bool {
+    legacy_tool_name_aliases_on_route(frozen)
+        || frozen
+            .pointer("/refusal_fallback/frozen")
+            .is_some_and(legacy_tool_name_aliases_on_route)
+}
 
 /// Exact replays must examine the stored JSON, not a typed config read for metadata.
 /// A missing `echo_scope` meant only the last assistant. The current renderer may echo every
@@ -102,6 +117,11 @@ pub fn render_identity_error<P: Provider + ?Sized>(
         )
     } else if legacy_anthropic_echo_on_route(frozen_render_config) {
         (LEGACY_ANTHROPIC_ECHO, "frozen_render_config_unverifiable")
+    } else if legacy_tool_name_aliases(frozen_render_config) {
+        (
+            LEGACY_TOOL_NAME_ALIASES,
+            "frozen_render_config_unverifiable",
+        )
     } else if !provider.reproduces_renderer_version(renderer_version) {
         (
             "resume refused: the provider renderer version differs from the version recorded at \

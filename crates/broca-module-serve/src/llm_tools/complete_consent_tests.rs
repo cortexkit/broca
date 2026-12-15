@@ -67,7 +67,6 @@ async fn a_completion_waits_for_consent_and_runs_once_approved() {
             // No provider is approved for the person's private content.
             crate::config::LlmToolsConfig {
                 private_content_providers: vec![],
-                ..Default::default()
             },
             Arc::new(Marked),
         )

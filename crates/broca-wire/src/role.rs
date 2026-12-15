@@ -667,12 +667,10 @@ pub fn broca_role_describe_with_writers(
             ),
         );
     }
-    if broca_protocol::service_tier_enabled() {
-        describe
-            .capabilities
-            .push(cortexkit_role_llm_runner::capabilities::SERVICE_TIER.into());
-        describe = describe.with_service_tiers(service_tiers());
-    }
+    describe
+        .capabilities
+        .push(cortexkit_role_llm_runner::capabilities::SERVICE_TIER.into());
+    describe = describe.with_service_tiers(service_tiers());
     let mut response = RoleDescribeResponse {
         role: describe,
         session_class: SessionClassCapability {
@@ -1653,7 +1651,7 @@ mod pinned_reply_bytes {
         assert_golden(
             broca_role_describe("0.0.0-reader-golden"),
             "role_describe_reader.json",
-            "806f771157b4e95c8756fda0808fe69760a7731b3ff8bd4b33cf7676d692e4ce",
+            "f48b113f545b5d08161cb01b557b61cef617bfd4300ac9e99e0999906d17d5a9",
         );
     }
 
@@ -1856,7 +1854,7 @@ mod pinned_reply_bytes {
     const SEND_REPLY_PENDING_SHA256: &str =
         "64757351eb175035f70b80cb349f0ecc17f83549bd912d17a739a5351f628772";
     const ROLE_DESCRIBE_SHA256: &str =
-        "8678e3321907d60e58840a3b542548f6b87c410952833c13f6863f407db073c3";
+        "8aa3e6cc9acd2b75093b2c0be2e35b888f92935ffa45d55046da3fe612dd7733";
     const RUN_TOOL_CALLS_PAGE_SHA256: &str =
         "6978763bd48c30edffbf61a4b4a0966d7efdfc146b94023f4a36cca4bda0881d";
     const DELIVERED_STEP_SHA256: &str =

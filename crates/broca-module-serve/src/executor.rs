@@ -2315,7 +2315,6 @@ pub struct LiveLoopExecutor {
     /// The operator switches and refusal-resend model mapping for Anthropic OAuth runs.
     /// Consulted only at admission; a resume keeps its recorded policy. Both switches default off.
     anthropic_fallbacks: broca_module_serve::config::AnthropicFallbackConfig,
-    tool_name_aliases: broca_module_serve::config::ToolNameAliasesConfig,
     /// Boot-loaded wait bound shared by routing admission and new account-limit pauses.
     max_same_account_wait: broca_core::SameAccountWait,
     /// Fork attempts whose routing admission `call_fork` couldn't release, by admission id,
@@ -2372,7 +2371,6 @@ impl LiveLoopExecutor {
             routing: None,
             claude_code_install_id: None,
             anthropic_fallbacks: Default::default(),
-            tool_name_aliases: Default::default(),
             max_same_account_wait: Default::default(),
             unreleased_forks: Default::default(),
         }
@@ -2398,14 +2396,6 @@ impl LiveLoopExecutor {
     }
 
     /// Install the operator switches for Anthropic content-filter fallback.
-    pub fn with_tool_name_aliases(
-        mut self,
-        config: broca_module_serve::config::ToolNameAliasesConfig,
-    ) -> Self {
-        self.tool_name_aliases = config;
-        self
-    }
-
     pub fn with_anthropic_fallbacks(
         mut self,
         config: broca_module_serve::config::AnthropicFallbackConfig,
@@ -2926,29 +2916,6 @@ impl LiveLoopExecutor {
         } else {
             None
         };
-        let alias_route = resolution
-            .method
-            .map(|method| format!("{}:{catalog_provider}", method.as_token()));
-        let mut admitted_tools: Vec<_> = job
-            .req
-            .tools
-            .iter()
-            .filter(|tool| job.req.policy_allowed.contains(&tool.name))
-            .cloned()
-            .collect();
-        // Operator aliases cover every declaration the model sees, including runner-owned
-        // tools. Only fresh episodes freeze this map; resumes keep their recorded names.
-        if let Some(so) = &job.req.structured_output {
-            if so.mode == broca_protocol::structured_output::Mode::SubmitTool {
-                admitted_tools.push(broca_provider::structured_output::submit_tool(
-                    so.schema.clone(),
-                ));
-            }
-        }
-        let aliases = alias_route
-            .as_deref()
-            .map(|route| self.tool_name_aliases.for_tools(route, &admitted_tools))
-            .unwrap_or_default();
         let resolve_options = broca_catalog::live::ResolveOptions {
             quota_observer: broca_module_serve::usage_observe::observer(
                 job.req.model.provider_module_id.as_str(),
@@ -2963,7 +2930,6 @@ impl LiveLoopExecutor {
                         .and_then(|prior| prior.config.auth_selection.as_ref())
                 },
             ),
-            tool_name_aliases: fresh_episode.then_some((&admitted_tools, &aliases)),
             media: fresh_episode,
             compaction_media_limits: fresh_episode && job.compaction_media_limits,
             media_profile: job.media_profile.as_deref().filter(|_| fresh_episode),

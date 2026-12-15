@@ -1183,7 +1183,6 @@ async fn route_replies_for_the_callers() {
                 Arc::new(system),
                 crate::config::LlmToolsConfig {
                     private_content_providers: Vec::new(),
-                    ..Default::default()
                 },
                 Arc::new(Unmarked),
             )

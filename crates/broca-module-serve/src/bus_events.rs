@@ -115,7 +115,7 @@ pub fn health() -> serde_json::Value {
         );
         // Milliseconds since the loop began its latest pass. A running loop begins one every
         // quarter second, so a value that keeps growing means a pass is stuck. Null when no
-        // loop has started, which is always the case with `bus_run_events_enabled` off.
+        // loop has started.
         let started = LIVENESS.pass_started_ms.load(Ordering::Relaxed);
         fields.insert(
             "bus_loop_pass_age_ms".into(),
@@ -125,39 +125,6 @@ pub fn health() -> serde_json::Value {
         );
     }
     snapshot
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Config {
-    pub enabled: bool,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self { enabled: true }
-    }
-}
-
-impl Config {
-    /// Its section of broca's settings.
-    pub fn from_settings(settings: &crate::settings::Settings) -> Result<Self, String> {
-        Self::parse(settings.text())
-            .map_err(|error| format!("bus events config {}: {error}", settings.source()))
-    }
-    fn parse(text: &str) -> Result<Self, String> {
-        let text = crate::cache_routing::strip_trailing_commas(
-            &crate::cache_routing::strip_jsonc_comments(text),
-        );
-        let config: serde_json::Map<String, serde_json::Value> =
-            serde_json::from_str(&text).map_err(|e| e.to_string())?;
-        match config.get("bus_run_events_enabled") {
-            None => Ok(Self::default()),
-            Some(value) => value
-                .as_bool()
-                .map(|_legacy| Self::default())
-                .ok_or_else(|| "bus_run_events_enabled must be a boolean".into()),
-        }
-    }
 }
 
 /// The run events of sessions kept in the session store (see [`broca_module::store_run_events`]),
@@ -483,19 +450,16 @@ pub fn now_ms() -> u64 {
 const DRAIN_SLICE: Duration = Duration::from_millis(200);
 
 pub struct Service {
-    pub config: Config,
     pub store: Arc<dyn RunEventStore>,
     pub registry: LineageRegistry,
-    pub connector: Option<Arc<dyn BusConnector>>,
-    /// The run events of sessions in the session store, when they are installed.
-    pub store_events: Option<Arc<StoreRunEvents>>,
+    pub connector: Arc<dyn BusConnector>,
+    pub store_events: Arc<StoreRunEvents>,
     pub stop: CancellationToken,
 }
 
 impl Service {
-    pub fn spawn(self) -> Option<tokio::task::JoinHandle<()>> {
+    pub fn spawn(self) -> tokio::task::JoinHandle<()> {
         let Self {
-            config,
             store,
             registry,
             connector,
@@ -503,11 +467,8 @@ impl Service {
             stop,
         } = self;
         let _ = METRICS.set(store.bus_metrics_arc());
-        if !config.enabled {
-            return None;
-        }
         ENABLED.store(true, Ordering::Relaxed);
-        Some(tokio::spawn(async move {
+        tokio::spawn(async move {
             let mut publisher = None;
             let mut account_known = false;
             let mut refresh_at_ms = 0;
@@ -527,11 +488,7 @@ impl Service {
                 let now = now_ms();
                 if publisher.is_none() && tokio::time::Instant::now() >= retry_at {
                     let result = async {
-                        let connection = connector
-                            .as_ref()
-                            .ok_or("run event bus transport is not installed")?
-                            .connect()
-                            .await?;
+                        let connection = connector.connect().await?;
                         let account = &connection.account;
                         for name in [
                             "run.started",
@@ -577,8 +534,8 @@ impl Service {
                     publisher = None;
                     retry_at = tokio::time::Instant::now();
                 }
-                if let Some(events) = store_events.as_ref().filter(|_| account_known) {
-                    let events = Arc::clone(events);
+                if account_known {
+                    let events = Arc::clone(&store_events);
                     let _ = broca_diagnostics::spawn_blocking(
                         broca_diagnostics::JobKind::StoreWrite,
                         move || events.record_waiting(now),
@@ -642,9 +599,7 @@ impl Service {
                     }
                     progress_at = tokio::time::Instant::now() + Duration::from_secs(30);
                     let active = registry.active_event_sessions();
-                    if let Some(events) = &store_events {
-                        events.keep_positions(&active.iter().cloned().collect());
-                    }
+                    store_events.keep_positions(&active.iter().cloned().collect());
                     for session in active {
                         if let Ok(StatusResponse::Active { run_id, .. }) =
                             registry.status(&session).await
@@ -666,10 +621,7 @@ impl Service {
                                     continue;
                                 }
                                 // A session beats at its last durable record.
-                                let Some((epoch, seq)) = store_events
-                                    .as_ref()
-                                    .and_then(|events| events.position(&session))
-                                else {
+                                let Some((epoch, seq)) = store_events.position(&session) else {
                                     continue;
                                 };
                                 if seq == 0 {
@@ -711,7 +663,7 @@ impl Service {
                     progress.prune();
                 }
             }
-        }))
+        })
     }
 }
 
@@ -743,28 +695,9 @@ pub(crate) mod tests {
     use super::*;
 
     #[test]
-    fn bus_events_stay_on_when_the_legacy_switch_is_false() {
-        for text in [
-            "{}",
-            r#"{"bus_run_events_enabled":false}"#,
-            r#"{"bus_run_events_enabled":true}"#,
-        ] {
-            assert!(Config::parse(text).unwrap().enabled, "{text}");
-        }
-        assert!(Config::default().enabled);
-        for value in ["1", "null", r#""true""#] {
-            assert!(Config::parse(&format!(r#"{{"bus_run_events_enabled":{value}}}"#)).is_err());
-        }
-    }
-
-    #[test]
-    fn bus_event_consumer_declaration_tracks_the_switch() {
+    fn bus_event_consumer_declaration_names_the_message_bus() {
         use subc_protocol::manifest::ConsumerRole;
-        let has_bus = |enabled| {
-            crate::consumer_routes::ConsumerRoutes::default().with_bus_events(enabled).consumer_roles().iter().any(|role| matches!(role,ConsumerRole::ServiceClient {of} if of.iter().any(|id|id=="ckbus")))
-        };
-        assert!(!has_bus(false));
-        assert!(has_bus(true));
+        assert!(crate::consumer_routes::ConsumerRoutes::default().with_bus_events().consumer_roles().iter().any(|role| matches!(role,ConsumerRole::ServiceClient {of} if of.iter().any(|id|id=="ckbus"))));
     }
 
     /// A session in the session store hands its run events to [`StoreRunEvents`]. Before the

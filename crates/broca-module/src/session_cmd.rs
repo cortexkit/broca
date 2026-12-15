@@ -319,7 +319,6 @@ pub enum SendOutcome {
     /// The send's reasoning mode can't run on its model and route, or a prerequisite of the
     /// mode couldn't be read just now; nothing was written.
     ReasoningModeRefused(broca_core::run::ReasoningModeRefusal),
-    ToolAliasInvalid(broca_core::run::ToolAliasInvalid),
     ProviderUrlUnresolved(broca_core::run::ProviderUrlUnresolved),
     Upload(broca_core::media_uploads::UploadError),
     MediaTooLarge(cortexkit_role_llm_runner::errors::MediaTooLargeDetail),

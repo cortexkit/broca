@@ -114,10 +114,9 @@ A session's cipher mode is chosen when it is created and recorded in its head.
   id, so a wrapped key copied into another head fails to unwrap. The head itself is readable and
   authenticated with the data key.
 - **Deployment keys** come from the vault (`opaque:broca-deployment:<key-id>`) and stay in
-  memory. `session_storage.deployment_key_id` pins the key for new encrypted data. If omitted,
-  broca uses the lowest-numbered readable key in its scoped vault listing. A listing refresh can
-  switch new writes to a lower key without a restart. On a single computer with key 1 as the
-  lowest readable key, nothing changes. Existing session heads and expiry markers name the key
+  memory. broca uses the lowest-numbered readable key in its scoped vault listing for new
+  encrypted data. A listing refresh can switch new writes to a lower key without a restart.
+  Existing session heads and expiry markers name the key
   that locked them. Setup references carry only a content digest. To find an encrypted setup part,
   broca derives its storage name from the digest under each loaded key, starting with the key used
   for new writes. A missing encrypted part is retryable while a granted key is still loading; once

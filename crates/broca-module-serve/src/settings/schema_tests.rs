@@ -6,8 +6,7 @@ use subc_config::{Layer, Schema, ValidationContext};
 
 use super::{Settings, SCHEMA};
 use crate::config::{
-    AnthropicFallbackConfig, ImportConfig, ServiceTierConfig, SessionStorageConfig,
-    StorageSyncConfig,
+    AnthropicFallbackConfig, ImportConfig, SessionStorageConfig, StorageSyncConfig,
 };
 
 fn schema() -> Schema {
@@ -21,11 +20,10 @@ fn context() -> ValidationContext {
 
 /// The keys whose shape or meaning the schema changes: today's readers can't read their schema
 /// defaults, or read them as something else.
-const NEW_SHAPES: [&str; 7] = [
+const NEW_SHAPES: [&str; 6] = [
     "account_selection",
     "import",
     "max_same_account_wait",
-    "tool_name_aliases",
     "cache",
     "billing",
     "context_management",
@@ -54,10 +52,8 @@ fn the_schema_defaults_are_the_readers_defaults() {
     }
     same!(
         StorageSyncConfig,
-        ServiceTierConfig,
         SessionStorageConfig,
         AnthropicFallbackConfig,
-        crate::bus_events::Config,
         crate::session_class::BackupClasses,
     );
     let providers = |settings| {
@@ -70,16 +66,8 @@ fn the_schema_defaults_are_the_readers_defaults() {
     let tools = |settings| crate::config::LlmToolsConfig::from_settings(settings).unwrap();
     let (schema_tools, empty_tools) = (tools(&from_schema), tools(&empty));
     assert_eq!(
-        (
-            schema_tools.advertise_tags,
-            schema_tools.image_references,
-            schema_tools.private_content_providers
-        ),
-        (
-            empty_tools.advertise_tags,
-            empty_tools.image_references,
-            empty_tools.private_content_providers
-        ),
+        schema_tools.private_content_providers,
+        empty_tools.private_content_providers,
     );
 }
 
@@ -111,9 +99,7 @@ fn the_new_shapes_default_to_what_broca_does_today() {
         defaults["context_management"],
         json!({"default": {"kind": "none"}, "projects": {}})
     );
-    for key in ["tool_name_aliases", "providers"] {
-        assert_eq!(defaults[key], json!({}), "{key}");
-    }
+    assert_eq!(defaults["providers"], json!({}));
     assert_eq!(defaults["cache"], json!({"provider_ttl": {}}));
     // Empty roots will mean broca's own import folder, as an absent list does today. Today an
     // empty list means no folder at all.
@@ -137,14 +123,11 @@ fn the_new_shapes_default_to_what_broca_does_today() {
 #[test]
 fn a_file_in_todays_unchanged_shapes_is_a_valid_user_layer() {
     let file = json!({
-        "bus_run_events_enabled": true,
-        "service_tier": {"enabled": false},
         "storage_sync": {"full_flush": false},
-        "llm_tools": {"advertise_tags": false, "image_references": false},
         "backup_classes": ["head", "worker"],
         "providers": {"typesafe": {"base_url": "http://127.0.0.1:9/v1"}},
         "anthropic_fallbacks": {"mode": "server"},
-        "session_storage": {"deployment_key_id": 1, "encryption": "on"},
+        "session_storage": {"encryption": "on"},
     });
     schema()
         .validate_layer(Layer::User, &file, &context())
@@ -170,10 +153,6 @@ fn a_file_in_todays_unchanged_shapes_is_a_valid_user_layer() {
 fn every_new_shape_takes_each_of_its_forms() {
     let file = json!({
         "max_same_account_wait": 60,
-        "tool_name_aliases": {
-            "oauth:anthropic": {"kind": "names", "names": {"read": "Read"}},
-            "chatgpt:openai": {"kind": "prefix_all", "prefix": "mcp_"},
-        },
         "cache": {"provider_ttl": {
             "anthropic": {"kind": "markers", "primary": "1h", "ephemeral": "5m"},
             "openai": {"kind": "retention", "retention": "24h"},
@@ -295,57 +274,46 @@ fn visible_settings_carry_their_level_section_order_and_plain_title() {
 }
 
 #[test]
-fn hidden_legacy_keys_still_load_without_changing_always_on_behaviour() {
-    let file = json!({
-        "bus_run_events_enabled": false,
-        "service_tier": {"enabled": false},
-        "llm_tools": {"advertise_tags": false, "image_references": false},
-        "tool_name_aliases": {
-            "oauth:anthropic": {"kind": "names", "names": {"read": "Read"}}
-        },
-        "session_storage": {"deployment_key_id": 7, "encryption": "on"},
-    });
-    schema()
-        .validate_layer(Layer::User, &file, &context())
-        .unwrap();
-    for path in [
-        "/bus_run_events_enabled",
-        "/service_tier/enabled",
-        "/llm_tools/advertise_tags",
-        "/llm_tools/image_references",
-        "/tool_name_aliases",
-        "/session_storage/deployment_key_id",
+fn retired_settings_are_refused_by_name() {
+    for (file, path, key) in [
+        (
+            json!({"bus_run_events_enabled": false}),
+            "/bus_run_events_enabled",
+            "bus_run_events_enabled",
+        ),
+        (
+            json!({"service_tier": {"enabled": false}}),
+            "/service_tier",
+            "service_tier.enabled",
+        ),
+        (
+            json!({"llm_tools": {"advertise_tags": false}}),
+            "/llm_tools",
+            "llm_tools.advertise_tags",
+        ),
+        (
+            json!({"llm_tools": {"image_references": false}}),
+            "/llm_tools",
+            "llm_tools.image_references",
+        ),
+        (
+            json!({"tool_name_aliases": {"oauth:anthropic": {"kind": "names", "names": {"read": "Read"}}}}),
+            "/tool_name_aliases",
+            "tool_name_aliases",
+        ),
+        (
+            json!({"session_storage": {"deployment_key_id": 7, "encryption": "on"}}),
+            "/session_storage/deployment_key_id",
+            "deployment_key_id",
+        ),
     ] {
-        let setting = path
-            .split('/')
-            .skip(1)
-            .fold(super::schema_document(), |node, segment| {
-                &node["properties"][segment]
-            });
-        assert_eq!(setting["x-ck-hidden"], true, "{path}");
+        let refusal = super::review::review(&schema(), &file).unwrap_err();
+        assert_eq!(refusal.path, path, "{file}: {refusal:?}");
+        let error = Settings::parse(&file.to_string())
+            .and_then(|settings| SessionStorageConfig::from_settings(&settings))
+            .unwrap_err();
+        assert!(error.contains(key), "{file}: {error}");
     }
-    let settings = Settings::parse(&file.to_string()).unwrap();
-    assert!(
-        crate::bus_events::Config::from_settings(&settings)
-            .unwrap()
-            .enabled
-    );
-    assert!(ServiceTierConfig::from_settings(&settings).unwrap().enabled);
-    let tools = crate::config::LlmToolsConfig::from_settings(&settings).unwrap();
-    assert!(tools.advertise_tags && tools.image_references);
-    assert_eq!(
-        SessionStorageConfig::from_settings(&settings)
-            .unwrap()
-            .deployment_key_id,
-        Some(7)
-    );
-    assert_eq!(
-        crate::config::ToolNameAliasesConfig::from_settings(&settings)
-            .unwrap()
-            .0
-            .len(),
-        1
-    );
 }
 
 #[test]
@@ -363,9 +331,7 @@ fn dependency_hints_name_what_each_setting_needs() {
             Layer::User,
             &json!({
                 "storage_sync": {"full_flush": true},
-                "bus_run_events_enabled": true,
                 "backup_classes": ["head"],
-                "session_storage": {"deployment_key_id": 1, "encryption": "on"},
             }),
             &context(),
         )
@@ -385,23 +351,15 @@ fn dependency_hints_name_what_each_setting_needs() {
         json!(["macos"])
     );
     assert_eq!(
-        hint("/bus_run_events_enabled", "x-ck-requires"),
-        json!(["message-bus/v1"])
-    );
-    assert_eq!(
         hint("/backup_classes", "x-ck-requires"),
         json!(["backup/v1"])
-    );
-    assert_eq!(
-        hint("/session_storage/deployment_key_id", "x-ck-shown-when"),
-        json!({"setting": "/session_storage/encryption", "equals": "on"})
     );
 }
 
 #[test]
 fn a_shown_when_hint_must_point_at_a_real_leaf() {
     let mut broken = super::schema_document().clone();
-    broken["properties"]["session_storage"]["properties"]["deployment_key_id"]["x-ck-shown-when"] =
+    broken["properties"]["storage_sync"]["properties"]["full_flush"]["x-ck-shown-when"] =
         json!({"setting": "/no_such_setting", "equals": "on"});
     assert!(
         Schema::new(broken).is_err(),
@@ -411,7 +369,7 @@ fn a_shown_when_hint_must_point_at_a_real_leaf() {
 
 #[test]
 fn only_the_user_layer_may_set_broca() {
-    let file = json!({"bus_run_events_enabled": true});
+    let file = json!({"chatgpt_force_https": true});
     for layer in [Layer::Workspace, Layer::Project] {
         assert!(schema().validate_layer(layer, &file, &context()).is_err());
     }

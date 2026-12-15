@@ -125,23 +125,8 @@ pub struct ToolNameMap {
 }
 
 impl ToolNameMap {
-    /// Compose operator-selected names with the existing provider-grammar allocation. Allocating
-    /// after substitution reserves explicit aliases before generated names can occupy their bytes.
-    pub fn build_with_aliases(
-        tools: &[Tool],
-        prompt: &[Message],
-        aliases: &BTreeMap<String, String>,
-    ) -> Self {
-        Self::build_with_aliases_in(tools, prompt, aliases, NameGrammar::Any)
-    }
-
-    /// [`Self::build_with_aliases`], allocating names under `grammar`.
-    pub fn build_with_aliases_in(
-        tools: &[Tool],
-        prompt: &[Message],
-        aliases: &BTreeMap<String, String>,
-        grammar: NameGrammar,
-    ) -> Self {
+    /// Build a grammar map that includes inline declarations without renaming earlier tools.
+    pub fn build_with_inline_in(tools: &[Tool], prompt: &[Message], grammar: NameGrammar) -> Self {
         let first_inline = prompt
             .iter()
             .position(|message| message.tool_addition.is_some())
@@ -156,90 +141,36 @@ impl ToolNameMap {
         for message in &prompt[..first_inline] {
             names.extend(calls(message));
         }
-        let original = Self::from_names_in(names, grammar);
-        let mut map = if aliases.is_empty() {
-            original
-        } else {
-            original.with_aliases(aliases, grammar)
-        };
+        let mut map = Self::from_names_in(names, grammar);
         // Keep names already on the wire. Once an inline declaration exists, later calls
         // and declarations claim names in conversation order, without reallocating earlier ones.
         for message in &prompt[first_inline..] {
             if let Some(addition) = &message.tool_addition {
                 for part in &addition.parts {
                     if let crate::tool_addition::AdditionPart::Tool(tool) = part {
-                        map.append_name(&tool.name, aliases, grammar);
+                        map.append_name(&tool.name, grammar);
                     }
                 }
             }
             for call in calls(message) {
-                map.append_name(call, aliases, grammar);
+                map.append_name(call, grammar);
             }
         }
         map
     }
 
-    fn with_aliases(self, aliases: &BTreeMap<String, String>, grammar: NameGrammar) -> Self {
-        let names: Vec<_> = self.canonical_to_wire.into_keys().collect();
-        let mut reserved: BTreeSet<_> = names
-            .iter()
-            .cloned()
-            .chain(aliases.values().cloned())
-            .collect();
-        let intermediate: BTreeMap<_, _> = names
-            .iter()
-            .map(|name| {
-                let wire = if let Some(alias) = aliases.get(name) {
-                    alias.clone()
-                } else if aliases.values().any(|alias| alias == name) {
-                    // A tool no longer declared can still appear in history. Its canonical name
-                    // must not steal a newly configured alias's reverse mapping.
-                    let mut attempt = 0;
-                    loop {
-                        let candidate = alias_for_attempt_in(name, attempt, grammar);
-                        if reserved.insert(candidate.clone()) {
-                            break candidate;
-                        }
-                        attempt += 1;
-                    }
-                } else {
-                    name.clone()
-                };
-                (name.clone(), wire)
-            })
-            .collect();
-        let substituted = Self::from_names_in(intermediate.values(), grammar);
-        let mut map = Self::default();
-        for canonical in names {
-            let wire = substituted.wire_name(&intermediate[&canonical]).to_owned();
-            map.canonical_to_wire
-                .insert(canonical.clone(), wire.clone());
-            map.wire_to_canonical.insert(wire, canonical);
-        }
-        map
-    }
-
-    fn append_name(
-        &mut self,
-        canonical: &str,
-        aliases: &BTreeMap<String, String>,
-        grammar: NameGrammar,
-    ) {
+    fn append_name(&mut self, canonical: &str, grammar: NameGrammar) {
         if self.canonical_to_wire.contains_key(canonical) {
             return;
         }
-        let desired = aliases.get(canonical).map_or(canonical, String::as_str);
-        let wire = if is_valid_wire_name_in(desired, grammar)
-            && !self.wire_to_canonical.contains_key(desired)
+        let wire = if is_valid_wire_name_in(canonical, grammar)
+            && !self.wire_to_canonical.contains_key(canonical)
         {
-            desired.to_owned()
+            canonical.to_owned()
         } else {
             (0..)
-                .map(|attempt| alias_for_attempt_in(desired, attempt, grammar))
-                .find(|candidate| {
-                    !self.wire_to_canonical.contains_key(candidate)
-                        && !aliases.values().any(|alias| alias == candidate)
-                })
+                .map(|attempt| alias_for_attempt_in(canonical, attempt, grammar))
+                .find(|candidate| !self.wire_to_canonical.contains_key(candidate))
                 .expect("tool-name alias probe space exhausted")
         };
         self.canonical_to_wire
@@ -455,9 +386,8 @@ mod tests {
                 input_schema: json!({"type":"object"}).into(),
             })],
         });
-        let map = |prompt: &[Message]| {
-            ToolNameMap::build_with_aliases_in(&[], prompt, &BTreeMap::new(), NameGrammar::Any)
-        };
+        let map =
+            |prompt: &[Message]| ToolNameMap::build_with_inline_in(&[], prompt, NameGrammar::Any);
         let before = map(std::slice::from_ref(&note));
         let collision = before.wire_name("mcp.a/search").to_owned();
         let later = Message::new(

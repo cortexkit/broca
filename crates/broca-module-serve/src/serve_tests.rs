@@ -1236,32 +1236,6 @@ async fn variant_unsupported_error_body_pins_wire_bytes() {
 }
 
 #[tokio::test]
-async fn tool_alias_invalid_error_body_names_tool_and_permanent_class() {
-    let refusal = broca_core::run::ToolAliasInvalid {
-        tool: "bash".into(),
-        reason: "alias collides".into(),
-    };
-    assert_eq!(
-        broca_core::RunError::ToolAliasInvalid(refusal.clone()).admission_error_class(),
-        broca_protocol::error::ErrorClass::Permanent
-    );
-    let (tx, mut rx) = broca_diagnostics::channel(1, Arc::default());
-    send_serve_error(
-        &tx,
-        PROTOCOL_VERSION,
-        7,
-        3,
-        11,
-        &ServeError::ToolAliasInvalid(refusal),
-    )
-    .await
-    .unwrap();
-    let frame = rx.recv().await.unwrap();
-    assert_eq!(frame.header.ty, FrameType::Error);
-    assert_eq!(frame.body.as_slice(), br#"{"code":"tool_alias_invalid","message":"tool_alias_invalid: tool \"bash\": alias collides","detail":{"class":"permanent","tool":"bash"}}"#);
-}
-
-#[tokio::test]
 async fn reply_too_large_detail_bytes_match_published_vectors() {
     let vector = cortexkit_role_llm_runner::vectors::FILES
         .iter()

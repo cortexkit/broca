@@ -49,26 +49,6 @@ fn the_same_account_wait_converts_to_minutes() {
 }
 
 #[test]
-fn tool_name_aliases_take_their_tagged_form() {
-    converts(
-        json!({"tool_name_aliases": {
-            "oauth:anthropic": {"names": {"read": "Read"}},
-            "chatgpt:openai": {"prefix_all": "mcp_"},
-        }}),
-        json!({"tool_name_aliases": {
-            "oauth:anthropic": {"kind": "names", "names": {"read": "Read"}},
-            "chatgpt:openai": {"kind": "prefix_all", "prefix": "mcp_"},
-        }}),
-    );
-    for refused in [
-        json!({"tool_name_aliases": {"r": {"names": {}, "prefix_all": "x"}}}),
-        json!({"tool_name_aliases": {"r": {"other": 1}}}),
-    ] {
-        assert!(convert(&object(refused.clone())).is_err(), "{refused}");
-    }
-}
-
-#[test]
 fn cache_rows_take_their_tagged_form() {
     converts(
         json!({"cache": {"provider_ttl": {
@@ -159,12 +139,12 @@ fn removed_keys_go_with_a_note_each() {
         "session_conversion": {"enabled": false},
         "account_limit_pause": true,
         "compaction_signals": false,
-        "bus_run_events_enabled": true,
+        "chatgpt_force_https": true,
     })))
     .unwrap();
     assert_eq!(
         Value::Object(converted.document),
-        json!({"bus_run_events_enabled": true})
+        json!({"chatgpt_force_https": true})
     );
     assert_eq!(converted.notes.len(), 6, "{:?}", converted.notes);
 }
@@ -175,7 +155,7 @@ fn removed_classifier_routing_is_rewritten_with_a_notice() {
         r#"{
             // Settings from a build that let operators disable decision routing.
             "classifier_routing": {"enabled": false},
-            "bus_run_events_enabled": true,
+            "chatgpt_force_https": true,
         }"#,
     )
     .unwrap()
@@ -188,10 +168,7 @@ fn removed_classifier_routing_is_rewritten_with_a_notice() {
         .unwrap()
         .is_none());
     let settings = super::super::Settings::parse(&text).unwrap();
-    assert_eq!(
-        settings.keys().collect::<Vec<_>>(),
-        ["bus_run_events_enabled"]
-    );
+    assert_eq!(settings.keys().collect::<Vec<_>>(), ["chatgpt_force_https"]);
     let document = serde_json::from_str(settings.text()).unwrap();
     super::super::schema()
         .validate_layer(
@@ -217,9 +194,7 @@ fn import_roots_pass_through() {
 #[test]
 fn keys_in_unchanged_shapes_pass_through() {
     let file = json!({
-        "bus_run_events_enabled": true,
-        "service_tier": {"enabled": true},
-        "llm_tools": {"advertise_tags": true},
+        "storage_sync": {"full_flush": true},
         "anthropic_fallbacks": {"mode": "server"},
         "providers": {"typesafe": {"base_url": "http://127.0.0.1:9/v1"}},
     });
@@ -255,12 +230,12 @@ fn removed_fallback_switches_keep_their_choice_as_the_mode() {
     ] {
         let converted = convert(&object(json!({
             "anthropic_fallbacks": block.clone(),
-            "bus_run_events_enabled": true,
+            "chatgpt_force_https": true,
         })))
         .unwrap();
         assert_eq!(
             Value::Object(converted.document.clone()),
-            json!({"anthropic_fallbacks": {"mode": mode}, "bus_run_events_enabled": true}),
+            json!({"anthropic_fallbacks": {"mode": mode}, "chatgpt_force_https": true}),
             "{block}"
         );
         assert!(
@@ -301,11 +276,8 @@ fn removed_fallback_switches_keep_their_choice_as_the_mode() {
 fn a_file_in_the_shapes_in_use_converts_and_validates() {
     let converted = convert(&object(json!({
         "anthropic_fallbacks": {"server_side": true, "refusal_resend": {"enabled": true}},
-        "bus_run_events_enabled": true,
-        "llm_tools": {"advertise_tags": true, "image_references": true},
-        "service_tier": {"enabled": true},
+        "backup_classes": ["head", "worker"],
         "session_conversion": {"archives": false, "live_at_startup": false},
-        "tool_name_aliases": {"oauth:example": {"prefix_all": "client_"}},
         "vault": {"credential_ids": {"apikey:example-route": "apikey:example"}},
         "wal_archive_idle_retention_days": 7,
     })))
@@ -315,13 +287,10 @@ fn a_file_in_the_shapes_in_use_converts_and_validates() {
         // Both fallback switches in the file were on; the resend's choice is kept as the mode.
         json!({
             "anthropic_fallbacks": {"mode": "client"},
-            "bus_run_events_enabled": true,
-            "llm_tools": {"advertise_tags": true, "image_references": true},
-            "service_tier": {"enabled": true},
-            "tool_name_aliases": {"oauth:example": {"kind": "prefix_all", "prefix": "client_"}},
+            "backup_classes": ["head", "worker"],
         })
     );
-    assert_eq!(converted.notes.len(), 7, "{:?}", converted.notes);
+    assert_eq!(converted.notes.len(), 6, "{:?}", converted.notes);
     let schema = Schema::new(serde_json::from_str(super::super::SCHEMA).unwrap()).unwrap();
     schema
         .validate_layer(

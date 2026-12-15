@@ -32,8 +32,8 @@ pub const ANTHROPIC_SIGNED_FLOOR_VERSION: u32 = 4;
 /// The set is sorted, so the order the caller declared the tools in (which the request keeps)
 /// doesn't count, and a duplicate counts once. Broca-side metadata (the tool's module, execution
 /// mode and reply deadline) is never sent, so it doesn't count either. From the run's frozen
-/// render config come options that change what the provider sees: an operator alias
-/// renames a tool on the wire, and a run admitted with a `submit_tool` structured output offers
+/// render config come options that changed what the provider saw in that episode: a legacy
+/// operator alias renamed a tool on the wire, and a run admitted with a `submit_tool` structured output offers
 /// the `submit_result` tool besides its own, marked `strict` when its schema is delivered
 /// strictly. Each run's admission decides that delivery from the model catalog's
 /// `capability.structured_output` fact for the route: strict only when the fact says the route

@@ -52,7 +52,6 @@ pub(super) fn admit(
     scope: &SendScope,
     arguments: &RawValue,
     call_key: Option<&str>,
-    image_references: bool,
 ) -> Result<Admission, Refusal> {
     let (scope, stamped) = admit_scope(principal, scope)?;
     let value: Value = serde_json::from_str(arguments.get())
@@ -82,12 +81,7 @@ pub(super) fn admit(
     }
     let request: classify::Request = serde_json::from_str(arguments.get())
         .map_err(|e| Refusal::invalid_params("arguments", e.to_string()))?;
-    (if image_references {
-        classify::validate_request_with_image_references(&request)
-    } else {
-        classify::validate_request(&request)
-    })
-    .map_err(|e| match e {
+    classify::validate_request_with_image_references(&request).map_err(|e| match e {
         cortexkit_llm_tools::ValidationError::Role(refusal) => refusal,
         cortexkit_llm_tools::ValidationError::NegativeCost { field } => {
             Refusal::invalid_params(field, "cost must not be negative")
@@ -275,14 +269,8 @@ mod contract03_tests {
             parent_state: None,
         });
         let arguments = serde_json::value::to_raw_value(&serde_json::json!({"item":{"state":"invented"},"questions":{"q":{"type":"noul","instructions":"true?"}},"max_cost_usd":1.0})).unwrap();
-        let admitted = admit(
-            Some(&principal),
-            &scope,
-            &arguments,
-            Some("missing-model"),
-            false,
-        )
-        .expect("unpinned tool call is admitted for routing");
+        let admitted = admit(Some(&principal), &scope, &arguments, Some("missing-model"))
+            .expect("unpinned tool call is admitted for routing");
         assert!(admitted.model().is_none());
         assert_eq!(
             admitted.routing_consumer.as_deref(),

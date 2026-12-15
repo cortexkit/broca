@@ -93,12 +93,12 @@ fn a_schema_refusal_passes_through() {
 fn a_valid_view_passes_with_its_sources() {
     let tuple = review(
         &schema(),
-        &json!({"service_tier": {"enabled": true}, "chatgpt_force_https": true}),
+        &json!({"storage_sync": {"full_flush": true}, "chatgpt_force_https": true}),
     )
     .unwrap();
-    assert_eq!(tuple.effective["service_tier"]["enabled"], json!(true));
+    assert_eq!(tuple.effective["storage_sync"]["full_flush"], json!(true));
     assert!(tuple.sources.iter().any(
-        |(path, layer)| path.starts_with("/service_tier") && *layer == subc_config::Layer::User
+        |(path, layer)| path.starts_with("/storage_sync") && *layer == subc_config::Layer::User
     ));
 }
 
@@ -147,7 +147,7 @@ mod requests {
         let request = ConfigReviewRequest::new(
             1,
             vec![user_file(Some(
-                "{\n  // outage switch\n  \"chatgpt_force_https\": true,\n  \"service_tier\": {\"enabled\": true},\n}\n",
+                "{\n  // outage switch\n  \"chatgpt_force_https\": true,\n  \"storage_sync\": {\"full_flush\": true},\n}\n",
             ))],
             Some(base),
         );
@@ -155,7 +155,7 @@ mod requests {
         assert!(reply.refusals.is_empty(), "{:?}", reply.refusals);
         let mut paths = changed_paths(&reply);
         paths.sort_unstable();
-        assert_eq!(paths, ["/chatgpt_force_https", "/service_tier/enabled"]);
+        assert_eq!(paths, ["/chatgpt_force_https", "/storage_sync/full_flush"]);
         for field in &reply.fields {
             assert_eq!(field.old_source, Layer::Default);
             assert_eq!(field.new_source, Layer::User);
@@ -169,7 +169,7 @@ mod requests {
 
     #[test]
     fn the_approved_file_again_changes_nothing() {
-        let user = json!({"service_tier": {"enabled": true}});
+        let user = json!({"storage_sync": {"full_flush": true}});
         let request = ConfigReviewRequest::new(
             1,
             vec![user_file(Some(&user.to_string()))],

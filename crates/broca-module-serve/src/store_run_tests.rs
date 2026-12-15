@@ -220,7 +220,7 @@ async fn a_store_session_runs_through_the_production_executor() {
     std::fs::create_dir_all(&root).unwrap();
     // The provider resolves as production resolves it: from the catalog, its endpoint moved
     // to the fixture by the operator's provider override, its API key from the vault.
-    let _catalog = install_alias_catalog();
+    let _catalog = install_deepseek_test_catalog();
     let daemon = CapturingVaultDaemon::start(&root).await;
     let executor = executor_with_capturing_vault(&root, &daemon)
         .await
@@ -596,7 +596,7 @@ async fn a_store_run_refused_by_routing_starts_then_ends_with_the_refusal() {
         .join(format!("store-run-routing-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
     std::fs::create_dir_all(&root).unwrap();
-    let _catalog = install_alias_catalog();
+    let _catalog = install_deepseek_test_catalog();
     let daemon = CapturingVaultDaemon::start(&root).await;
     let mut executor = executor_with_capturing_vault(&root, &daemon)
         .await

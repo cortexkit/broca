@@ -81,16 +81,6 @@ pub fn convert(document: &Map<String, Value>) -> Result<Converted, String> {
             notes.push("rewrote max_same_account_wait as a number of minutes".into());
         }
     }
-    if let Some(routes) = document.get_mut("tool_name_aliases") {
-        for (route, aliases) in object_mut(routes, "tool_name_aliases")? {
-            if let Some(tagged) = alias_route(aliases, route)? {
-                *aliases = tagged;
-                notes.push(format!(
-                    "rewrote tool_name_aliases.{route} in its tagged form"
-                ));
-            }
-        }
-    }
     if let Some(rows) = document
         .get_mut("cache")
         .and_then(|cache| cache.get_mut("provider_ttl"))
@@ -203,26 +193,6 @@ fn same_account_wait(value: &Value) -> Result<Option<Value>, String> {
         Value::Number(minutes) if minutes.as_u64().is_some() => Ok(None),
         value => Err(format!(
             "max_same_account_wait must be a number of minutes or an older tagged wait, got {value}"
-        )),
-    }
-}
-
-/// The tagged form of one route's tool name aliases.
-fn alias_route(value: &Value, route: &str) -> Result<Option<Value>, String> {
-    if tagged(value) {
-        return Ok(None);
-    }
-    let object = value
-        .as_object()
-        .filter(|object| object.len() == 1)
-        .ok_or_else(|| {
-            format!("tool_name_aliases.{route} must be {{\"names\": …}} or {{\"prefix_all\": …}}")
-        })?;
-    match (object.get("names"), object.get("prefix_all")) {
-        (Some(names), None) => Ok(Some(json!({"kind": "names", "names": names}))),
-        (None, Some(prefix)) => Ok(Some(json!({"kind": "prefix_all", "prefix": prefix}))),
-        _ => Err(format!(
-            "tool_name_aliases.{route} must be {{\"names\": …}} or {{\"prefix_all\": …}}"
         )),
     }
 }

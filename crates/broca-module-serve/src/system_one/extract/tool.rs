@@ -81,13 +81,7 @@ impl Extractor {
                 "an extraction tool call needs one item and a ceiling",
             ));
         }
-        check_request_limits(
-            &request,
-            &self.model_entry(None),
-            &limits,
-            self.service.image_references(),
-        )
-        .map_err(item_field)?;
+        check_request_limits(&request, &self.model_entry(None), &limits).map_err(item_field)?;
         Ok(request)
     }
 

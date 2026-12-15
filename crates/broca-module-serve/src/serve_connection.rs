@@ -214,19 +214,9 @@ where
     let module_id = &services.module_id;
     let health_registry = &services.health_registry;
     let scope_describer = services.scope_describer.as_deref();
-    let image_references = services
-        .system_one
-        .as_ref()
-        .is_some_and(|system| system.image_references());
     let (ack, gate) = match registered {
         None => {
-            send_hello(
-                &writer,
-                module_id,
-                &services.consumer_routes,
-                image_references,
-            )
-            .await?;
+            send_hello(&writer, module_id, &services.consumer_routes).await?;
             let _phase = stall::enter(Phase::AwaitFrame).await;
             (expect_hello_ack(read_half).await?, None)
         }
@@ -252,8 +242,7 @@ where
     if let Some(gate) = routes.gate.clone() {
         // The daemon's answers reach the gate through this loop, so it runs beside it. A refused
         // readiness ends the loop, and broca restarts.
-        let provides =
-            hello_manifest(module_id, &services.consumer_routes, image_references).provides;
+        let provides = hello_manifest(module_id, &services.consumer_routes).provides;
         let writer = writer.clone();
         let resumed = upgrade.and_then(live_upgrade::Generation::on_started);
         let config_gate = ack

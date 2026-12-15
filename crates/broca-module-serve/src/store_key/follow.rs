@@ -21,7 +21,7 @@ impl KeyLoader {
         Fut: Future<Output = ()>,
     {
         let Some(source) = self.source.clone() else {
-            self.run_direct(registry).await;
+            self.recover_without_vault(&registry).await;
             return;
         };
         let stopping = registry.stopping_signal();
@@ -89,7 +89,6 @@ impl KeyLoader {
         let mut left = Left::Everything;
         let mut changed = listing.watch();
         let mut retry = BTreeMap::<u16, (Instant, Duration)>::new();
-        let configured_id = self.slot.configured_key_id();
         let mut selected = None;
         let mut warned_no_grants = false;
         'load: while !stopping.is_cancelled() {
@@ -97,7 +96,7 @@ impl KeyLoader {
             let granted = current
                 .as_ref()
                 .map_or_else(BTreeSet::new, |(rows, _)| granted_keys(rows));
-            if configured_id.is_none() && current.is_some() {
+            if current.is_some() {
                 if granted.is_empty() && !warned_no_grants {
                     warn_no_key(KeyUnavailable::NotFound);
                 }
@@ -107,13 +106,8 @@ impl KeyLoader {
             if let Some(runtime) = &runtime {
                 runtime.deployment().set_granted(granted.clone());
             }
-            if configured_id.is_none() {
-                log_selection_change(&mut selected, self.slot.key_id());
-            }
-            // Keep the direct scoped read for the configured key so it can load even when
-            // listing is unavailable. The vault still enforces its exact read grant.
+            log_selection_change(&mut selected, self.slot.key_id());
             let mut wanted = granted.clone();
-            wanted.extend(configured_id);
             wanted.retain(|id| {
                 !runtime
                     .as_ref()
@@ -133,7 +127,7 @@ impl KeyLoader {
             while let Some((id, result)) = tokio::select! {
                 biased;
                 _ = stopping.cancelled() => break 'load,
-                _ = changed.changed(), if configured_id.is_none() => {
+                _ = changed.changed() => {
                     listing_changed = true;
                     None
                 }
@@ -158,12 +152,7 @@ impl KeyLoader {
                                 runtime.deployment().set_granted(granted.clone());
                             }
                         }
-                        if configured_id.is_some() {
-                            tracing::info!(target: "session_storage", key_id = id,
-                                "the session store's deployment key {id} has loaded");
-                        } else {
-                            log_selection_change(&mut selected, self.slot.key_id());
-                        }
+                        log_selection_change(&mut selected, self.slot.key_id());
                     }
                     Err(reason) => {
                         let wait = match retry.get(&id) {
@@ -207,7 +196,10 @@ impl KeyLoader {
             }
         }
         if let Some(pass) = first {
-            let _ = pass.await;
+            let left = pass.await.unwrap_or(Left::Everything);
+            if !matches!(left, Left::Nothing) {
+                tracing::info!(target: "lifecycle", "store recovery deferred until next startup: module stopping before deployment key recovery");
+            }
         }
     }
 

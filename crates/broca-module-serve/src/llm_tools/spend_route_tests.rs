@@ -94,7 +94,6 @@ impl Rig {
             Arc::new(system),
             crate::config::LlmToolsConfig {
                 private_content_providers,
-                ..Default::default()
             },
             Arc::new(NoPrivateContent),
         ));

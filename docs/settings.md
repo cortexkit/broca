@@ -10,9 +10,6 @@ Flushes the drive's own write cache on every sync (`F_FULLFSYNC` on macOS), not 
 
 Sends ChatGPT requests over HTTPS instead of the WebSocket broca normally keeps open. broca reads it on every request, so a change takes effect at once.
 
-## `session_storage.deployment_key_id`
-
-Names the vault key that encrypts new sessions. When it's unset, broca uses the lowest-numbered deployment key the vault lets it read, and follows the vault's listing as it refreshes. That way, computers paired with the same keys agree without a settings change. Sessions already stored keep the key they were written with.
 
 ## `account_selection.routing_module`
 
@@ -21,3 +18,17 @@ The routing module broca asks which account a run uses. When it's empty, broca u
 ## `import.roots`
 
 The folders broca may read when it imports sessions from another tool (Claude Code, Codex, OpenCode, Pi). When it's empty, broca reads only from its own import folder (`import-sources/` in its state root).
+
+## Updating an older settings file
+
+Remove `bus_run_events_enabled`, `service_tier.enabled`, `llm_tools.advertise_tags`,
+`llm_tools.image_references`, `tool_name_aliases`, and `session_storage.deployment_key_id`.
+Remove the enclosing `service_tier` and `llm_tools` objects too; neither has any settings left.
+Keep `session_storage.encryption` if you set it. A file that still contains the removed keys
+is refused.
+
+Run notices are published whenever the Message Bus is installed, and Model Runner uses the
+service tier selected during routing. Decision-model tools always list their capabilities, and
+classify and extract accept image references. Tool names are no longer configurable. New
+encrypted data uses the lowest-numbered key Model Runner can read from the vault. Existing
+sessions keep the keys they were written with.

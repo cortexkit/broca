@@ -82,6 +82,10 @@ struct DelayedKey {
 
 #[async_trait]
 impl DeploymentKeySource for DelayedKey {
+    async fn list(&self) -> Result<broca_subc::vault::ScopedList, broca_subc::VaultError> {
+        Ok(scoped_rows(false))
+    }
+
     async fn read(&self, _: &str) -> broca_subc::VaultGet {
         self.requested.notify_one();
         self.release.notified().await;
@@ -118,7 +122,7 @@ impl Drop for Rig {
 impl Rig {
     async fn new(name: &str) -> Self {
         Self::with_slot(name, |root| {
-            StoreSlot::awaiting_key(root, 1).creating(Cipher::None)
+            StoreSlot::awaiting_key(root, None).creating(Cipher::None)
         })
         .await
     }
@@ -371,10 +375,14 @@ async fn delayed_key_continues_all_restart_candidates_once_and_logs_each_run() {
     .await
     .expect("the first pass deferred both encrypted sessions");
     source.release.notify_one();
-    tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, loader)
-        .await
-        .unwrap()
-        .unwrap();
+    broca_test_support::wait_until("the key loader to reopen refused sessions", || async {
+        logs.events()
+            .iter()
+            .any(|event| event.message().starts_with("retried sessions refused"))
+            .then_some(())
+            .ok_or_else(|| "the loader has not reopened refused sessions".into())
+    })
+    .await;
     assert!(rig.slot.key_loaded());
     assert_eq!(rig.executor.0.load(Ordering::SeqCst), 2);
     // A refused-session reopen and another caller open must reuse the recovered actors.
@@ -386,7 +394,7 @@ async fn delayed_key_continues_all_restart_candidates_once_and_logs_each_run() {
     assert!(failed.is_empty(), "{failed:?}");
     assert!(logs.events().iter().any(|event| event
         .message()
-        .starts_with("opened the sessions refused")
+        .starts_with("retried sessions refused")
         && event.fields.get("opened").map(String::as_str) == Some("1")));
     for key in [&untouched, &refused] {
         rig.assert_continued_once(key).await;
@@ -413,6 +421,7 @@ async fn delayed_key_continues_all_restart_candidates_once_and_logs_each_run() {
         && event.fields.get("deferred").map(String::as_str) == Some("0")
         && event.fields.get("recovered").map(String::as_str) == Some("2")));
     assert!(rig.registry.stop_and_seal().await);
+    loader.await.unwrap();
 }
 
 #[tokio::test]
@@ -647,10 +656,12 @@ async fn the_pass_after_the_key_loads_reads_only_the_sessions_the_first_pass_lef
     .await
     .expect("the first pass read the plain head and deferred the encrypted one");
     source.release.notify_one();
-    tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, loader)
-        .await
-        .unwrap()
-        .unwrap();
+    broca_test_support::wait_until("the recovery sweep after the key loads", || async {
+        (!sweeps(&scoped).is_empty())
+            .then_some(())
+            .ok_or_else(|| "no recovery sweep".into())
+    })
+    .await;
     assert!(rig.slot.key_loaded());
     rig.assert_continued_once(&locked).await;
     assert_eq!(
@@ -659,6 +670,7 @@ async fn the_pass_after_the_key_loads_reads_only_the_sessions_the_first_pass_lef
         "the pass after the key loaded read a session the first pass had finished"
     );
     assert!(rig.registry.stop_and_seal().await);
+    loader.await.unwrap();
 }
 
 #[tokio::test]
@@ -737,11 +749,15 @@ struct GrantedLater {
 fn scoped_rows(read: bool) -> broca_subc::vault::ScopedList {
     serde_json::from_value(serde_json::json!({
         "credentials": [{
+            "id": "opaque:broca-deployment:1", "categories": [], "type": "opaque",
+            "serves": [], "state": "active", "record_version": 1,
+            "operations": ["read"]
+        }, {
             "id": "opaque:broca-deployment:9", "categories": [], "type": "opaque",
             "serves": [], "state": "active", "record_version": 1,
             "operations": [if read { "read" } else { "status" }]
         }],
-        "grants": 1, "grant_tuples": [], "view": if read { "new" } else { "old" }
+        "grants": 2, "grant_tuples": [], "view": if read { "new" } else { "old" }
     }))
     .unwrap()
 }
@@ -797,11 +813,11 @@ async fn a_scoped_refresh_loads_a_newly_granted_session_key_without_restart() {
     };
     let loading =
         tokio::spawn(loader.run_following(rig.registry.clone(), listing.clone(), || async {}));
-    broca_test_support::wait_until("the configured key to load", || async {
+    broca_test_support::wait_until("the first granted key to load", || async {
         rig.slot
             .key_loaded()
             .then_some(())
-            .ok_or_else(|| "configured key not loaded".into())
+            .ok_or_else(|| "first granted key not loaded".into())
     })
     .await;
     let error = rig

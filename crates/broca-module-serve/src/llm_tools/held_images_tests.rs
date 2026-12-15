@@ -276,7 +276,6 @@ impl Rig {
                 system.clone(),
                 crate::config::LlmToolsConfig {
                     private_content_providers: vec![],
-                    ..Default::default()
                 },
                 Arc::new(Marked),
             )

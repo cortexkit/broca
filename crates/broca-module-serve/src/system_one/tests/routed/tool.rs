@@ -119,7 +119,6 @@ impl ToolRig {
                 Arc::new(service.fork_for_tools()),
                 crate::config::LlmToolsConfig {
                     private_content_providers: vec![],
-                    ..Default::default()
                 },
                 asks,
             )

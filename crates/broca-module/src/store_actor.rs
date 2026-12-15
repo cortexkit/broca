@@ -4495,7 +4495,7 @@ fn retry_of_queued(
             .route_decision_id
             .clone_from(&queued.route_decision_id);
     }
-    if same_send && broca_protocol::service_tier_enabled() && request.service_tier_level.is_none() {
+    if same_send && request.service_tier_level.is_none() {
         request
             .service_tier_level
             .clone_from(&queued.service_tier_level);

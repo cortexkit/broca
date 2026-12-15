@@ -145,7 +145,6 @@ mod gated {
         // account claim, which no dummy credential can satisfy; the limit is read from the catalog
         // before any of that, so this reaches the code under test without a live credential.
         let opts = ResolveOptions {
-            tool_name_aliases: None,
             media: false,
             media_profile: None,
             family_override: Some(WireFamilyId::OpenAiResponsesChatgpt),
@@ -208,7 +207,6 @@ mod gated {
                 &ResolveOptions {
                     credential_hosts: Default::default(),
                     quota_observer: None,
-                    tool_name_aliases: None,
                     media: false,
                     media_profile: None,
                     compaction_media_limits: false,
@@ -261,7 +259,6 @@ mod gated {
                 &ResolveOptions {
                     credential_hosts: Default::default(),
                     quota_observer: None,
-                    tool_name_aliases: None,
                     media: false,
                     media_profile: None,
                     compaction_media_limits: false,
@@ -308,7 +305,6 @@ mod gated {
                 &ResolveOptions {
                     credential_hosts: Default::default(),
                     quota_observer: None,
-                    tool_name_aliases: None,
                     media: false,
                     media_profile: None,
                     compaction_media_limits: false,
@@ -348,7 +344,6 @@ mod gated {
                 &ResolveOptions {
                     credential_hosts: Default::default(),
                     quota_observer: None,
-                    tool_name_aliases: None,
                     media: false,
                     media_profile: None,
                     compaction_media_limits: false,
@@ -390,7 +385,6 @@ mod gated {
                 &ResolveOptions {
                     credential_hosts: Default::default(),
                     quota_observer: None,
-                    tool_name_aliases: None,
                     media: false,
                     media_profile: None,
                     compaction_media_limits: false,
@@ -433,7 +427,6 @@ mod gated {
         let options = ResolveOptions {
             credential_hosts: Default::default(),
             quota_observer: None,
-            tool_name_aliases: None,
             media: false,
             media_profile: None,
             compaction_media_limits: false,
@@ -523,7 +516,6 @@ mod gated {
                     &ResolveOptions {
                         credential_hosts: Default::default(),
                         quota_observer: None,
-                        tool_name_aliases: None,
                         media: false,
                         media_profile: None,
                         compaction_media_limits: false,
@@ -585,7 +577,6 @@ mod gated {
                 &ResolveOptions {
                     credential_hosts: Default::default(),
                     quota_observer: None,
-                    tool_name_aliases: None,
                     media: false,
                     media_profile: None,
                     compaction_media_limits: false,
@@ -629,7 +620,6 @@ mod gated {
                 &ResolveOptions {
                     credential_hosts: Default::default(),
                     quota_observer: None,
-                    tool_name_aliases: None,
                     media: false,
                     media_profile: None,
                     compaction_media_limits: false,
@@ -675,7 +665,6 @@ mod gated {
         let options = ResolveOptions {
             credential_hosts: Default::default(),
             quota_observer: None,
-            tool_name_aliases: None,
             media: false,
             media_profile: None,
             compaction_media_limits: false,
@@ -741,7 +730,6 @@ mod gated {
             &ResolveOptions {
                 credential_hosts: Default::default(),
                 quota_observer: None,
-                tool_name_aliases: None,
                 media: false,
                 media_profile: None,
                 compaction_media_limits: false,
@@ -804,7 +792,6 @@ mod gated {
                 &AuthMode::Bearer("dummy".into()),
                 &ResolveOptions {
                     quota_observer: None,
-                    tool_name_aliases: None,
                     media: false,
                     media_profile: None,
                     cache_policy: Some(CachePolicy {

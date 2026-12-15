@@ -33,7 +33,6 @@ fn tools(rig: &Rig) -> Arc<LlmTools> {
         Arc::new(rig.service.fork_for_tools()),
         LlmToolsConfig {
             private_content_providers: vec!["cloudflare-workers-ai".into()],
-            ..Default::default()
         },
         Arc::new(NoPrivateContent),
     ))
@@ -137,7 +136,10 @@ async fn llm_extract_route_replies_and_samples() {
     assert_eq!(listing["capabilities"], json!([contract::TAG]));
     assert_eq!(listing["modes"], json!(["codemode", "flow"]));
     assert_eq!(listing["result_format"], TOOL_RESULT_V1);
-    assert_eq!(listing["input_schema"], contract::input_schema());
+    assert_eq!(
+        listing["input_schema"],
+        contract::input_schema_with_image_references()
+    );
 
     const STATE: &str = "The invented total is 123.";
     const USAGE: &str = r#", "usage":{"input_tokens":10,"output_tokens":5,"passes":1}"#;

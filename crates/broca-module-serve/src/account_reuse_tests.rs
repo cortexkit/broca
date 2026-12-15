@@ -90,7 +90,7 @@ struct ReuseRig {
 
 impl ReuseRig {
     async fn new(label: &str, include_other: bool) -> Self {
-        let catalog = install_alias_catalog();
+        let catalog = install_deepseek_test_catalog();
         let root = fresh_vault_root(label);
         let vault = CapturingVaultDaemon::start_expiring(
             &root,

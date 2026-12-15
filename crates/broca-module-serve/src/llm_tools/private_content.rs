@@ -608,7 +608,6 @@ mod tests {
     fn listed() -> LlmToolsConfig {
         LlmToolsConfig {
             private_content_providers: vec!["anthropic".into(), "anthropic-platform".into()],
-            ..Default::default()
         }
     }
 

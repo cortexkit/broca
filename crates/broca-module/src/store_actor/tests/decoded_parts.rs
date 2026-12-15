@@ -150,6 +150,42 @@ async fn actor_on(
     )
 }
 
+#[tokio::test]
+async fn explicit_fresh_send_tier_admission_does_not_decode_prior_config() {
+    let reads = Arc::new(AtomicUsize::new(0));
+    let parts = SharedParts::new(Box::new(Counting {
+        inner: MemoryParts::default(),
+        reads: reads.clone(),
+    }));
+    let runner = Arc::new(executor(vec![text_step("a1", "done")], None));
+    let (commands, served) = actor_on(runner.clone(), &parts).await;
+    assert!(matches!(
+        send_with(&commands, "r1", untooled("first"), SendKey::Minted).await,
+        SendOutcome::Active { .. },
+    ));
+    idle(&commands).await;
+    drop(commands);
+    let session = served.await.unwrap();
+    assert!(session
+        .operations
+        .run
+        .as_ref()
+        .unwrap()
+        .start
+        .as_ref()
+        .unwrap()
+        .setup
+        .iter()
+        .any(|part| part.kind == PartKind::RenderConfig));
+
+    let actor = StoreActor::new(bind(), session, runner, Box::new(parts));
+    let mut request = untooled("second");
+    assert!(request.inherit_frozen.is_empty());
+    let before = reads.load(Ordering::SeqCst);
+    actor.admit_service_tier(&mut request, None).unwrap();
+    assert_eq!(reads.load(Ordering::SeqCst), before);
+}
+
 /// A request's tool list as canonical JSON bytes, the form every provider request renderer
 /// writes it in.
 fn tool_bytes(call: &broca_protocol::request::CallOptions) -> String {

@@ -43,7 +43,6 @@ mod account_reuse;
 mod chatgpt_context;
 include!("../store_cache_evidence_tests.rs");
 include!("../store_run_cancel_tests.rs");
-include!("../tool_name_alias_tests.rs");
 include!("../queued_service_tier_tests.rs");
 include!("../service_tier_writer_tests.rs");
 include!("../default_effort_head_tests.rs");
@@ -420,6 +419,23 @@ fn install_test_catalog() -> TestCatalog {
     install_catalog(cache)
 }
 
+fn install_deepseek_test_catalog() -> TestCatalog {
+    let catalog = broca_catalog::Catalog::from_json_str(
+        &serde_json::json!({"deepseek":{
+            "npm":"@ai-sdk/openai-compatible",
+            "models":{"alias-model":{
+                "tool_call":true,"limit":{"context":200000,"output":4096}
+            }}
+        }})
+        .to_string(),
+        "{}",
+    )
+    .unwrap();
+    let cache = Arc::new(broca_catalog::CatalogCache::empty());
+    cache.install_parsed_for_test(&catalog, 0, broca_catalog::CatalogSource::Fusiform);
+    install_catalog(cache)
+}
+
 fn resolve_for_test(
     model: &str,
     method: Option<AuthMethod>,
@@ -435,7 +451,6 @@ fn resolve_for_test(
         ),
         &broca_catalog::live::ResolveOptions {
             credential_hosts: Default::default(),
-            tool_name_aliases: None,
             media: false,
             media_profile: None,
             compaction_media_limits: false,
@@ -472,7 +487,6 @@ fn chatgpt_pause_only_construction_is_gated_and_repaired_resume_is_strict() {
     let _catalog = install_test_catalog();
     let options = broca_catalog::live::ResolveOptions {
         credential_hosts: Default::default(),
-        tool_name_aliases: None,
         media: false,
         media_profile: None,
         compaction_media_limits: false,
