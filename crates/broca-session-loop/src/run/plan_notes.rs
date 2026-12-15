@@ -122,19 +122,38 @@ pub(super) fn removed_tools<'a>(
         }
     }
     if let Some(plan) = &operations.plan {
-        let mut pending = BTreeMap::new();
-        for delivery in &plan.notes {
-            let moved: BTreeSet<_> = delivery.moved_tools.iter().map(String::as_str).collect();
-            for name in &delivery.refused_tools {
-                pending.insert(name.as_str(), moved.contains(name.as_str()));
-            }
-            for name in delivery.notes.iter().filter_map(PlanNote::restored_tool) {
-                pending.remove(name);
-            }
-        }
-        removed.extend(pending);
+        removed.extend(
+            pending_refusals(&plan.notes)
+                .into_iter()
+                .map(|(name, refusal)| (name, refusal.moved)),
+        );
     }
     removed
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct PendingRefusal {
+    pub moved: bool,
+    /// An earlier moved refusal governs snapshot eligibility until a restoration breaks the chain.
+    pub was_moved: bool,
+}
+
+/// Fold the gate separately from the rendered notes. A refusal with no rendered correction
+/// replaces the previous gate just as a refusal with a note does.
+pub fn pending_refusals(deliveries: &[PlanNotes]) -> BTreeMap<&str, PendingRefusal> {
+    let mut pending = BTreeMap::<_, PendingRefusal>::new();
+    for delivery in deliveries {
+        let moved: BTreeSet<_> = delivery.moved_tools.iter().map(String::as_str).collect();
+        for name in &delivery.refused_tools {
+            let refusal = pending.entry(name.as_str()).or_default();
+            refusal.moved = moved.contains(name.as_str());
+            refusal.was_moved |= refusal.moved;
+        }
+        for name in delivery.notes.iter().filter_map(PlanNote::restored_tool) {
+            pending.remove(name);
+        }
+    }
+    pending
 }
 
 /// Place durable notes after their recorded entries. A cut entry is absent from this request;

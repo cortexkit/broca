@@ -2,6 +2,7 @@ use super::*;
 use broca_session_store::record::PlanNote;
 
 mod additions;
+mod program_removal;
 
 fn manifest(tools: &[&str], system_text: &str) -> PlanManifest {
     serde_json::from_value(serde_json::json!({

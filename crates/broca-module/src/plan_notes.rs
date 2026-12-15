@@ -2,20 +2,23 @@
 //! under policy `notes_until_rebuild` applies in full at this run, or what the run tells the
 //! model about it while the applied plan's system text and tools keep rendering.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use broca_protocol::session_change::{
-    DeliveredNote, NoteKind, NotesDelivery, NOTE_FORM_TURN_SYSTEM,
+    tool_removal_text, DeliveredNote, NoteKind, NotesDelivery, NOTE_FORM_TURN_SYSTEM,
 };
 use broca_protocol::{
     json::Json,
     tool_addition::{ToolAdditionForm, ToolDefinition},
 };
 use broca_records::record::PlanManifest;
+use broca_session_loop::run::plan_notes::pending_refusals;
 use broca_session_store::record::{PlanNote, PlanNoteKind, PlanNotes};
 
 mod additions;
+mod removals;
 mod resolved_route;
+pub(crate) use removals::snapshot as removal_snapshot;
 pub(crate) use resolved_route::form as frozen_addition_form;
 pub use resolved_route::reconcile_note_route;
 pub(crate) use resolved_route::text_form;
@@ -153,23 +156,42 @@ pub(crate) fn at_start(facts: &Facts<'_>) -> AtStart {
         .iter()
         .map(|tool| tool.name.as_str())
         .collect();
-    let removed: BTreeSet<&str> = current
-        .tools
-        .iter()
-        .map(|tool| tool.name.as_str())
-        .chain(additions::delivered(facts).map(|(tool, _)| tool.name.as_str()))
-        .filter(|name| !kept.contains(name))
-        .collect();
-    let refused = PlanNotes::refusals(facts.delivered);
+    let offered = removals::Offered::new(Some(current), facts.delivered);
+    let gates = pending_refusals(facts.delivered);
+    let refused: BTreeSet<_> = gates.keys().copied().collect();
+    let can_move = removals::ORIGINATE_REMOVALS || gates.values().any(|gate| gate.moved);
+    let applied = can_move.then(|| removals::Surface::read(current));
+    let selected = can_move.then(|| removals::Surface::read(facts.pending));
+    let mut removed = BTreeMap::new();
+    for name in offered.names() {
+        let gate = gates.get(name).copied();
+        let absent = !kept.contains(name);
+        if !absent && !gate.is_some_and(|gate| gate.moved) && !last_note_was_moved(facts, name) {
+            continue;
+        }
+        // A direct return cannot lift a pending refusal. A newer plain gate also cannot
+        // regain moved wording just because the older note is the only one the model saw.
+        let moved = absent
+            && (removals::ORIGINATE_REMOVALS || gate.is_some_and(|gate| gate.moved))
+            && selected
+                .as_ref()
+                .is_some_and(|surface| surface.moved(name, offered.origin(name, applied.as_ref())));
+        removed.insert(name, moved);
+    }
     if facts.turn_system {
-        for name in &removed {
-            let text = broca_core::plan_notes::tool_removal(name);
-            let already_rendering =
+        for (&name, &moved) in &removed {
+            let text = tool_removal_text(name, moved);
+            let already_rendering = if removals::ORIGINATE_REMOVALS
+                || gates.get(name).is_some_and(|gate| gate.was_moved)
+            {
+                current_removal_renders(facts, name, &text)
+            } else {
                 last_tool_note(facts.delivered, name).is_some_and(|(delivery, note)| {
                     delivery_renders(facts, delivery)
                         && note.kind == PlanNoteKind::ToolRemoval
                         && note.text == text
-                });
+                })
+            };
             if !already_rendering {
                 notes.push(DeliveredNote {
                     kind: NoteKind::ToolRemoval,
@@ -209,16 +231,55 @@ pub(crate) fn at_start(facts: &Facts<'_>) -> AtStart {
     }
     notes.extend(redeliver_additions(facts, &refused));
     additions::append_to(&mut notes, facts, current, &refused);
-    if notes.is_empty() && removed.is_subset(&refused) {
+    let gate_changed = removed
+        .iter()
+        .any(|(name, moved)| gates.get(name).map(|gate| gate.moved) != Some(*moved));
+    if notes.is_empty() && !gate_changed {
         return AtStart::Wait(None);
     }
     AtStart::Wait(Some(NotesDelivery {
         generation: facts.generation,
         notes,
-        refused_tools: removed.into_iter().map(str::to_owned).collect(),
-        moved_tools: Vec::new(),
+        refused_tools: removed.keys().map(|name| (*name).to_owned()).collect(),
+        moved_tools: removed
+            .into_iter()
+            .filter(|(_, moved)| *moved)
+            .map(|(name, _)| name.to_owned())
+            .collect(),
         model_key: facts.model_key.clone(),
     }))
+}
+
+fn last_note_was_moved(facts: &Facts<'_>, name: &str) -> bool {
+    last_tool_note(facts.delivered, name).is_some_and(|(delivery, note)| {
+        note.kind == PlanNoteKind::ToolRemoval
+            && delivery.moved_tools.iter().any(|moved| moved == name)
+    })
+}
+
+fn current_removal_renders(facts: &Facts<'_>, name: &str, text: &str) -> bool {
+    // A view can restore another copy of this change. Stop at a different change to
+    // the same tool; a visible copy from before that change cannot stand in for it.
+    facts
+        .delivered
+        .iter()
+        .rev()
+        .flat_map(|delivery| {
+            delivery
+                .notes
+                .iter()
+                .rev()
+                .map(move |note| (delivery, note))
+        })
+        .filter(|(_, note)| note.named_tool() == Some(name))
+        .take_while(|(_, note)| note.kind == PlanNoteKind::ToolRemoval && note.text == text)
+        .any(|(delivery, _)| {
+            if delivery.blocks == Some(true) {
+                renders(facts, delivery.anchor)
+            } else {
+                delivery.anchor >= facts.window_start
+            }
+        })
 }
 
 fn renders(facts: &Facts<'_>, anchor: u64) -> bool {

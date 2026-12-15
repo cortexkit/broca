@@ -88,6 +88,17 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             },
         )
         .applied_change();
+        let operations = &self.session.operations;
+        let notes = operations
+            .plan
+            .as_ref()
+            .map_or(&[][..], |plan| plan.notes.as_slice());
+        let earlier = operations
+            .run
+            .as_ref()
+            .filter(|run| run.run_id == run_id)
+            .map_or(&[][..], |run| run.removals.as_slice());
+        let removals = crate::plan_notes::removal_snapshot(Some(&current), &next, notes, earlier);
         Ok(Some(RidingRefresh {
             run_id,
             policy,
@@ -99,7 +110,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 absent_items: effective.absent_items,
                 reason,
                 at_step: Some(step),
-                removals: effective.removals,
+                removals,
             },
         }))
     }

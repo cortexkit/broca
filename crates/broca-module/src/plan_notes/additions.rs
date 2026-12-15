@@ -6,15 +6,14 @@ use broca_protocol::{
     tool_addition::ToolDefinition,
 };
 use broca_records::record::PlanManifest;
-use broca_session_store::record::{PlanNote, PlanNoteKind, PlanNoteTool};
+use broca_session_store::record::{PlanNote, PlanNoteKind, PlanNoteTool, PlanNotes};
 
 use super::Facts;
 
-pub(super) fn delivered<'a>(
-    facts: &'a Facts<'_>,
-) -> impl Iterator<Item = (&'a PlanNoteTool, &'a PlanNote)> {
-    facts
-        .delivered
+pub(super) fn delivered(
+    deliveries: &[PlanNotes],
+) -> impl Iterator<Item = (&PlanNoteTool, &PlanNote)> {
+    deliveries
         .iter()
         .flat_map(|delivery| &delivery.notes)
         .filter_map(|note| {
@@ -40,7 +39,7 @@ pub(super) fn append_to(
         .map(|tool| tool.name.as_str())
         .collect();
     let mut transports = BTreeMap::new();
-    for (tool, note) in delivered(facts) {
+    for (tool, note) in delivered(facts.delivered) {
         // Re-delivery reuses the recorded definition, not a newer definition under this name.
         seen.insert(tool.name.as_str());
         if let Some(dispatch) = note

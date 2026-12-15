@@ -1,6 +1,7 @@
 use broca_core::RunControl;
 use broca_protocol::{session_change::NoteKind, tool_addition::ToolAdditionForm, ModelHandle};
 use broca_provider::{turn_system, wire::FrozenRenderConfig};
+use broca_session_store::fold::operations::Plan;
 
 pub(crate) fn form(model: &ModelHandle, frozen: &serde_json::Value) -> Option<ToolAdditionForm> {
     let frozen: FrozenRenderConfig = serde_json::from_value(frozen.clone()).ok()?;
@@ -19,7 +20,7 @@ pub(crate) fn text_form(frozen: &serde_json::Value) -> Option<bool> {
 pub fn reconcile_note_route(
     control: &mut RunControl,
     req: &mut broca_core::RunRequest,
-    plan: Option<&broca_session_store::fold::operations::Plan>,
+    plan: Option<&Plan>,
     parts: &dyn broca_session_loop::parts::Parts,
     frozen: &serde_json::Value,
 ) -> Result<(), broca_core::RunError> {
@@ -27,7 +28,7 @@ pub fn reconcile_note_route(
         return Ok(());
     };
     let Ok(config) = serde_json::from_value::<FrozenRenderConfig>(frozen.clone()) else {
-        control.plan_notes = None;
+        drop_unrenderable(control, plan);
         return Ok(());
     };
     // Account, endpoint and cloud-project changes alone do not prove that the provider's cache
@@ -58,8 +59,8 @@ pub fn reconcile_note_route(
         return Ok(());
     }
     use broca_fetch_plan::session_change::{Applying, EffectiveState, PendingState};
-    let Some(pending) = plan.and_then(|plan| plan.pending.as_ref()) else {
-        control.plan_notes = None;
+    let Some((plan, pending)) = plan.and_then(|plan| Some((plan, plan.pending.as_ref()?))) else {
+        drop_unrenderable(control, plan);
         return Ok(());
     };
     let read_manifest = || broca_session_loop::run::stored_manifest(&pending.manifest, parts);
@@ -83,7 +84,7 @@ pub fn reconcile_note_route(
     )
     .is_ok();
     if !valid_scope || !valid_model {
-        control.plan_notes = None;
+        drop_unrenderable(control, Some(plan));
         return Ok(());
     }
     let mut change = EffectiveState::of(
@@ -94,6 +95,8 @@ pub fn reconcile_note_route(
         },
     )
     .applied_change();
+    change.removals =
+        super::removal_snapshot(control.manifest.as_deref(), &manifest, &plan.notes, &[]);
     if pending.policy == broca_protocol::session_change::ON_NEXT_VIEW {
         change.reason = Some(crate::plan_change::NEXT_VIEW_REASON.into());
     }
@@ -106,6 +109,27 @@ pub fn reconcile_note_route(
     control.plan_notes = None;
     control.rebuild_point = true;
     Ok(())
+}
+
+fn drop_unrenderable(control: &mut RunControl, plan: Option<&Plan>) {
+    if let Some(delivery) = control.plan_notes.as_mut() {
+        let tracks_removal = super::removals::ORIGINATE_REMOVALS
+            || !delivery.moved_tools.is_empty()
+            || plan.is_some_and(|plan| {
+                let refusals = broca_session_loop::run::plan_notes::pending_refusals(&plan.notes);
+                delivery.refused_tools.iter().any(|name| {
+                    refusals
+                        .get(name.as_str())
+                        .is_some_and(|gate| gate.was_moved)
+                })
+            });
+        if tracks_removal && !delivery.refused_tools.is_empty() {
+            // A route that cannot carry the correction still keeps the pending gate in force.
+            delivery.notes.clear();
+            return;
+        }
+    }
+    control.plan_notes = None;
 }
 
 #[cfg(test)]

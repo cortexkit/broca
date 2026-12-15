@@ -2730,7 +2730,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .registry
             .as_ref()
             .is_some_and(|registry| registry.writes_tool_addition_notes());
-        let rendering_anchors = if writes_additions
+        let tracks_removal_copies = plan
+            .notes
+            .iter()
+            .any(|delivery| !delivery.moved_tools.is_empty());
+        let rendering_anchors = if (writes_additions || tracks_removal_copies)
             && plan
                 .notes
                 .iter()
@@ -2917,8 +2921,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             Some(_) => current,
             None => crate::plan_change::with_newer_stamp(current, pending.as_ref()),
         };
-        let manifest = crate::plan_change::run_manifest(current, applying, false, model, variant)
-            .map_err(SendOutcome::PlanRefused)?;
+        let manifest =
+            crate::plan_change::run_manifest(current.clone(), applying, false, model, variant)
+                .map_err(SendOutcome::PlanRefused)?;
         let applies = applying.map(|pending| {
             let applied_by = match &notes {
                 Some((true, crate::plan_notes::AtStart::Apply)) => "fold",
@@ -2940,6 +2945,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 },
             )
             .applied_change();
+            applied.removals = crate::plan_notes::removal_snapshot(
+                current.as_deref(),
+                &pending.manifest,
+                &plan.notes,
+                &[],
+            );
             if pending.policy == ON_NEXT_VIEW {
                 applied.reason = Some(crate::plan_change::NEXT_VIEW_REASON.into());
             }

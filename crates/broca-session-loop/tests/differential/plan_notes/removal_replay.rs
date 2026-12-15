@@ -2,6 +2,9 @@ use super::*;
 use broca_protocol::session_change::ToolRemoval;
 use broca_session_store::record::{CallOutcome, RefreshApplied};
 
+#[path = "program_removal_cross_release.rs"]
+mod cross_release;
+
 pub(super) const READ_MOVED: &str = "Tool \"read\" is now available only inside code programs. \
                          Call it as tools.read from codemode, not directly.";
 const READER_MOVED: &str = "Tool \"reader\" is now available only inside code programs. \
