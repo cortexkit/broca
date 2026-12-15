@@ -89,6 +89,10 @@ pub const CHAT_ARRIVAL_ORDER_FEATURE: &str = "record-fields/v10";
 /// refrozen window can prepare requests that no longer fit the account's window.
 pub const ROUTED_CONTEXT_WINDOW_FEATURE: &str = "record-fields/v11";
 
+/// A pending plan note or a run's applied plan records tool removals. A reader
+/// that drops these facts can give the wrong refusal on resume.
+pub const TOOL_REMOVALS_FEATURE: &str = "record-fields/v12";
+
 /// Every feature name this build knows, which `ck-broca --known-features` prints for release
 /// placement to check against the floor.
 pub const KNOWN_FEATURES: &[&str] = &[
@@ -103,6 +107,7 @@ pub const KNOWN_FEATURES: &[&str] = &[
     STOPPED_STEP_USAGE_FEATURE,
     CHAT_ARRIVAL_ORDER_FEATURE,
     ROUTED_CONTEXT_WINDOW_FEATURE,
+    TOOL_REMOVALS_FEATURE,
     SESSION_STORAGE_FEATURE,
     TOOL_ROUTES_FEATURE,
 ];

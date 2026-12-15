@@ -9,6 +9,7 @@
 //! switch between runs, or a prefix flush. A new run alone is not a rebuild, because stateless
 //! requests still hit the provider's prompt cache across runs.
 
+use cortexkit_role_llm_runner::plan_notes;
 use serde::{Deserialize, Serialize};
 
 use crate::request::ModelHandle;
@@ -33,6 +34,27 @@ pub struct Pending<M> {
 pub struct Applying {
     pub generation: u64,
     pub applied_by: &'static str,
+}
+
+/// A tool removed from direct calls by a full plan apply, with its original provider and
+/// preset when known. A known provider with no preset means the preset was omitted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolRemoval {
+    pub name: String,
+    pub provider: Option<String>,
+    pub preset: Option<String>,
+    /// The new plan still offers this tool through `codemode` programs.
+    pub moved: bool,
+}
+
+/// The role's fixed wording for a removal note or a refused direct call. Broca offers
+/// exact catalog names, so the name used inside a program is the same as the removed name.
+pub fn tool_removal_text(name: &str, moved: bool) -> String {
+    if moved {
+        plan_notes::tool_moved_to_programs(name, name, "codemode")
+    } else {
+        plan_notes::tool_removal(name)
+    }
 }
 
 /// A pending change a run start applied, with the facts the session's baseline reports for it:
@@ -231,5 +253,38 @@ impl<M: Clone> Transitions<M> {
         self.rebuild_since_accept = false;
         self.flushed_since_accept = false;
         Some(pending)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tool_removal_text;
+
+    #[test]
+    fn tool_removal_text_matches_role_0_10_34() {
+        assert_eq!(
+            tool_removal_text("browser_use", false).as_bytes(),
+            b"Tool \"browser_use\" is no longer available. Do not call it."
+        );
+        assert_eq!(
+            tool_removal_text("browser_use", true).as_bytes(),
+            b"Tool \"browser_use\" is now available only inside code programs. \
+              Call it as tools.browser_use from codemode, not directly."
+        );
+    }
+
+    #[test]
+    fn tool_removal_text_preserves_delimiters_in_exact_names() {
+        let name = "pkg::look.up\"β";
+        assert_eq!(
+            tool_removal_text(name, false).as_bytes(),
+            "Tool \"pkg::look.up\"β\" is no longer available. Do not call it.".as_bytes()
+        );
+        assert_eq!(
+            tool_removal_text(name, true).as_bytes(),
+            "Tool \"pkg::look.up\"β\" is now available only inside code programs. \
+             Call it as tools.pkg::look.up\"β from codemode, not directly."
+                .as_bytes()
+        );
     }
 }

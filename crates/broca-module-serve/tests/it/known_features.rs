@@ -31,7 +31,7 @@ fn known_features_prints_the_sorted_table_and_nothing_else() {
     // from `KNOWN_FEATURES` alone would let an unintended table change pass unnoticed.
     assert_eq!(
         expected,
-        "record-fields/v1\nrecord-fields/v10\nrecord-fields/v11\nrecord-fields/v2\nrecord-fields/v3\nrecord-fields/v4\nrecord-fields/v5\nrecord-fields/v6\nrecord-fields/v7\nrecord-fields/v8\nrecord-fields/v9\nsession-storage/v1\ntool-routes/v1\n"
+        "record-fields/v1\nrecord-fields/v10\nrecord-fields/v11\nrecord-fields/v12\nrecord-fields/v2\nrecord-fields/v3\nrecord-fields/v4\nrecord-fields/v5\nrecord-fields/v6\nrecord-fields/v7\nrecord-fields/v8\nrecord-fields/v9\nsession-storage/v1\ntool-routes/v1\n"
     );
     assert!(output.stderr.is_empty(), "{:?}", output.stderr);
     assert!(
