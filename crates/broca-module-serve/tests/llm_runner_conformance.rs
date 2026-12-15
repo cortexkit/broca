@@ -18,6 +18,8 @@
 //!
 //! `SUBC_CORE_BIN` and `FAKE_AFT_STUB_BIN` name the staged daemon/stand-in fixtures.
 //! `BROCA_REQUIRE_SUBC=1` makes missing fixtures fail rather than silently pass a skip.
+#[path = "llm_runner_conformance/daemon_evidence.rs"]
+mod daemon_evidence;
 mod delivery_rig;
 #[path = "common/head_cut.rs"]
 mod native_head_cut;
@@ -2063,19 +2065,31 @@ impl Live {
         }
         #[cfg(windows)]
         {
-            let live = self
+            let status = self
                 .daemon
                 .lock()
                 .unwrap()
                 .as_mut()
-                .is_some_and(|child| matches!(child.try_wait(), Ok(None)));
-            if live {
-                let stopped = tokio::task::block_in_place(|| {
-                    tokio::runtime::Handle::current().block_on(self.drain_broca())
-                });
-                if let Err(error) = stopped {
-                    eprintln!("orderly conformance shutdown failed: {error}");
+                .map(|child| child.try_wait());
+            match status {
+                Some(Ok(None)) => {
+                    let stopped = tokio::task::block_in_place(|| {
+                        tokio::runtime::Handle::current().block_on(self.drain_broca())
+                    });
+                    match stopped {
+                        Ok(()) => {
+                            eprintln!("orderly conformance shutdown: module stop acknowledged")
+                        }
+                        Err(error) => eprintln!("orderly conformance shutdown failed: {error}"),
+                    }
                 }
+                Some(Ok(Some(status))) => eprintln!(
+                    "orderly conformance shutdown skipped: daemon exited before drain: {status}"
+                ),
+                Some(Err(error)) => eprintln!(
+                    "orderly conformance shutdown skipped: checking daemon before drain: {error}"
+                ),
+                None => {}
             }
         }
         self.stop(false);
@@ -7391,6 +7405,7 @@ async fn orderly_handle_drop_pauses_after_a_held_tool_answered_unknown_and_conti
     let root = scratch.join("root");
     std::fs::create_dir_all(&root).unwrap();
     let session = "orderly-drop";
+    let _daemon_evidence = daemon_evidence::OnFailure::new(&root, session);
     let held = ScriptedToolCall {
         tool_call_id: "held".into(),
         tool: SCRIPTED_TOOL.into(),
