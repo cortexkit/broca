@@ -596,6 +596,10 @@ impl broca_module_serve::account_routing::RoutingTransport for AnswersAdmission 
         broca_module_serve::routing_capabilities::CapabilitySupport::Declared
     }
 
+    async fn service_tier_supported(&self) -> Result<bool, String> {
+        Ok(true)
+    }
+
     async fn request(&self, body: Vec<u8>) -> broca_module_serve::account_routing::RoutingReply {
         let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
         if request["method"] != "route.account_for" {
@@ -657,7 +661,6 @@ async fn a_moved_chatgpt_resume_with(
 
 /// Admits the resume of a ChatGPT run recorded on `chatgpt-a` under routing's decision (see
 /// [`a_moved_chatgpt_resume`]); `moved` says whether it moved there at a quota wall.
-#[allow(clippy::too_many_arguments)]
 async fn admit_chatgpt_resume(
     label: &str,
     vault_account: &'static str,
@@ -667,12 +670,45 @@ async fn admit_chatgpt_resume(
     missing: Option<&'static str>,
     both_listed: bool,
 ) -> (Result<EpisodeAdmission, String>, usize) {
+    let (admitted, requests) = admit_chatgpt_resume_capturing_requests(
+        label,
+        vault_account,
+        reply,
+        ChatgptResumeFixture {
+            moved,
+            records_change,
+            missing,
+            both_listed,
+            ..Default::default()
+        },
+    )
+    .await;
+    (admitted, requests.len())
+}
+
+#[derive(Default)]
+struct ChatgptResumeFixture {
+    moved: bool,
+    records_change: bool,
+    missing: Option<&'static str>,
+    both_listed: bool,
+    frozen_fast: bool,
+    legacy_service_tier: Option<broca_protocol::request::ServiceTier>,
+    recheck_spend_admission: bool,
+}
+
+async fn admit_chatgpt_resume_capturing_requests(
+    label: &str,
+    vault_account: &'static str,
+    reply: Result<serde_json::Value, serde_json::Value>,
+    fixture: ChatgptResumeFixture,
+) -> (Result<EpisodeAdmission, String>, Vec<serde_json::Value>) {
     let root = fresh_vault_root(label);
     let daemon = CapturingVaultDaemon::start_expiring(
         &root,
         ExpiryScript {
             account_id: Some(vault_account),
-            missing_credential: missing,
+            missing_credential: fixture.missing,
             ..ExpiryScript::default()
         },
     )
@@ -682,7 +718,7 @@ async fn admit_chatgpt_resume(
         {"id": "chatgpt:openai", "type": "chatgpt", "categories": ["openai"], "serves": ["openai"],
          "state": "active", "record_version": 1, "operations": ["read"], "account_id": "chatgpt-a",
          "auth_method": "chatgpt", "provider_ids": ["openai"]})];
-    if both_listed {
+    if fixture.both_listed {
         credentials.push(serde_json::json!(
             {"id": "chatgpt:openai:second", "type": "chatgpt", "categories": ["openai"], "serves": ["openai"],
              "state": "active", "record_version": 1, "operations": ["read"], "account_id": "chatgpt-b",
@@ -711,7 +747,13 @@ async fn admit_chatgpt_resume(
         provider_module_id: "openai".into(),
         model_id: "gpt-6.1".into(),
     };
-    let frozen = broca_provider::families::openai_responses_chatgpt_frozen_config("gpt-6.1");
+    let mut frozen = broca_provider::families::openai_responses_chatgpt_frozen_config("gpt-6.1");
+    let abstract_fast = fixture
+        .frozen_fast
+        .then_some(broca_protocol::request::ServiceTier::Priority);
+    if let Some(tier) = fixture.legacy_service_tier.or(abstract_fast) {
+        broca_provider::service_tier::freeze_service_tier(&mut frozen, "openai", tier).unwrap();
+    }
     let config: broca_records::record::RunConfig = serde_json::from_value(serde_json::json!({
         "model": req.model,
         "tools": [],
@@ -721,6 +763,7 @@ async fn admit_chatgpt_resume(
         "context_epoch": 0,
         "renderer_version": frozen.renderer_version,
         "frozen_render_config": frozen,
+        "service_tier": fixture.legacy_service_tier,
         "context_limit": 400_000,
         "auth_selection": {
             "credential_id": "chatgpt:openai",
@@ -742,8 +785,8 @@ async fn admit_chatgpt_resume(
             run_id: req.run_id.clone(),
             config: config.clone(),
             idle: false,
-            moved,
-            records_account_change: records_change,
+            moved: fixture.moved,
+            records_account_change: fixture.records_change,
             routed_limits: true,
         }),
         last_config: Some(&config),
@@ -770,7 +813,7 @@ async fn admit_chatgpt_resume(
                 routing_serves_continuation: true,
                 probe_sign_in: false,
                 spend_budget: Some(&broca_session_loop::spend_limit::RunBudget::new(Arc::new(NoVerdicts), req.session.clone())),
-                recheck_spend_admission: false,
+                recheck_spend_admission: fixture.recheck_spend_admission,
                 moved_here: false,
                 send_disabled_tools: false,
             },
@@ -778,9 +821,9 @@ async fn admit_chatgpt_resume(
         )
         .await
         .map_err(|error| format!("{error}"));
-    let asked = routing.asked.load(std::sync::atomic::Ordering::SeqCst);
+    let requests = std::mem::take(&mut *routing.params.lock().unwrap());
     drop(executor);
-    if missing.is_some() {
+    if fixture.missing.is_some() {
         // A routed credential the vault doesn't serve has broca list the vault again, which
         // this stand-in doesn't serve; nothing else may have gone wrong.
         let errors = daemon.errors.lock().unwrap().clone();
@@ -793,7 +836,7 @@ async fn admit_chatgpt_resume(
     } else {
         daemon.assert_healthy();
     }
-    (admitted, asked)
+    (admitted, requests)
 }
 
 struct NoVerdicts;
@@ -838,6 +881,73 @@ fn chosen(account: &str, credential: &str) -> serde_json::Value {
         "account": {"provider": "openai", "method": "chatgpt", "account_id": account, "credential_id": credential},
         "reason": {"decision_id": format!("decision-{account}")},
     }})
+}
+
+async fn assert_resume_routes_at_frozen_fast_tier(label: &str, recheck_spend_admission: bool) {
+    let mut reply = chosen("chatgpt-a", "chatgpt:openai");
+    reply["result"]["service_tier_chosen"] = serde_json::json!("fast");
+    let (admitted, requests) = admit_chatgpt_resume_capturing_requests(
+        label,
+        "chatgpt-a",
+        Ok(reply),
+        ChatgptResumeFixture {
+            moved: !recheck_spend_admission,
+            records_change: true,
+            frozen_fast: true,
+            recheck_spend_admission,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0]["service_tier"].as_str(), Some("fast"));
+    let admitted = admitted.unwrap();
+    assert!(!admitted.fresh_episode);
+    assert!(matches!(
+        admitted.account_choice,
+        AccountChoice::Routed { .. }
+    ));
+    assert_eq!(
+        admitted.resolved.provider.render_config_blob()["service_tier"],
+        "priority"
+    );
+}
+
+#[tokio::test]
+async fn a_moved_run_readmits_at_its_frozen_fast_tier() {
+    assert_resume_routes_at_frozen_fast_tier("moved-resume-fast", false).await;
+}
+
+#[tokio::test]
+async fn a_spend_limit_recheck_uses_the_runs_frozen_fast_tier() {
+    assert_resume_routes_at_frozen_fast_tier("spend-recheck-fast", true).await;
+}
+
+#[tokio::test]
+async fn a_moved_run_with_a_legacy_tier_still_omits_the_abstract_routing_tier() {
+    let (admitted, requests) = admit_chatgpt_resume_capturing_requests(
+        "moved-resume-legacy-priority",
+        "chatgpt-a",
+        Ok(chosen("chatgpt-a", "chatgpt:openai")),
+        ChatgptResumeFixture {
+            moved: true,
+            records_change: true,
+            legacy_service_tier: Some(broca_protocol::request::ServiceTier::Priority),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].get("service_tier").is_none());
+    let admitted = admitted.unwrap();
+    assert!(matches!(
+        admitted.account_choice,
+        AccountChoice::Routed { .. }
+    ));
+    assert_eq!(
+        admitted.resolved.provider.render_config_blob()["service_tier"],
+        "priority"
+    );
 }
 
 /// Through the executor's admission: a moved run's restart resume against routing that answers

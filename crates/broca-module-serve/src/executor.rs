@@ -1922,6 +1922,15 @@ fn frozen_render_config(
     serde_json::from_value(config.frozen_render_config.clone()).ok()
 }
 
+fn frozen_abstract_routing_tier(config: &broca_records::record::RunConfig) -> Option<&'static str> {
+    // Legacy runs were admitted without an abstract routing tier; keep that request tierless.
+    if config.service_tier.is_some() {
+        return None;
+    }
+    let tier = broca_protocol::frozen_service_tier(&config.frozen_render_config);
+    (tier != "standard").then_some(tier)
+}
+
 fn frozen_cache_policy(config: &broca_records::record::RunConfig) -> Option<CachePolicy> {
     frozen_render_config(config).and_then(|frozen| frozen.cache)
 }
@@ -2566,6 +2575,15 @@ impl LiveLoopExecutor {
         let chosen = match job.continue_offer {
             Some(offer) => Ok(offer.clone()),
             None => {
+                // A fresh run applies the queued send's level. A readmission asks for the
+                // recorded level because the resumed provider uses the frozen render config.
+                let routing_tier = if fresh_episode {
+                    job.queued_service_tier.as_deref()
+                } else {
+                    prior_run
+                        .as_ref()
+                        .and_then(|prior| frozen_abstract_routing_tier(&prior.config))
+                };
                 self.choose_account_for_episode(
                     job.req,
                     fresh_episode || resume_asks || job.recheck_spend_admission,
@@ -2598,7 +2616,7 @@ impl LiveLoopExecutor {
                                 .session_last_accepted_at_ms(&job.req.session, account)
                         },
                     ),
-                    job.queued_service_tier.as_deref(),
+                    routing_tier,
                 )
                 .await
             }

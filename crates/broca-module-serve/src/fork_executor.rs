@@ -250,11 +250,10 @@ fn fork_is_routed(config: &broca_records::record::RunConfig) -> bool {
 
 fn fork_service_tier(config: &broca_records::record::RunConfig) -> Option<&'static str> {
     // Older runs recorded flex, default or priority directly; preserve their routing spelling.
-    // Otherwise read the tier from the frozen provider request. Standard needs no tier member.
-    config.service_tier.map(|tier| tier.as_str()).or_else(|| {
-        let tier = broca_protocol::frozen_service_tier(&config.frozen_render_config);
-        (tier != "standard").then_some(tier)
-    })
+    config
+        .service_tier
+        .map(|tier| tier.as_str())
+        .or_else(|| frozen_abstract_routing_tier(config))
 }
 
 /// The fork's `route.account_for` admission. With `fork_of` (the router declares
