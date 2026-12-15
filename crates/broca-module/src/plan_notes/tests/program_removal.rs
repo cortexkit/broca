@@ -295,7 +295,7 @@ fn program_removal_direct_return_does_not_correct_an_invisible_move_twice() {
 }
 
 #[test]
-fn program_removal_full_apply_carries_a_corrected_chain_but_not_legacy_or_restored_history() {
+fn program_removal_full_apply_selects_the_new_surface_not_past_refusal_wording() {
     let current = surface(&["read"], json!({}), answered());
     let pending = moved_surface();
     let plain = delivered(5, &[(PlanNoteKind::ToolRemoval, PLAIN)], &["read"]);
@@ -318,17 +318,20 @@ fn program_removal_full_apply_carries_a_corrected_chain_but_not_legacy_or_restor
             &[prior_move(), plain.clone()],
             &[]
         ),
-        [origin(false)]
+        [origin(true)]
     );
-    assert!(
-        removal_snapshot(Some(&current), &pending, std::slice::from_ref(&plain), &[]).is_empty()
+    assert_eq!(
+        removal_snapshot(Some(&current), &pending, std::slice::from_ref(&plain), &[]),
+        [origin(true)]
     );
-    assert!(removal_snapshot(
-        Some(&current),
-        &pending,
-        &[prior_move(), restored, plain],
-        &[]
-    )
-    .is_empty());
+    assert_eq!(
+        removal_snapshot(
+            Some(&current),
+            &pending,
+            &[prior_move(), restored, plain],
+            &[]
+        ),
+        [origin(true)]
+    );
     assert!(removal_snapshot(Some(&current), &current, &[prior_move()], &[]).is_empty());
 }

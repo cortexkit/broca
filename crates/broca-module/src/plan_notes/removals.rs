@@ -11,7 +11,7 @@ use serde_json::Value;
 use super::additions;
 
 // Enable fresh removal decisions only after deployed versions can replay their ledger fields.
-pub(super) const ORIGINATE_REMOVALS: bool = false;
+pub(super) const ORIGINATE_REMOVALS: bool = true;
 
 #[derive(Clone, Copy)]
 pub(super) struct Origin<'a> {

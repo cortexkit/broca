@@ -27,9 +27,23 @@ async fn program_removal_cross_release() {
     for (name, moved, wording) in [
         ("a-legacy.json", false, READ_PLAIN),
         ("simulated-b.json", true, READ_MOVED),
+        ("b-recorded.json", true, READ_MOVED),
     ] {
         let (notes, applied) = fixture(name);
-        let before = scenario(&["read", "find"]);
+        let Record::PlanNotes(delivery) = &notes else {
+            unreachable!()
+        };
+        let Record::RefreshApplied(apply) = &applied else {
+            unreachable!()
+        };
+        let generation = apply.generation;
+        let mut before = scenario(&["read", "find"]);
+        // The captured delivery follows earlier turns. Seed a user entry at its recorded
+        // ordinal without changing the note or any of its persisted fields.
+        let anchor = usize::try_from(delivery.anchor).unwrap();
+        before
+            .input
+            .splice(0..0, (1..anchor).map(|_| user("Earlier input")));
         let seed = new_source(&before, None, before.steps.clone()).await;
         let mut cut = before_first_request(&seed, "r1");
         append_recorded(&mut cut, vec![notes]).await;
@@ -48,7 +62,7 @@ async fn program_removal_cross_release() {
             .iter()
             .any(|message| text_of(message) == wording));
 
-        let pending_start = conservative::refresh(seed, 1);
+        let pending_start = conservative::refresh(seed, generation);
         let after = scenario(&["find", "codemode"]);
         let seeded = FRESH_RUN
             .scope(

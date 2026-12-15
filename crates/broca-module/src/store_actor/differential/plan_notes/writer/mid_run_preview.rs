@@ -315,12 +315,21 @@ async fn run_with_pending_preview(
 }
 
 pub(super) async fn start_run(commands: &mpsc::Sender<LineageCmd>, context_limit: Option<u64>) {
+    start_run_with_steps(commands, context_limit, 3).await;
+}
+
+pub(in crate::store_actor::differential::plan_notes) async fn start_run_with_steps(
+    commands: &mpsc::Sender<LineageCmd>,
+    context_limit: Option<u64>,
+    steps: u64,
+) {
     let mut next = request("run");
     next.model = ModelHandle::new("anthropic", "claude-opus-5-5");
     next.context_limit = context_limit;
     next.principal = Some(core());
     next.tools = None;
     next.policy_allowed = Default::default();
+    next.stop_when = vec![broca_protocol::StopCondition::StepCount { n: steps }];
     let (reply, send) = oneshot::channel();
     assert!(commands
         .try_send(LineageCmd::Send {

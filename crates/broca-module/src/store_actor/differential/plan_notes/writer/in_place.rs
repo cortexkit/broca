@@ -2,7 +2,7 @@ use super::*;
 use broca_provider::{families::AnthropicMessages, wire::WireFamily};
 use broca_session_loop::Writer as _;
 
-pub(super) fn compacted(
+pub(in crate::store_actor::differential::plan_notes) fn compacted(
     text: &str,
     tools: &[&str],
     id: &str,
@@ -1211,7 +1211,7 @@ async fn preview_after_seal(read_fails: bool) {
     assert_eq!(sent["messages"].to_string().contains(NOTE), !read_fails);
 }
 
-pub(super) struct Compactor;
+pub(in crate::store_actor::differential::plan_notes) struct Compactor;
 
 #[async_trait::async_trait]
 impl broca_core::CompactionPlane for Compactor {
@@ -1248,7 +1248,7 @@ impl broca_core::CompactionPlane for Compactor {
     }
 }
 
-pub(super) async fn send_limited(
+pub(in crate::store_actor::differential::plan_notes) async fn send_limited(
     module: &Module,
     run: &str,
     first: Option<&broca_records::record::PlanManifest>,

@@ -365,6 +365,7 @@ pub(super) struct LoopExecutor {
     drain_gate: Option<(Arc<Notify>, Arc<Notify>)>,
     /// The planes the executor offers the session's runs.
     pub(super) planes: Planes,
+    pub(super) tool_dispatches: Option<Arc<std::sync::Mutex<Vec<String>>>>,
     /// When set, each tool call's approval signals the first `Notify` and waits on the second,
     /// so a test can act after a step that called tools was appended and before its batch's
     /// intents make it durable.
@@ -446,6 +447,7 @@ pub(super) struct Planes {
 pub(super) struct GatedTools {
     inner: StubToolPlane,
     gate: Option<(Arc<Notify>, Arc<Notify>)>,
+    dispatches: Option<Arc<std::sync::Mutex<Vec<String>>>>,
     major_changed: Option<serde_json::Value>,
     compatible_tools: Vec<broca_core::tool_plane::CompatibleTool>,
 }
@@ -453,8 +455,11 @@ pub(super) struct GatedTools {
 impl GatedTools {
     pub(super) fn new(text: &str, gate: Option<(Arc<Notify>, Arc<Notify>)>) -> Self {
         Self {
-            inner: StubToolPlane::new().with_canned_text("read", text),
+            inner: StubToolPlane::new()
+                .with_canned_text("read", text)
+                .with_canned_text("reader", text),
             gate,
+            dispatches: None,
             major_changed: None,
             compatible_tools: Vec::new(),
         }
@@ -486,6 +491,9 @@ impl broca_core::tool_plane::ToolPlane for GatedTools {
         ctx: &broca_core::tool_plane::BatchCtx,
         call: &broca_protocol::ToolCall,
     ) -> broca_core::tool_plane::DispatchResult {
+        if let Some(dispatches) = &self.dispatches {
+            dispatches.lock().unwrap().push(call.tool_call_id.0.clone());
+        }
         if let Some((reached, release)) = &self.gate {
             reached.notify_one();
             release.notified().await;
@@ -541,6 +549,7 @@ pub(super) fn executor(
         },
         drain_gate: None,
         planes: Planes::default(),
+        tool_dispatches: None,
         approval_gate: None,
         close_gate: None,
         tool_text: "file contents".into(),
@@ -677,6 +686,7 @@ impl LoopExecutor {
                 )
             };
             let mut tools = GatedTools::new(&self.tool_text, self.planes.tool_gate.clone());
+            tools.dispatches.clone_from(&self.tool_dispatches);
             tools.major_changed.clone_from(&self.planes.major_changed);
             tools
                 .compatible_tools

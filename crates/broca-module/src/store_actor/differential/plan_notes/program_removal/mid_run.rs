@@ -65,7 +65,7 @@ async fn ride(actor: &mut StoreActor<MemoryBackend>, step: u64, view_version: u6
 }
 
 #[tokio::test]
-async fn program_removal_mid_run_rollback_keeps_the_origin_across_absence_and_restart() {
+async fn program_removal_mid_run_keeps_the_written_origin_across_absence_and_restart() {
     let first = program_surface(
         "plan-1",
         &["read"],
@@ -100,25 +100,20 @@ async fn program_removal_mid_run_rollback_keeps_the_origin_across_absence_and_re
         preset: Some("s".into()),
         moved: true,
     };
-    let mut prefix = records(&module)
+    let prefix = records(&module)
         .await
         .into_iter()
         .take_while(|record| !matches!(record, Record::RunEnd(end) if end.run_id == "r2"))
         .collect::<Vec<_>>();
     let apply = prefix
-        .iter_mut()
+        .iter()
         .find_map(|record| match record {
             Record::RefreshApplied(apply) if apply.generation == 1 => Some(apply),
             _ => None,
         })
         .unwrap();
     assert_eq!(apply.at_step, None);
-    assert!(
-        apply.removals.is_empty(),
-        "a fresh reader-release apply is still legacy"
-    );
-    // Simulate a newer writer's recorded run-start decision before rolling back.
-    apply.removals.push(origin.clone());
+    assert_eq!(apply.removals.as_slice(), std::slice::from_ref(&origin));
     let mut next_step_end = prefix
         .iter()
         .find_map(|record| match record {
@@ -152,12 +147,20 @@ async fn program_removal_mid_run_rollback_keeps_the_origin_across_absence_and_re
         Box::new(parts.clone()),
     );
     ride(&mut actor, 2, 1).await;
+    let removed_code = ToolRemoval {
+        name: "codemode".into(),
+        moved: false,
+        ..origin.clone()
+    };
     assert_eq!(
         actor.session.operations.run.as_ref().unwrap().removals,
-        [ToolRemoval {
-            moved: false,
-            ..origin.clone()
-        }]
+        [
+            removed_code.clone(),
+            ToolRemoval {
+                moved: false,
+                ..origin.clone()
+            }
+        ]
     );
     actor
         .session
@@ -195,7 +198,7 @@ async fn program_removal_mid_run_rollback_keeps_the_origin_across_absence_and_re
         ride(&mut actor, 3, 2).await;
         let run = actor.session.operations.run.as_ref().unwrap();
         let expected = if reoffered {
-            vec![]
+            vec![removed_code.clone()]
         } else {
             vec![ToolRemoval {
                 moved: provider == "fixture",

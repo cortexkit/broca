@@ -9,6 +9,9 @@ mod revision3;
 mod revision4;
 mod riding_point;
 
+pub(super) use in_place::{compacted, send_limited, Compactor};
+pub(super) use mid_run_preview::start_run_with_steps;
+
 use broca_protocol::{ModelHandle, NormalizedEvent, ProviderControl};
 use broca_provider::families::{openai_chat_frozen_config, openai_responses_frozen_config};
 
