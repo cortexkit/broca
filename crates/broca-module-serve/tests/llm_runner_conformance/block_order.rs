@@ -15,9 +15,11 @@ use cortexkit_role_llm_runner_conformance::block_order::{
     check_replay, Observation, Replay, ReplaySource, StoredMessage,
 };
 use cortexkit_role_llm_runner_conformance::ScriptedTurn;
+use futures::{stream, Stream, StreamExt};
 
 /// How long a stream must stay quiet before a recording of it ends.
 const QUIET: Duration = Duration::from_millis(500);
+const HELD_TEXT: &str = "A partial answer.";
 
 /// One open subscription on its own route.
 struct Recording {
@@ -142,6 +144,43 @@ fn replay(before: Vec<Value>, snapshot: Vec<RecordedFrame>, source: ReplaySource
     replay
 }
 
+async fn record_attach(
+    before: Vec<Value>,
+    frames: impl Stream<Item = Result<RecordedFrame, HarnessError>>,
+) -> Result<Replay, HarnessError> {
+    tokio::pin!(frames);
+    let missing =
+        || HarnessError::new("the block-order attach snapshot never sent its final text delta");
+    let snapshot = tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, async {
+        let mut snapshot = Vec::new();
+        while let Some(record) = frames.next().await.transpose()? {
+            // The held model has streamed two blocks; the second one's coalesced text is the
+            // last snapshot delta. A control made durable after the attach can follow it on the
+            // live stream, even though the model is still held.
+            let last = record.frame["kind"] == "display"
+                && event_type(&record.frame) == "text_delta"
+                && record.frame["event"]["order"] == 1
+                && record.frame["event"]["delta"] == HELD_TEXT;
+            snapshot.push(record);
+            if last {
+                return Ok(snapshot);
+            }
+        }
+        Err(missing())
+    })
+    .await
+    .map_err(|_| missing())??;
+    let replayed_control = snapshot
+        .iter()
+        .take_while(|record| record.frame["kind"] == "control")
+        .count();
+    Ok(replay(
+        before,
+        snapshot,
+        ReplaySource::LiveAttach { replayed_control },
+    ))
+}
+
 fn send(session: &str, n: u32) -> Value {
     let mut fields = json!({
         "prompt": format!("{SESSION_MARKER}{session} prompt {n}"),
@@ -236,7 +275,7 @@ pub(super) async fn observe(
                     turn(vec![ScriptedPart::Text("The order holds.".into())]),
                     turn(vec![
                         ScriptedPart::Reasoning("Thinking again.".into()),
-                        ScriptedPart::Text("A partial answer.".into()),
+                        ScriptedPart::Text(HELD_TEXT.into()),
                         ScriptedPart::Text("Never streamed.".into()),
                     ]),
                 ],
@@ -279,17 +318,15 @@ pub(super) async fn observe(
         .map(|record| record.frame)
         .collect::<Vec<_>>();
     let mut attacher = Recording::open(&route, &request).await?;
-    let snapshot = attacher.quiet().await?;
+    let attach_frames = stream::unfold(&mut attacher, |attacher| async {
+        attacher
+            .next(broca_test_support::EVENT_HANG_GUARD)
+            .await
+            .transpose()
+            .map(|frame| (frame, attacher))
+    });
+    let attach = record_attach(held.clone(), attach_frames).await?;
     attacher.close(&route).await;
-    let replayed_control = snapshot
-        .iter()
-        .take_while(|record| record.frame["kind"] == "control")
-        .count();
-    let attach = replay(
-        held.clone(),
-        snapshot,
-        ReplaySource::LiveAttach { replayed_control },
-    );
     // Cancelling the held run abandons its unstored message: the reset withdraws its words.
     match route.request("run.cancel", json!({"run_id": run})).await {
         Ok(Reply::Response(_)) => {}
@@ -322,6 +359,73 @@ pub(super) async fn observe(
         stored,
         vec![attach, withdrawn],
     )))
+}
+
+#[tokio::test]
+async fn live_attach_recording_stops_before_a_late_message_started() {
+    let display = |seq, event| json!({"kind": "display", "seq": seq, "event": event});
+    let reset = display(1, json!({"type": "display_reset"}));
+    let reason = display(
+        2,
+        json!({"type": "block_started", "mid": "m1", "order": 0, "kind": "reasoning"}),
+    );
+    let text = display(
+        3,
+        json!({"type": "block_started", "mid": "m1", "order": 1, "kind": "text"}),
+    );
+    let reason_delta = display(
+        4,
+        json!({"type": "reasoning_delta", "mid": "m1", "order": 0, "part": "0", "delta": "Thinking again."}),
+    );
+    let text_delta = display(
+        5,
+        json!({"type": "text_delta", "mid": "m1", "order": 1, "part": "1", "delta": "A partial answer."}),
+    );
+    let late_start = json!({"kind": "control", "seq": 6,
+        "event": {"type": "message_started", "mid": "m1"}});
+    let before = vec![
+        reason.clone(),
+        reason_delta.clone(),
+        text.clone(),
+        text_delta.clone(),
+    ];
+    let mut frames = [
+        reset,
+        reason,
+        text,
+        reason_delta,
+        text_delta,
+        late_start.clone(),
+    ]
+    .into_iter();
+
+    let attach = record_attach(
+        before,
+        stream::iter(frames.by_ref().map(|frame| {
+            Ok(RecordedFrame {
+                frame,
+                arrival: Duration::ZERO,
+            })
+        })),
+    )
+    .await
+    .unwrap();
+
+    check_replay(&attach).unwrap();
+    assert_eq!(frames.next(), Some(late_start));
+    assert_eq!(frames.next(), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_attach_recording_times_out_without_its_final_delta() {
+    let result = record_attach(vec![], stream::pending()).await;
+    let Err(error) = result else {
+        panic!("a snapshot without its final text delta should fail");
+    };
+    assert_eq!(
+        error.to_string(),
+        "the block-order attach snapshot never sent its final text delta"
+    );
 }
 
 /// The fixture on its own, as the kit reads it: the announcements, the agreement with storage,

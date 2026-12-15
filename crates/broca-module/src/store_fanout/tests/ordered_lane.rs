@@ -326,6 +326,59 @@ async fn a_start_published_mid_stream_keeps_the_step_announced() {
     );
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn a_step_start_made_durable_after_live_attach_follows_the_snapshot() {
+    use cortexkit_role_llm_runner::live::LiveEvent;
+
+    let run = synthetic_run().await;
+    let mid = first_mid(&run);
+    let boundary = first_step_start(&run);
+    let (start, before) = boundary.split_last().unwrap();
+    let mut session = session().await;
+    let mut fanout = fanout(&mut session);
+    let _original = ordered_subscriber(&session, &mut fanout, 64).await;
+
+    session.append(before, true).await.unwrap();
+    session
+        .append(std::slice::from_ref(start), false)
+        .await
+        .unwrap();
+    let announcement = |order| of(&mid, announcement(order));
+    let text = |part| of(&mid, text(part));
+    let snapshot = [announcement(0), announcement(1), text(0), text(1)];
+    for event in [announcement(0), text(0), announcement(1), text(1)] {
+        publish_ordered(&fanout, event);
+    }
+
+    // Take the attach cut before the barrier. Both blocks are visible, but their message start
+    // is not yet a durable control event the subscriber could replay.
+    let mut attached = ordered_subscriber_seeing_reset(&session, &mut fanout).await;
+    assert!(before_reset(&mut attached).await.is_empty());
+    let recv = async |attached: &mut mpsc::Receiver<Delivery>| {
+        broca_test_support::wait_until("ordered attach delivery", || {
+            std::future::ready(attached.try_recv().map_err(|error| error.to_string()))
+        })
+        .await
+    };
+    for expected in snapshot {
+        let Delivery::Display(actual) = recv(&mut attached).await else {
+            panic!("expected a display snapshot frame");
+        };
+        assert_eq!(*actual, expected);
+    }
+
+    session.sync().await.unwrap();
+    let Delivery::Control(live) = recv(&mut attached).await else {
+        panic!("the barrier must publish the step's start");
+    };
+    assert!(matches!(&live.2, Some(LiveEvent::MessageStarted(start)) if start.mid == mid));
+
+    let mut after = ordered_subscriber_seeing_reset(&session, &mut fanout).await;
+    let replayed = before_reset(&mut after).await;
+    assert_eq!(replayed.len(), 1);
+    assert_eq!(replayed[0].0, live.0);
+}
+
 /// Attaches an ordered subscriber live and returns its deliveries, the opening reset included.
 async fn ordered_subscriber_seeing_reset(
     session: &Session<&'static MemoryBackend>,
