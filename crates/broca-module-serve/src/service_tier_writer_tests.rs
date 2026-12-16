@@ -818,12 +818,11 @@ async fn service_tier_usage_reports_standard_absence_and_conflict_after_reopen()
     }
 }
 
-/// A run's tier is fixed for its life: a steer naming another tier is refused, and a send
-/// queued behind the run with no tier of its own records the run's tier and is sent at it once
-/// it drains. Repeating the queued send answers it again with the same bytes.
+/// A steer can only join the held run at its fixed tier. A send waiting to start another
+/// run has no implicit claim on that tier, even if the caller retries before it starts.
 #[tokio::test]
-async fn service_tier_fixed_run_and_its_queued_send_keep_the_runs_tier() {
-    if !run_catalog_drift_child("service_tier_fixed_run_and_its_queued_send_keep_the_runs_tier") {
+async fn service_tier_only_a_joining_send_is_fixed_to_the_running_tier() {
+    if !run_catalog_drift_child("service_tier_only_a_joining_send_is_fixed_to_the_running_tier") {
         return;
     }
     let _catalog = install_queued_ultrafast_catalog();
@@ -840,17 +839,25 @@ async fn service_tier_fixed_run_and_its_queued_send_keep_the_runs_tier() {
         })
     })
     .await;
-    let refusal = rig.send("cannot-change-tier", Some("standard")).await;
-    assert_eq!(
-        tier_reply(&refusal)["detail"],
-        serde_json::json!({"field":"service_tier","reason":"run_tier_fixed"})
-    );
-    let queued = rig.send("queued-ultra", None).await;
+    use serde_json::json;
+    let before = rig.records().await;
+    for (i, delivery) in [json!("steer"), json!(["steer", "idle_start"]), json!(["tool_result"])]
+        .into_iter().enumerate()
+    {
+        let refusal = rig.call("session.send", json!({
+            "prompt":"join", "send_id":format!("cannot-change-{i}"),
+            "delivery":delivery, "service_tier":"standard"
+        })).await;
+        assert_eq!(tier_reply(&refusal)["detail"],
+            json!({"field":"service_tier","reason":"run_tier_fixed"}), "{delivery}");
+    }
+    assert_eq!(rig.records().await, before);
+    let queued = rig.send("queued-default", None).await;
     assert_eq!(tier_reply(&queued)["result"]["state"], "pending");
-    let repeated = rig.send("queued-ultra", None).await;
+    let repeated = rig.send("queued-default", None).await;
     assert_eq!(
         queued.body, repeated.body,
-        "inheriting a tier must not alter caller retry identity"
+        "waiting for a new run must not alter caller retry identity"
     );
     let queued_request = rig
         .records()
@@ -863,7 +870,7 @@ async fn service_tier_fixed_run_and_its_queued_send_keep_the_runs_tier() {
             _ => None,
         })
         .expect("the queued send is recorded");
-    assert_eq!(queued_request["service_tier_level"], "ultrafast", "{queued_request}");
+    assert!(queued_request.get("service_tier_level").is_none(), "{queued_request}");
     release.notify_one();
     rig.ended(&run).await;
     broca_test_support::wait_until("the queued send's run is sent", || {
@@ -875,21 +882,144 @@ async fn service_tier_fixed_run_and_its_queued_send_keep_the_runs_tier() {
     })
     .await;
     let drained = tier_reply(
-        &rig.call("session.send_status", serde_json::json!({"send_id":"queued-ultra"}))
+        &rig.call("session.send_status", serde_json::json!({"send_id":"queued-default"}))
             .await,
     );
     let drained_run = drained["result"]["run_id"].as_str().unwrap().to_owned();
+    assert_ne!(drained_run, run);
     let (_, result) = rig.ended(&drained_run).await;
     assert_eq!(tier_reply(&result)["result"]["state"], "completed", "{result:?}");
-    for request in http.requests.lock().unwrap().iter() {
-        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
-        assert_eq!(body["service_tier"], "ultrafast");
+    assert!(tier_reply(&result)["result"]["usage"].get("service_tier_applied").is_none());
+    {
+        let requests = http.requests.lock().unwrap();
+        let bodies: Vec<serde_json::Value> = requests.iter()
+            .map(|r| serde_json::from_slice(&r.body).unwrap()).collect();
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0]["service_tier"], "ultrafast");
+        assert!(bodies[1].get("service_tier").is_none());
     }
     rig.close().await;
     std::fs::remove_dir_all(root).unwrap();
 }
 
 
+
+#[tokio::test]
+async fn service_tier_new_turn_uses_its_own_preference_or_latest_plan() {
+    use serde_json::json;
+    if !run_catalog_drift_child("service_tier_new_turn_uses_its_own_preference_or_latest_plan") {
+        return;
+    }
+    let _catalog = install_queued_ultrafast_catalog();
+    for (label, delivery, explicit, wire) in [
+        ("queue", json!("queue"), Some("standard"), "default"),
+        ("idle", json!(["idle_start"]), Some("standard"), "default"),
+        ("interrupt", json!("interrupt"), Some("fast"), "priority"),
+        ("plan", json!("queue"), None, "priority"),
+        ("mixed", json!(["tool_result", "idle_start"]), None, "priority"),
+    ] {
+        let root = fresh_vault_root(&format!("tier-{label}"));
+        let release = Arc::new(tokio::sync::Notify::new());
+        let http = tier_http_fixture(vec![None, None], false, Some(release.clone())).await;
+        let mut rig = TierServeRig::start(&root, &http.url).await;
+        rig.registry.set_plan_admitter(Arc::new(HeadSelectionAdmitter));
+        let model = json!({"provider":"openai","model":"test-ultrafast"});
+        let first = rig.call("session.send", json!({
+            "prompt":"first", "send_id":"first", "plan":selection_plan(Some(model.clone())),
+            "service_tier":"ultrafast"
+        })).await;
+        let first = tier_run(&first);
+        broca_test_support::wait_until("held tier request", || std::future::ready(
+            if http.requests.lock().unwrap().len() == 1 { Ok(()) } else { Err("not requested".to_owned()) }
+        )).await;
+        let mut request = json!({"prompt":"next", "send_id":"next", "delivery":delivery, "model":model});
+        if let Some(level) = explicit {
+            request["service_tier"] = json!(level);
+        }
+        let queued = rig.call("session.send", request.clone()).await;
+        let reply = tier_reply(&queued);
+        assert_eq!(reply["result"]["state"], "pending", "{label}: {reply}");
+        let next = tier_run(&queued);
+        assert_ne!(first, next);
+        if label != "interrupt" {
+            let refresh = rig.call("session.refresh", json!({
+                "generation":1, "plan":selection_plan(Some(fast_selection())), "policy":"immediately"
+            })).await;
+            assert_eq!(refresh.header.ty, subc_protocol::FrameType::Response, "{refresh:?}");
+            assert_eq!(rig.call("session.send", request).await.body, queued.body);
+        }
+        release.notify_one();
+        let (_, prior) = rig.ended(&first).await;
+        let state = if label == "interrupt" { "cancelled" } else { "completed" };
+        assert_eq!(tier_reply(&prior)["result"]["state"], state, "{label}");
+        let (_, result) = rig.ended(&next).await;
+        let result = tier_reply(&result);
+        assert_eq!(result["result"]["state"], "completed", "{label}: {result}");
+        assert_eq!(result["result"]["usage"].get("service_tier_applied"),
+            (wire == "priority").then(|| json!("fast")).as_ref(), "{label}");
+        {
+            let requests = http.requests.lock().unwrap();
+            assert_eq!(requests.len(), 2, "{label}");
+            let body: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+            assert_eq!(body["service_tier"], wire, "{label}");
+        }
+        rig.close().await;
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn service_tier_waiting_orders_join_only_a_matching_run_after_restart() {
+    use broca_session_store::record::Record;
+    use serde_json::json;
+    if !run_catalog_drift_child("service_tier_waiting_orders_join_only_a_matching_run_after_restart") {
+        return;
+    }
+    let _catalog = install_queued_ultrafast_catalog();
+    let root = fresh_vault_root("tier-ordered-restart");
+    let http = resume_http_fixture().await;
+    let mut rig = TierServeRig::start(&root, &http.url).await;
+    let run = tier_run(&rig.send("first", Some("standard")).await);
+    selection_completed(&mut rig, &run).await;
+    let mut waiting = Vec::new();
+    for mode in ["steer", "tool_result"] {
+        for tier in [Some("fast"), None] {
+            let id = format!("{mode}-{}", tier.unwrap_or("any"));
+            let mut request = json!({"send_id":id, "prompt":id, "delivery":[mode],
+                "model":{"provider":"openai","model":"test-ultrafast"}});
+            if let Some(level) = tier {
+                request["service_tier"] = json!(level);
+            }
+            let reply = tier_reply(&rig.call("session.send", request).await);
+            assert_eq!(reply["result"]["state"], "pending", "{id}: {reply}");
+            waiting.push((reply["result"]["submission_id"].as_str().unwrap().to_owned(), mode, tier));
+        }
+    }
+    rig.close().await;
+    let mut standard_run = None;
+    for level in ["standard", "fast"] {
+        let http = tier_http_fixture(vec![None, None], true, None).await;
+        let mut rig = TierServeRig::start(&root, &http.url).await;
+        let run = tier_run(&rig.send(level, Some(level)).await);
+        selection_completed(&mut rig, &run).await;
+        assert_eq!(http.requests.lock().unwrap().len(), 2);
+        let first = standard_run.get_or_insert_with(|| run.clone());
+        let records = rig.records().await;
+        for (submission, mode, tier) in &waiting {
+            let delivered: Vec<_> = records.iter().filter_map(|record| match record {
+                Record::Delivery(d) if &d.submission_id == submission => Some((&d.run_id, d.mode.as_str())),
+                _ => None,
+            }).collect();
+            match tier {
+                Some(_) if level == "standard" => assert!(delivered.is_empty(), "{delivered:?}"),
+                Some(_) => assert_eq!(delivered, [(&run, *mode)]),
+                None => assert_eq!(delivered, [(&*first, *mode)]),
+            }
+        }
+        rig.close().await;
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
 
 #[tokio::test]
 async fn service_tier_writer_admits_maps_refuses_and_describes_through_serve() {

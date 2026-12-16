@@ -87,13 +87,13 @@ cortexkit-role-tool-provider = "=0.15.30"
 cortexkit-llm-tools = "=0.4.0"
 cortexkit-role-tool-provider-conformance = "=0.15.34"
 cortexkit-role-budget = "=0.1.4"
-cortexkit-role-llm-runner = "=0.10.34"
+cortexkit-role-llm-runner = "=0.10.35"
 # Recorded v1 requests must keep the exact tag-rendering bytes of their original contract.
 cortexkit-role-llm-runner-v1 = { package = "cortexkit-role-llm-runner", version = "=0.7.48" }
 cortexkit-bus-naming = "=0.5.22"
 cortexkit-bus-trait = "=0.3.1"
 cortexkit-bus-nats = "=0.5.10"
-cortexkit-role-llm-runner-conformance = "=0.19.35"
+cortexkit-role-llm-runner-conformance = "=0.19.36"
 cortexkit-usage-steps = "=0.2.11"
 # Draft 2020-12 validation of structured-output values. Default features are off so the
 # validator has no HTTP or file retriever: a schema can never make broca fetch anything.

@@ -115,7 +115,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
     }
 
-    async fn pending_person_steer(&self) -> bool {
+    pub(super) async fn pending_person_steer(&self) -> bool {
         let Some(run) = self.unfinished_run().filter(|run| !self.run_closing(run)) else {
             return false;
         };
@@ -144,6 +144,14 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             return true;
         }
         let now = broca_core::clock::epoch_millis().unwrap_or(0);
+        // Only a steer that can join this run may release its held call. Read the
+        // frozen tier once, and only if a waiting person named a tier explicitly.
+        let tier = std::cell::LazyCell::new(|| {
+            self.latest_run_config()
+                .ok()
+                .flatten()
+                .map(|config| broca_protocol::frozen_service_tier(&config.frozen_render_config))
+        });
         for send in self
             .session
             .operations()
@@ -155,6 +163,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 if queued.order.modes.first() == Some(&DeliveryMode::Steer)
                     && !queued.order.expired_at(now)
                     && is_person(queued.principal.as_ref(), queued.message_marks.as_ref())
+                    && queued
+                        .service_tier_level
+                        .as_deref()
+                        .is_none_or(|level| *tier == Some(level))
                 {
                     return true;
                 }

@@ -179,10 +179,10 @@ async fn explicit_fresh_send_tier_admission_does_not_decode_prior_config() {
         .any(|part| part.kind == PartKind::RenderConfig));
 
     let actor = StoreActor::new(bind(), session, runner, Box::new(parts));
-    let mut request = untooled("second");
+    let request = untooled("second");
     assert!(request.inherit_frozen.is_empty());
     let before = reads.load(Ordering::SeqCst);
-    actor.admit_service_tier(&mut request, None).unwrap();
+    actor.admit_service_tier(&request, None, false).unwrap();
     assert_eq!(reads.load(Ordering::SeqCst), before);
 }
 

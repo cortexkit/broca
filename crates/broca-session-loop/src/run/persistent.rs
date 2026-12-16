@@ -400,6 +400,7 @@ pub(super) async fn sleeps<W: Writer, P, T>(
     (run_id, batch_id): (&str, &str),
     calls: &[ToolCall],
     plans: &[super::call_plan::CallPlan],
+    read: &mut super::OrderedSendsRead,
 ) -> Result<bool, LoopError> {
     use super::call_plan::CallPlan;
     let mut slept = false;
@@ -421,7 +422,7 @@ pub(super) async fn sleeps<W: Writer, P, T>(
                         None => return Ok(true),
                     }
                 };
-                let (result, end) = sleep(writer, seams, call, started_ms, wake_ms).await?;
+                let (result, end) = sleep(writer, seams, call, started_ms, wake_ms, read).await?;
                 if end == SleepEnd::Restart {
                     return Ok(true);
                 }
@@ -483,7 +484,7 @@ pub(crate) enum SleepEnd {
 /// doesn't wake a sleep.
 async fn input_joins_run<W: Writer>(
     writer: &mut W,
-    read: &mut super::ordered_sends::OrderedSendsRead,
+    read: &mut super::OrderedSendsRead,
     now_ms: u64,
 ) -> Result<bool, LoopError> {
     let operations = writer.operations();
@@ -504,7 +505,8 @@ async fn input_joins_run<W: Writer>(
     }
     let ordered = super::ordered_sends::ordered_sends(writer, read).await?;
     Ok(ordered.values().any(|send| {
-        !send.order.expired_at(now_ms)
+        send.tier_matches
+            && !send.order.expired_at(now_ms)
             && broca_core::delivery_order::choose_mode(
                 &send.order,
                 broca_core::delivery_order::Boundary::STEP,
@@ -518,14 +520,14 @@ async fn input_joins_run<W: Writer>(
 /// run or the run stops, and gives its answer with the wall time it slept. A sleep resumed after
 /// a restart waits only for what is left, and one already past its wake time answers at once,
 /// whatever input waits.
-pub(crate) async fn sleep<W: Writer, P, T>(
+async fn sleep<W: Writer, P, T>(
     writer: &mut W,
     seams: &Seams<'_, P, T>,
     call: &ToolCall,
     started_ms: u64,
     wake_ms: u64,
+    read: &mut super::OrderedSendsRead,
 ) -> Result<(broca_protocol::ToolResult, SleepEnd), LoopError> {
-    let mut read = super::ordered_sends::OrderedSendsRead::default();
     let end = loop {
         writer.caught_up().await?;
         let now = (seams.now_ms)();
@@ -535,7 +537,7 @@ pub(crate) async fn sleep<W: Writer, P, T>(
         if seams.cancel.is_cancelled() {
             break SleepEnd::Stopped;
         }
-        if input_joins_run(writer, &mut read, now).await? {
+        if input_joins_run(writer, read, now).await? {
             break SleepEnd::NewInput;
         }
         if seams.stop.is_cancelled() {

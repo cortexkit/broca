@@ -132,6 +132,21 @@ pub fn queued_send(
     })
 }
 
+/// A joining mode needs just the caller's tier, not the queued input or tools. Keep
+/// unknown levels distinct from absence so they cannot inherit a different tier.
+pub fn service_tier_level(send: &QueuedSend) -> Result<Option<String>, String> {
+    #[derive(serde::Deserialize)]
+    struct Choice {
+        service_tier_level: Option<String>,
+    }
+    let Some(request) = &send.request else {
+        return Ok(None);
+    };
+    serde_json::from_str::<Choice>(request.text())
+        .map(|choice| choice.service_tier_level)
+        .map_err(|error| format!("the queued send's service tier: {error}"))
+}
+
 /// The request `send` was queued with: its messages and its tool list back in place.
 pub fn request_of(send: &QueuedSend, parts: &dyn Parts) -> Result<SubmissionRequest, String> {
     let mut request = match send.request.as_ref().map(broca_protocol::json::Json::parse) {

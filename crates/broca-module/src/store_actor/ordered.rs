@@ -38,6 +38,7 @@ use crate::actor::{SendOutcome, StringSender};
 pub(super) struct QueuedOrder {
     pub submission_id: String,
     pub order: DeliveryOrder,
+    pub service_tier_level: Option<String>,
     /// Whose dedupe key it carries: the plan-named sender its order names, else the principal
     /// it was queued under.
     pub principal: Option<BindPrincipal>,
@@ -575,6 +576,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         Ok(Some(QueuedOrder {
             submission_id: submission_id.to_owned(),
             order,
+            service_tier_level: queued.map(queue::service_tier_level).transpose()?.flatten(),
             principal,
             message_marks: queued.and_then(|send| send.message_marks.clone()),
         }))

@@ -39,6 +39,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         &mut self,
         mut start: Start,
         delivery: broca_protocol::Delivery,
+        immediate_tier: Option<String>,
         mut reply: oneshot::Sender<SendOutcome>,
         mut mailbox: Option<&mut Commands>,
         phases: &mut send_preview::SendPhases,
@@ -102,6 +103,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
         // A fresh run still starts if a transform refused its input, then ends with that
         // refusal before any model call.
+        start.request.service_tier_level = immediate_tier;
         start.prepared.at_ms = at_ms;
         start.prepared.pre_model_error = prepared
             .refused

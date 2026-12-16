@@ -6,6 +6,8 @@ use super::*;
 /// A queued send with a delivery order, as a boundary delivers it.
 pub(super) struct OrderedSend {
     pub(super) order: DeliveryOrder,
+    /// False leaves the send waiting for another run, but it can still expire here.
+    pub(super) tier_matches: bool,
     /// The user messages a `steer` or `turn_system` delivery places: the input after the send's
     /// `pre_user` hooks, without system messages.
     pub(super) input: Vec<Message>,
@@ -59,16 +61,25 @@ fn module_or_broca(principal: Option<&broca_protocol::BindPrincipal>) -> String 
 /// queue entry it was read for. A send's records never change once it is queued, so each is read
 /// and decoded once while it waits rather than at every boundary; one whose entry changes is read
 /// again, and one that leaves the queue is forgotten.
-#[derive(Default)]
-pub(super) struct OrderedSendsRead(
-    std::collections::HashMap<
+pub(super) struct OrderedSendsRead {
+    tier: &'static str,
+    entries: std::collections::HashMap<
         String,
         (
             broca_session_store::fold::operations::Pending,
             Arc<OrderedSend>,
         ),
     >,
-);
+}
+
+impl OrderedSendsRead {
+    pub(super) fn for_run(admission: &Admission) -> Self {
+        Self {
+            tier: broca_protocol::frozen_service_tier(&admission.render_config),
+            entries: Default::default(),
+        }
+    }
+}
 
 /// The queue's sends that carry a delivery order, read from their records (or from what `read`
 /// kept of them): the order, the input, who sent each send, and when it was accepted. A send
@@ -90,21 +101,22 @@ pub(super) async fn ordered_sends<W: Writer>(
         .filter(|pending| pending.ordered)
         .cloned()
         .collect();
-    read.0
+    read.entries
         .retain(|_, (kept, _)| waiting.iter().any(|pending| pending == kept));
     let mut sends = std::collections::BTreeMap::new();
     let mut unreadable = Vec::new();
     for pending in waiting {
         let id = pending.submission_id.clone();
-        if let Some((_, send)) = read.0.get(&id) {
+        if let Some((_, send)) = read.entries.get(&id) {
             sends.insert(id, Arc::clone(send));
             continue;
         }
         let records = writer.send_records(&id).await?;
-        match ordered_send(&id, &records)? {
+        match ordered_send(&id, &records, read.tier)? {
             Some(send) => {
                 let send = Arc::new(send);
-                read.0.insert(id.clone(), (pending, Arc::clone(&send)));
+                read.entries
+                    .insert(id.clone(), (pending, Arc::clone(&send)));
                 sends.insert(id, send);
             }
             None => unreadable.push(id),
@@ -177,7 +189,11 @@ async fn end_unreadable_sends<W: Writer>(
 
 /// The ordered send `id` as its records `records` give it, or `None` when they hold no order or
 /// no request.
-fn ordered_send(id: &str, records: &[Record]) -> Result<Option<OrderedSend>, LoopError> {
+fn ordered_send(
+    id: &str,
+    records: &[Record],
+    run_tier: &str,
+) -> Result<Option<OrderedSend>, LoopError> {
     let id = id.to_owned();
     let order = records.iter().find_map(|record| match record {
         Record::DeliveryOrdered(ordered) => Some(ordered.order.clone()),
@@ -246,6 +262,9 @@ fn ordered_send(id: &str, records: &[Record]) -> Result<Option<OrderedSend>, Loo
         .collect();
     Ok(Some(OrderedSend {
         order,
+        tier_matches: crate::queue::service_tier_level(queued)
+            .map_err(LoopError::Parts)?
+            .is_none_or(|level| level == run_tier),
         input,
         written_at_ms: queued.written_at_ms,
         send_id,
@@ -331,6 +350,9 @@ pub(super) fn tool_batch_deliveries(
                 submission_id: pending.submission_id.clone(),
                 reason: Some(json!({"kind": "expired"})),
             }));
+            continue;
+        }
+        if !send.tier_matches {
             continue;
         }
         let text = appended_text(&send.input);

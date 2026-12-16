@@ -1947,14 +1947,17 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 }
                 // A send's service tier level is admitted once its model is known, before the
                 // plan's model-bearing items are checked.
-                if let Err(outcome) = send_phase!(
+                let immediate_tier = match send_phase!(
                     phases,
                     FrozenSettings,
-                    self.admit_service_tier(&mut request, manifest.as_deref())
+                    self.admit_service_tier(&request, manifest.as_deref(), steering || joins)
                 ) {
-                    let _ = reply.send(outcome);
-                    return false;
-                }
+                    Ok(tier) => tier,
+                    Err(outcome) => {
+                        let _ = reply.send(outcome);
+                        return false;
+                    }
+                };
                 // A send that leaves its model to the session checks its plan's model-bearing
                 // items against the resolved model. A steer that still leaves its model to the
                 // session runs on the run it joins, so its plan is checked against the latest
@@ -2135,8 +2138,15 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     }
                 } else {
                     phases.details.branch = Some("start");
-                    self.start_or_defer_send(start, delivery, reply, mailbox, phases)
-                        .await;
+                    self.start_or_defer_send(
+                        start,
+                        delivery,
+                        immediate_tier,
+                        reply,
+                        mailbox,
+                        phases,
+                    )
+                    .await;
                 }
                 false
             }
@@ -3890,9 +3900,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     Ok(class) => {
                         start.session_class = class;
                         let started = std::time::Instant::now();
-                        let result = self
-                            .freeze_plan(&mut start, mailbox.as_deref_mut(), phases)
-                            .await;
+                        let result = match self.resolve_queued_tier(&mut start) {
+                            Ok(()) => {
+                                self.freeze_plan(&mut start, mailbox.as_deref_mut(), phases)
+                                    .await
+                            }
+                            Err(outcome) => Err(outcome),
+                        };
                         phases.ordered_history = send_preview::OrderedHistory::Off;
                         phases.plan += started.elapsed();
                         result

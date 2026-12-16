@@ -1104,6 +1104,40 @@ async fn an_ordered_send_that_cannot_join_the_run_leaves_a_sleep_alone() {
     assert!(slept.ends_with(" seconds\nSleep completed."), "{slept}");
 }
 
+/// A pending Fast steer can neither land on a Standard step nor wake its clock. A
+/// mismatched message is still subject to expiry, even during a persistent turn.
+#[tokio::test]
+async fn service_tier_mismatch_neither_joins_nor_wakes_a_sleep() {
+    for expired in [false, true] {
+        let mut order = serde_json::json!({"modes":["steer"]});
+        if expired {
+            order["expires_at_ms"] = serde_json::json!(1);
+        }
+        let ordered = Record::DeliveryOrdered(broca_session_store::record::DeliveryOrdered {
+            submission_id: "sub-1".into(),
+            order,
+            sent_by: None,
+        });
+        let Record::QueuedSend(mut queued) = queued_send(None) else {
+            unreachable!()
+        };
+        queued.request = Some(serde_json::json!({"service_tier_level":"fast"}).into());
+        let ran = run_persistent(
+            sleep_then_done(50),
+            vec![ordered, Record::QueuedSend(queued)],
+        )
+        .await;
+        let slept = tool_text(&ran.asked[1], "c1");
+        assert!(slept.ends_with(" seconds\nSleep completed."), "{slept}");
+        let records = ran.session.open_log_records().await.unwrap();
+        assert!(!records
+            .iter()
+            .any(|(_, r)| matches!(r, Record::Delivery(_))));
+        assert_eq!(ran.session.operations.queue.len(), usize::from(!expired));
+        assert_eq!(records.iter().filter(|(_,r)| matches!(r, Record::SendEnded(e) if e.submission_id == "sub-1" && e.reason.as_ref().unwrap()["kind"] == "expired")).count(), usize::from(expired));
+    }
+}
+
 /// Instructions a compaction cut carried to the window's start reach the next request, before
 /// its first message, through the real seal, the run's prompt builder and the note projection.
 #[tokio::test]

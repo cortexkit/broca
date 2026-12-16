@@ -823,7 +823,7 @@ The `llm-runner/v1` role ops (`role.describe`, `session.head`, `run.result`, `ru
   Its `title` is the newest title a send recorded.
 - A `steer` or `interrupt` into a session that has an episode takes every runner parameter it
   omits (`model` with its variant, `tool_choice`, `generation`, `stop_when`, `cache`, `budget`,
-  `context_limit`, `work_class`, `service_tier`) from the session's latest frozen config, so its
+  `context_limit`, `work_class`) from the session's latest frozen config, so its
   turn renders the session's request prefix. An ordered delivery list inherits only if it
   contains a mode that can join an episode (`steer`, `tool_result`, or `turn_system`); an
   `idle_start`-only list takes defaults, like a plain queue send. A session with no episode
@@ -833,8 +833,7 @@ The `llm-runner/v1` role ops (`role.describe`, `session.head`, `run.result`, `ru
   omission for every send. Any other send must name `model`. When an inheriting send is
   queued behind a running turn, its recorded request carries the frozen model itself, so a
   build that does not know the inherited set still runs it on the session's model.
-  With the service-tier writer enabled, `service_tier` follows the fixed-run rules below
-  instead of inheriting from an ended run.
+  The service tier follows the per-run rules below.
 
 - Ordered delivery advertises `tool_result`, `turn_system`, `steer` and `idle_start` globally.
   A `turn_system` delivery requires a validated plan template and a legal position on the
@@ -933,11 +932,16 @@ non-standard level. Broca does not report `service_tier_applied` or
 #### Service-tier admission and reporting
 
 broca declares `service_tier` and `role.describe.service_tiers`, and accepts only the abstract
-`standard`, `fast` and `ultrafast` levels on `session.send`. A new run without the member
-takes the latest recorded plan default, or standard when none was selected; a send into an
-unfinished run inherits its fixed tier when absent.
-Explicitly changing that tier, including explicitly asking for standard, refuses
-`invalid_params` with detail `{field: "service_tier", reason: "run_tier_fixed"}`.
+`standard`, `fast` and `ultrafast` levels on `session.send`.
+
+- A `queue` (also the default), `interrupt` or `idle_start` starts a new run. Its tier is the
+  explicit choice on the send, then the latest recorded plan default at run start, then `standard`.
+- A `steer` joining a run inherits its tier. A different explicit tier, even `standard`, is
+  refused with `invalid_params`, detail `{field: "service_tier", reason: "run_tier_fixed"}`.
+- A delivery list containing `steer`, `tool_result` or `turn_system` has the same check against
+  the active run, even if it also lists `idle_start`. An omitted tier stays undecided until
+  delivery. A waiting send with an explicit tier cannot join a later run at a different tier.
+
 Unknown levels and unsupported routes refuse before a model call with detail
 `{field: "service_tier", reason: "unsupported_tier"}`. An unsupported route names the
 level and model. Fast renders OpenAI `priority`; ultrafast renders `ultrafast`.

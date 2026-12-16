@@ -1,8 +1,6 @@
-//! A send's service tier level, admitted before anything is written: a level the runner doesn't
-//! know, or one the send's model can't be sent at, is refused; a running or paused run keeps
-//! the level it froze; and with no level of its own, a session's first run takes the one its
-//! plan's model selection names. The send carries its admitted level into the run it starts,
-//! where admission applies it, or into the queue to be applied when its run starts.
+//! Check the requested tier before writing the send. Only sends that can join the active run
+//! are constrained by its tier. A queued send keeps exactly the caller's choice, including
+//! absence: the plan default can change before it starts a run.
 
 use broca_protocol::request::SubmissionRequest;
 use broca_session_loop::writer::Writer as _;
@@ -12,14 +10,13 @@ use super::StoreActor;
 use crate::actor::SendOutcome;
 
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
-    /// Admits `request`'s service tier level, leaving it at the level its run is sent at, or
-    /// answers with the refusal. `manifest` is the plan a session's first send fetched, whose
-    /// model selection a first run follows.
+    /// The tier if this send lands now. Never copy a provisional answer into the queue.
     pub(super) fn admit_service_tier(
         &self,
-        request: &mut SubmissionRequest,
+        request: &SubmissionRequest,
         manifest: Option<&broca_records::record::PlanManifest>,
-    ) -> Result<(), SendOutcome> {
+        may_join: bool,
+    ) -> Result<Option<String>, SendOutcome> {
         use cortexkit_role_llm_runner::{head_selection, service_tier::ServiceTier};
         let operations = self.session.operations();
         // The session's choice of next-run model, as the send's model inheritance reads it: a
@@ -54,8 +51,18 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             });
         }
         // A fresh send with explicit parameters has no previous settings or fixed tier to read.
-        let running = self.running().is_some();
-        let latest = if running || !request.inherit_frozen.is_empty() {
+        let joining = may_join && self.running().is_some();
+        if !joining
+            && request.service_tier_level.is_none()
+            && selection
+                .as_ref()
+                .and_then(|model| model.service_tier)
+                .is_none()
+        {
+            // Standard by omission needs neither route validation nor a copy of the input.
+            return Ok(None);
+        }
+        let latest = if joining || !request.inherit_frozen.is_empty() {
             operations
                 .run
                 .as_ref()
@@ -79,7 +86,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         if let Some(config) = &latest {
             crate::actor::inherit_frozen_parameters(&mut effective, config);
         }
-        let fixed = latest.as_ref().filter(|_| running).and_then(|config| {
+        let fixed = latest.as_ref().filter(|_| joining).and_then(|config| {
             ServiceTier::parse(broca_protocol::frozen_service_tier(
                 &config.frozen_render_config,
             ))
@@ -112,17 +119,25 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 },
             }
         })?;
-        request.service_tier_level = (!applied.is_standard()
+        effective.service_tier_level = (!applied.is_standard()
             || request.service_tier_level.is_some())
         .then(|| applied.as_str().to_owned());
-        effective
-            .service_tier_level
-            .clone_from(&request.service_tier_level);
         self.executor
             .check_service_tier(&effective)
             .map_err(|message| SendOutcome::ServiceTierInvalid {
                 reason: "unsupported_tier",
                 message,
-            })
+            })?;
+        Ok(effective.service_tier_level)
+    }
+
+    /// A recorded level (including Standard) is already a choice. Only a send stored
+    /// without one needs the default in force when it reaches `idle_start` or drains.
+    pub(super) fn resolve_queued_tier(&self, start: &mut super::Start) -> Result<(), SendOutcome> {
+        if start.request.service_tier_level.is_none() && start.request.service_tier.is_none() {
+            start.request.service_tier_level =
+                self.admit_service_tier(&start.request, start.manifest.as_deref(), false)?;
+        }
+        Ok(())
     }
 }

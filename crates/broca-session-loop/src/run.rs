@@ -1845,7 +1845,7 @@ where
     // Each window run's frozen part numbering, read from its start once for the whole run.
     let mut tag_rules = TagRulesCache::default();
     // Each waiting ordered send, read once while it waits rather than at every boundary.
-    let mut sends_read = OrderedSendsRead::default();
+    let mut sends_read = OrderedSendsRead::for_run(admission);
     // On the current compaction contract a request numbers its parts from the entries, so the
     // runs' frozen numbering goes unused there: it's read at the run's first step only, which
     // refuses a window run whose start can't be read, as every step's read would. No run joins
@@ -2179,7 +2179,8 @@ where
                             .or(conversation.newest().map(|message| &**message))
                             .map(std::borrow::Cow::Borrowed);
                         let last_user = queued.iter().rposition(|(_, send)| {
-                            !send.order.expired_at(now)
+                            send.tier_matches
+                                && !send.order.expired_at(now)
                                 && send.order.modes.contains(&DeliveryMode::Steer)
                         });
                         for (index, (pending, send)) in queued.iter().enumerate() {
@@ -2188,6 +2189,9 @@ where
                                     submission_id: pending.submission_id.clone(),
                                     reason: Some(json!({"kind": "expired"})),
                                 }));
+                                continue;
+                            }
+                            if !send.tier_matches {
                                 continue;
                             }
                             let has_text = appended_text(&send.input).is_some();
@@ -4483,7 +4487,15 @@ where
     )
     .await?;
     // A sleep the runner's shutdown cut short is left open, for the resumed run to finish.
-    let sleep_left = persistent::sleeps(writer, seams, (run_id, &batch_id), calls, &plans).await?;
+    let sleep_left = persistent::sleeps(
+        writer,
+        seams,
+        (run_id, &batch_id),
+        calls,
+        &plans,
+        sends_read,
+    )
+    .await?;
     // Calls a provider still holds. A synthesized terminal for a repeat of one of their ids
     // waits until the held call's own result is stored: an outcome names only its id, and
     // reading the session back gives it to the first copy still open, which would be the held

@@ -462,6 +462,63 @@ async fn a_restart_rearms_the_release_for_a_queued_ordered_steer() {
     a_restart_rearms_the_release_for_a_stored_person_steer(true).await;
 }
 
+/// A person can have a steer still waiting from an earlier run. Recovery must not
+/// ask a held call to return for a steer that cannot land on the parked run.
+#[tokio::test]
+async fn service_tier_controls_which_waiting_steer_rearms_a_hold() {
+    use broca_session_loop::queue::{queued_send, Queued, Receipt};
+    use broca_session_store::backend::{LocalBackend, SessionAddr};
+    use broca_session_store::record::{DeliveryOrdered, Record};
+
+    let side = held().await.restarted().await;
+    assert!(side.registry.slot_state(&side.key).is_none());
+    let runtime = side.registry.store_runtime().unwrap();
+    let class = runtime.class_of(&side.key).unwrap().unwrap();
+    let session = Session::load(
+        LocalBackend::new(class.store_root(&side.dir)),
+        SessionAddr(broca_core::session_addr(&side.key)),
+        &crate::store_open::triple(&side.key),
+        runtime.deployment(),
+    )
+    .await
+    .unwrap();
+    let mut parts = runtime.parts_for(class, side.cipher).clone();
+    let mut actor = crate::store_actor::StoreActor::new(
+        side.key.clone(),
+        session,
+        side.executor.clone(),
+        Box::new(parts.clone()),
+    );
+    assert!(actor.waiting_on_hold());
+    for level in ["fast", "standard"] {
+        let mut request = person("while waiting");
+        request.service_tier_level = Some(level.to_owned());
+        let send = queued_send(
+            level,
+            None,
+            &request,
+            &Receipt::default(),
+            Queued::default(),
+            None,
+            &mut parts,
+        )
+        .unwrap();
+        let order = DeliveryOrdered {
+            submission_id: level.into(),
+            order: json!({"modes":["steer"]}),
+            sent_by: Some(serde_json::to_value(request.principal.unwrap()).unwrap()),
+        };
+        Writer::append(
+            &mut actor.session,
+            &[Record::DeliveryOrdered(order), Record::QueuedSend(send)],
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(actor.pending_person_steer().await, level == "standard");
+    }
+}
+
 /// Stands in for a release still waiting out a provider reload: it reports whether its claim was
 /// still open when the wait ended.
 struct WaitsOutReload(mpsc::UnboundedSender<bool>);
