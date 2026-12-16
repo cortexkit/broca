@@ -769,3 +769,199 @@ fn a_pinned_move_preserves_its_setup_names_after_another_key_loads() {
             .unwrap());
     });
 }
+
+/// Every regular file under `root`, by its path below `root`.
+fn files_under(root: &Path) -> BTreeMap<std::path::PathBuf, Vec<u8>> {
+    fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<std::path::PathBuf, Vec<u8>>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                walk(root, &path, out);
+            } else {
+                let bytes = std::fs::read(&path).unwrap();
+                out.insert(path.strip_prefix(root).unwrap().to_owned(), bytes);
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+#[test]
+fn staged_check_finds_damage_without_writing_and_accepts_only_matching_renames_on_resume() {
+    block_on(async {
+        let source = Root::new();
+        let staging = Root::new();
+        let destination = Root::new();
+        // Encrypted, so a second copy of a setup part has other bytes under the same name.
+        let deployment = DeploymentKey::new(7, &[4; 32]);
+        let store = LocalBackend::new(&source.0);
+        drop(history(&store, &deployment).await);
+        let (_, version) = store.read_head(&addr()).await.unwrap().unwrap();
+        let export = Export::pinned(&store, &addr(), version, "durable", &deployment)
+            .await
+            .unwrap();
+        export
+            .stage(&staging.0, &addr(), &deployment)
+            .await
+            .unwrap();
+        let log = export
+            .files
+            .keys()
+            .find(|path| path.starts_with("logs/"))
+            .unwrap()
+            .clone();
+        let setup_key = deployment.setup_key_for(Cipher::XChaCha20Poly1305).unwrap();
+        let setup = format!(
+            "setup/{}",
+            setup_key.name(&crate::setup::digest(b"synthetic system"))
+        );
+        assert!(export.files.contains_key(&setup));
+        let head = format!("heads/{}/head", addr().0);
+        // Each check leaves both trees exactly as it found them.
+        let check = |resuming: bool| {
+            let before = (files_under(&staging.0), files_under(&destination.0));
+            let found = export
+                .check_staged(&staging.0, &destination.0, resuming)
+                .unwrap();
+            assert_eq!(
+                (files_under(&staging.0), files_under(&destination.0)),
+                before
+            );
+            found
+        };
+        let found = |resuming: bool| check(resuming).found;
+        let put = |root: &Path, path: &str, bytes: &[u8]| {
+            let file = root.join(path);
+            broca_owner_only::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, bytes).unwrap();
+        };
+        assert_eq!(found(false), StagedFiles::Ready);
+        assert_eq!(found(true), StagedFiles::Ready);
+
+        // A truncated staged log, and then a truncated staged head, is damage either way.
+        for path in [&log, &head] {
+            let original = &export.files[path];
+            put(&staging.0, path, &original[..original.len() - 1]);
+            assert_eq!(found(false), StagedFiles::Damaged, "{path}");
+            assert_eq!(found(true), StagedFiles::Damaged, "{path}");
+            put(&staging.0, path, original);
+        }
+
+        // Something other than a plain file where a staged file belongs, or a file where its
+        // folder belongs, is damage.
+        std::fs::remove_file(staging.0.join(&head)).unwrap();
+        std::fs::create_dir(staging.0.join(&head)).unwrap();
+        assert_eq!(found(false), StagedFiles::Damaged);
+        assert_eq!(found(true), StagedFiles::Damaged);
+        std::fs::remove_dir(staging.0.join(&head)).unwrap();
+        put(&staging.0, &head, &export.files[&head]);
+        let logs = staging.0.join(&log).parent().unwrap().to_owned();
+        std::fs::rename(&logs, staging.0.join("moved-logs")).unwrap();
+        std::fs::write(&logs, b"not a folder").unwrap();
+        assert_eq!(found(false), StagedFiles::Damaged);
+        std::fs::remove_file(&logs).unwrap();
+        std::fs::rename(staging.0.join("moved-logs"), &logs).unwrap();
+        assert_eq!(found(false), StagedFiles::Ready);
+
+        // The same at a destination can't be repaired by staging, even with staging intact.
+        let target = destination.0.join(&log);
+        broca_owner_only::create_dir_all(&target).unwrap();
+        assert_eq!(found(false), StagedFiles::DestinationInvalid);
+        assert_eq!(found(true), StagedFiles::DestinationInvalid);
+        std::fs::remove_dir(&target).unwrap();
+        let folder = target.parent().unwrap();
+        std::fs::remove_dir(folder).unwrap();
+        std::fs::write(folder, b"not a folder").unwrap();
+        assert_eq!(found(false), StagedFiles::DestinationInvalid);
+        std::fs::remove_dir_all(&destination.0).unwrap();
+        assert_eq!(found(false), StagedFiles::Ready);
+
+        // A fresh activation needs every staged file, setup included, even where a live copy
+        // already holds the same bytes; a staged setup copy that differs is damage too.
+        put(&destination.0, &setup, &export.files[&setup]);
+        put(&staging.0, &setup, b"other ciphertext");
+        assert_eq!(found(false), StagedFiles::Damaged);
+        assert_eq!(found(true), StagedFiles::Damaged);
+        std::fs::remove_file(staging.0.join(&setup)).unwrap();
+        assert_eq!(found(false), StagedFiles::Damaged);
+        // Resuming, a setup file already renamed into place is accepted.
+        assert_eq!(found(true), StagedFiles::Ready);
+        put(&staging.0, &setup, &export.files[&setup]);
+        std::fs::remove_file(destination.0.join(&setup)).unwrap();
+
+        // A live setup copy with other bytes is kept by activation, so it is listed for the
+        // caller to prove: another valid encryption of the part passes, a damaged one fails,
+        // and one of another length can't be the part at all.
+        SetupStore::new(&LocalBackend::new(&destination.0), &setup_key)
+            .put(PartKind::SystemText, b"synthetic system")
+            .await
+            .unwrap();
+        let copy = std::fs::read(destination.0.join(&setup)).unwrap();
+        assert_ne!(copy, export.files[&setup]);
+        let listed = check(false);
+        assert_eq!(listed.found, StagedFiles::Ready);
+        assert_eq!(
+            listed.other_setup,
+            BTreeMap::from([(setup.clone(), copy.clone())])
+        );
+        export
+            .validate_with_setup(&addr(), &deployment, &listed.other_setup)
+            .await
+            .unwrap();
+        let mut damaged = copy.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        put(&destination.0, &setup, &damaged);
+        let listed = check(false);
+        assert_eq!(listed.found, StagedFiles::Ready);
+        assert!(matches!(
+            export
+                .validate_with_setup(&addr(), &deployment, &listed.other_setup)
+                .await,
+            Err(Error::Invalid(_))
+        ));
+        put(&destination.0, &setup, &copy[1..]);
+        assert_eq!(found(false), StagedFiles::DestinationInvalid);
+        assert!(export
+            .validate_with_setup(
+                &addr(),
+                &deployment,
+                &BTreeMap::from([(log.clone(), Vec::new())])
+            )
+            .await
+            .is_err());
+        std::fs::remove_file(destination.0.join(&setup)).unwrap();
+
+        // A log gone from staging: never accepted fresh; on resume only when its live copy holds
+        // exactly the cut's bytes.
+        std::fs::remove_file(staging.0.join(&log)).unwrap();
+        assert_eq!(found(false), StagedFiles::Damaged);
+        assert_eq!(found(true), StagedFiles::Damaged);
+        put(&destination.0, &log, b"another log");
+        assert_eq!(found(true), StagedFiles::Damaged);
+        put(&destination.0, &log, &export.files[&log]);
+        assert_eq!(found(false), StagedFiles::Damaged);
+        assert_eq!(found(true), StagedFiles::Ready);
+
+        // The resumed activation finishes, and its result checks as fully renamed, even with
+        // the staging folder gone.
+        export
+            .activate(
+                &staging.0,
+                &destination.0,
+                &addr(),
+                &deployment,
+                &destination.0,
+            )
+            .unwrap();
+        assert_eq!(found(false), StagedFiles::Damaged);
+        assert_eq!(found(true), StagedFiles::Ready);
+        std::fs::remove_dir_all(&staging.0).unwrap();
+        assert_eq!(found(false), StagedFiles::Damaged);
+        assert_eq!(found(true), StagedFiles::Ready);
+    });
+}

@@ -1,6 +1,9 @@
 use super::*;
 use broca_module::move_files::{
-    store::{failure, failure_with_format, store_busy, store_busy_run_id},
+    store::{
+        failure, failure_with_format, import_receipt_invalid, reader_too_old, staging_mismatch,
+        store_busy, store_busy_run_id,
+    },
     LocalDivergence,
 };
 use broca_session_store::{
@@ -10,6 +13,7 @@ use broca_session_store::{
         Session,
     },
 };
+use broca_wire::agent_data::errors::RefusalCode;
 
 fn stream_lost(error: impl std::fmt::Debug) -> ErrorBody {
     tracing::warn!(error = ?error, "session move stream copy could not be verified");
@@ -18,6 +22,52 @@ fn stream_lost(error: impl std::fmt::Debug) -> ErrorBody {
         "move_stream_lost: cached door prefix or partial frame tail is missing or damaged",
         json!({"reason":"move_stream_lost"}),
     )
+}
+
+/// What a cut's completed `import` recorded for each session it staged: the end and digest of the
+/// sealed stream it checked, read back from the import reply the cut state keeps. Activation
+/// installs a session only when the door still serves exactly that stream.
+pub(super) struct ImportReceipt {
+    items: BTreeMap<String, (u64, String)>,
+    /// An activation of the cut was already under way, so some of its files may be live.
+    resuming: bool,
+}
+
+impl ImportReceipt {
+    /// The receipt of the import `state` completed, which must name each of the cut's refs
+    /// exactly once. The cut's own ref set is used once it has one, else `refs`.
+    pub(super) fn recorded(
+        state: &broca_module::cut_state::CutState,
+        refs: &Refs,
+    ) -> Result<Self, ErrorBody> {
+        let reply = state
+            .replies
+            .get(Op::Import.method())
+            .ok_or_else(import_receipt_invalid)?;
+        let reply: contract::import::ImportReply =
+            serde_json::from_value(reply.value.clone()).map_err(|_| import_receipt_invalid())?;
+        let mut items = BTreeMap::new();
+        for item in reply.items {
+            if items
+                .insert(item.session_ref, (item.end_offset, item.digest))
+                .is_some()
+            {
+                return Err(import_receipt_invalid());
+            }
+        }
+        let bound = state.refs.as_ref().unwrap_or(refs);
+        let wanted: BTreeSet<&str> = bound.iter().map(|r| r.r#ref.as_str()).collect();
+        if wanted.len() != bound.iter().count() || !items.keys().map(String::as_str).eq(wanted) {
+            return Err(import_receipt_invalid());
+        }
+        Ok(Self {
+            items,
+            resuming: state
+                .intent
+                .as_ref()
+                .is_some_and(|intent| intent.op == "activate"),
+        })
+    }
 }
 
 impl Driver {
@@ -193,12 +243,51 @@ impl Driver {
         })
     }
 
+    /// The plan to activate `reference`: the cut the door serves, checked against what its import
+    /// recorded before anything in it is decoded. A stream that differs from the receipt has
+    /// changed since the import. One that matches it was readable by the broca that imported
+    /// it, so if this broca can't read it, this broca is the older reader.
+    pub(super) async fn activation_plan(
+        &self,
+        reference: &str,
+        cut: &str,
+        receipt: &ImportReceipt,
+    ) -> Result<PlannedSession, ErrorBody> {
+        let Some((end, digest)) = receipt.items.get(reference) else {
+            return Err(import_receipt_invalid());
+        };
+        let refused = |error: ErrorBody| match error.code {
+            RefusalCode::IncompatibleVersion => reader_too_old(),
+            RefusalCode::DigestMismatch => staging_mismatch(receipt.resuming),
+            _ => error,
+        };
+        let page = self
+            .door
+            .read(reference, 0, cut)
+            .await
+            .map_err(|error| refused(door_failure(Op::Activate, error).refusal))?;
+        if page.stream_end != *end || page.digest != *digest {
+            return Err(staging_mismatch(receipt.resuming));
+        }
+        if !page.bytes.starts_with(b"broca-store-export/") {
+            return Err(reader_too_old());
+        }
+        let incoming = self
+            .incoming_store(reference, cut, page, Op::Activate)
+            .await
+            .map_err(|error| refused(error.refusal))?;
+        self.incoming_store_plan(reference, incoming)
+            .await
+            .map_err(refused)
+    }
+
     pub(super) async fn store_plan(
         &self,
         reference: &str,
         session: &BindIdentity,
         cut: &str,
         op: Op,
+        receipt: Option<&ImportReceipt>,
     ) -> Result<Option<PlannedSession>, ErrorBody> {
         let Some(runtime) = self.store() else {
             return Ok(None);
@@ -239,6 +328,12 @@ impl Driver {
             return Ok(None);
         };
         if matches!(op, Op::Import | Op::Activate) {
+            if let (Op::Activate, Some(receipt)) = (op, receipt) {
+                return self
+                    .activation_plan(reference, cut, receipt)
+                    .await
+                    .map(Some);
+            }
             let bytes = self
                 .incoming(reference, cut, op)
                 .await

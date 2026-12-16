@@ -512,6 +512,13 @@ impl MoveDriver for Driver {
                 || state.intent.is_some()
                 || state.step != contract::step::Step::None
         });
+        // An activation installs only what the cut's completed import recorded checking.
+        let receipt = match &state {
+            Some(state) if op == Op::Activate && state.step == contract::step::Step::Imported => {
+                Some(store::ImportReceipt::recorded(state, refs)?)
+            }
+            _ => None,
+        };
         // Once intent is durable, use only its recorded addresses. Discovering
         // unrelated sessions must never become a prerequisite for cut recovery.
         let inventory = if bound {
@@ -531,7 +538,10 @@ impl MoveDriver for Driver {
         for reference in refs.iter() {
             let session = sessions.get(&reference.r#ref);
             if let Some(session) = session {
-                match self.store_plan(&reference.r#ref, session, cut_id, op).await {
+                match self
+                    .store_plan(&reference.r#ref, session, cut_id, op, receipt.as_ref())
+                    .await
+                {
                     Ok(Some(plan)) => {
                         plans.push(plan);
                         continue;
@@ -598,6 +608,15 @@ impl MoveDriver for Driver {
                     plans.push(self.incoming_store_plan(&reference.r#ref, incoming).await?);
                 }
                 Op::Activate => {
+                    // An activation the import recorded checks its staging, missing or not, in
+                    // the store check; a missing folder is missing data, not a passing failure.
+                    if let Some(receipt) = &receipt {
+                        plans.push(
+                            self.activation_plan(&reference.r#ref, cut_id, receipt)
+                                .await?,
+                        );
+                        continue;
+                    }
                     let staged = session.is_some_and(|session| {
                         self.root
                             .join("session-store-moves/staging")

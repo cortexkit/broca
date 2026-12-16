@@ -351,7 +351,9 @@ fn string<'a>(bytes: &mut &'a [u8]) -> Result<&'a [u8], Error> {
 }
 
 mod files;
-pub use files::{abort, freeze, release, release_to_archive, save_stream};
+pub use files::{
+    abort, freeze, release, release_to_archive, save_stream, StagedCheck, StagedFiles,
+};
 mod stream;
 pub use stream::{append_stream_file, planned_stream, stream_file, stream_prefix};
 

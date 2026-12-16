@@ -1218,6 +1218,8 @@ mod real_daemon;
 #[path = "agent_data/inventory.rs"]
 mod inventory;
 
+#[path = "agent_data/activation.rs"]
+mod activation;
 #[path = "agent_data/archive.rs"]
 mod archive;
 #[path = "agent_data/store_moves.rs"]

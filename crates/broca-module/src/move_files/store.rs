@@ -62,6 +62,59 @@ pub fn failure_with_format(error: moves::Error, format: Option<(&[u8], u8)>) -> 
     }
 }
 
+/// The refusal of an activation whose staged bytes, or the sealed stream behind them, no longer
+/// match what the cut's import recorded. Before anything was installed (`resuming` unset) it is a
+/// clean `digest_mismatch`: nothing was replaced and the cut stays imported. An activation
+/// already under way may have installed some files, so the same finding is a permanent fault
+/// that stays pending and fenced for the operator, never a claim that nothing changed.
+pub fn staging_mismatch(resuming: bool) -> ErrorBody {
+    use broca_wire::agent_data::errors::{
+        digest_mismatch_reason, DigestMismatchDetail, ParticipantFailedDetail,
+    };
+    if resuming {
+        return ErrorBody::with_participant_failed_detail(
+            ParticipantFailedDetail::new("partial_activation_mismatch"),
+            "Model Runner found damaged move data while finishing this move. The move is held for review.",
+        );
+    }
+    ErrorBody::with_digest_mismatch_detail(
+        DigestMismatchDetail::new(digest_mismatch_reason::STAGING_DIGEST_MISMATCH),
+        "Model Runner's copy of this move is damaged. Nothing was installed.",
+    )
+}
+
+/// The refusal of an activation whose cut has no usable record of its completed import: without
+/// it nothing says which bytes the import checked. It can be found while finishing an
+/// activation, so it never claims that nothing was installed.
+pub fn import_receipt_invalid() -> ErrorBody {
+    use broca_wire::agent_data::errors::ParticipantFailedDetail;
+    ErrorBody::with_participant_failed_detail(
+        ParticipantFailedDetail::new("import_receipt_invalid"),
+        "Model Runner has no valid record of this move's import. The move is held for review.",
+    )
+}
+
+/// The refusal of an activation whose imported cut this release cannot read, as when it was
+/// rolled back after a newer release imported the cut.
+pub fn reader_too_old() -> ErrorBody {
+    use broca_wire::agent_data::errors::ParticipantFailedDetail;
+    ErrorBody::with_participant_failed_detail(
+        ParticipantFailedDetail::new("reader_too_old"),
+        "This Model Runner is too old to install this move. Update Model Runner, then resolve the move.",
+    )
+}
+
+/// The refusal of an activation that would publish a file where something other than a plain
+/// file stands, or keep a setup copy that does not hold the cut's part. Staging can't repair
+/// that, so it is a permanent fault for the operator.
+pub fn destination_invalid() -> ErrorBody {
+    use broca_wire::agent_data::errors::ParticipantFailedDetail;
+    ErrorBody::with_participant_failed_detail(
+        ParticipantFailedDetail::new("destination_invalid"),
+        "Model Runner found unexpected data where this move installs. The move is held for review.",
+    )
+}
+
 impl FileCutArtifacts {
     pub(super) fn move_sidecar(&self, plan: &PlannedSession) -> PathBuf {
         self.state_root
@@ -90,15 +143,18 @@ impl FileCutArtifacts {
         .map_err(|error| failure_with_format(error, Some((frame, b'\0'))))
     }
     pub(super) fn store_backend(&self, plan: &PlannedSession) -> Result<LocalBackend, ErrorBody> {
-        let class = self.store_export(plan)?.header.class;
-        let class = StorageClass::ALL
-            .into_iter()
-            .find(|item| item.name() == class)
-            .ok_or_else(|| unavailable("unknown store class"))?;
         Ok(LocalBackend::for_state_root(
-            class.store_root(&self.state_root),
+            self.class_root(&self.store_export(plan)?)?,
             &self.state_root,
         ))
+    }
+    /// Where the storage class `export` names keeps its sessions here.
+    fn class_root(&self, export: &Export) -> Result<PathBuf, ErrorBody> {
+        StorageClass::ALL
+            .into_iter()
+            .find(|item| item.name() == export.header.class)
+            .map(|class| class.store_root(&self.state_root))
+            .ok_or_else(|| unavailable("unknown store class"))
     }
     pub(super) async fn store_check(
         &self,
@@ -121,10 +177,44 @@ impl FileCutArtifacts {
         }
         let export = self.store_export(plan)?;
         let addr = SessionAddr(broca_core::session_addr(&plan.session));
-        export
-            .validate(&addr, runtime.deployment())
+        let resuming = state
+            .intent
+            .as_ref()
+            .is_some_and(|intent| intent.op == "activate");
+        // An activation reads what staging and the store hold before anything else, without
+        // writing, so that a setup copy the store already holds is checked by the same
+        // validation as the cut. Its finding is answered last, after every refusal that comes
+        // before it on any operation.
+        let (export, staged) = if op == Op::Activate {
+            let staged = self.store_staged(cut, plan);
+            let root = self.class_root(&export)?;
+            let (export, check) = tokio::task::spawn_blocking(move || {
+                let check = export.check_staged(&staged, &root, resuming);
+                (export, check)
+            })
             .await
-            .map_err(failure)?;
+            .map_err(unavailable)?;
+            (export, Some(check))
+        } else {
+            (export, None)
+        };
+        let none = std::collections::BTreeMap::new();
+        let other_setup = match &staged {
+            Some(Ok(check)) => &check.other_setup,
+            _ => &none,
+        };
+        // The plan validated the export itself in this request, so a validation that fails only
+        // with a setup copy from the store in place proves that copy is not the cut's part.
+        let setup_copy_invalid = match export
+            .validate_with_setup(&addr, runtime.deployment(), other_setup)
+            .await
+        {
+            Err(moves::Error::Invalid(_)) if !other_setup.is_empty() => true,
+            result => {
+                result.map_err(failure)?;
+                false
+            }
+        };
         let backend = self.store_backend(plan)?;
         let local = backend
             .read_stored_head(&addr)
@@ -241,16 +331,19 @@ impl FileCutArtifacts {
                     _ => {}
                 }
             }
-            if op == Op::Activate
-                && !self.store_staged(cut, plan).exists()
-                && state
-                    .intent
-                    .as_ref()
-                    .is_none_or(|intent| intent.op != "activate")
-            {
-                return Err(unavailable(
-                    "store staging missing without activation intent",
-                ));
+            // Every session of the cut is checked before the intent is saved and before any
+            // session is installed, so one damaged copy installs none. A missing staging
+            // folder is missing data like any missing staged file.
+            if let Some(staged) = staged {
+                let mut found = staged.map_err(failure)?.found;
+                if setup_copy_invalid {
+                    found = moves::StagedFiles::DestinationInvalid;
+                }
+                match found {
+                    moves::StagedFiles::Ready => {}
+                    moves::StagedFiles::Damaged => return Err(staging_mismatch(resuming)),
+                    moves::StagedFiles::DestinationInvalid => return Err(destination_invalid()),
+                }
             }
         }
         Ok(())

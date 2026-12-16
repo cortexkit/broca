@@ -14,7 +14,27 @@ impl Export {
         addr: &SessionAddr,
         deployment: &DeploymentKey,
     ) -> Result<(), Error> {
-        let memory = self.memory(addr, deployment).await?;
+        self.validate_with_setup(addr, deployment, &BTreeMap::new())
+            .await
+    }
+
+    /// As [`Export::validate`], reading each setup file named in `setup` from the bytes given
+    /// there instead of the export's own. A setup part can be stored under the same name with
+    /// different valid ciphertext; this proves such a copy holds the same part, authenticated
+    /// under that name, as the export's copy does. Only setup files of this export may be named.
+    pub async fn validate_with_setup(
+        &self,
+        addr: &SessionAddr,
+        deployment: &DeploymentKey,
+        setup: &BTreeMap<String, Vec<u8>>,
+    ) -> Result<(), Error> {
+        if setup
+            .keys()
+            .any(|path| !is_setup(path) || !self.files.contains_key(path))
+        {
+            return Err(invalid("replacement is not a setup file of the export"));
+        }
+        let memory = self.memory_with_setup(addr, deployment, setup).await?;
         let (_, version) = self.head(addr, deployment)?;
         let head_path = format!("heads/{}/head", addr.0);
         let stored = &self.files[&head_path];
@@ -33,7 +53,12 @@ impl Export {
         }
         reached.insert(head_path, stored.clone());
         reached.insert(format!("heads/{}/v/{version}", addr.0), stored.clone());
-        if reached != self.files {
+        let expected = |path: &String| setup.get(path).or_else(|| self.files.get(path));
+        if reached.len() != self.files.len()
+            || reached
+                .iter()
+                .any(|(path, bytes)| expected(path) != Some(bytes))
+        {
             return Err(invalid("export has unreachable files"));
         }
         Ok(())
@@ -43,6 +68,16 @@ impl Export {
         &self,
         addr: &SessionAddr,
         deployment: &DeploymentKey,
+    ) -> Result<MemoryBackend, Error> {
+        self.memory_with_setup(addr, deployment, &BTreeMap::new())
+            .await
+    }
+
+    async fn memory_with_setup(
+        &self,
+        addr: &SessionAddr,
+        deployment: &DeploymentKey,
+        setup: &BTreeMap<String, Vec<u8>>,
     ) -> Result<MemoryBackend, Error> {
         self.check(addr, deployment)?;
         let memory = MemoryBackend::default();
@@ -57,9 +92,12 @@ impl Export {
             } else if let Some(name) = path.strip_prefix(&format!("objects/{}/", addr.0)) {
                 memory.set_object(addr, name, bytes.clone());
             } else if let Some(name) = path.strip_prefix("setup/") {
-                memory.set_setup(name, bytes.clone());
+                memory.set_setup(name, setup.get(path).unwrap_or(bytes).clone());
             } else if let Some(name) = path.strip_prefix("setup-plain/") {
-                memory.set_setup(&format!("plain/{name}"), bytes.clone());
+                memory.set_setup(
+                    &format!("plain/{name}"),
+                    setup.get(path).unwrap_or(bytes).clone(),
+                );
             }
         }
         Ok(memory)
@@ -158,6 +196,197 @@ impl Export {
             }
         }
         Ok(())
+    }
+}
+
+/// What [`Export::check_staged`] found before an activation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StagedFiles {
+    /// Activation would publish exactly this export's bytes, once every setup copy in
+    /// [`StagedCheck::other_setup`] is proved to hold the same part.
+    Ready,
+    /// A staged file is missing, differs from the export or is not a plain file, so activation
+    /// would install something other than the cut that was imported.
+    Damaged,
+    /// Something other than a plain file stands where activation publishes a file, or a setup
+    /// copy already there can't hold the export's part, so staging can't repair it.
+    DestinationInvalid,
+}
+
+/// The outcome of [`Export::check_staged`].
+#[derive(Debug)]
+pub struct StagedCheck {
+    pub found: StagedFiles,
+    /// Setup files the destination already holds under the export's names, with the same length
+    /// but other bytes than the export's, by path. Activation keeps such a copy instead of the
+    /// staged one, so it is sound only if the copy is another valid encryption of the same
+    /// part: prove that with [`Export::validate_with_setup`] before activating.
+    pub other_setup: BTreeMap<String, Vec<u8>>,
+}
+
+/// How much of one file a staged-file check holds in memory at a time.
+const CHECK_CHUNK: usize = 64 * 1024;
+
+fn is_setup(path: &str) -> bool {
+    path.starts_with("setup/") || path.starts_with("setup-plain/")
+}
+
+impl Export {
+    /// Checks, without writing anything, that [`Export::activate`] would publish exactly this
+    /// export's bytes from `staged` into `root`. Every staged file must be a plain file holding
+    /// the export's bytes, setup included, even where `root` already holds a copy. Every place
+    /// in `root` a file goes must be free or hold a plain file. With `resuming`, an activation
+    /// that may already have renamed some files is being finished: a file gone from staging is
+    /// accepted only when `root` holds exactly the export's bytes for it, or for setup another
+    /// copy listed in [`StagedCheck::other_setup`]. Files are compared in bounded chunks; only
+    /// such a setup copy, no longer than the export's own, is read whole. An I/O failure other
+    /// than a missing file is an error, not a finding, so the caller can retry it.
+    pub fn check_staged(
+        &self,
+        staged: &Path,
+        root: &Path,
+        resuming: bool,
+    ) -> Result<StagedCheck, Error> {
+        let mut buffer = vec![0; CHECK_CHUNK];
+        let mut check = StagedCheck {
+            found: StagedFiles::Ready,
+            other_setup: BTreeMap::new(),
+        };
+        for (path, bytes) in &self.files {
+            let (destination, at_destination) = leaf(root, path)?;
+            if at_destination == Leaf::Invalid {
+                check.found = StagedFiles::DestinationInvalid;
+                return Ok(check);
+            }
+            if check.found == StagedFiles::Damaged {
+                // Only a destination's shape can still change the finding.
+                continue;
+            }
+            let (source, at_source) = leaf(staged, path)?;
+            let staged_held = match at_source {
+                Leaf::File(len) => {
+                    len == bytes.len() as u64 && same_bytes(&source, bytes, &mut buffer)?
+                }
+                Leaf::Missing | Leaf::Invalid => false,
+            };
+            if !staged_held && !(resuming && at_source == Leaf::Missing) {
+                check.found = StagedFiles::Damaged;
+                continue;
+            }
+            let Leaf::File(len) = at_destination else {
+                if !staged_held {
+                    // Resuming, and the file is neither staged nor published.
+                    check.found = StagedFiles::Damaged;
+                }
+                continue;
+            };
+            // A published file is kept as it is when it is setup, or when staging no longer
+            // has it; otherwise the staged copy replaces it.
+            if !is_setup(path) && staged_held {
+                continue;
+            }
+            if len == bytes.len() as u64 && same_bytes(&destination, bytes, &mut buffer)? {
+                continue;
+            }
+            if !is_setup(path) {
+                check.found = StagedFiles::Damaged;
+            } else if len == bytes.len() as u64 {
+                check
+                    .other_setup
+                    .insert(path.clone(), std::fs::read(&destination)?);
+            } else {
+                check.found = StagedFiles::DestinationInvalid;
+                return Ok(check);
+            }
+        }
+        if check.found != StagedFiles::Ready {
+            check.other_setup.clear();
+        }
+        Ok(check)
+    }
+}
+
+/// What stands at one of an export's paths under a root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Leaf {
+    Missing,
+    /// A plain file of this length.
+    File(u64),
+    /// A symlink, a directory or another non-file at the path, or a non-directory where one of
+    /// its folders belongs.
+    Invalid,
+}
+
+/// The path of `path` under `root` and what stands there, decided from file metadata alone,
+/// before anything is opened: a directory can't always be opened, so opening it would report a
+/// passing failure instead of a wrong shape. Symlinks are refused as [`checked_path`] refuses
+/// them before every rename.
+fn leaf(root: &Path, path: &str) -> Result<(std::path::PathBuf, Leaf), Error> {
+    let full = match checked_path(root, path) {
+        Ok(full) => full,
+        Err(Error::Invalid(_)) => return Ok((root.join(path), Leaf::Invalid)),
+        Err(error) => {
+            let full = root.join(path);
+            return if blocked(root, &full)? {
+                Ok((full, Leaf::Invalid))
+            } else {
+                Err(error)
+            };
+        }
+    };
+    let leaf = match full.symlink_metadata() {
+        Ok(metadata) if metadata.is_file() => Leaf::File(metadata.len()),
+        Ok(_) => Leaf::Invalid,
+        Err(error) => {
+            if blocked(root, &full)? {
+                Leaf::Invalid
+            } else if error.kind() == std::io::ErrorKind::NotFound {
+                Leaf::Missing
+            } else {
+                return Err(error.into());
+            }
+        }
+    };
+    Ok((full, leaf))
+}
+
+/// Whether something other than a directory stands where one of the folders above `full`, up to
+/// and including `root`, belongs. That is a wrong shape, never a passing failure.
+fn blocked(root: &Path, full: &Path) -> Result<bool, Error> {
+    let mut failed = None;
+    for folder in full.ancestors().skip(1) {
+        match folder.symlink_metadata() {
+            Ok(metadata) => return Ok(!metadata.is_dir()),
+            // A folder below a file can't be looked at; the walk goes on up to the file.
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                failed.get_or_insert(error);
+            }
+            Err(_) => {}
+        }
+        if folder == root {
+            break;
+        }
+    }
+    match failed {
+        Some(error) => Err(error.into()),
+        None => Ok(false),
+    }
+}
+
+/// Whether the plain file at `path` holds exactly `expected`, read in `buffer`-sized chunks.
+fn same_bytes(path: &Path, expected: &[u8], buffer: &mut [u8]) -> Result<bool, Error> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path)?;
+    let mut rest = expected;
+    loop {
+        let read = file.read(buffer)?;
+        if read == 0 {
+            return Ok(rest.is_empty());
+        }
+        if read > rest.len() || buffer[..read] != rest[..read] {
+            return Ok(false);
+        }
+        rest = &rest[read..];
     }
 }
 
