@@ -4401,63 +4401,6 @@ impl LiveLoopExecutor {
     }
 }
 
-impl LiveLoopExecutor {
-    fn selection_family(
-        &self,
-        selection: &cortexkit_role_llm_runner::head_selection::PlanModel,
-    ) -> Option<WireFamilyId> {
-        let catalog = broca_catalog::catalog().ok()?;
-        let (provider, model) = catalog.model_for_serving(&selection.provider, &selection.model)?;
-        let method = self
-            .vault
-            .as_ref()
-            .filter(|_| self.provider_base_url.is_none())
-            .map(|vault| {
-                broca_module_serve::auth_routing::resolve_credential_id(
-                    &selection.provider,
-                    None,
-                    None,
-                    &vault.methods,
-                    FALLBACK_METHOD,
-                )
-                .method
-            });
-        let family = if let Some(family) = method.and_then(family_for_method) {
-            family
-        } else if catalog
-            .routing_facts(&selection.provider, &selection.model)
-            .is_some()
-        {
-            catalog
-                .resolve_route(&selection.provider, &selection.model)
-                .ok()?
-                .0
-        } else {
-            provider.wire_family
-        };
-        if let Some(variant) = &selection.variant {
-            let resolved = broca_provider::variant::resolve_variant(
-                family,
-                &format!("{}/{}", selection.provider, selection.model),
-                &model.id,
-                &model.reasoning_options,
-                model.limits.max_output,
-                variant,
-            )
-            .ok()?;
-            if family == WireFamilyId::GoogleCodeAssist {
-                catalog
-                    .routing_facts(&selection.provider, &selection.model)?
-                    .reasoning_wire_ids
-                    .as_ref()?
-                    .get(&resolved.name)
-                    .filter(|id| !id.is_empty())?;
-            }
-        }
-        Some(family)
-    }
-}
-
 include!("fork_executor.rs");
 
 #[async_trait]
@@ -4498,17 +4441,7 @@ impl RunExecutor for LiveLoopExecutor {
         &self,
         model: &cortexkit_role_llm_runner::head_selection::PlanModel,
     ) -> Option<String> {
-        Some(
-            match self.selection_family(model)? {
-                WireFamilyId::OpenAiChat => "openai.chat_completions",
-                WireFamilyId::OpenAiResponses => "openai.responses",
-                WireFamilyId::OpenAiResponsesChatgpt => "openai.chatgpt_responses",
-                WireFamilyId::AnthropicMessages => "anthropic.messages",
-                WireFamilyId::Gemini | WireFamilyId::GoogleCodeAssist => "google.generate_content",
-                WireFamilyId::BedrockConverse => "aws.bedrock_converse",
-            }
-            .into(),
-        )
+        self.model_selection_wire(model)
     }
 
     /// The limit a fresh run's resolution freezes (`broca_catalog::live::episode_context_limit`,
@@ -4564,66 +4497,7 @@ impl RunExecutor for LiveLoopExecutor {
         &self,
         request: &broca_protocol::request::SubmissionRequest,
     ) -> Result<(), String> {
-        let Some(level) = request.service_tier_level.as_deref() else {
-            return Ok(());
-        };
-        if level == "standard" {
-            return Ok(());
-        }
-        let catalog = broca_catalog::catalog()
-            .map_err(|error| format!("service_tier {level:?}: catalog unavailable: {error}"))?;
-        let (provider, _) = catalog
-            .model_for_serving(&request.model.provider_module_id, &request.model.model_id)
-            .ok_or_else(|| {
-                format!(
-                    "service_tier {level:?}: unknown model {}/{}",
-                    request.model.provider_module_id, request.model.model_id
-                )
-            })?;
-        let (pin, account) =
-            caller_auth_for_episode(request.auth.as_ref(), EpisodeAuthContext::FreshSession)
-                .map_err(|error| format!("service_tier {level:?}: {error}"))?;
-        let method = if self.provider_base_url.is_some() {
-            None
-        } else {
-            self.vault
-                .as_ref()
-                .map(|vault| {
-                    broca_module_serve::auth_routing::resolve_credential_id(
-                        &request.model.provider_module_id,
-                        pin,
-                        account,
-                        &vault.methods,
-                        FALLBACK_METHOD,
-                    )
-                    .method
-                })
-                .or(pin)
-        };
-        let family = match method.and_then(family_for_method) {
-            Some(family) => family,
-            None if catalog
-                .routing_facts(&request.model.provider_module_id, &request.model.model_id)
-                .is_some() =>
-            {
-                catalog
-                    .resolve_route(&request.model.provider_module_id, &request.model.model_id)
-                    .map_err(|error| format!("service_tier {level:?}: {error}"))?
-                    .0
-            }
-            None => provider.wire_family,
-        };
-        broca_catalog::live::check_service_tier_level(
-            family,
-            level,
-            &provider.id,
-            &format!(
-                "{}/{}",
-                request.model.provider_module_id, request.model.model_id
-            ),
-            &catalog.priced_modes(&request.model.provider_module_id, &request.model.model_id),
-            &catalog.mode_wire_ids(&request.model.provider_module_id, &request.model.model_id),
-        )
+        self.check_model_service_tier(request)
     }
     fn check_account_route(
         &self,

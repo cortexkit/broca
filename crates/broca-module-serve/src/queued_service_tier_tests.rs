@@ -1,4 +1,8 @@
 fn install_queued_ultrafast_catalog() -> TestCatalog {
+    install_tier_catalog(false)
+}
+
+fn install_tier_catalog(second_provider: bool) -> TestCatalog {
     let rate = |units: u64| {
         serde_json::json!({
             "currency": "USD", "exponent": 9, "state": "priced", "units": units
@@ -30,6 +34,13 @@ fn install_queued_ultrafast_catalog() -> TestCatalog {
     value["models"]["openai/test-fast-responses"] = responses;
     value["models"]["openai/test-fast-only"] = fast_only;
     value["models"]["openai/test-other-fast"] = value["models"]["openai/test-ultrafast"].clone();
+    if second_provider {
+        value["models"]["anthropic/test-ultrafast"] = serde_json::json!({
+            "existence":"present", "limit.context":200000, "limit.output":64000,
+            "wire.npm":{"value":"@ai-sdk/anthropic","from":"provider"},
+            "wire.api":{"value":"https://api.anthropic.com/v1","from":"curated"},
+        });
+    }
     let response = serde_json::from_value(value).unwrap();
     let cache = Arc::new(broca_catalog::CatalogCache::empty());
     cache

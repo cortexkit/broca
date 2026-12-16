@@ -1136,6 +1136,15 @@ async fn service_tier_writer_admits_maps_refuses_and_describes_through_serve() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+const CHATGPT_TIER_REPLY: &str = concat!(
+    "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,",
+    "\"content_index\":0,\"delta\":\"done\"}\n\n",
+    "event: response.completed\n",
+    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_test\",",
+    "\"status\":\"completed\",\"service_tier\":\"default\",",
+    "\"usage\":{\"input_tokens\":2,\"output_tokens\":1}}}\n\n",
+);
+
 #[tokio::test]
 async fn chatgpt_service_tier_admission_does_not_require_api_prices() {
     if !run_catalog_drift_child("chatgpt_service_tier_admission_does_not_require_api_prices") {
@@ -1158,15 +1167,7 @@ async fn chatgpt_service_tier_admission_does_not_require_api_prices() {
         },
     )
     .await;
-    let http = resume_http_fixture_with_body(Some(concat!(
-        "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,",
-        "\"content_index\":0,\"delta\":\"done\"}\n\n",
-        "event: response.completed\n",
-        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_test\",",
-        "\"status\":\"completed\",\"service_tier\":\"default\",",
-        "\"usage\":{\"input_tokens\":2,\"output_tokens\":1}}}\n\n",
-    )))
-    .await;
+    let http = resume_http_fixture_with_body(Some(CHATGPT_TIER_REPLY)).await;
     let executor = executor_with_capturing_vault(&root, &vault)
         .await
         .with_provider_overrides(

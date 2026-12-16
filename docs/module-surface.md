@@ -948,13 +948,19 @@ level and model. Fast renders OpenAI `priority`; ultrafast renders `ultrafast`.
 ChatGPT sign-in routes (`openai_responses_chatgpt`) accept both levels without a priced mode:
 account routing applies the plan's eligibility rules, but the reply does not reliably report
 which tier was served.
-Other routes still require a priced mode for a non-standard tier, including priced input and
-output ultrafast modes on an OpenAI API route. Non-standard modes are never priced from base
-rates. Discovery lists family support, not model pricing or account eligibility.
+On an API-key route, Fast and Ultrafast each require their own input and output prices.
+If the route uses another provider's catalog entry, broca looks up prices on that entry
+but keeps the original route for account selection. Discovery lists family support, not
+model pricing or account eligibility.
+
+For metered steps, broca estimates the reservation at the speed routing chose. For example,
+if routing lowers Ultrafast to Fast, broca requests Fast and reserves at Fast prices.
+Resuming a run keeps the recorded speed. If its required prices are no longer available,
+broca stops before sending with `service_tier_unavailable`. A run already paused on the
+Spending Tracker's verdict stays paused if broca cannot rebuild its estimate.
 
 Tier-bearing queued sends retain the open `service_tier_level` string and require a reader
-supporting `service-tier-queue/v1`, available since broca 0.3.298. Admitted runs render their recorded configuration on resume,
-without consulting the current catalog for tier eligibility. The legacy closed
+supporting `service-tier-queue/v1`, available since broca 0.3.298. The legacy closed
 `service_tier_request` decoder stays for old render bundles; it does not gain abstract variants.
 
 `run.status` and `run.result` can include `usage.service_tier_applied` (non-standard only) and

@@ -178,17 +178,40 @@ async fn a_pool_key_run_borrows_anthropic_rows_and_renders_the_same_request() {
 }
 
 #[derive(Default)]
-struct OpenAiPlatformRouting(Mutex<Vec<serde_json::Value>>);
+struct OpenAiPlatformRouting {
+    requests: Mutex<Vec<serde_json::Value>>,
+    refuse: std::sync::atomic::AtomicBool,
+}
 
 #[async_trait::async_trait]
 impl broca_module_serve::account_routing::RoutingTransport for OpenAiPlatformRouting {
+    async fn service_tier_supported(&self) -> Result<bool, String> {
+        Ok(true)
+    }
+
     async fn request(&self, body: Vec<u8>) -> broca_module_serve::account_routing::RoutingReply {
-        let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        use serde_json::{json, Value};
+        let request: Value = serde_json::from_slice(&body).unwrap();
         if request["method"] != "route.account_for" {
             return Ok(Ok(br#"{"result":{}}"#.to_vec()));
         }
-        self.0.lock().unwrap().push(request);
-        Ok(Ok(br#"{"result":{"account":{"provider":"openai-platform","account_id":"apikey:openai:fixture-b","credential_id":"apikey:openai:fixture-b","method":"apikey"}}}"#.to_vec()))
+        let params = &request["params"];
+        let account = if params["provider"] == "openai" {
+            json!({"provider":"openai", "account_id":"acct-chatgpt",
+                "credential_id":"chatgpt:openai", "method":"chatgpt"})
+        } else {
+            json!({"provider":OPENAI_ALIAS, "account_id":OPENAI_ALIAS_KEY,
+                "credential_id":OPENAI_ALIAS_KEY, "method":"apikey"})
+        };
+        let mut result = json!({"account":account});
+        if let Some(tier) = params["service_tier"].as_str() {
+            result["service_tier_chosen"] = json!(tier);
+        }
+        self.requests.lock().unwrap().push(request);
+        if self.refuse.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(Err(br#"{"code":"no_eligible_account","message":"no eligible account"}"#.to_vec()));
+        }
+        Ok(Ok(serde_json::to_vec(&json!({"result":result})).unwrap()))
     }
 }
 
@@ -256,7 +279,7 @@ async fn openai_platform_account_route_uses_openai_wire_and_rates() {
         assert_eq!((prices.input, prices.output), (Some(1.0), Some(2.0)));
     }
 
-    let requests = routing.0.lock().unwrap();
+    let requests = routing.requests.lock().unwrap();
     assert_eq!(requests.len(), 2);
     for request in requests.iter() {
         let params = &request["params"];
@@ -274,6 +297,353 @@ async fn openai_platform_account_route_uses_openai_wire_and_rates() {
         assert_eq!(body["model"], "test-standard-only");
     }
     vault.assert_healthy();
+}
+
+const OPENAI_ALIAS: &str = "openai-platform";
+const OPENAI_ALIAS_KEY: &str = "apikey:openai:fixture-b";
+
+fn openai_alias_row(provider: &str, serves: &[&str]) -> serde_json::Value {
+    serde_json::json!({
+        "id":OPENAI_ALIAS_KEY, "type":"apikey", "categories":["llm-provider"],
+        "state":"active", "record_version":1, "operations":["read"],
+        "auth_method":"apikey", "provider_ids":[provider], "serves":serves,
+        "fusiform_provider_id":"openai",
+    })
+}
+
+fn chatgpt_row() -> serde_json::Value {
+    serde_json::json!({"id":"chatgpt:openai", "type":"chatgpt", "categories":["llm-provider"],
+        "state":"active", "record_version":1, "operations":["read"], "auth_method":"chatgpt",
+        "provider_ids":["openai"], "serves":["openai"], "account_id":"acct-chatgpt"})
+}
+
+struct AliasTierRig {
+    serve: TierServeRig,
+    vault: CapturingVaultDaemon,
+    http: ResumeHttpFixture,
+    routing: Arc<OpenAiPlatformRouting>,
+    export: Arc<broca_store::SqliteStore>,
+}
+
+impl AliasTierRig {
+    async fn start(
+        root: &std::path::Path,
+        rows: Vec<serde_json::Value>,
+        budget: Option<&budget_request_samples::AdmissionBudget>,
+    ) -> Self {
+        use broca_module_serve::account_routing::{ListingCache, RoutingClient};
+        use serde_json::json;
+
+        let chatgpt = rows.iter().any(|row| row["id"] == "chatgpt:openai");
+        let listing = Arc::new(ListingCache::default());
+        listing.store(broca_subc::vault::ScopedList {
+            credentials: rows.into_iter().map(|row| serde_json::from_value(row).unwrap()).collect(),
+            grants: 1, grant_tuples: vec![], view: "fixture".into(),
+        });
+        let vault = CapturingVaultDaemon::start(root).await;
+        if chatgpt {
+            vault.record.lock().unwrap().credential_replies.insert(
+                "chatgpt:openai".into(), [json!({"result": {
+                    "payload": chatgpt_test_token(1, false).into_bytes(),
+                    "record_version": 1, "account_id":"acct-chatgpt",
+                    "hosts":["127.0.0.1"],
+                }})].into(),
+            );
+        }
+        let http = resume_http_fixture_with_response(|headers| {
+            headers.lines().next().unwrap().contains("/responses ")
+                .then(|| (200, CHATGPT_TIER_REPLY.to_owned()))
+        }).await;
+        let routing = Arc::new(OpenAiPlatformRouting::default());
+        let mut executor = executor_with_vault_addressing(
+            root, &vault, Duration::from_secs(2), listing, supervised_broca_identity(),
+        ).await.with_routing(Arc::new(RoutingClient::new(routing.clone(), Default::default())))
+            .with_provider_overrides(broca_module_serve::provider_overrides::ProviderOverrides::parse(
+                &json!({"providers":{"openai":{"base_url":http.url}}}).to_string(),
+            ).unwrap());
+        if let Some(budget) = budget {
+            executor = executor.with_spend_budget(budget.client.clone());
+        }
+        let export = Arc::new(broca_store::SqliteStore::open(root.join("run-index.db")).unwrap());
+        let billing = broca_module::store_billing::StoreBilling {
+            index: export.clone(),
+            resolver: Arc::new(broca_module_serve::ChargeBasisTable::shipped_defaults()),
+        };
+        let serve = TierServeRig::start_in(root, None, executor, None, Some(billing)).await;
+        serve.registry.set_plan_admitter(Arc::new(HeadSelectionAdmitter));
+        Self { serve, vault, http, routing, export }
+    }
+
+    async fn config(&self, run: &str) -> broca_core::RunConfig {
+        use broca_session_store::record::Record;
+        let view = self.serve.runtime.current_view(&self.serve.session).await.unwrap().unwrap();
+        let class = self.serve.runtime.class_of(&self.serve.session).unwrap().unwrap();
+        let parts = self.serve.runtime.parts_for(class, view.head().cipher());
+        let start = self.serve.records().await.into_iter().find_map(|record| match record {
+            Record::RunStart(start) if start.run_id == run => Some(start),
+            _ => None,
+        }).expect("admitted run start");
+        broca_session_loop::run::run_config_of_start(&start, parts).unwrap()
+    }
+
+    async fn assert_paid_send(&mut self, sent: &subc_protocol::Frame, provider: &str, model: &str, tier: &str, sends: usize) {
+        use serde_json::{json, Value};
+
+        let run = tier_run(sent);
+        let (_, done) = self.serve.ended(&run).await;
+        let result = tier_reply(&done);
+        assert_eq!(result["result"]["state"], "completed", "{result}");
+        assert_eq!(result["result"]["usage"].get("service_tier_applied"),
+            (tier != "standard").then(|| json!(tier)).as_ref(), "{result}");
+        let config = self.config(&run).await;
+        assert_eq!(config.model.provider_module_id, provider);
+        assert_eq!(config.model.model_id, model);
+        assert_eq!(config.served_provider.as_deref(), (provider == OPENAI_ALIAS).then_some("openai"));
+        let auth = config.auth_selection.unwrap();
+        assert_eq!(auth.auth_method.as_deref(), Some("apikey"));
+        assert_eq!(auth.resolved_credential_id.as_deref(), Some(OPENAI_ALIAS_KEY));
+        let wire_tier = match tier { "fast" => "priority", "standard" => "default", tier => tier };
+        let frozen = config.frozen_render_config;
+        assert_eq!(frozen["service_tier"], wire_tier);
+        assert!(frozen["speed"].is_null(), "{frozen}");
+        assert!(frozen["wire_mode"].is_null(), "{frozen}");
+        assert_eq!(frozen["wire_model_id"], model);
+        let (segment, _) = exported_tier_usage(&self.export, &run).await;
+        let segment: Value = serde_json::from_slice(&segment).unwrap();
+        assert_eq!(segment["provider"], "openai", "{segment}");
+        assert_eq!(segment["model"], model, "{segment}");
+        assert_eq!(segment["charge_basis"], "metered_api", "{segment}");
+        assert_eq!(segment["resolved_credential_id"], OPENAI_ALIAS_KEY, "{segment}");
+        let routing = self.routing.requests.lock().unwrap();
+        assert_eq!(routing.len(), sends);
+        let params = &routing.last().unwrap()["params"];
+        assert_eq!(params["provider"], OPENAI_ALIAS);
+        assert_eq!(params["model"], model);
+        assert_eq!(params["service_tier"], tier);
+        assert_eq!(params["candidates"]["accounts"], json!([
+            {"account_id":OPENAI_ALIAS_KEY, "credential_id":OPENAI_ALIAS_KEY}
+        ]));
+        let requests = self.http.requests.lock().unwrap();
+        assert_eq!(requests.len(), sends);
+        let request = requests.last().unwrap();
+        assert!(request.headers.starts_with("POST /v1/chat/completions "), "{}", request.headers);
+        assert!(request.headers.to_ascii_lowercase().contains("authorization: bearer "));
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(body["model"], model);
+        assert_eq!(body["service_tier"], wire_tier);
+    }
+
+    async fn close(self, root: &std::path::Path) {
+        self.serve.close().await;
+        self.vault.assert_healthy();
+        drop(self.vault);
+        drop(self.export);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    async fn assert_unsent(&self, routing_requests: usize) {
+        assert!(self.http.requests.lock().unwrap().is_empty());
+        assert_eq!(self.routing.requests.lock().unwrap().len(), routing_requests);
+        assert!(self.vault.scoped_reads().is_empty());
+        assert!(!self.serve.records().await.iter().any(|record| {
+            matches!(record, broca_session_store::record::Record::RunStart(_))
+        }));
+    }
+}
+
+#[tokio::test]
+async fn saved_paid_alias_runs_at_its_selected_tier() {
+    if !run_catalog_drift_child("saved_paid_alias_runs_at_its_selected_tier") {
+        return;
+    }
+    use serde_json::json;
+    let _catalog = install_queued_ultrafast_catalog();
+    for (tier, routed) in [("fast", false), ("fast", true), ("ultrafast", false), ("ultrafast", true), ("standard", false)] {
+        let root = fresh_vault_root("saved-paid-alias-tier");
+        let mut rig = AliasTierRig::start(&root, vec![openai_alias_row(OPENAI_ALIAS, &["openai"])], None).await;
+        let model = json!({"provider":OPENAI_ALIAS, "model":"test-ultrafast"});
+        let mut plan_model = model.clone();
+        plan_model["service_tier"] = json!(tier);
+        let mut params = json!({"prompt":"first", "send_id":"first", "plan":selection_plan(Some(plan_model))});
+        if routed {
+            params["account_route"] = model.clone();
+        }
+        if tier == "standard" {
+            params["service_tier"] = json!(tier);
+        }
+        let first = rig.serve.call("session.send", params).await;
+        rig.assert_paid_send(&first, OPENAI_ALIAS, "test-ultrafast", tier, 1).await;
+
+        // A later send can name the same model without any auth or account-route hints.
+        let mut params = json!({"prompt":"later", "send_id":"later", "model":model});
+        if tier == "standard" {
+            params["service_tier"] = json!(tier);
+        }
+        let later = rig.serve.call("session.send", params).await;
+        rig.assert_paid_send(&later, OPENAI_ALIAS, "test-ultrafast", tier, 2).await;
+        if tier == "fast" && routed {
+            let native = rig.serve.call("session.send", json!({
+                "prompt":"native", "send_id":"native-explicit", "service_tier":"standard",
+                "model":{"provider":"openai", "model":"test-standard-only"},
+                "account_route":{"provider":OPENAI_ALIAS, "model":"test-standard-only"},
+                "auth":{"method":"apikey"},
+            })).await;
+            rig.assert_paid_send(&native, "openai", "test-standard-only", "standard", 3).await;
+        }
+        rig.close(&root).await;
+    }
+}
+
+fn assert_unsupported_tier(frame: &subc_protocol::Frame) {
+    assert_eq!(frame.header.ty, subc_protocol::FrameType::Error, "{}", String::from_utf8_lossy(&frame.body));
+    let reply = tier_reply(frame);
+    assert_eq!(reply["code"], "invalid_params", "{reply}");
+    assert_eq!(reply["detail"], serde_json::json!({"field":"service_tier", "reason":"unsupported_tier"}), "{reply}");
+}
+
+#[tokio::test]
+async fn unresolved_paid_alias_never_guesses_a_catalog_provider() {
+    if !run_catalog_drift_child("unresolved_paid_alias_never_guesses_a_catalog_provider") {
+        return;
+    }
+    use serde_json::json;
+    let _catalog = install_tier_catalog(true);
+    assert!(broca_catalog::catalog().unwrap().serves_provider("anthropic"));
+    for (rows, message) in [
+        (vec![], "no active credential is listed under it"),
+        (vec![openai_alias_row(OPENAI_ALIAS, &[])], "its credentials name no catalog provider"),
+        (vec![openai_alias_row(OPENAI_ALIAS, &["openai", "anthropic"])], "its credentials serve several catalog providers (anthropic, openai)"),
+    ] {
+        let root = fresh_vault_root("unresolved-paid-alias");
+        let mut rig = AliasTierRig::start(&root, rows, None).await;
+        for tier in ["fast", "ultrafast", "standard"] {
+            let reply = rig.serve.call("session.send", json!({
+                "prompt":"hello", "send_id":tier, "service_tier":tier,
+                "model":{"provider":OPENAI_ALIAS,"model":"test-ultrafast"},
+            })).await;
+            if tier == "standard" {
+                assert_eq!(reply.header.ty, subc_protocol::FrameType::Error);
+                let error = tier_reply(&reply);
+                assert!(error["message"].as_str().unwrap().contains(message), "{error}");
+            } else {
+                assert_unsupported_tier(&reply);
+            }
+            rig.assert_unsent(0).await;
+        }
+        rig.close(&root).await;
+    }
+}
+
+#[tokio::test]
+async fn priced_paid_alias_still_obeys_tier_and_routing_refusals() {
+    if !run_catalog_drift_child("priced_paid_alias_still_obeys_tier_and_routing_refusals") {
+        return;
+    }
+    use serde_json::json;
+    let _catalog = install_queued_ultrafast_catalog();
+    let root = fresh_vault_root("paid-alias-refused");
+    let rows = vec![openai_alias_row(OPENAI_ALIAS, &["openai"]), chatgpt_row()];
+    let mut rig = AliasTierRig::start(&root, rows, None).await;
+    let refused_plan = selection_plan(Some(json!({"provider":OPENAI_ALIAS,
+        "model":"test-fast-only", "service_tier":"ultrafast"})));
+    let reply = rig.serve.call("session.send", json!({
+        "prompt":"hello", "send_id":"unpriced-plan", "plan":refused_plan,
+    })).await;
+    assert_eq!(reply.header.ty, subc_protocol::FrameType::Error);
+    let reply = tier_reply(&reply);
+    assert_eq!(reply["code"], "invalid_params", "{reply}");
+    assert_eq!(reply["detail"], json!({"field":"plan.model.service_tier", "reason":"unsupported_tier"}), "{reply}");
+    rig.assert_unsent(0).await;
+
+    let mut params = json!({"prompt":"hello", "send_id":"unpriced", "service_tier":"ultrafast",
+        "model":{"provider":OPENAI_ALIAS,"model":"test-fast-only"}});
+    let reply = rig.serve.call("session.send", params.clone()).await;
+    assert_unsupported_tier(&reply);
+    rig.assert_unsent(0).await;
+
+    params["model"]["model"] = json!("test-ultrafast");
+    params["send_id"] = json!("routing-refused");
+    rig.routing.refuse.store(true, std::sync::atomic::Ordering::Relaxed);
+    let reply = rig.serve.call("session.send", params).await;
+    assert_eq!(reply.header.ty, subc_protocol::FrameType::Error);
+    let reply = tier_reply(&reply);
+    assert_eq!(reply["code"], "account_limit_exhausted", "{reply}");
+    assert_eq!(reply["detail"]["class"], "transient", "{reply}");
+    assert_eq!(reply["detail"]["routing_code"], "no_eligible_account", "{reply}");
+    rig.assert_unsent(1).await;
+    rig.close(&root).await;
+}
+
+#[tokio::test]
+async fn paid_alias_followup_checks_its_applied_price_without_metering_chatgpt() {
+    if !run_catalog_drift_child("paid_alias_followup_checks_its_applied_price_without_metering_chatgpt") {
+        return;
+    }
+    use serde_json::{json, Value};
+    let _catalog = install_queued_ultrafast_catalog();
+    let root = fresh_vault_root("paid-alias-budget");
+    let budget = budget_request_samples::AdmissionBudget::start(&root, 2).await;
+    let rows = vec![openai_alias_row(OPENAI_ALIAS, &["openai"]), chatgpt_row()];
+    let mut rig = AliasTierRig::start(&root, rows, Some(&budget)).await;
+    let plan = selection_plan(Some(json!({"provider":OPENAI_ALIAS, "model":"test-ultrafast", "service_tier":"fast"})));
+    let first = rig.serve.call("session.send", json!({"prompt":"first", "send_id":"first",
+        "plan":plan, "generation":{"max_output_tokens":100}})).await;
+    rig.assert_paid_send(&first, OPENAI_ALIAS, "test-ultrafast", "fast", 1).await;
+    let later = rig.serve.call("session.send", json!({"prompt":"later", "send_id":"later",
+        "service_tier":"ultrafast", "generation":{"max_output_tokens":100}})).await;
+    rig.assert_paid_send(&later, OPENAI_ALIAS, "test-ultrafast", "ultrafast", 2).await;
+
+    // The explicit native model has no Ultrafast API prices; its own sign-in is a subscription.
+    let native = rig.serve.call("session.send", json!({"prompt":"native", "send_id":"native",
+        "model":{"provider":"openai", "model":"test-standard-only"}, "service_tier":"ultrafast"})).await;
+    let native = tier_run(&native);
+    let (_, done) = rig.serve.ended(&native).await;
+    let result = tier_reply(&done);
+    assert_eq!(result["result"]["state"], "completed", "{result}");
+    assert_eq!(result["result"]["usage"]["service_tier_applied"], "ultrafast");
+    let config = rig.config(&native).await;
+    assert_eq!(config.model.provider_module_id, "openai");
+    assert_eq!(config.model.model_id, "test-standard-only");
+    assert_eq!(config.served_provider, None);
+    let auth = config.auth_selection.unwrap();
+    assert_eq!(auth.auth_method.as_deref(), Some("chatgpt"));
+    let frozen = config.frozen_render_config;
+    assert_eq!(frozen["service_tier"], "ultrafast");
+    assert!(frozen["speed"].is_null() && frozen["wire_mode"].is_null(), "{frozen}");
+    assert_eq!(frozen["wire_model_id"], "test-standard-only");
+    let (segment, _) = exported_tier_usage(&rig.export, &native).await;
+    let segment: Value = serde_json::from_slice(&segment).unwrap();
+    assert_eq!(segment["provider"], "openai", "{segment}");
+    assert_eq!(segment["model"], "test-standard-only", "{segment}");
+    assert_eq!(segment["resolved_credential_id"], "chatgpt:openai", "{segment}");
+    assert_eq!(segment["charge_basis"], "subscription_included", "{segment}");
+    {
+        let requests = rig.http.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(chatgpt_header_is(&requests[2].headers, "chatgpt-account-id", "acct-chatgpt"));
+        let body: Value = serde_json::from_slice(&requests[2].body).unwrap();
+        assert_eq!(body["model"], "test-standard-only");
+        assert_eq!(body["service_tier"], "ultrafast");
+        let routing = rig.routing.requests.lock().unwrap();
+        assert_eq!(routing.len(), 3);
+        assert_eq!(routing[2]["params"]["provider"], "openai");
+        assert_eq!(routing[2]["params"]["model"], "test-standard-only");
+
+        // Paid turns each open at zero then extend once at the price of their own frozen mode.
+        let verdicts = budget.verdicts();
+        assert_eq!(verdicts.len(), 4, "{verdicts:?}");
+        for (index, (run, input_rate, output_rate)) in [(tier_run(&first), 2, 3), (tier_run(&later), 3, 4)].into_iter().enumerate() {
+            let [opening, step] = &verdicts[index*2..index*2+2] else { unreachable!() };
+            assert_eq!(opening.request_id, run);
+            assert_eq!(opening.est_cost_nanos, 0);
+            assert_eq!(step.request_id, format!("{run}:step-1"));
+            assert_eq!(step.credential_id.as_deref(), Some(OPENAI_ALIAS_KEY));
+            let input_tokens = requests[index].body.len() as u64 / 4;
+            assert_eq!(step.est_cost_nanos, (input_tokens * input_rate + 100 * output_rate) * 1_000);
+        }
+    }
+    budget.finish().await;
+    rig.close(&root).await;
 }
 
 /// A send on the paid-key pool route that names a reasoning variant sends it: the borrowed rows'

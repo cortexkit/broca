@@ -1,13 +1,159 @@
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
 
-use broca_module::executor::{CreatingPlanSelection, CreatingPlanSelectionError, RunExecutor};
+use broca_catalog::{live::WireFamilyId, CatalogSnapshot};
+use broca_module::executor::{CreatingPlanSelection, CreatingPlanSelectionError};
+use broca_module_serve::auth_routing::{
+    catalog_provider, default_method, family_for_method, CatalogProvider,
+};
+use broca_protocol::{request::SubmissionRequest, AuthRequest};
 use broca_subc::vault::ScopedList;
 use cortexkit_role_llm_runner::head_selection::{self, PlanModel, PlanModelProblem};
 
-use super::{latest_listing, AuthMethod, LiveLoopExecutor, VaultAuth, FALLBACK_METHOD};
+use super::{
+    caller_auth_for_episode, latest_listing, AuthMethod, EpisodeAuthContext, LiveLoopExecutor,
+    VaultAuth, FALLBACK_METHOD,
+};
+
+struct CatalogModelSelection<'a> {
+    catalog: &'a CatalogSnapshot,
+    provider: Cow<'a, str>,
+    model: &'a str,
+    family: WireFamilyId,
+}
+
+impl CatalogModelSelection<'_> {
+    fn wire(&self) -> String {
+        match self.family {
+            WireFamilyId::OpenAiChat => "openai.chat_completions",
+            WireFamilyId::OpenAiResponses => "openai.responses",
+            WireFamilyId::OpenAiResponsesChatgpt => "openai.chatgpt_responses",
+            WireFamilyId::AnthropicMessages => "anthropic.messages",
+            WireFamilyId::Gemini | WireFamilyId::GoogleCodeAssist => "google.generate_content",
+            WireFamilyId::BedrockConverse => "aws.bedrock_converse",
+        }
+        .into()
+    }
+
+    fn check_tier(&self, level: &str) -> Result<(), String> {
+        broca_catalog::live::check_service_tier_level(
+            self.family,
+            level,
+            &self.provider,
+            &format!("{}/{}", self.provider, self.model),
+            &self.catalog.priced_modes(&self.provider, self.model),
+            &self.catalog.mode_wire_ids(&self.provider, self.model),
+        )
+    }
+}
 
 impl LiveLoopExecutor {
+    fn cached_selection_listing(&self) -> Option<Arc<ScopedList>> {
+        self.vault
+            .as_ref()?
+            .listing
+            .get()
+            .map(|(listing, _)| listing)
+    }
+
+    fn resolve_model_selection<'a>(
+        &self,
+        catalog: &'a CatalogSnapshot,
+        selection: &'a PlanModel,
+        listing: Option<&ScopedList>,
+        auth: Option<&AuthRequest>,
+    ) -> Result<CatalogModelSelection<'a>, String> {
+        let provider = selection.provider.as_str();
+        let model_id = selection.model.as_str();
+        let unknown_model = || format!("unknown model {provider}/{model_id}");
+        let served = match listing.filter(|_| self.provider_base_url.is_none()) {
+            Some(rows) => {
+                match catalog_provider(rows, provider, |id| catalog.serves_provider(id)) {
+                    CatalogProvider::Own => Cow::Borrowed(provider),
+                    CatalogProvider::Borrowed(served) => Cow::Owned(served),
+                    CatalogProvider::Unresolved(_) => return Err(unknown_model()),
+                }
+            }
+            None => Cow::Borrowed(provider),
+        };
+        let (provider_spec, model) = catalog
+            .model_for_serving(&served, model_id)
+            .ok_or_else(unknown_model)?;
+        let (pin, _) = caller_auth_for_episode(auth, EpisodeAuthContext::FreshSession)
+            .map_err(|error| error.to_string())?;
+        // A route may borrow catalog rows, never the catalog provider's sign-in method.
+        let method = if self.provider_base_url.is_some() {
+            None
+        } else {
+            pin.or_else(|| listing.and_then(|rows| default_method(rows, provider)))
+        };
+        let family = match method.and_then(family_for_method) {
+            Some(family) => family,
+            None if catalog.routing_facts(&served, model_id).is_some() => {
+                catalog
+                    .resolve_route(&served, model_id)
+                    .map_err(|error| error.to_string())?
+                    .0
+            }
+            None => provider_spec.wire_family,
+        };
+        if let Some(variant) = &selection.variant {
+            let resolved = broca_provider::variant::resolve_variant(
+                family,
+                &format!("{served}/{model_id}"),
+                &model.id,
+                &model.reasoning_options,
+                model.limits.max_output,
+                variant,
+            )
+            .map_err(|error| error.to_string())?;
+            if family == WireFamilyId::GoogleCodeAssist {
+                catalog
+                    .routing_facts(&served, model_id)
+                    .and_then(|facts| facts.reasoning_wire_ids.as_ref()?.get(&resolved.name))
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| {
+                        format!("unknown wire model for {served}/{model_id} variant {variant}")
+                    })?;
+            }
+        }
+        Ok(CatalogModelSelection {
+            catalog,
+            provider: served,
+            model: model_id,
+            family,
+        })
+    }
+
+    pub(super) fn model_selection_wire(&self, model: &PlanModel) -> Option<String> {
+        let catalog = broca_catalog::catalog().ok()?;
+        let listing = self.cached_selection_listing();
+        self.resolve_model_selection(&catalog, model, listing.as_deref(), None)
+            .ok()
+            .map(|selection| selection.wire())
+    }
+
+    pub(super) fn check_model_service_tier(
+        &self,
+        request: &SubmissionRequest,
+    ) -> Result<(), String> {
+        let Some(level) = request
+            .service_tier_level
+            .as_deref()
+            .filter(|level| *level != "standard")
+        else {
+            return Ok(());
+        };
+        let catalog = broca_catalog::catalog()
+            .map_err(|error| format!("service_tier {level:?}: catalog unavailable: {error}"))?;
+        let model = PlanModel::new(&request.model.provider_module_id, &request.model.model_id);
+        let listing = self.cached_selection_listing();
+        self.resolve_model_selection(&catalog, &model, listing.as_deref(), request.auth.as_ref())
+            .map_err(|error| format!("service_tier {level:?}: {error}"))?
+            .check_tier(level)
+    }
+
     pub(super) fn plan_selection_vault(&self, plan: &serde_json::Value) -> Option<&Arc<VaultAuth>> {
         self.vault
             .as_ref()
@@ -49,39 +195,22 @@ impl LiveLoopExecutor {
         plan: &serde_json::Value,
         listing: Option<&ScopedList>,
     ) -> Result<Option<PlanModel>, PlanModelProblem> {
-        // A provider the catalog doesn't carry is checked against the rows of the catalog
-        // provider its vault credentials serve, as admission resolves it.
-        let catalog_model = |model: &PlanModel| -> Option<PlanModel> {
-            use broca_module_serve::auth_routing::{catalog_provider, CatalogProvider};
-            if self.provider_base_url.is_some() {
-                return Some(model.clone());
-            }
-            let catalog = broca_catalog::catalog().ok()?;
-            match catalog_provider(listing?, &model.provider, |id| catalog.serves_provider(id)) {
-                CatalogProvider::Own => Some(model.clone()),
-                CatalogProvider::Borrowed(served) => {
-                    let mut served_model = model.clone();
-                    served_model.provider = served;
-                    Some(served_model)
-                }
-                CatalogProvider::Unresolved(_) => None,
-            }
-        };
+        let catalog = broca_catalog::catalog().ok();
         let selection = head_selection::check_plan(
             plan,
             &broca_wire::broca_role_describe(env!("CARGO_PKG_VERSION")).role,
             |model| {
                 if self.provider_base_url.is_none() {
                     let vault = self.vault.as_ref()?;
+                    let listing = listing?;
                     let key = broca_module_serve::auth_routing::resolve_credential_id(
                         &model.provider,
-                        Some(vault.methods.method_for(&model.provider)?),
+                        Some(default_method(listing, &model.provider)?),
                         None,
                         &vault.methods,
                         FALLBACK_METHOD,
                     );
                     let resolved = vault.addressing.vault_id_for(&key);
-                    let listing = listing?;
                     // Every run asks routing for its account, so any active row routing could
                     // pick serves the plan. A subscription row needs its account id; an API
                     // key is offered by its credential id when it has none.
@@ -104,24 +233,18 @@ impl LiveLoopExecutor {
                         return None;
                     }
                 }
-                self.head_selection_wire(&catalog_model(model)?)
+                self.resolve_model_selection(catalog.as_ref()?, model, listing, None)
+                    .ok()
+                    .map(|selection| selection.wire())
             },
         )?;
         if let Some(model) = &selection {
             if let Some(tier) = model.service_tier.filter(|tier| !tier.is_standard()) {
-                let catalog =
-                    broca_catalog::catalog().map_err(|_| PlanModelProblem::UnsupportedModel)?;
-                let model = catalog_model(model).ok_or(PlanModelProblem::UnsupportedModel)?;
-                broca_catalog::live::check_service_tier_level(
-                    self.selection_family(&model)
-                        .ok_or(PlanModelProblem::UnsupportedModel)?,
-                    tier.as_str(),
-                    &model.provider,
-                    &format!("{}/{}", model.provider, model.model),
-                    &catalog.priced_modes(&model.provider, &model.model),
-                    &catalog.mode_wire_ids(&model.provider, &model.model),
-                )
-                .map_err(|_| PlanModelProblem::UnsupportedTier)?;
+                let catalog = catalog.as_ref().ok_or(PlanModelProblem::UnsupportedModel)?;
+                self.resolve_model_selection(catalog, model, listing, None)
+                    .map_err(|_| PlanModelProblem::UnsupportedModel)?
+                    .check_tier(tier.as_str())
+                    .map_err(|_| PlanModelProblem::UnsupportedTier)?;
             }
         }
         Ok(selection)

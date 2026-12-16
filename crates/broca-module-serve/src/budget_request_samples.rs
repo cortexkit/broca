@@ -1110,6 +1110,13 @@ type Exchanges = Arc<Mutex<Vec<Exchange>>>;
 async fn budget_socket(
     root: &Path,
 ) -> (Arc<SubcConnection>, Exchanges, tokio::task::JoinHandle<()>) {
+    budget_socket_for_runs(root, 1).await
+}
+
+async fn budget_socket_for_runs(
+    root: &Path,
+    mut releases: usize,
+) -> (Arc<SubcConnection>, Exchanges, tokio::task::JoinHandle<()>) {
     let path = root.join("budget-connection.json");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let key = vec![0x21; 32];
@@ -1200,12 +1207,13 @@ async fn budget_socket(
                 }
                 (_, FrameType::Goodbye) => continue,
                 (routed, FrameType::Request) if routed == channel => {
-                    let (reply, done) = owner_reply(&frame.body);
+                    let (reply, released) = owner_reply(&frame.body);
                     seen.lock().unwrap().push(Exchange {
                         request: frame.body,
                         reply: reply.clone(),
                     });
-                    (FrameType::Response, reply, done)
+                    releases -= usize::from(released);
+                    (FrameType::Response, reply, releases == 0)
                 }
                 other => panic!("unexpected budget frame: {other:?}"),
             };
@@ -1228,6 +1236,50 @@ async fn budget_socket(
         .await
         .unwrap();
     (Arc::new(conn), exchanges, task)
+}
+
+pub(super) struct AdmissionBudget {
+    pub client: Arc<Client>,
+    exchanges: Exchanges,
+    owner: tokio::task::JoinHandle<()>,
+}
+
+impl AdmissionBudget {
+    pub async fn start(root: &Path, runs: usize) -> Self {
+        let (connection, exchanges, owner) = budget_socket_for_runs(root, runs).await;
+        let client = Arc::new(Client::new(
+            connection,
+            BindIdentity::new(root, "broca", "budget"),
+            Arc::new(DaemonScopes(vec![])),
+            Arc::new(broca_module_serve::ChargeBasisTable::shipped_defaults()),
+        ));
+        Self {
+            client,
+            exchanges,
+            owner,
+        }
+    }
+
+    pub fn verdicts(&self) -> Vec<VerdictRequest> {
+        self.exchanges
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|exchange| {
+                let request: Value = serde_json::from_slice(&exchange.request).unwrap();
+                (request["method"] == "budget.verdict")
+                    .then(|| serde_json::from_value(request["params"].clone()).unwrap())
+            })
+            .collect()
+    }
+
+    pub async fn finish(self) {
+        broca_test_support::wait_for("budget owner got the terminal releases", self.owner, || {
+            "each paid turn releases its hold".into()
+        })
+        .await
+        .unwrap();
+    }
 }
 
 fn owner_reply(body: &[u8]) -> (Vec<u8>, bool) {
