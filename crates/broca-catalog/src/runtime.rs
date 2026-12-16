@@ -20,6 +20,7 @@ use crate::{CatalogError, OVERLAY};
 
 mod lkg;
 mod reasoning_facts;
+mod spend_rates;
 mod temperature_facts;
 use lkg::{load_lkg, persist_bootable_lkg};
 use reasoning_facts::{reasoning_default_effort_fact, reasoning_fact, reasoning_options_fact};
@@ -223,6 +224,7 @@ struct ServingModel {
     display_name: String,
     base_url: Option<String>,
     cost: CostSchedule,
+    spend_mode_costs: spend_rates::ModeCosts,
     context_limit: Option<u64>,
     /// The model's published maximum output, `None` when fusiform serves null (its spelling of
     /// "unknown": it collapses an upstream zero to null) or omits the fact. Whether the value is
@@ -285,6 +287,7 @@ impl Default for ServingModel {
             display_name: String::new(),
             base_url: None,
             cost: CostSchedule::default(),
+            spend_mode_costs: Default::default(),
             context_limit: None,
             output_limit: None,
             images_per_request: None,
@@ -334,6 +337,7 @@ impl ServingModel {
             display_name: model.display_name.clone(),
             base_url,
             cost: model.cost.clone(),
+            spend_mode_costs: Default::default(),
             context_limit: model.limits.context,
             output_limit: model.limits.max_output,
             images_per_request: model.limits.images_per_request,
@@ -885,6 +889,23 @@ impl CatalogSnapshot {
             .catalog
             .provider_and_model(provider_id, model_id)
             .map(|(_, model)| model.cost.clone())
+    }
+
+    /// Rates for a single accelerated mode at this prompt size, with no fallback to another mode.
+    pub fn spend_mode_rates(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+        mode: &str,
+        context: u64,
+    ) -> Option<CostSchedule> {
+        let (_, model) = self.0.catalog.provider_and_model(provider_id, model_id)?;
+        Some(
+            model
+                .spend_mode_costs
+                .get(mode)?
+                .resolve(&model.cost.tiers, context),
+        )
     }
 
     /// Materialize the bounded typed pair consumed by admission and freeze.
@@ -1639,11 +1660,13 @@ fn serving_model_from_facts(
     identity: &str,
     facts: &BTreeMap<String, Value>,
 ) -> Result<ServingModel, CatalogError> {
+    let priced_modes = priced_modes_fact(identity, facts)?;
     Ok(ServingModel {
         temperature: temperature_facts(identity, facts),
         display_name: display_name_fact(facts, "model.name").unwrap_or_default(),
         base_url: None,
         cost: warm_cost_fact(facts),
+        spend_mode_costs: spend_rates::mode_costs(facts, &priced_modes),
         context_limit: context_fact(identity, facts)?,
         output_limit: output_fact(identity, facts)?,
         images_per_request: positive_u32_fact(identity, facts, "limit.images_per_request"),
@@ -1679,7 +1702,7 @@ fn serving_model_from_facts(
             .get(MODEL_CANONICAL_ID_FACT)
             .and_then(Value::as_str)
             .map(str::to_owned),
-        priced_modes: priced_modes_fact(identity, facts)?,
+        priced_modes,
         mode_wire_ids: mode_wire_ids_fact(identity, facts),
         wire_family: None,
         kind: model_kind_fact(identity, facts)?,
@@ -1831,7 +1854,7 @@ fn priced_modes_fact(
             key.strip_prefix(MODE_RATE_INPUT_PREFIX)
                 .or_else(|| key.strip_prefix(MODE_RATE_OUTPUT_PREFIX))
         })
-        .filter(|mode| !mode.is_empty())
+        .filter(|mode| !mode.is_empty() && !mode.contains(".above_context."))
         .collect();
     let mut priced = Vec::new();
     for mode in modes {
@@ -2860,12 +2883,7 @@ fn warm_rate(value: Option<&Value>) -> Option<f64> {
 }
 
 fn warm_cost_fact(facts: &BTreeMap<String, Value>) -> CostSchedule {
-    let bases = [
-        "rate.input",
-        "rate.output",
-        "rate.cache_read",
-        "rate.cache_write",
-    ];
+    let bases = spend_rates::RATE_ROLES;
     let thresholds: BTreeSet<u64> = facts
         .keys()
         .filter_map(|key| {

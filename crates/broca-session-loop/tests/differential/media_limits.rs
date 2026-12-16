@@ -2,10 +2,140 @@ use super::*;
 use broca_protocol::{
     error::MediaFailure,
     media_limits::{Fit, MediaLimit, MediaOver, MediaRefusal},
+    spend_budget::{Verdict, VerdictRequest},
+    BindIdentity,
 };
+use broca_records::record::AuthSelection;
+use broca_session_loop::account_move::{AccountContinue, Answer, Wall};
+use broca_session_loop::spend_limit::{BudgetOwner, BudgetReply, Question, RunBudget};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 tokio::task_local! { static DECLARED: bool; }
 tokio::task_local! { static RENDER_MEDIA: bool; }
+tokio::task_local! { static SPEND_RENDER: Arc<SpendRender>; }
+
+const MEDIA_HOLD: &str = "media-run-hold";
+
+struct SpendRender {
+    failed: AtomicBool,
+    requests: Mutex<Vec<VerdictRequest>>,
+}
+
+#[async_trait]
+impl BudgetOwner for SpendRender {
+    fn metered(&self, _: &str, method: &str) -> bool {
+        method == "apikey"
+    }
+
+    fn rates(&self, _: &str, _: &str) -> Option<broca_provider::spec::CostSchedule> {
+        Some(broca_provider::spec::CostSchedule {
+            input: Some(1.0),
+            ..Default::default()
+        })
+    }
+
+    async fn verdict(
+        &self,
+        _: &BindIdentity,
+        _: Option<&broca_protocol::SessionScope>,
+        request: VerdictRequest,
+        _: Question,
+        _: tokio::time::Instant,
+    ) -> BudgetReply {
+        assert!(self.failed.load(Ordering::SeqCst));
+        self.requests.lock().unwrap().push(request);
+        BudgetReply::Answer(Verdict::allow_with_hold(MEDIA_HOLD, harness_now() + 60_000))
+    }
+
+    async fn release(&self, _: &str, _: String) -> bool {
+        true
+    }
+}
+
+pub(super) struct SpendBudget(RunBudget);
+
+#[async_trait]
+impl AccountContinue<SteeringProvider> for SpendBudget {
+    async fn ask(&self, _: &Wall<'_>) -> Answer<SteeringProvider> {
+        unreachable!("no account wall")
+    }
+    fn adopted(&self, _: &AuthSelection) {}
+    fn spend_budget(&self) -> Option<&RunBudget> {
+        Some(&self.0)
+    }
+}
+
+pub(super) fn spend_budget(bind: &BindIdentity) -> Option<SpendBudget> {
+    SPEND_RENDER
+        .try_with(|owner| {
+            let budget = RunBudget::new(owner.clone(), bind.clone());
+            budget.learn_hold(MEDIA_HOLD.to_owned());
+            SpendBudget(budget)
+        })
+        .ok()
+}
+
+pub(super) fn spend_selection() -> AuthSelection {
+    serde_json::from_value(json!({"credential_id":"example-key", "auth_method":"apikey"})).unwrap()
+}
+
+pub(super) fn spend_render_error(opts: &CallOptions) -> Option<Box<broca_protocol::ProviderError>> {
+    SPEND_RENDER
+        .try_with(|owner| {
+            if !matches!(opts.media_fit, Fit::Check) || owner.failed.swap(true, Ordering::SeqCst) {
+                return None;
+            }
+            assert!(owner.requests.lock().unwrap().is_empty());
+            let mut error: broca_protocol::ProviderError = serde_json::from_value(json!({
+                "class": "permanent", "message": "synthetic media size exceeds the local limit",
+            }))
+            .unwrap();
+            error.media_failure = Some(Box::new(MediaFailure::BeforeSend(vec![MediaOver::new(
+                MediaLimit::Count,
+                Some(10),
+                Some(12),
+            )])));
+            Some(Box::new(error))
+        })
+        .ok()
+        .flatten()
+}
+
+pub(super) fn assert_spend_authorized(step: StepId) {
+    let _ = SPEND_RENDER.try_with(|owner| {
+        let requests = owner.requests.lock().unwrap();
+        assert_eq!(
+            requests.len(),
+            1,
+            "send must follow the refitted estimate's authorization"
+        );
+        assert_eq!(requests[0].request_id, format!("r1:step-{}", step.0));
+        assert_eq!(requests[0].hold_id.as_deref(), Some(MEDIA_HOLD));
+        assert!(requests[0].est_cost_nanos > 0);
+    });
+}
+
+#[tokio::test]
+async fn spend_limit_media_refit_checks_the_same_step_before_its_first_send() {
+    let owner = Arc::new(SpendRender {
+        failed: AtomicBool::new(false),
+        requests: Mutex::default(),
+    });
+    let run = SPEND_RENDER
+        .scope(owner.clone(), run_media(vec![text_step("a1", "done")]))
+        .await;
+    assert!(owner.failed.load(Ordering::SeqCst));
+    assert_eq!(owner.requests.lock().unwrap().len(), 1);
+    assert_eq!(run.requests.len(), 1);
+    assert!(matches!(run.requests[0].media_fit, Fit::LastResort));
+    assert_eq!(
+        run.raw
+            .iter()
+            .filter(|record| matches!(record, Record::StepStart(_)))
+            .count(),
+        1
+    );
+}
 
 pub(super) fn declared() -> bool {
     DECLARED.try_with(|declared| *declared).unwrap_or(false)

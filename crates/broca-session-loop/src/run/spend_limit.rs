@@ -1,7 +1,16 @@
 use super::*;
 use crate::account_move::{AtWall, Move, QuotaWall};
-use crate::spend_limit::{estimate, request, Recheck, RunBudget};
+use crate::spend_limit::{estimate, request, Quote, Recheck, RunBudget};
+use broca_provider::spec::CostSchedule;
 use broca_session_store::record::{SpendLimitPause, SpendLimitQuestion};
+
+pub(super) fn recorded_provider(member: Option<Value>) -> Result<Option<String>, LoopError> {
+    let provider = decode::<String>(member.filter(|value| !value.is_null()))?;
+    if provider.as_ref().is_some_and(|id| id.trim().is_empty()) {
+        return Err(LoopError::Parts("served_provider must not be blank".into()));
+    }
+    Ok(provider)
+}
 
 pub(super) fn held_step(records: &[(u64, Record)], run_id: &str, step: u64) -> bool {
     let mut paused = false;
@@ -53,23 +62,94 @@ pub(super) async fn park<W: Writer, P, T>(
     .await
 }
 
-fn step_estimate<P: Provider>(
-    budget: &RunBudget,
-    admission: &Admission,
+fn step_usage<P: Provider>(
     provider: &P,
     previous: Option<Usage>,
     opts: &CallOptions,
-) -> Result<u64, Box<ProviderError>> {
-    let rates = budget.rates(&admission.model, admission.served_provider.as_deref());
-    let usage = match previous {
+) -> Result<Usage, Box<ProviderError>> {
+    Ok(match previous {
         Some(usage) => usage,
         None => Usage {
             input_tokens: Some((provider.try_render_request(opts)?.len() as u64) / 4),
             output_tokens: Some(opts.generation.max_output_tokens.unwrap_or(4096).min(4096)),
             ..Usage::default()
         },
+    })
+}
+
+fn estimate_usage(
+    budget: &RunBudget,
+    admission: &Admission,
+    usage: Usage,
+    tier: Option<&str>,
+) -> Result<u64, Box<ProviderError>> {
+    let rates = if let Some(tier) = tier {
+        let context = usage
+            .input_tokens
+            .unwrap_or(0)
+            .saturating_add(usage.cached_input_tokens.unwrap_or(0))
+            .saturating_add(usage.cache_write_tokens.unwrap_or(0));
+        accelerated_rates(budget, admission, context).ok_or_else(|| unavailable(admission, tier))?
+    } else {
+        budget.rates(catalog_provider(admission), &admission.model.model_id)
     };
     Ok(estimate(&rates, usage))
+}
+
+fn catalog_provider(admission: &Admission) -> &str {
+    admission
+        .served_provider
+        .as_deref()
+        .unwrap_or(&admission.model.provider_module_id)
+}
+
+fn accelerated_tier(render: &Value) -> Option<&'static str> {
+    if render.get("wire_mode").and_then(Value::as_str) == Some("ultrafast") {
+        return Some("ultrafast");
+    }
+    match broca_protocol::frozen_service_tier(render) {
+        tier @ ("fast" | "ultrafast") => Some(tier),
+        _ => None,
+    }
+}
+
+fn accelerated_rates(
+    budget: &RunBudget,
+    admission: &Admission,
+    context: u64,
+) -> Option<CostSchedule> {
+    budget.accelerated_rates(
+        catalog_provider(admission),
+        &admission.model.model_id,
+        &admission.render_config,
+        context,
+    )
+}
+
+fn unavailable(admission: &Admission, tier: &str) -> Box<ProviderError> {
+    Box::new(ProviderError {
+        class: broca_protocol::ErrorClass::Permanent,
+        message: format!(
+            "The catalog has no usable {tier} service tier price for {}/{}.",
+            catalog_provider(admission),
+            admission.model.model_id
+        ),
+        provider_code: Some(broca_provider::service_tier::SERVICE_TIER_UNAVAILABLE.into()),
+        status: None,
+        retry_after_secs: None,
+        cause: None,
+        provider_subcode: None,
+        refusal: None,
+        resets_at_ms: None,
+        resets_at_source: None,
+        limit_window: None,
+        account_ref: None,
+        credential_id: None,
+        affordable_max_tokens: None,
+        provider_details: None,
+        account_continue: None,
+        media_failure: None,
+    })
 }
 
 pub(super) async fn check<W: Writer, P: Provider, T>(
@@ -78,34 +158,39 @@ pub(super) async fn check<W: Writer, P: Provider, T>(
     admission: &Admission,
     step: u64,
     opts: &CallOptions,
-) -> Option<Box<SpendLimitPause>> {
-    let budget = seams.account_continue?.spend_budget()?;
-    let selection = run_selection(seams, admission)?;
-    let provider = admission
-        .served_provider
-        .as_deref()
-        .unwrap_or(admission.model.provider_module_id.as_str());
-    if !budget.needs_check(selection, provider, step) {
-        return None;
+) -> Result<Option<Box<SpendLimitPause>>, Box<ProviderError>> {
+    let (Some(budget), Some(selection)) = (
+        seams
+            .account_continue
+            .and_then(|accounts| accounts.spend_budget()),
+        run_selection(seams, admission),
+    ) else {
+        return Ok(None);
+    };
+    if !budget.metered(selection, catalog_provider(admission)) {
+        return Ok(None);
     }
-    // An unrenderable request won't be sent. Let the usual provider path report its error.
-    let estimate = step_estimate(
-        budget,
-        admission,
-        seams.provider,
-        run_state(writer).last_step_usage,
-        opts,
-    )
-    .ok()?;
-    budget
+    let tier = accelerated_tier(&admission.render_config);
+    if budget.is_checked(step) {
+        // Keep the existing reservation, but check whether the catalog still prices this mode.
+        // Zero context checks the primary pair without rendering or estimating the step again.
+        if let Some(tier) = tier {
+            accelerated_rates(budget, admission, 0).ok_or_else(|| unavailable(admission, tier))?;
+        }
+        return Ok(None);
+    }
+    let usage = step_usage(seams.provider, run_state(writer).last_step_usage, opts)?;
+    let estimate = estimate_usage(budget, admission, usage, tier)?;
+    Ok(budget
         .check(
             admission.send.scope.as_ref(),
             &admission.run_id,
             selection,
             step,
             estimate,
+            tier.map(|_| usage),
         )
-        .await
+        .await)
 }
 
 pub(super) enum Wake<P> {
@@ -167,30 +252,49 @@ pub(super) async fn wake<W: Writer, P: Provider, T>(
             if seams.pause_for_auth_at_start.is_some() {
                 return Ok(Wake::Waiting);
             }
-            let request = match budget.held_request(step) {
-                Some(held) => held,
+            let tier = accelerated_tier(&admission.render_config)
+                .filter(|_| budget.metered(selection, catalog_provider(admission)));
+            let held = budget
+                .held_request(step)
+                .filter(|held| tier.is_none() || held.reprice_usage.is_some());
+            let quote = match held {
+                Some(mut held) => {
+                    if let Some((tier, usage)) = tier.zip(held.reprice_usage) {
+                        let Ok(cost) = estimate_usage(budget, admission, usage, Some(tier)) else {
+                            return Ok(Wake::Waiting);
+                        };
+                        held.request.est_cost_nanos = cost;
+                    }
+                    held
+                }
                 None => {
-                    let cost = if let Some(usage) = run.last_step_usage {
-                        estimate(
-                            &budget.rates(&admission.model, admission.served_provider.as_deref()),
-                            usage,
-                        )
+                    // After a restart the media renderer may not be ready yet. Even when
+                    // previous usage gives us a price, don't clear the pause on a step
+                    // that can't run: it would end with a media error instead of waiting.
+                    if let Some(ready) = &seams.model_call_ready {
+                        if ready.ready().await.is_err() {
+                            return Ok(Wake::Waiting);
+                        }
+                    }
+                    let usage = if let Some(usage) = run.last_step_usage {
+                        Ok(usage)
                     } else {
                         // The first step has no usage yet. The already placed input and applied
                         // view can be rendered without starting the run or placing new steers.
-                        if let Some(ready) = &seams.model_call_ready {
-                            if ready.ready().await.is_err() {
-                                return Ok(Wake::Waiting);
-                            }
-                        }
                         let opts = preview::offline_media_request(writer, parts, &seams.bind, step)
                             .await?;
-                        match step_estimate(budget, admission, seams.provider, None, &opts) {
-                            Ok(cost) => cost,
-                            Err(_) => return Ok(Wake::Waiting),
-                        }
+                        step_usage(seams.provider, None, &opts)
                     };
-                    request(&evidence.request_id, selection, cost)
+                    let Ok(usage) = usage else {
+                        return Ok(Wake::Waiting);
+                    };
+                    let Ok(cost) = estimate_usage(budget, admission, usage, tier) else {
+                        return Ok(Wake::Waiting);
+                    };
+                    Quote {
+                        request: request(&evidence.request_id, selection, cost),
+                        reprice_usage: tier.map(|_| usage),
+                    }
                 }
             };
             match budget
@@ -198,7 +302,7 @@ pub(super) async fn wake<W: Writer, P: Provider, T>(
                     admission.send.scope.as_ref(),
                     &admission.run_id,
                     step,
-                    request,
+                    quote,
                 )
                 .await
             {

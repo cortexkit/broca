@@ -107,9 +107,12 @@ async fn spend_limit_audit_lost_first_reply_cannot_authorize_step_two() {
     // The owner placed the hold, but its first reply never reached the runner.
     let owner = Owner::new([BudgetReply::Unavailable, held(), refuse()]);
     let run = RunBudget::new(owner.clone(), session());
-    assert!(run.check(None, RUN, &selection(), 1, 21).await.is_none());
+    assert!(run
+        .check(None, RUN, &selection(), 1, 21, None)
+        .await
+        .is_none());
     let pause = run
-        .check(None, RUN, &selection(), 2, 34)
+        .check(None, RUN, &selection(), 2, 34, None)
         .await
         .expect("step two must check its own estimate");
     assert_eq!(pause.request_id, "example-run:step-2");
@@ -124,11 +127,20 @@ async fn spend_limit_audit_lost_first_reply_cannot_authorize_step_two() {
 async fn spend_limit_audit_hold_first_placed_on_step_two_reserves_once_after_a_cut() {
     let owner = Owner::new([unlimited(), held(), held(), held(), held()]);
     let run = RunBudget::new(owner.clone(), session());
-    assert!(run.check(None, RUN, &selection(), 1, 21).await.is_none());
-    assert!(run.check(None, RUN, &selection(), 2, 34).await.is_none());
+    assert!(run
+        .check(None, RUN, &selection(), 1, 21, None)
+        .await
+        .is_none());
+    assert!(run
+        .check(None, RUN, &selection(), 2, 34, None)
+        .await
+        .is_none());
     drop(run);
     let cold = RunBudget::new(owner.clone(), session());
-    assert!(cold.check(None, RUN, &selection(), 2, 34).await.is_none());
+    assert!(cold
+        .check(None, RUN, &selection(), 2, 34, None)
+        .await
+        .is_none());
     assert_eq!(owner.reserved.lock().unwrap().values().sum::<u64>(), 34);
     let requests = owner.requests.lock().unwrap();
     assert_eq!(requests[2], requests[4]);
@@ -140,9 +152,12 @@ async fn spend_limit_audit_hold_first_placed_on_step_two_reserves_once_after_a_c
 async fn spend_limit_audit_open_is_attempted_again_after_a_failed_cold_check() {
     let owner = Owner::new([BudgetReply::Unavailable, held(), pending()]);
     let cold = RunBudget::new(owner.clone(), session());
-    assert!(cold.check(None, RUN, &selection(), 2, 21).await.is_none());
+    assert!(cold
+        .check(None, RUN, &selection(), 2, 21, None)
+        .await
+        .is_none());
     let pause = cold
-        .check(None, RUN, &selection(), 3, 34)
+        .check(None, RUN, &selection(), 3, 34, None)
         .await
         .expect("step three still extends a recovered hold");
     assert_eq!(pause.request_id, "example-run:step-3");
@@ -158,7 +173,7 @@ async fn spend_limit_audit_a_cold_open_refusal_is_the_pause_answer() {
         let owner = Owner::new([reply, unlimited()]);
         let cold = RunBudget::new(owner.clone(), session());
         let pause = cold
-            .check(None, RUN, &selection(), 2, 34)
+            .check(None, RUN, &selection(), 2, 34, None)
             .await
             .expect("a refusal on the open ask still parks the run");
         assert_eq!(pause.request_id, RUN);
@@ -173,13 +188,16 @@ async fn spend_limit_audit_a_cold_open_refusal_is_the_pause_answer() {
 async fn spend_limit_audit_cold_extension_wakes_when_open_finds_no_limit() {
     let owner = Owner::new([unlimited()]);
     let cold = RunBudget::new(owner.clone(), session());
-    let held = request("example-run:step-2", &selection(), 34);
+    let held = Quote {
+        request: request("example-run:step-2", &selection(), 34),
+        reprice_usage: None,
+    };
     assert!(matches!(
         cold.recheck(None, RUN, 2, held).await,
         Recheck::Ready
     ));
     assert_eq!(owner.requests.lock().unwrap().len(), 1);
-    assert!(!cold.needs_check(&selection(), "provider", 2));
+    assert!(cold.is_checked(2));
 }
 
 #[tokio::test(start_paused = true)]
@@ -188,7 +206,7 @@ async fn spend_limit_audit_both_verdicts_share_one_dispatch_deadline() {
     let owner = Owner::delayed([(delay, held()), (delay, held())]);
     let cold = RunBudget::new(owner.clone(), session());
     let selection = selection();
-    let check = cold.check(None, RUN, &selection, 2, 34);
+    let check = cold.check(None, RUN, &selection, 2, 34, None);
     tokio::pin!(check);
     assert!(futures::poll!(&mut check).is_pending());
     tokio::time::advance(delay).await;
@@ -210,9 +228,12 @@ async fn spend_limit_recheck_audit_timed_out_extension_does_not_spend_the_next_d
         (Duration::from_millis(200), refuse()),
     ]);
     let budget = RunBudget::new(owner.clone(), session());
-    assert!(budget.check(None, RUN, &selection(), 1, 21).await.is_none());
+    assert!(budget
+        .check(None, RUN, &selection(), 1, 21, None)
+        .await
+        .is_none());
     let pause = budget
-        .check(None, RUN, &selection(), 2, 34)
+        .check(None, RUN, &selection(), 2, 34, None)
         .await
         .expect("the next extension still gets a verdict");
     assert_eq!(pause.request_id, "example-run:step-2");
@@ -232,7 +253,7 @@ async fn spend_limit_unknown_scope_refusal_pauses_and_round_trips() {
     let owner = Owner::new([held(), BudgetReply::Answer(refusal)]);
     let budget = RunBudget::new(owner, session());
     let evidence = budget
-        .check(None, RUN, &selection(), 1, 21)
+        .check(None, RUN, &selection(), 1, 21, None)
         .await
         .expect("the refused step must pause, not send");
     assert_eq!(evidence.detail.limit.scope.as_str(), "workspace");

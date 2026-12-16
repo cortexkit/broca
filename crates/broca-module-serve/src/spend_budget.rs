@@ -3,12 +3,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::Instant;
 
+use broca_catalog::runtime::CatalogSnapshot;
 use broca_core::{ChargeBasis, ChargeBasisResolver};
 use broca_protocol::spend_budget::{self as wire, ReleaseReply, ReleaseRequest, VerdictRequest};
 use broca_protocol::{BindIdentity, SessionScope};
+use broca_provider::spec::CostSchedule;
 use broca_session_loop::spend_limit::{BudgetOwner, BudgetReply, Question};
 use broca_subc::{CatalogEntry, RouteHandle, RouteOpenRetry, ScopeDescriber, SubcConnection};
 use serde::Serialize;
+use serde_json::Value;
 
 const BOUND: Duration = Duration::from_millis(300);
 static OUTAGE: Mutex<bool> = Mutex::new(false);
@@ -215,16 +218,50 @@ async fn bounded_verdict(
     }
 }
 
+pub(crate) fn accelerated_rates(
+    catalog: &CatalogSnapshot,
+    provider: &str,
+    model: &str,
+    render: &Value,
+    context: u64,
+) -> Option<CostSchedule> {
+    let rates = |mode| catalog.spend_mode_rates(provider, model, mode, context);
+    if let Some(mode) = render.get("wire_mode").and_then(Value::as_str) {
+        return rates(mode);
+    }
+    match broca_protocol::frozen_service_tier(render) {
+        "fast" => rates("fast").or_else(|| rates("priority")),
+        "ultrafast" => rates("ultrafast"),
+        _ => None,
+    }
+}
+
 #[async_trait::async_trait]
 impl BudgetOwner for Client {
     fn metered(&self, provider: &str, method: &str) -> bool {
         self.basis.resolve_charge_basis(provider, method).0 == ChargeBasis::MeteredApi
     }
 
-    fn rates(&self, provider: &str, model: &str) -> Option<broca_provider::spec::CostSchedule> {
+    fn rates(&self, provider: &str, model: &str) -> Option<CostSchedule> {
         broca_catalog::runtime::catalog()
             .ok()?
             .warm_cost_schedule(provider, model)
+    }
+
+    fn accelerated_rates(
+        &self,
+        provider: &str,
+        model: &str,
+        render: &Value,
+        context: u64,
+    ) -> Option<CostSchedule> {
+        accelerated_rates(
+            &broca_catalog::runtime::catalog().ok()?,
+            provider,
+            model,
+            render,
+            context,
+        )
     }
 
     async fn verdict(

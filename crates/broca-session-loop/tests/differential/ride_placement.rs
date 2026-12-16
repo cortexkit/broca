@@ -158,7 +158,11 @@ pub(super) async fn new_only_expect_pause(
             };
             let now = harness_now;
             let bind = bind();
-            let auth = account_selection();
+            let budget = media_limits::spend_budget(&bind);
+            let auth = budget
+                .as_ref()
+                .map(|_| media_limits::spend_selection())
+                .or_else(account_selection);
             let seams = Seams {
                 ordered: None,
                 steer_yields: None,
@@ -188,7 +192,10 @@ pub(super) async fn new_only_expect_pause(
                 model_call_ready: None,
                 shutdown_seal: None,
                 pause_for_auth_at_start: None,
-                account_continue: None,
+                account_continue: budget.as_ref().map(|budget| {
+                    budget
+                        as &dyn broca_session_loop::account_move::AccountContinue<SteeringProvider>
+                }),
             };
             let finished = if start.is_some() {
                 through!(writer, |w| finishes(Box::pin(resume(w, &parts, &seams)))

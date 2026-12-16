@@ -1432,7 +1432,7 @@ pub fn admission_of_start(
             .filter(|budget| *budget != broca_protocol::request::BudgetConfig::default()),
         route_decision_id: start.route_decision_id.clone(),
         account_route: decode(member("account_route"))?,
-        served_provider: None,
+        served_provider: spend_limit::recorded_provider(member("served_provider"))?,
         service_tier: decode(start.service_tier.clone().map(Value::String))?,
         variant: decode(member("variant"))?,
         work_class: decode(member("work_class"))?,
@@ -2580,18 +2580,21 @@ where
         // The retries of an attempt the run's own model refused, which the re-sent step's count.
         let mut refusal_retries = 0u32;
         drop(request_timing);
-        if call_ready {
-            if let Some(limit) =
-                Box::pin(spend_limit::check(writer, seams, admission, step_id, &opts)).await
-            {
-                return spend_limit::park(writer, seams, admission, limit, None).await;
-            }
-        }
+        let mut check_spend = call_ready;
         let mut probe_for_reasoning = route
             .client
             .as_ref()
             .is_some_and(|client| client.probe_for_reasoning);
         let outcome = loop {
+            if std::mem::take(&mut check_spend) {
+                match Box::pin(spend_limit::check(writer, seams, admission, step_id, &opts)).await {
+                    Ok(Some(limit)) => {
+                        return spend_limit::park(writer, seams, admission, limit, None).await
+                    }
+                    Ok(None) => {}
+                    Err(error) => break Err(StepFailure::Error(error, 0, None)),
+                }
+            }
             if let Some(error) = signed_floor::ready(&readiness, seams.provider, admission, &opts) {
                 break Err(StepFailure::Error(Box::new(error), 0, None));
             }

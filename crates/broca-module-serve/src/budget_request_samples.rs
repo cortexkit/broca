@@ -38,6 +38,1068 @@ const CREDENTIAL: &str = "example-api-key";
 const OWNER_MODULE: &str = "example-budget-owner";
 const NOW: u64 = 1_900_000_000_000;
 
+mod spending {
+    use super::*;
+    use broca_catalog::CatalogCache;
+    use broca_protocol::error::AccountContinueAnswer;
+    use broca_protocol::provider::{AccountLimitDisposition, AttemptAccountLimit};
+    use broca_protocol::request::CallOptions;
+    use broca_protocol::spend_budget::{Period, Scope, SpendLimit, SpendLimitReached};
+    use broca_protocol::ProviderError;
+    use broca_provider::spec::CostSchedule;
+    use broca_session_loop::account_move::Move;
+    use broca_session_loop::run::{Admission, Finished, ModelCallReady};
+    use broca_session_loop::spend_limit::{BudgetOwner, BudgetReply, Question};
+    use broca_session_store::backend::MemoryBackend;
+    use broca_session_store::keys::DeploymentKey;
+    use broca_session_store::session::Session;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+
+    const MODEL: &str = "test-priced";
+    const VENDOR: &str = "openai";
+    const ALIAS: &str = "test-openai-alias";
+
+    fn rate(units: u64) -> Value {
+        json!({"currency": "USD", "exponent": 0, "state": "priced", "units": units})
+    }
+
+    fn catalog_facts() -> Value {
+        json!({
+            "existence": "present",
+            "wire.npm": {"value": "@ai-sdk/openai-compatible", "from": "provider"},
+            "wire.api": {"value": "https://example.invalid/v1", "from": "curated"},
+            "rate.input": rate(1), "rate.output": rate(2),
+            "rate.cache_read": rate(3), "rate.cache_write": rate(4),
+            "rate.input.mode.fast": rate(5), "rate.output.mode.fast": rate(6),
+            "rate.input.mode.priority": rate(7), "rate.output.mode.priority": rate(8),
+            "rate.input.mode.ultrafast": rate(9), "rate.output.mode.ultrafast": rate(10),
+        })
+    }
+
+    struct Owner {
+        catalog: CatalogCache,
+        requests: Mutex<Vec<VerdictRequest>>,
+        deny: Mutex<Option<&'static str>>,
+        unlimited: bool,
+        unavailable: bool,
+    }
+
+    impl Owner {
+        fn new() -> Self {
+            let owner = Self {
+                catalog: CatalogCache::empty(),
+                requests: Mutex::default(),
+                deny: Mutex::default(),
+                unlimited: false,
+                unavailable: false,
+            };
+            owner.install(catalog_facts());
+            owner
+        }
+
+        fn install(&self, facts: Value) {
+            self.catalog.install_for_test(serde_json::from_value(json!({
+                "source": "test", "resolved_at_ms": 0, "catalog_version": 1,
+                "models": {format!("{VENDOR}/{MODEL}"): facts, format!("anthropic/{MODEL}"): facts}
+            })).unwrap(), broca_catalog::CatalogSource::Fusiform).unwrap();
+        }
+
+        fn requests(&self) -> Vec<VerdictRequest> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl BudgetOwner for Owner {
+        fn metered(&self, provider: &str, method: &str) -> bool {
+            matches!(provider, VENDOR | "anthropic") && method == "apikey"
+        }
+
+        fn rates(&self, provider: &str, model: &str) -> Option<CostSchedule> {
+            self.catalog
+                .snapshot()
+                .ok()?
+                .warm_cost_schedule(provider, model)
+        }
+
+        fn accelerated_rates(
+            &self,
+            provider: &str,
+            model: &str,
+            render: &Value,
+            context: u64,
+        ) -> Option<CostSchedule> {
+            crate::spend_budget::accelerated_rates(
+                &self.catalog.snapshot().ok()?,
+                provider,
+                model,
+                render,
+                context,
+            )
+        }
+
+        async fn verdict(
+            &self,
+            _: &BindIdentity,
+            _: Option<&SessionScope>,
+            request: VerdictRequest,
+            question: Question,
+            _: tokio::time::Instant,
+        ) -> BudgetReply {
+            assert!(question != Question::Release);
+            let refused = *self.deny.lock().unwrap() == Some(request.request_id.as_str());
+            self.requests.lock().unwrap().push(request);
+            if self.unavailable {
+                BudgetReply::Unavailable
+            } else if refused {
+                BudgetReply::Answer(Verdict::Refuse {
+                    limit: SpendLimit::new(Scope::Overall, Period::Day, 2, 1, NOW + 60_000),
+                })
+            } else if self.unlimited {
+                BudgetReply::Answer(Verdict::allow())
+            } else {
+                BudgetReply::Answer(Verdict::allow_with_hold(HOLD, NOW + 60_000))
+            }
+        }
+
+        async fn release(&self, _: &str, _: String) -> bool {
+            true
+        }
+    }
+
+    #[derive(Default)]
+    struct Model {
+        render: Value,
+        fail_render: AtomicBool,
+        renders: AtomicUsize,
+        sent: Arc<Mutex<Vec<StepId>>>,
+        first_usage: Option<Usage>,
+        cut_before_step_two: Mutex<Option<oneshot::Sender<()>>>,
+        quota_wall: bool,
+        prompt_sizes: Option<Mutex<Vec<usize>>>,
+    }
+
+    fn read_error() -> ProviderError {
+        serde_json::from_value(
+            json!({"class":"permanent", "message":"synthetic attachment read error"}),
+        )
+        .unwrap()
+    }
+
+    struct Readiness(AtomicBool);
+
+    #[async_trait::async_trait]
+    impl ModelCallReady for Readiness {
+        async fn ready(&self) -> Result<(), ProviderError> {
+            if self.0.load(SeqCst) {
+                Ok(())
+            } else {
+                Err(read_error())
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Provider for Model {
+        fn render_config_blob(&self) -> Value {
+            self.render.clone()
+        }
+
+        fn try_render_request(&self, opts: &CallOptions) -> Result<Vec<u8>, Box<ProviderError>> {
+            self.renders.fetch_add(1, SeqCst);
+            if self.fail_render.swap(false, SeqCst) {
+                Err(Box::new(read_error()))
+            } else if let Some(sizes) = &self.prompt_sizes {
+                let body = serde_json::to_vec(&opts.prompt).unwrap();
+                sizes.lock().unwrap().push(body.len());
+                Ok(body)
+            } else {
+                Ok(vec![b' '; 40])
+            }
+        }
+
+        fn reports_attempt_evidence(&self) -> bool {
+            self.quota_wall
+        }
+
+        async fn step(&self, step: StepId, _: &CallOptions) -> mpsc::Receiver<NormalizedEvent> {
+            if step == StepId(2) {
+                let cut = self.cut_before_step_two.lock().unwrap().take();
+                if let Some(cut) = cut {
+                    cut.send(()).unwrap();
+                    return std::future::pending().await;
+                }
+            }
+            self.sent.lock().unwrap().push(step);
+            if self.quota_wall {
+                return quota_wall();
+            }
+            let tool = self.first_usage.filter(|_| step == StepId(1));
+            let mut events = step_reply(tool.is_some());
+            if let Some(usage) = tool {
+                let terminal = events.pop().unwrap();
+                let finish_reason = FinishReason::ToolCalls;
+                events.push(NormalizedEvent::Control(ProviderControl::StepFinished {
+                    step_id: step,
+                    usage,
+                    finish_reason,
+                    raw_finish_reason: None,
+                    service_tier_used: Some("default".into()),
+                    speed_used: Some("standard".into()),
+                    served_model: None,
+                    usage_iterations: None,
+                }));
+                let NormalizedEvent::Control(ProviderControl::Finished { retries_used, .. }) =
+                    terminal
+                else {
+                    unreachable!("scripted step has a terminal")
+                };
+                events.push(NormalizedEvent::Control(ProviderControl::Finished {
+                    usage,
+                    finish_reason,
+                    retries_used,
+                }));
+            }
+            let (tx, rx) = mpsc::channel(8);
+            for event in events {
+                tx.try_send(event).unwrap();
+            }
+            rx
+        }
+    }
+
+    fn quota_wall() -> mpsc::Receiver<NormalizedEvent> {
+        let reset = NOW + 60_000;
+        let mut attempt: broca_protocol::ModelAttempt = serde_json::from_value(json!({
+            "attempt":0, "request_body_len":40, "request_body_sha256":"0".repeat(64),
+            "response_body_len":0, "response_body_sha256":broca_core::render::request_digest_hex(b""),
+            "outcome":"http_error", "ts_ms":NOW,
+            "sent_at_ms":NOW, "http_status":429, "served_account_ref":"first-account",
+        }))
+        .unwrap();
+        attempt.account_observation.limit = Some(AttemptAccountLimit {
+            disposition: AccountLimitDisposition::ACCOUNT,
+            observed_at_ms: NOW,
+            resets_at_ms: Some(reset),
+            resets_at_source: None,
+            limit_window: Some("seven_day".into()),
+        });
+        let error = serde_json::from_value(json!({
+            "class":"transient", "message":"synthetic usage wall", "status":429,
+            "provider_code":"account_limit_exhausted", "resets_at_ms":reset,
+            "limit_window":"seven_day",
+        }))
+        .unwrap();
+        let (tx, rx) = mpsc::channel(2);
+        for control in [
+            ProviderControl::AttemptFinished { attempt },
+            ProviderControl::Error {
+                error,
+                retries_used: 0,
+            },
+        ] {
+            tx.try_send(NormalizedEvent::Control(control)).unwrap();
+        }
+        rx
+    }
+
+    fn routed(account: &str) -> AuthSelection {
+        serde_json::from_value(json!({
+            "credential_id": format!("key-{account}"), "auth_method": "apikey", "account_ref": account,
+            "account_decision": {"path":"routed", "admission_id":RUN,
+                "decision_id":format!("decision-{account}"), "conversation_key":"test-conversation"},
+        })).unwrap()
+    }
+
+    struct Continuation {
+        budget: Accounts,
+        offer: Mutex<Option<Model>>,
+        adopted: Mutex<Vec<AuthSelection>>,
+    }
+
+    #[async_trait::async_trait]
+    impl AccountContinue<Model> for Continuation {
+        async fn ask(&self, wall: &Wall<'_>) -> Answer<Model> {
+            assert_eq!(wall.step_id, 1);
+            assert_eq!(wall.account, "first-account");
+            assert_eq!(wall.selection.auth_method.as_deref(), Some("apikey"));
+            if let Some(provider) = self.offer.lock().unwrap().take() {
+                Answer::Move(Box::new(Move {
+                    selection: routed("next-account"),
+                    account: "next-account".into(),
+                    valid_until_ms: NOW + 60_000,
+                    render: None,
+                    context_limit: None,
+                    provider,
+                }))
+            } else {
+                Answer::Hold(AccountContinueAnswer {
+                    routing_code: "spend_limit_reached".into(),
+                    until_ms: Some(NOW + 60_000),
+                    reason: None,
+                    spend_limit: Some(Box::new(SpendLimitReached::new(SpendLimit::new(
+                        Scope::Overall,
+                        Period::Day,
+                        2,
+                        1,
+                        NOW + 60_000,
+                    )))),
+                })
+            }
+        }
+
+        fn adopted(&self, selection: &AuthSelection) {
+            self.adopted.lock().unwrap().push(selection.clone());
+        }
+
+        fn spend_budget(&self) -> Option<&RunBudget> {
+            Some(&self.budget.0)
+        }
+        fn recheck_spend_limit(&self) -> bool {
+            true
+        }
+    }
+
+    struct Run {
+        session: Session<&'static MemoryBackend>,
+        parts: MemoryParts,
+        owner: Arc<Owner>,
+        identity: BindIdentity,
+        tools: StubToolPlane,
+    }
+
+    impl Run {
+        async fn new(owner: Arc<Owner>) -> Self {
+            let session = store_session().await;
+            let triple = &session.head().triple;
+            let identity =
+                BindIdentity::new(&triple.project_root, &triple.harness, &triple.session);
+            Self {
+                session,
+                parts: MemoryParts::default(),
+                owner,
+                identity,
+                tools: StubToolPlane::new().with_canned_text("read", "example"),
+            }
+        }
+
+        fn accounts(&self) -> Accounts {
+            Accounts(Arc::new(RunBudget::new(
+                self.owner.clone(),
+                self.identity.clone(),
+            )))
+        }
+
+        fn admission(
+            &self,
+            provider: &str,
+            served: Option<&str>,
+            method: &str,
+            model: &Model,
+        ) -> Admission {
+            let mut request = RunRequest::from_submission(
+                serde_json::from_value(json!({
+                    "model": {"provider_module_id": provider, "model_id": MODEL},
+                    "input": [{"role": "user", "content": [{"type":"text", "text":"Read the example."}]}],
+                    "tools": [{"name":"read", "description":"Reads a file.", "input_schema": {"type":"object"}}],
+                    "policy_allowed": ["read"], "generation": {"max_output_tokens": 20},
+                    "service_tier_level": "ultrafast", "stop_when": [{"type":"step_count", "n":2}],
+                })).unwrap(),
+                RunId(RUN.into()), self.identity.clone(), SubmissionId("example-submission".into()),
+            );
+            let control = broca_core::RunControl {
+                auth_selection: Some(
+                    serde_json::from_value(json!({
+                        "credential_id": CREDENTIAL, "auth_method": method,
+                    }))
+                    .unwrap(),
+                ),
+                ..Default::default()
+            };
+            let mut admission = broca_session_loop::admit::admission(
+                &mut request,
+                &control,
+                model,
+                &self.session.operations,
+                Some(NOW),
+            )
+            .unwrap();
+            admission.served_provider = served.map(str::to_owned);
+            admission
+        }
+
+        async fn start(
+            &mut self,
+            model: &Model,
+            accounts: &dyn AccountContinue<Model>,
+            admission: Admission,
+        ) -> Finished {
+            let seams = seams(model, &self.tools, accounts, &self.identity);
+            Box::pin(broca_session_loop::run(
+                &mut self.session,
+                &mut self.parts,
+                admission,
+                &seams,
+            ))
+            .await
+            .unwrap()
+        }
+
+        async fn reload(&mut self) {
+            self.session = Session::load(
+                *self.session.backend(),
+                self.session.address().clone(),
+                &self.session.head().triple,
+                &DeploymentKey::new(1, &[7; 32]),
+            )
+            .await
+            .unwrap();
+        }
+
+        async fn resume(
+            &mut self,
+            model: &Model,
+            accounts: &dyn AccountContinue<Model>,
+        ) -> Finished {
+            self.wake(model, accounts, None).await
+        }
+
+        async fn wake(
+            &mut self,
+            model: &Model,
+            accounts: &dyn AccountContinue<Model>,
+            ready: Option<Arc<dyn ModelCallReady>>,
+        ) -> Finished {
+            let mut seams = seams(model, &self.tools, accounts, &self.identity);
+            seams.model_call_ready = ready;
+            Box::pin(broca_session_loop::resume(
+                &mut self.session,
+                &self.parts,
+                &seams,
+            ))
+            .await
+            .unwrap()
+        }
+
+        async fn records(&self) -> Vec<(u64, Record)> {
+            self.session.open_log_records().await.unwrap()
+        }
+
+        async fn seal_restart(&mut self, model: &Model, accounts: &Accounts) {
+            let seams = seams(model, &self.tools, accounts, &self.identity);
+            let sealed = Box::pin(broca_session_loop::seal(
+                &mut self.session,
+                &self.parts,
+                &seams,
+                broca_core::seal::SealCause::CrashOrphan,
+            ))
+            .await
+            .unwrap();
+            assert_eq!(sealed.paused, Some(PauseReason::Restart));
+        }
+    }
+
+    fn assert_extension(request: &VerdictRequest, id: &str, cost: u64) {
+        assert_eq!(request.request_id, id);
+        assert_eq!(request.hold_id.as_deref(), Some(HOLD));
+        assert_eq!(request.est_cost_nanos, cost);
+    }
+
+    #[tokio::test]
+    async fn spend_limit_alias_uses_native_budget_on_fresh_run_and_after_restart() {
+        async fn denied(provider: &str, served: Option<&str>) -> Vec<VerdictRequest> {
+            let owner = Arc::new(Owner::new());
+            *owner.deny.lock().unwrap() = Some(FIRST_EXTENSION);
+            let model = Model {
+                render: json!({}),
+                ..Model::default()
+            };
+            let mut run = Run::new(owner.clone()).await;
+            let admission = run.admission(provider, served, "apikey", &model);
+            let accounts = run.accounts();
+            let paused = run.start(&model, &accounts, admission).await;
+            assert_eq!(paused.paused, Some(PauseReason::SpendLimit));
+            assert!(model.sent.lock().unwrap().is_empty());
+            assert_eq!(owner.requests().len(), 2);
+            assert_extension(&owner.requests()[1], FIRST_EXTENSION, 50_000);
+
+            run.reload().await;
+            let accounts = run.accounts();
+            let paused = run.resume(&model, &accounts).await;
+            assert_eq!(paused.paused, Some(PauseReason::SpendLimit));
+            assert!(model.sent.lock().unwrap().is_empty());
+            let requests = owner.requests();
+            assert_eq!(
+                requests.len(),
+                4,
+                "cold wake must check the same metered provider"
+            );
+            assert_extension(&requests[3], FIRST_EXTENSION, 50_000);
+            requests
+        }
+
+        let native = denied(VENDOR, None).await;
+        assert_eq!(denied(ALIAS, Some(VENDOR)).await, native);
+    }
+
+    #[tokio::test]
+    async fn spend_limit_recovery_rejects_malformed_served_provider() {
+        let owner = Arc::new(Owner::new());
+        *owner.deny.lock().unwrap() = Some(FIRST_EXTENSION);
+        let model = Model {
+            render: json!({}),
+            ..Model::default()
+        };
+        let mut run = Run::new(owner.clone()).await;
+        let admission = run.admission(ALIAS, Some(VENDOR), "apikey", &model);
+        let accounts = run.accounts();
+        run.start(&model, &accounts, admission).await;
+        let records = run.records().await;
+        let start = records
+            .iter()
+            .find_map(|(_, record)| match record {
+                Record::RunStart(start) => Some(start),
+                _ => None,
+            })
+            .unwrap();
+        let with_served = |value: Option<Value>| {
+            let mut start = start.clone();
+            let mut choices = start.run_choices.take().unwrap();
+            let config = choices.get_mut("config").unwrap().as_object_mut().unwrap();
+            if let Some(value) = value {
+                config.insert("served_provider".into(), value);
+            } else {
+                config.remove("served_provider");
+            }
+            start.run_choices = Some(choices);
+            start
+        };
+        *owner.deny.lock().unwrap() = None;
+        let asks = owner.requests();
+        for value in [json!(false), json!(""), json!(" \t")] {
+            let mut replay = Run::new(owner.clone()).await;
+            replay.parts.parts = run.parts.parts.clone();
+            let log: Vec<_> = records
+                .iter()
+                .map(|(_, record)| match record {
+                    Record::RunStart(_) => Record::RunStart(with_served(Some(value.clone()))),
+                    _ => record.clone(),
+                })
+                .collect();
+            replay.session.append(&log, true).await.unwrap();
+            let accounts = replay.accounts();
+            let seams = seams(&model, &replay.tools, &accounts, &replay.identity);
+            let recovered = Box::pin(broca_session_loop::resume(
+                &mut replay.session,
+                &replay.parts,
+                &seams,
+            ))
+            .await;
+            assert!(
+                matches!(recovered, Err(broca_session_loop::run::LoopError::Parts(_))),
+                "{value}"
+            );
+            assert_eq!(owner.requests(), asks);
+            assert!(model.sent.lock().unwrap().is_empty());
+        }
+        let decode =
+            |value| broca_session_loop::run::admission_of_start(&with_served(value), &run.parts);
+        for value in [None, Some(Value::Null)] {
+            let restored = decode(value).unwrap();
+            assert_eq!(restored.model.provider_module_id, ALIAS);
+            assert_eq!(restored.served_provider, None);
+        }
+        let restored = decode(Some(json!(" Vendor "))).unwrap();
+        assert_eq!(restored.served_provider.as_deref(), Some(" Vendor "));
+        assert!(model.sent.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn spend_limit_render_failure_ends_unsent_without_dispatch_verdict() {
+        for fail in [true, false] {
+            let owner = Arc::new(Owner::new());
+            let model = Model {
+                fail_render: AtomicBool::new(fail),
+                render: json!({}),
+                ..Model::default()
+            };
+            let mut run = Run::new(owner.clone()).await;
+            let admission = run.admission(VENDOR, None, "apikey", &model);
+            let accounts = run.accounts();
+            accounts.0.learn_hold(HOLD.into());
+            let finished = run.start(&model, &accounts, admission).await;
+            assert!(finished.paused.is_none());
+            if fail {
+                assert!(
+                    model.sent.lock().unwrap().is_empty(),
+                    "the failed estimate must not dispatch"
+                );
+                assert_eq!(model.renders.load(SeqCst), 1);
+                assert!(owner.requests().is_empty());
+                let records = run.records().await;
+                assert!(!records
+                    .iter()
+                    .any(|(_, record)| matches!(record, Record::Attempt(_))));
+                assert!(records.iter().any(|(_, record)| matches!(record, Record::RunEnd(end)
+                    if end.error.as_ref().is_some_and(|error| error.parse()["message"] == read_error().message))));
+            } else {
+                assert_eq!(*model.sent.lock().unwrap(), [StepId(1)]);
+                assert_eq!(owner.requests().len(), 1);
+                assert_extension(&owner.requests()[0], FIRST_EXTENSION, 50_000);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn spend_limit_dispatch_checks_applied_mode_price_before_asking_owner() {
+        for unavailable in [false, true] {
+            for priced in [false, true] {
+                let owner = Arc::new(Owner {
+                    unlimited: true,
+                    unavailable,
+                    ..Owner::new()
+                });
+                if !priced {
+                    let mut facts = catalog_facts();
+                    facts
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("rate.output.mode.fast");
+                    facts
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("rate.input.mode.priority");
+                    owner.install(facts);
+                }
+                let model = Model {
+                    render: json!({"service_tier": "priority"}),
+                    ..Model::default()
+                };
+                let mut run = Run::new(owner.clone()).await;
+                let admission = run.admission(VENDOR, None, "apikey", &model);
+                let accounts = run.accounts();
+                run.start(&model, &accounts, admission).await;
+                if priced {
+                    assert_eq!(*model.sent.lock().unwrap(), [StepId(1)]);
+                    assert_eq!(owner.requests().len(), 1);
+                } else {
+                    assert!(model.sent.lock().unwrap().is_empty());
+                    assert!(owner.requests().is_empty());
+                    let records = run.records().await;
+                    assert!(records.iter().any(|(_, record)| matches!(record, Record::RunEnd(end)
+                        if end.error.as_ref().is_some_and(|error| {
+                            let error = error.parse();
+                            error["provider_code"] == "service_tier_unavailable" && error["class"] == "permanent"
+                        }))));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn spend_limit_extensions_use_frozen_mode_not_requested_or_reported_tier() {
+        for (provider, render, costs) in [
+            (VENDOR, json!({}), [50_000, 30_000]),
+            (VENDOR, json!({"service_tier":"flex"}), [50_000, 30_000]),
+            (VENDOR, json!({"wire_mode":"flex"}), [50_000, 30_000]),
+            (
+                VENDOR,
+                json!({"service_tier":"priority"}),
+                [170_000, 110_000],
+            ),
+            ("anthropic", json!({"speed":"fast"}), [170_000, 110_000]),
+            (VENDOR, json!({"wire_mode":"priority"}), [230_000, 150_000]),
+            (VENDOR, json!({"wire_mode":"ultrafast"}), [290_000, 190_000]),
+        ] {
+            let owner = Arc::new(Owner::new());
+            let model = Model {
+                render,
+                first_usage: Some(Usage {
+                    input_tokens: Some(10),
+                    output_tokens: Some(10),
+                    reasoning_tokens: Some(4),
+                    ..Usage::default()
+                }),
+                ..Model::default()
+            };
+            let mut run = Run::new(owner.clone()).await;
+            let admission = run.admission(provider, None, "apikey", &model);
+            let accounts = run.accounts();
+            run.start(&model, &accounts, admission).await;
+            assert_eq!(*model.sent.lock().unwrap(), [StepId(1), StepId(2)]);
+            let requests = owner.requests();
+            assert_eq!(requests.len(), 3);
+            assert_eq!(requests[0].est_cost_nanos, 0);
+            assert_extension(&requests[1], FIRST_EXTENSION, costs[0]);
+            assert_extension(&requests[2], EXTENSION, costs[1]);
+        }
+    }
+
+    #[tokio::test]
+    async fn spend_limit_cold_wake_waits_for_readiness_render_and_a_usable_price() {
+        let owner = Arc::new(Owner::new());
+        *owner.deny.lock().unwrap() = Some(FIRST_EXTENSION);
+        let model = Model {
+            render: json!({"service_tier":"ultrafast"}),
+            prompt_sizes: Some(Mutex::default()),
+            ..Model::default()
+        };
+        let mut run = Run::new(owner.clone()).await;
+        let accounts = run.accounts();
+        let admission = run.admission(ALIAS, Some(VENDOR), "apikey", &model);
+        let paused = run.start(&model, &accounts, admission).await;
+        assert_eq!(paused.paused, Some(PauseReason::SpendLimit));
+        let requests = owner.requests();
+        assert_eq!(requests.len(), 2);
+        let sizes = model.prompt_sizes.as_ref().unwrap();
+        let first = sizes.lock().unwrap()[0];
+        assert!(
+            first > 40,
+            "estimate uses the rendered prompt, not a fixed cost fixture"
+        );
+        assert_extension(
+            &requests[1],
+            FIRST_EXTENSION,
+            (first as u64 / 4) * 9_000 + 200_000,
+        );
+
+        run.reload().await;
+        // Loading appends a WriterOpened record. Take the baseline now so only the
+        // unsuccessful attempts to resume are checked for changes to the log.
+        let evidence = run.records().await;
+        let accounts = run.accounts();
+        *owner.deny.lock().unwrap() = None;
+        let ready = Arc::new(Readiness(AtomicBool::new(false)));
+        model.fail_render.store(true, SeqCst);
+        for failing in ["readiness", "render", "price"] {
+            let paused = run.wake(&model, &accounts, Some(ready.clone())).await;
+            assert_eq!(paused.paused, Some(PauseReason::SpendLimit), "{failing}");
+            assert_eq!(run.records().await, evidence, "{failing}");
+            assert_eq!(owner.requests(), requests, "{failing}");
+            assert!(model.sent.lock().unwrap().is_empty(), "{failing}");
+            match failing {
+                "readiness" => {
+                    assert_eq!(model.renders.load(SeqCst), 1);
+                    ready.0.store(true, SeqCst);
+                }
+                "render" => {
+                    assert_eq!(model.renders.load(SeqCst), 2);
+                    let mut facts = catalog_facts();
+                    facts["rate.output.mode.ultrafast"] = Value::Null;
+                    owner.install(facts);
+                }
+                "price" => owner.install(catalog_facts()),
+                _ => unreachable!(),
+            }
+        }
+
+        let finished = run.wake(&model, &accounts, Some(ready)).await;
+        assert!(finished.paused.is_none());
+        assert_eq!(*model.sent.lock().unwrap(), [StepId(1)]);
+        let asks = owner.requests();
+        assert_eq!(asks.len(), 4);
+        assert_eq!(asks[2], asks[0]);
+        assert_eq!(asks[3], asks[1]);
+        assert_eq!(*sizes.lock().unwrap(), [first, first, first]);
+    }
+
+    #[tokio::test]
+    async fn spend_limit_cold_and_in_memory_extensions_price_sparse_context_bands() {
+        for (cold, input, expected) in [(false, 6, 112_000), (true, 7, 134_000)] {
+            let owner = Arc::new(Owner::new());
+            let mut facts = catalog_facts();
+            for (key, value) in [
+                ("rate.cache_write.mode.fast", rate(3)),
+                ("rate.cache_read.above_context.5", rate(8)),
+                ("rate.input.above_context.10", rate(11)),
+                ("rate.output.above_context.10", rate(9)),
+                ("rate.cache_write.above_context.10", rate(2)),
+                ("rate.input.above_context.10.mode.fast", rate(4)),
+                ("rate.input.mode.fast.above_context.10", rate(13)),
+                (
+                    "rate.cache_write.mode.fast.above_context.10",
+                    json!({"state":"stated_zero"}),
+                ),
+            ] {
+                facts[key] = value;
+            }
+            owner.install(facts);
+            *owner.deny.lock().unwrap() = Some(EXTENSION);
+            let model = Model {
+                render: json!({"speed":"fast"}),
+                first_usage: Some(Usage {
+                    input_tokens: Some(input),
+                    cached_input_tokens: Some(2),
+                    cache_write_tokens: Some(2),
+                    output_tokens: Some(10),
+                    reasoning_tokens: Some(4),
+                    ..Usage::default()
+                }),
+                ..Model::default()
+            };
+            let mut run = Run::new(owner.clone()).await;
+            let accounts = run.accounts();
+            let admission = run.admission("anthropic", None, "apikey", &model);
+            let paused = run.start(&model, &accounts, admission).await;
+            assert_eq!(paused.paused, Some(PauseReason::SpendLimit));
+            assert_eq!(*model.sent.lock().unwrap(), [StepId(1)]);
+            assert_extension(&owner.requests()[2], EXTENSION, expected);
+
+            let accounts = if cold {
+                run.reload().await;
+                run.accounts()
+            } else {
+                accounts
+            };
+            *owner.deny.lock().unwrap() = None;
+            if cold {
+                // Having the first step's usage avoids a render for pricing, but we
+                // still can't resume or reserve the next step until its media are ready.
+                let before = run.records().await;
+                let ready = Arc::new(Readiness(AtomicBool::new(false)));
+                let waiting = run.wake(&model, &accounts, Some(ready)).await;
+                assert_eq!(waiting.paused, Some(PauseReason::SpendLimit));
+                assert_eq!(owner.requests().len(), 3);
+                assert_eq!(run.records().await, before);
+                assert_eq!(*model.sent.lock().unwrap(), [StepId(1)]);
+            }
+            let finished = run.resume(&model, &accounts).await;
+            assert!(finished.paused.is_none());
+            assert_eq!(*model.sent.lock().unwrap(), [StepId(1), StepId(2)]);
+            let requests = owner.requests();
+            assert_eq!(requests.len(), if cold { 5 } else { 4 });
+            assert_eq!(requests.last(), Some(&requests[2]));
+        }
+    }
+
+    #[tokio::test]
+    async fn spend_limit_fast_skips_invalid_pairs_but_an_exact_twin_never_borrows() {
+        for invalid in [
+            Value::Null,
+            json!({"state":"priced"}),
+            json!({"state":"unpriced"}),
+            json!({"state":"priced", "currency":"EUR", "exponent":0, "units":3}),
+        ] {
+            let owner = Arc::new(Owner::new());
+            let mut facts = catalog_facts();
+            facts["rate.output.mode.fast"] = invalid;
+            facts["rate.input.mode.priority"] = json!({"state":"stated_zero"});
+            facts["rate.output.mode.fast.above_context.1"] = rate(1);
+            owner.install(facts);
+            for (render, metered, sends) in [
+                (json!({"service_tier":"priority"}), true, true),
+                (json!({"wire_mode":"fast"}), true, false),
+                (json!({"wire_mode":"fast"}), false, true),
+            ] {
+                owner.requests.lock().unwrap().clear();
+                let model = Model {
+                    render,
+                    ..Model::default()
+                };
+                let mut run = Run::new(owner.clone()).await;
+                let accounts = run.accounts();
+                let admission = run.admission(
+                    VENDOR,
+                    None,
+                    if metered { "apikey" } else { "oauth" },
+                    &model,
+                );
+                run.start(&model, &accounts, admission).await;
+                assert_eq!(model.sent.lock().unwrap().len(), usize::from(sends));
+                let requests = owner.requests();
+                if metered && sends {
+                    assert_eq!(requests.len(), 2);
+                    assert_extension(&requests[1], FIRST_EXTENSION, 160_000);
+                } else {
+                    assert!(requests.is_empty());
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn spend_limit_warm_wake_reprices_a_refused_extension_under_the_same_id() {
+        let owner = Arc::new(Owner::new());
+        *owner.deny.lock().unwrap() = Some(FIRST_EXTENSION);
+        let model = Model {
+            render: json!({"speed":"fast"}),
+            ..Model::default()
+        };
+        let mut run = Run::new(owner.clone()).await;
+        let accounts = run.accounts();
+        let admission = run.admission("anthropic", None, "apikey", &model);
+        let paused = run.start(&model, &accounts, admission).await;
+        assert_eq!(paused.paused, Some(PauseReason::SpendLimit));
+        assert_extension(&owner.requests()[1], FIRST_EXTENSION, 170_000);
+
+        let mut facts = catalog_facts();
+        facts["rate.output.mode.fast"] = rate(12);
+        owner.install(facts);
+        let paused = run.resume(&model, &accounts).await;
+        assert_eq!(paused.paused, Some(PauseReason::SpendLimit));
+        assert!(model.sent.lock().unwrap().is_empty());
+        let requests = owner.requests();
+        assert_eq!(requests.len(), 3);
+        assert_extension(&requests[2], FIRST_EXTENSION, 290_000);
+        assert_eq!(
+            model.renders.load(SeqCst),
+            1,
+            "the paused estimate already has token counts"
+        );
+
+        *owner.deny.lock().unwrap() = None;
+        let finished = run.resume(&model, &accounts).await;
+        assert!(finished.paused.is_none());
+        assert_eq!(*model.sent.lock().unwrap(), [StepId(1)]);
+        let requests = owner.requests();
+        assert_eq!(requests.len(), 4);
+        assert_eq!(requests[3], requests[2]);
+    }
+
+    #[tokio::test]
+    async fn spend_limit_restored_dispatch_checks_price_again_before_sending() {
+        replay_after_dispatch_cut(false).await;
+    }
+
+    #[tokio::test]
+    async fn spend_limit_checked_dispatch_revalidates_price_without_reauthorizing() {
+        replay_after_dispatch_cut(true).await;
+    }
+
+    async fn replay_after_dispatch_cut(reuse_budget: bool) {
+        for priced in [false, true] {
+            let owner = Arc::new(Owner::new());
+            let (cut, reached) = oneshot::channel();
+            let model = Model {
+                render: json!({"wire_mode":"ultrafast"}),
+                first_usage: Some(Usage {
+                    input_tokens: Some(10),
+                    output_tokens: Some(10),
+                    ..Usage::default()
+                }),
+                cut_before_step_two: Mutex::new(Some(cut)),
+                ..Model::default()
+            };
+            let mut run = Run::new(owner.clone()).await;
+            let accounts = run.accounts();
+            let admission = run.admission(ALIAS, Some(VENDOR), "apikey", &model);
+            {
+                let mut run = Box::pin(run.start(&model, &accounts, admission));
+                tokio::select! {
+                    result = &mut run => panic!("the run ended before the cut: {result:?}"),
+                    reached = reached => reached.unwrap(),
+                }
+            }
+            assert_eq!(*model.sent.lock().unwrap(), [StepId(1)]);
+            let before = owner.requests();
+            assert_eq!(before.len(), 3);
+            assert_extension(&before[2], EXTENSION, 190_000);
+
+            if !priced {
+                let mut facts = catalog_facts();
+                facts["rate.output.mode.ultrafast"] = Value::Null;
+                owner.install(facts);
+            }
+            run.reload().await;
+            let accounts = if reuse_budget {
+                accounts
+            } else {
+                run.accounts()
+            };
+            run.seal_restart(&model, &accounts).await;
+            let finished = run.resume(&model, &accounts).await;
+            assert!(finished.paused.is_none());
+            if priced {
+                assert_eq!(*model.sent.lock().unwrap(), [StepId(1), StepId(2)]);
+                let after = owner.requests();
+                if reuse_budget {
+                    assert_eq!(after, before);
+                } else {
+                    assert_eq!(after.len(), 5);
+                    assert_eq!(after[3], before[0]);
+                    assert_eq!(after[4], before[2]);
+                }
+            } else {
+                assert_eq!(*model.sent.lock().unwrap(), [StepId(1)]);
+                assert_eq!(owner.requests(), before);
+                assert!(run.records().await.iter().any(|(_, record)| matches!(record, Record::RunEnd(end)
+                    if end.error.as_ref().is_some_and(|error| error.parse()["provider_code"] == "service_tier_unavailable"))));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn spend_limit_cold_routing_move_revalidates_price_without_reauthorizing() {
+        use broca_session_store::record::SpendLimitQuestion;
+
+        for priced in [false, true] {
+            let owner = Arc::new(Owner::new());
+            let mut run = Run::new(owner.clone()).await;
+            let model = Model {
+                quota_wall: true,
+                render: json!({"wire_mode":"ultrafast"}),
+                ..Model::default()
+            };
+            let mut admission = run.admission(ALIAS, Some(VENDOR), "apikey", &model);
+            admission.auth_selection = Some(routed("first-account"));
+            let accounts = Continuation {
+                budget: run.accounts(),
+                offer: Mutex::default(),
+                adopted: Mutex::default(),
+            };
+            let result = run.start(&model, &accounts, admission).await;
+            assert_eq!(result.paused, Some(PauseReason::SpendLimit));
+            let records = run.records().await;
+            let wall_seq = records
+                .iter()
+                .find_map(|(seq, record)| matches!(record, Record::Attempt(_)).then_some(*seq))
+                .unwrap();
+            assert!(records.iter().any(|(_, record)| matches!(record, Record::Pause(pause)
+                if pause.spend_limit.as_ref().is_some_and(|evidence|
+                    evidence.question == SpendLimitQuestion::RoutingContinuation { wall_attempt_seq: wall_seq }))));
+            assert_eq!(*model.sent.lock().unwrap(), [StepId(1)]);
+            let requests = owner.requests();
+            assert_eq!(requests.len(), 2);
+            assert_extension(&requests[1], FIRST_EXTENSION, 290_000);
+
+            run.reload().await;
+            if !priced {
+                let mut facts = catalog_facts();
+                facts["rate.output.mode.ultrafast"] = Value::Null;
+                owner.install(facts);
+            }
+            let moved_sent = Arc::new(Mutex::new(Vec::new()));
+            let moved = Model {
+                render: model.render.clone(),
+                sent: moved_sent.clone(),
+                fail_render: AtomicBool::new(true),
+                ..Model::default()
+            };
+            let cold = Continuation {
+                budget: run.accounts(),
+                offer: Mutex::new(Some(moved)),
+                adopted: Mutex::default(),
+            };
+            let result = run.resume(&model, &cold).await;
+            assert!(result.paused.is_none());
+            assert_eq!(*cold.adopted.lock().unwrap(), [routed("next-account")]);
+            assert_eq!(
+                owner.requests(),
+                requests,
+                "the already authorized extension must not repeat"
+            );
+            assert_eq!(*model.sent.lock().unwrap(), [StepId(1)]);
+            if priced {
+                assert_eq!(*moved_sent.lock().unwrap(), [StepId(1)]);
+            } else {
+                assert!(moved_sent.lock().unwrap().is_empty());
+                assert!(run.records().await.iter().any(|(_, record)| matches!(record, Record::RunEnd(end)
+                    if end.error.as_ref().is_some_and(|error| error.parse()["provider_code"] == "service_tier_unavailable"))));
+            }
+        }
+    }
+}
+
 struct Exchange {
     request: Vec<u8>,
     reply: Vec<u8>,
@@ -264,9 +1326,9 @@ fn step_reply(tool: bool) -> Vec<NormalizedEvent> {
 struct Accounts(Arc<RunBudget>);
 
 #[async_trait::async_trait]
-impl AccountContinue<Model> for Accounts {
-    async fn ask(&self, _: &Wall<'_>) -> Answer<Model> {
-        unreachable!("both steps use the same sign-in")
+impl<P: Provider> AccountContinue<P> for Accounts {
+    async fn ask(&self, _: &Wall<'_>) -> Answer<P> {
+        unreachable!("the test run does not change sign-ins")
     }
 
     fn adopted(&self, _: &AuthSelection) {}
@@ -274,14 +1336,18 @@ impl AccountContinue<Model> for Accounts {
     fn spend_budget(&self) -> Option<&RunBudget> {
         Some(&self.0)
     }
+
+    fn recheck_spend_limit(&self) -> bool {
+        true
+    }
 }
 
-fn seams<'a>(
-    provider: &'a Model,
+fn seams<'a, P: Provider>(
+    provider: &'a P,
     tools: &'a StubToolPlane,
-    accounts: &'a Accounts,
+    accounts: &'a dyn AccountContinue<P>,
     identity: &BindIdentity,
-) -> Seams<'a, Model, StubToolPlane> {
+) -> Seams<'a, P, StubToolPlane> {
     Seams {
         ordered: None,
         provider,

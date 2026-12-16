@@ -2529,6 +2529,81 @@ fn a_mode_is_priced_only_by_its_own_input_and_output_rates() {
 }
 
 #[test]
+fn spend_mode_rates_require_a_primary_pair_and_leave_warm_prices_alone() {
+    let usd = |units| serde_json::json!({"currency":"USD", "exponent":1, "units":units, "state":"priced"});
+    let mut res = response(100);
+    let facts = res.models.get_mut("anthropic/claude-sonnet-4-5").unwrap();
+    for (key, value) in [
+        ("rate.input", usd(20)),
+        ("rate.input.above_context.10", usd(30)),
+        ("rate.input.mode.fast.above_context.10", usd(40)),
+        ("rate.output.mode.fast.above_context.10", usd(50)),
+        (
+            "rate.output.mode.ultrafast.above_context.10",
+            Value::Bool(false),
+        ),
+        ("rate.input.mode.priority", usd(60)),
+        ("rate.output.mode.priority", usd(70)),
+    ] {
+        facts.insert(key.into(), value);
+    }
+    let cache = CatalogCache::empty();
+    cache.refresh(res).unwrap();
+    let catalog = cache.snapshot().unwrap();
+    let (provider, model) = ("anthropic", "claude-sonnet-4-5");
+    assert_eq!(catalog.priced_modes(provider, model), ["priority"]);
+    assert!(catalog
+        .spend_mode_rates(provider, model, "fast", 11)
+        .is_none());
+    let priority = catalog
+        .spend_mode_rates(provider, model, "priority", 11)
+        .unwrap();
+    assert_eq!((priority.input, priority.output), (Some(6.0), Some(7.0)));
+    let warm = catalog.warm_cost_schedule(provider, model).unwrap();
+    assert_eq!(warm.input, Some(2.0));
+    assert_eq!(warm.tiers.last().map(|tier| tier.min_context), Some(11));
+    assert_eq!(warm.tiers.last().and_then(|tier| tier.input), Some(3.0));
+}
+
+#[test]
+fn spend_mode_rates_keep_the_combined_price_floor_in_later_sparse_bands() {
+    let usd = |units| serde_json::json!({"currency":"USD", "exponent":0, "units":units, "state":"priced"});
+    for (later_band, expected) in [(11, 20.0), (25, 25.0)] {
+        let mut res = response(100);
+        let facts = res.models.get_mut("anthropic/claude-sonnet-4-5").unwrap();
+        for (key, units) in [
+            ("rate.input.mode.fast", 5),
+            ("rate.output.mode.fast", 6),
+            ("rate.input.above_context.10.mode.fast", 20),
+            ("rate.input.mode.fast.above_context.10", 99),
+            ("rate.input.above_context.100", later_band),
+            ("rate.input.mode.fast.above_context.200", 3),
+        ] {
+            facts.insert(key.into(), usd(units));
+        }
+        let cache = CatalogCache::empty();
+        cache.refresh(res).unwrap();
+        let catalog = cache.snapshot().unwrap();
+        for (context, input) in [
+            (10, 5.0),
+            (11, 20.0),
+            (100, 20.0),
+            (101, expected),
+            (201, 3.0),
+        ] {
+            let rates = catalog
+                .spend_mode_rates("anthropic", "claude-sonnet-4-5", "fast", context)
+                .unwrap();
+            assert_eq!(
+                rates.input,
+                Some(input),
+                "band {later_band}, context {context}"
+            );
+        }
+    }
+}
+
+#[test]
 fn catalog_image_dimensions_are_requested_and_survive_equal_version_refresh() {
     let cache = CatalogCache::empty();
     let first = response(100);

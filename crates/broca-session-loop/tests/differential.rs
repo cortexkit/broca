@@ -5171,6 +5171,9 @@ impl Provider for SteeringProvider {
         &self,
         opts: &CallOptions,
     ) -> Result<Vec<u8>, Box<broca_protocol::ProviderError>> {
+        if let Some(error) = media_limits::spend_render_error(opts) {
+            return Err(error);
+        }
         if media_limits::rendering_enabled() {
             self.inner.try_render_request(opts)
         } else {
@@ -5216,6 +5219,7 @@ impl Provider for SteeringProvider {
     }
 
     async fn step(&self, step_id: StepId, opts: &CallOptions) -> mpsc::Receiver<NormalizedEvent> {
+        media_limits::assert_spend_authorized(step_id);
         let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         let due: Vec<Action> = {
             let mut steers = self.steers.lock().unwrap();
