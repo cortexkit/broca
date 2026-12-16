@@ -29,7 +29,16 @@ Finished {
         "r-k2",
     ),
     reason: Completed,
-    delivered: None,
+    delivered: Some(
+        Delivered {
+            as: "turn",
+            ref: Some(
+                "r-k2",
+            ),
+            call_key: None,
+            call_carrier: None,
+        },
+    ),
 }
 == control stream
 sha256:23c364025443a873a41e4e03bf79aff5bbf8464230668064b6084fb623068e10 (3065 bytes)

@@ -333,6 +333,105 @@ async fn an_ordered_send_that_starts_its_own_run_answers_that_run() {
     rig.finish().await;
 }
 
+#[tokio::test]
+async fn a_plain_queued_send_reports_its_own_turn_across_reopen() {
+    let mut rig = Rig::start_with_idle_ttl("plain-queued-turn", IDLE_TTL).await;
+    rig.script
+        .push(&[Step::Text("first"), Step::Text("second")]);
+
+    // Hold the first run's final message, then hold the queued run at model entry. Switching
+    // gates before releasing the first run keeps both observations independent of timing.
+    rig.script.hold_stream(true);
+    let immediate = result(&rig.send("direct", "first turn", Some("queue")).await);
+    assert_eq!(immediate["state"], "active");
+    assert!(immediate.get("delivered").is_none(), "{immediate}");
+    let first = immediate["run_id"].as_str().unwrap();
+    rig.wait_entered().await;
+    assert_eq!(rig.script.prompts.lock().unwrap().len(), 1);
+
+    let queued = rig.send("queued", "next turn", Some("queue")).await;
+    let own_run = provisional_run_id(&queued);
+    for frame in plain_send_replies(&mut rig, "queued", "next turn").await {
+        assert_eq!(frame.body, queued.body, "the first run is still in flight");
+    }
+    assert_eq!(rig.script.prompts.lock().unwrap().len(), 1);
+
+    rig.script.hold_model(true);
+    rig.script.hold_stream(false);
+    rig.wait_entered().await;
+    assert_eq!(rig.script.prompts.lock().unwrap().len(), 2);
+    let active = plain_send_replies(&mut rig, "queued", "next turn").await;
+    assert_eq!(rig.script.prompts.lock().unwrap().len(), 2);
+
+    rig.script.hold_model(false);
+    rig.wait_for_finished(2).await;
+    rig.wait_closed().await;
+    assert_eq!(rig.script.prompts.lock().unwrap().len(), 2);
+    rig = rig.restart().await;
+    assert_eq!(rig.registry().slot_counts().open, 0);
+    let finished = plain_send_replies(&mut rig, "queued", "next turn").await;
+    let direct = plain_send_replies(&mut rig, "direct", "first turn").await;
+    assert_eq!(
+        started_runs(&rig.records().await),
+        [first.to_owned(), own_run.clone()]
+    );
+    assert!(send_delivered(&rig.records().await).is_empty());
+    assert_golden(
+        &run_status(&mut rig, &own_run).await,
+        "run_status.provisional_started.json",
+        &own_run,
+    );
+    rig.wait_closed().await;
+    assert!(
+        rig.script.prompts.lock().unwrap().is_empty(),
+        "retries must not call the model"
+    );
+    rig.finish().await;
+
+    capture_plain_send_replies("queued", &finished);
+    capture_plain_send_replies("immediate", &direct);
+    for frame in direct {
+        let reply = result(&frame);
+        assert_eq!(reply["state"], "finished", "{reply}");
+        assert_eq!(reply["run_id"], first, "{reply}");
+        assert!(reply.get("delivered").is_none(), "{reply}");
+    }
+    for frame in &finished {
+        assert_golden(frame, "send_status.turn.json", &own_run);
+    }
+    for frame in active {
+        assert_eq!(
+            result(&frame),
+            serde_json::json!({"state": "active", "run_id": own_run,
+                "delivered": {"as": "turn", "ref": own_run}}),
+        );
+    }
+}
+
+async fn plain_send_replies(rig: &mut Rig, send_id: &str, prompt: &str) -> [Frame; 3] {
+    let status = |method| serde_json::json!({"method": method, "params": {"send_id": send_id}});
+    [
+        rig.request(7, status("session.send_status")).await,
+        rig.request(7, status("send.status")).await,
+        rig.send(send_id, prompt, Some("queue")).await,
+    ]
+}
+
+/// With `BROCA_QUEUED_TURN_SAMPLE_DIR` set, retain untouched reply bodies for reader checks.
+fn capture_plain_send_replies(label: &str, replies: &[Frame; 3]) {
+    let Some(dir) = std::env::var_os("BROCA_QUEUED_TURN_SAMPLE_DIR") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, frame) in ["session.send_status", "send.status", "resend"]
+        .into_iter()
+        .zip(replies)
+    {
+        std::fs::write(dir.join(format!("{label}.{name}.json")), &frame.body).unwrap();
+    }
+}
+
 /// Pins a re-send or send-status reply from the real serve path, with
 /// `@RUN_ID@` standing for the run the receipt names. `BROCA_UPDATE_GOLDEN` writes them.
 fn pin_resend(frame: &Frame, file: &str, run_id: &str) {

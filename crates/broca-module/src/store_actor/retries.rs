@@ -86,10 +86,18 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         // The delivery order is part of a keyed send's identity: a run an ordered send started
         // is answered only to a retry asking for the same order, and a run a plain send started
         // only to a plain retry.
-        let earlier = submission.iter().find_map(|(_, record)| match record {
-            Record::DeliveryOrdered(ordered) => Some(&ordered.order),
-            _ => None,
-        });
+        let mut queued = false;
+        let mut earlier = None;
+        for (_, record) in &submission {
+            match record {
+                Record::QueuedSend(_) => queued = true,
+                Record::DeliveryOrdered(ordered) => {
+                    earlier = Some(&ordered.order);
+                    break;
+                }
+                _ => {}
+            }
+        }
         let same_order = match (earlier, order) {
             (None, None) => true,
             (Some(earlier), Some(retry)) => {
@@ -177,18 +185,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 }
             },
         };
-        // An ordered send that started its own run was delivered as that run's turn, so its
-        // retry carries the `turn` receipt naming the run, as a retry of one delivered into a
-        // running run carries `step`. The send's order is in its records, so this holds after a
-        // restart.
-        let ordered = self
-            .session
-            .find_id(IdKind::SubmissionId, &format!("sub-{}", run_id.0))
-            .await
-            .map_err(|error| format!("{error:?}"))?
-            .iter()
-            .any(|(_, record)| matches!(record, Record::DeliveryOrdered(_)));
-        let outcome = if ordered {
+        // A queued or ordered send that started its own run was delivered as that run's turn.
+        // A plain send that started directly has neither record and needs no receipt.
+        let outcome = if queued || earlier.is_some() {
             with_turn_receipt(outcome, run_id)
         } else {
             outcome

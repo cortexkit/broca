@@ -2009,12 +2009,12 @@ keep their existing behavior and omit this diagnostic.
     `delivered` (`run_status.provisional_started.json`);
   - ended undelivered: `{state: "superseded"}`, `{state: "expired"}` or
     `{state: "retracted"}`, for good.
-  A re-send of the queued send's `send_id` answers the same way (§9 of the role contract): once
-  delivered into X it answers X's state with `run_id: X` and `delivered: {as: "step", ref: X}`;
-  once an ordered send started its own run, that run with `delivered: {as: "turn", ref: <its
-  run id>}` (a plain queued send's re-send carries no receipt). Both are rebuilt from the
-  records (the `Delivery` record, and the run's `RunStart` beside its `DeliveryOrdered`), so a
-  re-send after a restart never answers `pending` again.
+  An identical re-send, `send.status`, and `session.send_status` report the queued send's fate
+  (§9 of the llm-runner role contract). Once delivered into X, they answer X's state with `run_id: X` and
+  `delivered: {as: "step", ref: X}`. Once a queued send starts its own run Y, plain or ordered,
+  they answer Y's state with `run_id: Y` and `delivered: {as: "turn", ref: Y}`. These receipts
+  are rebuilt from durable delivery or start records, so a restart never takes them back to
+  `pending`. A plain send that started directly without queuing still has no receipt.
 
 ### Run waits on the new storage
 

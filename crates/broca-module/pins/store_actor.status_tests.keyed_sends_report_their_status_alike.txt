@@ -57,6 +57,10 @@ Object {
 }
 == send.status k2
 Object {
+    "delivered": Object {
+        "as": String("turn"),
+        "ref": String("r-k2"),
+    },
     "reason": String("completed"),
     "run_id": String("r-k2"),
     "state": String("finished"),

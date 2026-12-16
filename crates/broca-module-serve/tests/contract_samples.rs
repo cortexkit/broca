@@ -440,7 +440,8 @@ async fn envelope_ride_creates_no_transcript_entry() {
     rig.script.hold_tool(true);
     rig.script
         .push(&[Step::Call("notice-carrier"), Step::Text("answer")]);
-    rig.send("start", "synthetic prompt", None).await;
+    let started = result(&rig.send("start", "synthetic prompt", None).await);
+    let run_id = started["run_id"].as_str().unwrap();
     rig.wait_entered().await;
     let before = result(
         &rig.request(7, json!({"method":"session.head","params":{}}))
@@ -455,6 +456,9 @@ async fn envelope_ride_creates_no_transcript_entry() {
         &rig.send_with("notice", text, None, json!({"delivery":["tool_result"]}))
             .await,
     );
+    assert_eq!(receipt["run_id"], run_id);
+    assert_eq!(receipt["delivered"]["as"], "step");
+    assert_eq!(receipt["delivered"]["ref"], run_id);
     let mut coordinates = None;
     for restart in [false, true] {
         if restart {
