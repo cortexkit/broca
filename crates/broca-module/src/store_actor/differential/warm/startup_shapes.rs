@@ -70,7 +70,9 @@ async fn startup_request_shape_warm_spends_its_budget_on_the_newest_idle_heads()
     let reboot = registry_at(&dir, false, Some(&config), Vec::new(), &sent, Cipher::None).await;
     let mut sweep = reboot.recover_store_crash_orphans().await.unwrap();
     assert!(sweep.failed.is_empty(), "{sweep:?}");
-    let capture = LogCapture::observe(|event| event.target == "lifecycle");
+    // The warm task inherits this span. A process-wide observer would also see
+    // other registries reporting their own recovery passes in parallel tests.
+    let capture = LogCapture::new();
     let pass = capture
         .in_scope(|| reboot.start_recovery_shape_warm(&mut sweep))
         .unwrap();
@@ -78,7 +80,11 @@ async fn startup_request_shape_warm_spends_its_budget_on_the_newest_idle_heads()
         .await
         .unwrap()
         .unwrap();
-    let events = capture.events();
+    let events: Vec<_> = capture
+        .events()
+        .into_iter()
+        .filter(|event| event.target == "lifecycle")
+        .collect();
     let [event] = events.as_slice() else {
         panic!("expected one warm-pass summary, got {events:?}");
     };
