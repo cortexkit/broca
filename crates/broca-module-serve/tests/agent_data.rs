@@ -780,6 +780,54 @@ async fn exported_cut(tag: &str, names: &[&str]) -> (Value, BTreeMap<String, Vec
 fn assert_nothing_staged(rig: &Rig) {
     assert!(!rig.root.join("session-store-moves/staging").exists());
 }
+
+async fn assert_incompatible_import(
+    rig: &Rig,
+    params: Value,
+    bytes: Vec<u8>,
+    sample: &str,
+    expected_detail: Value,
+    message: &str,
+) {
+    let reference = params["refs"][0]["ref"].as_str().unwrap().to_owned();
+    rig.door.plant(CUT, &reference, bytes.clone());
+    let mut wire = Wire::new(rig, entorhinal(), true).await;
+    let (frame, body) = wire.call_bytes("import", params).await;
+    assert_eq!(frame, FrameType::Error);
+    let error = assert_code(
+        Err(serde_json::from_slice(&body).unwrap()),
+        "incompatible_version",
+    );
+    assert_eq!(error["detail"], expected_detail);
+    assert_eq!(error["message"], message);
+
+    assert_nothing_staged(rig);
+    let session = rig.session("incoming");
+    assert!(rig.stored(&session).is_empty());
+    assert!(rig
+        .index
+        .session_refs(std::iter::once(reference.as_str()))
+        .unwrap()
+        .sessions
+        .is_empty());
+    assert!(!rig.root.join("session-store-moves/streams").exists());
+    assert!(!rig.root.join("session-store-moves/fences").exists());
+    assert!(!broca_module::cut_state::CutStore::new(&rig.root)
+        .path(CUT)
+        .exists());
+    assert!(rig.door.streams.lock().unwrap().is_empty());
+    assert_eq!(
+        rig.door.sealed.lock().unwrap()[&(CUT.into(), reference)],
+        bytes
+    );
+
+    if let Some(dir) = std::env::var_os("BROCA_AGENT_DATA_SAMPLES") {
+        let dir = PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(sample), body).unwrap();
+    }
+}
+
 #[tokio::test]
 async fn import_requires_the_doors_sealed_digest() {
     let (rig, params, _) = incoming_rig("no-digest").await;
@@ -801,15 +849,15 @@ async fn import_verifies_the_doors_sealed_digest() {
 #[tokio::test]
 async fn import_refuses_a_cut_in_the_old_log_format() {
     let (rig, params, _) = incoming_rig("old-format").await;
-    rig.door.plant(
-        CUT,
-        params["refs"][0]["ref"].as_str().unwrap(),
+    assert_incompatible_import(
+        &rig,
+        params,
         b"BRCA old session log bytes".to_vec(),
-    );
-    let mut wire = Wire::new(&rig, entorhinal(), true).await;
-    let error = assert_code(wire.call("import", params).await, "incompatible_version");
-    assert_eq!(error["detail"]["found"], "broca-wal");
-    assert_nothing_staged(&rig);
+        "old-session-log.json",
+        json!({"found":"broca-wal","required":"broca-store-export/1"}),
+        "the cut is in the old session log format, which this computer no longer reads",
+    )
+    .await;
 }
 #[tokio::test]
 async fn import_address_is_proved_by_the_exports_session_triple() {

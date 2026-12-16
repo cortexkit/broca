@@ -454,6 +454,133 @@ async fn store_stream_recovers_crashes_before_and_during_admit_but_refuses_a_los
 }
 
 #[tokio::test]
+async fn import_refuses_an_authenticated_unknown_store_feature() {
+    use broca_session_store::head;
+
+    let (rig, params, bytes) = incoming_rig("unknown-store-feature").await;
+    let addr = SessionAddr(broca_core::session_addr(&rig.session("incoming")));
+    let deployment = deployment_key();
+    let mut export =
+        moves::Export::decode(moves::last_export(&bytes).unwrap(), &addr, &deployment).unwrap();
+    assert_eq!(export.header.cipher, Cipher::XChaCha20Poly1305);
+    let path = format!("heads/{}/head", addr.0);
+    let (version, stored) = export.files[&path].split_at(8);
+    let (mut head, key) = head::open(stored, &deployment).unwrap();
+    head.features
+        .push(broca_records::floor::SESSION_STORAGE_FEATURE.into());
+    head.features.push("synthetic-unsupported/v1".into());
+    let expected = json!({
+        "found": format!("broca-store-export/1;features={}", head.features.join(",")),
+        "required": format!("broca-store-export/1;features={}", broca_records::floor::KNOWN_FEATURES.join(",")),
+    });
+    // Both exported head copies must match, and the changed features must authenticate.
+    let pinned = format!(
+        "heads/{}/v/{}",
+        addr.0,
+        u64::from_le_bytes(version.try_into().unwrap())
+    );
+    let mut changed = version.to_vec();
+    changed.extend_from_slice(&head::seal(&head, &key));
+    export.files.insert(path, changed.clone());
+    export.files.insert(pinned, changed);
+
+    assert_incompatible_import(
+        &rig,
+        params,
+        moves::append_stream(&[], &export),
+        "unknown-store-feature.json",
+        expected,
+        "store cut requires unknown reader features",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn import_refuses_an_unsupported_store_stream_format() {
+    for (tag, prefix, found, read_limit) in [
+        (
+            "unsupported-store-stream",
+            b"broca-store-export/42\n".as_slice(),
+            "broca-store-export/42",
+            0,
+        ),
+        (
+            "split-label-store-stream",
+            b"broca-store-export/42\n".as_slice(),
+            "unknown",
+            moves::STREAM.len(),
+        ),
+        (
+            "malformed-store-stream",
+            b"broca-store-export/4\xffprivate\n".as_slice(),
+            "unknown",
+            0,
+        ),
+        (
+            "long-version-store-stream",
+            b"broca-store-export/12345678901\n".as_slice(),
+            "unknown",
+            0,
+        ),
+    ] {
+        let (rig, params, mut bytes) = incoming_rig(tag).await;
+        bytes.splice(..moves::STREAM.len(), prefix.iter().copied());
+        rig.door.read_limit.store(read_limit, Ordering::SeqCst);
+        assert_incompatible_import(
+            &rig,
+            params,
+            bytes,
+            &format!("{tag}.json"),
+            json!({"found":found,"required":"broca-store-export/1"}),
+            "unsupported store export stream format",
+        )
+        .await;
+        // An incomplete label must not cause another door call to fetch the delimiter.
+        assert_eq!(rig.door.calls.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn import_refuses_an_unsupported_store_inner_format() {
+    use sha2::{Digest as _, Sha256};
+
+    for (tag, prefix, found) in [
+        (
+            "unsupported-store-inner",
+            b"broca-store-export/42\0".as_slice(),
+            "broca-store-export/42",
+        ),
+        (
+            "malformed-store-inner",
+            b"broca-store-export/4\nprivate\0".as_slice(),
+            "unknown",
+        ),
+        (
+            "long-version-store-inner",
+            b"broca-store-export/12345678901\0".as_slice(),
+            "unknown",
+        ),
+    ] {
+        let (rig, params, bytes) = incoming_rig(tag).await;
+        let mut frame = moves::last_export(&bytes).unwrap().to_vec();
+        frame.splice(..moves::STREAM.len(), prefix.iter().copied());
+        let mut changed = moves::STREAM.to_vec();
+        changed.extend_from_slice(&(frame.len() as u64).to_le_bytes());
+        changed.extend_from_slice(&Sha256::digest(&frame));
+        changed.extend_from_slice(&frame);
+        assert_incompatible_import(
+            &rig,
+            params,
+            changed,
+            &format!("{tag}.json"),
+            json!({"found":found,"required":"broca-store-export/1"}),
+            "unsupported store export format",
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
 async fn store_missing_key_refusal_names_transfer_and_local_grant_before_staging() {
     let door = Arc::new(FakeDoor::default());
     let source = rig(

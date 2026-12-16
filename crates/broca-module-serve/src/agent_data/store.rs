@@ -1,6 +1,6 @@
 use super::*;
 use broca_module::move_files::{
-    store::{failure, store_busy, store_busy_run_id},
+    store::{failure, failure_with_format, store_busy, store_busy_run_id},
     LocalDivergence,
 };
 use broca_session_store::{
@@ -116,8 +116,10 @@ impl Driver {
         let Incoming {
             bytes, end, digest, ..
         } = incoming;
-        let frame = moves::last_export(&bytes).map_err(failure)?;
-        let header = moves::header(frame).map_err(failure)?;
+        let frame = moves::last_export(&bytes)
+            .map_err(|error| failure_with_format(error, Some((&bytes, b'\n'))))?;
+        let header = moves::header(frame)
+            .map_err(|error| failure_with_format(error, Some((frame, b'\0'))))?;
         let Some(runtime) = self.store() else {
             return Err(header.deployment_key.map_or_else(
                 || unavailable("store runtime unavailable"),
@@ -142,7 +144,8 @@ impl Driver {
             ));
         }
         let addr = SessionAddr(broca_core::session_addr(&session));
-        let export = Export::decode(frame, &addr, runtime.deployment()).map_err(failure)?;
+        let export = Export::decode(frame, &addr, runtime.deployment())
+            .map_err(|error| failure_with_format(error, Some((frame, b'\0'))))?;
         let (head, _) = export.head(&addr, runtime.deployment()).map_err(failure)?;
         let known = broca_records::floor::KNOWN_FEATURES;
         let unknown: Vec<_> = head
@@ -151,10 +154,10 @@ impl Driver {
             .filter(|feature| !known.contains(&feature.as_str()))
             .collect();
         if !unknown.is_empty() {
-            return Err(refusal(
-                "incompatible_version",
+            return Err(incompatible_version(
+                format!("{};features={}", moves::FORMAT, head.features.join(",")),
+                format!("{};features={}", moves::FORMAT, known.join(",")),
                 "store cut requires unknown reader features",
-                json!({"found":head.features,"required":unknown}),
             ));
         }
         export
@@ -535,12 +538,10 @@ async fn exported_next_seq(
     addr: &SessionAddr,
     deployment: &broca_session_store::keys::DeploymentKey,
 ) -> Result<u64, ErrorBody> {
-    let export = Export::decode(
-        moves::last_export(stream).map_err(failure)?,
-        addr,
-        deployment,
-    )
-    .map_err(failure)?;
+    let frame = moves::last_export(stream)
+        .map_err(|error| failure_with_format(error, Some((stream, b'\n'))))?;
+    let export = Export::decode(frame, addr, deployment)
+        .map_err(|error| failure_with_format(error, Some((frame, b'\0'))))?;
     let memory = export.memory(addr, deployment).await.map_err(failure)?;
     let view = Session::view(&memory, addr.clone(), &export.header.triple, deployment)
         .await

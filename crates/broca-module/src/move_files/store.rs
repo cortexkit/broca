@@ -8,15 +8,55 @@ use broca_session_store::{
         Session,
     },
 };
-use broca_wire::agent_data::release::ReleaseTarget;
+use broca_wire::agent_data::{
+    errors::{Detail, IncompatibleVersionDetail},
+    release::ReleaseTarget,
+};
+
+pub fn incompatible_version(
+    found: impl Into<String>,
+    required: impl Into<String>,
+    message: impl Into<String>,
+) -> ErrorBody {
+    ErrorBody::with_typed_detail(
+        Detail::IncompatibleVersion(IncompatibleVersionDetail::new(found, required)),
+        message,
+    )
+}
+
+/// A refusal can name a different version, but must not echo arbitrary bytes from the cut.
+pub fn format_label(bytes: &[u8], delimiter: u8) -> &str {
+    const PREFIX: &[u8] = b"broca-store-export/";
+    let Some(version) = bytes.strip_prefix(PREFIX) else {
+        return "unknown";
+    };
+    let digits = version
+        .iter()
+        .take(10)
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    if digits > 0 && version.get(digits) == Some(&delimiter) {
+        std::str::from_utf8(&bytes[..PREFIX.len() + digits]).expect("format label is ASCII")
+    } else {
+        "unknown"
+    }
+}
 
 pub fn failure(error: moves::Error) -> ErrorBody {
+    failure_with_format(error, None)
+}
+
+pub fn failure_with_format(error: moves::Error, format: Option<(&[u8], u8)>) -> ErrorBody {
     match error {
         moves::Error::DeploymentKeyMissing(id) => refusal("unavailable",
             format!("Deployment key {id} is not loaded on this computer. Transfer opaque:broca-deployment:{id} from the source computer if needed, then grant reserved:broca exact read on it on the receiver (grants do not travel)."),
             serde_json::json!({"reason":"deployment_key_missing", "key_id":id})),
         moves::Error::SetupKeyUnavailable => unavailable(crate::store_open::SETUP_KEY_UNAVAILABLE),
-        moves::Error::Invalid(reason) if reason.contains("format") => refusal("incompatible_version", "unsupported store export format", Value::Null),
+        moves::Error::Invalid(reason) if reason.contains("format") => incompatible_version(
+            format.map_or("unknown", |(bytes, delimiter)| format_label(bytes, delimiter)),
+            moves::FORMAT,
+            "unsupported store export format",
+        ),
         moves::Error::Invalid(reason) if reason.contains("SHA-256") => refusal("digest_mismatch", "store export file or frame digest differs", Value::Null),
         error => unavailable(format!("{error:?}")),
     }
@@ -40,12 +80,14 @@ impl FileCutArtifacts {
             .join(broca_core::session_addr(&plan.session))
     }
     pub(super) fn store_export(&self, plan: &PlannedSession) -> Result<Export, ErrorBody> {
+        let frame = moves::last_export(&plan.bytes)
+            .map_err(|error| failure_with_format(error, Some((&plan.bytes, b'\n'))))?;
         Export::decode(
-            broca_session_store::session::moves::last_export(&plan.bytes).map_err(failure)?,
+            frame,
             &SessionAddr(broca_core::session_addr(&plan.session)),
             self.store_runtime()?.deployment(),
         )
-        .map_err(failure)
+        .map_err(|error| failure_with_format(error, Some((frame, b'\0'))))
     }
     pub(super) fn store_backend(&self, plan: &PlannedSession) -> Result<LocalBackend, ErrorBody> {
         let class = self.store_export(plan)?.header.class;

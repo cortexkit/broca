@@ -13,7 +13,10 @@ use std::{
 
 use broca_module::{
     cut_state::{refusal, CutStore},
-    move_files::{FileCutArtifacts, MoveDriver, MoveObservation, MovePlans, PlannedSession},
+    move_files::{
+        store::incompatible_version, FileCutArtifacts, MoveDriver, MoveObservation, MovePlans,
+        PlannedSession,
+    },
     LineageRegistry,
 };
 use broca_protocol::BindIdentity;
@@ -390,10 +393,10 @@ impl Driver {
         if page.bytes.starts_with(b"broca-store-export/") {
             return self.incoming_store(reference, cut_id, page, op).await;
         }
-        let incompatible = refusal(
-            "incompatible_version",
+        let incompatible = incompatible_version(
+            "broca-wal",
+            broca_session_store::session::moves::FORMAT,
             "the cut is in the old session log format, which this computer no longer reads",
-            json!({"found": "broca-wal", "required": broca_session_store::session::moves::FORMAT}),
         );
         Err(if contract::errors::may_refuse(op, &incompatible.code) {
             incompatible

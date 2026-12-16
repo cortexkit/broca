@@ -1,4 +1,5 @@
 use super::*;
+use broca_module::move_files::store::format_label;
 use broca_session_store::session::moves;
 use sha2::{Digest as _, Sha256};
 
@@ -56,10 +57,13 @@ impl Driver {
                 bytes = &bytes[take..];
                 position += take as u64;
                 if magic.len() == moves::STREAM.len() && magic != moves::STREAM {
-                    return Err(refusal(
-                        "incompatible_version",
+                    // A longer version label may finish in this page. Don't read another page
+                    // just to name a format that has already been refused.
+                    magic.extend_from_slice(&bytes[..bytes.len().min(10)]);
+                    return Err(incompatible_version(
+                        format_label(&magic, b'\n'),
+                        moves::FORMAT,
                         "unsupported store export stream format",
-                        Value::Null,
                     )
                     .into());
                 }
