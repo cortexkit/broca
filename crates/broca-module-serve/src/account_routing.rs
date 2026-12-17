@@ -1907,6 +1907,17 @@ impl RoutingClient {
                     Some(check) => checked_account_for_reply(reply, check),
                 },
             };
+        if matches!(&outcome, AccountForOutcome::Refused(r)
+            if r.routing_code == SPEND_LIMIT_REACHED && r.routing_detail.is_none())
+        {
+            // Use the ID sent to routing, never a value from the malformed reply.
+            tracing::warn!(
+                target: "accounts",
+                routing = self.config().routing_module.as_deref().unwrap_or(cortexkit_role_routing::PROVIDES),
+                admission_id = params["admission_id"].as_str(),
+                "routing returned invalid spending limit details"
+            );
+        }
         if let AccountForOutcome::Chosen {
             service_tier_chosen,
             ..

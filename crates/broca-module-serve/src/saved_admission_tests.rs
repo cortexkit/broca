@@ -1179,7 +1179,17 @@ async fn malformed_recheck_detail_cannot_reach_the_actor_error_log() {
         "code": "spend_limit_reached", "message": PRIVATE, "detail": {"params": saved}
     }))
     .unwrap())));
-    let end = rig.recheck(None).await;
+    let (end, events) = broca_test_support::capture_logs(rig.recheck(None)).await;
+    let warnings: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            event.level == tracing::Level::WARN
+                && event.message() == "routing returned invalid spending limit details"
+        })
+        .collect();
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0].fields["admission_id"], RUN);
+    assert!(!format!("{events:?}").contains(PRIVATE));
     assert!(
         !format!("{:?}", end.result.as_ref().err()).contains(PRIVATE),
         "the actor would log the private request as part of the admission error"

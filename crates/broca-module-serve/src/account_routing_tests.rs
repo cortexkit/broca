@@ -1882,11 +1882,32 @@ async fn a_spending_refusal_keeps_valid_detail_verbatim_but_never_forwards_a_req
     ] {
         let routing = FakeRouting::refusing(SPEND_LIMIT_REACHED, detail);
         let client = client(&routing);
-        let Err(ChoiceRefusal::Refused(r)) =
-            choose(&client, "apikey:anthropic", false, Some(two_accounts())).await
-        else {
+        let (choice, events) = broca_test_support::capture_logs(choose(
+            &client,
+            "apikey:anthropic",
+            false,
+            Some(two_accounts()),
+        ))
+        .await;
+        let Err(ChoiceRefusal::Refused(r)) = choice else {
             panic!("expected a refusal")
         };
+        let requests = routing.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let admission_id = requests[0]["params"]["admission_id"].as_str().unwrap();
+        assert!(!admission_id.is_empty());
+        let warnings: Vec<_> = events
+            .iter()
+            .filter(|event| {
+                event.level == tracing::Level::WARN
+                    && event.message() == "routing returned invalid spending limit details"
+            })
+            .collect();
+        assert_eq!(warnings.len(), usize::from(expected.is_none()));
+        if expected.is_none() {
+            assert_eq!(warnings[0].fields["admission_id"], admission_id);
+        }
+        assert!(!format!("{events:?}").contains("echoed-question"));
         assert_eq!(r.routing_code, SPEND_LIMIT_REACHED);
         assert_eq!(r.class, ErrorClass::Transient);
         assert!(!format!("{r:?}").contains("echoed-question"));
