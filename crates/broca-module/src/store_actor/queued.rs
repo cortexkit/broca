@@ -461,3 +461,80 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
     }
 }
+
+impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
+    /// The record of `submission_id` while it waits in the queue.
+    pub(super) async fn queued(&self, submission_id: &str) -> Result<Option<QueuedSend>, String> {
+        if !self
+            .session
+            .operations()
+            .queue
+            .iter()
+            .any(|pending| pending.submission_id == submission_id)
+        {
+            return Ok(None);
+        }
+        let records = self
+            .session
+            .find_id(IdKind::SubmissionId, submission_id)
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        Ok(records
+            .into_iter()
+            .rev()
+            .find_map(|(_, record)| match record {
+                Record::QueuedSend(send) => Some(send),
+                _ => None,
+            }))
+    }
+
+    /// Withdraws a queued send before it runs according to `broca_core::retract_decision`: a
+    /// send already named by a run's start is too late; a send still queued gets a
+    /// `Retraction`, durable before the reply; anything else is not pending.
+    pub(super) async fn retract(
+        &mut self,
+        submission_id: broca_protocol::SubmissionId,
+    ) -> RetractOutcome {
+        let records = match self
+            .session
+            .find_id(IdKind::SubmissionId, &submission_id.0)
+            .await
+        {
+            Ok(records) => records,
+            Err(error) => return RetractOutcome::Error(format!("{error:?}")),
+        };
+        if records
+            .iter()
+            .any(|(_, record)| matches!(record, Record::RunStart(_)))
+        {
+            return RetractOutcome::AlreadyStarted;
+        }
+        if !self
+            .session
+            .operations()
+            .queue
+            .iter()
+            .any(|pending| pending.submission_id == submission_id.0)
+        {
+            return RetractOutcome::NotPending;
+        }
+        // An ordered send a running run may deliver at its next boundary is withdrawn the same
+        // way. The run builds each boundary's batch from the session's queue as the batch is
+        // appended, and this actor appends nothing while it does: either the run delivered the
+        // send first, which took it out of the queue and leaves it not pending here, or the run
+        // reads the retraction and leaves the send undelivered.
+        let record = Record::Retraction(Retraction {
+            submission_id: submission_id.0,
+            failure: None,
+        });
+        match Writer::append(&mut self.durable(), std::slice::from_ref(&record), true).await {
+            Ok(seq) => {
+                if let Some(active) = self.run.as_mut() {
+                    active.link.note_own(seq, &[record]);
+                }
+                RetractOutcome::Retracted
+            }
+            Err(error) => RetractOutcome::Error(format!("{error:?}")),
+        }
+    }
+}
