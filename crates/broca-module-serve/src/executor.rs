@@ -2669,8 +2669,8 @@ impl LiveLoopExecutor {
                             Some(refused_admission::Refused::new(request, refusal));
                     }
                 } else if job.saved_admission.is_some() {
-                    // The actor logs admission errors with their detail. Routing may have
-                    // echoed private fields, so keep the old pause and report no values.
+                    // StoreActor::finish_run logs admission errors with their details.
+                    // Routing can echo private fields, so keep the pause and log no values.
                     tracing::warn!(target: "accounts", run_id = %job.req.run_id.0,
                         "routing returned invalid spending evidence; the run keeps waiting");
                 } else {

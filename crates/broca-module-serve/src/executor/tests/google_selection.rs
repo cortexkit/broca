@@ -118,7 +118,7 @@ async fn saved_gemini_model_uses_the_api_key_on_first_and_later_turns() {
         selection_completed(&mut rig, &run).await;
         runs.push(run);
         if runs.len() == 1 {
-            // The picker refreshes the saved selection without sending a turn.
+            // Changing the saved reasoning level in the app refreshes the plan without a turn.
             // The next send names neither a model nor a sign-in.
             let mut updated = model(API);
             updated["variant"] = json!("low");
