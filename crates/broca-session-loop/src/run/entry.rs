@@ -150,6 +150,9 @@ where
         checkpoint,
     });
     let mut placed = Placed::for_run(writer, &admission, contract, runner);
+    // A run routing refused at a spending limit is started in one batch with its pause, or with
+    // its end when its caller already cancelled it: a start is never durable without either.
+    let (starting, starts_at) = spend_limit::starting_record(seams, &admission).unzip();
     let start_seq = admit(
         &mut placed,
         &admission,
@@ -157,25 +160,22 @@ where
         refusal_schedule,
         checkpoint,
         enrolled,
+        starting,
     )
     .await?;
     if let Some(reports) = &seams.account_reports {
         reports.run_started(&event_id(&placed, start_seq), start_seq);
     }
-    let compaction = compaction_ctx(&placed, parts, &admission, seams, true).await?;
-    if let Some(pause) = seams
-        .account_continue
-        .and_then(|accounts| accounts.spend_at_admission())
-    {
-        return spend_limit::park(
-            &mut placed,
-            seams,
-            &admission,
-            Box::new(pause.clone()),
-            None,
-        )
-        .await;
+    match starts_at {
+        Some(spend_limit::StartsAt::Paused) => {
+            return spend_limit::paused_at_start(&mut placed, parts, &admission, seams).await;
+        }
+        Some(spend_limit::StartsAt::Cancelled) => {
+            return Ok(finished(&placed, RunFinishReason::Cancelled));
+        }
+        None => {}
     }
+    let compaction = compaction_ctx(&placed, parts, &admission, seams, true).await?;
     let finished = match &admission.pre_model_error {
         Some(error) => {
             end_with_error(

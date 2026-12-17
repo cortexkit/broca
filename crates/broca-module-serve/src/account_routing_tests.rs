@@ -1827,6 +1827,43 @@ async fn refusal_for(code: &str) -> AccountSelectionRefusal {
 }
 
 #[tokio::test]
+async fn a_spending_refusal_does_not_log_the_saved_request_or_an_echo() {
+    let routing=FakeRouting::answering(Ok(Err(serde_json::to_vec(&json!({
+        "code":SPEND_LIMIT_REACHED,"message":"example-echo-message",
+        "detail":{"decision_id":"example-refusal-id", "private":"example-echo-detail",
+            "limit":{"scope":"overall", "period":"day", "limit_nanos":20, "spent_nanos":19, "resets_at_ms":30}}
+    })).unwrap())));
+    let client = client(&routing);
+    let (result, events) = broca_test_support::capture_logs(choose(
+        &client,
+        "apikey:anthropic",
+        false,
+        Some(two_accounts()),
+    ))
+    .await;
+    assert!(
+        matches!(result,Err(ChoiceRefusal::Refused(r)) if r.routing_code == SPEND_LIMIT_REACHED)
+    );
+    assert_eq!(routing.methods(), [ACCOUNT_FOR_OP]);
+    let key = conversation_key(&session());
+    assert_eq!(
+        routing.requests.lock().unwrap()[0]["params"]["conversation_key"],
+        key
+    );
+    assert!(events.iter().any(|e| e.target == "routing"
+        && e.fields
+            .get("routing_code")
+            .is_some_and(|v| v == SPEND_LIMIT_REACHED)));
+    let logs = format!("{events:?}");
+    assert!(
+        !logs.contains(&key),
+        "the conversation key appeared in the refusal log"
+    );
+    assert!(!logs.contains("example-echo-message"));
+    assert!(!logs.contains("example-echo-detail"));
+}
+
+#[tokio::test]
 async fn refusal_log_names_send_and_routing_decision() {
     let routing = FakeRouting::refusing(
         "account_hold",

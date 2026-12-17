@@ -70,6 +70,9 @@ use account_routing_scope::ScopedRouting;
 #[path = "account_routing_saved.rs"]
 mod account_routing_saved;
 pub use account_routing_saved::replay_saved_admission;
+#[path = "account_routing_refused.rs"]
+mod account_routing_refused;
+pub use account_routing_refused::RefusedAdmission;
 
 use crate::auth_routing::{AuthMethod, CredentialId};
 
@@ -1000,7 +1003,8 @@ fn classify_reply(
                     error.code
                 ));
             }
-            // Routing's message names which of its checks refused; broca keeps no other copy.
+            // Routing can echo the private admission in a spending refusal or a replay.
+            let log_message = log_message && error.code != SPEND_LIMIT_REACHED;
             tracing::info!(
                 target: "accounts",
                 code = %error.code,
@@ -1755,7 +1759,7 @@ impl RoutingClient {
         params: Value,
         deadline: tokio::time::Instant,
     ) -> AccountForOutcome {
-        self.account_for_inner(params, deadline, false).await
+        self.account_for_inner(params, deadline, false).await.0
     }
 
     /// Admit a frozen account pin without discarding a chosen account on a tier mismatch.
@@ -1765,15 +1769,29 @@ impl RoutingClient {
         params: Value,
         deadline: tokio::time::Instant,
     ) -> AccountForOutcome {
-        self.account_for_inner(params, deadline, true).await
+        self.account_for_inner(params, deadline, true).await.0
     }
 
+    /// Asks as [`Self::account_for`] does. When routing refuses at a spending limit, it also
+    /// returns the exact params it sent, after negotiation, so the run's pause can keep them;
+    /// any other answer returns `None`.
+    async fn account_for_keeping_refused(
+        &self,
+        params: Value,
+        deadline: tokio::time::Instant,
+    ) -> (AccountForOutcome, Option<Box<Value>>) {
+        self.account_for_inner(params, deadline, false).await
+    }
+
+    /// The second value is the sent params, only for an ordinary admission that routing refused
+    /// at a spending limit. They are moved, never copied or encoded again, and only then; a fork's
+    /// pinned admission never keeps them.
     async fn account_for_inner(
         &self,
         mut params: Value,
         deadline: tokio::time::Instant,
         pinned: bool,
-    ) -> AccountForOutcome {
+    ) -> (AccountForOutcome, Option<Box<Value>>) {
         // Legacy tierless admissions must not gain a discovery RPC or its failure modes.
         let tier_aware = if pinned {
             true
@@ -1783,8 +1801,8 @@ impl RoutingClient {
         {
             match tokio::time::timeout_at(deadline, self.transport.service_tier_supported()).await {
                 Ok(Ok(supported)) => supported,
-                Ok(Err(error)) => return AccountForOutcome::Unreachable(error),
-                Err(_) => return AccountForOutcome::NoDecisionWithinBudget,
+                Ok(Err(error)) => return (AccountForOutcome::Unreachable(error), None),
+                Err(_) => return (AccountForOutcome::NoDecisionWithinBudget, None),
             }
         } else {
             false
@@ -1807,7 +1825,7 @@ impl RoutingClient {
             .await
             {
                 Ok(support) => support == crate::routing_capabilities::CapabilitySupport::Declared,
-                Err(_) => return AccountForOutcome::NoDecisionWithinBudget,
+                Err(_) => return (AccountForOutcome::NoDecisionWithinBudget, None),
             };
             if !declared {
                 params
@@ -1827,7 +1845,7 @@ impl RoutingClient {
             .await
             {
                 Ok(support) => support == crate::routing_capabilities::CapabilitySupport::Declared,
-                Err(_) => return AccountForOutcome::NoDecisionWithinBudget,
+                Err(_) => return (AccountForOutcome::NoDecisionWithinBudget, None),
             };
             if !declared {
                 params
@@ -1836,8 +1854,13 @@ impl RoutingClient {
                     .remove("warm_credential");
             }
         }
-        self.send_account_for(&params, deadline, tier_aware, pinned, None)
-            .await
+        let outcome = self
+            .send_account_for(&params, deadline, tier_aware, pinned, None)
+            .await;
+        let refused_at_spend_limit = !pinned
+            && matches!(&outcome, AccountForOutcome::Refused(refusal)
+                if refusal.routing_code == SPEND_LIMIT_REACHED);
+        (outcome, refused_at_spend_limit.then(|| Box::new(params)))
     }
 
     /// Sends `params` exactly as given, after any negotiation, and reads the answer: the same
@@ -2421,11 +2444,34 @@ pub async fn choose_account_with_reuse<L>(
 where
     L: std::future::Future<Output = Option<Arc<ScopedList>>>,
 {
+    choose_account_keeping_refused(client, inputs, listing, deadline, reuse, &mut None).await
+}
+
+/// Like [`choose_account_with_reuse`]. When routing refuses at a spending limit, `refused`
+/// also receives the exact request it refused, for the run's pause (see [`RefusedAdmission`]).
+pub async fn choose_account_keeping_refused<L>(
+    client: &RoutingClient,
+    inputs: ChoiceInputs<'_>,
+    listing: L,
+    deadline: tokio::time::Instant,
+    reuse: Option<AccountReuse<'_>>,
+    refused: &mut Option<Box<RefusedAdmission>>,
+) -> Result<AccountChoice, ChoiceRefusal>
+where
+    L: std::future::Future<Output = Option<Arc<ScopedList>>>,
+{
     let derived = conversation_key(inputs.session);
     let conversation = inputs
         .conversation_key
         .or(inputs.inherited_conversation_key)
         .unwrap_or(&derived);
+    let key_source = if inputs.conversation_key.is_some() {
+        broca_records::record::ConversationKeySource::Caller
+    } else if inputs.inherited_conversation_key.is_some() {
+        broca_records::record::ConversationKeySource::Inherited
+    } else {
+        broca_records::record::ConversationKeySource::Session
+    };
     let decision = |path: &str, admission_id, decision_id| {
         // Only an account routing granted holds an admission to report: routing reserves the
         // admission id this `account_for` names, whether or not the send carried a decision, and
@@ -2441,13 +2487,7 @@ where
             decision_id,
         );
         result.conversation_key = Some(conversation.to_owned());
-        result.conversation_key_source = Some(if inputs.conversation_key.is_some() {
-            broca_records::record::ConversationKeySource::Caller
-        } else if inputs.inherited_conversation_key.is_some() {
-            broca_records::record::ConversationKeySource::Inherited
-        } else {
-            broca_records::record::ConversationKeySource::Session
-        });
+        result.conversation_key_source = Some(key_source.clone());
         result
     };
     let method = inputs.static_credential.method;
@@ -2494,7 +2534,8 @@ where
     let requested = inputs
         .account_route
         .map_or(provider, |route| route.provider.as_str());
-    let candidates = if inputs.caller_named_account && inputs.decision_id.is_none() && !hinted {
+    let pinned_credential = inputs.caller_named_account && inputs.decision_id.is_none() && !hinted;
+    let candidates = if pinned_credential {
         // A caller that names its account offers routing that account alone: routing still
         // admits the run, so a pinned run is under the same blocks as any other.
         Candidates::pinned(&listing, method, &inputs.static_credential.to_id_string())
@@ -2541,7 +2582,16 @@ where
         selection.account_decision = Some(decision(ACCOUNT_DECISION_UNREACHABLE, None, None));
         Some(AccountChoice::Reused(Box::new(selection), method))
     };
-    match client.account_for(params, deadline).await {
+    let (outcome, refused_params) = client.account_for_keeping_refused(params, deadline).await;
+    if let Some(params) = refused_params {
+        *refused = Some(Box::new(RefusedAdmission::new(
+            *params,
+            method,
+            key_source.clone(),
+            pinned_credential.then(|| inputs.static_credential.to_id_string()),
+        )));
+    }
+    match outcome {
         AccountForOutcome::Chosen {
             account_id,
             credential_id,
@@ -2668,6 +2718,7 @@ where
             client
                 .counters
                 .bump(&format!("refused.{}", refusal.routing_code));
+            let diagnostic = refusal.routing_code != SPEND_LIMIT_REACHED;
             tracing::warn!(
                 target: "routing",
                 session = %broca_core::session_addr(inputs.session),
@@ -2679,8 +2730,8 @@ where
                 retry_after_s = ?refusal.retry_after_s,
                 resets_at_ms = ?refusal.resets_at_ms,
                 decision_id = refusal.decision_id.as_deref().unwrap_or("<none>"),
-                routing_detail = ?refusal.routing_detail,
-                params = %sent,
+                routing_detail = ?refusal.routing_detail.as_deref().filter(|_| diagnostic),
+                params = diagnostic.then_some(sent.as_str()),
                 "routing refused account selection"
             );
             if matches!(

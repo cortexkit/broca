@@ -868,6 +868,57 @@ async fn spend_limit_audit_moved_resume_does_not_fall_back_to_the_recorded_accou
     assert!(admitted.resolution.selection.is_none(), "do not use the recorded account to bypass routing's refusal");
 }
 
+/// A moved run's readmission that routing refuses at a spending limit keeps, for its new pause,
+/// exactly the request routing refused, with the run's sign-in method and the source of its
+/// conversation key. A recheck of a pause it already wrote keeps nothing, since it records no
+/// new pause.
+#[tokio::test]
+async fn a_moved_readmission_refused_at_its_spend_limit_keeps_the_refused_request() {
+    for recheck in [false, true] {
+        let (admitted, requests) = admit_chatgpt_resume_capturing_requests(
+            "moved-spend-refusal-kept",
+            "chatgpt-a",
+            Err(serde_json::json!({"code":"spend_limit_reached", "message":"limit reached",
+                "detail": {"limit": {"scope":"overall", "period":"day", "limit_nanos":20,
+                    "spent_nanos":20, "resets_at_ms": 4_102_444_800_000_u64}}})),
+            ChatgptResumeFixture {
+                moved: !recheck,
+                records_change: true,
+                recheck_spend_admission: recheck,
+                ..Default::default()
+            },
+        )
+        .await;
+        let admitted = admitted.unwrap_or_else(|error| panic!("recheck {recheck}: {error}"));
+        assert_eq!(requests.len(), 1, "recheck {recheck}");
+        let spend = admitted.spend_at_admission.expect("the run waits at its spend limit");
+        if recheck {
+            assert!(admitted.routing_admission.is_none(), "a recheck records no new pause");
+            continue;
+        }
+        let pause = broca_session_store::record::Pause {
+            run_id: "chatgpt-run".into(),
+            reason: broca_protocol::PauseReason::SpendLimit,
+            ts_ms: None,
+            error: None,
+            account_limit: None,
+            spend_limit: Some(spend),
+            routing_admission: admitted.routing_admission,
+        };
+        let saved = pause
+            .validated_routing_admission(false)
+            .unwrap()
+            .expect("the moved run's pause keeps the refused request");
+        assert_eq!(saved.params_json(), requests[0], "exactly the request routing refused");
+        assert_eq!(saved.auth_method, AuthMethod::Chatgpt);
+        assert_eq!(
+            saved.conversation_key_source,
+            broca_records::record::ConversationKeySource::Inherited
+        );
+        assert_eq!(saved.pinned_credential_id, None);
+    }
+}
+
 #[tokio::test]
 async fn spend_limit_audit_malformed_moved_resume_refusal_does_not_fall_back() {
     let (admitted, asked) = admit_chatgpt_resume("moved-malformed-spend-refusal", "chatgpt-a", true, true,

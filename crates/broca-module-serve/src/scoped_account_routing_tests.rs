@@ -244,7 +244,8 @@ async fn ask_routing(live: &LiveLoopExecutor, req: &broca_core::RunRequest) {
             Default::default(),
             None,
         )
-        .await;
+        .await
+        .0;
     let selection: broca_core::AuthSelection = serde_json::from_value(json!({
         "credential_id": "oauth:anthropic:fixture", "account_ref": "fixture-account",
         "account_decision": {"path": "routed", "admission_id": "test-admission", "decision_id": "test-decision",

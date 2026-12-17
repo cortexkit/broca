@@ -3507,7 +3507,7 @@ fn refusal_schedule<W: Writer>(
 /// what [`refusal_schedule`] decided. `checkpoint` is the highest part number the session has
 /// shown ([`shown_high`]), which the run's computed numbering continues after. `enrolled` is the
 /// record of the session's move onto the current compaction contract when this run makes it,
-/// which its start's batch carries.
+/// which its start's batch carries, and `last`, a pause or end the run starts with.
 async fn admit<W: Writer>(
     writer: &mut W,
     admission: &Admission,
@@ -3515,6 +3515,7 @@ async fn admit<W: Writer>(
     refusal_schedule: Option<Value>,
     checkpoint: u64,
     enrolled: Option<broca_session_store::record::CompactionEnrolled>,
+    last: Option<Record>,
 ) -> Result<u64, LoopError> {
     let Setup {
         parts: setup,
@@ -3686,6 +3687,7 @@ async fn admit<W: Writer>(
             policy: Some(policy.clone()),
         }));
     }
+    records.extend(last);
     // The start's seq is the one the batch took, which a writer shared with the session actor
     // knows only once it is appended.
     let position = records

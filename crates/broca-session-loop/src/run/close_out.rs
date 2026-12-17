@@ -58,12 +58,28 @@ pub(super) fn run_end<W: Writer>(
 ) -> Record {
     let run = run_state(writer);
     // The end record always carries the run's usage, empty when it took no step.
+    end_record(run_id, reason, now, run.usage, run.retries_used)
+}
+
+/// The end of a run that took no step and retried nothing, written in the same batch as its
+/// start, before the session holds any state of the run to read.
+pub(super) fn unstepped_end(run_id: &str, reason: RunFinishReason, now: u64) -> Record {
+    end_record(run_id, reason, now, Usage::default(), 0)
+}
+
+fn end_record(
+    run_id: &str,
+    reason: RunFinishReason,
+    now: u64,
+    usage: Usage,
+    retries_used: u32,
+) -> Record {
     Record::RunEnd(RunEnd {
         run_id: run_id.into(),
         reason,
-        usage: Some(run.usage),
+        usage: Some(usage),
         ts_ms: Some(now),
-        retries_used: run.retries_used,
+        retries_used,
         interrupt_reason: None,
         error: None,
     })

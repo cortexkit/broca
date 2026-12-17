@@ -1,7 +1,7 @@
 //! A run that routing refused at a spending limit before it chose any account, rechecked through
-//! the production executor from the request its pause saved. This build never writes that
-//! request; these tests append the pause a later build writes, made from the exact params the
-//! refused admission sent.
+//! the production executor from the request its pause saved. The refused admission's pause saves
+//! the exact params it sent; tests that need other evidence append a later pause carrying it,
+//! made from those params.
 
 use super::*;
 use broca_module::executor::{StoreRunEnd, StoreRunJob, StoreRunMode};
@@ -225,6 +225,13 @@ fn scope(reference: &str, epoch: u64) -> SessionScope {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Stop {
+    Never,
+    BeforeStart,
+    AfterPause,
+}
+
 /// One session in the session store, run by the production executor against stand-ins for the
 /// vault, routing, the budget owner and the provider's host.
 struct Rig {
@@ -335,7 +342,7 @@ impl Rig {
         &mut self,
         mode: StoreRunMode,
         scope: Option<SessionScope>,
-        cancel: bool,
+        stop: Stop,
         fail_resume: bool,
     ) -> StoreRunEnd {
         let mut req = self.request(scope);
@@ -351,12 +358,14 @@ impl Rig {
         let (media_sent, media) = tokio::sync::oneshot::channel();
         let _ = media_sent.send(index.for_run());
         let (writer, mut link) = broca_session_loop::shared::ActorWriter::new(session, None);
-        let mut control = broca_core::run::RunControl::default();
-        if cancel {
-            let token = tokio_util::sync::CancellationToken::new();
+        let token = tokio_util::sync::CancellationToken::new();
+        if stop == Stop::BeforeStart {
             token.cancel();
-            control.cancel = Some(token);
         }
+        let control = broca_core::run::RunControl {
+            cancel: (stop != Stop::Never).then(|| token.clone()),
+            ..Default::default()
+        };
         let job = StoreRunJob {
             spend_budget: Some(self.budget.clone()),
             req,
@@ -404,6 +413,14 @@ impl Rig {
                     media: None,
                 };
                 link.serve(&mut writer, request).await;
+                // The batch is durable but the loop has not observed its reply yet.
+                if stop == Stop::AfterPause
+                    && session.operations.run.as_ref().is_some_and(|run| {
+                        run.paused == Some(PauseReason::SpendLimit) && run.finished.is_none()
+                    })
+                {
+                    token.cancel();
+                }
             }
         };
         let end = tokio::time::timeout(Duration::from_secs(60), async {
@@ -438,18 +455,36 @@ impl Rig {
     /// Admits the run fresh while routing refuses it at the spending limit.
     async fn refused_fresh(&mut self, scope: Option<SessionScope>) {
         self.routing.answer(spend_refusal(20));
-        let end = self.run(StoreRunMode::Fresh, scope, false, false).await;
+        let end = self
+            .run(StoreRunMode::Fresh, scope, Stop::Never, false)
+            .await;
         assert_eq!(end.result.unwrap().paused, Some(PauseReason::SpendLimit));
         let (_, pause) = self.latest_pause().await;
         assert_eq!(
             pause.spend_limit.as_ref().unwrap().question,
             SpendLimitQuestion::RoutingAdmission
         );
-        assert!(
-            pause.routing_admission.is_none(),
-            "this build saves no request"
+        let saved = pause
+            .validated_routing_admission(false)
+            .unwrap()
+            .expect("the pause saves the refused request");
+        assert_eq!(
+            saved.params_json(),
+            self.routing.asked().last().unwrap().1,
+            "exactly the request routing refused"
         );
         assert!(self.http.requests.lock().unwrap().is_empty());
+    }
+
+    /// Appends the run's latest pause again without its saved request, as a build that saves
+    /// none would have written it.
+    async fn legacy_pause(&mut self) {
+        let (_, mut pause) = self.latest_pause().await;
+        pause.routing_admission = None;
+        self.session
+            .append(&[Record::Pause(pause)], true)
+            .await
+            .unwrap();
     }
 
     /// Appends the pause a later build writes: the refused admission's exact params, with a
@@ -477,7 +512,7 @@ impl Rig {
     }
 
     async fn recheck(&mut self, scope: Option<SessionScope>) -> StoreRunEnd {
-        self.run(StoreRunMode::RecheckSpendLimit, scope, false, false)
+        self.run(StoreRunMode::RecheckSpendLimit, scope, Stop::Never, false)
             .await
     }
 
@@ -856,7 +891,7 @@ async fn a_resume_that_cannot_be_made_durable_never_sends() {
         Some(limits(64, 50_000)),
     ));
     let end = rig
-        .run(StoreRunMode::RecheckSpendLimit, None, false, true)
+        .run(StoreRunMode::RecheckSpendLimit, None, Stop::Never, true)
         .await;
     assert!(end.result.is_err(), "the run stops at the refused write");
     assert!(
@@ -1205,7 +1240,12 @@ async fn cancelling_releases_only_a_hold_for_an_originally_offered_login() {
         let end = rig.recheck(None).await;
         rig.assert_still_waiting(end, "removed login").await;
         let end = rig
-            .run(StoreRunMode::RecheckSpendLimit, None, true, false)
+            .run(
+                StoreRunMode::RecheckSpendLimit,
+                None,
+                Stop::BeforeStart,
+                false,
+            )
             .await;
         assert_eq!(end.result.unwrap().reason, RunFinishReason::Cancelled);
         assert_eq!(rig.routing.asked().len(), 2);
@@ -1239,7 +1279,12 @@ async fn a_cancelled_saved_admission_releases_the_hold_its_failed_recheck_learne
     let end = rig.recheck(None).await;
     rig.assert_still_waiting(end, "sign-in failure").await;
     let end = rig
-        .run(StoreRunMode::RecheckSpendLimit, None, true, false)
+        .run(
+            StoreRunMode::RecheckSpendLimit,
+            None,
+            Stop::BeforeStart,
+            false,
+        )
         .await;
     assert_eq!(end.result.unwrap().reason, RunFinishReason::Cancelled);
     assert!(rig.http.requests.lock().unwrap().is_empty());
@@ -1266,6 +1311,7 @@ async fn only_the_latest_pause_decides_and_invalid_evidence_never_reaches_routin
     let _catalog = install_queued_ultrafast_catalog();
     let mut rig = Rig::start("saved-admission-legacy").await;
     rig.refused_fresh(None).await;
+    rig.legacy_pause().await;
     let records = rig.records().await.len();
     rig.routing
         .answer(approved(OPENAI_ALIAS_KEY, "standard", None));
@@ -1529,3 +1575,6 @@ async fn a_tierless_saved_request_runs_at_standard_unless_its_decision_fixed_the
         rig.close().await;
     }
 }
+
+#[path = "saved_admission_recorded_tests.rs"]
+mod recorded;

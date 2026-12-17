@@ -164,6 +164,11 @@ pub trait AccountContinue<P>: Send + Sync {
     fn spend_at_admission(&self) -> Option<&broca_session_store::record::SpendLimitPause> {
         None
     }
+    /// The exact request routing refused at that spending limit, which the run's new pause
+    /// keeps so the same request can be asked again once the spend is approved.
+    fn refused_admission(&self) -> Option<&broca_session_store::record::RoutingAdmission> {
+        None
+    }
     /// Only the pause timer authorizes asking again; an ordinary resume cannot release the step.
     fn recheck_spend_limit(&self) -> bool {
         false

@@ -40,27 +40,98 @@ pub(super) async fn park<W: Writer, P, T>(
     evidence: Box<SpendLimitPause>,
     error: Option<Value>,
 ) -> Result<Finished, LoopError> {
+    learn_latest(seams, &evidence);
+    pause::write_pause(
+        writer,
+        seams,
+        spend_pause(seams, admission, evidence, error),
+        None,
+    )
+    .await
+}
+
+/// Routing's latest spending detail is what the run's live status shows while it waits.
+fn learn_latest<P, T>(seams: &Seams<'_, P, T>, evidence: &SpendLimitPause) {
     let budget = seams
         .account_continue
         .and_then(|accounts| accounts.spend_budget());
     if let Some(budget) = budget {
         budget.set_latest(evidence.detail.clone());
     }
-    pause::write_pause(
-        writer,
-        seams,
-        Pause {
-            run_id: admission.run_id.clone(),
-            reason: PauseReason::SpendLimit,
-            ts_ms: Some((seams.now_ms)()),
-            error: error.map(Into::into),
-            account_limit: None,
-            spend_limit: Some(evidence),
-            routing_admission: None,
-        },
-        None,
-    )
-    .await
+}
+
+/// The spending pause on `evidence`. One on routing's admission keeps the exact request routing
+/// refused, when the executor kept it; no other spending question has one.
+fn spend_pause<P, T>(
+    seams: &Seams<'_, P, T>,
+    admission: &Admission,
+    evidence: Box<SpendLimitPause>,
+    error: Option<Value>,
+) -> Pause {
+    let routing_admission = seams
+        .account_continue
+        .and_then(|accounts| accounts.refused_admission())
+        .filter(|_| evidence.question == SpendLimitQuestion::RoutingAdmission)
+        .map(|request| Box::new(request.clone()));
+    Pause {
+        run_id: admission.run_id.clone(),
+        reason: PauseReason::SpendLimit,
+        ts_ms: Some((seams.now_ms)()),
+        error: error.map(Into::into),
+        account_limit: None,
+        spend_limit: Some(evidence),
+        routing_admission,
+    }
+}
+
+/// How a fresh run that routing refused at a spending limit starts: in its pause, or ended
+/// cancelled because its caller cancelled before the start was written.
+pub(super) enum StartsAt {
+    Paused,
+    Cancelled,
+}
+
+/// The record that ends the batch holding the start of a fresh run routing refused at a spending
+/// limit: its pause, or, once the run is cancelled, its end. `None` without such a refusal. The
+/// start is never durable without one of them.
+pub(super) fn starting_record<P, T>(
+    seams: &Seams<'_, P, T>,
+    admission: &Admission,
+) -> Option<(Record, StartsAt)> {
+    let evidence = seams
+        .account_continue
+        .and_then(|accounts| accounts.spend_at_admission())?;
+    learn_latest(seams, evidence);
+    if seams.cancel.is_cancelled() {
+        let now = (seams.now_ms)();
+        let end =
+            super::close_out::unstepped_end(&admission.run_id, RunFinishReason::Cancelled, now);
+        return Some((end, StartsAt::Cancelled));
+    }
+    let pause = spend_pause(seams, admission, Box::new(evidence.clone()), None);
+    Some((Record::Pause(pause), StartsAt::Paused))
+}
+
+/// A fresh run whose start's batch held its spending pause is paused. Its compaction state is set
+/// up only now, after that batch: a failure to set it up is logged and leaves the run paused, as
+/// the resume sets it up again. A cancel that arrived meanwhile ends the paused run cancelled.
+pub(super) async fn paused_at_start<W: Writer, P, T>(
+    writer: &mut W,
+    parts: &dyn Parts,
+    admission: &Admission,
+    seams: &Seams<'_, P, T>,
+) -> Result<Finished, LoopError> {
+    if let Err(error) = compaction_ctx(&*writer, parts, admission, seams, true).await {
+        tracing::warn!(target: "budget", run_id = %admission.run_id, ?error,
+            "could not set up the compaction state of a run paused at its start");
+    }
+    if seams.cancel.is_cancelled() {
+        return finish(writer, seams, &admission.run_id, RunFinishReason::Cancelled).await;
+    }
+    Ok(Finished {
+        paused: Some(PauseReason::SpendLimit),
+        ..finished(&*writer, RunFinishReason::Interrupted)
+    })
 }
 
 fn step_usage<P: Provider>(
