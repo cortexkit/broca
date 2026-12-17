@@ -4488,24 +4488,27 @@ where
         step_id,
         changes,
     };
-    // While the calls run, the run's keep-warm refreshes the prompt cache. A wait resumed after
-    // a restart counts the warms it already sent toward its caps.
+    // Dispatched calls and runner-owned sleeps share one wait and one warming budget. On resume,
+    // count the warms already sent since this batch's model request.
     let spend = warming.map_or(0.0, |warming| warming.spent(writer.operations(), step_id));
     let sent = warming.map_or(0, |_| warm_count(writer.operations(), step_id));
-    let dispatched = broca_core::keep_warm_wait::wait_tools_with_spend(
-        dispatch_all(writer, seams, &plan),
+    let (dispatched, sleep_left) = broca_core::keep_warm_wait::wait_tools_with_spend(
+        async {
+            let dispatched = dispatch_all(writer, seams, &plan).await?;
+            // A sleep cut short by shutdown stays open for the resumed run to finish.
+            let sleep_left = persistent::sleeps(
+                writer,
+                seams,
+                (run_id, &batch_id),
+                calls,
+                &plans,
+                sends_read,
+            )
+            .await?;
+            Ok::<_, LoopError>((dispatched, sleep_left))
+        },
         warming.map(|warming| warming.wait(&seams.cancel, sent)),
         spend,
-    )
-    .await?;
-    // A sleep the runner's shutdown cut short is left open, for the resumed run to finish.
-    let sleep_left = persistent::sleeps(
-        writer,
-        seams,
-        (run_id, &batch_id),
-        calls,
-        &plans,
-        sends_read,
     )
     .await?;
     // Calls a provider still holds. A synthesized terminal for a repeat of one of their ids

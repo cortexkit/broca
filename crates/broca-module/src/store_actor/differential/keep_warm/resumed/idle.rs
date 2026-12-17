@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 mod account_move;
 mod billing_recovery;
+mod held;
 mod manual;
 
 cipher_tests!(

@@ -1,7 +1,5 @@
-//! Warming a session's prompt cache between turns, by the mode its latest run froze
-//! (llm-runner `keep_warm`): `auto` buys reads only while their cost since the last real request
-//! stays below one cache rewrite; `always` and `hours` stop after a fixed count, and `hours`
-//! warms only inside its window.
+//! Warming a session's prompt cache between turns and while a run is parked on held calls.
+//! The latest run's frozen policy caps warming since the last real request.
 
 use broca_core::keep_warm_wait::WarmTiming;
 use broca_protocol::request::KeepWarm;
@@ -77,10 +75,16 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> su
         }
         let run = operations.run.as_ref().ok_or("no_run")?;
         let start = run.start.as_ref().ok_or("no_run_start")?;
-        if run.finished.is_none()
-            || self
-                .one_shot_runs
-                .contains(&broca_protocol::RunId(run.run_id.clone()))
+        let held = run.paused == Some(broca_protocol::PauseReason::ToolHeld)
+            && matches!(
+                run.resolution(),
+                broca_session_store::fold::operations::Resolution::ProviderHeld(waiting) if !waiting.is_empty()
+            );
+        if !held
+            && (run.finished.is_none()
+                || self
+                    .one_shot_runs
+                    .contains(&broca_protocol::RunId(run.run_id.clone())))
         {
             return Err("unfinished_or_one_shot".into());
         }
@@ -88,7 +92,7 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> su
         if !keep_warm.warms() {
             return Err("keep_warm_off".into());
         }
-        if !keep_warm.warms_when_idle() {
+        if !held && !keep_warm.warms_when_idle() {
             return Err(broca_core::keep_warm::STOP_RUN_ENDED.into());
         }
         let config =
@@ -113,9 +117,7 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> su
             (self.now_ms)(),
         )
         .map_err(|_| "cache_expired")?;
-        // Only `auto` is priced; the other modes warm without a rate.
-        let auto = keep_warm == KeepWarm::Auto;
-        let costs = if auto {
+        let costs = if matches!(keep_warm, KeepWarm::Auto | KeepWarm::ToolWaits) {
             let prefix = run
                 .last_step_usage
                 .and_then(broca_core::cache_warm::prefix_tokens)

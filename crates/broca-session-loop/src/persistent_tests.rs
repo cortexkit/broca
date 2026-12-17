@@ -27,6 +27,8 @@ use crate::parts::MemoryParts;
 use crate::run::Seams;
 use crate::writer::Writer;
 
+mod keep_warm;
+
 pub(crate) fn finished(
     content: Vec<ContentBlock>,
     finish_reason: FinishReason,
@@ -79,6 +81,29 @@ impl broca_core::provider::Provider for Scripted {
             tx.try_send(event).unwrap();
         }
         rx
+    }
+
+    async fn step_with_shutdown_seal(
+        &self,
+        step_id: StepId,
+        opts: Arc<CallOptions>,
+        _cancel: tokio_util::sync::CancellationToken,
+        _deadline: Option<tokio::time::Instant>,
+        seal: broca_core::ShutdownSeal,
+    ) -> mpsc::Receiver<NormalizedEvent> {
+        let body = self.render_request(&opts);
+        seal.note_sent(
+            broca_core::cache_warm::SentRequest {
+                step_id,
+                sha256: broca_core::render::request_digest_hex(&body),
+                body: Arc::new(body),
+                sent_at_ms: now_ms(),
+                route: broca_core::refusal_fallback::StepRoute::Source,
+                facts: None,
+            },
+            Some(1_000),
+        );
+        self.step(step_id, &opts).await
     }
 
     fn renderer_version(&self) -> u32 {
@@ -153,7 +178,7 @@ async fn run_frozen_at(
     before: Vec<Record>,
     now: &(dyn Fn() -> u64 + Sync),
 ) -> Ran {
-    run_inner(frozen, steps, before, now, Default::default()).await
+    run_inner(frozen, steps, before, now, Default::default(), None).await
 }
 
 /// Runs a run frozen with `frozen`, with `stop` as the runner's shutdown signal.
@@ -163,6 +188,7 @@ async fn run_inner(
     before: Vec<Record>,
     now: &(dyn Fn() -> u64 + Sync),
     stop: tokio_util::sync::CancellationToken,
+    warming: Option<keep_warm::SleepWarming>,
 ) -> Ran {
     let backend: &'static MemoryBackend = Box::leak(Box::default());
     let triple = SessionTriple {
@@ -215,6 +241,10 @@ async fn run_inner(
     admission.render_config = Arc::new(serde_json::to_value(&frozen).unwrap());
     // A restart continues the run, so a test can resume it.
     admission.on_restart = Some(broca_protocol::request::OnRestart::Resume);
+    let keep_warm = warming.map(|(policy, driver)| {
+        admission.keep_warm = Some(policy);
+        driver as Arc<dyn broca_core::keep_warm_wait::KeepWarmDriver<_>>
+    });
     let tools = StubToolPlane::new().with_canned_text("read", "fn main() {}");
     let seams = Seams {
         ordered: None,
@@ -233,7 +263,7 @@ async fn run_inner(
         compaction_plane: None,
         compaction_session: None,
         compaction_changes: false,
-        keep_warm: None,
+        keep_warm,
         account_reports: None,
         max_same_account_wait: Default::default(),
         auth_selection: None,
@@ -541,6 +571,7 @@ async fn shutdown_case(
         Vec::new(),
         &now,
         stop,
+        None,
     )
     .await;
     let before = ran.session.open_log_records().await.unwrap();
@@ -757,6 +788,7 @@ async fn sequential_sleeps_each_sleep_their_full_length() {
         Vec::new(),
         &now,
         Default::default(),
+        None,
     )
     .await;
     ticker.abort();

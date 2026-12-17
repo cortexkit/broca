@@ -118,7 +118,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         // A run is starting, so a timer armed for an account-limit pause no longer applies. A
         // run refused above leaves it armed: the pause it was built from still stands.
         self.account_limit_timer = None;
-        if self.warm.as_ref().is_some_and(|warm| warm.idle_auto) {
+        if self.warm.as_ref().is_some_and(|warm| warm.held) {
+            // Count an in-flight warm before resuming the same batch, which shares its budget.
+            self.finish_pending_warm().await;
+        } else if self.warm.as_ref().is_some_and(|warm| warm.idle_auto) {
             let pending = self.warm.as_mut().expect("idle warm exists");
             pending.task.abort();
             let result = send_phase!(phases, IdleWarmJoin, (&mut pending.task).await);

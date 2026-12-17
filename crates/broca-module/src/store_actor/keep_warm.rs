@@ -110,6 +110,7 @@ impl StoreWarmer {
         last_send: Option<(u64, Option<u64>, broca_protocol::Usage)>,
         recorded: Option<RecordedBase>,
         warm_stops: crate::step_events::WarmStops,
+        slot: WarmSlot,
     ) -> (Arc<Self>, RunWarming) {
         let clock = CacheClock::default();
         if let Some((sent_at_ms, ttl_ms, usage)) = last_send {
@@ -123,7 +124,7 @@ impl StoreWarmer {
             executor,
             seal: ShutdownSeal::with_cache_clock(clock.clone()),
             clock,
-            slot: WarmSlot::default(),
+            slot,
             declare,
             config: Arc::clone(&config),
             records,
@@ -528,6 +529,7 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> su
             last_send,
             recorded,
             self.step_event_warm_stops.clone(),
+            self.warm_slot.for_run(),
         );
         Some((driver, warming))
     }
@@ -698,6 +700,7 @@ mod tests {
             )),
             None,
             Default::default(),
+            WarmSlot::default(),
         );
         *warming.config.lock().unwrap() = Some(((None, None), config()));
         (warmer, warming)

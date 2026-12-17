@@ -26,6 +26,8 @@ use crate::executor::{WarmBase, WarmError, WarmJob};
 /// A warm whose request the executor is sending: what records it, and its caller.
 pub(super) struct PendingStoreWarm {
     pub(super) idle_auto: bool,
+    pub(super) held: bool,
+    _permit: crate::keep_warm::WarmPermit,
     reply: oneshot::Sender<WarmOutcome>,
     run_id: String,
     step_id: u64,
@@ -110,6 +112,16 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> St
             let _ = reply.send(WarmOutcome::Error(reason.into()));
             return;
         }
+        let Some(permit) = self.warm_slot.acquire() else {
+            let _ = reply.send(WarmOutcome::Refused(broca_wire::WarmRefusal::new(
+                broca_wire::WarmRefusalDetail::WarmInFlight,
+            )));
+            return;
+        };
+        let held = idle_auto
+            && self
+                .paused()
+                .is_some_and(|(_, reason)| reason == broca_protocol::PauseReason::ToolHeld);
         let executor = Arc::clone(&self.executor);
         let job = prepared.job;
         let request_facts = if idle_auto {
@@ -129,6 +141,8 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> St
         });
         self.warm = Some(PendingStoreWarm {
             idle_auto,
+            held,
+            _permit: permit,
             reply,
             run_id: prepared.run_id,
             step_id: prepared.step_id,
@@ -167,10 +181,12 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> St
             ))));
         }
         if let Some((run_id, reason)) = self.paused() {
-            return refuse(Refusal::RunPaused {
-                run_id: run_id.0,
-                reason: reason.into(),
-            });
+            if !idle_auto || reason != broca_protocol::PauseReason::ToolHeld {
+                return refuse(Refusal::RunPaused {
+                    run_id: run_id.0,
+                    reason: reason.into(),
+                });
+            }
         }
         let operations = self.session.operations();
         let Some(run) = operations.run.as_ref() else {
@@ -385,7 +401,8 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> St
                 let _ = pending.reply.send(WarmOutcome::Error(error));
                 return;
             }
-            if let Some(billing) = &self.billing {
+            // A held run still owes its final bill, including all its warms.
+            if let Some(billing) = self.billing.as_ref().filter(|_| !pending.held) {
                 if let Err(error) = billing
                     .insert(&self.session, &self.key, &self.parts, &pending.run_id)
                     .await

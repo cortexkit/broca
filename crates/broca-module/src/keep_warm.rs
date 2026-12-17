@@ -23,6 +23,14 @@ impl Drop for WarmPermit {
     }
 }
 impl WarmSlot {
+    /// Keep the session permit when a run starts, but not another run's quota observations.
+    pub(crate) fn for_run(&self) -> Self {
+        Self {
+            occupied: Arc::clone(&self.occupied),
+            headers: Default::default(),
+        }
+    }
+
     /// A slow response from an older send must not overwrite newer account usage evidence.
     pub(crate) fn note_headers(&self, sent_at_ms: u64, values: BTreeMap<String, String>) {
         let mut headers = self.headers.lock().unwrap();

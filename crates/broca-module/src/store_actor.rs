@@ -249,6 +249,7 @@ pub struct StoreActor<B: SessionBackend> {
     registry: Option<crate::registry::RegistryHandle>,
     /// The warm the executor is sending, if any.
     warm: Option<warm::PendingStoreWarm>,
+    warm_slot: crate::keep_warm::WarmSlot,
     step_event_warm_stops: crate::step_events::WarmStops,
     step_event_warm_requests: crate::step_events::WarmRequests,
     step_message_ids: Option<broca_session_loop::entries::MessageIds>,
@@ -605,6 +606,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             media_build_gate: None,
             registry: None,
             warm: None,
+            warm_slot: Default::default(),
             step_event_warm_stops: Default::default(),
             step_event_warm_requests: Default::default(),
             step_message_ids: None,
