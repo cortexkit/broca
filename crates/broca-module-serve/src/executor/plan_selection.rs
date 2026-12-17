@@ -16,10 +16,49 @@ use super::{
     VaultAuth, FALLBACK_METHOD,
 };
 
+/// Google publishes separate models for the Gemini API and for Code Assist under
+/// one provider. A missing subscription must not turn a subscription selection
+/// into a paid API call. Only a direct Gemini route selects the API key.
+pub(super) fn route_method(
+    catalog: &CatalogSnapshot,
+    provider: &str,
+    model: &str,
+    pin: Option<AuthMethod>,
+) -> Result<Option<AuthMethod>, String> {
+    if provider != "google" {
+        return Ok(pin);
+    }
+    // Code Assist names a backend model per reasoning effort. Check for those
+    // names first: older catalogs can also list an endpoint for the same model.
+    let required = if catalog
+        .routing_facts(provider, model)
+        .is_some_and(|facts| facts.reasoning_wire_ids.is_some())
+        || catalog
+            .code_assist_route_quiet(provider, model, None)
+            .is_ok()
+    {
+        AuthMethod::Antigravity
+    } else if matches!(
+        catalog.catalog_route(provider, model),
+        Ok((WireFamilyId::Gemini, _))
+    ) {
+        AuthMethod::ApiKey
+    } else {
+        return Ok(pin);
+    };
+    if pin.is_some_and(|requested| requested != required) {
+        return Err(format!(
+            "The selected sign-in cannot serve {provider}/{model}."
+        ));
+    }
+    Ok(Some(required))
+}
+
 struct CatalogModelSelection<'a> {
     catalog: &'a CatalogSnapshot,
     provider: Cow<'a, str>,
     model: &'a str,
+    method: Option<AuthMethod>,
     family: WireFamilyId,
 }
 
@@ -49,6 +88,19 @@ impl CatalogModelSelection<'_> {
 }
 
 impl LiveLoopExecutor {
+    pub(super) fn model_auth_method(
+        &self,
+        provider: &str,
+        model: &str,
+        pin: Option<AuthMethod>,
+    ) -> Result<Option<AuthMethod>, String> {
+        if provider != "google" || self.provider_base_url.is_some() {
+            return Ok(pin);
+        }
+        let catalog = broca_catalog::catalog().map_err(|error| error.to_string())?;
+        route_method(&catalog, provider, model, pin)
+    }
+
     fn cached_selection_listing(&self) -> Option<Arc<ScopedList>> {
         self.vault
             .as_ref()?
@@ -86,7 +138,8 @@ impl LiveLoopExecutor {
         let method = if self.provider_base_url.is_some() {
             None
         } else {
-            pin.or_else(|| listing.and_then(|rows| default_method(rows, provider)))
+            route_method(catalog, provider, model_id, pin)?
+                .or_else(|| listing.and_then(|rows| default_method(rows, provider)))
         };
         let family = match method.and_then(family_for_method) {
             Some(family) => family,
@@ -122,6 +175,7 @@ impl LiveLoopExecutor {
             catalog,
             provider: served,
             model: model_id,
+            method,
             family,
         })
     }
@@ -200,12 +254,15 @@ impl LiveLoopExecutor {
             plan,
             &broca_wire::broca_role_describe(env!("CARGO_PKG_VERSION")).role,
             |model| {
+                let selected = self
+                    .resolve_model_selection(catalog.as_ref()?, model, listing, None)
+                    .ok()?;
                 if self.provider_base_url.is_none() {
                     let vault = self.vault.as_ref()?;
                     let listing = listing?;
                     let key = broca_module_serve::auth_routing::resolve_credential_id(
                         &model.provider,
-                        Some(default_method(listing, &model.provider)?),
+                        Some(selected.method?),
                         None,
                         &vault.methods,
                         FALLBACK_METHOD,
@@ -233,9 +290,7 @@ impl LiveLoopExecutor {
                         return None;
                     }
                 }
-                self.resolve_model_selection(catalog.as_ref()?, model, listing, None)
-                    .ok()
-                    .map(|selection| selection.wire())
+                Some(selected.wire())
             },
         )?;
         if let Some(model) = &selection {

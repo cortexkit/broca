@@ -233,8 +233,12 @@ Credential keys resolve from the daemon's cached `credential.list_scoped` rows, 
 `auth-methods.json` or `vault.credential_ids`. Those obsolete settings are ignored with one
 boot warning each and can be deleted. Active exact ids win; otherwise one row must name both
 the method and the catalog provider in `provider_ids` (not the vendor `provider` field).
-Retired rows and rows without `provider_ids` are not eligible. Without an explicit method,
-the default order is `chatgpt`, `oauth`, `antigravity`, then `apikey` among eligible methods.
+Retired rows and rows without `provider_ids` are not eligible. For `google`, the selected
+model determines the sign-in: a direct Gemini API model uses a paid API key, and a Code
+Assist model uses Antigravity. This also applies to saved model choices. An incompatible
+sign-in is refused; a failed subscription does not fall back to a paid key.
+Where the model does not specify a route and the caller did not specify a method, the default
+order is `chatgpt`, `oauth`, `antigravity`, then `apikey` among eligible methods.
 Frozen vault ids are reused on resume; older selections without a resolved id look up their
 frozen key by the same row rule, without changing their method.
 

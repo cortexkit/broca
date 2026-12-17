@@ -10,20 +10,26 @@ use broca_wire::head_import::SealMoveList;
 impl LiveLoopExecutor {
     /// Infers the wire family from configuration alone. A move has
     /// not admitted a send yet and must not allocate an account or look up a secret.
-    pub(super) fn default_compaction_auth_method(&self, provider: &str) -> Option<AuthMethod> {
-        self.vault
+    pub(super) fn default_compaction_auth_method(
+        &self,
+        provider: &str,
+        model: &str,
+    ) -> Result<Option<AuthMethod>, String> {
+        let method = self.model_auth_method(provider, model, None)?;
+        Ok(self
+            .vault
             .as_ref()
             .filter(|_| self.provider_base_url.is_none())
             .map(|vault| {
                 broca_module_serve::auth_routing::resolve_credential_id(
                     provider,
-                    None,
+                    method,
                     None,
                     &vault.methods,
                     FALLBACK_METHOD,
                 )
                 .method
-            })
+            }))
     }
 
     pub(super) async fn resolve_move_setup(
@@ -35,7 +41,8 @@ impl LiveLoopExecutor {
             model_id: request.model.model.clone(),
         };
         let id = format!("{}/{}", model.provider_module_id, model.model_id);
-        let auth_method = self.default_compaction_auth_method(&model.provider_module_id);
+        let auth_method =
+            self.default_compaction_auth_method(&model.provider_module_id, &model.model_id)?;
         let family_override = auth_method.and_then(family_for_method);
         let options = ResolveOptions {
             auth_method,

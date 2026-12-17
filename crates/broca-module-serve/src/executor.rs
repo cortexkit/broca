@@ -2500,13 +2500,18 @@ impl LiveLoopExecutor {
             }
         };
         let auth_context = episode_auth_context(fresh_episode, prior_run.is_some());
-        let (pinned_method, pinned_account) =
-            match caller_auth_for_episode(job.auth.as_ref(), auth_context) {
-                Ok(pin) => pin,
-                Err(error) => {
-                    return Err(error);
-                }
-            };
+        let (caller_method, pinned_account) =
+            caller_auth_for_episode(job.auth.as_ref(), auth_context)?;
+        let pinned_method = if fresh_episode {
+            self.model_auth_method(
+                &job.req.model.provider_module_id,
+                &job.req.model.model_id,
+                caller_method,
+            )
+            .map_err(RunError::Config)?
+        } else {
+            caller_method
+        };
         // On a RESUME, re-use the credential the prior run FROZE (read from the durable
         // RunConfig of the last episode) — never re-resolve the method from config/router
         // (a drift would change the wire family and bust the cache). A NEW episode
@@ -4455,7 +4460,7 @@ impl RunExecutor for LiveLoopExecutor {
         &self,
         model: &cortexkit_role_llm_runner::head_selection::PlanModel,
     ) -> Result<Option<u64>, String> {
-        let method = self.default_compaction_auth_method(&model.provider);
+        let method = self.default_compaction_auth_method(&model.provider, &model.model)?;
         broca_catalog::live::episode_context_limit(
             &format!("{}/{}", model.provider, model.model),
             self.provider_base_url.as_deref(),
@@ -4547,6 +4552,13 @@ impl RunExecutor for LiveLoopExecutor {
         let method = if self.provider_base_url.is_some() {
             None
         } else {
+            let pin = plan_selection::route_method(
+                &catalog,
+                &request.model.provider_module_id,
+                &request.model.model_id,
+                pin,
+            )
+            .map_err(RunError::Config)?;
             self.vault
                 .as_ref()
                 .map(|vault| {
@@ -4561,7 +4573,12 @@ impl RunExecutor for LiveLoopExecutor {
                 })
                 .or(pin)
         };
-        let catalog_family = if catalog
+        let catalog_family = if method == Some(AuthMethod::Antigravity)
+            && request.model.provider_module_id == "google"
+        {
+            // Code Assist uses its own endpoint rather than the Gemini API endpoint.
+            WireFamilyId::GoogleCodeAssist
+        } else if catalog
             .routing_facts(&request.model.provider_module_id, &request.model.model_id)
             .is_some()
         {
