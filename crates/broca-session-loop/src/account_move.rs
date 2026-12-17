@@ -261,6 +261,10 @@ pub(crate) async fn at_wall<W: Writer, P, T>(
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct QuotaWall {
     pub attempt_seq: u64,
+    /// A routing approval covers the move, not a step exempted on the first sign-in.
+    /// Earlier pauses did not distinguish an exemption from a completed check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_checked: Option<bool>,
     account: Option<String>,
     limit_window: String,
     resets_at_ms: Option<u64>,
@@ -280,6 +284,7 @@ impl QuotaWall {
             .filter(|window| CONTINUED_WINDOWS.contains(window))?;
         Some(Self {
             attempt_seq: limited.seq,
+            step_checked: None,
             account: limited.attempt.served_account_ref.clone(),
             limit_window: window.to_owned(),
             resets_at_ms: limit.resets_at_ms,
@@ -748,6 +753,25 @@ mod tests {
     use serde_json::json;
 
     const NOW: u64 = 1_000_000;
+
+    #[test]
+    fn spend_limit_wall_preserves_whether_the_step_was_checked() {
+        let legacy = json!({
+            "attempt_seq": 12, "account": "fixture", "limit_window": "five_hour",
+            "resets_at_ms": null, "observed_at_ms": NOW, "retry_after_s": null
+        });
+        for checked in [None, Some(false), Some(true)] {
+            let mut stored = legacy.clone();
+            if let Some(checked) = checked {
+                stored["step_checked"] = json!(checked);
+            }
+            let wall: QuotaWall = serde_json::from_value(stored.clone()).unwrap();
+            assert_eq!(serde_json::to_value(wall).unwrap(), stored);
+        }
+        let mut malformed = legacy;
+        malformed["step_checked"] = json!("false");
+        assert!(serde_json::from_value::<QuotaWall>(malformed).is_err());
+    }
 
     fn refrozen(run_id: &str) -> Record {
         Record::AuthRefrozen(AuthRefrozen {

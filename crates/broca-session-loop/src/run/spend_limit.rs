@@ -428,7 +428,10 @@ pub(super) async fn wake<W: Writer, P: Provider, T>(
             .await?
             {
                 Some(AtWall::Moved(moved)) => {
-                    budget.continuation_ready(step);
+                    // Legacy runs checked all accounts of a provider and method alike.
+                    if wall.step_checked != Some(false) {
+                        budget.continuation_ready(step);
+                    }
                     Wake::Ready(Some(moved))
                 }
                 Some(AtWall::Held(answer)) => {
