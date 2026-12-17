@@ -359,14 +359,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 });
             }
         }
-        let restart_cancelling = resume
-            && cancel.is_cancelled()
-            && self
-                .session
-                .operations()
-                .run
-                .as_ref()
-                .is_some_and(|run| run.paused == Some(broca_protocol::PauseReason::Restart));
+        let cancelling_pause = if resume && cancel.is_cancelled() {
+            self.unfinished_run().and_then(|run| run.paused)
+        } else {
+            None
+        };
         // Replacing a run whose task is still out would drop its handle, so its end would
         // never reach `finish_run`.
         debug_assert!(
@@ -376,7 +373,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let done = tokio::spawn(async move { executor.execute_on_store(job, out).await });
         self.run = Some(ActiveRun {
             restart_from_seq: self.restart_admitting.then(|| self.session.next_seq()),
-            restart_cancelling,
+            cancelling_pause,
             one_shot: one_shot || self.one_shot_runs.contains(&run_id),
             account_limit_resume: false,
             preserve_auth_pause: mode == StoreRunMode::ProbeSignIn,

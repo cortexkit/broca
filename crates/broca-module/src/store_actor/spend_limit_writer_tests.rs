@@ -98,6 +98,8 @@ enum Lane {
 }
 
 struct Executor {
+    cancel_on_entry: std::sync::atomic::AtomicBool,
+    fail_cancellation: std::sync::atomic::AtomicBool,
     pause_return: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     budget: Arc<Budget>,
     lane: Lane,
@@ -242,6 +244,18 @@ impl RunExecutor for Executor {
             ..
         } = job;
         let fresh = mode == StoreRunMode::Fresh;
+        if fresh && self.cancel_on_entry.swap(false, Ordering::SeqCst) {
+            control.cancel.as_ref().unwrap().cancel();
+        }
+        if mode == StoreRunMode::Resume && self.fail_cancellation.swap(false, Ordering::SeqCst) {
+            assert!(control.cancel.as_ref().unwrap().is_cancelled());
+            return StoreRunEnd {
+                parts,
+                result: Err(StoreRunError::Loop(broca_session_loop::LoopError::Parts(
+                    "injected error while ending a paused run".into(),
+                ))),
+            };
+        }
         let recheck = mode == StoreRunMode::RecheckSpendLimit;
         let checks = if recheck {
             self.rechecks.fetch_add(1, Ordering::SeqCst) + 1
@@ -336,6 +350,15 @@ impl RunExecutor for Executor {
             if let Some((ready, release)) = gate {
                 ready.send(()).unwrap();
                 release.await.unwrap();
+                if recheck {
+                    // Fail the job while leaving the durable pause and the writer intact.
+                    return StoreRunEnd {
+                        parts,
+                        result: Err(StoreRunError::Loop(broca_session_loop::LoopError::Parts(
+                            "injected recheck read error".into(),
+                        ))),
+                    };
+                }
             }
         }
         StoreRunEnd { parts, result }
@@ -377,6 +400,8 @@ impl Fixture {
         let bus = Arc::new(Bus::default());
         crate::store_run_events::observe(&mut session, &bind(), bus.clone());
         let executor = Arc::new(Executor {
+            cancel_on_entry: Default::default(),
+            fail_cancellation: Default::default(),
             pause_return: Mutex::new(None),
             budget: Arc::new(Budget {
                 replies: Mutex::new(replies.into()),
@@ -738,6 +763,23 @@ async fn spend_limit_writer_outage_holds_a_definite_pause_but_removal_releases_i
 }
 
 #[tokio::test]
+async fn a_cancelled_spending_start_still_acknowledges_admission() {
+    let mut f = Fixture::new("cancel-at-entry", Lane::Admission, vec![]).await;
+    f.executor.cancel_on_entry.store(true, Ordering::SeqCst);
+    let reply = f.begin(RUN, broca_protocol::Delivery::Queue).await;
+    f.actor.run_to_end().await;
+    assert!(matches!(reply.await.unwrap(), SendOutcome::Active { run_id, .. } if run_id.0==RUN));
+    let run = f.actor.session.operations().run.as_ref().unwrap();
+    assert_eq!(
+        run.finished,
+        Some(broca_protocol::RunFinishReason::Cancelled)
+    );
+    assert_eq!(run.paused, None);
+    assert_eq!(f.count_sends(), 0);
+    assert_eq!(f.executor.rechecks.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn spend_limit_stop_after_the_executor_decided_to_park_is_not_lost() {
     use broca_records::record::RunCancelAt;
     for at in [
@@ -745,63 +787,131 @@ async fn spend_limit_stop_after_the_executor_decided_to_park_is_not_lost() {
         Some(RunCancelAt::Now),
         Some(RunCancelAt::StepBoundary),
     ] {
-        let mut f = Fixture::new("cancel-handback", Lane::Admission, vec![]).await;
-        let (ready, mut parked) = oneshot::channel();
-        let (release, wait) = oneshot::channel();
-        *f.executor.pause_return.lock().unwrap() = Some((ready, wait));
-        let started = f.begin(RUN, broca_protocol::Delivery::Queue).await;
-        // Let the loop finish deciding what to return. The actor can still take a
-        // command before the task hands back its result.
-        loop {
-            let active = f.actor.run.as_mut().unwrap();
-            tokio::select! {
-                ready = &mut parked => { ready.unwrap(); break; }
-                req = active.link.next() => f.actor.serve_request(req.unwrap()).await,
-            }
-        }
-        assert!(matches!(started.await.unwrap(), SendOutcome::Active { .. }));
-        assert_eq!(
-            f.actor.session.operations().run.as_ref().unwrap().paused,
-            Some(PauseReason::SpendLimit)
-        );
-        if let Some(point) = at {
-            assert_eq!(
-                f.actor.cancel(&RunId(RUN.into()), point).await,
-                CancelOutcome::Ack
-            );
-        } else {
-            let reply = f
-                .begin("replacement", broca_protocol::Delivery::Interrupt)
-                .await;
-            let queued = reply.await.unwrap();
-            assert!(matches!(queued, SendOutcome::Pending { .. }), "{queued:?}");
-        }
-        release.send(()).unwrap();
-        f.actor.run_to_end().await;
-        let records = f.actor.session.open_log_records().await.unwrap();
-        let terminal: Vec<_> = records
-            .iter()
-            .filter_map(|(_, r)| match r {
-                Record::RunEnd(end) if end.run_id == RUN => Some(end.reason),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            terminal,
-            [broca_protocol::RunFinishReason::Cancelled],
-            "Stop ({at:?}) or the queued interrupt must finish the original turn exactly once"
-        );
-        assert_eq!(f.count_sends(), 0);
-        assert_eq!(f.executor.rechecks.load(Ordering::SeqCst), 0);
-        assert!(f.actor.session.operations().queue.is_empty());
-        if at.is_some() {
-            assert!(f.actor.spend_deadline().is_none());
-        } else {
-            let run = f.actor.session.operations().run.as_ref().unwrap();
-            assert_eq!(run.run_id, "replacement");
-            assert_eq!(run.paused, Some(PauseReason::SpendLimit));
+        check_handoff(at, false).await;
+    }
+}
+
+#[tokio::test]
+async fn spend_limit_stop_during_a_failed_recheck_still_ends_the_turn() {
+    use broca_records::record::RunCancelAt;
+    for at in [RunCancelAt::Now, RunCancelAt::StepBoundary] {
+        check_handoff(Some(at), true).await;
+    }
+}
+
+#[tokio::test]
+async fn spend_limit_interrupt_during_a_failed_recheck_starts_the_replacement() {
+    check_handoff(None, true).await;
+}
+
+async fn check_handoff(at: Option<broca_records::record::RunCancelAt>, failed_recheck: bool) {
+    let label = match (failed_recheck, at.is_some()) {
+        (false, _) => "cancel-handback",
+        (true, true) => "cancel-recheck",
+        (true, false) => "interrupt-recheck",
+    };
+    let mut f = Fixture::new(label, Lane::Admission, vec![]).await;
+    if failed_recheck {
+        f.start().await;
+        f.actor.arm_spend_limit(true).await;
+    }
+    let (ready, mut parked) = oneshot::channel();
+    let (release, wait) = oneshot::channel();
+    *f.executor.pause_return.lock().unwrap() = Some((ready, wait));
+    let started = if failed_recheck {
+        f.actor.wake_spend_limit().await;
+        None
+    } else {
+        Some(f.begin(RUN, broca_protocol::Delivery::Queue).await)
+    };
+    // Let the loop finish deciding what to return. The actor can still take a
+    // command before the task hands back its result.
+    loop {
+        let active = f.actor.run.as_mut().unwrap();
+        tokio::select! {
+            ready = &mut parked => { ready.unwrap(); break; }
+            req = active.link.next() => f.actor.serve_request(req.unwrap()).await,
         }
     }
+    if let Some(started) = started {
+        assert!(matches!(started.await.unwrap(), SendOutcome::Active { .. }));
+    }
+    assert_eq!(
+        f.actor.session.operations().run.as_ref().unwrap().paused,
+        Some(PauseReason::SpendLimit)
+    );
+    if let Some(point) = at {
+        assert_eq!(
+            f.actor.cancel(&RunId(RUN.into()), point).await,
+            CancelOutcome::Ack
+        );
+    } else {
+        let reply = f
+            .begin("replacement", broca_protocol::Delivery::Interrupt)
+            .await;
+        let queued = reply.await.unwrap();
+        assert!(matches!(queued, SendOutcome::Pending { .. }), "{queued:?}");
+    }
+    release.send(()).unwrap();
+    f.actor.run_to_end().await;
+    let records = f.actor.session.open_log_records().await.unwrap();
+    let terminal: Vec<_> = records
+        .iter()
+        .filter_map(|(_, r)| match r {
+            Record::RunEnd(end) if end.run_id == RUN => Some(end.reason),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        terminal,
+        [broca_protocol::RunFinishReason::Cancelled],
+        "Stop ({at:?}) or the queued interrupt must finish the original turn exactly once"
+    );
+    assert_eq!(f.count_sends(), 0);
+    assert_eq!(
+        f.executor.rechecks.load(Ordering::SeqCst),
+        usize::from(failed_recheck)
+    );
+    assert!(f.actor.session.operations().queue.is_empty());
+    if at.is_some() {
+        assert!(f.actor.spend_deadline().is_none());
+    } else {
+        let run = f.actor.session.operations().run.as_ref().unwrap();
+        assert_eq!(run.run_id, "replacement");
+        assert_eq!(run.paused, Some(PauseReason::SpendLimit));
+    }
+}
+
+#[tokio::test]
+async fn spend_limit_failed_cancellation_waits_for_reopen_instead_of_spinning() {
+    let mut f = Fixture::new("cancel-failed", Lane::Admission, vec![]).await;
+    f.start().await;
+    assert!(f.actor.spend_deadline().is_some());
+    f.executor.fail_cancellation.store(true, Ordering::SeqCst);
+    let interrupt = f
+        .begin("replacement", broca_protocol::Delivery::Interrupt)
+        .await;
+    assert!(matches!(
+        interrupt.await.unwrap(),
+        SendOutcome::Pending { .. }
+    ));
+    f.actor.run_current_to_end().await;
+    assert!(!f.executor.fail_cancellation.load(Ordering::SeqCst));
+    assert!(f.actor.interrupt_waits_on_pause());
+    assert!(f.actor.run.is_none(), "do not start the failed job again");
+    assert!(
+        f.actor.spend_deadline().is_none(),
+        "the old turn cannot wake ahead of its replacement"
+    );
+
+    let mut f = f.reopen().await;
+    f.actor.run_to_end().await;
+    let records = f.actor.session.open_log_records().await.unwrap();
+    assert_eq!(records.iter().filter(|(_,r)| matches!(r, Record::RunEnd(end) if end.run_id == RUN && end.reason == broca_protocol::RunFinishReason::Cancelled)).count(), 1);
+    assert_eq!(f.actor.unfinished_run().unwrap().run_id, "replacement");
+    assert!(f.actor.spend_deadline().is_some());
+    assert_eq!(f.count_sends(), 0);
+    assert_eq!(f.executor.rechecks.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

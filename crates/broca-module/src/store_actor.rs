@@ -329,7 +329,8 @@ enum Exit {
 /// The run the session is running.
 struct ActiveRun {
     restart_from_seq: Option<u64>,
-    restart_cancelling: bool,
+    /// The pause this task was started specifically to cancel, not a Stop it received later.
+    cancelling_pause: Option<broca_protocol::PauseReason>,
     run_id: RunId,
     one_shot: bool,
     account_limit_resume: bool,
@@ -3427,7 +3428,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 });
             }
         }
-        if active.restart_cancelling
+        if active.cancelling_pause == Some(broca_protocol::PauseReason::Restart)
             && self
                 .session
                 .operations()
@@ -3438,7 +3439,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             tracing::info!(target: "lifecycle", session = %broca_core::session_addr(&self.key),
                 run_id = %active.run_id.0, outcome = "cancelled",
                 "store restart resume outcome");
-            active.restart_cancelling = false;
+            active.cancelling_pause = None;
         }
         if self.restart_admitting
             && self.session.operations().run.as_ref().is_some_and(|run| {
@@ -3710,16 +3711,21 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         // to; closing now deletes it, so the address reads as having no session at once, not
         // after the idle timeout.
         self.close_when_idle = one_shot_ended || self.created_and_untouched();
-        // Stop or an interrupt can land after the loop's last cancellation check.
-        // Before arming a spending timer, honor the same durable requests that
-        // recovery would act on if the session reopened here.
-        if spend_paused
-            && (self.interrupt_waits_on_pause()
-                || self
-                    .unfinished_run()
-                    .is_some_and(|run| run.cancel.is_some()))
+        // A recheck can fail before it reports the pause. The durable Stop or
+        // interrupt still wins over another spending check, just as on reopen.
+        if !self.session.poisoned()
+            && self.unfinished_run().is_some_and(|run| {
+                run.run_id == active.run_id.0
+                    && run.paused == Some(broca_protocol::PauseReason::SpendLimit)
+                    && (run.cancel.is_some() || self.interrupt_waits_on_pause())
+            })
         {
-            self.end_paused().await;
+            self.spend_limit_timer = None;
+            // If cancellation itself failed, leave recovery to the next open
+            // rather than spawning the same failed job in a loop.
+            if active.cancelling_pause.is_none() {
+                self.end_paused().await;
+            }
             return;
         }
         self.rearm_after_park().await;
