@@ -148,8 +148,9 @@ crate::message! {
         /// Random, minted when the session is created; it never changes.
         2 req session_id: Id128,
         3 req triple: SessionTriple,
-        /// Random, minted when the session is created and again at every restore.
+        /// Random, minted at creation and again when backup repair replaces history.
         4 req incarnation: Id128,
+        /// The served history floor; backup repair can raise it above the version in the log.
         5 req history_version: u64,
         6 req residence: Residence,
         /// The must-understand record kinds this session has ever written.

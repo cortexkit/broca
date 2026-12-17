@@ -3101,10 +3101,13 @@ Restore deletes nothing, and refuses a session that fails to load for any other 
 head or open log that fails its checks, or a recovery in progress. A session an actor still
 serves is reported busy and left alone; run the command again once it has been idle. The next
 load treats a restored session as after a crash: a seal the restored version hadn't
-committed, whose intent record ends its log, is undone, a torn tail is cut, and an unfinished run ends interrupted, with calls whose results are
-missing left indeterminate and never sent again. A message id is never reused, since each
-load starts a new writer generation, and a subscriber's cursor past the restored end, or on a
-record that is now another, is refused `cursor_expired`.
+committed, whose intent record ends its log, is undone, a torn tail is cut, and an unfinished run
+ends interrupted, with calls whose results are missing left indeterminate and never sent again.
+A message id is never reused, since each load starts a new writer generation. When repair rolls
+back a head or cuts a log, the repaired head records a sequence floor above the records the backup
+holds, so the reopened session does not reuse their tool-call keys. It also gives the history a
+new incarnation and history version: the runner refuses an old subscribe cursor with
+`cursor_expired` and an `after_mid` read with the old history version with `history_changed`.
 
 The command prints one line per session (`--json-events`: one JSON object, the line in its
 `report` field) and exits 0 when every session was kept or restored, 1 otherwise:

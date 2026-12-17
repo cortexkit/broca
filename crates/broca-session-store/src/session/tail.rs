@@ -125,7 +125,7 @@ impl<B: SessionBackend> StoredLedger<B> {
         };
         let OpenRead {
             records,
-            state,
+            mut state,
             last_seq,
             attempts,
         } = ledger.scan_open(true, Some(project)).await?;
@@ -141,6 +141,10 @@ impl<B: SessionBackend> StoredLedger<B> {
                 }
             }
         }
+        state.operational.history_version = state
+            .operational
+            .history_version
+            .max(ledger.head.history_version);
         Ok(Some(ProjectedLedger {
             next_seq: replay_next_seq(&ledger.head, state.next_seq, last_seq),
             ledger,

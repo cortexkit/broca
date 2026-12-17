@@ -919,7 +919,7 @@ impl<B: SessionBackend> Session<B> {
         let Folds {
             next_seq: checkpoint_next_seq,
             conversation,
-            operations,
+            mut operations,
             open_ids,
             window,
             mut kept,
@@ -929,6 +929,7 @@ impl<B: SessionBackend> Session<B> {
             reply_fallbacks,
             ..
         } = *folds;
+        operations.history_version = operations.history_version.max(head.history_version);
         let next_seq = replay_next_seq(&head, checkpoint_next_seq, read.last_seq);
         kept.loaded(next_seq);
         let session = Self {

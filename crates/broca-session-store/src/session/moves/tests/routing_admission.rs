@@ -473,13 +473,14 @@ fn routing_admission_restore_does_not_fence_a_discarded_batch() {
         let Restored::Repaired {
             from,
             to,
-            written: None,
+            written: Some(written),
             cut: Some(cut),
         } = restored
         else {
-            panic!("expected only a log cut, got {restored:?}");
+            panic!("expected a log cut under a new head, got {restored:?}");
         };
         assert_eq!((from, to), (stale, stale));
+        assert_eq!(written, stale + 1);
         assert_eq!(cut.first_cut, first);
         assert_eq!(cut.record, first + 1);
         assert!(!store.has_feature(FEATURE).unwrap());
@@ -487,10 +488,12 @@ fn routing_admission_restore_does_not_fence_a_discarded_batch() {
             .await
             .unwrap();
         assert!(opened.ledger_record(first).await.unwrap().is_none());
-        assert_eq!(
-            store.read_stored_head(&addr()).unwrap().unwrap(),
-            (before, stale)
-        );
+        let (mut expected, _) = crate::head::open(&before, &key).unwrap();
+        assert_ne!(opened.head().incarnation, expected.incarnation);
+        expected.incarnation = opened.head().incarnation;
+        expected.history_version += 1;
+        expected.next_seq = first + 2;
+        assert_eq!(opened.head(), &expected);
     });
 }
 

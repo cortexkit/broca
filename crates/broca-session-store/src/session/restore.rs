@@ -23,6 +23,8 @@
 //!   backup lacks, the log is cut back to where the batch holding the first such record starts.
 //!   Everything the kept records name was written before them, so the prefix is complete. The
 //!   bytes cut are kept in a file beside the log, `<log>.restore-cut-<ms>`, never deleted.
+//! - **A new read identity.** A rollback or a log cut publishes a new incarnation and history
+//!   version, and keeps the writer's sequence floor above the records the backup still holds.
 //!
 //! Restore deletes nothing. Loading the session afterwards treats it as after a crash: a seal
 //! whose intent ends the log is undone, a torn tail is cut, and the module ends an unfinished run
@@ -30,7 +32,10 @@
 //! session unrecoverable, reported with what is lacking, and nothing changes.
 
 use std::path::PathBuf;
-use std::{collections::BTreeMap, sync::Mutex};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Mutex,
+};
 
 use broca_records::floor::ROUTING_ADMISSION_FEATURE;
 use sha2::{Digest as _, Sha256};
@@ -45,9 +50,10 @@ use crate::codec::{hex, Id128, Message as _};
 use crate::damage::{self, Verdict};
 use crate::directory::{DirectoryError, Pages, FANOUT};
 use crate::fold::operations::Operations;
+use crate::frame::{self, FrameRead};
 use crate::head::{self, Head, HeadError, Residence};
 use crate::idindex::{DataPage, IndexError, IndexPages, IndexRoot, RefPage};
-use crate::keys::{DataKey, DeploymentKey};
+use crate::keys::{random_id, DataKey, DeploymentKey};
 use crate::log::ReadLog;
 use crate::record::{
     EnrolledEntries, ImportReceipt, ImportedIdMap, ImportedIds, MediaObject, PartRef, Record,
@@ -858,6 +864,101 @@ pub async fn restore(
     restore_with(store, addr, deployment, now_ms, true).await
 }
 
+/// Authenticated frame headers show which sequences a discarded log used, even if a record
+/// cannot be decoded or a file it names is missing.
+fn highest_frame_seq(mut bytes: &[u8], head: &Head, key: &DataKey, log: &Id128) -> u64 {
+    let bind = log_bind(&head.session_id, log);
+    let key = key.frame_key();
+    let mut highest = 0;
+    while !bytes.is_empty() {
+        match frame::open(bytes, |id| (id == key.id()).then_some(&key), &bind) {
+            Ok(FrameRead::Frame { header, len, .. }) => {
+                highest = highest.max(header.seq);
+                bytes = &bytes[len..];
+            }
+            // Damage to an earlier frame doesn't make a later authenticated sequence reusable.
+            _ => bytes = &bytes[1..],
+        }
+    }
+    highest
+}
+
+/// The backup may hold a later head or a log newer than its head's recorded next sequence.
+/// Bound the repaired writer by both, before cutting away any of that evidence.
+async fn repair_floors(
+    store: &LocalBackend,
+    addr: &SessionAddr,
+    deployment: &DeploymentKey,
+    current: (Version, &[u8]),
+    kept: &[Version],
+    chosen: &Complete,
+) -> Result<(u64, u64), RestoreError> {
+    let mut next_seq = chosen.head.next_seq;
+    let mut history_version = chosen.head.history_version;
+    let mut seen_logs = BTreeSet::new();
+    if let Some(seq) = chosen.log.as_ref().and_then(|log| log.read.last_seq) {
+        next_seq = next_seq.max(seq.saturating_add(1));
+    }
+    for version in
+        std::iter::once(current.0).chain(kept.iter().copied().filter(|v| *v != current.0))
+    {
+        let stored;
+        let bytes = if version == current.0 {
+            current.1
+        } else {
+            stored = match store.read_head_version(addr, version) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) | Err(BackendError::Corrupt(_)) => continue,
+                Err(error) => return Err(error.into()),
+            };
+            &stored
+        };
+        let Ok((head, key)) = head::open(bytes, deployment) else {
+            continue;
+        };
+        if head.triple != chosen.head.triple {
+            continue;
+        }
+        // After-message reads only pass the history version, even across incarnations.
+        history_version = history_version.max(head.history_version);
+        if head.session_id != chosen.head.session_id {
+            continue;
+        }
+        next_seq = next_seq.max(head.next_seq);
+        let Some(open) = &head.open_log else {
+            continue;
+        };
+        if !seen_logs.insert(open.change) {
+            continue;
+        }
+        // A log absent from the backup can only be bounded by its head's saved sequence floor.
+        let end = match store.log_end(addr, &open.change).await {
+            Ok(end) => end,
+            Err(BackendError::NoSuchLog) => continue,
+            Err(error) => return Err(error.into()),
+        };
+        // The chosen log's complete batches have already been checked; only scan its torn tail.
+        let start = chosen
+            .log
+            .as_ref()
+            .filter(|log| log.id == open.change)
+            .map_or(0, |log| log.read.complete_through);
+        if start == end {
+            continue;
+        }
+        let bytes = store.read_log(addr, &open.change, start..end).await?;
+        let seq = highest_frame_seq(&bytes, &head, &key, &open.change);
+        next_seq = next_seq.max(seq.saturating_add(1));
+    }
+    if next_seq == u64::MAX {
+        return Err(BackendError::Corrupt("the restore sequence floor is exhausted").into());
+    }
+    let history_version = history_version.checked_add(1).ok_or(BackendError::Corrupt(
+        "the restore history version is exhausted",
+    ))?;
+    Ok((next_seq, history_version))
+}
+
 /// [`restore`], cutting a version's open log only with `cut_logs`. Without it a version whose
 /// open log names a file the backup lacks isn't complete: how restore would judge a backup if it
 /// could only choose a version, which the tests compare against.
@@ -892,9 +993,9 @@ async fn restore_with(
             {
                 return Ok(Restored::Kept { version: current });
             }
-            chosen = Some((current, current_bytes, complete));
+            chosen = Some((current, current_bytes.clone(), complete));
         }
-        Ok(complete) if cut_logs => chosen = Some((current, current_bytes, complete)),
+        Ok(complete) if cut_logs => chosen = Some((current, current_bytes.clone(), complete)),
         Ok(complete) => lacking.push((current, lacking_in(&complete))),
         Err(Stop::Found(Finding::Lacks(what))) => lacking.push((current, what)),
         // Only a session that lacks a file is restore's to repair.
@@ -929,24 +1030,9 @@ async fn restore_with(
     let Some(chosen) = chosen else {
         return Ok(Restored::Unrecoverable { lacking });
     };
-    let (version, mut bytes, mut complete) = chosen;
-    let fence_root = || -> Result<(), RestoreError> {
-        if complete.requires_admission_feature() {
-            // A readable marker may have been renamed without a successful directory sync.
-            store.require_features(&[ROUTING_ADMISSION_FEATURE])?;
-            // A prior successful floor write may be cached, but restore must verify that
-            // the state root now contains the marker before publishing a repaired head.
-            if !store.has_feature(ROUTING_ADMISSION_FEATURE)? {
-                return Err(BackendError::Corrupt(
-                    "the saved spending request format marker was not installed",
-                )
-                .into());
-            }
-        }
-        Ok(())
-    };
+    let (version, bytes, mut complete) = chosen;
     let reseal = complete.needs_admission_head_fence();
-    let cut = match &complete.log {
+    let prefix = match &complete.log {
         Some(OpenLogRead {
             id,
             read,
@@ -983,38 +1069,74 @@ async fn restore_with(
                     reason: format!("its open log cut back to {at} bytes doesn't load: {error:?}"),
                 });
             }
-            fence_root()?;
-            let was = store.log_end(addr, id).await?;
-            let sidecar = store.cut_log(addr, id, at, now_ms)?;
-            Some(LogCut {
-                log: *id,
-                record: read.records[*index].0,
-                lacking: what.clone(),
-                first_cut: read.records[read.batches[batch].start].0,
+            Some((
+                *id,
+                read.records[*index].0,
+                what.clone(),
+                read.records[read.batches[batch].start].0,
                 at,
-                was,
-                sidecar,
-            })
+                store.log_end(addr, id).await?,
+            ))
         }
-        _ => {
-            fence_root()?;
-            None
-        }
+        _ => None,
     };
+    let replaces_history = version != current || prefix.is_some();
+    if replaces_history {
+        let (next_seq, history_version) = repair_floors(
+            store,
+            addr,
+            deployment,
+            (current, &current_bytes),
+            &kept,
+            &complete,
+        )
+        .await?;
+        complete.head.next_seq = next_seq;
+        complete.head.history_version = history_version;
+        complete.head.incarnation = random_id();
+    }
+    if complete.requires_admission_feature() {
+        // A readable marker may have been renamed without a successful directory sync.
+        store.require_features(&[ROUTING_ADMISSION_FEATURE])?;
+        // A prior successful floor write may be cached, but restore must verify that
+        // the state root now contains the marker before publishing a repaired head.
+        if !store.has_feature(ROUTING_ADMISSION_FEATURE)? {
+            return Err(BackendError::Corrupt(
+                "the saved spending request format marker was not installed",
+            )
+            .into());
+        }
+    }
     if reseal {
         complete
             .head
             .features
             .push(ROUTING_ADMISSION_FEATURE.to_owned());
         complete.head.features.sort_unstable();
-        bytes = head::seal(&complete.head, &complete.key);
     }
-    let written = if version == current && !reseal {
-        None
-    } else {
+    let written = if replaces_history || reseal {
+        // Commit the floor before truncating, so a failed restore cannot erase the only upper
+        // bound on the sequences already issued. A retry can still inspect the uncut log.
         let next = kept.iter().copied().fold(current, Version::max) + 1;
+        let bytes = head::seal(&complete.head, &complete.key);
         store.write_head(addr, &bytes, Some(current), next).await?;
         Some(next)
+    } else {
+        None
+    };
+    let cut = if let Some((log, record, lacking, first_cut, at, was)) = prefix {
+        let sidecar = store.cut_log(addr, &log, at, now_ms)?;
+        Some(LogCut {
+            log,
+            record,
+            lacking,
+            first_cut,
+            at,
+            was,
+            sidecar,
+        })
+    } else {
+        None
     };
     if let Some(finding) = check(store, addr, deployment).await? {
         let what = match finding {

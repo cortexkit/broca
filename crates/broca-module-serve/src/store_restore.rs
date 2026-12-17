@@ -343,7 +343,7 @@ impl Report {
                 if let Some(written) = written {
                     self.fields.insert("written_version".into(), json!(written));
                     if from == to {
-                        said.push(format!("restored format protection at version {written}"));
+                        said.push(format!("published repaired head at version {written}"));
                     } else {
                         said.push(format!(
                             "rolled back from version {from} to version {to}, written as version {written}"

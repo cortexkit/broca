@@ -129,5 +129,12 @@ fn routing_admission_format_repair_keeps_the_existing_restore_outcomes() {
     });
     assert_eq!(cut["outcome"], "log_cut");
     assert_eq!(cut["cut"]["sidecar"], "/s/logs/ab12/11.restore-cut-42");
-    assert!(!cut["report"].as_str().unwrap().contains("rolled back"));
+    assert_eq!(cut["written_version"], 10);
+    assert_eq!(
+        cut["report"],
+        "durable ab12 (ses_head): published repaired head at version 10; \
+         log 11111111111111111111111111111111 cut at record 8, since record 9 names medium \
+         1111/a/x, which the backup lacks; the 60 bytes cut are kept in \
+         /s/logs/ab12/11.restore-cut-42"
+    );
 }

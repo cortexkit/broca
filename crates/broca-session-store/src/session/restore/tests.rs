@@ -8,18 +8,21 @@ use futures::executor::block_on;
 use sha2::{Digest as _, Sha256};
 
 use super::{check, restore, restore_with, Finding, Restored};
-use crate::backend::{LocalBackend, SessionAddr, HEAD_VERSION_KEEP_MS};
+use crate::backend::{LocalBackend, SessionAddr, SessionBackend, HEAD_VERSION_KEEP_MS};
 use crate::codec::{hex, Message as _};
 use crate::head::SessionTriple;
 use crate::keys::{Cipher, DeploymentKey};
 use crate::record::{Input, PartKind, Placement, Record, RunEnd, RunStart};
-use crate::session::{NewInputMedia, Session, SessionError};
+use crate::session::{NewInputMedia, Session, SessionError, StoredLedger};
 use crate::setup::SetupStore;
 
 cipher_tests!(
     a_walk_that_passed_a_seal_rolls_back_to_the_version_before_it,
     a_version_inside_the_grace_keeps_its_files_and_restore_picks_it,
     a_walk_that_passed_a_new_medium_cuts_the_log_before_its_record,
+    a_cut_never_reissues_a_discarded_sequence,
+    a_rollback_never_reissues_a_sequence_from_the_rejected_log,
+    an_interrupted_cut_keeps_its_fence_across_reopen_and_retry,
     a_walk_that_passed_a_new_setup_part_cuts_the_log_before_its_record,
     a_log_read_in_the_middle_of_a_batch_is_kept_as_a_torn_tail,
     a_complete_session_is_kept_and_nothing_is_written,
@@ -212,6 +215,13 @@ fn state<B: crate::backend::SessionBackend>(session: &Session<B>) -> (Vec<u8>, V
     (session.conversation.encode(), session.operations.encode())
 }
 
+/// A repaired prefix keeps its conversation and operation state under a new history version.
+fn repaired_state<B: SessionBackend>(session: &Session<B>) -> (Vec<u8>, Vec<u8>) {
+    let mut operations = session.operations.clone();
+    operations.history_version += 1;
+    (session.conversation.encode(), operations.encode())
+}
+
 /// Two finished runs, the second's input carrying an image.
 async fn history(backend: &LocalBackend, cipher: Cipher) -> Session<&LocalBackend> {
     let mut session = Session::create(backend, addr(), triple(), &deployment(cipher), false)
@@ -264,6 +274,24 @@ fn image_bytes(bytes: &[u8]) -> NewInputMedia {
     }
 }
 
+/// Appends an input medium after the backup has listed files, then finishes the run.
+async fn append_late_medium(session: &mut Session<&LocalBackend>) -> u64 {
+    session
+        .append(&[start("old", Vec::new())], true)
+        .await
+        .unwrap();
+    let bytes = b"not in the backup";
+    session
+        .append_input_media(
+            &[input("old", photo("old request", bytes))],
+            vec![image_bytes(bytes)],
+            true,
+        )
+        .await
+        .unwrap();
+    session.append(&[end("old")], true).await.unwrap()
+}
+
 /// The state of the session loaded from `root` as its next writer would load it.
 fn load(root: &Path, cipher: Cipher) -> Result<(Vec<u8>, Vec<u8>), SessionError> {
     let backend = LocalBackend::new(root);
@@ -281,18 +309,18 @@ fn restore_at(root: &Path, cipher: Cipher) -> Restored {
 /// A walk lists the store, then a seal commits, then the walk reads what it listed: the backup
 /// holds the head the seal wrote, but not the log and segments the seal created. A load of it
 /// refuses by name, older versions notwithstanding. Restore rolls back to the version before the
-/// seal, and the session loads back exactly as it stood then. Without kept versions, the same
-/// backup is unrecoverable.
+/// seal, and the session loads that history under a fresh read identity. Without kept versions,
+/// the same backup is unrecoverable.
 fn a_walk_that_passed_a_seal_rolls_back_to_the_version_before_it(cipher: Cipher) {
     let live = Root::new("live");
     let backend = LocalBackend::new(&live.0);
-    let (walk, before, unsealed) = block_on(async {
+    let (walk, expected, unsealed) = block_on(async {
         let mut session = history(&backend, cipher).await;
-        let before = state(&session);
+        let expected = repaired_state(&session);
         let unsealed = backend.read_stored_head(&addr()).unwrap().unwrap().1;
         let walk = Walk::list(&live.0);
         session.seal(None, 1_000).await.unwrap();
-        (walk, before, unsealed)
+        (walk, expected, unsealed)
     });
     let sealed = backend.read_stored_head(&addr()).unwrap().unwrap().1;
     let copy = Root::new("copy");
@@ -320,7 +348,7 @@ fn a_walk_that_passed_a_seal_rolls_back_to_the_version_before_it(cipher: Cipher)
         }
     );
     let loaded = load(&copy.0, cipher).unwrap();
-    assert_eq!(loaded, before);
+    assert_eq!(loaded, expected);
 
     let Restored::Unrecoverable { lacking } = restore_at(&unversioned.0, cipher) else {
         panic!("a backup without kept versions has nothing to roll back to");
@@ -333,13 +361,13 @@ fn a_walk_that_passed_a_seal_rolls_back_to_the_version_before_it(cipher: Cipher)
 /// A walk lists the store, then a seal commits, then the writer collects a moment before the day
 /// head versions are kept for is over, and only then does the walk read what it listed. The head
 /// version before the seal is still kept, and the collection deleted none of the files it names:
-/// restore rolls back to it, and the session loads back exactly as it stood then.
+/// restore rolls back to it, with a new history version.
 fn a_version_inside_the_grace_keeps_its_files_and_restore_picks_it(cipher: Cipher) {
     let live = Root::new("live");
     let backend = LocalBackend::new(&live.0);
     let (walk, before, unsealed) = block_on(async {
         let mut session = history(&backend, cipher).await;
-        let before = state(&session);
+        let before = repaired_state(&session);
         let unsealed = backend.read_stored_head(&addr()).unwrap().unwrap().1;
         let walk = Walk::list(&live.0);
         session.seal(None, 1_000).await.unwrap();
@@ -369,8 +397,8 @@ fn a_version_inside_the_grace_keeps_its_files_and_restore_picks_it(cipher: Ciphe
 /// A walk lists the store, then a run stores a new medium and appends the input naming it: the
 /// backup's log holds the input, but not the medium. No version can drop the input, since every
 /// version names that log; restore cuts the log back to where the input's batch starts, keeps
-/// the cut bytes beside it, and the session loads back exactly as it stood before. Restore that
-/// could only choose a version finds the same backup unrecoverable.
+/// the cut bytes beside it, and the session loads the retained history under a fresh version.
+/// Restore that could only choose a version finds the same backup unrecoverable.
 fn a_walk_that_passed_a_new_medium_cuts_the_log_before_its_record(cipher: Cipher) {
     let live = Root::new("live");
     let backend = LocalBackend::new(&live.0);
@@ -380,7 +408,7 @@ fn a_walk_that_passed_a_new_medium_cuts_the_log_before_its_record(cipher: Cipher
             .append(&[start("c", Vec::new())], true)
             .await
             .unwrap();
-        let before = state(&session);
+        let before = repaired_state(&session);
         let (log, at) = session.open_log();
         let walk = Walk::list(&live.0);
         let (seq, _) = session
@@ -419,13 +447,14 @@ fn a_walk_that_passed_a_new_medium_cuts_the_log_before_its_record(cipher: Cipher
     let Restored::Repaired {
         from,
         to,
-        written: None,
+        written: Some(written),
         cut: Some(cut),
     } = restore_at(&copy.0, cipher)
     else {
-        panic!("the log is cut, and the head stays");
+        panic!("the log is cut under a new head");
     };
     assert_eq!((from, to), (version, version));
+    assert_eq!(written, version + 1);
     assert_eq!(
         (cut.log, cut.record, cut.first_cut, cut.at, cut.was),
         (log, seq, seq, at, copied_log.len() as u64)
@@ -450,6 +479,151 @@ fn a_walk_that_passed_a_new_medium_cuts_the_log_before_its_record(cipher: Cipher
     assert_eq!(loaded, before);
 }
 
+// Tool dispatch keys include the log sequence. The reopened writer must start above even
+// the records dropped from the backup, not merely above the records it still reads.
+fn a_cut_never_reissues_a_discarded_sequence(cipher: Cipher) {
+    let live = Root::new("live");
+    let backend = LocalBackend::new(&live.0);
+    let copy = Root::new("copy");
+    let restored = LocalBackend::new(&copy.0);
+    block_on(async {
+        let mut session = history(&backend, cipher).await;
+        let old_history_version = session.operations.history_version;
+        let walk = Walk::list(&live.0);
+        let discarded = append_late_medium(&mut session).await;
+        walk.restore_into(&copy.0);
+
+        assert!(matches!(
+            restore(&restored, &addr(), &deployment(cipher), 42)
+                .await
+                .unwrap(),
+            Restored::Repaired { cut: Some(_), .. }
+        ));
+        let mut reopened = Session::load(&restored, addr(), &triple(), &deployment(cipher))
+            .await
+            .unwrap();
+        let first = reopened.append(&[end("old")], true).await.unwrap();
+        assert!(
+            first > discarded,
+            "reopened writer assigned {first}, but discarded history reached {discarded}"
+        );
+        assert!(reopened.operations.history_version > old_history_version);
+    });
+}
+
+fn a_rollback_never_reissues_a_sequence_from_the_rejected_log(cipher: Cipher) {
+    let root = Root::new("rollback-fence");
+    let store = LocalBackend::new(&root.0);
+    let key = deployment(cipher);
+    block_on(async {
+        let mut session = history(&store, cipher).await;
+        let older = session.position().version;
+        session.seal(None, 1_000).await.unwrap();
+        let newer = session.position().version;
+        let missing = session.head().id_index.clone().unwrap();
+        let discarded = [
+            start("discarded-a", Vec::new()),
+            end("discarded-a"),
+            start("discarded-b", Vec::new()),
+            end("discarded-b"),
+        ];
+        let highest = session.append(&discarded, true).await.unwrap() + discarded.len() as u64 - 1;
+        assert!(highest >= session.head().next_seq);
+        drop(session);
+        store.delete_object(&addr(), &missing, newer).await.unwrap();
+
+        assert_eq!(
+            restore(&store, &addr(), &key, 42).await.unwrap(),
+            Restored::Repaired {
+                from: newer,
+                to: older,
+                written: Some(newer + 1),
+                cut: None,
+            }
+        );
+        let reopened = Session::load(&store, addr(), &triple(), &key)
+            .await
+            .unwrap();
+        assert!(
+            reopened.next_seq() - 1 > highest,
+            "WriterOpened must also clear the discarded sequence"
+        );
+    });
+}
+
+fn an_interrupted_cut_keeps_its_fence_across_reopen_and_retry(cipher: Cipher) {
+    let live = Root::new("live");
+    let backend = LocalBackend::new(&live.0);
+    let copy = Root::new("interrupted-cut");
+    let key = deployment(cipher);
+    block_on(async {
+        let mut session = history(&backend, cipher).await;
+        let old_incarnation = session.head().incarnation;
+        let old_history_version = session.operations.history_version;
+        let (log, _) = session.open_log();
+        let walk = Walk::list(&live.0);
+        let discarded = append_late_medium(&mut session).await;
+        walk.restore_into(&copy.0);
+
+        // Make truncation fail by occupying the path where restore saves the discarded bytes.
+        let sidecar = copy
+            .0
+            .join("logs")
+            .join(&addr().0)
+            .join(format!("{}.restore-cut-42", hex(&log.0)));
+        std::fs::write(&sidecar, b"preexisting sidecar").unwrap();
+        let store = LocalBackend::new(&copy.0);
+        let error = restore(&store, &addr(), &key, 42).await.unwrap_err();
+        assert!(
+            matches!(error, super::RestoreError::Backend(crate::backend::BackendError::Io(error))
+            if error.kind() == std::io::ErrorKind::AlreadyExists)
+        );
+        drop(store);
+
+        let store = LocalBackend::new(&copy.0);
+        let full = Session::view(&store, addr(), &triple(), &key)
+            .await
+            .unwrap();
+        let projected = StoredLedger::project_at(&store, addr(), &triple(), &key, None, Some, &[])
+            .await
+            .unwrap()
+            .unwrap();
+        let fenced_version = full.head().history_version;
+        let fenced_incarnation = full.head().incarnation;
+        assert!(fenced_version > old_history_version);
+        assert_ne!(fenced_incarnation, old_incarnation);
+        assert_eq!(full.operations.history_version, fenced_version);
+        assert_eq!(projected.operations().history_version, fenced_version);
+        assert_eq!(projected.head().incarnation, fenced_incarnation);
+        assert!(full.ledger_record(discarded).await.unwrap().is_some());
+
+        let reopened = Session::load(&store, addr(), &triple(), &key)
+            .await
+            .unwrap();
+        assert_eq!(reopened.head().incarnation, fenced_incarnation);
+        assert_eq!(reopened.operations.history_version, fenced_version);
+        let opened_at = reopened.next_seq() - 1;
+        assert!(opened_at > discarded);
+        drop(reopened);
+
+        assert!(matches!(
+            restore(&store, &addr(), &key, 43).await.unwrap(),
+            Restored::Repaired { cut: Some(_), .. }
+        ));
+        let mut repaired = Session::load(&store, addr(), &triple(), &key)
+            .await
+            .unwrap();
+        assert!(repaired.operations.history_version > fenced_version);
+        assert_eq!(
+            repaired.operations.history_version,
+            repaired.head().history_version
+        );
+        assert_ne!(repaired.head().incarnation, fenced_incarnation);
+        assert!(repaired.ledger_record(discarded).await.unwrap().is_none());
+        assert!(repaired.append(&[end("old")], true).await.unwrap() > opened_at);
+    });
+}
+
 /// The same for a setup part: the walk listed the setup store before a run stored a new part
 /// and appended its start naming it. Restore cuts the log back to the start's batch.
 fn a_walk_that_passed_a_new_setup_part_cuts_the_log_before_its_record(cipher: Cipher) {
@@ -458,7 +632,7 @@ fn a_walk_that_passed_a_new_setup_part_cuts_the_log_before_its_record(cipher: Ci
     let setup_key = deployment(cipher).setup_key_for(cipher).unwrap();
     let (walk, before, log, at, seq) = block_on(async {
         let mut session = history(&backend, cipher).await;
-        let before = state(&session);
+        let before = repaired_state(&session);
         let (log, at) = session.open_log();
         let walk = Walk::list(&live.0);
         let (part, stored) = SetupStore::new(&backend, &setup_key)
@@ -495,12 +669,12 @@ fn a_walk_that_passed_a_new_setup_part_cuts_the_log_before_its_record(cipher: Ci
     assert!(lacking[0].1.starts_with("setup part "), "{lacking:?}");
 
     let Restored::Repaired {
-        written: None,
+        written: Some(_),
         cut: Some(cut),
         ..
     } = restore_at(&copy.0, cipher)
     else {
-        panic!("the log is cut, and the head stays");
+        panic!("the log is cut under a new head");
     };
     assert_eq!(
         (cut.log, cut.record, cut.first_cut, cut.at),
