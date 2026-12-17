@@ -178,7 +178,15 @@ pub struct ActorHandle {
     pub(crate) run_in_flight: Arc<AtomicU64>,
     /// The session's first episode, once the actor knows it: set when the actor admits the
     /// session's first episode, or reads its history and finds it. Never changes after.
-    pub(crate) first_episode: Arc<std::sync::OnceLock<broca_core::FirstEpisodeV1>>,
+    pub(crate) first_episode: Arc<std::sync::OnceLock<FirstAdmission>>,
+}
+
+/// In-memory facts from the admitting run. The send key distinguishes a retry of the admitting
+/// send from a different send that joined its run.
+#[derive(Clone)]
+pub(crate) struct FirstAdmission {
+    pub(crate) episode: broca_core::FirstEpisodeV1,
+    pub(crate) send_id: Option<String>,
 }
 
 impl ActorHandle {
@@ -2023,7 +2031,7 @@ impl LineageRegistry {
     pub async fn route_submission_with_order(
         &self,
         key: &LineageKey,
-        run_id: RunId,
+        run_id: impl Into<Option<RunId>>,
         request: broca_protocol::request::SubmissionRequest,
         kind: crate::executor::RunKind,
         send_key: crate::actor::SendKey,
@@ -2038,6 +2046,7 @@ impl LineageRegistry {
         order: Option<broca_protocol::DeliveryOrder>,
     ) -> Result<crate::actor::SendOutcome, OpenError> {
         use crate::actor::{LineageCmd, SendOutcome};
+        let run_id = run_id.into();
         if let Some(class) = &session_class {
             broca_protocol::request::validate_session_class(class)
                 .map_err(|message| OpenError::SessionClassInvalid(message.into()))?;
@@ -2638,7 +2647,7 @@ impl LineageRegistry {
 
     /// The session's first episode, as its open actor knows it, with no read of the log or the
     /// store. `None` when no actor holds the session or it has not learned the episode yet.
-    pub fn first_episode(&self, key: &LineageKey) -> Option<broca_core::FirstEpisodeV1> {
+    pub(crate) fn first_episode(&self, key: &LineageKey) -> Option<FirstAdmission> {
         match self.inner.slots.lock().unwrap().get(key) {
             Some(Entry::Open { handle, .. }) => handle.first_episode.get().cloned(),
             _ => None,

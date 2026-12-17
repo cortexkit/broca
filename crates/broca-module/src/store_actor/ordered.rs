@@ -335,12 +335,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// queued record keeps: the retry is compared with, and answered from, that send. Rendered
     /// again against today's view, a part a compaction has cut since would refuse the retry as
     /// gone, and a part shown under another number would change the text, though the send was
-    /// already made. `run_id` is the run id the send's key derives.
+    /// already made.
     pub(super) async fn ordered_template_input(
         &self,
         request: &mut SubmissionRequest,
         template: &role::TemplateUse,
-        run_id: &broca_protocol::RunId,
+        (assigned, run_id): (Option<&broca_protocol::RunId>, &broca_protocol::RunId),
         key: &crate::actor::SendKey,
         phases: &mut super::send_preview::SendPhases,
     ) -> Result<(), SendOutcome> {
@@ -348,7 +348,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             let run_id = send_phase!(
                 phases,
                 SenderLookup,
-                self.sender_run_id(run_id, key, request.principal.as_ref())
+                self.sender_run_id(assigned, run_id, key, request.principal.as_ref())
                     .await
             )
             .map_err(|error| {

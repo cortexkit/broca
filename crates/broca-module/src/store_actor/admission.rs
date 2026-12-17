@@ -8,13 +8,22 @@ use broca_session_loop::writer::Writer;
 use broca_session_store::backend::SessionBackend;
 use broca_session_store::session::Session;
 
+use crate::registry::FirstAdmission;
+
 #[derive(Default)]
-pub(super) struct Admission(Arc<OnceLock<FirstEpisodeV1>>);
+pub(super) struct Admission(Arc<OnceLock<FirstAdmission>>);
 
 impl Admission {
     /// The session's first episode, once known.
     pub(super) fn known(&self) -> Option<&FirstEpisodeV1> {
-        self.0.get()
+        self.0.get().map(|first| &first.episode)
+    }
+
+    pub(super) fn send_id_bytes(&self) -> usize {
+        self.0
+            .get()
+            .and_then(|first| first.send_id.as_ref())
+            .map_or(0, String::capacity)
     }
 
     /// Learn only from the durable first start, never from a send that may still be refused.
@@ -53,7 +62,10 @@ impl Admission {
             admission.manifest.as_deref(),
         );
         episode.mid_run_apply = first.declares_mid_run_apply();
-        let _ = self.0.set(episode);
+        let _ = self.0.set(FirstAdmission {
+            episode,
+            send_id: first.send_id.clone(),
+        });
         Ok(())
     }
 }
@@ -63,7 +75,7 @@ impl<B: SessionBackend + Send + Sync + 'static> super::StoreActor<B> {
     pub(crate) fn first_episode_handle(
         &self,
         registry: &crate::registry::RegistryHandle,
-    ) -> Result<Arc<OnceLock<FirstEpisodeV1>>, String> {
+    ) -> Result<Arc<OnceLock<FirstAdmission>>, String> {
         self.admission
             .learn(&self.session, &self.parts, &self.key, Some(registry))?;
         Ok(Arc::clone(&self.admission.0))

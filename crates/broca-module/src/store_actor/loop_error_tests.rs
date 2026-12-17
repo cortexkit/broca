@@ -502,7 +502,7 @@ async fn an_idle_start_send_routing_cant_admit_reads_as_an_error_on_both_status_
     );
     let send_status = serde_json::to_value(
         side.registry
-            .send_status(&side.key, RunId("r1".into()), "refused", None)
+            .send_status(&side.key, "refused", None)
             .await
             .expect("the send's fate reads"),
     )

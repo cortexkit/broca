@@ -273,7 +273,7 @@ impl Pair {
                 stop_sequences_named: false,
                 conversation_key: None,
                 title: None,
-                run_id: RunId(run_id.into()),
+                run_id: Some(RunId(run_id.into())),
                 request: Box::new(request),
                 kind: RunKind::FreshOrResume,
                 key,

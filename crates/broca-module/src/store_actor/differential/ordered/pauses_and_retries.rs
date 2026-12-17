@@ -328,7 +328,7 @@ async fn steer_checked(pair: &Pair, run_id: &str, text: &str, id: &str) -> SendO
             stop_sequences_named: false,
             conversation_key: None,
             title: None,
-            run_id: RunId(run_id.into()),
+            run_id: Some(RunId(run_id.into())),
             request: Box::new(request),
             kind: RunKind::FreshOrResume,
             key: SendKey::Minted,

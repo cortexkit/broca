@@ -1,5 +1,4 @@
-//! The run ids `session.send` and `session.import` assign: minted for a send with no
-//! `send_id`, derived from the session and the caller's id otherwise.
+//! Run IDs assigned at the serve boundary: minted unkeyed sends and deterministic imports.
 
 use std::sync::atomic::Ordering;
 
@@ -20,44 +19,17 @@ pub(super) fn mint_run_id(session: &str) -> broca_protocol::RunId {
     broca_protocol::RunId(format!("run-{session}-{}-{seq}", launch_nonce()))
 }
 
-/// The stable session-scope bytes used when deriving a deterministic run id from a client
-/// `send_id`. The trailing unit separator keeps `(session, send_id)` pairs unambiguous when
-/// the caller bytes are appended.
-fn send_id_scope(session: &BrocaBindIdentity) -> String {
-    format!(
-        "{}\u{1f}{}\u{1f}{}\u{1f}",
-        session.project_root.display(),
-        session.harness,
-        session.session
-    )
-}
-
-/// Resolve the run id for one `session.send`. A fresh send with no client id gets a unique
-/// server-minted id; a send with `send_id` gets a deterministic session-scoped id so a retry
-/// reuses the same durable episode identity.
-pub(crate) fn run_id_for_send(
-    session: &BrocaBindIdentity,
-    send_id: Option<&str>,
-) -> broca_protocol::RunId {
-    match send_id {
-        None => mint_run_id(&session.session),
-        Some(send_id) => {
-            let mut seed = send_id_scope(session);
-            seed.push_str(send_id);
-            let digest = broca_provider::hash::fnv1a128(&seed);
-            broca_protocol::RunId(format!("run-sid-{}", broca_provider::hash::base62(digest)))
-        }
-    }
-}
-
 /// Derive an import's deterministic run id under the already resolved storage identity.
 pub(super) fn run_id_for_import(
     session: &BrocaBindIdentity,
     import_id: &str,
 ) -> broca_protocol::RunId {
-    let mut seed = send_id_scope(session);
-    seed.push_str("import:");
-    seed.push_str(import_id);
+    let seed = format!(
+        "{}\u{1f}{}\u{1f}{}\u{1f}import:{import_id}",
+        session.project_root.display(),
+        session.harness,
+        session.session
+    );
     let digest = broca_provider::hash::fnv1a128(&seed);
     broca_protocol::RunId(format!("run-iid-{}", broca_provider::hash::base62(digest)))
 }

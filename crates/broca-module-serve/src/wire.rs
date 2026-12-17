@@ -79,7 +79,7 @@ pub trait SendParamsExt {
     fn into_send_request(
         self,
         session: BindIdentity,
-        run_id: RunId,
+        run_id: impl Into<Option<RunId>>,
     ) -> Result<SendRequest, broca_core::RunError>;
 }
 
@@ -102,7 +102,7 @@ impl SendParamsExt for SendParams {
     fn into_send_request(
         self,
         session: BindIdentity,
-        run_id: RunId,
+        run_id: impl Into<Option<RunId>>,
     ) -> Result<SendRequest, broca_core::RunError> {
         let order = self
             .delivery_order()
@@ -276,7 +276,7 @@ impl SendParamsExt for SendParams {
             stop_sequences_named: false,
             conversation_key,
             session,
-            run_id,
+            run_id: run_id.into(),
             send_id,
             title,
             request: Box::new(submission),

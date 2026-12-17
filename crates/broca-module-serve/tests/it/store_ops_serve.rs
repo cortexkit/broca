@@ -35,6 +35,7 @@ use tokio::sync::mpsc;
 
 mod app_readers;
 mod head_cut;
+mod receipt_lookup;
 mod send_status;
 mod tag_read_history;
 

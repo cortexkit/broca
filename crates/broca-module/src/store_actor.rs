@@ -1337,7 +1337,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 stop_sequences_named,
                 conversation_key,
                 title,
-                run_id,
+                run_id: assigned,
                 request,
                 kind,
                 key,
@@ -1347,10 +1347,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 order,
                 mut reply,
             } => {
-                // An ordered send is admitted below; its delivery is determined by the order,
-                // not the string `delivery` beside it. An interrupt is also admitted below.
-                // Import already fixed the owner and scope. Its first owner send applies the
-                // plan through ordinary admission, without replacing that recorded ownership.
+                let run_id = match self.send_run_id(assigned.as_ref(), &key, phases).await {
+                    Ok(run_id) => run_id,
+                    Err(outcome) => {
+                        let _ = reply.send(outcome);
+                        return false;
+                    }
+                };
                 if !self.admits_send_cache(request.cache.as_ref(), &run_id, key.send_id()) {
                     let _ = reply.send(SendOutcome::DeliveryRefused {
                         code: "invalid_params",
@@ -1360,6 +1363,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     return false;
                 }
                 if self.session.operations().owner.awaiting_import_admission() {
+                    // The import fixed ownership; the first owner send can admit the plan.
                     if let Err(outcome) = send_phase!(
                         phases,
                         Scope,
@@ -1515,7 +1519,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                                 self.ordered_template_input(
                                     &mut request,
                                     template,
-                                    &run_id,
+                                    (assigned.as_ref(), &run_id),
                                     &key,
                                     phases
                                 )
@@ -1545,6 +1549,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     phases,
                     SenderLookup,
                     self.sender_run_id(
+                        assigned.as_ref(),
                         &run_id,
                         &key,
                         ordered_by.as_ref().or(request.principal.as_ref()),

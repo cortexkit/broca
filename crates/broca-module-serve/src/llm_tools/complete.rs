@@ -723,26 +723,36 @@ impl Complete {
             Ok(send) => send,
             Err(refusal) => return (Err(unspent(refusal)), nothing),
         };
-        let run_id = send.run_id.clone();
-        match self.sessions.send(send).await {
-            Ok(SendResponse::Pending { submission_id, .. }) => match self
-                .sessions
-                .retract(&session, SubmissionId(submission_id))
-                .await
-            {
-                // A queued send survives a restart. Only a durable retraction proves it won't run.
-                Ok(RetractResponse::Retracted) => return (Err(withdrawn()), nothing),
-                Ok(RetractResponse::AlreadyStarted) => {}
-                Ok(RetractResponse::NotPending) | Err(_) => {
-                    let refusal = internal("broca could not withdraw the queued completion");
-                    return (Err(serialize(Spend::Unknown.mark(refusal))), None);
+        let run_id = match self.sessions.send(send).await {
+            Ok(SendResponse::Pending { submission_id, .. }) => {
+                let submission = SubmissionId(submission_id);
+                match self.sessions.retract(&session, submission.clone()).await {
+                    // A queued send survives a restart. Only a durable retraction proves it
+                    // won't run.
+                    Ok(RetractResponse::Retracted) => return (Err(withdrawn()), nothing),
+                    // The queued entry already named the run as `sub-<run_id>`.
+                    Ok(RetractResponse::AlreadyStarted) => RunId(
+                        submission
+                            .0
+                            .strip_prefix("sub-")
+                            .unwrap_or(&submission.0)
+                            .into(),
+                    ),
+                    Ok(RetractResponse::NotPending) | Err(_) => {
+                        let refusal = internal("broca could not withdraw the queued completion");
+                        return (Err(serialize(Spend::Unknown.mark(refusal))), None);
+                    }
                 }
-            },
-            Ok(_) => {}
+            }
+            Ok(
+                SendResponse::Active { run_id, .. }
+                | SendResponse::Paused { run_id, .. }
+                | SendResponse::Finished { run_id, .. },
+            ) => RunId(run_id),
             // The retraction may have been synced before broca recorded the tool's answer.
             Err(ServeError::SendRetracted { .. }) => return (Err(withdrawn()), nothing),
             Err(error) => return (Err(unspent(send_refusal(&error))), nothing),
-        }
+        };
         match self.wait(&session, &run_id).await {
             Ok((result, stop)) => {
                 let (answer, spend_nanos, tokens) =
@@ -1111,9 +1121,8 @@ fn send_request(
     }
     let params: SendParams = serde_json::from_value(params)
         .map_err(|error| internal(&format!("the completion's send did not encode: {error}")))?;
-    let run_id = crate::serve::run_id_for_send(session, Some(SEND_ID));
     let mut send = params
-        .into_send_request(session.clone(), run_id)
+        .into_send_request(session.clone(), None)
         .map_err(|error| internal(&format!("the completion's send was refused: {error}")))?;
     send.request.principal = principal.cloned();
     send.request.scope = scope.clone();

@@ -12,10 +12,7 @@ async fn answers(module: &Module) {
     let run = || RunId("r1".into());
     broca_test_support::pin!(
         "send.status",
-        format!(
-            "{:?}",
-            module.registry.send_status(key, run(), "k1", None).await
-        )
+        format!("{:?}", module.registry.send_status(key, "k1", None).await)
     );
     broca_test_support::pin!(
         "session.read",

@@ -410,7 +410,7 @@ async fn send_signed_out_named(
             stop_sequences_named: false,
             conversation_key: Some("broca-session:signed-out".into()),
             title: None,
-            run_id: broca_protocol::RunId(run_id.into()),
+            run_id: Some(broca_protocol::RunId(run_id.into())),
             request: Box::new(serde_json::from_value(request).unwrap()),
             kind: broca_module::executor::RunKind::FreshOrResume,
             key: SendKey::RunId,

@@ -338,7 +338,7 @@ pub(in crate::store_actor::differential::plan_notes) async fn start_run_with_ste
             stop_sequences_named: false,
             conversation_key: None,
             title: None,
-            run_id: broca_protocol::RunId("run".into()),
+            run_id: Some(broca_protocol::RunId("run".into())),
             request: Box::new(next),
             kind: crate::RunKind::FreshOrResume,
             key: SendKey::Minted,

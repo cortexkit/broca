@@ -253,7 +253,7 @@ async fn a_steer_into_a_run_paused_for_a_restart_is_stamped_by_the_retention_clo
             stop_sequences_named: false,
             conversation_key: None,
             title: None,
-            run_id: RunId("r1".into()),
+            run_id: Some(RunId("r1".into())),
             request: Box::new(first),
             kind: crate::executor::RunKind::FreshOrResume,
             key: SendKey::Minted,

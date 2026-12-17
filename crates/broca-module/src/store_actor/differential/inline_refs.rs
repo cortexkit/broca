@@ -176,7 +176,7 @@ async fn queued_conversation_keys_and_key_reuse_are_served_alike() {
                 stop_sequences_named: false,
                 conversation_key: Some(conversation.into()),
                 title: None,
-                run_id: RunId(run.into()),
+                run_id: Some(RunId(run.into())),
                 request: Box::new(request),
                 kind: RunKind::FreshOrResume,
                 key,

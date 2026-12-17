@@ -180,7 +180,7 @@ async fn first_retained_send_after_open_does_not_read_the_sealed_transcript() {
             stop_sequences_named: false,
             conversation_key: None,
             title: None,
-            run_id: RunId("next".into()),
+            run_id: Some(RunId("next".into())),
             request: Box::new(request("next")),
             kind: RunKind::FreshOrResume,
             key: SendKey::Minted,

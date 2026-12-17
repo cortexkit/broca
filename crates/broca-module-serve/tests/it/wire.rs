@@ -314,7 +314,7 @@ impl ServeHandler for BlockingSendHandler {
             }
         }
         Ok(SendResponse::Active {
-            run_id: req.run_id.0.clone(),
+            run_id: req.run_id.map_or_else(|| "stub-run".into(), |run| run.0),
             delivered: None,
         })
     }

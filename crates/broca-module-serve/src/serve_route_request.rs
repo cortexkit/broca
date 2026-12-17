@@ -177,9 +177,8 @@ where
                         .await
                     }
                 };
-            let run_id = run_id_for_send(session, Some(&params.send_id));
             match handler
-                .send_status(session, run_id, &params.send_id, bind.principal.as_ref())
+                .send_status(session, &params.send_id, bind.principal.as_ref())
                 .await
             {
                 Ok(reply) => send_json_response(writer, ver, channel, epoch, corr, &reply).await,
@@ -690,7 +689,10 @@ where
                     }
                 }
             };
-            let run_id = run_id_for_send(session, params.send_id.as_deref());
+            let run_id = params
+                .send_id
+                .is_none()
+                .then(|| mint_run_id(&session.session));
             let own_run_id = run_id.clone();
             let bound_session = session.clone();
             let mut send_req = match params.into_send_request(session.clone(), run_id) {
@@ -777,11 +779,16 @@ where
                     // it reads nothing.
                     let baseline = match &result {
                         SendResult::Active { run_id } | SendResult::Finished { run_id, .. }
-                            if *run_id == own_run_id.0 =>
+                            if own_run_id.as_ref().is_none_or(|own| own.0 == *run_id)
+                                && delivered.as_ref().is_none_or(|receipt| {
+                                    receipt.r#as
+                                        == cortexkit_role_llm_runner::send::delivered_as::TURN
+                                }) =>
                         {
                             handler.admission_baseline(
                                 &bound_session,
                                 &broca_protocol::RunId(run_id.clone()),
+                                refusal_send_id.as_deref(),
                             )
                         }
                         _ => None,

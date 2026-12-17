@@ -482,7 +482,7 @@ impl Fixture {
                 stop_sequences_named: false,
                 conversation_key: None,
                 title: None,
-                run_id: RunId(id.into()),
+                run_id: Some(RunId(id.into())),
                 request: Box::new(request("Continue when the limit clears.")),
                 kind: RunKind::FreshOrResume,
                 key: crate::session_cmd::SendKey::RunId,

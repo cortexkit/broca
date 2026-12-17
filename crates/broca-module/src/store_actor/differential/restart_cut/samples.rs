@@ -39,7 +39,7 @@ impl Rig {
                     retention: None,
                     conversation_key: None,
                     session: self.key.clone(),
-                    run_id: RunId("r1".into()),
+                    run_id: Some(RunId("r1".into())),
                     send_id: Some("k1".into()),
                     title: None,
                     request: Box::new(request),

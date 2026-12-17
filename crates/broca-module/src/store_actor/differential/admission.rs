@@ -87,22 +87,23 @@ async fn compare(cache: bool) {
             for (module, gate) in [(&store, &store_gate)] {
                 let sent = send(module, run, &manifest).await;
                 assert!(matches!(sent, SendOutcome::Active { .. }), "{sent:?}");
-                let baseline = module
-                    .registry
-                    .admission_baseline(&module.key, &RunId(run.into()));
+                let baseline =
+                    module
+                        .registry
+                        .admission_baseline(&module.key, &RunId(run.into()), None);
                 let retry = send(module, run, &manifest).await;
                 assert!(matches!(retry, SendOutcome::Active { .. }), "{retry:?}");
                 assert_eq!(
                     module
                         .registry
-                        .admission_baseline(&module.key, &RunId(run.into())),
+                        .admission_baseline(&module.key, &RunId(run.into()), None),
                     baseline
                 );
                 if run == "r2" {
                     assert_eq!(
                         module
                             .registry
-                            .admission_baseline(&module.key, &RunId("r1".into())),
+                            .admission_baseline(&module.key, &RunId("r1".into()), None),
                         first
                     );
                 }

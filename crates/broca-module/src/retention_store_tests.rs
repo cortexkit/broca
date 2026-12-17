@@ -1098,10 +1098,7 @@ async fn send_status_racing_retention_deletion_is_unknown_session() {
     let (rig, key, cut) =
         retained_read_fixture("send-status-deleting", StorageClass::Durable).await;
     cut_after_head_reads(0, move || cut(true));
-    let reply = rig
-        .registry
-        .send_status(&key, broca_protocol::RunId("r1".into()), "send", None)
-        .await;
+    let reply = rig.registry.send_status(&key, "send", None).await;
     assert!(
         matches!(reply, Err(ServeError::UnknownSession)),
         "{reply:?}"

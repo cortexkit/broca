@@ -195,11 +195,35 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         Ok(Keyed::Answered(outcome))
     }
 
-    /// The run id a send under `key` takes, from the run id `base` its key derives: a keyed send
-    /// by a plan-named module (`sender`) takes `base` only while no other sender's send holds
-    /// it (`crate::store_status::sender_send_run_id`); every other send takes `base`.
+    /// Resolve the unqualified run ID now that the session's head and receipts are available.
+    pub(super) async fn send_run_id(
+        &self,
+        assigned: Option<&RunId>,
+        key: &SendKey,
+        phases: &mut super::send_preview::SendPhases,
+    ) -> Result<RunId, SendOutcome> {
+        if let Some(run_id) = assigned {
+            return Ok(run_id.clone());
+        }
+        let Some(send_id) = key.send_id() else {
+            return Err(SendOutcome::Error("the send has no run identity".into()));
+        };
+        send_phase!(
+            phases,
+            SenderLookup,
+            crate::store_status::base_send_run_id(&self.session, send_id).await
+        )
+        .map_err(|error| {
+            warn_refusal(&self.key, None, "resolve the send's run id", error);
+            SendOutcome::Error(READ_SEND_FAILED.into())
+        })
+    }
+
+    /// Resolve the module's own receipt or the receipt of the sender it succeeds in the plan.
+    /// Other sends use the unqualified run ID already resolved by admission.
     pub(super) async fn sender_run_id(
         &self,
+        assigned: Option<&RunId>,
         base: &RunId,
         key: &SendKey,
         sender: Option<&broca_protocol::BindPrincipal>,
@@ -209,7 +233,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 crate::store_status::sender_send_run_id(
                     &self.session,
                     &self.parts,
-                    base,
+                    assigned,
                     send_id,
                     sender,
                 )

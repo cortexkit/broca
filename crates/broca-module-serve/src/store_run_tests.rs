@@ -384,7 +384,7 @@ async fn an_idle_start_creating_send_freezes_the_same_cache_as_a_plain_send() {
                 stop_sequences_named: false,
                 conversation_key: None,
                 title: None,
-                run_id: broca_protocol::RunId("first".into()),
+                run_id: Some(broca_protocol::RunId("first".into())),
                 request: Box::new(request),
                 kind: broca_module::executor::RunKind::FreshOrResume,
                 key: SendKey::Minted,

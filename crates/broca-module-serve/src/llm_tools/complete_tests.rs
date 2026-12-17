@@ -94,6 +94,9 @@ pub(crate) struct FakeSessions {
     read_errors: Mutex<usize>,
     /// A cancel is accepted but never stops the run.
     ignore_cancel: bool,
+    /// When a send queues, the result of withdrawing its submission.
+    queue_retraction: Option<RetractResponse>,
+    retracted: Mutex<Vec<SubmissionId>>,
 }
 
 impl FakeSessions {
@@ -115,15 +118,18 @@ impl Sessions for FakeSessions {
         if let Some(gate) = &self.gate {
             gate.notified().await;
         }
-        let run_id = request.run_id.0.clone();
+        assert!(request.run_id.is_none());
+        let run_id = format!("run-{}", request.session.session);
         let mut sent = self.sent.lock().unwrap();
-        if let Some(first) = sent.iter().find(|send| send.session == request.session) {
-            return Ok(SendResponse::Active {
-                run_id: first.run_id.0.clone(),
-                delivered: None,
+        if !sent.iter().any(|send| send.session == request.session) {
+            sent.push(request);
+        }
+        if self.queue_retraction.is_some() {
+            return Ok(SendResponse::Pending {
+                submission_id: format!("sub-{run_id}"),
+                send_awaits: None,
             });
         }
-        sent.push(request);
         Ok(SendResponse::Active {
             run_id,
             delivered: None,
@@ -133,9 +139,13 @@ impl Sessions for FakeSessions {
     async fn retract(
         &self,
         _session: &LineageKey,
-        _submission_id: SubmissionId,
+        submission_id: SubmissionId,
     ) -> Result<RetractResponse, ServeError> {
-        unreachable!("this session runtime never queues a send")
+        self.retracted.lock().unwrap().push(submission_id);
+        Ok(self
+            .queue_retraction
+            .clone()
+            .expect("only a queued send is retracted"))
     }
 
     async fn run_result(
@@ -143,6 +153,7 @@ impl Sessions for FakeSessions {
         session: &LineageKey,
         run_id: RunId,
     ) -> Result<RunResultResponse, ServeError> {
+        assert_eq!(run_id.0, format!("run-{}", session.session));
         let index = self
             .sent
             .lock()
@@ -435,6 +446,39 @@ async fn a_repeat_of_the_key_replays_and_another_body_is_refused() {
     assert_eq!(refused["detail"]["field"], "call_key");
     assert_eq!(refused["detail"]["no_spend"], true);
     assert_eq!(rig.sessions.sent().len(), 1);
+}
+
+#[tokio::test]
+async fn a_queued_completion_is_retracted_or_read_under_the_id_the_queue_recorded() {
+    for retract in [RetractResponse::Retracted, RetractResponse::AlreadyStarted] {
+        let sessions = Arc::new(FakeSessions {
+            ends: Mutex::new(vec![completed("Teal.", Some(1_000), Some(500))]),
+            queue_retraction: Some(retract.clone()),
+            ..Default::default()
+        });
+        let rig = rig(
+            FakeSelect::answering(Ok(route("anthropic", "claude-sonnet", Some(metered())))),
+            sessions.clone(),
+        );
+        let result = rig.call(text_call(), Some("queued-completion")).await;
+        let sent = sessions.sent();
+        let run_id = format!("run-{}", sent[0].session.session);
+        assert_eq!(
+            *sessions.retracted.lock().unwrap(),
+            [SubmissionId(format!("sub-{run_id}"))]
+        );
+        assert!(sessions.cancelled.lock().unwrap().is_empty());
+        if retract == RetractResponse::Retracted {
+            let error = refusal(&result.unwrap_err());
+            assert_eq!(error["detail"]["no_spend"], true);
+            assert!(sessions.reads.lock().unwrap().is_empty());
+        } else {
+            let answer: Value = serde_json::from_str(result.unwrap().get()).unwrap();
+            assert_eq!(answer["text"], "Teal.");
+            assert_eq!(answer["cost_usd"], 0.0105);
+            assert!(sessions.reads.lock().unwrap().contains_key(&run_id));
+        }
+    }
 }
 
 /// A route whose input estimate plus the whole output cap could cost more than the ceiling is

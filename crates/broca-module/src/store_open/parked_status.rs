@@ -147,9 +147,9 @@ impl StoreRuntime {
             let StoreReadRequest::AuthorizationRead(access) = request else {
                 return None;
             };
-            let (own_run, send_id) = access.send.as_ref()?;
+            let (assigned, send_id) = access.send.as_ref()?;
             let status = StoreReadRequest::SendStatus {
-                own_run: own_run.clone(),
+                assigned: assigned.clone(),
                 send_id: send_id.clone(),
                 principal: None,
             };
@@ -368,18 +368,8 @@ impl StoreRuntime {
             let principal = start
                 .principal
                 .and_then(|value| serde_json::from_value::<BindPrincipal>(value).ok());
-            let base = run
-                .0
-                .rsplit_once("-sender-")
-                .and_then(|(base, _)| {
-                    let base = RunId(base.into());
-                    (crate::send_fate::qualified_sender_run_id(&base, principal.as_ref()?).ok()?
-                        == run)
-                        .then_some(base)
-                })
-                .unwrap_or(run);
             let request = StoreReadRequest::SendStatus {
-                own_run: base,
+                assigned: None,
                 send_id,
                 principal,
             };
@@ -414,12 +404,12 @@ impl StoreRuntime {
                 reader.run_status_reply_from(source, run, true).await,
             ),
             StoreReadRequest::SendStatus {
-                own_run,
+                assigned,
                 send_id,
                 principal,
             } => StoreReadReply::SendStatus(
                 reader
-                    .send_status_from(source, own_run.clone(), send_id, principal.as_ref(), true)
+                    .send_status_from(source, assigned.as_ref(), send_id, principal.as_ref(), true)
                     .await,
             ),
             _ => return None,

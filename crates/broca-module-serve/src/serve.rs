@@ -514,10 +514,7 @@ mod hello;
 #[path = "serve_run_ids.rs"]
 mod run_ids;
 mod send_plan;
-#[cfg(test)]
-use run_ids::mint_run_id;
-use run_ids::run_id_for_import;
-pub(crate) use run_ids::run_id_for_send;
+use run_ids::{mint_run_id, run_id_for_import};
 use send_plan::{admit_send_plan, approve_scope_error, worker_scope_error};
 #[cfg(test)]
 #[path = "serve_project_identity_tests.rs"]
@@ -2802,7 +2799,7 @@ where
                             handler,
                             cancel.clone(),
                             caller_module(&bind).map(str::to_owned),
-                            read_access(&session, &bind, OP_SUBSCRIBE, &params),
+                            read_access(&bind, OP_SUBSCRIBE, &params),
                         ) => result,
                     }
                 }
@@ -2827,7 +2824,7 @@ async fn authorize_route_request<H: ServeHandler>(
             .await
     } else if broca_module::reader_admission::governs(method) {
         handler
-            .authorize_session_read(session, &read_access(session, bind, method, params))
+            .authorize_session_read(session, &read_access(bind, method, params))
             .await
     } else if method == OP_RUN_RESULT {
         handler
@@ -2882,7 +2879,6 @@ fn log_refused_retract(
 }
 
 fn read_access(
-    session: &BrocaBindIdentity,
     bind: &BindObservation,
     method: &str,
     params: &serde_json::Value,
@@ -2890,7 +2886,7 @@ fn read_access(
     let send = matches!(method, OP_SEND_STATUS | OP_SESSION_SEND_STATUS)
         .then(|| params.get("send_id").and_then(serde_json::Value::as_str))
         .flatten()
-        .map(|id| (run_id_for_send(session, Some(id)), id.to_owned()));
+        .map(|id| (None, id.to_owned()));
     broca_module::reader_admission::ReadAccess {
         principal: bind.principal.clone(),
         op: method.into(),

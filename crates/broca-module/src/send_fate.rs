@@ -2,6 +2,47 @@
 //! delivered send's call key comes from.
 
 use broca_protocol::{BindPrincipal, RunId};
+use broca_session_store::head::Head;
+
+/// A session's permanent identity separates sends in recreated chats without changing a run
+/// when the chat is restored. The version tag separates new inputs from the legacy hash, where
+/// a caller could have used the lineage text as part of its key.
+pub(crate) fn lineage_keyed_run_id(head: &Head, send_id: &str) -> RunId {
+    let triple = &head.triple;
+    let (root, harness, session) = (&triple.project_root, &triple.harness, &triple.session);
+    let lineage = u128::from_be_bytes(head.session_id.0);
+    keyed_id(&format!(
+        "keyed-send/v1:{}:{root}{}:{harness}{}:{session}{lineage:032x}{send_id}",
+        root.len(),
+        harness.len(),
+        session.len()
+    ))
+}
+
+/// Nothing is written under a new derivation until deployed readers can find its receipts.
+pub(crate) fn fresh_keyed_run_id(head: &Head, send_id: &str) -> RunId {
+    legacy_keyed_run_id(head, send_id)
+}
+
+/// The address-scoped encoding used before run IDs included the session's permanent identity.
+pub(crate) fn legacy_keyed_run_id(head: &Head, send_id: &str) -> RunId {
+    let triple = &head.triple;
+    keyed_id(&format!(
+        "{}\u{1f}{}\u{1f}{}\u{1f}{send_id}",
+        triple.project_root, triple.harness, triple.session
+    ))
+}
+
+fn keyed_id(seed: &str) -> RunId {
+    use broca_protocol::render_hash::{base62, fnv1a128};
+    RunId(format!("run-sid-{}", base62(fnv1a128(seed))))
+}
+
+pub(crate) fn sender_base(run: &RunId) -> Option<RunId> {
+    let (base, suffix) = run.0.rsplit_once("-sender-")?;
+    (suffix.len() == 64 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then(|| RunId(base.to_owned()))
+}
 
 pub(crate) fn qualified_sender_run_id(
     base: &RunId,
@@ -51,6 +92,41 @@ pub(crate) fn delivered_call_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn keyed_run_ids_distinguish_lineage_and_bind_but_not_incarnation() {
+        use broca_session_store::{
+            backend::{MemoryBackend, SessionAddr},
+            head::SessionTriple,
+            keys::DeploymentKey,
+            session::Session,
+        };
+        let session = Session::create(
+            MemoryBackend::default(),
+            SessionAddr("keyed-id".into()),
+            SessionTriple {
+                project_root: "/project".into(),
+                harness: "runner".into(),
+                session: "chat".into(),
+            },
+            &DeploymentKey::new(1, &[7; 32]),
+            false,
+        )
+        .await
+        .unwrap();
+        let head = session.head();
+        let run = lineage_keyed_run_id(head, "same-key");
+        let mut restored = head.clone();
+        restored.incarnation.0[0] ^= 1;
+        assert_eq!(lineage_keyed_run_id(&restored, "same-key"), run);
+        let mut recreated = head.clone();
+        recreated.session_id.0[0] ^= 1;
+        assert_ne!(lineage_keyed_run_id(&recreated, "same-key"), run);
+        let mut other_bind = head.clone();
+        other_bind.triple.project_root.push_str("-other");
+        assert_ne!(lineage_keyed_run_id(&other_bind, "same-key"), run);
+        assert_ne!(lineage_keyed_run_id(head, "other-key"), run);
+    }
 
     #[test]
     fn qualified_sender_run_id_encoding_is_pinned() {

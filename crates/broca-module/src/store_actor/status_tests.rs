@@ -171,12 +171,8 @@ impl Side {
         )
     }
 
-    async fn send_status(&self, run_id: &str, send_id: &str) -> Value {
-        reply(
-            self.registry
-                .send_status(&self.key, RunId(run_id.into()), send_id, None)
-                .await,
-        )
+    async fn send_status(&self, send_id: &str) -> Value {
+        reply(self.registry.send_status(&self.key, send_id, None).await)
     }
 
     async fn status(&self) -> Value {
@@ -657,10 +653,7 @@ async fn keyed_sends_report_their_status_alike() {
                 .await,
             SendOutcome::Pending { .. }
         ));
-        pending.push([
-            side.send_status("r-k1", "k1").await,
-            side.send_status("r-k2", "k2").await,
-        ]);
+        pending.push([side.send_status("k1").await, side.send_status("k2").await]);
         let gate = gate.as_ref().unwrap();
         gate.notify_one();
         gate.notify_one();
@@ -674,25 +667,25 @@ async fn keyed_sends_report_their_status_alike() {
         "{}",
         pending[0][1]
     );
-    for (run, key) in [("r-k1", "k1"), ("r-k2", "k2"), ("r-k9", "k9")] {
+    for key in ["k1", "k2", "k9"] {
         same(
-            &store.send_status(run, key).await,
+            &store.send_status(key).await,
             &format!("send.status {key}"),
             None,
         );
     }
     assert_eq!(
-        store.send_status("r-k1", "k1").await["state"],
+        store.send_status("k1").await["state"],
         json!("finished"),
         "{}",
-        store.send_status("r-k1", "k1").await
+        store.send_status("k1").await
     );
 }
 
 /// Sends `r1`, whose first model call never answers, and `r2` queued behind it, in a module
 /// over `dir`, then drops the module's runtime mid-run, as a killed process leaves the session:
 /// no actor writes anything more.
-async fn crash_with_a_queued_send(dir: std::path::PathBuf) {
+async fn crash_with_a_queued_send(dir: std::path::PathBuf, first_key: SendKey) {
     tokio::task::spawn_blocking(move || {
         // No task may run once block_on returns. A multi-thread runtime can cancel a run
         // task while its actor is still polling, letting the actor record the cancellation
@@ -705,7 +698,7 @@ async fn crash_with_a_queued_send(dir: std::path::PathBuf) {
             let mut side = side_at(dir, Vec::new(), Some(Arc::new(Notify::new()))).await;
             side.owns_dir = false;
             assert!(matches!(
-                side.send("r1", "first").await,
+                side.send_keyed("r1", "first", first_key).await,
                 SendOutcome::Active { .. }
             ));
             assert!(matches!(
@@ -731,7 +724,7 @@ async fn crash_with_a_queued_send(dir: std::path::PathBuf) {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_crashed_run_reads_as_paused_for_the_restart_once_status_recovers_the_session() {
     let store_dir = scratch();
-    crash_with_a_queued_send(store_dir.clone()).await;
+    crash_with_a_queued_send(store_dir.clone(), SendKey::Minted).await;
     let steps = || vec![text_step("a2", "again")];
     let store_gate = Arc::new(Notify::new());
     let store = side_at(store_dir, steps(), Some(Arc::clone(&store_gate))).await;
@@ -769,16 +762,16 @@ async fn a_crashed_run_reads_as_paused_for_the_restart_once_status_recovers_the_
 #[tokio::test(flavor = "multi_thread")]
 async fn send_status_recovers_before_answering_for_a_crashed_run() {
     let dir = scratch();
-    crash_with_a_queued_send(dir.clone()).await;
+    crash_with_a_queued_send(dir.clone(), SendKey::SendId("first".into())).await;
     let gate = Arc::new(Notify::new());
     let store = side_at(dir, vec![text_step("a2", "again")], Some(Arc::clone(&gate))).await;
 
-    let status = store.send_status("r1", "first").await;
+    let status = store.send_status("first").await;
     assert_eq!(status["state"], "paused", "{status}");
     assert_eq!(status["pause_reason"], "restart", "{status}");
     gate.notify_one();
     store.closed().await;
-    assert_eq!(store.send_status("r1", "first").await, status);
+    assert_eq!(store.send_status("first").await, status);
 }
 
 mod open_recovery {

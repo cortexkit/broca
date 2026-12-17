@@ -254,7 +254,7 @@ impl Fixture {
                 stop_sequences_named: false,
                 conversation_key: None,
                 title: None,
-                run_id: RunId("r1".into()),
+                run_id: Some(RunId("r1".into())),
                 request: Box::new(request("first")),
                 kind: RunKind::FreshOrResume,
                 key: SendKey::RunId,

@@ -350,7 +350,7 @@ async fn a_started_head_answers_later_sends_from_its_history_not_its_reservation
             retention: None,
             conversation_key: None,
             session: module.key.clone(),
-            run_id: RunId("r2".into()),
+            run_id: Some(RunId("r2".into())),
             send_id: None,
             title: None,
             request: Box::new(sent_by("from the app", other(), SendScope::Unstamped)),

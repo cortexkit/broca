@@ -234,13 +234,11 @@ pub struct SendRequest {
     /// Routing affinity for this send's admission, never frozen into run data.
     pub conversation_key: Option<String>,
     pub session: LineageKey,
-    /// Identity assigned by the serve adapter. It is kept separate from the submission payload
-    /// because the payload may preserve an omitted tool surface until admission.
-    pub run_id: broca_protocol::RunId,
-    /// The caller's `send_id` when `run_id` was derived from one. Such a send is deduplicated
-    /// against earlier sends with the same key, and the key is written on the log record that
-    /// carries its message. `None` means a nonce-minted run id, which cannot repeat and so skips
-    /// the identity digest and lookup.
+    /// A minted or explicitly assigned ID. A caller-keyed send leaves this to the actor, which
+    /// has the session's head and receipts.
+    pub run_id: Option<broca_protocol::RunId>,
+    /// The caller's idempotency key, written on the record that carries the send's message.
+    /// `None` means a minted run id, which skips the identity digest and lookup.
     pub send_id: Option<String>,
     /// The caller's human-readable title, recorded on the log record this send writes. Not part
     /// of the send's identity, so a retry with another title is answered as the first send was.
@@ -2031,7 +2029,6 @@ pub trait ServeHandler: Send + Sync {
     async fn send_status(
         &self,
         _session: &LineageKey,
-        _run_id: broca_protocol::RunId,
         _send_id: &str,
         _principal: Option<&broca_protocol::BindPrincipal>,
     ) -> Result<broca_wire::SendReplyWire, ServeError> {
@@ -2503,6 +2500,7 @@ pub trait ServeHandler: Send + Sync {
         &self,
         _session: &LineageKey,
         _run_id: &broca_protocol::RunId,
+        _send_id: Option<&str>,
     ) -> Option<broca_wire::BaselineWire> {
         None
     }
@@ -3377,13 +3375,12 @@ impl ServeHandler for crate::LineageRegistry {
     async fn send_status(
         &self,
         session: &LineageKey,
-        own_run: broca_protocol::RunId,
         send_id: &str,
         principal: Option<&broca_protocol::BindPrincipal>,
     ) -> Result<broca_wire::SendReplyWire, ServeError> {
         if let Some(store) = self.read_store_holding(session)? {
             return crate::store_status::StoreRead::new(&store, session, self)
-                .send_status(own_run, send_id, principal)
+                .send_status(None, send_id, principal)
                 .await
                 .map_err(|error| self.read_error_after_retention(session, error));
         }
@@ -3902,10 +3899,12 @@ impl ServeHandler for crate::LineageRegistry {
         &self,
         session: &LineageKey,
         run_id: &broca_protocol::RunId,
+        send_id: Option<&str>,
     ) -> Option<broca_wire::BaselineWire> {
         self.first_episode(session)
-            .filter(|first| &first.run_id == run_id)
+            .filter(|first| &first.episode.run_id == run_id && first.send_id.as_deref() == send_id)
             .map(|first| {
+                let first = first.episode;
                 let mut baseline = match first.plan {
                     Some(plan) => planned_baseline_wire(
                         broca_fetch_plan::baseline_facts_from_plan(&plan, first.tool_names),

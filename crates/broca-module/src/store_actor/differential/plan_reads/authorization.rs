@@ -25,7 +25,7 @@ fn send_status(module: &str, id: &str) -> ReadAccess {
     ReadAccess {
         principal: Some(principal(module)),
         op: "send.status".into(),
-        send: Some((RunId(id.into()), id.into())),
+        send: Some((Some(RunId(id.into())), id.into())),
     }
 }
 

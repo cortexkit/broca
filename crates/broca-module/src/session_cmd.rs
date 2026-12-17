@@ -32,7 +32,7 @@ pub enum SendKey {
     /// An internal caller chose a stable run id. A retry with the same id is deduplicated, but
     /// there is no caller `send_id` to record.
     RunId,
-    /// The run id was derived from the caller's `send_id`. A retry with the same key is
+    /// The caller supplied a `send_id`. A retry with the same key is
     /// deduplicated, and the key is written on the log record that carries the message.
     SendId(String),
 }
@@ -114,7 +114,8 @@ pub enum LineageCmd {
         conversation_key: Option<String>,
         /// The caller's informational title, recorded on the record the send writes.
         title: Option<String>,
-        run_id: RunId,
+        /// A minted or explicitly assigned ID. A caller-keyed send leaves this to the actor.
+        run_id: Option<RunId>,
         request: Box<SubmissionRequest>,
         kind: RunKind,
         key: SendKey,

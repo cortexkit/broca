@@ -13,7 +13,7 @@ const MAX_BYTES: usize = 2 * 1024 * 1024;
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Key {
     session: BindIdentity,
-    run_id: String,
+    run_id: Option<String>,
     send_id: String,
     operation: u8,
 }
@@ -22,21 +22,21 @@ impl Key {
     fn of(session: &BindIdentity, request: &StoreReadRequest) -> Option<Self> {
         let (run, send, operation) = match request {
             StoreReadRequest::SendStatus {
-                own_run, send_id, ..
-            } => (own_run, send_id.clone(), 0),
-            StoreReadRequest::RunStatus(run) => (run, String::new(), 1),
-            StoreReadRequest::RunStatusReply(run) => (run, String::new(), 2),
+                assigned, send_id, ..
+            } => (assigned.as_ref(), send_id.clone(), 0),
+            StoreReadRequest::RunStatus(run) => (Some(run), String::new(), 1),
+            StoreReadRequest::RunStatusReply(run) => (Some(run), String::new(), 2),
             // Authorization projects fewer fields than status. Its receipts must not
             // satisfy a later status lookup that expects those omitted fields.
             StoreReadRequest::AuthorizationRead(access) => {
                 let (run, send) = access.send.as_ref()?;
-                (run, send.clone(), 3)
+                (run.as_ref(), send.clone(), 3)
             }
             _ => return None,
         };
         Some(Self {
             session: session.clone(),
-            run_id: run.0.clone(),
+            run_id: run.map(|run| run.0.clone()),
             send_id: send,
             operation,
         })
@@ -195,7 +195,7 @@ mod tests {
         let other = BindIdentity::new("/repo", "broca", "second");
         let mut memo = SendMemo::default();
         let request = |send_id| StoreReadRequest::SendStatus {
-            own_run: broca_protocol::RunId("first".into()),
+            assigned: None,
             send_id,
             principal: None,
         };

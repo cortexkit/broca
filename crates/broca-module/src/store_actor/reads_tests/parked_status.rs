@@ -127,7 +127,7 @@ async fn closed_run_status_provisional_ids_match_fresh_bytes() {
 async fn closed_send_status_repeat_does_not_load_whole_view() {
     let m = closed_run().await;
     let request = StoreReadRequest::SendStatus {
-        own_run: RunId("r1".into()),
+        assigned: None,
         send_id: "first".into(),
         principal: None,
     };
@@ -157,7 +157,7 @@ async fn closed_send_status_repeat_does_not_load_whole_view() {
     assert!(counts.held.counted_bytes.unwrap() > 0);
 
     let other_caller = StoreReadRequest::SendStatus {
-        own_run: RunId("r1".into()),
+        assigned: None,
         send_id: "first".into(),
         principal: Some(broca_protocol::BindPrincipal::Reserved {
             module_id: "other".into(),

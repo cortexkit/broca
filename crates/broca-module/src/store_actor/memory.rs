@@ -39,6 +39,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             + session.rest
             + self.fanout.as_ref().map_or(0, |fanout| fanout.held_bytes())
             + first_episode.map_or(0, first_episode_bytes)
+            + self.admission.send_id_bytes()
             + self
                 .one_shot_runs
                 .iter()

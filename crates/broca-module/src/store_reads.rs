@@ -80,7 +80,7 @@ pub enum StoreReadRequest {
     RunToolCalls(cortexkit_role_llm_runner::tool_calls::ToolCallsRequest),
     /// `send.status` and `session.send_status`.
     SendStatus {
-        own_run: RunId,
+        assigned: Option<RunId>,
         send_id: String,
         principal: Option<BindPrincipal>,
     },
@@ -492,12 +492,12 @@ async fn execute_with_actor<B: SessionBackend>(
             crate::store_tool_calls::run_tool_calls(session, request).await,
         ),
         StoreReadRequest::SendStatus {
-            own_run,
+            assigned,
             send_id,
             principal,
         } => StoreReadReply::SendStatus(
             reader
-                .send_status(session, own_run.clone(), send_id, principal.as_ref())
+                .send_status(session, assigned.as_ref(), send_id, principal.as_ref())
                 .await,
         ),
         StoreReadRequest::Head => {

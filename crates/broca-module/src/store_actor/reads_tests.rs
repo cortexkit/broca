@@ -1174,7 +1174,7 @@ async fn every_read_equals_a_fresh_views_at_every_step() {
     for request in [
         StoreReadRequest::RunStatusReply(RunId("r1".into())),
         StoreReadRequest::SendStatus {
-            own_run: RunId("never-sent".into()),
+            assigned: None,
             send_id: "never-sent".into(),
             principal: Some(super::differential::core()),
         },
@@ -2033,7 +2033,7 @@ async fn a_queued_sends_status_is_answered_from_memory() {
     m.gate.notify_one();
     m.in_step("r2", 1).await;
     let poll = StoreReadRequest::SendStatus {
-        own_run: RunId("r2".into()),
+        assigned: Some(RunId("r2".into())),
         send_id: "k2".into(),
         principal: None,
     };
@@ -2148,7 +2148,7 @@ async fn in_memory_reads_refuse_only_where_they_did_before() {
     }
     for (id, key) in [("r1", "k1"), ("r2", "k2"), ("r3", "k3"), ("r9", "k9")] {
         requests.push(StoreReadRequest::SendStatus {
-            own_run: run(id),
+            assigned: Some(run(id)),
             send_id: key.into(),
             principal: None,
         });
@@ -2257,7 +2257,7 @@ async fn a_running_sessions_stored_read_keeps_no_view_and_projects_no_stream_hea
     // are answered by the actor from what it holds: no view of the session is loaded.
     for (run, key) in [("r1", "k1"), ("r2", "k2")] {
         let poll = StoreReadRequest::SendStatus {
-            own_run: RunId(run.into()),
+            assigned: Some(RunId(run.into())),
             send_id: key.into(),
             principal: None,
         };
@@ -2268,7 +2268,7 @@ async fn a_running_sessions_stored_read_keeps_no_view_and_projects_no_stream_hea
             &crate::reader_admission::ReadAccess {
                 principal: None,
                 op: "send.status".into(),
-                send: Some((RunId(run.into()), key.into())),
+                send: Some((Some(RunId(run.into())), key.into())),
             },
         )
         .await

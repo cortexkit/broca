@@ -19,7 +19,7 @@ use crate::serve::ServeError;
 pub struct ReadAccess {
     pub principal: Option<BindPrincipal>,
     pub op: String,
-    pub send: Option<(RunId, String)>,
+    pub send: Option<(Option<RunId>, String)>,
 }
 
 /// The operations governed by the plan's reader list. Both send-status methods use the same
@@ -296,7 +296,7 @@ pub async fn admit<B: SessionBackend>(
             crate::store_status::authorization_own_send(
                 session,
                 parts,
-                run,
+                run.as_ref(),
                 send_id,
                 access.principal.as_ref(),
             )
@@ -323,7 +323,7 @@ pub fn decide(
         (ownership.episodes > 0).then_some(ownership.first_principal.as_ref()),
     );
     let invalid_plan = |error| {
-        tracing::warn!(%session, run_id = ?access.send.as_ref().map(|(run, _)| run), ?error, "decode the stored read policy");
+        tracing::warn!(%session, send_id = ?access.send.as_ref().map(|(_, id)| id), ?error, "decode the stored read policy");
         Some(Err(ServeError::Transient(
             "broca could not read this session's stored plan. Retrying won't help.".into(),
         )))
@@ -460,7 +460,7 @@ mod tests {
                 let access = ReadAccess {
                     principal: Some(principal.clone()),
                     op: (*op).into(),
-                    send: (*op != read).then(|| (RunId("r1".into()), "s1".into())),
+                    send: (*op != read).then(|| (None, "s1".into())),
                 };
                 let outcome = |policy| match decide("session", policy, &access, *own_send) {
                     Some(Ok(())) => Some(true),
@@ -527,7 +527,7 @@ mod tests {
                 module_id: "twice".into(),
             }),
             op: "send.status".into(),
-            send: Some((RunId("r1".into()), "s1".into())),
+            send: Some((None, "s1".into())),
         };
         let full = ReadPolicy {
             ownership: Default::default(),

@@ -122,7 +122,7 @@ async fn read_with_receipt<B: SessionBackend>(
             Some((run, send_id)) => {
                 store_status::authorization_own_send_from(
                     source,
-                    run,
+                    run.as_ref(),
                     send_id,
                     access.principal.as_ref(),
                     &policy.senders(),

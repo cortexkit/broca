@@ -11,7 +11,7 @@ mod memory_relief;
 
 fn send(id: &str, key: &str, principal: Option<BindPrincipal>) -> StoreReadRequest {
     StoreReadRequest::SendStatus {
-        own_run: RunId(id.into()),
+        assigned: Some(RunId(id.into())),
         send_id: key.into(),
         principal,
     }
