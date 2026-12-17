@@ -12,9 +12,6 @@ sha256:c3055a6dc1202b62252aa96dbb116681f6b9209f7683fe81ba7a2227c5544f44 (3522 by
 [
     Object {
         "auth_selection": Null,
-        "charge_basis": String("unknown"),
-        "charge_basis_mapping_version": Number(1),
-        "charge_basis_overrides": String("none"),
         "fact_id": String("<normalized>"),
         "model": String("m"),
         "occurred_at_ms": String("<normalized>"),
@@ -55,9 +52,6 @@ sha256:c3055a6dc1202b62252aa96dbb116681f6b9209f7683fe81ba7a2227c5544f44 (3522 by
 [
     Object {
         "auth_selection": Null,
-        "charge_basis": String("unknown"),
-        "charge_basis_mapping_version": Number(1),
-        "charge_basis_overrides": String("none"),
         "fact_id": String("<normalized>"),
         "model": String("m"),
         "occurred_at_ms": String("<normalized>"),
@@ -98,9 +92,6 @@ sha256:de8f1f9f55e6e9bb6745e5ff491892f713c5bb81ecf0a309093beb844c03be6e (3519 by
 [
     Object {
         "auth_selection": Null,
-        "charge_basis": String("unknown"),
-        "charge_basis_mapping_version": Number(1),
-        "charge_basis_overrides": String("none"),
         "fact_id": String("<normalized>"),
         "model": String("m"),
         "occurred_at_ms": String("<normalized>"),
@@ -141,9 +132,6 @@ sha256:de8f1f9f55e6e9bb6745e5ff491892f713c5bb81ecf0a309093beb844c03be6e (3519 by
 [
     Object {
         "auth_selection": Null,
-        "charge_basis": String("unknown"),
-        "charge_basis_mapping_version": Number(1),
-        "charge_basis_overrides": String("none"),
         "fact_id": String("<normalized>"),
         "model": String("m"),
         "occurred_at_ms": String("<normalized>"),

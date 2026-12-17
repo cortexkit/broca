@@ -1269,15 +1269,6 @@ async fn compare_spent<F: std::future::Future<Output = ()>>(comparison: F) {
 /// (`compute_segments_for_run`), its records rebuilt as the store actor's billing rebuilds them.
 /// The times the loop took from its clock, and the fact ids made from them, are set aside.
 async fn pin_spend(session: &Session<&MemoryBackend>, parts: &MemoryParts) {
-    struct UnknownCharge;
-    impl broca_core::ChargeBasisResolver for UnknownCharge {
-        fn resolve_charge_basis(&self, _: &str, _: &str) -> (broca_core::ChargeBasis, u32) {
-            (broca_core::ChargeBasis::Unknown, 1)
-        }
-        fn charge_basis_overrides(&self) -> String {
-            broca_core::NO_CHARGE_BASIS_OVERRIDES.into()
-        }
-    }
     fn timeless(facts: Vec<broca_core::billing::SpendSegment>) -> Vec<Value> {
         facts
             .iter()
@@ -1310,7 +1301,6 @@ async fn pin_spend(session: &Session<&MemoryBackend>, parts: &MemoryParts) {
             &rebuilt,
             &RunId(run_id.clone()),
             "differential",
-            &UnknownCharge,
         ));
         assert!(!facts.is_empty(), "run {run_id} bills");
         broca_test_support::pin!(format!("run {run_id}'s spend facts"), facts);
@@ -3042,17 +3032,6 @@ fn check_splits(records: &[Record], points: &[usize]) -> Result<Vec<usize>, Stri
         }
     }
     Ok(differing)
-}
-
-/// A charge-basis resolver that answers each provider and auth method differently, so a fact
-/// resolved under the wrong provider or method shows as a difference.
-fn charge_resolver(provider: &str, method: &str) -> (broca_core::ChargeBasis, u32) {
-    let basis = match (provider.len() + 3 * method.len()) % 3 {
-        0 => broca_core::ChargeBasis::MeteredApi,
-        1 => broca_core::ChargeBasis::SubscriptionIncluded,
-        _ => broca_core::ChargeBasis::Unknown,
-    };
-    (basis, (provider.len() * 7 + method.len()) as u32)
 }
 
 async fn new_from(
@@ -12300,7 +12279,6 @@ async fn the_enrolling_run_bills_as_the_same_run_without_compaction() {
                 &records,
                 &RunId("r4".into()),
                 "differential",
-                &charge_resolver,
             )
             .into_iter()
             .map(|segment| serde_json::to_value(segment).unwrap())

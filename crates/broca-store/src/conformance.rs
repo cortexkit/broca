@@ -9,7 +9,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use broca_core::billing::{BillingEvent, BillingRecord};
-use broca_core::{ChargeBasis, ExportCursor, ExportError, ExportIndex};
+use broca_core::{ExportCursor, ExportError, ExportIndex};
 use broca_protocol::{caller::RunFinishReason, request::ModelHandle, BindIdentity, RunId};
 use broca_records::{record::AuthSelection, record::RunConfig};
 
@@ -35,12 +35,11 @@ where
             retries_used: 0,
         },
     ));
-    let resolver = |_: &str, _: &str| (ChargeBasis::Unknown, 1);
     store
-        .emit_run(&records, &run_id, &resolver)
+        .emit_run(&records, &run_id)
         .expect("usage export emission");
     store
-        .emit_run(&records, &run_id, &resolver)
+        .emit_run(&records, &run_id)
         .expect("repeated usage export emission");
     assert_eq!(store.high_water(), 1);
     let page = store.read_page(None, 1000).expect("usage export page read");
@@ -154,15 +153,13 @@ pub fn export_account_ref_round_trips_and_legacy_absent<S>(store: S)
 where
     S: ExportIndex,
 {
-    let resolver = |_: &str, _: &str| (ChargeBasis::Unknown, 1);
-
     // Stamped: the frozen vault account_id rides the fact verbatim.
     let stamped_session = session("export-account-ref");
     let stamped_run = RunId("acct-stamped".into());
     let stamped =
         export_records_with_account(&stamped_session, &stamped_run, Some("acct-uuid-321"));
     store
-        .emit_run(&stamped, &stamped_run, &resolver)
+        .emit_run(&stamped, &stamped_run)
         .expect("emit stamped fact");
     let page = store.read_page(None, 1000).expect("read stamped page");
     let stamped_fact = page
@@ -185,9 +182,7 @@ where
     let bare_session = session("export-account-absent");
     let bare_run = RunId("acct-bare".into());
     let bare = export_records_with_account(&bare_session, &bare_run, None);
-    store
-        .emit_run(&bare, &bare_run, &resolver)
-        .expect("emit bare fact");
+    store.emit_run(&bare, &bare_run).expect("emit bare fact");
     let page = store.read_page(None, 1000).expect("read bare page");
     let bare_fact = page
         .facts

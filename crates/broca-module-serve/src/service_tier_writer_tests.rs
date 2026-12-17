@@ -1197,7 +1197,6 @@ async fn chatgpt_service_tier_admission_does_not_require_api_prices() {
     let export = Arc::new(broca_store::SqliteStore::open(root.join("run-index.db")).unwrap());
     let billing = broca_module::store_billing::StoreBilling {
         index: export.clone(),
-        resolver: Arc::new(broca_module_serve::ChargeBasisTable::shipped_defaults()),
     };
     let mut rig = TierServeRig::start_in(&root, None, executor, None, Some(billing)).await;
 

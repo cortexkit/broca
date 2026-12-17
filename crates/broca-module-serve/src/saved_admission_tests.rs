@@ -1485,7 +1485,6 @@ impl Rig {
             &inputs,
             &broca_protocol::RunId(RUN.into()),
             "instance",
-            &broca_module_serve::ChargeBasisTable::shipped_defaults(),
         );
         // The paused span before the account was chosen bills nothing; every segment that
         // carries usage is attributed to the selected credential.
@@ -1501,7 +1500,7 @@ impl Rig {
             serde_json::to_string(&segments).unwrap()
         );
         let segment = &used[0];
-        assert_eq!(segment["charge_basis"], "metered_api");
+        assert!(segment.get("charge_basis").is_none(), "{segment}");
         assert_eq!(segment["resolved_credential_id"], OPENAI_ALIAS_KEY);
         assert_eq!(segment["provider"], "openai");
         assert_eq!(segment["model"], MODEL);

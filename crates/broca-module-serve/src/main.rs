@@ -421,10 +421,7 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     let scope_describer = Arc::new(broca_subc::ModuleScopeDescriber::new());
     plane.set_scope_describer(scope_describer.clone());
     startup.finished("late_results_io_install");
-    let index = Arc::new(
-        broca_store::SqliteStore::open(state_root.join("run-index.db"))
-            .map_err(|error| ServeIoError(format!("open run index: {error}")))?,
-    );
+    let index = Arc::new(state_format::open_run_index(&state_root).map_err(ServeIoError)?);
     let run_index = Some(index);
     startup.finished("run_index");
     // Load the last-known-good before any admission is possible. The fetch leg gets its own
@@ -514,8 +511,9 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
         scope_describer.clone(),
         charge_basis_table.clone(),
     )));
-    // Local override rows no longer stop startup; they are named here once and recorded on
-    // every fact as charge_basis_overrides. Silent when there are none.
+    // Local override rows no longer stop startup; they are named here once. Usage facts no
+    // longer record them; spending checks and tool admission still resolve through them.
+    // Silent when there are none.
     if let Some(warning) = charge_basis_table.override_warning() {
         tracing::warn!(target: "billing", "{warning}");
     }
@@ -745,13 +743,11 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
             std::env::var_os("HOME").as_deref().map(Path::new),
             std::env::var_os("XDG_DATA_HOME").as_deref().map(Path::new),
         ),
-        // A run that ends on a session in the session store is billed into the usage export
-        // under the charge-basis table.
+        // A run that ends on a session in the session store is billed into the usage export.
         billing: run_index
             .as_ref()
             .map(|legacy| broca_module::store_billing::StoreBilling {
                 index: legacy.clone(),
-                resolver: charge_basis_table.clone(),
             }),
         run_events: Some(store_run_events.clone()),
         send_states: Some(store_run_events.clone()),
@@ -783,7 +779,6 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     let mut opener_builder =
         broca_module::DefaultOpener::new(lease_store, executor, Arc::clone(&store_slot))
             .with_backup_classes(backup_class_names)
-            .with_charge_basis_resolver(charge_basis_table.clone())
             .with_step_events(step_events.clone());
     if let Some(ttl) = idle_ttl {
         opener_builder = opener_builder.with_idle_ttl(ttl);

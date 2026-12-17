@@ -5,7 +5,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use broca_core::billing::attempt::StepAttemptBilling;
-use broca_core::ChargeBasisResolver;
 use broca_diagnostics::{spawn_blocking, JobKind};
 use broca_protocol::BindIdentity;
 use broca_session_loop::billing::{attempt_at, session_records, BillingInput};
@@ -130,18 +129,6 @@ impl StepExports {
     }
 }
 
-struct Resolver<'a>(&'a dyn ChargeBasisResolver);
-
-impl ChargeBasisResolver for Resolver<'_> {
-    fn resolve_charge_basis(&self, provider: &str, method: &str) -> (broca_core::ChargeBasis, u32) {
-        self.0.resolve_charge_basis(provider, method)
-    }
-
-    fn charge_basis_overrides(&self) -> String {
-        self.0.charge_basis_overrides()
-    }
-}
-
 struct Projector {
     billing: StoreBilling,
     bind: BindIdentity,
@@ -157,7 +144,6 @@ impl Projector {
         batch: Batch,
         publish: bool,
     ) -> Result<Vec<broca_core::billing::attempt::AttemptFact>, String> {
-        let resolver = Resolver(self.billing.resolver.as_ref());
         let mut facts = Vec::new();
         let mut batch = batch.into_iter().peekable();
         while let Some((seq, raw)) = batch.next() {
@@ -172,7 +158,7 @@ impl Projector {
                     .read(seq, &raw, next, &self.run_id, &self.bind, &self.parts)?
             {
                 if let Some(run) = &mut self.run {
-                    facts.extend(run.apply(&record, &resolver, publish));
+                    facts.extend(run.apply(&record, publish));
                 } else {
                     self.run =
                         StepAttemptBilling::new(&record, self.billing.index.source_instance_id());

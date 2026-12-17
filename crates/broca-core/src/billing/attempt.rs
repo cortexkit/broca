@@ -29,8 +29,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{
-    append_len_prefixed, compute_run_billing, credential_id_method, usage_policy_version,
-    ChargeBasisResolver, ModelShare, OpenRun, SpendSegment,
+    append_len_prefixed, compute_run_billing, usage_policy_version, ModelShare, OpenRun,
+    SpendSegment,
 };
 
 /// What the session recorded about one model attempt, as the attempt fact needs it.
@@ -168,14 +168,13 @@ pub struct RunAttemptFacts {
 
 /// The export facts of `run_id`: its segments, as [`super::compute_segments_for_run`] builds
 /// them, and a fact per attempt in `attempts`, the run's attempt records in seq order.
-pub fn compute_attempt_facts<R: ChargeBasisResolver>(
+pub fn compute_attempt_facts(
     records: &[BillingRecord],
     run_id: &RunId,
     attempts: &[AttemptEvidence],
     source_instance_id: &str,
-    resolver: &R,
 ) -> RunAttemptFacts {
-    let billing = compute_run_billing(records, run_id, source_instance_id, resolver);
+    let billing = compute_run_billing(records, run_id, source_instance_id);
     let owners = match share_owners(attempts, &billing.shares) {
         Ok(owners) => owners,
         Err(step_id) => {
@@ -216,7 +215,6 @@ pub fn compute_attempt_facts<R: ChargeBasisResolver>(
             config,
             attempt,
             shares,
-            resolver,
         ));
     }
     let mut segments = billing.segments;
@@ -280,12 +278,7 @@ impl StepAttemptBilling {
 
     /// Apply a billing record; only a completed step yields facts. During replay, apply the same
     /// ownership check without returning facts for steps that already ended before the open.
-    pub fn apply<R: ChargeBasisResolver>(
-        &mut self,
-        record: &BillingRecord,
-        resolver: &R,
-        publish: bool,
-    ) -> Vec<AttemptFact> {
+    pub fn apply(&mut self, record: &BillingRecord, publish: bool) -> Vec<AttemptFact> {
         if !self.eligible {
             return Vec::new();
         }
@@ -296,7 +289,7 @@ impl StepAttemptBilling {
                 ts_ms,
                 frozen_render_config,
             } => {
-                self.open.close_segment(resolver, false);
+                self.open.close_segment(false);
                 self.open.config.renderer_version = *renderer_version;
                 self.open
                     .config
@@ -309,18 +302,18 @@ impl StepAttemptBilling {
                 auth_selection,
                 ts_ms,
             } => {
-                self.open.close_segment(resolver, false);
+                self.open.close_segment(false);
                 self.open.config.auth_selection = Some(auth_selection.clone());
                 self.open.freeze_ts_ms = *ts_ms;
                 self.open.segment_open = true;
             }
             BillingEvent::StepRefused { ts_ms, .. } => {
                 self.open
-                    .record_usage(resolver, record.seq, &record.event, *ts_ms, 0, None);
+                    .record_usage(record.seq, &record.event, *ts_ms, 0, None);
             }
             BillingEvent::StoppedAttempt { ts_ms, .. } => {
                 self.open
-                    .record_usage(resolver, record.seq, &record.event, Some(*ts_ms), 0, None);
+                    .record_usage(record.seq, &record.event, Some(*ts_ms), 0, None);
             }
             BillingEvent::StepFinished {
                 written_at_ms,
@@ -329,25 +322,20 @@ impl StepAttemptBilling {
                 ..
             } => {
                 self.open.record_usage(
-                    resolver,
                     record.seq,
                     &record.event,
                     *written_at_ms,
                     *retries_used,
                     service_tier_used.as_deref(),
                 );
-                return self.finish_step(resolver, publish);
+                return self.finish_step(publish);
             }
             _ => {}
         }
         Vec::new()
     }
 
-    fn finish_step<R: ChargeBasisResolver>(
-        &mut self,
-        resolver: &R,
-        publish: bool,
-    ) -> Vec<AttemptFact> {
+    fn finish_step(&mut self, publish: bool) -> Vec<AttemptFact> {
         let attempts = std::mem::take(&mut self.attempts);
         let mut shares = std::mem::take(&mut self.open.shares);
         for share in &mut shares {
@@ -376,7 +364,6 @@ impl StepAttemptBilling {
                     self.context.config_at(attempt.seq)?,
                     attempt,
                     shares,
-                    resolver,
                 ))
             })
             .collect()
@@ -559,7 +546,7 @@ impl RunContext {
 // The run's identity, what its records say, and the attempt's own evidence; grouping them would
 // only rename the same values.
 #[allow(clippy::too_many_arguments)]
-fn attempt_fact<R: ChargeBasisResolver>(
+fn attempt_fact(
     source_instance_id: &str,
     run_id: &RunId,
     session: &BindIdentity,
@@ -567,13 +554,9 @@ fn attempt_fact<R: ChargeBasisResolver>(
     config: &RunConfig,
     attempt: &AttemptEvidence,
     shares: &[&ModelShare],
-    resolver: &R,
 ) -> AttemptFact {
     let selection = config.auth_selection.as_ref();
     let credential_id = selection.map(|selection| selection.credential_id.clone());
-    let method = credential_id.as_deref().and_then(credential_id_method);
-    let (charge_basis, charge_basis_mapping_version) =
-        resolver.resolve_charge_basis(config.billed_provider(), method.unwrap_or(""));
     let routed = context
         .refused_at
         .get(&attempt.step_id)
@@ -637,9 +620,10 @@ fn attempt_fact<R: ChargeBasisResolver>(
             .and_then(|selection| selection.resolved_credential_id.clone()),
         account_ref: selection.and_then(|selection| selection.account_ref.clone()),
         served_account_ref: attempt.served_account_ref.clone(),
-        charge_basis: Some(charge_basis),
-        charge_basis_mapping_version: Some(charge_basis_mapping_version),
-        charge_basis_overrides: Some(resolver.charge_basis_overrides()),
+        // The spending tracker values new usage, so new facts carry no charge basis.
+        charge_basis: None,
+        charge_basis_mapping_version: None,
+        charge_basis_overrides: None,
         sent_at_ms: attempt.sent_at_ms,
         recorded_at_ms: attempt.recorded_at_ms,
         input_transformations: attempt.input_transformations.clone(),

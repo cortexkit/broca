@@ -311,13 +311,6 @@ struct Rig {
     auth_selection: Option<broca_records::record::AuthSelection>,
 }
 
-fn billing_resolver(_: &str, method: &str) -> (broca_core::ChargeBasis, u32) {
-    match method {
-        "oauth" => (broca_core::ChargeBasis::SubscriptionIncluded, 4),
-        _ => (broca_core::ChargeBasis::MeteredApi, 4),
-    }
-}
-
 impl Drop for Rig {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
@@ -385,7 +378,6 @@ impl Rig {
         .with_billing(crate::store_billing::StoreBilling {
             index: Arc::clone(&export) as Arc<dyn broca_core::ExportIndex>,
             // A subscription credential's spend is included in it; any other is metered.
-            resolver: Arc::new(billing_resolver),
         });
         let opener = crate::opener::DefaultOpener::new(
             Arc::new(FileLeaseStore::new(dir.join("leases"))),

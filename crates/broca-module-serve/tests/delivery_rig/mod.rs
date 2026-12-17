@@ -1111,29 +1111,13 @@ impl Rig {
         daemon_scopes: bool,
         harness: &str,
     ) -> Self {
-        Self::open_with_run_events(
-            dir,
-            idle_ttl,
-            daemon_scopes,
-            harness,
-            false,
-            Arc::new(|_: &str, _: &str| (broca_core::ChargeBasis::Unknown, 1)),
-        )
-        .await
+        Self::open_with_run_events(dir, idle_ttl, daemon_scopes, harness, false).await
     }
 
     pub async fn start_with_run_events() -> Self {
         let dir = broca_test_support::scratch_root().join("run-reference-samples");
         std::fs::create_dir_all(dir.join("proj")).unwrap();
-        Self::open_with_run_events(
-            dir,
-            broca_module::actor::IDLE_TTL,
-            false,
-            "broca",
-            true,
-            Arc::new(broca_module_serve::ChargeBasisTable::shipped_defaults()),
-        )
-        .await
+        Self::open_with_run_events(dir, broca_module::actor::IDLE_TTL, false, "broca", true).await
     }
 
     async fn open_with_run_events(
@@ -1142,7 +1126,6 @@ impl Rig {
         daemon_scopes: bool,
         harness: &str,
         run_events: bool,
-        resolver: Arc<dyn broca_core::ChargeBasisResolver + Send + Sync>,
     ) -> Self {
         let store = Arc::new(broca_store::SqliteStore::open(dir.join("store.db")).unwrap());
         broca_store::session_refs::migrate(
@@ -1167,7 +1150,6 @@ impl Rig {
         .unwrap()
         .with_billing(broca_module::store_billing::StoreBilling {
             index: store.clone() as Arc<dyn broca_core::ExportIndex>,
-            resolver: resolver.clone(),
         });
         let runtime = Arc::new(if run_events {
             store.enable_bus_events("box_sample").unwrap();
@@ -1182,8 +1164,7 @@ impl Rig {
             exec.clone(),
             Arc::new(broca_module::store_open::StoreSlot::loaded(runtime.clone())),
         )
-        .with_idle_ttl(idle_ttl)
-        .with_charge_basis_resolver(resolver);
+        .with_idle_ttl(idle_ttl);
         let opener = Arc::new(opener);
         let registry = Arc::new(LineageRegistry::new(opener));
         registry.set_session_address_inventory(store.clone());

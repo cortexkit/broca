@@ -6,12 +6,11 @@
 //! attempt is billed by the same builder and writer, using the records a one-step run would
 //! write, under the attempt's own run identity (`ForkCallJob::run_id`) and the fork's own
 //! session. The head's runs and session are not used for billing. The run's config is the
-//! head's config at the fork's base, so the charge basis and account come from the credential
-//! the fork is pinned to. Neither the fact nor the attempt's step event names the fork; its
+//! head's config at the fork's base, so the account and credential come from the one the fork is
+//! pinned to. Neither the fact nor the attempt's step event names the fork; its
 //! own session and run keep its spend apart.
 
 use broca_core::billing::{compute_segments_for_run, BillingEvent, BillingRecord, SpendSegment};
-use broca_core::ChargeBasisResolver;
 use broca_protocol::{BindIdentity, RunFinishReason, RunId, StepId};
 use broca_records::{record::RunConfig, record::StepFallback, record::StepRoute};
 
@@ -36,30 +35,11 @@ pub struct AttemptSpend<'a> {
 
 impl AttemptSpend<'_> {
     /// The spend facts the usage export stores for the attempt, as its writer computes them.
-    pub fn segments(
-        &self,
-        source_instance_id: &str,
-        resolver: &dyn ChargeBasisResolver,
-    ) -> Vec<SpendSegment> {
-        struct Resolver<'a>(&'a dyn ChargeBasisResolver);
-        impl ChargeBasisResolver for Resolver<'_> {
-            fn resolve_charge_basis(
-                &self,
-                provider_id: &str,
-                method: &str,
-            ) -> (broca_core::ChargeBasis, u32) {
-                self.0.resolve_charge_basis(provider_id, method)
-            }
-
-            fn charge_basis_overrides(&self) -> String {
-                self.0.charge_basis_overrides()
-            }
-        }
+    pub fn segments(&self, source_instance_id: &str) -> Vec<SpendSegment> {
         compute_segments_for_run(
             &self.records(),
             &RunId(self.run_id.to_owned()),
             source_instance_id,
-            &Resolver(resolver),
         )
     }
 
@@ -106,7 +86,6 @@ impl AttemptSpend<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use broca_core::ChargeBasis;
     use broca_protocol::content::FinishReason;
     use broca_protocol::request::{GenerationConfig, ResponseFormat, ToolChoice};
     use broca_protocol::{ModelHandle, Usage};
@@ -165,16 +144,6 @@ mod tests {
         }
     }
 
-    /// Subscription spend for OAuth credentials, metered spend otherwise: the charge basis a
-    /// fact names follows the credential's method.
-    fn resolver(_provider: &str, method: &str) -> (ChargeBasis, u32) {
-        if method == "oauth" {
-            (ChargeBasis::SubscriptionIncluded, 7)
-        } else {
-            (ChargeBasis::MeteredApi, 7)
-        }
-    }
-
     #[test]
     fn a_fork_attempt_is_billed_under_its_own_run_and_session_on_the_head_credential() {
         let head = BindIdentity::new("/synthetic/project", "runner", "head");
@@ -195,13 +164,12 @@ mod tests {
             finished_at_ms: 1_790_000_001_500,
             failed,
         };
-        let resolver = resolver as fn(&str, &str) -> (ChargeBasis, u32);
         let segments = attempt(
             &fork,
             "fork:1c5eb44ba863f5575b157804a784d72aee9e330ad3e7d5d8806e99272eabd6a0",
             false,
         )
-        .segments("source", &resolver);
+        .segments("source");
         let [segment] = segments.as_slice() else {
             panic!("one fact per attempt: {segments:?}");
         };
@@ -210,10 +178,15 @@ mod tests {
             RunId("fork:1c5eb44ba863f5575b157804a784d72aee9e330ad3e7d5d8806e99272eabd6a0".into())
         );
         assert_eq!(segment.session, fork);
+        // The fact keeps the head's credential and records no charge basis: the spending
+        // tracker values it.
         assert_eq!(
-            segment.charge_basis,
-            Some(ChargeBasis::SubscriptionIncluded)
+            segment.auth_selection.as_deref(),
+            Some("oauth:anthropic:synthetic-work")
         );
+        assert_eq!(segment.charge_basis, None);
+        assert_eq!(segment.charge_basis_mapping_version, None);
+        assert_eq!(segment.charge_basis_overrides, None);
         assert_eq!(segment.account_ref.as_deref(), Some("synthetic-account"));
         assert_eq!(
             (segment.provider.as_str(), segment.model.as_str()),
@@ -227,7 +200,7 @@ mod tests {
 
         // The same one-step run of the head's own would bill the same fields, under its own run
         // and session: nothing but those, and the id they make, tells the two apart.
-        let ordinary = attempt(&head, "head-run", false).segments("source", &resolver);
+        let ordinary = attempt(&head, "head-run", false).segments("source");
         let mut ordinary = serde_json::to_value(&ordinary[0]).unwrap();
         let mut forked = encoded;
         for value in [&mut ordinary, &mut forked] {
@@ -242,7 +215,7 @@ mod tests {
         if let Some(dir) = std::env::var_os("BROCA_FORK_SPEND_SAMPLES") {
             let dir = std::path::PathBuf::from(dir).join("usage-export");
             std::fs::create_dir_all(&dir).unwrap();
-            let ordinary = attempt(&head, "head-run", false).segments("source", &resolver);
+            let ordinary = attempt(&head, "head-run", false).segments("source");
             for (name, segment) in [
                 ("segment.fork.json", &segments[0]),
                 ("segment.ordinary.json", &ordinary[0]),
@@ -252,7 +225,7 @@ mod tests {
         }
 
         // A failed model call is still billed, as a run that ended in an error.
-        let failed = attempt(&fork, "fork-failed", true).segments("source", &resolver);
+        let failed = attempt(&fork, "fork-failed", true).segments("source");
         assert_eq!(failed.len(), 1);
         assert_eq!(failed[0].usage.input_tokens, Some(1200));
     }

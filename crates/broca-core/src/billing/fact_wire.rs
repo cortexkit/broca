@@ -44,8 +44,10 @@ macro_rules! usage_fact {
             #[serde(skip_serializing_if = "Option::is_none")]
             pub charge_basis_mapping_version: Option<u32>,
             /// `"none"` for the shipped table alone, otherwise a SHA-256 digest of local
-            /// override rows. The writer stamps this field; an older stamped segment can
-            /// lack the digest because it predates the field.
+            /// override rows. The three charge-basis fields are historical: new facts carry
+            /// none of them, because the spending tracker values new usage. A stored fact that
+            /// has them has all three, except a segment written before the digest existed,
+            /// which has the basis and version without this field.
             #[serde(skip_serializing_if = "Option::is_none")]
             pub charge_basis_overrides: Option<String>,
             $($(#[$after_attr])* pub $after: $after_ty,)*

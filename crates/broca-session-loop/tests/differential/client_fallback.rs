@@ -1265,18 +1265,6 @@ async fn an_episode_without_a_plan_ends_a_running_round() {
     );
 }
 
-/// Charges every attempt as unknown, which the attempt facts don't depend on.
-struct UnknownCharge;
-
-impl broca_core::ChargeBasisResolver for UnknownCharge {
-    fn resolve_charge_basis(&self, _: &str, _: &str) -> (broca_core::ChargeBasis, u32) {
-        (broca_core::ChargeBasis::Unknown, 1)
-    }
-    fn charge_basis_overrides(&self) -> String {
-        broca_core::NO_CHARGE_BASIS_OVERRIDES.into()
-    }
-}
-
 /// The attempt facts billing builds from `records`, the session's records in order, for its
 /// first run: each fact's model and the input tokens it bills. Panics unless every attempt
 /// record has its fact (billing gives none when a usage record has no attempt to go to).
@@ -1302,7 +1290,6 @@ fn billed(records: &[Record], parts: &MemoryParts) -> Vec<(String, u64)> {
         &RunId(run_id),
         &attempts,
         "differential",
-        &UnknownCharge,
     );
     assert!(!attempts.is_empty());
     assert_eq!(

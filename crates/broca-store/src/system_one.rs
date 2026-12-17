@@ -163,9 +163,6 @@ pub struct FactContext {
     pub model: String,
     pub auth_selection: Option<String>,
     pub account_ref: Option<String>,
-    pub charge_basis: broca_core::ChargeBasis,
-    pub charge_basis_mapping_version: u32,
-    pub charge_basis_overrides: String,
     /// Nanodollars counted in health after export, independent of the batch's budget hold.
     pub spend_nanos: u64,
 }
@@ -835,9 +832,10 @@ impl SystemOneStore {
                 agent_id,
                 run_id,
                 flow_id,
-                charge_basis: Some(context.charge_basis),
-                charge_basis_mapping_version: Some(context.charge_basis_mapping_version),
-                charge_basis_overrides: Some(context.charge_basis_overrides.clone()),
+                // The spending tracker values new usage, so new facts carry no charge basis.
+                charge_basis: None,
+                charge_basis_mapping_version: None,
+                charge_basis_overrides: None,
                 usage: SystemOneUsage {
                     input_tokens: outcome.input_tokens,
                     output_tokens: outcome.output_tokens,

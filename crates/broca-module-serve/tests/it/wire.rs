@@ -19,7 +19,7 @@ mod address_inventory;
 use address_inventory::test_registry;
 
 use async_trait::async_trait;
-use broca_core::{ChargeBasis, FileLeaseStore, OutputEvent, Provider, StubProvider, StubToolPlane};
+use broca_core::{FileLeaseStore, OutputEvent, Provider, StubProvider, StubToolPlane};
 use broca_module::executor::RunExecutor;
 use broca_module::serve::{
     CancelResponse, RetractResponse, RunStatusResponse, SendRequest, SendResponse, ServeError,
@@ -217,8 +217,7 @@ async fn registry_and_sessions_inner(
         lease,
         exec,
         std::sync::Arc::new(broca_module::store_open::StoreSlot::loaded(runtime.clone())),
-    )
-    .with_charge_basis_resolver(Arc::new(|_: &str, _: &str| (ChargeBasis::Unknown, 1)));
+    );
     broca_store::session_refs::migrate(
         &dir.join("store.db"),
         &broca_store::session_refs::StoredSessions::new(dir),
@@ -241,7 +240,6 @@ async fn registry_with_export(dir: &Path) -> (Arc<LineageRegistry>, Arc<broca_st
         hold: None,
     });
     let exec_opener = exec.clone();
-    let resolver = Arc::new(|_: &str, _: &str| (ChargeBasis::Unknown, 1));
     // As the module does: each finished run's spend facts go into the run index's export table.
     let runtime = Arc::new(
         broca_module::store_open::StoreRuntime::open(
@@ -254,15 +252,13 @@ async fn registry_with_export(dir: &Path) -> (Arc<LineageRegistry>, Arc<broca_st
         .unwrap()
         .with_billing(broca_module::store_billing::StoreBilling {
             index: store.clone() as Arc<dyn broca_core::ExportIndex>,
-            resolver: resolver.clone(),
         }),
     );
     let opener = DefaultOpener::new(
         lease,
         exec_opener,
         std::sync::Arc::new(broca_module::store_open::StoreSlot::loaded(runtime)),
-    )
-    .with_charge_basis_resolver(resolver);
+    );
     broca_store::session_refs::migrate(
         &dir.join("store.db"),
         &broca_store::session_refs::StoredSessions::new(dir),
@@ -823,9 +819,15 @@ async fn retired_usage_export_is_unknown_and_terminal_facts_remain() {
     .await;
     let page = page.expect("terminal emission should publish one usage fact");
     assert_eq!(page.facts.len(), 1);
+    let segment = page.facts[0].segment.as_session().unwrap();
     assert_eq!(
-        page.facts[0].segment.as_session().unwrap().charge_basis,
-        Some(ChargeBasis::Unknown)
+        (
+            segment.charge_basis,
+            segment.charge_basis_mapping_version,
+            segment.charge_basis_overrides.as_deref()
+        ),
+        (None, None, None),
+        "a new fact records no charge basis"
     );
     assert_eq!(page.facts[0].segment.as_session().unwrap().session, session);
     drop(cwriter);
@@ -2964,16 +2966,13 @@ async fn read_route_manifest_and_page_roundtrip() {
     let exec = Arc::new(CoreExec {
         reply_text: "one-shot answer".into(),
     });
-    let opener = Arc::new(
-        DefaultOpener::new(
-            lease,
-            exec.clone(),
-            std::sync::Arc::new(broca_module::store_open::StoreSlot::loaded(
-                store_exec::store_runtime(&dir, exec).await,
-            )),
-        )
-        .with_charge_basis_resolver(Arc::new(|_: &str, _: &str| (ChargeBasis::Unknown, 1))),
-    );
+    let opener = Arc::new(DefaultOpener::new(
+        lease,
+        exec.clone(),
+        std::sync::Arc::new(broca_module::store_open::StoreSlot::loaded(
+            store_exec::store_runtime(&dir, exec).await,
+        )),
+    ));
     let reg = Arc::new(test_registry(LineageRegistry::new(opener)));
     let (client, server) = tokio::io::duplex(64 * 1024);
     let (mut creader, mut cwriter) = tokio::io::split(client);
@@ -3136,8 +3135,7 @@ async fn same_send_id_same_prompt_reuses_one_episode() {
             exec,
             std::sync::Arc::new(broca_module::store_open::StoreSlot::loaded(runtime)),
         )
-        .with_idle_ttl(Duration::from_millis(50))
-        .with_charge_basis_resolver(Arc::new(|_: &str, _: &str| (ChargeBasis::Unknown, 1))),
+        .with_idle_ttl(Duration::from_millis(50)),
     ))));
     let (client, server) = tokio::io::duplex(64 * 1024);
     let (mut creader, mut cwriter) = tokio::io::split(client);
@@ -3679,14 +3677,11 @@ async fn project_observation_wire(import: bool) {
         reply_text: "answer".into(),
     });
     let runtime = store_exec::store_runtime(&dir, exec.clone()).await;
-    let opener = Arc::new(
-        DefaultOpener::new(
-            Arc::new(FileLeaseStore::new(dir.join("leases"))),
-            exec,
-            std::sync::Arc::new(broca_module::store_open::StoreSlot::loaded(runtime.clone())),
-        )
-        .with_charge_basis_resolver(Arc::new(|_: &str, _: &str| (ChargeBasis::Unknown, 1))),
-    );
+    let opener = Arc::new(DefaultOpener::new(
+        Arc::new(FileLeaseStore::new(dir.join("leases"))),
+        exec,
+        std::sync::Arc::new(broca_module::store_open::StoreSlot::loaded(runtime.clone())),
+    ));
     let reg = Arc::new(test_registry(LineageRegistry::new(opener)));
     let (client, server) = tokio::io::duplex(64 * 1024);
     let (mut reader, mut writer) = tokio::io::split(client);
@@ -3934,14 +3929,11 @@ impl PrincipalRig {
             completion_gate,
         });
         let runtime = store_exec::store_runtime(&dir, exec.clone()).await;
-        let opener = Arc::new(
-            DefaultOpener::new(
-                Arc::new(FileLeaseStore::new(dir.join("leases"))),
-                exec,
-                std::sync::Arc::new(broca_module::store_open::StoreSlot::loaded(runtime.clone())),
-            )
-            .with_charge_basis_resolver(Arc::new(|_: &str, _: &str| (ChargeBasis::Unknown, 1))),
-        );
+        let opener = Arc::new(DefaultOpener::new(
+            Arc::new(FileLeaseStore::new(dir.join("leases"))),
+            exec,
+            std::sync::Arc::new(broca_module::store_open::StoreSlot::loaded(runtime.clone())),
+        ));
         let reg = Arc::new(test_registry(LineageRegistry::new(opener)));
         let (client, server) = tokio::io::duplex(64 * 1024);
         let (mut reader, mut writer) = tokio::io::split(client);
@@ -4632,14 +4624,11 @@ async fn send_declared_tool_reply_is_validated_frozen_and_inherited_over_the_ser
         reply_text: "researched".into(),
     });
     let runtime = store_exec::store_runtime(&dir, exec.clone()).await;
-    let opener = Arc::new(
-        DefaultOpener::new(
-            lease,
-            exec.clone(),
-            std::sync::Arc::new(broca_module::store_open::StoreSlot::loaded(runtime.clone())),
-        )
-        .with_charge_basis_resolver(Arc::new(|_: &str, _: &str| (ChargeBasis::Unknown, 1))),
-    );
+    let opener = Arc::new(DefaultOpener::new(
+        lease,
+        exec.clone(),
+        std::sync::Arc::new(broca_module::store_open::StoreSlot::loaded(runtime.clone())),
+    ));
     let reg = Arc::new(test_registry(LineageRegistry::new(opener)));
     let (client, server) = tokio::io::duplex(64 * 1024);
     let (mut creader, mut cwriter) = tokio::io::split(client);

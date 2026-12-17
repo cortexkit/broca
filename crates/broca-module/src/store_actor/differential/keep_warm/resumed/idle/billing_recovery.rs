@@ -11,12 +11,7 @@ cipher_tests!(idle_open_recovery_never_reinserts_older_runs);
 struct Inserts(Mutex<Vec<String>>);
 
 impl ExportIndex for Inserts {
-    fn emit_run(
-        &self,
-        _: &[BillingRecord],
-        run: &RunId,
-        _: &dyn broca_core::ChargeBasisResolver,
-    ) -> Result<(), ExportError> {
+    fn emit_run(&self, _: &[BillingRecord], run: &RunId) -> Result<(), ExportError> {
         self.0.lock().unwrap().push(run.0.clone());
         Ok(())
     }
@@ -127,7 +122,6 @@ async fn idle_open_recovery_never_reinserts_older_runs(cipher: Cipher) {
     let inserts = Arc::new(Inserts::default());
     let billing = crate::store_billing::StoreBilling {
         index: inserts.clone(),
-        resolver: Arc::new(|_: &str, _: &str| (broca_core::ChargeBasis::MeteredApi, 4)),
     };
     late_warm(&mut actor, "r1").await;
     billing

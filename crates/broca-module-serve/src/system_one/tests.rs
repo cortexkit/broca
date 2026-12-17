@@ -265,9 +265,6 @@ async fn usage_fact_conflict_does_not_block_classify_or_later_facts() {
         model: "jev-1.13.0".into(),
         auth_selection: None,
         account_ref: None,
-        charge_basis: broca_core::ChargeBasis::MeteredApi,
-        charge_basis_mapping_version: 1,
-        charge_basis_overrides: "none".into(),
         spend_nanos: 42,
     };
     for batch_id in ["identical", "old"] {
@@ -311,21 +308,42 @@ async fn usage_fact_conflict_does_not_block_classify_or_later_facts() {
     }
     let pending = initial.store.pending_facts().unwrap();
     assert_eq!(pending.len(), 2);
-    let identical = &pending[0].fact;
+    // This writer records no charge basis. Both pending rows are replaced by the bytes an older
+    // writer left in the outbox, stamped with one, so the flush below replays old rows.
+    let stamped = |fact: &broca_core::system_one_fact::SystemOneFact| {
+        assert_eq!(fact.charge_basis, None);
+        assert_eq!(fact.charge_basis_mapping_version, None);
+        assert_eq!(fact.charge_basis_overrides, None);
+        let mut fact = fact.clone();
+        fact.charge_basis = Some(broca_core::ChargeBasis::MeteredApi);
+        fact.charge_basis_mapping_version = Some(1);
+        fact.charge_basis_overrides = Some("none".into());
+        fact
+    };
+    let identical = &stamped(&pending[0].fact);
+    let old = &stamped(&pending[1].fact);
+    {
+        let conn = rusqlite::Connection::open(&store_path).unwrap();
+        for fact in [identical, old] {
+            assert_eq!(
+                conn.execute(
+                    "UPDATE usage_outbox SET fact_json=?2 WHERE fact_id=?1",
+                    rusqlite::params![fact.fact_id, serde_json::to_string(fact).unwrap()],
+                )
+                .unwrap(),
+                1
+            );
+        }
+    }
     assert_eq!(
         export.emit_system_one_fact(identical).unwrap(),
         SystemOneFactEmission::Inserted
     );
-    let old = &pending[1].fact;
-    assert_eq!(old.charge_basis, Some(broca_core::ChargeBasis::MeteredApi));
-    assert_eq!(old.charge_basis_mapping_version, Some(1));
-    assert_eq!(old.charge_basis_overrides.as_deref(), Some("none"));
-    let mut conflicting = old.clone();
-    conflicting.charge_basis = None;
-    conflicting.charge_basis_mapping_version = None;
-    conflicting.charge_basis_overrides = None;
+    // The export already holds this writer's bytes for the old row's fact: the newer row that
+    // omits the charge-basis fields is a genuine conflict with the pending old bytes.
+    let conflicting = &pending[1].fact;
     assert_eq!(
-        export.emit_system_one_fact(&conflicting).unwrap(),
+        export.emit_system_one_fact(conflicting).unwrap(),
         SystemOneFactEmission::Inserted
     );
     let before = export.read_export_page(None, 10).unwrap();

@@ -305,24 +305,13 @@ async fn spend_limit_pause_projects_the_contract_and_serves_reader_samples() {
 }
 
 async fn assert_spend_exports_are_private(view: &Session<&MemoryBackend>, parts: &SharedParts) {
-    use broca_core::{billing::attempt::compute_attempt_facts, ChargeBasis, ChargeBasisResolver};
+    use broca_core::billing::attempt::compute_attempt_facts;
     use broca_session_loop::billing::{attempt_evidence, billing_records};
-
-    struct Metered;
-    impl ChargeBasisResolver for Metered {
-        fn resolve_charge_basis(&self, _: &str, _: &str) -> (ChargeBasis, u32) {
-            (ChargeBasis::MeteredApi, 1)
-        }
-
-        fn charge_basis_overrides(&self) -> String {
-            "none".into()
-        }
-    }
 
     let log = view.records_from(0).await.unwrap();
     let bill = billing_records(&log, RUN, &bind(), parts).unwrap();
     let attempts = attempt_evidence(&log, RUN);
-    let export = compute_attempt_facts(&bill, &RunId(RUN.into()), &attempts, "synthetic", &Metered);
+    let export = compute_attempt_facts(&bill, &RunId(RUN.into()), &attempts, "synthetic");
     assert_eq!(export.attempts.len(), 1);
     assert_no_saved_admission(&json!({"segments": export.segments, "attempts": export.attempts}));
 }

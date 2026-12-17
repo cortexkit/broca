@@ -107,6 +107,33 @@ fn fast_probes_remain_side_effect_free() {
     }
 }
 
+/// A probe on a machine whose state root already exists leaves its feature floor as it was: only
+/// a daemon start raises the usage facts name, never `--known-features` or another probe.
+#[test]
+fn probes_never_raise_the_feature_floor() {
+    let scratch = Scratch::new("probe-floor");
+    let state = scratch.root.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let floor = state.join(broca_records::floor::FEATURE_FLOOR_FILENAME);
+    std::fs::write(&floor, "record-fields/v1\n").unwrap();
+    for flag in ["--version", "--known-features", "--manifest", "--help"] {
+        let output = scratch.spawn(&[flag]);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(std::fs::read(&floor).unwrap(), b"record-fields/v1\n");
+        let mut entries: Vec<_> = std::fs::read_dir(&state)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        entries.sort();
+        assert_eq!(
+            entries,
+            [std::ffi::OsString::from(
+                broca_records::floor::FEATURE_FLOOR_FILENAME
+            )]
+        );
+    }
+}
+
 /// `ck daemon lint` runs `<program> --manifest` with no daemon and reads the manifest the module
 /// registers with from stdout.
 #[test]

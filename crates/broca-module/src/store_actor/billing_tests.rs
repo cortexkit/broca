@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-use broca_core::{ChargeBasis, ExportError, ExportIndex, ExportPage};
+use broca_core::{ExportError, ExportIndex, ExportPage};
 use broca_protocol::RunId;
 use broca_session_loop::parts::{MemoryParts, SharedParts};
 use broca_session_store::backend::{MemoryBackend, SessionAddr};
@@ -117,9 +117,8 @@ impl ExportIndex for Export {
         &self,
         records: &[broca_core::billing::BillingRecord],
         run_id: &RunId,
-        resolver: &dyn broca_core::ChargeBasisResolver,
     ) -> Result<(), ExportError> {
-        self.scripted(|| self.store.emit_export_run(records, run_id, resolver))
+        self.scripted(|| self.store.emit_export_run(records, run_id))
     }
 
     fn emit_run_with_attempts(
@@ -127,11 +126,10 @@ impl ExportIndex for Export {
         records: &[broca_core::billing::BillingRecord],
         run_id: &RunId,
         attempts: &[broca_core::billing::attempt::AttemptEvidence],
-        resolver: &dyn broca_core::ChargeBasisResolver,
     ) -> Result<(), ExportError> {
         self.scripted(|| {
             self.store
-                .emit_export_run_with_attempts(records, run_id, attempts, resolver)
+                .emit_export_run_with_attempts(records, run_id, attempts)
         })
     }
 
@@ -159,7 +157,6 @@ impl ExportIndex for Export {
 fn billing(export: &Arc<Export>) -> StoreBilling {
     StoreBilling {
         index: Arc::clone(export) as Arc<dyn ExportIndex>,
-        resolver: Arc::new(|_: &str, _: &str| (ChargeBasis::MeteredApi, 4)),
     }
 }
 
@@ -251,7 +248,10 @@ async fn a_runs_facts_are_written_at_its_end_and_it_is_billed() {
     assert_eq!(fact["usage"]["input_tokens"], 100);
     assert_eq!(fact["usage"]["output_tokens"], 20);
     assert_eq!(fact["terminal_reason"], "completed");
-    assert_eq!(fact["charge_basis"], "metered_api");
+    assert!(
+        fact.get("charge_basis").is_none(),
+        "a new fact records no charge basis: {fact}"
+    );
     assert!(session.operations.billing_owed.is_empty());
     assert_eq!(billed(&session).await, ["r1", "r2"]);
     // Each run's `Billed` record comes after its end.

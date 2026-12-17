@@ -32,11 +32,14 @@ use crate::auth_routing::AuthMethod;
 /// splits one simultaneous test of two unproven mechanisms into two separate ones.
 pub const CHARGE_BASIS_MAPPING_VERSION: u32 = 6;
 
-/// The provider/method table used while deriving spend facts.
+/// The provider/method table that says how a credential is charged, for spending checks, tool
+/// admission, settings and diagnostics.
 ///
-/// A fact records the table it was resolved against in two fields: the shipped
-/// [`CHARGE_BASIS_MAPPING_VERSION`] (which configuration never raises) and
-/// `charge_basis_overrides`, which is `"none"` or a digest of the local override rows. The
+/// Usage facts no longer record it: the spending tracker values new usage, so a newly derived
+/// fact carries none of the charge-basis fields. Facts written before that carry the table they
+/// were resolved against in two fields: the shipped [`CHARGE_BASIS_MAPPING_VERSION`] (which
+/// configuration never raises) and `charge_basis_overrides`, which is `"none"` or a digest of
+/// the local override rows, absent only on segments written before the digest existed. The
 /// two used to share one number, so a local override on shipped version N recorded N+1 and
 /// became indistinguishable from the next shipped table once that shipped.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,7 +49,8 @@ pub struct ChargeBasisTable {
     version: u32,
     /// Local override rows as applied, at most one per `(provider, method)`.
     overrides: Vec<(String, String, ChargeBasis)>,
-    /// `"none"` or the digest of `overrides`; stamped on every fact.
+    /// `"none"` or the digest of `overrides`, reported to `health.check` and in the override
+    /// warning; new usage facts no longer carry it.
     overrides_digest: String,
 }
 
@@ -72,8 +76,8 @@ impl ChargeBasisTable {
     }
 
     /// `"none"` when no local override rows are in effect, otherwise their digest (64
-    /// lowercase hex characters). This is the value every fact carries as
-    /// `charge_basis_overrides`.
+    /// lowercase hex characters). Facts written before the spending tracker valued usage
+    /// carry this value as `charge_basis_overrides`; new facts carry none.
     pub fn overrides_digest(&self) -> &str {
         &self.overrides_digest
     }
@@ -150,7 +154,8 @@ impl ChargeBasisTable {
     /// Names each row that replaces a shipped row (with both values) and each row identical to
     /// its shipped row (which can be deleted). Rows the shipped table does not define are
     /// listed as additions. This replaces the old refusal to start: an override no longer
-    /// makes facts ambiguous, because every fact carries the override digest.
+    /// makes facts ambiguous, because facts that recorded a charge basis also carry the
+    /// override digest, and new facts record none.
     pub fn override_warning(&self) -> Option<String> {
         if self.overrides.is_empty() {
             return None;
@@ -291,7 +296,7 @@ impl ChargeBasisResolver for ChargeBasisTable {
 /// The override identity `health.check` reports, published once at startup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublishedOverrides {
-    /// `"none"` or the digest, the same value facts carry as `charge_basis_overrides`.
+    /// `"none"` or the digest, the value older facts carry as `charge_basis_overrides`.
     pub digest: String,
     /// Number of local override rows in effect.
     pub rows: usize,

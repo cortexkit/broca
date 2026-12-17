@@ -549,7 +549,6 @@ async fn a_run_ending_on_a_held_session_writes_one_spend_fact_under_todays_fact_
     let export = Arc::new(broca_store::SqliteStore::open_in_memory().unwrap());
     let billing = StoreBilling {
         index: Arc::clone(&export) as Arc<dyn broca_core::ExportIndex>,
-        resolver: Arc::new(|_: &str, _: &str| (broca_core::ChargeBasis::MeteredApi, 4)),
     };
     let module = module("billing", Some(billing)).await;
     module.load_key().await;

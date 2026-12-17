@@ -12,7 +12,7 @@
 
 use std::sync::Arc;
 
-use broca_core::{ChargeBasisResolver, ExportIndex};
+use broca_core::ExportIndex;
 use broca_diagnostics::{spawn_blocking, JobKind};
 use broca_protocol::{BindIdentity, RunId};
 use broca_session_loop::parts::Parts;
@@ -21,12 +21,10 @@ use broca_session_store::session::Session;
 
 pub(crate) mod step_export;
 
-/// Where a session's spend facts are written: the deployment's usage export, and the
-/// charge-basis resolver used to bill runs.
+/// Where a session's spend facts are written: the deployment's usage export.
 #[derive(Clone)]
 pub struct StoreBilling {
     pub index: Arc<dyn ExportIndex>,
-    pub resolver: Arc<dyn ChargeBasisResolver + Send + Sync>,
 }
 
 impl StoreBilling {
@@ -39,10 +37,9 @@ impl StoreBilling {
         run_id: &str,
     ) -> Result<(), String> {
         let index = Arc::clone(&self.index);
-        let resolver = Arc::clone(&self.resolver);
         let run_id = RunId(run_id.to_owned());
         spawn_blocking(JobKind::StoreWrite, move || {
-            index.emit_run(&records, &run_id, resolver.as_ref())
+            index.emit_run(&records, &run_id)
         })
         .await
         .map_err(|error| format!("the usage export task failed: {error}"))?
@@ -65,10 +62,9 @@ impl StoreBilling {
         let records = broca_session_loop::billing::billing_records(&records, run_id, bind, parts)
             .map_err(BillingFailure::Unbillable)?;
         let index = Arc::clone(&self.index);
-        let resolver = Arc::clone(&self.resolver);
         let run_id = RunId(run_id.to_owned());
         spawn_blocking(JobKind::StoreWrite, move || {
-            index.emit_run_with_attempts(&records, &run_id, &attempts, resolver.as_ref())
+            index.emit_run_with_attempts(&records, &run_id, &attempts)
         })
         .await
         .map_err(|error| BillingFailure::Failed(format!("the usage export task failed: {error}")))?

@@ -416,9 +416,6 @@ fn recording_the_same_pending_usage_fact_does_not_charge_twice() {
         model: "model".into(),
         auth_selection: None,
         account_ref: None,
-        charge_basis: broca_core::ChargeBasis::MeteredApi,
-        charge_basis_mapping_version: 5,
-        charge_basis_overrides: "none".into(),
         spend_nanos: 4200,
     };
     let paid = PaidRecord {
@@ -455,9 +452,6 @@ fn recording_the_same_pending_usage_fact_does_not_charge_twice() {
         model: context.model.clone(),
         auth_selection: None,
         account_ref: None,
-        charge_basis: context.charge_basis,
-        charge_basis_mapping_version: context.charge_basis_mapping_version,
-        charge_basis_overrides: context.charge_basis_overrides.clone(),
         spend_nanos: 4201,
     };
     assert!(store
@@ -498,9 +492,6 @@ fn paid_outcome_and_outbox_survive_reopen_and_publish_only_once() {
         model: "jev-1.13.0".into(),
         auth_selection: Some("apikey:typesafe:paid".into()),
         account_ref: Some("paid".into()),
-        charge_basis: broca_core::ChargeBasis::MeteredApi,
-        charge_basis_mapping_version: 5,
-        charge_basis_overrides: "none".into(),
         spend_nanos: 4200,
     };
     {
@@ -532,14 +523,13 @@ fn paid_outcome_and_outbox_survive_reopen_and_publish_only_once() {
     assert_eq!(pending[0].fact.run_id.as_deref(), Some("run"));
     assert_eq!(pending[0].fact.usage.input_tokens, Some(100));
     assert_eq!(
-        pending[0].fact.charge_basis,
-        Some(broca_core::ChargeBasis::MeteredApi)
+        pending[0].fact.auth_selection.as_deref(),
+        Some("apikey:typesafe:paid")
     );
-    assert_eq!(pending[0].fact.charge_basis_mapping_version, Some(5));
-    assert_eq!(
-        pending[0].fact.charge_basis_overrides.as_deref(),
-        Some("none")
-    );
+    // A new paid fact records no charge basis: the spending tracker values it.
+    assert_eq!(pending[0].fact.charge_basis, None);
+    assert_eq!(pending[0].fact.charge_basis_mapping_version, None);
+    assert_eq!(pending[0].fact.charge_basis_overrides, None);
     use crate::export_index::SystemOneFactEmission;
     assert_eq!(
         export.emit_system_one_fact(&pending[0].fact).unwrap(),
@@ -619,9 +609,6 @@ fn usage_reader_rejects_the_whole_pending_outbox_on_every_read() {
         model: "jev-1.13.0".into(),
         auth_selection: Some("apikey:typesafe:synthetic".into()),
         account_ref: Some("synthetic".into()),
-        charge_basis: broca_core::ChargeBasis::MeteredApi,
-        charge_basis_mapping_version: 5,
-        charge_basis_overrides: "none".into(),
         spend_nanos: 42,
     };
     for batch_id in ["stamped", "unstamped", "partial"] {
@@ -647,43 +634,36 @@ fn usage_reader_rejects_the_whole_pending_outbox_on_every_read() {
     }
     let pending = store.pending_facts().unwrap();
     assert_eq!(pending.len(), 3);
-    let write = |store: &SystemOneStore, index: usize, keys: &[&str]| {
-        let fact = &pending[index].fact;
-        let mut row = serde_json::to_value(fact).unwrap();
-        for key in keys {
-            assert!(row.as_object_mut().unwrap().remove(*key).is_some());
-        }
+    // The writer records no charge basis; rows an older writer stamped are written as it wrote
+    // them, through the fact's own serializer so their bytes keep its field order.
+    let write = |store: &SystemOneStore, fact: &broca_core::system_one_fact::SystemOneFact| {
         store
             .lock()
             .execute(
                 "UPDATE usage_outbox SET fact_json=?2 WHERE fact_id=?1",
-                rusqlite::params![fact.fact_id, row.to_string()],
+                rusqlite::params![fact.fact_id, serde_json::to_string(fact).unwrap()],
             )
             .unwrap();
     };
-    write(
-        &store,
-        1,
-        &[
-            "charge_basis",
-            "charge_basis_mapping_version",
-            "charge_basis_overrides",
-        ],
-    );
+    let mut stamped = pending[0].fact.clone();
+    stamped.charge_basis = Some(broca_core::ChargeBasis::MeteredApi);
+    stamped.charge_basis_mapping_version = Some(5);
+    stamped.charge_basis_overrides = Some("none".into());
+    write(&store, &stamped);
     drop(store);
 
     let store = SystemOneStore::open(&path).unwrap();
     let mixed = store.pending_facts().unwrap();
     assert_eq!(mixed.len(), 3);
-    let mut unstamped = pending[1].fact.clone();
-    unstamped.charge_basis = None;
-    unstamped.charge_basis_mapping_version = None;
-    unstamped.charge_basis_overrides = None;
-    assert_eq!(mixed[0].fact, pending[0].fact);
-    assert_eq!(mixed[1].fact, unstamped);
+    assert_eq!(mixed[0].fact, stamped);
+    assert_eq!(mixed[1].fact, pending[1].fact);
+    assert_eq!(mixed[1].fact.charge_basis, None);
     assert_eq!(mixed[1].spend_nanos, 42);
 
-    write(&store, 2, &["charge_basis_overrides"]);
+    let mut partial = pending[2].fact.clone();
+    partial.charge_basis = Some(broca_core::ChargeBasis::MeteredApi);
+    partial.charge_basis_mapping_version = Some(5);
+    write(&store, &partial);
     let snapshot = || {
         let conn = store.lock();
         let mut statement = conn

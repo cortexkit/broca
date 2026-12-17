@@ -54,9 +54,11 @@ pub enum TimestampPrecision {
     // is the only sound test for whether a fact can be placed in a period.
 }
 
-/// The configuration-layer seam used by [`compute_segments`].  The method is a
-/// string because `broca-core` must not depend on the serve adapter's auth
-/// routing type; the adapter resolves its own `AuthMethod` into this seam.
+/// The configuration-layer seam that says how a provider credential is charged, for the
+/// spending checks and tool admission that still price calls. Usage facts no longer carry its
+/// answer: the spending tracker values new usage itself. The method is a string because
+/// `broca-core` must not depend on the serve adapter's auth routing type; the adapter resolves
+/// its own `AuthMethod` into this seam.
 ///
 /// The `u32` a resolution returns is the SHIPPED mapping version of the build doing the
 /// resolving; local configuration never raises it. Which local override rows were in effect
@@ -67,7 +69,7 @@ pub trait ChargeBasisResolver {
     /// [`NO_CHARGE_BASIS_OVERRIDES`] when the resolver applies the shipped table unchanged,
     /// otherwise a digest identifying the exact local override rows applied on top of it.
     /// Deliberately required rather than defaulted: a wrapper that forgot to forward it would
-    /// otherwise stamp "none" on facts that were resolved with overrides.
+    /// otherwise report "none" for a resolution made with overrides.
     fn charge_basis_overrides(&self) -> String;
 }
 
@@ -334,9 +336,8 @@ impl OpenRun {
 
     /// Each serving iteration joins the existing homogeneous segment, or opens a
     /// new one when its model differs. Ordinary single-model calls keep their bytes.
-    fn record_usage<R: ChargeBasisResolver>(
+    fn record_usage(
         &mut self,
-        resolver: &R,
         seq: u64,
         record: &BillingEvent,
         at_ms: Option<u64>,
@@ -365,8 +366,7 @@ impl OpenRun {
             };
             let share_model = model.model_id.clone();
             let serving = (model != self.config.model).then_some(model);
-            closed_retries =
-                closed_retries.saturating_add(self.bill_under(resolver, serving, at_ms));
+            closed_retries = closed_retries.saturating_add(self.bill_under(serving, at_ms));
             self.segment_calls = self.segment_calls.saturating_add(1);
             self.usage += *usage;
             let last = index + 1 == entries.len();
@@ -416,19 +416,14 @@ impl OpenRun {
     /// at `at_ms`, as a refreeze does; returns the retries the closed segment carried. A run
     /// whose calls are all answered by its own model never splits here, so its segments keep
     /// their ordinals and fact ids.
-    fn bill_under<R: ChargeBasisResolver>(
-        &mut self,
-        resolver: &R,
-        serving: Option<ModelHandle>,
-        at_ms: Option<u64>,
-    ) -> u32 {
+    fn bill_under(&mut self, serving: Option<ModelHandle>, at_ms: Option<u64>) -> u32 {
         if serving == self.serving {
             return 0;
         }
         let mut closed_retries = 0;
         if self.segment_calls > 0 {
             closed_retries = self.retries_used;
-            self.close_segment(resolver, false);
+            self.close_segment(false);
             self.freeze_ts_ms = at_ms;
             self.segment_open = true;
         }
@@ -436,7 +431,7 @@ impl OpenRun {
         closed_retries
     }
 
-    fn close_segment<R: ChargeBasisResolver>(&mut self, resolver: &R, terminal: bool) {
+    fn close_segment(&mut self, terminal: bool) {
         let credential_id = self
             .config
             .auth_selection
@@ -466,10 +461,6 @@ impl OpenRun {
             .and_then(|selection| selection.account_decision.as_ref())
             .map(|decision| decision.path.clone());
         let work_class = self.config.work_class.clone();
-        let method = credential_id.as_deref().and_then(credential_id_method);
-        let (charge_basis, mapping_version) =
-            resolver.resolve_charge_basis(self.config.billed_provider(), method.unwrap_or(""));
-        let charge_basis_overrides = resolver.charge_basis_overrides();
         let segment_ordinal = self.segments.len() as u64;
         let pricing_at_ms = self.freeze_ts_ms.or(self.terminal_ts_ms);
         let pricing_at_precision = if self.freeze_ts_ms.is_some() {
@@ -507,9 +498,10 @@ impl OpenRun {
             vault_request,
             account_decision,
             work_class,
-            charge_basis: Some(charge_basis),
-            charge_basis_mapping_version: Some(mapping_version),
-            charge_basis_overrides: Some(charge_basis_overrides),
+            // The spending tracker values new usage, so new facts carry no charge basis.
+            charge_basis: None,
+            charge_basis_mapping_version: None,
+            charge_basis_overrides: None,
             usage_policy_version: usage_policy_version(&self.config.frozen_render_config),
             usage: self.usage,
             usage_by_service_tier: (!self.usage_by_service_tier.is_empty())
@@ -534,14 +526,10 @@ impl OpenRun {
     }
 
     /// Closes the run's open segment and returns its segments, moving its shares to `shares`.
-    fn finish<R: ChargeBasisResolver>(
-        mut self,
-        resolver: &R,
-        shares: &mut Vec<ModelShare>,
-    ) -> Vec<SpendSegment> {
+    fn finish(mut self, shares: &mut Vec<ModelShare>) -> Vec<SpendSegment> {
         shares.append(&mut self.shares);
         if self.segment_open {
-            self.close_segment(resolver, self.terminal_reason.is_some());
+            self.close_segment(self.terminal_reason.is_some());
         }
         // A refreeze closes a segment before the terminal record is available. Once
         // the durable terminal timestamp is known, backfill it onto every earlier
@@ -562,54 +550,36 @@ impl OpenRun {
 /// The input must be in log order. The function is intentionally pure: terminal
 /// and freeze timestamps come only from fields present in the records. Records that
 /// lack those fields therefore produce `None` rather than using a rebuild-time clock.
-pub fn compute_segments<R: ChargeBasisResolver>(
-    records: &[BillingRecord],
-    source_instance_id: &str,
-    resolver: &R,
-) -> Vec<SpendSegment> {
-    compute_segments_matching(records, None, source_instance_id, resolver, &mut Vec::new())
+pub fn compute_segments(records: &[BillingRecord], source_instance_id: &str) -> Vec<SpendSegment> {
+    compute_segments_matching(records, None, source_instance_id, &mut Vec::new())
 }
 
 /// Compute billing-homogeneous segments for one target run without constructing
 /// segments for the other runs in the same lineage.
-pub fn compute_segments_for_run<R: ChargeBasisResolver>(
+pub fn compute_segments_for_run(
     records: &[BillingRecord],
     run_id: &RunId,
     source_instance_id: &str,
-    resolver: &R,
 ) -> Vec<SpendSegment> {
-    compute_segments_matching(
-        records,
-        Some(run_id),
-        source_instance_id,
-        resolver,
-        &mut Vec::new(),
-    )
+    compute_segments_matching(records, Some(run_id), source_instance_id, &mut Vec::new())
 }
 
 /// [`compute_segments_for_run`], with the step shares its segments counted.
-pub fn compute_run_billing<R: ChargeBasisResolver>(
+pub fn compute_run_billing(
     records: &[BillingRecord],
     run_id: &RunId,
     source_instance_id: &str,
-    resolver: &R,
 ) -> RunBilling {
     let mut shares = Vec::new();
-    let segments = compute_segments_matching(
-        records,
-        Some(run_id),
-        source_instance_id,
-        resolver,
-        &mut shares,
-    );
+    let segments =
+        compute_segments_matching(records, Some(run_id), source_instance_id, &mut shares);
     RunBilling { segments, shares }
 }
 
-fn compute_segments_matching<R: ChargeBasisResolver>(
+fn compute_segments_matching(
     records: &[BillingRecord],
     target_run: Option<&RunId>,
     source_instance_id: &str,
-    resolver: &R,
     shares: &mut Vec<ModelShare>,
 ) -> Vec<SpendSegment> {
     let mut output = Vec::new();
@@ -649,7 +619,7 @@ fn compute_segments_matching<R: ChargeBasisResolver>(
                 );
                 latest_run = Some(run_id.clone());
                 if let Some(previous) = open.take() {
-                    output.extend(previous.finish(resolver, shares));
+                    output.extend(previous.finish(shares));
                 }
                 closed_retries_used = 0;
                 if target_run.is_none_or(|target| target == run_id) {
@@ -677,7 +647,7 @@ fn compute_segments_matching<R: ChargeBasisResolver>(
                 if let Some(current) = open.as_mut() {
                     current.pause_candidate = None;
                     closed_retries_used = closed_retries_used.saturating_add(current.retries_used);
-                    current.close_segment(resolver, false);
+                    current.close_segment(false);
                     current.config.renderer_version = *renderer_version;
                     current.config.frozen_render_config = frozen_render_config.clone();
                     current.freeze_ts_ms = *ts_ms;
@@ -696,7 +666,7 @@ fn compute_segments_matching<R: ChargeBasisResolver>(
                 if let Some(current) = open.as_mut() {
                     current.pause_candidate = None;
                     closed_retries_used = closed_retries_used.saturating_add(current.retries_used);
-                    current.close_segment(resolver, false);
+                    current.close_segment(false);
                     current.config.auth_selection = Some(auth_selection.clone());
                     current.freeze_ts_ms = *ts_ms;
                     current.segment_open = true;
@@ -716,7 +686,6 @@ fn compute_segments_matching<R: ChargeBasisResolver>(
                 if let Some(current) = open.as_mut() {
                     current.pause_candidate = None;
                     closed_retries_used = closed_retries_used.saturating_add(current.record_usage(
-                        resolver,
                         framed.seq,
                         &framed.event,
                         *written_at_ms,
@@ -730,7 +699,6 @@ fn compute_segments_matching<R: ChargeBasisResolver>(
                 if let Some(current) = open.as_mut() {
                     current.pause_candidate = None;
                     closed_retries_used = closed_retries_used.saturating_add(current.record_usage(
-                        resolver,
                         framed.seq,
                         &framed.event,
                         *ts_ms,
@@ -754,14 +722,13 @@ fn compute_segments_matching<R: ChargeBasisResolver>(
                     current.retries_used = current.retries_used.saturating_add(residue);
                     current.terminal_ts_ms = *ts_ms;
                     current.terminal_reason = Some(*reason);
-                    output.extend(current.finish(resolver, shares));
+                    output.extend(current.finish(shares));
                 }
             }
             BillingEvent::StoppedAttempt { ts_ms, .. } => {
                 if let Some(current) = open.as_mut() {
                     current.pause_candidate = None;
                     closed_retries_used = closed_retries_used.saturating_add(current.record_usage(
-                        resolver,
                         framed.seq,
                         &framed.event,
                         Some(*ts_ms),
@@ -819,7 +786,6 @@ fn compute_segments_matching<R: ChargeBasisResolver>(
                                 .and_then(|e| e.sent_at_ms.or(e.finished_at_ms))
                                 .unwrap_or(*sent_at_ms),
                             envelope.as_deref().map(|e| e.outcome),
-                            resolver,
                         );
                         segment.agent_id = scope.as_ref().and_then(|scope| scope.agent_id.clone());
                         segment.agent_run_id =
@@ -839,7 +805,7 @@ fn compute_segments_matching<R: ChargeBasisResolver>(
             current.terminal_ts_ms = ts_ms;
             current.terminal_reason = Some(RunFinishReason::Interrupted);
         }
-        output.extend(current.finish(resolver, shares));
+        output.extend(current.finish(shares));
     }
 
     for share in shares.iter_mut() {
@@ -888,20 +854,6 @@ fn usage_policy_version(frozen_render_config: &serde_json::Value) -> Option<u32>
     }
 }
 
-/// Extract the auth method (the leading `<method>:` component) from a frozen credential id
-/// (`<method>:<provider>[:<account>]`). The method drives charge-basis resolution. The account
-/// component is deliberately NOT parsed here: usage labeling reads the vault-served account id
-/// frozen on `AuthSelection`, never a credential-id component.
-fn credential_id_method(id: &str) -> Option<&str> {
-    let mut parts = id.splitn(3, ':');
-    let method = parts.next().filter(|value| !value.is_empty());
-    let provider = parts.next();
-    if method.is_none() || provider.is_none() || provider == Some("") {
-        return None;
-    }
-    method
-}
-
 /// Stable SHA-256 fact identity over the source instance, bind triple, run, and
 /// segment ordinal. Length-prefixing makes the tuple encoding injective, and the
 /// digest is independent of timestamps and usage so a rebuild can reconcile facts.
@@ -933,7 +885,7 @@ fn fact_id(
 // The inputs are the warm's own facts plus the run it bills under; grouping them would only
 // rename the same values.
 #[allow(clippy::too_many_arguments)]
-fn warm_segment<R: ChargeBasisResolver>(
+fn warm_segment(
     source_instance_id: &str,
     run_id: &RunId,
     session: &BindIdentity,
@@ -942,13 +894,9 @@ fn warm_segment<R: ChargeBasisResolver>(
     wal_seq: u64,
     sent_at_ms: u64,
     outcome: Option<broca_records::record::BillingAttemptOutcome>,
-    resolver: &R,
 ) -> SpendSegment {
     let selection = config.auth_selection.as_ref();
     let credential_id = selection.map(|selection| selection.credential_id.clone());
-    let method = credential_id.as_deref().and_then(credential_id_method);
-    let (charge_basis, mapping_version) =
-        resolver.resolve_charge_basis(config.billed_provider(), method.unwrap_or(""));
     SpendSegment {
         agent_id: None,
         agent_run_id: None,
@@ -968,9 +916,9 @@ fn warm_segment<R: ChargeBasisResolver>(
             .and_then(|selection| selection.account_decision.as_ref())
             .map(|decision| decision.path.clone()),
         work_class: config.work_class.clone(),
-        charge_basis: Some(charge_basis),
-        charge_basis_mapping_version: Some(mapping_version),
-        charge_basis_overrides: Some(resolver.charge_basis_overrides()),
+        charge_basis: None,
+        charge_basis_mapping_version: None,
+        charge_basis_overrides: None,
         usage_policy_version: usage_policy_version(&config.frozen_render_config),
         usage,
         usage_by_service_tier: None,
@@ -1025,11 +973,61 @@ mod tests {
     use broca_records::{record::AuthSelection, record::RunConfig};
     use serde_json::json;
 
-    pub(super) fn resolver(provider: &str, method: &str) -> (ChargeBasis, u32) {
-        match (provider, method) {
-            ("anthropic", "apikey") => (ChargeBasis::MeteredApi, 1),
-            ("anthropic", "oauth") => (ChargeBasis::SubscriptionIncluded, 1),
-            _ => (ChargeBasis::Unknown, 1),
+    /// New segments, warm or not, leave every charge-basis field out: the spending tracker
+    /// values new usage, so the writer no longer decides how a credential is charged.
+    #[test]
+    fn new_segments_carry_no_charge_basis_fields() {
+        let mut records = vec![
+            started_with_account(
+                1,
+                "billed",
+                Some(100),
+                Some("apikey:anthropic"),
+                Some("acct-1"),
+            ),
+            step(2, 1, usage(10, 2), 0),
+        ];
+        records.push(frame(
+            3,
+            BillingEvent::Warmed {
+                run_id: RunId("billed".into()),
+                step_id: StepId(1),
+                usage: usage(4, 1),
+                sent_at_ms: 150,
+                envelope: None,
+                trigger: None,
+            },
+        ));
+        records.push(terminal(4, Some(200)));
+        let segments = compute_segments_for_run(&records, &RunId("billed".into()), "instance-a");
+        assert_eq!(
+            segments.len(),
+            2,
+            "one model segment and one warm: {segments:?}"
+        );
+        assert!(segments.iter().any(|segment| segment.warm));
+        for segment in &segments {
+            assert_eq!(segment.auth_selection.as_deref(), Some("apikey:anthropic"));
+            assert_eq!(segment.account_ref.as_deref(), Some("acct-1"));
+            assert_ne!(segment.usage, Usage::default());
+            assert_eq!(
+                (
+                    segment.charge_basis,
+                    segment.charge_basis_mapping_version,
+                    segment.charge_basis_overrides.as_deref(),
+                ),
+                (None, None, None)
+            );
+            let wire = serde_json::to_value(segment).unwrap();
+            for key in [
+                "charge_basis",
+                "charge_basis_mapping_version",
+                "charge_basis_overrides",
+            ] {
+                assert!(wire.get(key).is_none(), "{key} must be absent: {wire}");
+            }
+            let read: SpendSegment = serde_json::from_value(wire).unwrap();
+            assert_eq!(&read, segment);
         }
     }
 
@@ -1238,18 +1236,10 @@ mod tests {
             step(2, 1, usage(3, 1), 0),
             terminal(3, Some(101)),
         ];
-        let with_segments = compute_segments_for_run(
-            &with_account,
-            &RunId("acct".into()),
-            "instance-a",
-            &resolver,
-        );
-        let without_segments = compute_segments_for_run(
-            &without_account,
-            &RunId("acct".into()),
-            "instance-a",
-            &resolver,
-        );
+        let with_segments =
+            compute_segments_for_run(&with_account, &RunId("acct".into()), "instance-a");
+        let without_segments =
+            compute_segments_for_run(&without_account, &RunId("acct".into()), "instance-a");
         assert_eq!(
             with_segments[0].fact_id, without_segments[0].fact_id,
             "account_ref must NOT enter fact_id derivation"
@@ -1286,8 +1276,7 @@ mod tests {
     #[test]
     fn segment_splits_usage_by_reported_tier_and_leaves_unreported_steps_out() {
         let records = mixed_tier_run([Some("priority"), Some("default"), Some("priority"), None]);
-        let segments =
-            compute_segments_for_run(&records, &RunId("run".into()), "instance-a", &resolver);
+        let segments = compute_segments_for_run(&records, &RunId("run".into()), "instance-a");
         assert_eq!(segments.len(), 1, "one (model, auth) slice");
         let segment = &segments[0];
         assert_eq!(

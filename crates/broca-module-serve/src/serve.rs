@@ -2030,9 +2030,10 @@ async fn handle_control_request(
             "control_deliveries": broca_module::fanout::control_deliveries(),
             "display_deliveries": broca_module::fanout::display_deliveries(),
             "display_gaps": broca_module::fanout::display_gaps(),
-            // Which charge-basis table new spend facts are resolved against: "none" (the
-            // shipped table unchanged) or the digest of the local override rows, exactly as
-            // facts carry it in charge_basis_overrides, plus the row count. A check that an
+            // Which charge-basis table spending checks and tool admission resolve against:
+            // "none" (the shipped table unchanged) or the digest of the local override rows, in
+            // the form older spend facts carry as charge_basis_overrides (new facts carry
+            // none), plus the row count. A check that an
             // override swap took effect reads these rather than the startup log. Null only in
             // a process that never loaded a table, which the serve binary always does before
             // serving -- null rather than "none" so a missing load cannot read as "no overrides".

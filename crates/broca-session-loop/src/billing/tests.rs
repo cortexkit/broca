@@ -118,12 +118,10 @@ fn stored_cache_write_lifetimes_reach_the_shared_billing_builder() {
         assert_eq!(usage.cache_write_tokens, Some(30));
         assert_eq!(usage.cache_write_5m_tokens, Some(10));
         assert_eq!(usage.cache_write_1h_tokens, Some(20));
-        let resolver = |_: &str, _: &str| (broca_core::billing::ChargeBasis::Unknown, 1);
         let facts = broca_core::billing::compute_segments_for_run(
             &rebuilt,
             &broca_protocol::RunId("r1".into()),
             "synthetic-source",
-            &resolver,
         );
         let mut without_splits = rebuilt.clone();
         for framed in &mut without_splits {
@@ -136,7 +134,6 @@ fn stored_cache_write_lifetimes_reach_the_shared_billing_builder() {
             &without_splits,
             &broca_protocol::RunId("r1".into()),
             "synthetic-source",
-            &resolver,
         );
         for (fact, old) in facts.iter().zip(&old_facts) {
             assert_eq!(fact.fact_id, old.fact_id);

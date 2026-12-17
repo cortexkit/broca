@@ -23,15 +23,16 @@ fn sample(name: &str, payload: impl serde::Serialize) {
     std::fs::write(dir.join(name), bytes).unwrap();
 }
 
-fn assert_subscription(fact: &AttemptFact) {
+/// The fact names the run's frozen credential and records no charge basis: the spending
+/// tracker values new usage.
+fn assert_frozen_credential(fact: &AttemptFact) {
     assert_eq!(
         fact.auth_selection.as_deref(),
         Some("oauth:anthropic:acct-1")
     );
-    assert_eq!(
-        fact.charge_basis,
-        Some(broca_core::ChargeBasis::SubscriptionIncluded)
-    );
+    assert_eq!(fact.charge_basis, None);
+    assert_eq!(fact.charge_basis_mapping_version, None);
+    assert_eq!(fact.charge_basis_overrides, None);
 }
 
 fn begin(usage: Option<Value>) -> Value {
@@ -179,7 +180,7 @@ async fn cancel_after(case: &str, events: Vec<Value>) -> (Rig, Usage) {
     assert_eq!(end.estimated, attempt.estimated);
     let facts = attempt_facts(&rig);
     assert_eq!(facts.len(), 1);
-    assert_subscription(&facts[0]);
+    assert_frozen_credential(&facts[0]);
     assert_eq!(facts[0].estimated.as_ref(), Some(&attempt.estimated));
     assert_eq!(facts[0].usage_by_model.as_ref().unwrap()[0].usage, usage);
     let event = event(&mut hints).await;
@@ -285,8 +286,8 @@ async fn stopped_usage_interrupt_preserves_anthropic_message_start_input() {
     assert_eq!(cut.attempt_id, attempt.attempt_id);
     assert_eq!(cut.usage_by_model.as_ref().unwrap()[0].usage, usage);
     assert_eq!(cut.estimated, None);
-    assert_subscription(cut);
-    assert_subscription(resent);
+    assert_frozen_credential(cut);
+    assert_frozen_credential(resent);
     sample("interrupt.model_attempt.json", cut);
     restarted.stop().await;
 }
@@ -360,7 +361,7 @@ async fn stopped_usage_crash_cut_is_billed_once_beside_the_identical_resend() {
     assert_ne!(cut.attempt_id, completed.attempt_id);
     let facts = attempt_facts(&restarted);
     assert_eq!(facts.len(), 2);
-    facts.iter().for_each(assert_subscription);
+    facts.iter().for_each(assert_frozen_credential);
     assert_eq!(facts[0].sent_at_ms, None);
     assert_eq!(
         facts[0].usage_by_model.as_ref().unwrap()[0].usage,
@@ -414,7 +415,7 @@ async fn stopped_usage_completed_step_stays_provider_measured() {
     }
     assert!(rig.result().await["usage"].get("estimated").is_none());
     let mut fact = attempt_facts(&rig).remove(0);
-    assert_subscription(&fact);
+    assert_frozen_credential(&fact);
     assert!(fact.estimated.is_none());
     assert_eq!(
         fact.usage_by_model.as_ref().unwrap()[0].usage.output_tokens,

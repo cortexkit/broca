@@ -119,7 +119,7 @@ async fn capture(rig: &mut Rig, case: &Case<'_>, mut send: Value, samples: &mut 
         let fact: Value = serde_json::from_str(row).unwrap();
         assert_eq!(fact["auth_selection"], CREDENTIAL_ID, "{fact}");
         assert_eq!(fact["resolved_credential_id"], VAULT_ID, "{fact}");
-        assert_eq!(fact["charge_basis"], "metered_api", "{fact}");
+        assert!(fact.get("charge_basis").is_none(), "{fact}");
         assert_eq!(
             fact["session"],
             json!({"harness":"broca","session":case.session})

@@ -1,4 +1,5 @@
-//! Refuse unsupported state roots before startup opens any durable stores.
+//! Refuse unsupported state roots before startup opens any durable stores, and open the run
+//! index only once its feature floor is raised.
 
 use std::path::Path;
 
@@ -20,6 +21,27 @@ pub(crate) fn prepare(root: &Path) -> Result<(), String> {
             marker.display()
         )),
     }
+}
+
+/// Open the run index, which holds the usage export, after recording in the state root's
+/// feature floor that this build writes usage facts without the charge-basis fields. Every
+/// usage fact this process writes (run billing, its recovery, System One's outbox flushes) goes
+/// through the store this returns, so the floor is raised before the first of them. Placement
+/// then refuses a rollback onto a build that cannot read those facts. Raising the floor is a
+/// startup step only: probes return before it, and a failed raise stops the start before the
+/// run index is opened.
+pub(crate) fn open_run_index(root: &Path) -> Result<broca_store::SqliteStore, String> {
+    let floor = root.join(broca_records::floor::FEATURE_FLOOR_FILENAME);
+    broca_records::floor::raise_floor(&floor, &[broca_records::floor::USAGE_FACTS_FEATURE])
+        .map_err(|error| {
+            format!(
+                "refusing to serve: could not raise the feature floor {} to {}: {error}",
+                floor.display(),
+                broca_records::floor::USAGE_FACTS_FEATURE
+            )
+        })?;
+    broca_store::SqliteStore::open(root.join("run-index.db"))
+        .map_err(|error| format!("open run index: {error}"))
 }
 
 #[cfg(test)]
@@ -55,6 +77,53 @@ mod tests {
             );
             assert_eq!(std::fs::read_dir(&root).unwrap().count(), 3);
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn the_run_index_opens_only_after_the_usage_facts_floor_is_raised() {
+        use broca_records::floor::{read_floor, FEATURE_FLOOR_FILENAME, USAGE_FACTS_FEATURE};
+        let root = broca_test_support::scratch_root()
+            .join(format!("usage-facts-floor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let floor = root.join(FEATURE_FLOOR_FILENAME);
+        // Names a session already raised stay; the usage facts name is added beside them.
+        std::fs::write(&floor, "record-fields/v1\n").unwrap();
+        let store = open_run_index(&root).unwrap();
+        assert_eq!(
+            read_floor(&floor).unwrap(),
+            ["record-fields/v1", USAGE_FACTS_FEATURE]
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        );
+        assert!(root.join("run-index.db").exists());
+        drop(store);
+        // A second start finds the name present and opens the same index.
+        drop(open_run_index(&root).unwrap());
+        assert_eq!(read_floor(&floor).unwrap().len(), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_failed_floor_raise_stops_the_start_before_the_run_index_exists() {
+        use broca_records::floor::FEATURE_FLOOR_FILENAME;
+        let root = broca_test_support::scratch_root()
+            .join(format!("usage-facts-floor-refused-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // A directory where the floor file belongs cannot be read or replaced as a floor.
+        std::fs::create_dir_all(root.join(FEATURE_FLOOR_FILENAME)).unwrap();
+        let error = match open_run_index(&root) {
+            Ok(_) => panic!("the start must stop when the floor cannot be raised"),
+            Err(error) => error,
+        };
+        assert!(error.contains("usage-facts/v1"), "{error}");
+        assert!(error.contains("feature floor"), "{error}");
+        assert!(
+            !root.join("run-index.db").exists(),
+            "no usage export may open without the floor"
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 

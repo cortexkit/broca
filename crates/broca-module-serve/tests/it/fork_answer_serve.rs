@@ -551,7 +551,6 @@ impl Rig {
         .unwrap()
         .with_billing(broca_module::store_billing::StoreBilling {
             index: Arc::clone(&export) as Arc<dyn broca_core::ExportIndex>,
-            resolver: Arc::new(|_: &str, _: &str| (broca_core::ChargeBasis::MeteredApi, 4)),
         });
         let opener = DefaultOpener::new(
             Arc::new(FileLeaseStore::new(dir.join("leases"))),

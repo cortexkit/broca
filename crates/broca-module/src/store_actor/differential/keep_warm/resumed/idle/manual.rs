@@ -98,7 +98,6 @@ fn export() -> (
     let export = Arc::new(broca_store::SqliteStore::open_in_memory().unwrap());
     let billing = crate::store_billing::StoreBilling {
         index: export.clone(),
-        resolver: Arc::new(|_: &str, _: &str| (broca_core::ChargeBasis::MeteredApi, 4)),
     };
     (export, billing)
 }

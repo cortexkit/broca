@@ -197,7 +197,6 @@ impl ColdRuntime {
         let export = Arc::new(broca_store::SqliteStore::open(root.join("run-index.db")).unwrap());
         let billing = broca_module::store_billing::StoreBilling {
             index: export.clone(),
-            resolver: Arc::new(broca_module_serve::ChargeBasisTable::shipped_defaults()),
         };
         // Startup allows restart admission once its dependency routes register, before any
         // stored session opens.

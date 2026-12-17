@@ -544,7 +544,10 @@ async fn scoped_classifier_exports_one_measurement_per_paid_item_and_none_on_res
             assert_eq!(fact.account_ref.as_deref(), Some("primary"));
             assert_eq!(fact.usage.input_tokens, Some(100));
             assert_eq!(fact.usage.output_tokens, None);
-            assert_eq!(fact.charge_basis, Some(broca_core::ChargeBasis::MeteredApi));
+            assert_eq!(
+                fact.charge_basis, None,
+                "a new fact records no charge basis"
+            );
             assert_eq!(fact.provider, "typesafe");
             assert_eq!(fact.model, "jev-1.13.0");
         }
@@ -912,9 +915,6 @@ async fn startup_replays_committed_measurement_intents_before_serving() {
         model: "jev-1.13.0".into(),
         auth_selection: Some("apikey:typesafe:primary".into()),
         account_ref: Some("primary".into()),
-        charge_basis: broca_core::ChargeBasis::MeteredApi,
-        charge_basis_mapping_version: 5,
-        charge_basis_overrides: "none".into(),
         spend_nanos: 4200,
     };
     rig.store
@@ -972,8 +972,11 @@ async fn startup_replays_committed_measurement_intents_before_serving() {
     rig.finish().await;
 }
 
+/// The configured table still decides admission, but a classifier fact no longer records what it
+/// answers: the spending tracker values new usage. A table with no rows changes nothing a fact
+/// carries.
 #[tokio::test]
-async fn classifier_fact_resolves_charge_basis_from_its_configured_table() {
+async fn classifier_fact_records_no_charge_basis_whatever_its_configured_table() {
     let mut rig = start_with_basis(crate::billing_routing::ChargeBasisTable::empty()).await;
     rig.bind(9, &[broca_subc::CLASSIFIER_ROLE_VERSIONS]).await;
     rig.provider.gate.add_permits(1);
@@ -983,7 +986,14 @@ async fn classifier_fact_resolves_charge_basis_from_its_configured_table() {
     let page = rig.export.read_export_page(None, 100).unwrap();
     assert_eq!(page.facts.len(), 1);
     let value = serde_json::to_value(&page.facts[0].segment).unwrap();
-    assert_eq!(value["charge_basis"], "unknown");
+    for key in [
+        "charge_basis",
+        "charge_basis_mapping_version",
+        "charge_basis_overrides",
+    ] {
+        assert!(value.get(key).is_none(), "{key}: {value}");
+    }
+    assert_eq!(value["auth_selection"], "apikey:typesafe:primary");
     rig.finish().await;
 }
 

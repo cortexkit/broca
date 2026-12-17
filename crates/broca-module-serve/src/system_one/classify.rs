@@ -627,24 +627,14 @@ pub(super) fn fact_context(
     account_ref: Option<String>,
     spend_nanos: u64,
 ) -> Option<broca_store::system_one::FactContext> {
-    use broca_core::ChargeBasisResolver;
     let export = service.export.as_ref()?;
     let (provider, model) = super::catalog_key_parts(model)?;
-    let method = auth_selection
-        .as_deref()
-        .and_then(|id| id.split(':').next())
-        .unwrap_or("apikey");
-    let (charge_basis, charge_basis_mapping_version) =
-        service.charge_basis.resolve_charge_basis(provider, method);
     Some(broca_store::system_one::FactContext {
         source_instance_id: export.source_instance_id().into(),
         provider: provider.into(),
         model: model.into(),
         auth_selection,
         account_ref,
-        charge_basis,
-        charge_basis_mapping_version,
-        charge_basis_overrides: service.charge_basis.charge_basis_overrides(),
         spend_nanos,
     })
 }

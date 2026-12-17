@@ -206,7 +206,6 @@ async fn idle_warm_rebuilds_after_restart_without_changing_prompt_state(cipher: 
     let export = Arc::new(broca_store::SqliteStore::open_in_memory().unwrap());
     let billing = crate::store_billing::StoreBilling {
         index: export.clone(),
-        resolver: Arc::new(|_: &str, _: &str| (broca_core::ChargeBasis::MeteredApi, 4)),
     };
     actor.billing = Some(billing.clone());
     actor.bill_owed().await;

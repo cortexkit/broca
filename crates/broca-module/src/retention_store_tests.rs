@@ -85,7 +85,6 @@ impl Rig {
                 .unwrap()
                 .with_billing(crate::store_billing::StoreBilling {
                     index: export as Arc<dyn broca_core::ExportIndex>,
-                    resolver: Arc::new(|_: &str, _: &str| (broca_core::ChargeBasis::MeteredApi, 4)),
                 }),
         );
         let opener = Arc::new(DefaultOpener::new(

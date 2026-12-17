@@ -252,7 +252,6 @@ async fn assert_run_end_bytes(rig: &Rig, stored: &[ExportRow]) {
         &RunId("r1".into()),
         &attempts,
         rig.export.source_instance_id(),
-        &super::billing_resolver,
     );
     assert_eq!(facts.orphan_step, None);
     assert_eq!(stored.len(), facts.attempts.len() + facts.segments.len());
@@ -559,9 +558,14 @@ async fn the_cut_attempt_gets_an_export_fact_with_unknown_usage_once_the_run_end
     assert_eq!(cut.resolved_credential_id, resent.resolved_credential_id);
     assert_eq!(cut.account_ref.as_deref(), Some("acct-1"));
     assert_eq!(cut.account_ref, resent.account_ref);
+    // Neither try records a charge basis: the spending tracker values new usage.
     assert_eq!(
-        cut.charge_basis,
-        Some(broca_core::ChargeBasis::SubscriptionIncluded)
+        (
+            cut.charge_basis,
+            cut.charge_basis_mapping_version,
+            cut.charge_basis_overrides.as_deref()
+        ),
+        (None, None, None)
     );
     assert_eq!(cut.charge_basis, resent.charge_basis);
     assert_eq!((resent.step_id, resent.attempt), (1, 1));

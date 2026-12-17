@@ -5,9 +5,7 @@ use broca_protocol::{caller::RunFinishReason, request::ModelHandle, RunId, StepI
 use serde_json::json;
 
 use super::{compute_attempt_facts, AttemptEvidence, AttemptFact, StepAttemptBilling};
-use crate::billing::tests::{
-    frame, resolver, started, step, synthetic_iteration_records, terminal, usage,
-};
+use crate::billing::tests::{frame, started, step, synthetic_iteration_records, terminal, usage};
 
 fn attempt(
     seq: u64,
@@ -79,13 +77,7 @@ fn stopped_attempt_and_its_resend_each_price_once() {
     let mut cut = attempt(20, 1, 1, "sealed_in_flight", false);
     cut.estimated = vec!["input_tokens".into()];
     let attempts = [cut, attempt(30, 1, 2, "complete", true)];
-    let facts = compute_attempt_facts(
-        &records,
-        &RunId("run".into()),
-        &attempts,
-        "source",
-        &resolver,
-    );
+    let facts = compute_attempt_facts(&records, &RunId("run".into()), &attempts, "source");
     let [cut, resend] = facts.attempts.as_slice() else {
         panic!("expected two facts: {facts:?}");
     };
@@ -116,13 +108,7 @@ fn stopped_attempt_and_its_resend_each_price_once() {
     assert_eq!(serde_json::from_value::<AttemptFact>(wire).unwrap(), *cut);
     let mut without_marker = attempts.clone();
     without_marker[0].estimated.clear();
-    let old = compute_attempt_facts(
-        &records,
-        &RunId("run".into()),
-        &without_marker,
-        "source",
-        &resolver,
-    );
+    let old = compute_attempt_facts(&records, &RunId("run".into()), &without_marker, "source");
     assert_eq!(old.attempts[0].fact_id, cut.fact_id);
     assert!(serde_json::to_value(&old.attempts[0])
         .unwrap()
@@ -193,16 +179,15 @@ fn a_discarded_fallback_cannot_claim_the_reply_that_stood() {
     fallback.routed_model = Some(ModelHandle::new("anthropic", "claude-fallback"));
     let mut early = StepAttemptBilling::new(&start, "source").unwrap();
     early.attempt(source.clone());
-    assert!(early.apply(&refusal, &resolver, true).is_empty());
+    assert!(early.apply(&refusal, true).is_empty());
     early.attempt(fallback.clone());
-    let early = early.apply(&end, &resolver, true);
+    let early = early.apply(&end, true);
 
     let replayed = compute_attempt_facts(
         &[start, refusal, end, terminal(60, Some(120))],
         &RunId("run".into()),
         &[source, fallback],
         "source",
-        &resolver,
     );
     assert_eq!(early, replayed.attempts);
     let wire = serde_json::to_value(&early).unwrap();
@@ -211,7 +196,7 @@ fn a_discarded_fallback_cannot_claim_the_reply_that_stood() {
 }
 
 #[test]
-fn step_export_is_byte_identical_to_run_end_with_the_same_resolver() {
+fn step_export_is_byte_identical_to_run_end() {
     for (case, (mut records, evidence)) in [
         refused_and_retried_run(),
         pooled_fast_run(),
@@ -249,7 +234,7 @@ fn step_export_is_byte_identical_to_run_end_with_the_same_resolver() {
             {
                 step.attempt(remaining.next().unwrap().clone());
             }
-            let facts = step.apply(record, &resolver, true);
+            let facts = step.apply(record, true);
             if let BillingEvent::StepFinished { step_id, .. } = &record.event {
                 assert!(!facts.is_empty());
                 completed.push(step_id.0);
@@ -258,7 +243,7 @@ fn step_export_is_byte_identical_to_run_end_with_the_same_resolver() {
                 assert!(facts.is_empty());
             }
         }
-        let settled = compute_attempt_facts(&records, &run_id, &evidence, "instance-a", &resolver);
+        let settled = compute_attempt_facts(&records, &run_id, &evidence, "instance-a");
         assert_eq!(settled.orphan_step, None);
         let settled: Vec<_> = settled
             .attempts
@@ -277,24 +262,18 @@ fn replayed_orphan_usage_disables_early_export_for_the_rest_of_the_run() {
     let start = started(10, "run", Some(100));
     let mut billing = StepAttemptBilling::new(&start, "instance-a").unwrap();
     assert!(billing
-        .apply(&step(20, 1, usage(10, 2), 0), &resolver, false)
+        .apply(&step(20, 1, usage(10, 2), 0), false)
         .is_empty());
     billing.attempt(attempt(30, 2, 0, "complete", true));
     assert!(billing
-        .apply(&step(40, 2, usage(10, 2), 0), &resolver, true)
+        .apply(&step(40, 2, usage(10, 2), 0), true)
         .is_empty());
 }
 
 #[test]
 fn each_attempt_carries_its_requests_usage_and_a_segments_attempts_sum_to_it() {
     let (records, attempts) = refused_and_retried_run();
-    let facts = compute_attempt_facts(
-        &records,
-        &RunId("run".into()),
-        &attempts,
-        "instance-a",
-        &resolver,
-    );
+    let facts = compute_attempt_facts(&records, &RunId("run".into()), &attempts, "instance-a");
     assert_eq!(facts.attempts.len(), 5, "one fact per attempt");
     assert!(facts
         .segments
@@ -341,13 +320,7 @@ fn each_attempt_carries_its_requests_usage_and_a_segments_attempts_sum_to_it() {
 #[test]
 fn an_attempt_that_got_no_answer_names_no_usage_at_all() {
     let (records, attempts) = refused_and_retried_run();
-    let facts = compute_attempt_facts(
-        &records,
-        &RunId("run".into()),
-        &attempts,
-        "instance-a",
-        &resolver,
-    );
+    let facts = compute_attempt_facts(&records, &RunId("run".into()), &attempts, "instance-a");
     let unanswered = serde_json::to_value(&facts.attempts[4]).unwrap();
     assert_eq!(unanswered["kind"], "model_attempt");
     assert_eq!(unanswered["content_received"], false);
@@ -370,7 +343,6 @@ fn a_request_handed_on_inside_the_provider_is_one_attempt_with_each_models_share
         &RunId("synthetic-run".into()),
         &attempts,
         "instance-a",
-        &resolver,
     );
     let shares = facts.attempts[0].usage_by_model.as_ref().unwrap();
     assert_eq!(
@@ -397,13 +369,7 @@ fn a_run_whose_usage_has_no_attempt_before_it_gets_no_attempt_facts() {
     ];
     // The step's attempt was recorded after its end, so the usage has no attempt to go to.
     let attempts = vec![attempt(25, 1, 1, "complete", true)];
-    let facts = compute_attempt_facts(
-        &records,
-        &RunId("run".into()),
-        &attempts,
-        "instance-a",
-        &resolver,
-    );
+    let facts = compute_attempt_facts(&records, &RunId("run".into()), &attempts, "instance-a");
     assert!(facts.attempts.is_empty());
     assert!(facts
         .segments
@@ -486,13 +452,7 @@ fn speed_twin_run() -> (Vec<BillingRecord>, Vec<AttemptEvidence>) {
 #[test]
 fn a_speed_twin_attempt_names_the_base_model_at_fast() {
     let (records, attempts) = speed_twin_run();
-    let facts = compute_attempt_facts(
-        &records,
-        &RunId("twin".into()),
-        &attempts,
-        "instance-a",
-        &resolver,
-    );
+    let facts = compute_attempt_facts(&records, &RunId("twin".into()), &attempts, "instance-a");
     let fact = serde_json::to_value(&facts.attempts[0]).unwrap();
     assert_eq!(fact["provider"], "kimi-code-plan-global");
     assert_eq!(fact["model"], "k3.1-pro");
@@ -542,7 +502,6 @@ fn an_attempt_fact_carries_its_reported_input_transformations() {
         &RunId("reasoning".into()),
         &attempts,
         "instance-a",
-        &resolver,
     );
     let facts: Vec<serde_json::Value> = facts
         .attempts
@@ -633,7 +592,7 @@ fn write_attempt_fact_samples_when_requested() {
         },
     ];
     for (name, records, run_id, attempts) in cases {
-        let facts = compute_attempt_facts(&records, &run_id, &attempts, "instance-a", &resolver);
+        let facts = compute_attempt_facts(&records, &run_id, &attempts, "instance-a");
         // One fact per line, in the exact bytes the usage export stores.
         let mut lines: Vec<String> = facts
             .segments
@@ -648,5 +607,44 @@ fn write_attempt_fact_samples_when_requested() {
         );
         let bytes = lines.join("\n") + "\n";
         std::fs::write(dir.join(format!("{name}.jsonl")), bytes).unwrap();
+    }
+}
+
+/// New attempt facts, measured or not, leave every charge-basis field out while keeping the
+/// credential that served them; the step-time and run-end paths agree on that.
+#[test]
+fn new_attempt_facts_carry_no_charge_basis_fields() {
+    let (records, attempts) = refused_and_retried_run();
+    let facts = compute_attempt_facts(&records, &RunId("run".into()), &attempts, "instance-a");
+    assert!(facts
+        .attempts
+        .iter()
+        .any(|fact| fact.usage_by_model.is_none()));
+    assert!(facts
+        .attempts
+        .iter()
+        .any(|fact| fact.usage_by_model.is_some()));
+    for fact in &facts.attempts {
+        assert_eq!(
+            fact.auth_selection.as_deref(),
+            Some("apikey:anthropic:work")
+        );
+        assert_eq!(
+            (
+                fact.charge_basis,
+                fact.charge_basis_mapping_version,
+                fact.charge_basis_overrides.as_deref(),
+            ),
+            (None, None, None)
+        );
+        let wire = serde_json::to_value(fact).unwrap();
+        for key in [
+            "charge_basis",
+            "charge_basis_mapping_version",
+            "charge_basis_overrides",
+        ] {
+            assert!(wire.get(key).is_none(), "{key} must be absent: {wire}");
+        }
+        assert_eq!(serde_json::from_value::<AttemptFact>(wire).unwrap(), *fact);
     }
 }

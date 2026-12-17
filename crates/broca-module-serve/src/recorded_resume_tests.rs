@@ -272,11 +272,10 @@ async fn openai_platform_account_route_uses_openai_wire_and_rates() {
             })).await;
         assert_eq!(end.result.unwrap().reason, RunFinishReason::Completed, "{provider}");
         let (records, _) = broca_session_loop::billing::run_billing_inputs(&session, &run_id.0, &bind, &parts).await.unwrap();
-        let segments = broca_core::billing::compute_segments_for_run(&records, &run_id, "instance",
-            &broca_module_serve::ChargeBasisTable::shipped_defaults());
+        let segments = broca_core::billing::compute_segments_for_run(&records, &run_id, "instance");
         let [spend] = segments.as_slice() else { panic!("expected one billed spend segment") };
         assert_eq!(spend.resolved_credential_id.as_deref(), Some("apikey:openai:fixture-b"));
-        assert_eq!(spend.charge_basis, Some(broca_core::ChargeBasis::MeteredApi));
+        assert_eq!(spend.charge_basis, None, "a new fact records no charge basis");
         assert_eq!((&*spend.provider, &*spend.model), ("openai", "test-standard-only"));
         let prices = broca_catalog::catalog().unwrap()
             .warm_cost_schedule(&spend.provider, &spend.model).unwrap();
@@ -371,7 +370,6 @@ impl AliasTierRig {
         let export = Arc::new(broca_store::SqliteStore::open(root.join("run-index.db")).unwrap());
         let billing = broca_module::store_billing::StoreBilling {
             index: export.clone(),
-            resolver: Arc::new(broca_module_serve::ChargeBasisTable::shipped_defaults()),
         };
         let serve = TierServeRig::start_in(root, None, executor, None, Some(billing)).await;
         serve.registry.set_plan_admitter(Arc::new(HeadSelectionAdmitter));
@@ -416,7 +414,7 @@ impl AliasTierRig {
         let segment: Value = serde_json::from_slice(&segment).unwrap();
         assert_eq!(segment["provider"], "openai", "{segment}");
         assert_eq!(segment["model"], model, "{segment}");
-        assert_eq!(segment["charge_basis"], "metered_api", "{segment}");
+        assert!(segment.get("charge_basis").is_none(), "{segment}");
         assert_eq!(segment["resolved_credential_id"], OPENAI_ALIAS_KEY, "{segment}");
         let routing = self.routing.requests.lock().unwrap();
         assert_eq!(routing.len(), sends);
@@ -652,7 +650,8 @@ async fn paid_alias_followup_checks_its_applied_price_without_metering_chatgpt()
     assert_eq!(segment["provider"], "openai", "{segment}");
     assert_eq!(segment["model"], "test-standard-only", "{segment}");
     assert_eq!(segment["resolved_credential_id"], "chatgpt:openai", "{segment}");
-    assert_eq!(segment["charge_basis"], "subscription_included", "{segment}");
+    // The fact records no charge basis: the spending tracker values it.
+    assert!(segment.get("charge_basis").is_none(), "{segment}");
     {
         let requests = rig.http.requests.lock().unwrap();
         assert_eq!(requests.len(), 3);
@@ -804,12 +803,7 @@ async fn gateway_run(label: &str, auth: Option<broca_protocol::AuthRequest>) -> 
     )
     .await
     .unwrap();
-    let segments = broca_core::billing::compute_segments_for_run(
-        &records,
-        &broca_protocol::RunId("gateway".into()),
-        "instance",
-        &broca_module_serve::ChargeBasisTable::shipped_defaults(),
-    );
+    let segments = broca_core::billing::compute_segments_for_run(&records, &broca_protocol::RunId("gateway".into()), "instance");
     drop(executor);
     let _ = std::fs::remove_dir_all(root);
     GatewayRun {
@@ -870,9 +864,8 @@ async fn a_gateway_key_run_goes_to_its_gateway_with_the_gateways_headers() {
     assert_eq!(segments.len(), 1);
     assert_eq!(segments[0].provider, "anthropic", "the provider the spend is priced as");
     assert_eq!(
-        segments[0].charge_basis,
-        Some(broca_core::ChargeBasis::MeteredApi),
-        "priced at Anthropic's rates"
+        segments[0].charge_basis, None,
+        "the fact records no charge basis: the spending tracker prices it"
     );
     // Sample files for the modules that read these bytes, written only when asked: the
     // gateway run's spend segment (the usage export's `segment_json`), its frozen run config
@@ -913,5 +906,5 @@ async fn a_send_without_auth_on_a_gateway_provider_runs_on_the_gateway_key() {
     assert_eq!(selection.credential_id, "gateway:anthropic-gw-acme", "the gateway method");
     assert_eq!(selection.resolved_credential_id.as_deref(), Some("apikey:anthropic-gw-acme"));
     assert_eq!(run.segments.len(), 1);
-    assert_eq!(run.segments[0].charge_basis, Some(broca_core::ChargeBasis::MeteredApi));
+    assert_eq!(run.segments[0].charge_basis, None);
 }

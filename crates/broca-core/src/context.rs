@@ -2,7 +2,6 @@
 //! shapes and limits, the session-ref lookup and inventory traits, the reader of published
 //! run-event bodies, and the usage export index with its facts, pages and cursor.
 
-use crate::billing::ChargeBasisResolver;
 use broca_protocol::{
     caller::{PauseReason, RunFinishReason},
     content::Message,
@@ -188,7 +187,6 @@ pub trait ExportIndex: Send + Sync {
         &self,
         records: &[crate::billing::BillingRecord],
         run_id: &RunId,
-        resolver: &dyn ChargeBasisResolver,
     ) -> Result<(), ExportError>;
 
     /// [`Self::emit_run`], with a usage fact for each of the run's model attempts in `attempts`
@@ -200,9 +198,8 @@ pub trait ExportIndex: Send + Sync {
         records: &[crate::billing::BillingRecord],
         run_id: &RunId,
         _attempts: &[crate::billing::attempt::AttemptEvidence],
-        resolver: &dyn ChargeBasisResolver,
     ) -> Result<(), ExportError> {
-        self.emit_run(records, run_id, resolver)
+        self.emit_run(records, run_id)
     }
 
     /// Best-effort publication of the immutable attempt facts of a durable step. This does not

@@ -24,7 +24,6 @@ pub struct DefaultOpener<L: LeaseStore> {
     backup_classes: Vec<String>,
     executor: Arc<dyn RunExecutor>,
     idle_ttl: Duration,
-    charge_basis_resolver: Option<Arc<dyn broca_core::ChargeBasisResolver + Send + Sync>>,
     /// Serves sessions kept in the session store, and starts new ones there.
     store: Arc<crate::store_open::StoreSlot>,
     step_events: Option<Arc<crate::step_events::StepEvents>>,
@@ -43,7 +42,6 @@ impl<L: LeaseStore> DefaultOpener<L> {
             backup_classes: vec!["head".into()],
             executor,
             idle_ttl: IDLE_TTL,
-            charge_basis_resolver: None,
             store,
             step_events: None,
         }
@@ -64,15 +62,6 @@ impl<L: LeaseStore> DefaultOpener<L> {
     /// Override the idle-close TTL (tests use a short one to exercise the close races).
     pub fn with_idle_ttl(mut self, ttl: Duration) -> Self {
         self.idle_ttl = ttl;
-        self
-    }
-
-    /// Configure the provider/auth resolver used to derive immutable charge-basis facts.
-    pub fn with_charge_basis_resolver(
-        mut self,
-        resolver: Arc<dyn broca_core::ChargeBasisResolver + Send + Sync>,
-    ) -> Self {
-        self.charge_basis_resolver = Some(resolver);
         self
     }
 }

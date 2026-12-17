@@ -2,7 +2,7 @@ use broca_core::billing::{
     attempt::{compute_attempt_facts, AttemptEvidence, RunAttemptFacts},
     BillingEvent, BillingRecord,
 };
-use broca_core::{ChargeBasis, SpendSegment};
+use broca_core::SpendSegment;
 use broca_protocol::{
     caller::RunFinishReason,
     request::{GenerationConfig, ModelHandle, ResponseFormat, ToolChoice},
@@ -131,7 +131,6 @@ fn session_facts(flow: bool) -> RunAttemptFacts {
         &RunId(run_id.into()),
         &attempts,
         "synthetic-source",
-        &|_: &str, _: &str| (ChargeBasis::MeteredApi, 1),
     )
 }
 
@@ -163,9 +162,6 @@ fn system_one_fact(
         model: "jev-1.13.0".into(),
         auth_selection: None,
         account_ref: None,
-        charge_basis: ChargeBasis::MeteredApi,
-        charge_basis_mapping_version: 1,
-        charge_basis_overrides: "none".into(),
         spend_nanos: 4_200,
     };
     assert!(store

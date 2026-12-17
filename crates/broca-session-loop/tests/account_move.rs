@@ -994,13 +994,8 @@ async fn run_case(case: Case) -> Ran {
     let rebuilt = broca_session_loop::billing::run_records(&session, RUN, &bind(), &parts)
         .await
         .unwrap();
-    let resolver = |_: &str, _: &str| (broca_core::billing::ChargeBasis::Unknown, 1);
-    let segments = broca_core::billing::compute_segments_for_run(
-        &rebuilt,
-        &RunId(RUN.into()),
-        "test-source",
-        &resolver,
-    );
+    let segments =
+        broca_core::billing::compute_segments_for_run(&rebuilt, &RunId(RUN.into()), "test-source");
     let sent = sent.lock().unwrap().clone();
     let log = log.lock().unwrap().clone();
     Ran {

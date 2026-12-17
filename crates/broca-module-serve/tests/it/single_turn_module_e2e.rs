@@ -2072,10 +2072,7 @@ async fn meta_muse_oauth_uses_responses_bearer_and_subscription_billing() {
     for fact in [&segments[0], &attempts[0]] {
         assert_eq!(fact["provider"], "meta");
         assert_eq!(fact["auth_selection"], "oauth:meta:test");
-        assert_eq!(
-            fact["charge_basis"],
-            serde_json::to_value(broca_core::ChargeBasis::SubscriptionIncluded).unwrap()
-        );
+        assert!(fact.get("charge_basis").is_none(), "{fact}");
     }
 }
 

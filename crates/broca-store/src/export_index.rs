@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex};
 
 use broca_core::billing::BillingRecord;
 use broca_core::{
-    compute_segments_for_run, ChargeBasisResolver, ExportCursor, ExportError, ExportFact,
-    ExportIndex, ExportPage, SpendSegment,
+    compute_segments_for_run, ExportCursor, ExportError, ExportFact, ExportIndex, ExportPage,
+    SpendSegment,
 };
 use broca_protocol::RunId;
 use rusqlite::{Connection, OptionalExtension};
@@ -140,22 +140,6 @@ fn mint_source_instance_id() -> String {
         (low >> 48) & 0x0fff,
         low & 0xffffffffffff,
     )
-}
-
-struct ResolverRef<'a>(&'a dyn ChargeBasisResolver);
-
-impl ChargeBasisResolver for ResolverRef<'_> {
-    fn resolve_charge_basis(
-        &self,
-        provider_id: &str,
-        method: &str,
-    ) -> (broca_core::ChargeBasis, u32) {
-        self.0.resolve_charge_basis(provider_id, method)
-    }
-
-    fn charge_basis_overrides(&self) -> String {
-        self.0.charge_basis_overrides()
-    }
 }
 
 fn storage(error: impl std::fmt::Display) -> ExportError {
@@ -322,10 +306,8 @@ impl ExportStore {
         records: &[BillingRecord],
         run_id: &RunId,
         evidence: &[broca_core::billing::attempt::AttemptEvidence],
-        resolver: &dyn ChargeBasisResolver,
     ) -> Result<(), ExportError> {
         let source_instance_id = self.source_instance_id();
-        let resolver = ResolverRef(resolver);
         let broca_core::billing::attempt::RunAttemptFacts {
             mut segments,
             mut attempts,
@@ -335,7 +317,6 @@ impl ExportStore {
             run_id,
             evidence,
             source_instance_id,
-            &resolver,
         );
         if segments.is_empty() && attempts.is_empty() {
             return Ok(());
@@ -426,11 +407,9 @@ impl ExportStore {
         &self,
         records: &[BillingRecord],
         run_id: &RunId,
-        resolver: &dyn ChargeBasisResolver,
     ) -> Result<(), ExportError> {
         let source_instance_id = self.source_instance_id();
-        let resolver = ResolverRef(resolver);
-        let segments = compute_segments_for_run(records, run_id, source_instance_id, &resolver);
+        let segments = compute_segments_for_run(records, run_id, source_instance_id);
         if segments.is_empty() {
             return Ok(());
         }
@@ -514,6 +493,18 @@ fn insert_segment(
              keeping shipped fact (a serialization change, not a schema change)",
             segment.fact_id
         ),
+        CollisionKind::ChargeBasisRetired { retired, added } => tracing::info!(
+            target: "store",
+            "immutable usage fact {} re-derives without the retired charge-basis field(s) {}{}; \
+             keeping shipped fact (expected: new facts no longer record a charge basis)",
+            segment.fact_id,
+            retired.join(", "),
+            if added.is_empty() {
+                String::new()
+            } else {
+                format!(" and with added field(s) {}", added.join(", "))
+            }
+        ),
         CollisionKind::DerivationVersionChange { stamps, added } => tracing::info!(
             target: "store",
             "immutable usage fact {} re-derives with moved derivation stamp(s) {}{}; \
@@ -585,6 +576,18 @@ fn insert_attempt(
              shipped fact (a serialization change, not a schema change)",
             fact.fact_id
         ),
+        CollisionKind::ChargeBasisRetired { retired, added } => tracing::info!(
+            target: "store",
+            "immutable attempt fact {} re-derives without the retired charge-basis field(s) \
+             {}{}; keeping shipped fact (expected: new facts no longer record a charge basis)",
+            fact.fact_id,
+            retired.join(", "),
+            if added.is_empty() {
+                String::new()
+            } else {
+                format!(" and with added field(s) {}", added.join(", "))
+            }
+        ),
         CollisionKind::DerivationVersionChange { stamps, added } => tracing::info!(
             target: "store",
             "immutable attempt fact {} re-derives with moved derivation stamp(s) {}{}; keeping \
@@ -649,6 +652,16 @@ enum CollisionKind {
     /// Every difference is a key the stored fact does not carry: the fact predates an additive
     /// segment field. Expected, actionless, and guaranteed to recur on every re-derivation.
     SchemaEvolution,
+    /// The stored fact carries a complete historical charge-basis group and the current fact
+    /// carries none of it, with every other stored key equal. New facts no longer record a
+    /// charge basis (the spending tracker values usage), so every fact written before that
+    /// re-derives this way. Expected and actionless; the shipped fact keeps its fields.
+    ChargeBasisRetired {
+        /// The stored group's keys the current fact leaves out.
+        retired: Vec<String>,
+        /// Keys the current fact adds.
+        added: Vec<String>,
+    },
     /// A key present in BOTH carries a different value, or the stored fact has a key the current
     /// segment no longer emits. Either way a derivation moved under an immutable fact.
     ///
@@ -673,13 +686,21 @@ enum CollisionKind {
 }
 
 /// Keys whose divergence on a re-derivation is EXPECTED AND ACTIONLESS, because they record
-/// HOW a fact was computed rather than WHAT was measured.
+/// HOW a fact was computed rather than WHAT was measured. They count as moved only when BOTH
+/// facts carry them: a stamp the current fact drops is a disagreement unless the whole
+/// charge-basis group retires (see [`CollisionKind::ChargeBasisRetired`]).
+///
+/// These stamps describe facts written before the spending tracker valued usage. Those facts
+/// carry the basis, the version and the override digest, except segments written before the
+/// digest existed, which carry the basis and version alone. Facts written since carry none of
+/// the three, so two current facts never differ here; the arm exists for stored facts whose
+/// re-derivation by an older build that still stamps them sees a different shipped value.
 ///
 /// `charge_basis_mapping_version` is the measured instance. The shipped constant went 3 -> 4 on
-/// 2026-09-18 and the stamp is resolved from the CURRENT table at close_segment
-/// (`billing.rs:208`), not restored from the frozen log config -- so re-deriving any fact older
-/// than that change produces a difference here. Measured on production: 38,201 of 39,290 facts
-/// (97.2%) carry a version other than the shipped one.
+/// 2026-09-18 and a stamping build resolved it from the CURRENT table at close_segment, not
+/// from the frozen log config -- so such a build re-deriving any fact older than that change
+/// produced a difference here. Measured on production: 38,201 of 39,290 facts (97.2%) carry a
+/// version other than the shipped one.
 ///
 /// THE ORIGINAL LIST OF ONE WAS MEASURED COMPLETE, not merely the field that happened to be found.
 /// Swept every candidate stamp over all 39,311 production facts, asking which would differ if
@@ -701,8 +722,8 @@ enum CollisionKind {
 /// key added here is one that can no longer do that.
 ///
 /// `charge_basis_overrides` is the second key, admitted on that standard. It is `"none"` or a
-/// digest of the local charge-basis override rows in `broca.jsonc`, resolved from the CURRENT
-/// table at close_segment exactly like the version:
+/// digest of the local charge-basis override rows in `broca.jsonc`, resolved by a stamping
+/// build from the CURRENT table at close_segment exactly like the version:
 ///
 ///   - on a deployment with no override it is always `"none"`, so it cannot move there (the
 ///     production deployment has none);
@@ -712,10 +733,51 @@ enum CollisionKind {
 ///     `charge_basis` value itself, which is not a stamp. A digest moving beside a changed
 ///     `charge_basis` is therefore still a value disagreement.
 ///
-/// A stored fact written before the key existed lacks it entirely; that re-derivation is the
-/// added-field case, not this one.
+/// A stored segment written before the digest existed lacks it entirely; a stamping build's
+/// re-derivation of it is the added-field case, not this one. A current fact that carries no
+/// charge-basis field at all is the retirement case, not this one.
 const EXPECTED_DERIVATION_STAMPS: [&str; 2] =
     ["charge_basis_mapping_version", "charge_basis_overrides"];
+
+/// The charge-basis fields new facts no longer carry.
+const CHARGE_BASIS_GROUP: [&str; 3] = [
+    "charge_basis",
+    "charge_basis_mapping_version",
+    "charge_basis_overrides",
+];
+
+/// The stored fact's charge-basis keys when they form a group some build actually wrote:
+/// a valid basis, a mapping version and an override digest, or, on a segment written before
+/// the digest existed, the basis and version alone (its digest absent, or `null`, which the
+/// segment reader of that time also accepted). `None` for any other shape, which no build
+/// wrote and stays loud.
+fn historical_charge_basis_group(
+    stored: &serde_json::Map<String, serde_json::Value>,
+) -> Option<Vec<String>> {
+    use serde_json::Value;
+    let attempt = stored.get("kind") == Some(&Value::String("model_attempt".into()));
+    let basis_valid = matches!(
+        stored.get("charge_basis"),
+        Some(Value::String(basis))
+            if ["metered_api", "subscription_included", "unknown"].contains(&basis.as_str())
+    );
+    let version_valid = stored
+        .get("charge_basis_mapping_version")
+        .and_then(Value::as_u64)
+        .is_some_and(|version| u32::try_from(version).is_ok());
+    let overrides_valid = match stored.get("charge_basis_overrides") {
+        Some(Value::String(_)) => true,
+        None | Some(Value::Null) => !attempt,
+        Some(_) => false,
+    };
+    (basis_valid && version_valid && overrides_valid).then(|| {
+        CHARGE_BASIS_GROUP
+            .iter()
+            .filter(|key| stored.contains_key(**key))
+            .map(|key| (*key).to_string())
+            .collect()
+    })
+}
 
 /// Classify by KEY PRESENCE, not by byte equality.
 ///
@@ -769,24 +831,43 @@ fn classify_collision(stored: &str, current: &str) -> CollisionKind {
         }
         return CollisionKind::EquivalentBytes;
     }
-    // Only when EVERY difference is an expected stamp. One real disagreement alongside a stamp
-    // is still a real disagreement, and it is reported with the stamps beside it -- the full set
-    // is what tells a reader whether the stamp is incidental or the whole story.
+    let added = || {
+        current
+            .keys()
+            .filter(|key| !stored.contains_key(*key))
+            .cloned()
+            .collect()
+    };
+    // The whole historical group dropped and nothing else differing is the retirement. Any
+    // other key differing beside it, a partial drop, or a group no build wrote stays loud, with
+    // the retired keys listed among the differences.
+    if CHARGE_BASIS_GROUP
+        .iter()
+        .all(|key| !current.contains_key(*key))
+    {
+        if let Some(retired) = historical_charge_basis_group(&stored) {
+            if differing == retired {
+                return CollisionKind::ChargeBasisRetired {
+                    retired,
+                    added: added(),
+                };
+            }
+        }
+    }
+    // Only when EVERY difference is an expected stamp that both facts carry. One real
+    // disagreement alongside a stamp is still a real disagreement, and it is reported with the
+    // stamps beside it -- the full set is what tells a reader whether the stamp is incidental
+    // or the whole story. A stamp the current fact drops is not a moved value.
     if differing
         .iter()
-        .all(|key| EXPECTED_DERIVATION_STAMPS.contains(&key.as_str()))
+        .all(|key| EXPECTED_DERIVATION_STAMPS.contains(&key.as_str()) && current.contains_key(key))
     {
         // An addition riding along with a moved stamp is the MEASURED production shape, not a
         // corner: the two colliding facts predate `resolved_credential_id` AND carry mapping
         // version 3. Carrying it means the sentence can say what happened instead of "only".
-        let added = current
-            .keys()
-            .filter(|key| !stored.contains_key(*key))
-            .cloned()
-            .collect();
         return CollisionKind::DerivationVersionChange {
             stamps: differing,
-            added,
+            added: added(),
         };
     }
     CollisionKind::ValueDisagreement { fields: differing }
@@ -851,13 +932,8 @@ impl ExportIndex for SqliteStore {
         self.export.record_imported_runs(session, cut_id, run_ids)
     }
 
-    fn emit_run(
-        &self,
-        records: &[BillingRecord],
-        run_id: &RunId,
-        resolver: &dyn ChargeBasisResolver,
-    ) -> Result<(), ExportError> {
-        self.emit_export_run(records, run_id, resolver)
+    fn emit_run(&self, records: &[BillingRecord], run_id: &RunId) -> Result<(), ExportError> {
+        self.emit_export_run(records, run_id)
     }
 
     fn emit_run_with_attempts(
@@ -865,9 +941,8 @@ impl ExportIndex for SqliteStore {
         records: &[BillingRecord],
         run_id: &RunId,
         attempts: &[broca_core::billing::attempt::AttemptEvidence],
-        resolver: &dyn ChargeBasisResolver,
     ) -> Result<(), ExportError> {
-        self.emit_export_run_with_attempts(records, run_id, attempts, resolver)
+        self.emit_export_run_with_attempts(records, run_id, attempts)
     }
 
     fn emit_step_attempts(
@@ -928,9 +1003,8 @@ impl SqliteStore {
         &self,
         records: &[BillingRecord],
         run_id: &RunId,
-        resolver: &dyn ChargeBasisResolver,
     ) -> Result<(), ExportError> {
-        self.export.emit_export_run(records, run_id, resolver)
+        self.export.emit_export_run(records, run_id)
     }
 
     pub fn emit_export_run_with_attempts(
@@ -938,10 +1012,9 @@ impl SqliteStore {
         records: &[BillingRecord],
         run_id: &RunId,
         attempts: &[broca_core::billing::attempt::AttemptEvidence],
-        resolver: &dyn ChargeBasisResolver,
     ) -> Result<(), ExportError> {
         self.export
-            .emit_export_run_with_attempts(records, run_id, attempts, resolver)
+            .emit_export_run_with_attempts(records, run_id, attempts)
     }
 }
 
@@ -961,7 +1034,6 @@ pub(crate) mod tests {
         NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
     use broca_core::billing::BillingEvent;
-    use broca_core::ChargeBasis;
     use broca_protocol::{
         caller::RunFinishReason,
         request::{GenerationConfig, ModelHandle, ResponseFormat, ToolChoice},
@@ -1085,7 +1157,7 @@ pub(crate) mod tests {
         let (frames, attempts) = records_with_attempts("fresh");
         let run = RunId("fresh".into());
         store
-            .emit_export_run_with_attempts(&frames, &run, &attempts, &resolver)
+            .emit_export_run_with_attempts(&frames, &run, &attempts)
             .unwrap();
         let facts = exported(&store, "fresh");
         assert_eq!(
@@ -1098,7 +1170,7 @@ pub(crate) mod tests {
             ]
         );
         store
-            .emit_export_run_with_attempts(&frames, &run, &attempts, &resolver)
+            .emit_export_run_with_attempts(&frames, &run, &attempts)
             .unwrap();
         assert_eq!(
             exported(&store, "fresh"),
@@ -1110,9 +1182,9 @@ pub(crate) mod tests {
         // price its usage, so attempt facts beside them would bill it twice.
         let (frames, attempts) = records_with_attempts("older");
         let run = RunId("older".into());
-        store.emit_export_run(&frames, &run, &resolver).unwrap();
+        store.emit_export_run(&frames, &run).unwrap();
         store
-            .emit_export_run_with_attempts(&frames, &run, &attempts, &resolver)
+            .emit_export_run_with_attempts(&frames, &run, &attempts)
             .unwrap();
         assert_eq!(
             exported(&store, "older"),
@@ -1129,14 +1201,13 @@ pub(crate) mod tests {
         let (frames, attempts) = records_with_attempts("rederived");
         let run = RunId("rederived".into());
         store
-            .emit_export_run_with_attempts(&frames, &run, &attempts, &resolver)
+            .emit_export_run_with_attempts(&frames, &run, &attempts)
             .unwrap();
         let facts = broca_core::billing::attempt::compute_attempt_facts(
             &frames,
             &run,
             &attempts,
             store.source_instance_id(),
-            &ResolverRef(&resolver),
         )
         .attempts;
         let mut conn = store.conn.lock().unwrap();
@@ -1169,7 +1240,6 @@ pub(crate) mod tests {
             &run,
             &attempts,
             store.source_instance_id(),
-            &ResolverRef(&resolver),
         )
         .attempts
         .remove(0)
@@ -1218,6 +1288,70 @@ pub(crate) mod tests {
         );
         tx.commit().unwrap();
         assert_eq!(export_fact_rows(&conn), original_rows);
+    }
+
+    /// An attempt fact an older build stored with all three charge-basis fields re-derives
+    /// without them: that is the retirement, logged quietly, and the stored bytes and id stay.
+    /// The same retirement beside a changed value is loud and names every differing key.
+    #[test]
+    fn a_stamped_attempt_fact_retires_its_charge_basis_and_keeps_its_bytes() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let current = attempt_fact(&store);
+        assert_eq!(current.charge_basis, None);
+        let mut stamped = current.clone();
+        stamped.charge_basis = Some(broca_core::ChargeBasis::MeteredApi);
+        stamped.charge_basis_mapping_version = Some(6);
+        stamped.charge_basis_overrides = Some("none".into());
+        let mut conn = store.conn.lock().unwrap();
+        let tx = conn.transaction().unwrap();
+        assert_eq!(
+            insert_attempt(&tx, &stamped).unwrap(),
+            CollisionKind::Identical
+        );
+        tx.commit().unwrap();
+        let stamped_rows = export_fact_rows(&conn);
+        assert_eq!(stamped_rows[0].3, serde_json::to_vec(&stamped).unwrap());
+
+        let tx = conn.transaction().unwrap();
+        assert_eq!(
+            insert_attempt(&tx, &current).unwrap(),
+            CollisionKind::ChargeBasisRetired {
+                retired: vec![
+                    "charge_basis".into(),
+                    "charge_basis_mapping_version".into(),
+                    "charge_basis_overrides".into()
+                ],
+                added: vec![],
+            }
+        );
+        let mut added = current.clone();
+        added.input_transformations = Some(Vec::new());
+        assert_eq!(
+            insert_attempt(&tx, &added).unwrap(),
+            CollisionKind::ChargeBasisRetired {
+                retired: vec![
+                    "charge_basis".into(),
+                    "charge_basis_mapping_version".into(),
+                    "charge_basis_overrides".into()
+                ],
+                added: vec!["input_transformations".into()],
+            }
+        );
+        let mut changed = current.clone();
+        changed.response_bytes += 1;
+        assert_eq!(
+            insert_attempt(&tx, &changed).unwrap(),
+            CollisionKind::ValueDisagreement {
+                fields: vec![
+                    "charge_basis".into(),
+                    "charge_basis_mapping_version".into(),
+                    "charge_basis_overrides".into(),
+                    "response_bytes".into()
+                ]
+            }
+        );
+        tx.commit().unwrap();
+        assert_eq!(export_fact_rows(&conn), stamped_rows);
     }
 
     mod usage_reader;
@@ -1287,14 +1421,6 @@ pub(crate) mod tests {
         records
     }
 
-    fn resolver(provider: &str, method: &str) -> (ChargeBasis, u32) {
-        if provider == "xai" && method == "apikey" {
-            (ChargeBasis::MeteredApi, 7)
-        } else {
-            (ChargeBasis::Unknown, 7)
-        }
-    }
-
     #[test]
     fn export_persists_distinct_routing_key_and_vault_witness() {
         let root = broca_test_support::scratch_root().join(format!(
@@ -1313,7 +1439,7 @@ pub(crate) mod tests {
             }
         }
         store
-            .emit_export_run(&frames, &RunId("witness".into()), &resolver)
+            .emit_export_run(&frames, &RunId("witness".into()))
             .unwrap();
         let rows = export_fact_rows(&store.conn.lock().unwrap());
         let stored: serde_json::Value = serde_json::from_slice(&rows[0].3).unwrap();
@@ -1354,7 +1480,7 @@ pub(crate) mod tests {
             }
         }
         store
-            .emit_export_run(&frames, &RunId("asked".into()), &resolver)
+            .emit_export_run(&frames, &RunId("asked".into()))
             .unwrap();
         let rows = export_fact_rows(&store.conn.lock().unwrap());
         let stored: serde_json::Value = serde_json::from_slice(&rows[0].3).unwrap();
@@ -1451,14 +1577,15 @@ pub(crate) mod tests {
 
     #[test]
     fn emitted_segment_json_matches_pre_column_removal_fixture_byte_for_byte() {
-        // The one deliberate difference from the pre-column-removal bytes is
-        // `charge_basis_overrides`, which every newly derived fact carries ("none" here: the
-        // test resolver has no override rows). Facts already stored without it keep their
-        // bytes; broca-core's `a_stored_fact_reserializes_to_its_stored_bytes` pins that.
+        // The one deliberate difference from the pre-column-removal bytes is the charge-basis
+        // group: a newly derived fact carries none of `charge_basis`,
+        // `charge_basis_mapping_version` and `charge_basis_overrides`, because the spending
+        // tracker values new usage. Facts already stored with them keep their bytes;
+        // broca-core's `a_stored_fact_reserializes_to_its_stored_bytes` pins that.
         const PRE_COLUMN_REMOVAL_SEGMENT_JSON: &str = concat!(
             r#"{"run_id":"run-export-fixture","session":{"project_root":"/tmp/export","harness":"runner","session":"metered"},"segment_ordinal":0,"#,
             r#""fact_id":"f88b51a02c4a07dc832eaef5c1cf738610301c4935be970a290bdf515d289400","provider":"xai","model":"grok-4","#,
-            r#""auth_selection":"apikey:xai:work","charge_basis":"metered_api","charge_basis_mapping_version":7,"charge_basis_overrides":"none","usage_policy_version":2,"#,
+            r#""auth_selection":"apikey:xai:work","usage_policy_version":2,"#,
             r#""usage":{"input_tokens":10,"cached_input_tokens":0,"cache_write_tokens":0,"output_tokens":2,"reasoning_tokens":0},"retries_used":0,"#,
             r#""pricing_at_ms":100,"pricing_at_precision":"exact","occurred_at_ms":200,"occurred_at_precision":"terminal","terminal_reason":"completed"}"#,
         );
@@ -1506,7 +1633,7 @@ pub(crate) mod tests {
             }
         }
         store
-            .emit_export_run(&historical_records, &run_id, &resolver)
+            .emit_export_run(&historical_records, &run_id)
             .expect("emit fixture export fact");
         let stored_bytes = store
             .conn
@@ -1602,9 +1729,9 @@ pub(crate) mod tests {
         let store = SqliteStore::open_in_memory().unwrap();
         let run_id = RunId("run-export".into());
         let records = records(&run_id.0, 2);
-        store.emit_export_run(&records, &run_id, &resolver).unwrap();
+        store.emit_export_run(&records, &run_id).unwrap();
         assert_eq!(store.high_water(), 2);
-        store.emit_export_run(&records, &run_id, &resolver).unwrap();
+        store.emit_export_run(&records, &run_id).unwrap();
         assert_eq!(store.high_water(), 2);
 
         let page = store.read_export_page(None, 1).unwrap();
@@ -1616,7 +1743,8 @@ pub(crate) mod tests {
         );
         assert_eq!(
             page.facts[0].segment.as_session().unwrap().charge_basis,
-            Some(ChargeBasis::MeteredApi)
+            None,
+            "a new fact records no charge basis"
         );
         assert_eq!(
             page.facts[0]
@@ -1702,7 +1830,7 @@ pub(crate) mod tests {
             )
             .unwrap();
         }
-        store.emit_export_run(&records, &run_id, &resolver).unwrap();
+        store.emit_export_run(&records, &run_id).unwrap();
         let stored_segment_json = store
             .conn
             .lock()
@@ -1734,7 +1862,7 @@ pub(crate) mod tests {
             let store = SqliteStore::open(&path).unwrap();
             source_instance_id = store.source_instance_id().to_string();
             store
-                .emit_export_run(&records(&run_id.0, 1), &run_id, &resolver)
+                .emit_export_run(&records(&run_id.0, 1), &run_id)
                 .unwrap();
             assert_eq!(store.high_water(), 1);
         }
@@ -1768,7 +1896,7 @@ pub(crate) mod tests {
         let store = SqliteStore::open_in_memory().unwrap();
         let run_id = RunId("run-collision".into());
         let records = records(&run_id.0, 1);
-        store.emit_export_run(&records, &run_id, &resolver).unwrap();
+        store.emit_export_run(&records, &run_id).unwrap();
         let original = store.read_export_page(None, 10).unwrap().facts[0]
             .segment
             .clone();
@@ -1796,13 +1924,40 @@ pub(crate) mod tests {
             }
         );
 
-        // Changing the resolver changes the serialized payload but not the fact identity.
-        let changed = |_: &str, _: &str| (ChargeBasis::SubscriptionIncluded, 8);
-        store.emit_export_run(&records, &run_id, &changed).unwrap();
-        let kept = store.read_export_page(None, 10).unwrap().facts[0]
-            .segment
-            .clone();
-        assert_eq!(kept, original);
+        // A fact an older build stored with its charge basis keeps those bytes when this build
+        // derives it again without the retired fields.
+        let mut stamped = serde_json::to_value(original.as_session().unwrap()).unwrap();
+        stamped["charge_basis"] = serde_json::json!("metered_api");
+        stamped["charge_basis_mapping_version"] = serde_json::json!(6);
+        stamped["charge_basis_overrides"] = serde_json::json!("none");
+        let stamped: SpendSegment = serde_json::from_value(stamped).unwrap();
+        let stamped_bytes = serde_json::to_string(&stamped).unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE export_facts SET segment_json=?1 WHERE export_seq=1",
+                [&stamped_bytes],
+            )
+            .unwrap();
+        let current = compute_segments_for_run(&records, &run_id, store.source_instance_id());
+        assert_eq!(
+            classify_collision(&stamped_bytes, &serde_json::to_string(&current[0]).unwrap()),
+            CollisionKind::ChargeBasisRetired {
+                retired: vec![
+                    "charge_basis".into(),
+                    "charge_basis_mapping_version".into(),
+                    "charge_basis_overrides".into()
+                ],
+                added: vec![],
+            }
+        );
+        store.emit_export_run(&records, &run_id).unwrap();
+        let rows = export_fact_rows(&store.conn.lock().unwrap());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].3, stamped_bytes.as_bytes());
+        assert_eq!(store.high_water(), 1);
     }
 }
 
@@ -1977,6 +2132,216 @@ mod collision_tests {
                 stamps: vec!["charge_basis_mapping_version".to_string()],
                 added: vec!["resolved_credential_id".to_string()],
             }
+        );
+    }
+
+    fn keys(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).to_string()).collect()
+    }
+
+    const GROUP: [&str; 3] = [
+        "charge_basis",
+        "charge_basis_mapping_version",
+        "charge_basis_overrides",
+    ];
+
+    /// A segment stored with the whole group re-derives without it: the retirement.
+    #[test]
+    fn a_stamped_segment_rederived_without_the_group_is_retired() {
+        let stored = r#"{"charge_basis":"metered_api","charge_basis_mapping_version":6,"charge_basis_overrides":"none","fact_id":"a","usage":{"input_tokens":13}}"#;
+        let current = r#"{"fact_id":"a","usage":{"input_tokens":13}}"#;
+        assert_eq!(
+            classify_collision(stored, current),
+            CollisionKind::ChargeBasisRetired {
+                retired: keys(&GROUP),
+                added: vec![],
+            }
+        );
+    }
+
+    /// A segment from before the override digest carries only the basis and version; it
+    /// retires those two, and a field the current segment adds rides in the same result.
+    #[test]
+    fn a_pre_digest_segment_retires_its_basis_and_version_with_added_fields() {
+        let stored = r#"{"charge_basis":"unknown","charge_basis_mapping_version":1,"fact_id":"a","usage":{"input_tokens":13}}"#;
+        let current = r#"{"fact_id":"a","resolved_credential_id":"x","usage":{"input_tokens":13}}"#;
+        assert_eq!(
+            classify_collision(stored, current),
+            CollisionKind::ChargeBasisRetired {
+                retired: keys(&["charge_basis", "charge_basis_mapping_version"]),
+                added: keys(&["resolved_credential_id"]),
+            }
+        );
+        // The pre-digest reader also accepted a null digest; that key retires with the rest.
+        let stored = r#"{"charge_basis":"unknown","charge_basis_mapping_version":1,"charge_basis_overrides":null,"fact_id":"a"}"#;
+        assert_eq!(
+            classify_collision(stored, r#"{"fact_id":"a"}"#),
+            CollisionKind::ChargeBasisRetired {
+                retired: keys(&GROUP),
+                added: vec![],
+            }
+        );
+    }
+
+    /// An attempt fact was only ever written with the whole group, so only that shape retires.
+    #[test]
+    fn an_attempt_retires_only_a_complete_group() {
+        let current = r#"{"fact_id":"a","kind":"model_attempt"}"#;
+        let complete = r#"{"charge_basis":"subscription_included","charge_basis_mapping_version":6,"charge_basis_overrides":"none","fact_id":"a","kind":"model_attempt"}"#;
+        assert_eq!(
+            classify_collision(complete, current),
+            CollisionKind::ChargeBasisRetired {
+                retired: keys(&GROUP),
+                added: vec![],
+            }
+        );
+        for stored in [
+            r#"{"charge_basis":"metered_api","charge_basis_mapping_version":6,"fact_id":"a","kind":"model_attempt"}"#,
+            r#"{"charge_basis":"metered_api","charge_basis_mapping_version":6,"charge_basis_overrides":null,"fact_id":"a","kind":"model_attempt"}"#,
+        ] {
+            assert!(
+                matches!(
+                    classify_collision(stored, current),
+                    CollisionKind::ValueDisagreement { .. }
+                ),
+                "{stored}"
+            );
+        }
+    }
+
+    /// Dropping part of the stored group is not the retirement: the current fact keeps some of
+    /// the answer and loses the rest.
+    #[test]
+    fn a_partly_dropped_group_is_a_disagreement() {
+        let stored = r#"{"charge_basis":"metered_api","charge_basis_mapping_version":6,"charge_basis_overrides":"none","fact_id":"a"}"#;
+        assert_eq!(
+            classify_collision(
+                stored,
+                r#"{"charge_basis":"metered_api","charge_basis_mapping_version":6,"fact_id":"a"}"#
+            ),
+            CollisionKind::ValueDisagreement {
+                fields: keys(&["charge_basis_overrides"])
+            }
+        );
+        assert_eq!(
+            classify_collision(stored, r#"{"charge_basis_overrides":"none","fact_id":"a"}"#),
+            CollisionKind::ValueDisagreement {
+                fields: keys(&["charge_basis", "charge_basis_mapping_version"])
+            }
+        );
+        // A stamp dropped while another moves is not a moved stamp either.
+        assert_eq!(
+            classify_collision(
+                stored,
+                r#"{"charge_basis":"metered_api","charge_basis_mapping_version":7,"fact_id":"a"}"#
+            ),
+            CollisionKind::ValueDisagreement {
+                fields: keys(&["charge_basis_mapping_version", "charge_basis_overrides"])
+            }
+        );
+    }
+
+    /// The retirement beside any other difference is loud, and the list names every differing
+    /// key, the retired ones included.
+    #[test]
+    fn a_retirement_beside_another_change_lists_every_differing_key() {
+        let stored = r#"{"account_ref":"acct","charge_basis":"metered_api","charge_basis_mapping_version":6,"charge_basis_overrides":"none","fact_id":"a","usage":{"input_tokens":13}}"#;
+        assert_eq!(
+            classify_collision(
+                stored,
+                r#"{"account_ref":"acct","fact_id":"a","resolved_credential_id":"x","usage":{"input_tokens":99}}"#
+            ),
+            CollisionKind::ValueDisagreement {
+                fields: keys(&[
+                    "charge_basis",
+                    "charge_basis_mapping_version",
+                    "charge_basis_overrides",
+                    "usage"
+                ])
+            }
+        );
+        assert_eq!(
+            classify_collision(
+                stored,
+                r#"{"account_ref":"other","fact_id":"a","usage":{"input_tokens":13}}"#
+            ),
+            CollisionKind::ValueDisagreement {
+                fields: keys(&[
+                    "account_ref",
+                    "charge_basis",
+                    "charge_basis_mapping_version",
+                    "charge_basis_overrides"
+                ])
+            }
+        );
+        assert_eq!(
+            classify_collision(stored, r#"{"fact_id":"a","usage":{"input_tokens":13}}"#),
+            CollisionKind::ValueDisagreement {
+                fields: keys(&[
+                    "account_ref",
+                    "charge_basis",
+                    "charge_basis_mapping_version",
+                    "charge_basis_overrides"
+                ])
+            }
+        );
+    }
+
+    /// A stored group no build wrote is not retired quietly, even when the current fact drops
+    /// all of it: a missing basis, a basis outside the enum, or a version that is not a number.
+    #[test]
+    fn a_malformed_stored_group_stays_loud() {
+        let current = r#"{"fact_id":"a"}"#;
+        for (stored, fields) in [
+            (
+                r#"{"charge_basis_mapping_version":6,"charge_basis_overrides":"none","fact_id":"a"}"#,
+                keys(&["charge_basis_mapping_version", "charge_basis_overrides"]),
+            ),
+            (
+                r#"{"charge_basis":"metered_api","fact_id":"a"}"#,
+                keys(&["charge_basis"]),
+            ),
+            (
+                r#"{"charge_basis":"free","charge_basis_mapping_version":6,"charge_basis_overrides":"none","fact_id":"a"}"#,
+                keys(&GROUP),
+            ),
+            (
+                r#"{"charge_basis":"metered_api","charge_basis_mapping_version":"6","charge_basis_overrides":"none","fact_id":"a"}"#,
+                keys(&GROUP),
+            ),
+            (
+                r#"{"charge_basis":"metered_api","charge_basis_mapping_version":6,"charge_basis_overrides":7,"fact_id":"a"}"#,
+                keys(&GROUP),
+            ),
+        ] {
+            assert_eq!(
+                classify_collision(stored, current),
+                CollisionKind::ValueDisagreement { fields },
+                "{stored}"
+            );
+        }
+    }
+
+    /// The arms the retirement must not widen: a basis present on both sides with another
+    /// answer is loud, and a current fact that adds the group to a stored fact without it (an
+    /// older build re-deriving a newer fact) is the added-field case.
+    #[test]
+    fn retirement_leaves_the_other_charge_basis_arms_alone() {
+        assert_eq!(
+            classify_collision(
+                r#"{"charge_basis":"metered_api","charge_basis_mapping_version":6,"charge_basis_overrides":"none"}"#,
+                r#"{"charge_basis":"unknown","charge_basis_mapping_version":6,"charge_basis_overrides":"none"}"#
+            ),
+            CollisionKind::ValueDisagreement {
+                fields: keys(&["charge_basis"])
+            }
+        );
+        assert_eq!(
+            classify_collision(
+                r#"{"fact_id":"a"}"#,
+                r#"{"charge_basis":"metered_api","charge_basis_mapping_version":6,"charge_basis_overrides":"none","fact_id":"a"}"#
+            ),
+            CollisionKind::SchemaEvolution
         );
     }
 }

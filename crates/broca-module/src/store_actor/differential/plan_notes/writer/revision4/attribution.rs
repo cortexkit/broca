@@ -2,7 +2,6 @@ use super::*;
 
 mod first_history_fold;
 use broca_core::billing::attempt::{compute_attempt_facts, AttemptFact};
-use broca_core::{ChargeBasis, ChargeBasisResolver};
 use broca_protocol::RunId;
 use broca_session_loop::billing::{attempt_evidence, billing_records};
 use broca_session_loop::parts::SharedParts;
@@ -102,29 +101,11 @@ fn remove_telemetry_member(attempt: &mut broca_session_store::record::Attempt, f
         (!telemetry.is_empty()).then(|| serde_json::Value::Object(telemetry).into());
 }
 
-struct UnknownCharge;
-
-impl ChargeBasisResolver for UnknownCharge {
-    fn resolve_charge_basis(&self, _: &str, _: &str) -> (ChargeBasis, u32) {
-        (ChargeBasis::Unknown, 1)
-    }
-    fn charge_basis_overrides(&self) -> String {
-        broca_core::NO_CHARGE_BASIS_OVERRIDES.into()
-    }
-}
-
 fn billing_facts(module: &Module, parts: &SharedParts, records: &Log) -> Vec<AttemptFact> {
     let evidence = attempt_evidence(records, "r1");
     assert!(evidence[0].routed_model.is_none());
     let billing = billing_records(records, "r1", &module.key, parts).unwrap();
-    compute_attempt_facts(
-        &billing,
-        &RunId("r1".into()),
-        &evidence,
-        "fixed-instance",
-        &UnknownCharge,
-    )
-    .attempts
+    compute_attempt_facts(&billing, &RunId("r1".into()), &evidence, "fixed-instance").attempts
 }
 
 fn live_projection(records: &Log) -> Vec<String> {
