@@ -14,7 +14,8 @@
       "broca/record-fields-v9",
       "broca/record-fields-v10",
       "broca/record-fields-v11",
-      "broca/record-fields-v12"
+      "broca/record-fields-v12",
+      "broca/record-fields-v13"
     ],
     "writes": {
       "broca-session": "broca/record-fields-v8"

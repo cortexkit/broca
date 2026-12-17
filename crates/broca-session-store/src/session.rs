@@ -47,6 +47,8 @@ pub enum SessionError {
     Checkpoint(DecodeError),
     /// Invalid tool removal facts supplied for a write. Nothing was published.
     InvalidToolRemovalFacts(DecodeError),
+    /// Saved admission evidence was attached to the wrong pause. Nothing was published.
+    InvalidRoutingAdmission(crate::record::InvalidRoutingAdmission),
     /// The open log is damaged, or acknowledged bytes are missing from it. Nothing was changed.
     Damaged(LogEnd),
     /// The records don't fold. The writer is poisoned.
@@ -1074,6 +1076,7 @@ impl<B: SessionBackend> Session<B> {
         {
             return Err(SessionError::ChangeOpen);
         }
+        self.fence_routing_admission_records(records).await?;
         self.fence_tool_removal_records(records).await?;
         if records.iter().any(store_features::record_has_routes) {
             self.require_record_feature(broca_records::floor::TOOL_ROUTES_FEATURE)

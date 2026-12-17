@@ -81,14 +81,24 @@ fn broca_describe_names_its_agent_owned_wal_store() {
             r#""stores":[{"name":"broca/session-wals","sync_class":"agent"}],"#,
             r#""external":false,"archive":true,"#,
             r#""formats":{"writes":{"broca-session":"broca/record-fields-v8"},"#,
-            r#""reads":["broca/record-fields-v1","broca/record-fields-v2","broca/record-fields-v3","broca/record-fields-v4","broca/record-fields-v5","broca/record-fields-v6","broca/record-fields-v7","broca/record-fields-v8","broca/record-fields-v9","broca/record-fields-v10","broca/record-fields-v11","broca/record-fields-v12"]}}"#
+            r#""reads":["broca/record-fields-v1","broca/record-fields-v2","broca/record-fields-v3","broca/record-fields-v4","broca/record-fields-v5","broca/record-fields-v6","broca/record-fields-v7","broca/record-fields-v8","broca/record-fields-v9","broca/record-fields-v10","broca/record-fields-v11","broca/record-fields-v12","broca/record-fields-v13"]}}"#
         )
     );
 }
 
 #[test]
-fn record_fields_v12_is_not_in_the_unconditional_write_floor() {
-    assert!(!broca_records::floor::WRITTEN_RECORD_FIELDS_FEATURES.contains(&"record-fields/v12"));
+fn unconditional_record_fields_write_floor_is_pinned() {
+    assert_eq!(
+        broca_records::floor::WRITTEN_RECORD_FIELDS_FEATURES,
+        &[
+            "record-fields/v1",
+            "record-fields/v2",
+            "record-fields/v3",
+            "record-fields/v4",
+            "record-fields/v7",
+            "record-fields/v8",
+        ]
+    );
 }
 
 #[test]

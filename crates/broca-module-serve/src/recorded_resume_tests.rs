@@ -181,6 +181,7 @@ async fn a_pool_key_run_borrows_anthropic_rows_and_renders_the_same_request() {
 struct OpenAiPlatformRouting {
     requests: Mutex<Vec<serde_json::Value>>,
     refuse: std::sync::atomic::AtomicBool,
+    output_limit: Mutex<Option<u32>>,
 }
 
 #[async_trait::async_trait]
@@ -204,6 +205,9 @@ impl broca_module_serve::account_routing::RoutingTransport for OpenAiPlatformRou
                 "credential_id":OPENAI_ALIAS_KEY, "method":"apikey"})
         };
         let mut result = json!({"account":account});
+        if let Some(output) = *self.output_limit.lock().unwrap() {
+            result["limits"] = json!({"output_tokens":output,"source":{"output_tokens":{"from":"rule"}}});
+        }
         if let Some(tier) = params["service_tier"].as_str() {
             result["service_tier_chosen"] = json!(tier);
         }
@@ -571,6 +575,38 @@ async fn priced_paid_alias_still_obeys_tier_and_routing_refusals() {
     assert_eq!(reply["detail"]["class"], "transient", "{reply}");
     assert_eq!(reply["detail"]["routing_code"], "no_eligible_account", "{reply}");
     rig.assert_unsent(1).await;
+    rig.close(&root).await;
+}
+
+#[tokio::test]
+async fn spend_limit_first_quote_matches_routed_request_body() {
+    if !run_catalog_drift_child("spend_limit_first_quote_matches_routed_request_body") {
+        return;
+    }
+    use serde_json::{json, Value};
+    let _catalog = install_queued_ultrafast_catalog();
+    let root = fresh_vault_root("paid-alias-output-limit");
+    let budget = budget_request_samples::AdmissionBudget::start(&root, 1).await;
+    let rows = vec![openai_alias_row(OPENAI_ALIAS, &["openai"])];
+    let mut rig = AliasTierRig::start(&root, rows, Some(&budget)).await;
+    *rig.routing.output_limit.lock().unwrap() = Some(64);
+    let plan = selection_plan(Some(json!({"provider":OPENAI_ALIAS, "model":"test-ultrafast", "service_tier":"fast"})));
+    let send = rig.serve.call("session.send", json!({"prompt":"example", "send_id":"first",
+        "plan":plan, "generation":{"max_output_tokens":100}})).await;
+    rig.assert_paid_send(&send, OPENAI_ALIAS, "test-ultrafast", "fast", 1).await;
+    let input = {
+        let requests = rig.http.requests.lock().unwrap();
+        let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(body["max_completion_tokens"], 64);
+        assert!(body.get("max_tokens").is_none());
+        requests[0].body.len() as u64 / 4
+    };
+    let verdicts = budget.verdicts();
+    assert_eq!(verdicts.len(), 2);
+    assert_eq!(verdicts[0].est_cost_nanos, 0);
+    assert_eq!(verdicts[1].request_id, format!("{}:step-1", tier_run(&send)));
+    assert_eq!(verdicts[1].est_cost_nanos, (input * 2 + 64 * 3) * 1_000);
+    budget.finish().await;
     rig.close(&root).await;
 }
 

@@ -67,6 +67,9 @@ use serde_json::{json, Map, Value};
 #[path = "account_routing_scope.rs"]
 mod account_routing_scope;
 use account_routing_scope::ScopedRouting;
+#[path = "account_routing_saved.rs"]
+mod account_routing_saved;
+pub use account_routing_saved::replay_saved_admission;
 
 use crate::auth_routing::{AuthMethod, CredentialId};
 
@@ -897,9 +900,43 @@ pub fn classify_account_for_reply(reply: Result<Vec<u8>, Vec<u8>>) -> AccountFor
     classify_account_for_reply_at(reply, received_at_ms)
 }
 
+/// A check a successful `route.account_for` result must pass; its error names what is wrong.
+type ApprovalCheck<'a> = dyn Fn(&Value) -> Result<(), &'static str> + Sync + 'a;
+
+/// [`classify_account_for_reply`] for an exchange whose successful `result` must pass `check`
+/// first. Routing's refusal text is not logged.
+fn checked_account_for_reply(
+    reply: Result<Vec<u8>, Vec<u8>>,
+    check: &ApprovalCheck<'_>,
+) -> AccountForOutcome {
+    if let Ok(body) = &reply {
+        let checked = serde_json::from_slice::<Value>(body)
+            .map_err(|_| "reply is not JSON")
+            .and_then(|parsed| check(&parsed["result"]));
+        if let Err(why) = checked {
+            return AccountForOutcome::Unreachable(why.to_owned());
+        }
+    }
+    let received_at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    classify_reply(reply, received_at_ms, false)
+}
+
 fn classify_account_for_reply_at(
     reply: Result<Vec<u8>, Vec<u8>>,
     received_at_ms: u64,
+) -> AccountForOutcome {
+    classify_reply(reply, received_at_ms, true)
+}
+
+/// Reads a reply. `log_message` says whether routing's refusal text may be logged: a replayed
+/// request's refusal may quote the private request it refused.
+fn classify_reply(
+    reply: Result<Vec<u8>, Vec<u8>>,
+    received_at_ms: u64,
+    log_message: bool,
 ) -> AccountForOutcome {
     match reply {
         Ok(body) => {
@@ -967,7 +1004,7 @@ fn classify_account_for_reply_at(
             tracing::info!(
                 target: "accounts",
                 code = %error.code,
-                message = error.message.as_deref().unwrap_or("<none>"),
+                message = error.message.as_deref().filter(|_| log_message).unwrap_or("<none>"),
                 "route.account_for refusal"
             );
             let detail = error.detail.unwrap_or(Value::Null);
@@ -1799,6 +1836,24 @@ impl RoutingClient {
                     .remove("warm_credential");
             }
         }
+        self.send_account_for(&params, deadline, tier_aware, pinned, None)
+            .await
+    }
+
+    /// Sends `params` exactly as given, after any negotiation, and reads the answer: the same
+    /// deadline, reply parsing and tier check for every admission. `tier_aware` says whether
+    /// `params` asks for a service tier routing answers; a pinned fork admission compares the
+    /// chosen tier itself. `approval_check`, when given, must accept the `result` of a successful
+    /// reply, or the reply is unusable; such an exchange also keeps routing's refusal text out of
+    /// the log, since it may quote the request.
+    async fn send_account_for(
+        &self,
+        params: &Value,
+        deadline: tokio::time::Instant,
+        tier_aware: bool,
+        pinned: bool,
+        approval_check: Option<&ApprovalCheck<'_>>,
+    ) -> AccountForOutcome {
         let body = match serde_json::to_vec(&json!({ "method": ACCOUNT_FOR_OP, "params": params }))
         {
             Ok(body) => body,
@@ -1811,7 +1866,10 @@ impl RoutingClient {
             match tokio::time::timeout_at(deadline, self.transport.request(body)).await {
                 Err(_) => AccountForOutcome::NoDecisionWithinBudget,
                 Ok(Err(cause)) => AccountForOutcome::Unreachable(cause),
-                Ok(Ok(reply)) => classify_account_for_reply(reply),
+                Ok(Ok(reply)) => match approval_check {
+                    None => classify_account_for_reply(reply),
+                    Some(check) => checked_account_for_reply(reply, check),
+                },
             };
         if let AccountForOutcome::Chosen {
             service_tier_chosen,
@@ -1819,7 +1877,7 @@ impl RoutingClient {
         } = &mut outcome
         {
             if tier_aware && !pinned {
-                if let Err(message) = check_account_tier(&params, service_tier_chosen.as_deref()) {
+                if let Err(message) = check_account_tier(params, service_tier_chosen.as_deref()) {
                     return AccountForOutcome::Unreachable(message);
                 }
             } else if !tier_aware {

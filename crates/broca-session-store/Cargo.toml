@@ -31,6 +31,7 @@ sha2.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+broca-records = { path = "../broca-records", features = ["test-io-trace"] }
 broca-test-support = { path = "../broca-test-support" }
 proptest = { version = "1.11", default-features = false, features = ["std"] }
 futures = { workspace = true, features = ["executor"] }

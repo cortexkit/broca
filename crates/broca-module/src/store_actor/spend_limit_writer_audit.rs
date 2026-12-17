@@ -109,6 +109,7 @@ async fn spend_limit_audit_release_when_restart_pause_expires_outside_run_task()
             error: None,
             account_limit: None,
             spend_limit: None,
+            routing_admission: None,
         })],
     )
     .await;

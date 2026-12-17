@@ -170,6 +170,7 @@ mod spending {
     #[derive(Default)]
     struct Model {
         render: Value,
+        confirmed_output: Option<u32>,
         fail_render: AtomicBool,
         renders: AtomicUsize,
         sent: Arc<Mutex<Vec<StepId>>>,
@@ -203,6 +204,11 @@ mod spending {
     impl Provider for Model {
         fn render_config_blob(&self) -> Value {
             self.render.clone()
+        }
+
+        fn output_limits(&self) -> Option<broca_core::output_reservation::OutputLimits> {
+            self.confirmed_output
+                .map(|max| broca_core::output_reservation::OutputLimits::new(max, 0))
         }
 
         fn try_render_request(&self, opts: &CallOptions) -> Result<Vec<u8>, Box<ProviderError>> {
@@ -733,6 +739,65 @@ mod spending {
             assert_extension(&requests[1], FIRST_EXTENSION, costs[0]);
             assert_extension(&requests[2], EXTENSION, costs[1]);
         }
+    }
+
+    #[tokio::test]
+    async fn spend_limit_first_quote_and_cold_recheck_use_only_confirmed_caps() {
+        for (requested, confirmed, expected) in [
+            (Some(100), Some(64), 64),
+            (None, Some(64), 64),
+            (Some(32), Some(64), 32),
+            (Some(100), None, 100),
+            (None, None, 4096),
+            (Some(9000), Some(8000), 4096),
+        ] {
+            let owner = Arc::new(Owner::new());
+            *owner.deny.lock().unwrap() = Some(FIRST_EXTENSION);
+            let model = Model {
+                // A stored limit alone is not proof that the renderer sends it.
+                render: json!({"max_output_tokens": confirmed.unwrap_or(64)}),
+                confirmed_output: confirmed,
+                ..Model::default()
+            };
+            let mut run = Run::new(owner.clone()).await;
+            let mut admission = run.admission(VENDOR, None, "apikey", &model);
+            admission.generation.max_output_tokens = requested;
+            let first = run.start(&model, &run.accounts(), admission).await;
+            assert_eq!(first.paused, Some(PauseReason::SpendLimit));
+            run.reload().await;
+            let cold = run.resume(&model, &run.accounts()).await;
+            assert_eq!(cold.paused, Some(PauseReason::SpendLimit));
+            assert!(model.sent.lock().unwrap().is_empty());
+            let asks = owner.requests();
+            assert_eq!(asks.len(), 4);
+            assert_eq!(asks[..2], asks[2..]);
+            // The 40-byte request counts as 10 input tokens. A million tokens cost
+            // $1 for input or $2 for output.
+            assert_extension(&asks[1], FIRST_EXTENSION, (10 + 2 * expected) * 1_000);
+        }
+    }
+
+    #[tokio::test]
+    async fn spend_limit_next_quote_preserves_previous_usage_above_current_cap() {
+        let owner = Arc::new(Owner::new());
+        let model = Model {
+            render: json!({"max_output_tokens": 16}),
+            confirmed_output: Some(16),
+            first_usage: Some(Usage {
+                input_tokens: Some(10),
+                output_tokens: Some(18),
+                ..Usage::default()
+            }),
+            ..Model::default()
+        };
+        let mut run = Run::new(owner.clone()).await;
+        let admission = run.admission(VENDOR, None, "apikey", &model);
+        run.start(&model, &run.accounts(), admission).await;
+        assert_eq!(*model.sent.lock().unwrap(), [StepId(1), StepId(2)]);
+        let asks = owner.requests();
+        assert_eq!(asks.len(), 3);
+        assert_extension(&asks[2], EXTENSION, 46_000);
+        assert_extension(&asks[1], FIRST_EXTENSION, 42_000);
     }
 
     #[tokio::test]

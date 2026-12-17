@@ -10,6 +10,7 @@ use broca_protocol::{
 };
 use futures::executor::block_on;
 
+mod routing_admission;
 mod tool_removals;
 
 struct Root(std::path::PathBuf);
@@ -62,41 +63,9 @@ async fn history_with_setup<'a>(
     let mut session = Session::create(store, addr(), triple(), deployment, false)
         .await
         .unwrap();
-    let model =
-        serde_json::from_value(serde_json::json!({"provider_module_id":"p","model_id":"m"}))
-            .unwrap();
     let start = RunStart {
-        run_id: "run".into(),
-        model,
-        setup: vec![setup],
-        renderer_version: 1,
-        named_speaker: None,
-        kept_notice: None,
-        imported_ids: None,
-        render_identity: None,
-        message_marks: None,
-        submission_id: None,
-        send_id: None,
-        request_identity_digest: None,
-        ts_ms: None,
-        written_at_ms: None,
-        session_class: None,
-        retention_secs: None,
-        title: None,
-        context_limit: None,
-        service_tier: None,
-        route_decision_id: None,
-        compaction_plan_version: None,
-        auth_selection: None,
-        run_choices: None,
-        origin: None,
-        principal: None,
-        scope: None,
-        hooks: None,
         keep_warm,
-        on_restart: None,
-        seeded: None,
-        refusal_schedule: None,
+        ..fixture_run_start(vec![setup])
     };
     session
         .append(&[Record::RunStart(Box::new(start))], true)
@@ -163,6 +132,42 @@ async fn history_with_setup<'a>(
         session.seal(None, 100).await.unwrap();
     }
     session
+}
+
+fn fixture_run_start(setup: Vec<crate::record::PartRef>) -> RunStart {
+    RunStart {
+        run_id: "run".into(),
+        model: broca_protocol::request::ModelHandle::new("p", "m"),
+        setup,
+        renderer_version: 1,
+        named_speaker: None,
+        kept_notice: None,
+        imported_ids: None,
+        render_identity: None,
+        message_marks: None,
+        submission_id: None,
+        send_id: None,
+        request_identity_digest: None,
+        ts_ms: None,
+        written_at_ms: None,
+        session_class: None,
+        retention_secs: None,
+        title: None,
+        context_limit: None,
+        service_tier: None,
+        route_decision_id: None,
+        compaction_plan_version: None,
+        auth_selection: None,
+        run_choices: None,
+        origin: None,
+        principal: None,
+        scope: None,
+        hooks: None,
+        keep_warm: None,
+        on_restart: None,
+        seeded: None,
+        refusal_schedule: None,
+    }
 }
 
 fn assert_routed_floor(floor: &Path) {

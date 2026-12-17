@@ -4,7 +4,8 @@ use super::*;
 use broca_records::floor::{
     CHAT_ARRIVAL_ORDER_FEATURE, PERSISTENT_REASONING_FEATURE, RECORD_FIELDS_FEATURE_V5,
     RECORD_FIELDS_FEATURE_V6, RECORD_FIELDS_FEATURE_V7, ROUTED_CONTEXT_WINDOW_FEATURE,
-    STOPPED_STEP_USAGE_FEATURE, TOOL_REMOVALS_FEATURE, TOOL_ROUTES_FEATURE,
+    ROUTING_ADMISSION_FEATURE, STOPPED_STEP_USAGE_FEATURE, TOOL_REMOVALS_FEATURE,
+    TOOL_ROUTES_FEATURE,
 };
 
 pub(super) fn record_has_mid_run_apply(record: &Record) -> bool {
@@ -13,6 +14,10 @@ pub(super) fn record_has_mid_run_apply(record: &Record) -> bool {
 
 pub(super) fn record_has_spend_limit(record: &Record) -> bool {
     matches!(record, Record::Pause(pause) if pause.spend_limit.is_some())
+}
+
+pub(super) fn record_has_routing_admission(record: &Record) -> bool {
+    matches!(record, Record::Pause(pause) if pause.routing_admission.is_some())
 }
 
 pub(super) fn record_has_refrozen_window(record: &Record) -> bool {
@@ -116,6 +121,28 @@ fn mark_required(head: &mut Head, required: &str) {
 }
 
 impl<B: SessionBackend> Session<B> {
+    pub(super) async fn fence_routing_admission_records(
+        &mut self,
+        records: &[Record],
+    ) -> Result<(), SessionError> {
+        let mut required = false;
+        for record in records {
+            if let Record::Pause(pause) = record {
+                if pause.routing_admission.is_some() {
+                    pause
+                        .validate_admission_boundary()
+                        .map_err(SessionError::InvalidRoutingAdmission)?;
+                    required = true;
+                }
+            }
+        }
+        if required {
+            self.require_record_feature(ROUTING_ADMISSION_FEATURE)
+                .await?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn fence_tool_removal_records(
         &mut self,
         records: &[Record],
@@ -223,6 +250,7 @@ impl<B: SessionBackend> Session<B> {
             STOPPED_STEP_USAGE_FEATURE,
             ROUTED_CONTEXT_WINDOW_FEATURE,
             CHAT_ARRIVAL_ORDER_FEATURE,
+            ROUTING_ADMISSION_FEATURE,
         ] {
             if self.head.features.iter().any(|feature| feature == required) {
                 self.backend.require_features(&[required])?;

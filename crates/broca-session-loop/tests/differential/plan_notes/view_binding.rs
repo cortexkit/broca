@@ -67,6 +67,7 @@ async fn paused(format: Option<EncryptedReasoningFormat>, recorded: Option<u32>)
         error: None,
         account_limit: None,
         spend_limit: None,
+        routing_admission: None,
     }));
     let view = ReceivedView::from(View::seal(
         1,

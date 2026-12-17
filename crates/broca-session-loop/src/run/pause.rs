@@ -302,6 +302,7 @@ pub(super) fn restart_pause(run_id: &str, now: u64) -> Record {
         error: None,
         account_limit: None,
         spend_limit: None,
+        routing_admission: None,
     })
 }
 
@@ -343,6 +344,7 @@ pub(super) async fn pause<W: Writer, P, T>(
             error: error.map(Into::into),
             account_limit,
             spend_limit: None,
+            routing_admission: None,
         },
         held,
     )

@@ -58,6 +58,8 @@ include!("../account_move_tests.rs");
 mod budget_request_samples;
 #[path = "google_policy_tests.rs"]
 mod google_policy;
+#[path = "../saved_admission_tests.rs"]
+mod saved_admission;
 #[path = "../scoped_account_routing_tests.rs"]
 mod scoped_account_routing;
 mod signed_out {

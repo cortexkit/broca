@@ -967,6 +967,7 @@ mod records {
                 error: gen(g),
                 account_limit: gen(g),
                 spend_limit: None,
+                routing_admission: None,
             }
         }
     }

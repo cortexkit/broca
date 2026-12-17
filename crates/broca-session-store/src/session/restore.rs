@@ -32,9 +32,13 @@
 use std::path::PathBuf;
 use std::{collections::BTreeMap, sync::Mutex};
 
+use broca_records::floor::ROUTING_ADMISSION_FEATURE;
 use sha2::{Digest as _, Sha256};
 
-use super::{chain_base, log_bind, media, Position, Session, SessionError};
+use super::{
+    chain_base, log_bind, media, store_features::record_has_routing_admission, Position, Session,
+    SessionError,
+};
 use crate::backend::{BackendError, LocalBackend, SessionAddr, SessionBackend, Version};
 use crate::checkpoint::Checkpoint;
 use crate::codec::{hex, Id128, Message as _};
@@ -60,7 +64,7 @@ pub enum Restored {
     Repaired {
         /// The version of the head the session had.
         from: Version,
-        /// The version restored: `from` itself when only the open log was cut.
+        /// The version restored: `from` itself when its history was kept or only cut.
         to: Version,
         /// The version `to` was written as, above every kept version; `None` when the head
         /// stayed as it was.
@@ -505,6 +509,8 @@ impl<B: SessionBackend> Objects<'_, B> {
 /// A head version whose change files are all there, as its check read it.
 struct Complete {
     head: Head,
+    key: DataKey,
+    retained_routing_admission: bool,
     /// Its open log, as read: `None` for a head still creating its session, which names no log
     /// that must exist.
     log: Option<OpenLogRead>,
@@ -524,6 +530,25 @@ impl Complete {
             .as_ref()
             .and_then(|log| log.lacking.as_ref())
             .map(|(_, what)| what.as_str())
+    }
+
+    fn has_admission_feature(&self) -> bool {
+        self.head
+            .features
+            .iter()
+            .any(|name| name == ROUTING_ADMISSION_FEATURE)
+    }
+
+    fn needs_admission_head_fence(&self) -> bool {
+        self.retained_routing_admission && !self.has_admission_feature()
+    }
+
+    fn requires_admission_feature(&self) -> bool {
+        self.retained_routing_admission || self.has_admission_feature()
+    }
+
+    fn needs_admission_root_fence(&self, store: &LocalBackend) -> Result<bool, BackendError> {
+        Ok(self.requires_admission_feature() && !store.has_feature(ROUTING_ADMISSION_FEATURE)?)
     }
 }
 
@@ -551,7 +576,14 @@ async fn check_version<B: SessionBackend>(
         Residence::Local(()) => {}
         // A head still creating its session names a log its load creates, so nothing it names
         // must exist. An older one is never chosen: it would restart the session empty.
-        Residence::Creating(_) if current => return Ok(Complete { head, log: None }),
+        Residence::Creating(_) if current => {
+            return Ok(Complete {
+                head,
+                key,
+                retained_routing_admission: false,
+                log: None,
+            })
+        }
         Residence::Creating(_) => {
             return Err(refused(
                 "it is the session's creation, before its first record",
@@ -629,6 +661,7 @@ async fn check_version<B: SessionBackend>(
         key: &frame_key,
         fanout: FANOUT,
     };
+    let mut retained_routing_admission = false;
     for root in [&head.transcript_dir, &head.ledger_dir] {
         let entries = pages
             .entries_from(root.as_ref(), 0)
@@ -645,6 +678,7 @@ async fn check_version<B: SessionBackend>(
             for position in 0..opened.index.blocks.len() {
                 let records = opened.block(position).map_err(|_| lacks(segment.clone()))?;
                 for (_, record) in records.iter().filter(|(seq, _)| entry.keeps(*seq)) {
+                    retained_routing_admission |= record_has_routing_admission(record);
                     if let Some(what) = objects.first_lacking(named_by(record)).await? {
                         return Err(lacks(what));
                     }
@@ -684,8 +718,20 @@ async fn check_version<B: SessionBackend>(
             break;
         }
     }
+    let keep_through = lacking.as_ref().map_or(read.records.len(), |(index, _)| {
+        read.batches
+            .iter()
+            .find(|batch| batch.contains(index))
+            .expect("every record read is in a complete batch")
+            .start
+    });
+    retained_routing_admission |= read.records[..keep_through]
+        .iter()
+        .any(|(_, record)| record_has_routing_admission(record));
     Ok(Complete {
         head,
+        key,
+        retained_routing_admission,
         log: Some(OpenLogRead {
             id: open.change,
             read,
@@ -720,14 +766,52 @@ pub async fn check(
     addr: &SessionAddr,
     deployment: &DeploymentKey,
 ) -> Result<Option<Finding>, RestoreError> {
+    check_local(store, addr, deployment, false).await
+}
+
+/// Staging is private. Activation records required reader features in the destination state root.
+pub(super) async fn check_staged(
+    store: &LocalBackend,
+    addr: &SessionAddr,
+    deployment: &DeploymentKey,
+) -> Result<Option<Finding>, RestoreError> {
+    check_local(store, addr, deployment, true).await
+}
+
+async fn check_local(
+    store: &LocalBackend,
+    addr: &SessionAddr,
+    deployment: &DeploymentKey,
+    staged: bool,
+) -> Result<Option<Finding>, RestoreError> {
     let Some((bytes, version)) = store.read_stored_head(addr)? else {
         return Ok(Some(Finding::Refused("the session has no head".into())));
     };
     match check_version(store, addr, deployment, &bytes, (version, true), None).await {
-        Ok(complete) => Ok(complete.lacking().map(|what| Finding::Lacks(what.into()))),
+        Ok(complete) => {
+            if staged && complete.needs_admission_head_fence() {
+                return Ok(Some(unfenced_export()));
+            }
+            if let Some(what) = complete.lacking() {
+                return Ok(Some(Finding::Lacks(what.into())));
+            }
+            if !staged
+                && (complete.needs_admission_head_fence()
+                    || complete.needs_admission_root_fence(store)?)
+            {
+                return Ok(Some(Finding::Lacks(
+                    "format protection for a saved spending request".into(),
+                )));
+            }
+            Ok(None)
+        }
         Err(Stop::Found(finding)) => Ok(Some(finding)),
         Err(Stop::Error(error)) => Err(error),
     }
+}
+
+fn unfenced_export() -> Finding {
+    Finding::Refused("the pinned head lacks format protection for a saved spending request".into())
 }
 
 /// Captures stored bytes while the restore checker walks a pinned head's complete graph.
@@ -754,6 +838,7 @@ pub(super) async fn reachable<B: SessionBackend>(
     )
     .await
     {
+        Ok(complete) if complete.needs_admission_head_fence() => Some(unfenced_export()),
         Ok(complete) => complete.lacking().map(|what| Finding::Lacks(what.into())),
         Err(Stop::Found(finding)) => Some(finding),
         Err(Stop::Error(error)) => return Err(error),
@@ -802,9 +887,14 @@ async fn restore_with(
     .await
     {
         Ok(complete) if complete.lacking().is_none() => {
-            return Ok(Restored::Kept { version: current })
+            if !complete.needs_admission_head_fence()
+                && !complete.needs_admission_root_fence(store)?
+            {
+                return Ok(Restored::Kept { version: current });
+            }
+            chosen = Some((current, current_bytes, complete));
         }
-        Ok(complete) if cut_logs => chosen = Some((current, current_bytes.clone(), complete)),
+        Ok(complete) if cut_logs => chosen = Some((current, current_bytes, complete)),
         Ok(complete) => lacking.push((current, lacking_in(&complete))),
         Err(Stop::Found(Finding::Lacks(what))) => lacking.push((current, what)),
         // Only a session that lacks a file is restore's to repair.
@@ -839,7 +929,23 @@ async fn restore_with(
     let Some(chosen) = chosen else {
         return Ok(Restored::Unrecoverable { lacking });
     };
-    let (version, bytes, complete) = chosen;
+    let (version, mut bytes, mut complete) = chosen;
+    let fence_root = || -> Result<(), RestoreError> {
+        if complete.requires_admission_feature() {
+            // A readable marker may have been renamed without a successful directory sync.
+            store.require_features(&[ROUTING_ADMISSION_FEATURE])?;
+            // A prior successful floor write may be cached, but restore must verify that
+            // the state root now contains the marker before publishing a repaired head.
+            if !store.has_feature(ROUTING_ADMISSION_FEATURE)? {
+                return Err(BackendError::Corrupt(
+                    "the saved spending request format marker was not installed",
+                )
+                .into());
+            }
+        }
+        Ok(())
+    };
+    let reseal = complete.needs_admission_head_fence();
     let cut = match &complete.log {
         Some(OpenLogRead {
             id,
@@ -877,6 +983,7 @@ async fn restore_with(
                     reason: format!("its open log cut back to {at} bytes doesn't load: {error:?}"),
                 });
             }
+            fence_root()?;
             let was = store.log_end(addr, id).await?;
             let sidecar = store.cut_log(addr, id, at, now_ms)?;
             Some(LogCut {
@@ -889,9 +996,20 @@ async fn restore_with(
                 sidecar,
             })
         }
-        _ => None,
+        _ => {
+            fence_root()?;
+            None
+        }
     };
-    let written = if version == current {
+    if reseal {
+        complete
+            .head
+            .features
+            .push(ROUTING_ADMISSION_FEATURE.to_owned());
+        complete.head.features.sort_unstable();
+        bytes = head::seal(&complete.head, &complete.key);
+    }
+    let written = if version == current && !reseal {
         None
     } else {
         let next = kept.iter().copied().fold(current, Version::max) + 1;

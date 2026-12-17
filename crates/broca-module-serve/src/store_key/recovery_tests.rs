@@ -251,6 +251,7 @@ impl Rig {
                         error: None,
                         account_limit: None,
                         spend_limit: None,
+                        routing_admission: None,
                     }),
                 ],
                 true,

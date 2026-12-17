@@ -1885,9 +1885,15 @@ impl crate::held::HeldBytes for SpendLimitPause {
     }
 }
 
+mod routing_admission;
+pub use routing_admission::{
+    AdmissionCandidate, AdmissionCandidates, AdmissionParams, InvalidRoutingAdmission,
+    RoutingAdmission, ValidatedRoutingAdmission,
+};
+
 message! {
     /// A run paused without ending; it resumes as the same run when the cause clears.
-    #[derive(Debug, Clone, PartialEq, Serialize)]
+    #[derive(Clone, PartialEq, Serialize)]
     pub struct Pause {
         1 req run_id: String,
         2 req reason: PauseReason,
@@ -1898,7 +1904,24 @@ message! {
         5 opt account_limit: broca_protocol::json::Json,
         #[serde(skip_serializing_if = "Option::is_none")]
         6 opt [must] spend_limit: Box<SpendLimitPause>,
+        /// Private request evidence, available only through the session record codec.
+        #[serde(skip_serializing)]
+        7 opt [must] routing_admission: Box<RoutingAdmission>,
     } => validate_pause
+}
+
+impl std::fmt::Debug for Pause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // A pause may be logged for unrelated failures. Its private request belongs only in storage.
+        f.debug_struct("Pause")
+            .field("run_id", &self.run_id)
+            .field("reason", &self.reason)
+            .field("ts_ms", &self.ts_ms)
+            .field("error", &self.error)
+            .field("account_limit", &self.account_limit)
+            .field("spend_limit", &self.spend_limit)
+            .finish()
+    }
 }
 
 fn validate_pause(pause: &Pause) -> Result<(), DecodeError> {

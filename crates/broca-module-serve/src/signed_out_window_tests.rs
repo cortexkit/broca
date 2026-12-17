@@ -152,6 +152,7 @@ async fn a_paused_routed_run_records_a_lower_window_only_for_a_different_account
         session.append(&[Record::Pause(broca_session_store::record::Pause {
             run_id: req.run_id.0.clone(), reason: PauseReason::Restart,
             ts_ms: None, error: None, account_limit: None, spend_limit: None,
+            routing_admission: None,
         })], true).await.unwrap();
         rig.status_a.store(200, Ordering::SeqCst);
         rig.routing.replay_b.store(same_account, Ordering::SeqCst);

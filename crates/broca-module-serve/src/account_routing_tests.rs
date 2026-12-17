@@ -12,6 +12,62 @@ use std::sync::atomic::AtomicUsize;
 #[path = "account_routing_transport_tests.rs"]
 mod transport_tests;
 
+#[test]
+fn routing_admission_golden_matches_the_live_parameter_builder() {
+    use broca_session_store::record::Record;
+
+    let bytes: Vec<u8> =
+        include_str!("../../broca-session-store/src/codec/fixtures/routing-admission-pause.hex")
+            .lines()
+            .flat_map(|line| {
+                let (pairs, remainder) = line.as_bytes().as_chunks::<2>();
+                assert!(remainder.is_empty());
+                pairs
+            })
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+            .collect();
+    let Record::Pause(pause) = Record::decode(77, &bytes).unwrap() else {
+        unreachable!()
+    };
+    let saved = pause.validated_routing_admission(true).unwrap().unwrap();
+    let route =
+        serde_json::from_value(json!({"provider":"synthetic-gateway", "model":"synthetic-model"}))
+            .unwrap();
+    let candidates = Candidates {
+        view_digest: "synthetic-view".into(),
+        accounts: vec![
+            Candidate {
+                account_id: "account-z".into(),
+                credential_id: "credit-a".into(),
+            },
+            Candidate {
+                account_id: "account-a".into(),
+                credential_id: "credit-z".into(),
+            },
+        ],
+    };
+    let params = account_for_params(&AccountForRequest {
+        account_route: Some(&route),
+        decision_id: Some("synthetic-decision"),
+        service_tier: Some("ultrafast"),
+        pool: Some("synthetic-pool"),
+        credential_id: Some("credit-z"),
+        provider: "actual-provider",
+        model: "actual-model",
+        conversation_key: "private-conversation-sentinel",
+        admission_id: "run",
+        initial_input_bytes: 123,
+        candidates: &candidates,
+        hold_cap: AccountHoldCap {
+            max_s: 42,
+            evidence_unknown: false,
+        },
+        head_turn: true,
+        warm_credential: Some("credit-a"),
+    });
+    assert_eq!(saved.params_json(), params);
+}
+
 /// Every sign-in method takes its account from routing, so broca declares all of them. The match
 /// names every method, so adding one fails to compile here until it's listed below too.
 #[test]

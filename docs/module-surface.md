@@ -1806,10 +1806,10 @@ fallback only for absent classes. The served bytes are pinned by `open_failed_pe
 and `open_transient.json` under `crates/broca-wire/tests/golden/`.
 
 A log holding a record kind or a must-understand field this build does not know was written by
-a newer broca. Release placement does not see record kinds: the state root's feature floor
-names only the storage format, so it refuses a build older than the session store and nothing
-finer. A new record kind or must-understand field therefore ships in a reader release before
-any build writes it, so the build one release back reads every log a rollback meets.
+a newer broca. Each new kind or must-understand field has a `record-fields/vN` name. A reader
+release recognizes the name and the new data before a later release writes them. The writer
+adds the name to the state root's `feature-floor` before the first write. Release placement
+refuses a build whose `--known-features` does not cover that list.
 
 When the session is already open, `session.subscribe` attaches and then replays its records in the
 stream; a record it cannot read there ends the stream with `subscribe_replay_failed`.
@@ -3063,16 +3063,20 @@ session it:
 
 - keeps a session whose head and every file it names (open log and checkpoint, directory
   pages, sealed segments, id index pages, and the media, setup parts, import objects and
-  enrollment overlay that records name) are there and pass their checks. Nothing is written,
-  and the session isn't held;
-- otherwise holds the session as a move does, takes the newest head version, `head` first,
-  then `v/*` newest first, whose change files are all there, and writes it as a new version
-  above every kept one. That rolls back the changes the backup didn't hold whole: a seal
+  enrollment overlay that records name) pass their checks and the required format markers
+  are present. Nothing is written, and the session isn't held;
+- takes exclusive access to a session that needs repair. If the current head needs change
+  files that are missing, it checks `v/*` newest first and writes the newest complete head
+  as a new version above every kept one. That rolls back incomplete changes: a seal
   moving records out of the open log into sealed segments, a revert, or a recovery;
-- cuts that version's open log back to where the batch holding the first record that names a
-  file the backup lacks starts. Everything the remaining records name was written before
-  them, so what is kept is complete. The cut bytes are kept beside the log, as
+- if the open log refers to a missing file, cuts the log just before the first batch that
+  needs that file. The cut bytes are kept beside the log, as
   `logs/<addr>/<log>.restore-cut-<ms>`.
+
+A backup can copy the head before a spending limit pauses a turn and copy the log afterwards.
+The log can then contain the routing request saved for that pause even though the head or
+the state root lacks its format marker. Restore checks the records it will keep and restores
+the missing marker. This repair alone does not roll back the chat or cut its log.
 
 Restore deletes nothing, and refuses a session that fails to load for any other reason: a
 head or open log that fails its checks, or a recovery in progress. A session an actor still
@@ -3086,13 +3090,16 @@ record that is now another, is refused `cursor_expired`.
 The command prints one line per session (`--json-events`: one JSON object, the line in its
 `report` field) and exits 0 when every session was kept or restored, 1 otherwise:
 
-- `kept`: the head version, and that everything it names is there;
+- `kept`: the final head version. The report says if restore repaired a format marker
+  without changing the history;
 - `rolled_back`: the version it had, the version restored, and the version that was written;
 - `log_cut`: the log, the first record cut, the record naming the file the backup lacks and
   that file, and the sidecar keeping the cut bytes (a rollback can cut too);
 - `unrecoverable`: what each kept version lacks, for example a sealed segment no kept version
   can do without; nothing changed;
-- `refused`, `busy`, `key_unavailable` or `failed`: why it wasn't restored; nothing changed.
+- `refused`, `busy` or `key_unavailable`: why the session was left alone;
+- `failed`: the operation failed. It may have written changes before the error. Keep the
+  backup and check the report before trying again.
 
 ### Request bodies of one run
 

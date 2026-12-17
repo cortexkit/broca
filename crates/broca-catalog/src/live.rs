@@ -43,7 +43,7 @@ mod unresolved_endpoint;
 use client_plan::freeze_client_fallback_plan;
 use reasoning_mode::apply_reasoning_mode;
 pub use reasoning_mode::ReasoningModeAdmission;
-pub use service_tier::check_service_tier_level;
+pub use service_tier::{apply_approved_service_tier, check_service_tier_level};
 use service_tier::{apply_service_tier, TierModes};
 use token_limits::catalog_context_limit;
 pub use token_limits::episode_context_limit;

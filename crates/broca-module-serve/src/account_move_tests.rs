@@ -814,6 +814,7 @@ async fn admit_chatgpt_resume_capturing_requests(
                 probe_sign_in: false,
                 spend_budget: Some(&broca_session_loop::spend_limit::RunBudget::new(Arc::new(NoVerdicts), req.session.clone())),
                 recheck_spend_admission: fixture.recheck_spend_admission,
+                saved_admission: None,
                 moved_here: false,
                 send_disabled_tools: false,
             },
@@ -1299,6 +1300,7 @@ ordered: None,
                     error: None,
                     account_limit: None,
                     spend_limit: None,
+                    routing_admission: None,
                 }),
                 broca_session_store::record::Record::StepStart(
                     broca_session_store::record::StepStart {
@@ -1456,6 +1458,7 @@ async fn a_fresh_run_after_chatgpt_a(label: &str, moved_here: bool) -> serde_jso
                 probe_sign_in: false,
                 spend_budget: None,
                 recheck_spend_admission: false,
+                saved_admission: None,
                 moved_here,
                 send_disabled_tools: false,
             },

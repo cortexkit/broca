@@ -106,3 +106,28 @@ fn each_outcome_is_reported_as_one_line_with_its_facts() {
     );
     assert_eq!(report().busy("run_active")["outcome"], "busy");
 }
+
+#[test]
+fn routing_admission_format_repair_keeps_the_existing_restore_outcomes() {
+    for (written, version) in [(None, 9), (Some(10), 10)] {
+        let kept = report().restored(Restored::Repaired {
+            from: 9,
+            to: 9,
+            written,
+            cut: None,
+        });
+        assert_eq!(kept["outcome"], "kept");
+        assert_eq!(kept["version"], version);
+        assert!(kept.get("written_version").is_none());
+        assert_eq!(kept["report"], format!("durable ab12 (ses_head): kept history at version {version} and restored its format protection"));
+    }
+    let cut = report().restored(Restored::Repaired {
+        from: 9,
+        to: 9,
+        written: Some(10),
+        cut: Some(cut()),
+    });
+    assert_eq!(cut["outcome"], "log_cut");
+    assert_eq!(cut["cut"]["sidecar"], "/s/logs/ab12/11.restore-cut-42");
+    assert!(!cut["report"].as_str().unwrap().contains("rolled back"));
+}

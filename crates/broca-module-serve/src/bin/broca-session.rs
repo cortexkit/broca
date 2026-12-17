@@ -328,8 +328,10 @@ enum Cmd {
     /// `session.restore_from_backup`: after the state root's files came back from a backup,
     /// restore this session kept in the session store, or with `--all` every such session, from
     /// what the store holds. Operator only. A session whose head and everything it names are
-    /// there is kept untouched. Otherwise the newest complete head version is restored, and its
-    /// open log is cut back before the first record naming a file the backup lacks, the cut bytes
+    /// there keeps its history. If the marker that tells older builds they cannot read a saved
+    /// spending request is missing, restore replaces it without changing that history. Otherwise
+    /// the newest complete head version is restored, and its open log is cut back before the
+    /// first record naming a file the backup lacks, the cut bytes
     /// kept beside the log. Nothing is deleted. Prints one line per session (`--json-events`: one
     /// JSON object per session) and exits 0 when every session was kept or restored, 1
     /// otherwise.

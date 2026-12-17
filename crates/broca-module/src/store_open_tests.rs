@@ -837,6 +837,7 @@ async fn paused_closed_read_fixture_until(
                     error: None,
                     account_limit: Some(serde_json::to_value(limit).unwrap().into()),
                     spend_limit: None,
+                    routing_admission: None,
                 }),
             ],
             true,

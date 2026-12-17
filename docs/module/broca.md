@@ -699,5 +699,6 @@ vault lists for the Model Runner, and compare the list with the login the failed
 [`/chatgpt_force_https`](#/chatgpt_force_https) on its own. It takes effect without a restart.
 
 **A restored session is missing files.** Run `broca-session restore-from-backup` for that
-session, or with `--all` to check every stored session. The command refuses some other kinds of
-damage.
+session, or with `--all` to check every stored session. If the backup missed only the format
+marker for a saved spending request, the command restores the marker and keeps the full chat.
+It cannot repair every kind of damage.

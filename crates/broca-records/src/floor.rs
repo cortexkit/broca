@@ -93,6 +93,10 @@ pub const ROUTED_CONTEXT_WINDOW_FEATURE: &str = "record-fields/v11";
 /// that drops these facts can give the wrong refusal on resume.
 pub const TOOL_REMOVALS_FEATURE: &str = "record-fields/v12";
 
+/// A spend-limit pause records the routing admission request. Older readers cannot
+/// recheck the pause with the saved request.
+pub const ROUTING_ADMISSION_FEATURE: &str = "record-fields/v13";
+
 /// Every feature name this build knows, which `ck-broca --known-features` prints for release
 /// placement to check against the floor.
 pub const KNOWN_FEATURES: &[&str] = &[
@@ -108,6 +112,7 @@ pub const KNOWN_FEATURES: &[&str] = &[
     CHAT_ARRIVAL_ORDER_FEATURE,
     ROUTED_CONTEXT_WINDOW_FEATURE,
     TOOL_REMOVALS_FEATURE,
+    ROUTING_ADMISSION_FEATURE,
     SESSION_STORAGE_FEATURE,
     TOOL_ROUTES_FEATURE,
 ];

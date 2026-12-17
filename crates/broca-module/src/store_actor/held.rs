@@ -21,6 +21,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 error: None,
                 account_limit: None,
                 spend_limit: None,
+                routing_admission: None,
             });
             if let Err(error) = self.append_own(record).await {
                 tracing::error!(target: "broca.store_actor", %error, "could not park a provider-held run on recovery");

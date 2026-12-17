@@ -44,6 +44,8 @@ use std::fmt;
 pub(crate) mod floor_tests;
 mod macros;
 #[cfg(test)]
+pub(crate) mod routing_admission_tests;
+#[cfg(test)]
 mod tests;
 
 /// The three payload shapes a field can have.

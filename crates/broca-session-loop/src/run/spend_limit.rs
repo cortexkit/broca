@@ -56,6 +56,7 @@ pub(super) async fn park<W: Writer, P, T>(
             error: error.map(Into::into),
             account_limit: None,
             spend_limit: Some(evidence),
+            routing_admission: None,
         },
         None,
     )
@@ -67,13 +68,23 @@ fn step_usage<P: Provider>(
     previous: Option<Usage>,
     opts: &CallOptions,
 ) -> Result<Usage, Box<ProviderError>> {
-    Ok(match previous {
-        Some(usage) => usage,
-        None => Usage {
-            input_tokens: Some((provider.try_render_request(opts)?.len() as u64) / 4),
-            output_tokens: Some(opts.generation.max_output_tokens.unwrap_or(4096).min(4096)),
-            ..Usage::default()
-        },
+    if let Some(usage) = previous {
+        return Ok(usage);
+    }
+    // Routing can lower the requested maximum. Only the provider knows whether the
+    // selected renderer actually sends that cap, especially on an older resumed run.
+    let requested = opts
+        .generation
+        .max_output_tokens
+        .unwrap_or(4_096)
+        .min(4_096);
+    let output = provider
+        .output_limits()
+        .map_or(requested, |limit| requested.min(u64::from(limit.max)));
+    Ok(Usage {
+        input_tokens: Some((provider.try_render_request(opts)?.len() as u64) / 4),
+        output_tokens: Some(output),
+        ..Usage::default()
     })
 }
 
@@ -211,25 +222,34 @@ pub(super) async fn wake<W: Writer, P: Provider, T>(
     else {
         return Ok(Wake::Waiting);
     };
-    let Some(budget) = accounts.spend_budget() else {
-        return Ok(Wake::Waiting);
-    };
     let records = writer.open_log_records().await?;
     let (pause_seq, pause) = records
         .iter()
         .rev()
         .find_map(|(seq, record)| match record {
-            Record::Pause(pause)
-                if pause.run_id == admission.run_id && pause.reason == PauseReason::SpendLimit =>
-            {
-                Some((*seq, pause))
-            }
+            Record::Pause(pause) if pause.run_id == admission.run_id => Some((*seq, pause)),
             _ => None,
         })
         .ok_or(LoopError::Unsupported(
             "spend-limit pause with no recorded boundary",
         ))?;
+    // A saved admission must not fall through to a different spending question or an older pause.
+    let wire_mode_present = admission
+        .render_config
+        .get("wire_mode")
+        .and_then(Value::as_str)
+        .is_some();
+    if pause
+        .validated_routing_admission(wire_mode_present)
+        .is_err()
+        || pause.reason != PauseReason::SpendLimit
+    {
+        return Ok(Wake::Waiting);
+    }
     let Some(evidence) = &pause.spend_limit else {
+        return Ok(Wake::Waiting);
+    };
+    let Some(budget) = accounts.spend_budget() else {
         return Ok(Wake::Waiting);
     };
     let run = run_state(writer);

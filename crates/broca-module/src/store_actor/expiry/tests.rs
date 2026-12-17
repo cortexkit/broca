@@ -261,6 +261,7 @@ async fn ledger_retention_matches_the_full_fold_across_seal_and_reopen() {
                 error: None,
                 account_limit: None,
                 spend_limit: None,
+                routing_admission: None,
             }),
             30,
         ),

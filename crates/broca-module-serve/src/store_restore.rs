@@ -327,14 +327,28 @@ impl Report {
                 written,
                 cut,
             } => {
+                if from == to && cut.is_none() {
+                    let version = written.unwrap_or(to);
+                    self.fields.insert("version".into(), json!(version));
+                    return self.finish(
+                        "kept",
+                        format!(
+                            "kept history at version {version} and restored its format protection"
+                        ),
+                    );
+                }
                 let mut said = Vec::new();
                 self.fields.insert("from_version".into(), json!(from));
                 self.fields.insert("to_version".into(), json!(to));
                 if let Some(written) = written {
                     self.fields.insert("written_version".into(), json!(written));
-                    said.push(format!(
-                        "rolled back from version {from} to version {to}, written as version {written}"
-                    ));
+                    if from == to {
+                        said.push(format!("restored format protection at version {written}"));
+                    } else {
+                        said.push(format!(
+                            "rolled back from version {from} to version {to}, written as version {written}"
+                        ));
+                    }
                 }
                 if let Some(cut) = &cut {
                     self.fields.insert(
@@ -359,11 +373,7 @@ impl Report {
                         cut.sidecar.display(),
                     ));
                 }
-                let outcome = if written.is_some() {
-                    "rolled_back"
-                } else {
-                    "log_cut"
-                };
+                let outcome = if from != to { "rolled_back" } else { "log_cut" };
                 self.finish(outcome, said.join("; "))
             }
         }

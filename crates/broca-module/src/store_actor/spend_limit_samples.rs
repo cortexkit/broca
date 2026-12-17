@@ -2,7 +2,9 @@ use broca_protocol::run_events::{RunEvent, RunEventDetail};
 use broca_protocol::{BindIdentity, ControlUnit, PauseReason, RunId, SpendLimitReached};
 use broca_session_loop::parts::{MemoryParts, SharedParts};
 use broca_session_store::backend::{MemoryBackend, SessionAddr};
-use broca_session_store::record::{Pause, Record, Resumed, SpendLimitPause, SpendLimitQuestion};
+use broca_session_store::record::{
+    Pause, Record, Resumed, RoutingAdmission, SpendLimitPause, SpendLimitQuestion,
+};
 use broca_session_store::session::Session;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
@@ -10,6 +12,22 @@ use std::sync::{Arc, Mutex};
 use super::tests::{actor_with, bind, deployment, executor, idle, send, text_step, triple, ADDR};
 
 const RUN: &str = "example-run";
+const PRIVATE_KEY: &str = "private-affinity-must-not-be-projected";
+
+fn assert_no_saved_admission(body: &Value) {
+    let text = body.to_string();
+    for private in [
+        PRIVATE_KEY,
+        "routing_admission",
+        "private-offer-credential",
+        "private-offer-digest",
+    ] {
+        assert!(
+            !text.contains(private),
+            "unexpected private member or value: {private}"
+        );
+    }
+}
 
 #[derive(Default)]
 struct Bus(Mutex<Vec<RunEvent>>);
@@ -109,14 +127,9 @@ async fn spend_limit_pause_projects_the_contract_and_serves_reader_samples() {
     // Take ordinary start-to-finish records from a deterministic run. The fixture writer
     // inserts the pause and resume at the first dispatch boundary, without a budget service.
     let parts = SharedParts::new(Box::new(MemoryParts::default()));
-    let (commands, finished, _) = actor_with(
-        executor(
-            vec![text_step("example-answer", "The run continued.")],
-            None,
-        ),
-        parts.clone(),
-    )
-    .await;
+    let mut step = text_step("example-answer", "The run continued.");
+    step.insert(0, super::billing_tests::attempt(1, "complete"));
+    let (commands, finished, _) = actor_with(executor(vec![step], None), parts.clone()).await;
     assert!(matches!(
         send(&commands, RUN, "Continue when the limit clears.").await,
         crate::actor::SendOutcome::Active { .. }
@@ -142,8 +155,19 @@ async fn spend_limit_pause_projects_the_contract_and_serves_reader_samples() {
         .position(|record| matches!(record, Record::StepStart(_)))
         .unwrap();
     let (prefix, tail) = records.split_at(step);
+    // Keep the existing samples' record positions. The private case alone needs an attempt
+    // record so its completed run exports real attempt usage.
+    let sample_tail: Vec<_> = tail
+        .iter()
+        .filter(|record| !matches!(record, Record::Attempt(_)))
+        .cloned()
+        .collect();
 
-    for (name, card_id) in [("with-card", detail.card_id.clone()), ("refused", None)] {
+    for (name, card_id, private) in [
+        ("with-card", detail.card_id.clone(), false),
+        ("refused", None, false),
+        ("private-admission", detail.card_id.clone(), true),
+    ] {
         let backend = MemoryBackend::default();
         let address = SessionAddr(ADDR.into());
         let mut writer = Session::create(&backend, address.clone(), triple(), &deployment(), false)
@@ -156,24 +180,40 @@ async fn spend_limit_pause_projects_the_contract_and_serves_reader_samples() {
         assert!(!writer.head().features.iter().any(|name| name == floor));
         let mut answer = detail.clone();
         answer.card_id = card_id.clone();
-        let pause_seq = writer
-            .append(
-                &[Record::Pause(Pause {
-                    run_id: RUN.into(),
-                    reason: PauseReason::SpendLimit,
-                    ts_ms: Some(1_900_000_000_000),
-                    error: None,
-                    account_limit: None,
-                    spend_limit: Some(Box::new(SpendLimitPause {
-                        detail: answer,
-                        request_id: format!("{RUN}:step-1"),
-                        question: SpendLimitQuestion::BudgetOwner,
-                    })),
-                })],
-                true,
-            )
-            .await
-            .unwrap();
+        let mut pause = Pause {
+            run_id: RUN.into(),
+            reason: PauseReason::SpendLimit,
+            ts_ms: Some(1_900_000_000_000),
+            error: None,
+            account_limit: None,
+            spend_limit: Some(Box::new(SpendLimitPause {
+                detail: answer,
+                request_id: format!("{RUN}:step-1"),
+                question: SpendLimitQuestion::BudgetOwner,
+            })),
+            routing_admission: None,
+        };
+        if private {
+            let spend = pause.spend_limit.as_mut().unwrap();
+            spend.question = SpendLimitQuestion::RoutingAdmission;
+            spend.request_id = RUN.into();
+            let saved = json!({
+                "auth_method": "apikey", "conversation_key_source": "caller",
+                "params": {
+                    "provider": "p", "model": "m", "affinity_model": "m",
+                    "conversation_key": PRIVATE_KEY, "caller": {"runner": "broca"},
+                    "admission_id": RUN, "mode": "admit", "initial_input_bytes": 42,
+                    "initial_input_estimated": true, "hold_wait_max_s": 0,
+                    "candidates": {"view_digest": "private-offer-digest", "accounts": [{
+                        "account_id": "example-account", "credential_id": "private-offer-credential"
+                    }]}
+                }
+            });
+            pause.routing_admission = Some(Box::new(
+                RoutingAdmission::from_json(saved, RUN, false).unwrap(),
+            ));
+        }
+        let pause_seq = writer.append(&[Record::Pause(pause)], true).await.unwrap();
         assert!(writer.head().features.iter().any(|name| name == floor));
         let view = Session::view(&backend, address.clone(), &triple(), &deployment())
             .await
@@ -203,7 +243,19 @@ async fn spend_limit_pause_projects_the_contract_and_serves_reader_samples() {
             &json!({"run_id": RUN,
             "pause_reason": expected["status"]["reason"], "spend_limit": expected["status"]["spend_limit"]}),
         );
-        sample(name, &paused);
+        if private {
+            for body in [
+                &paused.status,
+                &paused.result,
+                &paused.role_pause,
+                &paused.controls[0],
+                &paused.events[0],
+            ] {
+                assert_no_saved_admission(body);
+            }
+        } else {
+            sample(name, &paused);
+        }
 
         if card_id.is_some() {
             drop(view);
@@ -222,7 +274,10 @@ async fn spend_limit_pause_projects_the_contract_and_serves_reader_samples() {
                 )
                 .await
                 .unwrap();
-            writer.append(tail, true).await.unwrap();
+            writer
+                .append(if private { tail } else { &sample_tail }, true)
+                .await
+                .unwrap();
             let view = Session::view(&backend, address, &triple(), &deployment())
                 .await
                 .unwrap();
@@ -239,9 +294,37 @@ async fn spend_limit_pause_projects_the_contract_and_serves_reader_samples() {
             assert_eq!(completed.events[0], paused.events[0]);
             assert_eq!(completed.controls[1]["unit"]["type"], "run_finished");
             assert_eq!(completed.events[1]["terminal"], "completed");
-            sample("completed", &completed);
+            if private {
+                assert_no_saved_admission(&completed.result);
+                assert_spend_exports_are_private(&view, &parts).await;
+            } else {
+                sample("completed", &completed);
+            }
         }
     }
+}
+
+async fn assert_spend_exports_are_private(view: &Session<&MemoryBackend>, parts: &SharedParts) {
+    use broca_core::{billing::attempt::compute_attempt_facts, ChargeBasis, ChargeBasisResolver};
+    use broca_session_loop::billing::{attempt_evidence, billing_records};
+
+    struct Metered;
+    impl ChargeBasisResolver for Metered {
+        fn resolve_charge_basis(&self, _: &str, _: &str) -> (ChargeBasis, u32) {
+            (ChargeBasis::MeteredApi, 1)
+        }
+
+        fn charge_basis_overrides(&self) -> String {
+            "none".into()
+        }
+    }
+
+    let log = view.records_from(0).await.unwrap();
+    let bill = billing_records(&log, RUN, &bind(), parts).unwrap();
+    let attempts = attempt_evidence(&log, RUN);
+    let export = compute_attempt_facts(&bill, &RunId(RUN.into()), &attempts, "synthetic", &Metered);
+    assert_eq!(export.attempts.len(), 1);
+    assert_no_saved_admission(&json!({"segments": export.segments, "attempts": export.attempts}));
 }
 
 fn sample(name: &str, value: &Served) {

@@ -927,6 +927,13 @@ impl LocalBackend {
         backend
     }
 
+    pub(crate) fn has_feature(&self, feature: &str) -> Result<bool, BackendError> {
+        let floor = self.feature_floor.as_deref().ok_or(BackendError::Corrupt(
+            "class store has no state-root feature floor",
+        ))?;
+        Ok(broca_records::floor::read_floor(floor)?.contains(feature))
+    }
+
     /// Count actual file reads across handles belonging to one test runtime: in `reads` the reads
     /// of a log, in `checkpoint_frame_reads` those of only a log's checkpoint frame.
     #[cfg(feature = "fs-override")]

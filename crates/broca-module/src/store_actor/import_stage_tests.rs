@@ -130,6 +130,7 @@ async fn a_live_writer_reloaded_after_import_can_publish_a_spend_limit_pause() {
                     request_id: "after-import:step-1".into(),
                     question: SpendLimitQuestion::BudgetOwner,
                 })),
+                routing_admission: None,
             })],
             true,
         )

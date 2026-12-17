@@ -116,7 +116,7 @@ impl Export {
             publish(root, path, bytes)?;
         }
         let staged = LocalBackend::new(root);
-        if let Some(finding) = super::super::restore::check(&staged, addr, deployment)
+        if let Some(finding) = super::super::restore::check_staged(&staged, addr, deployment)
             .await
             .map_err(restore_failure)?
         {

@@ -1,7 +1,26 @@
 use super::*;
+use broca_core::{provider::StubProvider, stub_plane::StubToolPlane, RunControl, RunRequest};
+use broca_protocol::content::{AssistantMessage, ContentBlock};
 use broca_protocol::spend_budget::{Period, Scope, SpendLimit};
+use broca_protocol::{
+    FinishReason, MessageId, NormalizedEvent, PauseReason, ProviderControl, RunId,
+};
+use broca_session_store::backend::{MemoryBackend, SessionAddr, SessionBackend};
+use broca_session_store::checkpoint::Checkpoint;
+use broca_session_store::codec::Message as _;
+use broca_session_store::head::{self, SessionTriple};
+use broca_session_store::keys::{Cipher, DeploymentKey};
+use broca_session_store::log::{self, ChainBase, LogEncoder};
+use broca_session_store::record::{Pause, Record, RoutingAdmission};
+use broca_session_store::session::{Session, SessionError};
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+
+use crate::account_move::{AccountContinue, Answer, Wall};
+use crate::parts::MemoryParts;
+use crate::run::Seams;
+use crate::writer::Writer;
 
 const RUN: &str = "example-run";
 const HOLD: &str = "example-hold";
@@ -245,8 +264,6 @@ async fn spend_limit_recheck_audit_timed_out_extension_does_not_spend_the_next_d
 
 #[tokio::test]
 async fn spend_limit_unknown_scope_refusal_pauses_and_round_trips() {
-    use broca_session_store::record::{Pause, Record};
-
     let wire = br#"{"decision":"refuse","limit":{"scope":"workspace","id":"example-workspace","period":"day","limit_nanos":20,"spent_nanos":19,"resets_at_ms":60000}}"#;
     let refusal: Verdict =
         serde_json::from_slice(wire).expect("an unfamiliar scope is still a budget answer");
@@ -265,6 +282,7 @@ async fn spend_limit_unknown_scope_refusal_pauses_and_round_trips() {
         error: None,
         account_limit: None,
         spend_limit: Some(evidence.clone()),
+        routing_admission: None,
     })
     .encode_body();
     let decoded = Record::decode(77, &bytes).unwrap();
@@ -273,4 +291,249 @@ async fn spend_limit_unknown_scope_refusal_pauses_and_round_trips() {
     };
     assert_eq!(pause.spend_limit.as_deref(), Some(evidence.as_ref()));
     assert_eq!(decoded.encode_body(), bytes);
+}
+
+struct WakeAccounts {
+    budget: RunBudget,
+    budget_lookups: AtomicUsize,
+    continuation_requests: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl AccountContinue<StubProvider> for WakeAccounts {
+    async fn ask(&self, _: &Wall<'_>) -> Answer<StubProvider> {
+        self.continuation_requests.fetch_add(1, Ordering::Relaxed);
+        Answer::Ignored
+    }
+
+    fn adopted(&self, _: &AuthSelection) {
+        panic!("no account move was offered");
+    }
+
+    fn spend_budget(&self) -> Option<&RunBudget> {
+        self.budget_lookups.fetch_add(1, Ordering::Relaxed);
+        Some(&self.budget)
+    }
+
+    fn recheck_spend_limit(&self) -> bool {
+        true
+    }
+}
+
+fn saved_admission() -> RoutingAdmission {
+    RoutingAdmission::from_json(
+        serde_json::json!({
+            "params": {
+                "provider": "stub", "model": "m", "affinity_model": "m",
+                "conversation_key": "example-conversation", "admission_id": RUN,
+                "mode": "admit", "caller": {"runner": "broca"},
+                "initial_input_bytes": 16, "initial_input_estimated": true, "hold_wait_max_s": 1,
+                "candidates": {"view_digest": "example-view", "accounts": [
+                    {"account_id": "example-account", "credential_id": "example-key"}
+                ]}
+            },
+            "auth_method": "apikey", "conversation_key_source": "caller"
+        }),
+        RUN,
+        false,
+    )
+    .unwrap()
+}
+
+// Simulate history written elsewhere, after confirming the real appender refuses the pair.
+async fn append_fixture_frame(
+    backend: &MemoryBackend,
+    addr: &SessionAddr,
+    key: &DeploymentKey,
+    next: u64,
+    record: Record,
+) {
+    let (stored, version) = backend.read_head(addr).await.unwrap().unwrap();
+    let (head, data_key) = head::open(&stored, key).unwrap();
+    let open = head.open_log.unwrap();
+    let end = backend.log_end(addr, &open.change).await.unwrap();
+    let bytes = backend.read_log(addr, &open.change, 0..end).await.unwrap();
+    let bind = [head.session_id.0, open.change.0].concat();
+    let frame_key = data_key.frame_key();
+    let read = log::read(&bytes, &frame_key, &bind, open.synced_len, |body| {
+        let checkpoint = Checkpoint::decode(body).map_err(|error| error.to_string())?;
+        Ok(ChainBase {
+            transcript: checkpoint.transcript_base,
+            ledger: checkpoint.ledger_base,
+        })
+    })
+    .unwrap();
+    let encoded = LogEncoder::resume(frame_key, bind, &read, next)
+        .batch(&[record])
+        .unwrap();
+    backend
+        .append_log(addr, &open.change, &encoded.bytes, end, version, true)
+        .await
+        .unwrap();
+}
+
+async fn resume_spending_pause(malformed_pair: Option<SpendLimitQuestion>) {
+    let backend = MemoryBackend::default();
+    let addr = SessionAddr("5e55105e55105e55".into());
+    let triple = SessionTriple {
+        project_root: "/example".into(),
+        harness: "budget".into(),
+        session: "session".into(),
+    };
+    let key = DeploymentKey::new(1, &[7; 32]).creating(Cipher::None);
+    let mut store = Session::create(&backend, addr.clone(), triple.clone(), &key, false)
+        .await
+        .unwrap();
+    let mut parts = MemoryParts::default();
+    let owner = Owner::new([refuse(), unlimited()]);
+    let accounts = WakeAccounts {
+        budget: RunBudget::new(owner.clone(), session()),
+        budget_lookups: AtomicUsize::new(0),
+        continuation_requests: AtomicUsize::new(0),
+    };
+    let provider = StubProvider::new(vec![vec![
+        NormalizedEvent::Control(ProviderControl::AssistantMessage {
+            message: AssistantMessage {
+                message_id: MessageId("example-reply".into()),
+                content: vec![ContentBlock::Text {
+                    text: "Done".into(),
+                }],
+            },
+        }),
+        NormalizedEvent::Control(ProviderControl::Finished {
+            usage: Usage::default(),
+            finish_reason: FinishReason::Stop,
+            retries_used: 0,
+        }),
+    ]]);
+    let seams = Seams {
+        provider: &provider,
+        tools: &StubToolPlane::new(),
+        bind: session(),
+        out: None,
+        ordered: None,
+        cancel: Default::default(),
+        stop: Default::default(),
+        accepting_drain: None,
+        held: None,
+        approval: &broca_core::capability::AllowAll,
+        hook_plane: None,
+        now_ms: &|| 1_000,
+        session_address: None,
+        compaction_plane: None,
+        compaction_session: None,
+        compaction_changes: false,
+        keep_warm: None,
+        shutdown_seal: None,
+        account_reports: None,
+        max_same_account_wait: Default::default(),
+        auth_selection: Some(selection()),
+        step_progress: None,
+        model_call_ready: None,
+        pause_for_auth_at_start: None,
+        account_continue: Some(&accounts),
+        steer_yields: None,
+    };
+    let mut request = RunRequest::from_submission(
+        serde_json::from_value(serde_json::json!({
+            "model": {"provider_module_id": "stub", "model_id": "m"},
+            "input": [{"role": "user", "content": [{"type": "text", "text": "hello"}]}]
+        }))
+        .unwrap(),
+        RunId(RUN.into()),
+        session(),
+        broca_protocol::SubmissionId("example-submission".into()),
+    );
+    let control = RunControl {
+        auth_selection: Some(selection()),
+        ..Default::default()
+    };
+    let admission = crate::admit::admission(
+        &mut request,
+        &control,
+        &provider,
+        store.operations(),
+        Some(1_000),
+    )
+    .unwrap();
+    let parked = crate::run::run(&mut store, &mut parts, admission, &seams)
+        .await
+        .unwrap();
+    assert_eq!(parked.paused, Some(PauseReason::SpendLimit));
+    assert_eq!(owner.requests.lock().unwrap().len(), 1);
+    assert!(provider.calls().is_empty());
+    owner.requests.lock().unwrap().clear();
+    accounts.budget_lookups.store(0, Ordering::Relaxed);
+
+    let malformed = malformed_pair.is_some();
+    if let Some(question) = malformed_pair {
+        let (_, Record::Pause(mut pause)) = store.open_log_records().await.unwrap().pop().unwrap()
+        else {
+            panic!("the refused run must end at a spending pause");
+        };
+        pause.spend_limit.as_mut().unwrap().question = question;
+        pause.routing_admission = Some(Box::new(saved_admission()));
+        let malformed = Record::Pause(pause);
+        assert!(matches!(
+            store.append(std::slice::from_ref(&malformed), true).await,
+            Err(SessionError::InvalidRoutingAdmission(_))
+        ));
+        let next = store.next_seq();
+        drop(store);
+        append_fixture_frame(&backend, &addr, &key, next, malformed).await;
+        store = Session::load(&backend, addr, &triple, &key).await.unwrap();
+        let decoded = store
+            .open_log_records()
+            .await
+            .unwrap()
+            .into_iter()
+            .find_map(|(seq, record)| match record {
+                Record::Pause(pause) if seq == next => Some(pause),
+                _ => None,
+            })
+            .expect("the reopened log must contain the decoded pause");
+        assert!(decoded.routing_admission.is_some());
+        assert!(decoded.validated_routing_admission(false).is_err());
+    }
+
+    let next = store.next_seq();
+    let result = Box::pin(crate::run::resume(&mut store, &parts, &seams))
+        .await
+        .unwrap();
+    if malformed {
+        assert_eq!(
+            accounts.budget_lookups.load(Ordering::Relaxed),
+            0,
+            "malformed saved evidence must be rejected before the budget lookup"
+        );
+        assert_eq!(result.paused, Some(PauseReason::SpendLimit));
+        assert_eq!(owner.requests.lock().unwrap().len(), 0);
+        assert_eq!(accounts.continuation_requests.load(Ordering::Relaxed), 0);
+        assert_eq!(provider.calls().len(), 0);
+        assert_eq!(store.next_seq(), next);
+    } else {
+        assert_eq!(result.reason, broca_protocol::RunFinishReason::Completed);
+        assert_eq!(result.paused, None);
+        assert_eq!(owner.requests.lock().unwrap().len(), 1);
+        assert_eq!(provider.calls().len(), 1);
+        assert!(store.next_seq() > next);
+    }
+}
+
+#[tokio::test]
+async fn spending_wake_rejects_saved_admission_on_budget_owner_pause() {
+    resume_spending_pause(Some(SpendLimitQuestion::BudgetOwner)).await;
+}
+
+#[tokio::test]
+async fn spending_wake_rejects_saved_admission_on_routing_continuation_pause() {
+    resume_spending_pause(Some(SpendLimitQuestion::RoutingContinuation {
+        wall_attempt_seq: 1,
+    }))
+    .await;
+}
+
+#[tokio::test]
+async fn spending_wake_resumes_legacy_budget_owner_pause() {
+    resume_spending_pause(None).await;
 }

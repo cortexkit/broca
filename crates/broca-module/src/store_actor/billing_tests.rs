@@ -265,7 +265,7 @@ async fn a_runs_facts_are_written_at_its_end_and_it_is_billed() {
 }
 
 /// The provider's evidence of one try of a step.
-fn attempt(number: u32, outcome: &str) -> broca_protocol::NormalizedEvent {
+pub(super) fn attempt(number: u32, outcome: &str) -> broca_protocol::NormalizedEvent {
     broca_protocol::NormalizedEvent::Control(broca_protocol::ProviderControl::AttemptFinished {
         attempt: serde_json::from_value(serde_json::json!({
             "attempt": number, "request_body_len": 10, "request_body_sha256": "0".repeat(64),
