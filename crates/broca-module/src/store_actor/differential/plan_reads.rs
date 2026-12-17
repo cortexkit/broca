@@ -18,6 +18,7 @@ use broca_wire::{plan_view::PlanViewResponse, BaselineReply};
 use std::sync::Arc;
 
 mod authorization;
+mod open_setup;
 
 const CLASS: StorageClass = StorageClass::Ordinary;
 

@@ -52,6 +52,44 @@ fn a_part_in_use_is_decoded_once_and_shared() {
 }
 
 #[test]
+fn open_reads_keep_decodes_within_both_cache_limits() {
+    let (parts, _, _) = store();
+    let reads = OpenReadParts(&parts).decoded().unwrap();
+    let key = |n| Digest([n; 32]);
+    let decode = |n, bytes| {
+        reads
+            .get_or_decode_for_read(key(n), || Ok(n), |_| bytes)
+            .unwrap()
+    };
+    let first = Arc::downgrade(&decode(0, 0));
+    for n in 1..=KEPT_DECODES {
+        decode(u8::try_from(n).unwrap(), 0);
+    }
+    assert!(
+        first.upgrade().is_none(),
+        "the entry limit evicted the oldest decode"
+    );
+
+    let estimated = KEPT_DECODE_BYTES / 2;
+    let first = Arc::downgrade(&decode(100, estimated));
+    let second = Arc::downgrade(&decode(101, estimated));
+    assert!(
+        first.upgrade().is_none(),
+        "the byte limit evicted the oldest decode"
+    );
+    assert!(second.upgrade().is_some());
+    let oversized = Arc::downgrade(&decode(102, KEPT_DECODE_BYTES));
+    assert!(
+        oversized.upgrade().is_none(),
+        "one oversized decode is never kept"
+    );
+    assert!(
+        second.upgrade().is_some(),
+        "an oversized decode does not evict an existing decode"
+    );
+}
+
+#[test]
 fn a_part_decoded_as_two_types_is_two_entries() {
     let (parts, tools, _) = store();
     let before = decodes_on_this_thread();

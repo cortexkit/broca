@@ -418,11 +418,13 @@ pub(crate) async fn execute_head<B: SessionBackend>(
     ctx: &ReadContext<'_>,
     cursor: impl std::future::Future<Output = Result<Option<broca_core::Cursor>, ServeError>>,
 ) -> StoreReadReply {
+    let open_parts = broca_session_loop::parts::OpenReadParts(ctx.parts);
+    let parts: &dyn Parts = if ctx.open { &open_parts } else { ctx.parts };
     StoreReadReply::Head(
         async {
             let mut head = crate::store_head::build_with_retry(
                 session,
-                ctx.parts,
+                parts,
                 ctx.open,
                 ctx.labels.clone(),
                 ctx.live_step
@@ -470,6 +472,9 @@ async fn execute_with_actor<B: SessionBackend>(
     from_store: bool,
 ) -> StoreReadReply {
     let reader = ctx.reader();
+    // Both the actor and a page that needs its sealed history use the same setup store.
+    let open_parts = broca_session_loop::parts::OpenReadParts(ctx.parts);
+    let read_parts: &dyn Parts = if ctx.open { &open_parts } else { ctx.parts };
     match request {
         StoreReadRequest::RunAdmission(run_id) => {
             StoreReadReply::RunAdmission(reader.run_admission(session, run_id).await)
@@ -504,7 +509,7 @@ async fn execute_with_actor<B: SessionBackend>(
             .await
         }
         StoreReadRequest::Page(page) => StoreReadReply::Page(
-            crate::store_read::page(session, ctx.parts, page, ctx.stream_head).await,
+            crate::store_read::page(session, read_parts, page, ctx.stream_head).await,
         ),
         StoreReadRequest::Entries { from, limit } => StoreReadReply::Entries(
             crate::store_read::served_entries(session, *from, *limit)
@@ -514,17 +519,17 @@ async fn execute_with_actor<B: SessionBackend>(
                 }),
         ),
         StoreReadRequest::AuthorizationOwnership => StoreReadReply::AuthorizationOwnership(
-            broca_session_loop::owner::ownership_with_plan(&session.operations, ctx.parts)
+            broca_session_loop::owner::ownership_with_plan(&session.operations, read_parts)
                 .map_err(|error| format!("the session's stored owner can't be read: {error}")),
         ),
         StoreReadRequest::AuthorizationChecks => StoreReadReply::AuthorizationChecks(
-            broca_session_loop::owner::ownership_with_plan(&session.operations, ctx.parts)
+            broca_session_loop::owner::ownership_with_plan(&session.operations, read_parts)
                 .map(crate::store_authorization::OwnershipChecks::project)
                 .map(Box::new)
                 .map_err(|error| format!("the session's stored owner can't be read: {error}")),
         ),
         StoreReadRequest::AuthorizationRead(access) => StoreReadReply::AuthorizationRead(
-            crate::reader_admission::admit(session, ctx.parts, access).await,
+            crate::reader_admission::admit(session, read_parts, access).await,
         ),
         StoreReadRequest::AuthorizationSubmissionSender(id) => {
             StoreReadReply::AuthorizationSubmissionSender(

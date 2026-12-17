@@ -1311,7 +1311,11 @@ pub fn stored_manifest(
         Ok(rebuilt)
     };
     match parts.decoded() {
-        Some(decoded) => decoded.get_or_decode(manifest_key(manifest), rebuild),
+        Some(decoded) => decoded.get_or_decode_for_read(
+            manifest_key(manifest),
+            rebuild,
+            broca_session_store::held::serde_heap_bytes,
+        ),
         None => rebuild().map(std::sync::Arc::new),
     }
     .map_err(LoopError::Parts)

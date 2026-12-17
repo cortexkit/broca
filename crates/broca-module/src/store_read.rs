@@ -1040,20 +1040,44 @@ fn latest_tools_from(
         return Ok(None);
     };
     let start = start.ok_or_else(|| StoreReadError::Setup(format!("run {run_id} has no start")))?;
-    let (config, _) = broca_session_loop::run::run_config_members(
-        start,
-        broca_session_loop::run::SetupParts::Config,
-        |part| broca_session_loop::parts::value(parts, part).map_err(StoreReadError::Setup),
-        || StoreReadError::Setup("a run's frozen choices aren't an object".into()),
-    )?;
-    let tools: Vec<broca_protocol::request::Tool> = match config.get("tools") {
-        Some(tools) => serde_json::from_value(tools.clone())
-            .map_err(|error| StoreReadError::Setup(format!("tools part: {error}")))?,
-        None => Vec::new(),
+    let read_tools = || -> Result<Vec<broca_protocol::request::Tool>, String> {
+        let (mut config, _) = broca_session_loop::run::run_config_members(
+            start,
+            broca_session_loop::run::SetupParts::Config,
+            |part| broca_session_loop::parts::value(parts, part),
+            || "a run's frozen choices aren't an object".into(),
+        )?;
+        match config.remove("tools") {
+            Some(tools) => {
+                serde_json::from_value(tools).map_err(|error| format!("tools part: {error}"))
+            }
+            None => Ok(Vec::new()),
+        }
     };
+    let tools = match parts.decoded().filter(|decoded| decoded.keeps_for_reads()) {
+        Some(decoded) => {
+            // Even a tools-only reply validates the other frozen config parts. Include them
+            // and the carried choices in the key so a hit can't conceal a different start's
+            // malformed config. The run id itself is taken from the start on every read.
+            let carried = serde_json::to_vec(&(&start.run_choices, &start.render_identity))
+                .expect("recorded JSON serializes");
+            let key = broca_session_loop::parts::derived_key(
+                "session.read tools",
+                start.setup.iter().map(|part| (part.kind, &part.digest)),
+                &carried,
+            );
+            decoded.get_or_decode_for_read(
+                key,
+                read_tools,
+                broca_session_store::held::serde_heap_bytes,
+            )
+        }
+        None => read_tools().map(std::sync::Arc::new),
+    }
+    .map_err(StoreReadError::Setup)?;
     Ok(Some(crate::registry::SessionReadTools {
         run_id: broca_protocol::RunId(start.run_id.clone()),
-        tools: std::sync::Arc::new(tools),
+        tools,
     }))
 }
 

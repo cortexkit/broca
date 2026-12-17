@@ -893,15 +893,13 @@ fn read_render_config<T>(
     else {
         return Ok(None);
     };
-    let config = broca_session_loop::parts::shared::<serde_json::Value, _>(parts, part).map_err(
-        |error| {
-            if error == crate::store_open::SETUP_KEY_UNAVAILABLE {
-                StoreHeadError::Setup(error)
-            } else {
-                StoreHeadError::Setup(format!("run {}: {error}", start.run_id))
-            }
-        },
-    )?;
+    let config = broca_session_loop::parts::shared_value(parts, part).map_err(|error| {
+        if error == crate::store_open::SETUP_KEY_UNAVAILABLE {
+            StoreHeadError::Setup(error)
+        } else {
+            StoreHeadError::Setup(format!("run {}: {error}", start.run_id))
+        }
+    })?;
     let config = start
         .render_config(config)
         .map_err(|error| StoreHeadError::Setup(error.to_string()))?;

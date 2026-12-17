@@ -8,7 +8,7 @@
 use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use broca_session_store::codec::Digest;
 use broca_session_store::record::{PartKind, PartRef};
@@ -101,16 +101,46 @@ pub struct MemoryParts {
 /// Setup parts already decoded, shared by every session and run of the process that uses them.
 ///
 /// An entry is keyed by the part's digest and the type it was decoded as, so one part decoded
-/// as two types is two entries. The cache holds each value weakly: the value is freed when its
-/// last holder drops it, and the dead entry goes at the next insert. While any holder keeps a
-/// value, every later read of the same part as the same type gets that value and decodes
-/// nothing. A shared value is never changed: a holder that needs another value makes its own.
+/// as two types is two entries. Most values are held weakly: a dead entry goes at the next
+/// insert. Open-session reads can keep a small number of expensive values alive across calls.
+/// While any holder keeps a value, later reads share it and decode nothing. A shared value is
+/// never changed: a holder that needs another value makes its own.
 #[derive(Clone, Default)]
-pub struct DecodedParts(Arc<std::sync::Mutex<Entries>>);
+pub struct DecodedParts {
+    shared: Arc<DecodedStore>,
+    keep_for_reads: bool,
+}
 
-/// The decoded-part cache's entries: each value held weakly, by its part's digest and the type
-/// it was decoded as.
-type Entries = HashMap<(Digest, TypeId), Weak<dyn Any + Send + Sync>>;
+#[derive(Default)]
+struct DecodedStore {
+    entries: Mutex<Entries>,
+    recent: Mutex<VecDeque<KeptDecode>>,
+}
+
+type DecodeKey = (Digest, TypeId);
+/// The decoded-part cache's entries: each value held weakly, by digest and type.
+type Entries = HashMap<DecodeKey, Weak<dyn Any + Send + Sync>>;
+
+// Per setup store (storage class and cipher), not per session. A few polls can share their
+// manifests and tool lists without accumulating them as more sessions are read.
+const KEPT_DECODES: usize = 12;
+const KEPT_DECODE_BYTES: usize = 4 * 1024 * 1024;
+
+struct KeptDecode {
+    key: DecodeKey,
+    bytes: usize,
+    _value: Arc<dyn Any + Send + Sync>,
+}
+
+fn touch(recent: &mut VecDeque<KeptDecode>, key: DecodeKey) -> bool {
+    if let Some(at) = recent.iter().position(|entry| entry.key == key) {
+        let kept = recent.remove(at).expect("the located decode is present");
+        recent.push_back(kept);
+        true
+    } else {
+        false
+    }
+}
 
 impl DecodedParts {
     /// How many entries the cache holds, live or not yet removed.
@@ -147,10 +177,54 @@ impl DecodedParts {
         Ok(decoded)
     }
 
-    fn entries(&self) -> std::sync::MutexGuard<'_, Entries> {
+    /// Keeps a successful decode across polls if the caller is reading an open session. Other
+    /// callers can still share it while it is kept, without extending how long it is held.
+    pub fn get_or_decode_for_read<T: Send + Sync + 'static>(
+        &self,
+        key: Digest,
+        decode: impl FnOnce() -> Result<T, String>,
+        heap_bytes: impl FnOnce(&T) -> usize,
+    ) -> Result<Arc<T>, String> {
+        let value = self.get_or_decode(key, decode)?;
+        let slot = (key, TypeId::of::<T>());
+        if self.keep_for_reads && !touch(&mut self.recent(), slot) {
+            let bytes = std::mem::size_of::<T>().saturating_add(heap_bytes(&value));
+            if bytes <= KEPT_DECODE_BYTES {
+                let mut recent = self.recent();
+                if !touch(&mut recent, slot) {
+                    recent.push_back(KeptDecode {
+                        key: slot,
+                        bytes,
+                        _value: value.clone(),
+                    });
+                    while recent.len() > KEPT_DECODES
+                        || recent.iter().map(|entry| entry.bytes).sum::<usize>() > KEPT_DECODE_BYTES
+                    {
+                        recent.pop_front();
+                    }
+                }
+            }
+        }
+        Ok(value)
+    }
+
+    /// Whether this caller can keep a derived projection alive for later reads.
+    pub fn keeps_for_reads(&self) -> bool {
+        self.keep_for_reads
+    }
+
+    fn recent(&self) -> MutexGuard<'_, VecDeque<KeptDecode>> {
+        self.shared
+            .recent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn entries(&self) -> MutexGuard<'_, Entries> {
         // Every change to the map is a single insert or removal, so a holder that panicked
         // left it whole.
-        self.0
+        self.shared
+            .entries
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -159,6 +233,31 @@ impl DecodedParts {
 /// The value `entries` holds under `slot`, while any holder keeps it.
 fn live<T: Send + Sync + 'static>(entries: &Entries, slot: &(Digest, TypeId)) -> Option<Arc<T>> {
     entries.get(slot)?.upgrade()?.downcast::<T>().ok()
+}
+
+/// Reads through the same setup store as the actor and run, but retains recent expensive
+/// decodes for the next poll. Writes and recovery evidence do not use that retention.
+pub struct OpenReadParts<'a>(pub &'a dyn Parts);
+
+impl Parts for OpenReadParts<'_> {
+    fn put(&mut self, _: PartKind, _: &Value) -> Result<PartRef, String> {
+        Err("a setup read cannot write parts".into())
+    }
+
+    fn get(&self, part: &PartRef) -> Result<Value, String> {
+        self.0.get(part)
+    }
+
+    fn get_checked(&self, part: &PartRef) -> Result<Value, PartReadError> {
+        self.0.get_checked(part)
+    }
+
+    fn decoded(&self) -> Option<DecodedParts> {
+        self.0.decoded().map(|mut decoded| {
+            decoded.keep_for_reads = true;
+            decoded
+        })
+    }
 }
 
 thread_local! {
@@ -207,10 +306,26 @@ where
 }
 
 /// `part`'s value as an owned JSON value, for a reader that builds a value of its own from it.
-/// Read through [`shared`]: while another holder keeps the part decoded as a `Value`, this
+/// Read through [`shared_value`]: while another holder keeps the part decoded as a `Value`, this
 /// copies that value instead of decoding the part again.
 pub fn value<P: Parts + ?Sized>(parts: &P, part: &PartRef) -> Result<Value, String> {
-    shared::<Value, P>(parts, part).map(Arc::unwrap_or_clone)
+    shared_value(parts, part).map(Arc::unwrap_or_clone)
+}
+
+/// JSON shared like [`shared`]. Open-session reads keep render config, which both heads and
+/// pages need, but not raw JSON copies of the large tool lists they keep in parsed form.
+pub fn shared_value<P: Parts + ?Sized>(parts: &P, part: &PartRef) -> Result<Arc<Value>, String> {
+    if part.kind != PartKind::RenderConfig {
+        return shared(parts, part);
+    }
+    match parts.decoded() {
+        Some(decoded) => decoded.get_or_decode_for_read(
+            part.digest,
+            || parts.get(part),
+            broca_session_store::held::HeldBytes::heap_bytes,
+        ),
+        None => parts.get(part).map(Arc::new),
+    }
 }
 
 /// The key a value derived from other decoded values is shared under: `what` names the
