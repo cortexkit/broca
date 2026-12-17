@@ -226,9 +226,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     ///   or another list) is refused naming `delivery`;
     /// - a steer under the key is answered by the run it joined, once the retry's payload is the
     ///   steer's, and refused naming what differs otherwise;
-    /// - any other send is answered with what became of it: retracted, ended undelivered,
-    ///   delivered into a run, or ended by its refusal when it drained. Its payload isn't
-    ///   compared.
+    /// - a previously queued send is answered with what became of it only after its original
+    ///   payload matches; delivery or withdrawal does not release the key for reuse.
     ///
     /// A key whose records name no such send starts a run.
     pub(super) async fn unstarted_retry(
@@ -238,9 +237,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         digest: String,
     ) -> Result<Keyed, String> {
         let submission_id = format!("sub-{}", send.run_id.0);
-        let queued = holders.iter().any(
-            |(_, record)| matches!(record, Record::QueuedSend(queued) if queued.submission_id == submission_id),
-        );
+        let queued = holders.iter().find_map(|(_, record)| match record {
+            Record::QueuedSend(queued) if queued.submission_id == submission_id => Some(queued),
+            _ => None,
+        });
         let earlier = holders.iter().find_map(|(_, record)| match record {
             Record::DeliveryOrdered(ordered) if ordered.submission_id == submission_id => {
                 Some(&ordered.order)
@@ -256,7 +256,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             }
             _ => false,
         };
-        if (queued || earlier.is_some()) && !same_order {
+        if (queued.is_some() || earlier.is_some()) && !same_order {
             return Ok(Keyed::Answered(SendOutcome::SendIdReuse {
                 differing: "delivery",
             }));
@@ -315,6 +315,26 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         SendOutcome::Error(READ_SEND_FAILED.into())
                     }),
             ));
+        }
+        if let Some(queued) = queued {
+            let stored =
+                broca_session_loop::queue::receipt_field(queued, "request_identity_digest");
+            let Some(stored) = stored.as_ref().and_then(serde_json::Value::as_str) else {
+                return Ok(Keyed::Answered(SendOutcome::SendIdReuse {
+                    differing: "request identity because the queued send has no digest",
+                }));
+            };
+            if stored != digest {
+                let differing =
+                    broca_core::admission::send_identity_difference_with_conversation_key(
+                        stored,
+                        send.request,
+                        send.delivery,
+                        send.conversation_key,
+                    )
+                    .unwrap_or("request identity");
+                return Ok(Keyed::Answered(SendOutcome::SendIdReuse { differing }));
+            }
         }
         Ok(
             match self.recorded_outcome(send.run_id, send_id, false).await? {

@@ -6,11 +6,12 @@
 use std::sync::Arc;
 
 use broca_protocol::{Delivery, RunId, SubmissionId, SubmissionRequest};
+use broca_records::record::SendEndReason;
 use broca_session_store::keys::Cipher;
 use serde_json::{json, Value};
 use tokio::sync::oneshot;
 
-use super::{core, from, reading, run_story, store, Pair};
+use super::{core, from, plan, prompts, reading, run_story, store, Pair};
 use crate::actor::{LineageCmd, SendKey, SendOutcome, SendPlan};
 use crate::executor::RunKind;
 
@@ -154,6 +155,105 @@ async fn an_ended_or_delivered_ordered_sends_retry_is_answered_alike(cipher: Cip
         );
     }
     pair.assert_alike().await;
+}
+
+#[tokio::test]
+async fn an_ordered_tool_result_retry_rejects_changed_text_before_and_after_delivery() {
+    let pair = Pair::new(reading(), true, Cipher::None).await;
+    assert!(matches!(
+        pair.send("r1", from(core(), "first"), None, Some(plan()), None)
+            .await,
+        SendOutcome::Active { .. }
+    ));
+    let retry = |text| {
+        pair.send(
+            "r-note",
+            from(core(), text),
+            Some(json!({"modes": ["tool_result"]})),
+            None,
+            Some("note"),
+        )
+    };
+    let pending = retry("original note").await;
+    assert!(
+        matches!(pending, SendOutcome::Pending { .. }),
+        "{pending:?}"
+    );
+    assert_eq!(retry("original note").await, pending);
+    let reuse = SendOutcome::SendIdReuse { differing: "input" };
+    assert_eq!(retry("changed note").await, reuse, "still queued");
+
+    pair.release();
+    // The second model call remains gated, so the recorded delivery belongs to an active run.
+    broca_test_support::wait_until("the tool-result note is delivered", || async {
+        match retry("original note").await {
+            SendOutcome::Active {
+                delivered: Some(_), ..
+            } => Ok(()),
+            outcome => Err(format!("{outcome:?}")),
+        }
+    })
+    .await;
+    let delivered = retry("changed note").await;
+    pair.release();
+    pair.idle().await;
+    assert!(matches!(
+        retry("original note").await,
+        SendOutcome::Finished {
+            delivered: Some(_),
+            ..
+        }
+    ));
+    let finished = retry("changed note").await;
+    let sent = prompts(pair.store.provider.inner.calls());
+    assert_eq!(sent.len(), 2);
+    assert!(sent[1].iter().any(|text| text.contains("original note")));
+    assert!(!sent
+        .iter()
+        .flatten()
+        .any(|text| text.contains("changed note")));
+    assert_eq!(
+        [delivered, finished],
+        [reuse.clone(), reuse],
+        "delivered and finished retries"
+    );
+}
+
+#[tokio::test]
+async fn an_expired_ordered_send_only_replays_for_the_same_content() {
+    let pair = Pair::new(reading(), true, Cipher::None).await;
+    assert!(matches!(
+        pair.send("r1", from(core(), "first"), None, Some(plan()), None)
+            .await,
+        SendOutcome::Active { .. }
+    ));
+    let send = |text, order| {
+        pair.send(
+            "r-note",
+            from(core(), text),
+            Some(order),
+            None,
+            Some("note"),
+        )
+    };
+    let expired = send(
+        "original note",
+        json!({"modes": ["tool_result"], "expires_at_ms": 1}),
+    )
+    .await;
+    assert!(matches!(
+        expired,
+        SendOutcome::SendEnded {
+            reason: SendEndReason::Expired,
+            ..
+        }
+    ));
+    let retry_order = json!({"modes": ["tool_result"]});
+    assert_eq!(send("original note", retry_order.clone()).await, expired);
+    assert_eq!(
+        send("changed note", retry_order).await,
+        SendOutcome::SendIdReuse { differing: "input" }
+    );
 }
 
 /// `outcome` with the call key its delivery names kept only as whether it is there: each storage

@@ -21,10 +21,8 @@ Retracted {
     ),
 }
 == step 4: reply
-Retracted {
-    submission_id: SubmissionId(
-        "sub-r-k1",
-    ),
+SendIdReuse {
+    differing: "input",
 }
 == step 7: reply
 Retracted {

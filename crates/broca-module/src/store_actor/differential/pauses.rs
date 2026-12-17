@@ -41,8 +41,8 @@ async fn a_steers_retry_is_answered_by_the_run_it_joined_alike() {
     .await;
 }
 
-/// A retracted send's retry is answered `retracted`, whatever its payload, and starts nothing,
-/// alike.
+/// A retracted send's retry is answered `retracted` for the same payload. A changed payload
+/// is refused, and neither starts a run.
 #[tokio::test]
 async fn a_retracted_sends_retry_is_answered_alike() {
     compare(
