@@ -1,9 +1,12 @@
 use super::*;
+use crate::store_actor::{recorded_warm, StoreActor};
 use broca_core::compaction_v2::{
     protocol::view::{Edit, EditOp, View},
     received::ReceivedView,
 };
 use broca_core::CompactionPlane;
+use broca_provider::wire::{FrozenRenderConfig, WireFamily};
+use broca_records::session_storage::StorageClass;
 use broca_session_store::record::{SessionRefresh, ViewApplied};
 use tokio::sync::{mpsc, oneshot, Notify};
 
@@ -11,74 +14,12 @@ const POLICY: &str = cortexkit_role_llm_runner::rungs::ON_NEXT_VIEW;
 
 #[tokio::test]
 async fn on_next_view_renders_the_new_view_and_the_new_surface_in_the_same_step() {
-    use crate::{
-        actor::{LineageCmd, LineageStatus},
-        store_actor::{tests::Hold, StoreActor},
-        store_import::{ApplyViewCommand, StoreCommand, StoreOutcome},
-    };
-
     let (module, _) = seeded_session().await;
     let mut session = module.load().await;
     let view = later_drop(&session).await;
     store_pending(&module, &mut session).await;
-    let mut exec = claude(vec![
-        confirmed(read_step("a3")),
-        confirmed(text_step("a4", "done")),
-    ]);
-    exec.planes.compaction = Some(Arc::new(in_place::Compactor));
-    let gate = Arc::new(Notify::new());
-    let hold = Arc::new(Hold::default());
-    exec.provider.gate = Some(Arc::clone(&gate));
-    exec.provider.hold = Some(Arc::clone(&hold));
-    let executor = Arc::new(exec);
-    let runtime = module.registry.store_runtime().unwrap();
-    let storage = broca_records::session_storage::StorageClass::Ordinary;
-    let cipher = session.head().cipher();
-    let mut actor = StoreActor::new(
-        module.key.clone(),
-        session,
-        executor.clone(),
-        Box::new(runtime.parts_for(storage, cipher).clone()),
-    )
-    .with_deployment_storage(
-        runtime.backend(storage),
-        runtime.deployment_shared(),
-        cipher,
-    );
-    actor.registry = Some(module.registry.handle());
-    let (commands, receiver) = mpsc::channel(1);
-    let serving = tokio::spawn(actor.serve_with_idle(receiver, None));
-    mid_run_preview::start_run(&commands, Some(200_000)).await;
-    guarded(hold.reached.notified()).await;
-    let (reply, answer) = oneshot::channel();
-    assert!(commands
-        .send(LineageCmd::Store {
-            command: StoreCommand::ApplyView(Box::new(ApplyViewCommand {
-                view: serde_json::value::to_raw_value(&view).unwrap(),
-                caller: Some("z-compactor".into()),
-            })),
-            reply,
-        })
-        .await
-        .is_ok());
-    assert!(
-        matches!(guarded(answer).await.unwrap(), StoreOutcome::ViewApplied(answer) if answer == r#"{"answer":"accepted"}"#)
-    );
-    gate.notify_one();
-    guarded(hold.reached.notified()).await;
-    gate.notify_one();
-    broca_test_support::wait_until("the run finishes", || async {
-        let (reply, status) = oneshot::channel();
-        assert!(commands.send(LineageCmd::Status { reply }).await.is_ok());
-        matches!(status.await.unwrap(), LineageStatus::Idle)
-            .then_some(())
-            .ok_or_else(|| "the run is still active".into())
-    })
-    .await;
-    drop(commands);
-    let session = guarded(serving).await.unwrap();
+    let (calls, session) = send_with_live_view(&module, session, view, AfterSend::Finish).await;
 
-    let calls = executor.provider.inner.calls();
     assert_eq!(names(&calls[0]), ["read"]);
     assert_eq!(calls[0].applied_view_version, 0);
     assert_eq!(calls[1].applied_view_version, 1);
@@ -103,6 +44,268 @@ async fn on_next_view_renders_the_new_view_and_the_new_surface_in_the_same_step(
             serde_json::to_string(apply).unwrap()
         );
     }
+}
+
+#[tokio::test]
+async fn a_history_cut_and_waiting_plan_render_the_same_post_tool_step() {
+    let (module, mut session, through, view) = seed_for_cut().await;
+    store_pending(&module, &mut session).await;
+    let (calls, session) = send_with_live_view(&module, session, view, AfterSend::Finish).await;
+
+    assert_eq!(session.conversation.window_start(), through + 1);
+    assert_eq!(calls.len(), 2);
+    assert_eq!(names(&calls[0]), ["read"]);
+    assert_eq!(calls[0].applied_view_version, 0);
+    assert_eq!(calls[1].applied_view_version, 1);
+    assert_new_surface(&calls[1]);
+    assert_cut_prompt(&calls[1]);
+}
+
+#[tokio::test]
+async fn a_history_cut_without_a_waiting_plan_keeps_live_and_offline_requests_aligned() {
+    let (module, session, through, view) = seed_for_cut().await;
+    let (calls, session) = send_with_live_view(&module, session, view, AfterSend::Finish).await;
+    assert_eq!(session.conversation.window_start(), through + 1);
+    assert_eq!(calls.len(), 2);
+    assert_eq!(names(&calls[1]), ["read"]);
+    assert_eq!(calls[1].applied_view_version, 1);
+    assert_cut_prompt(&calls[1]);
+
+    let runtime = module.registry.store_runtime().unwrap();
+    let parts = runtime.parts_for(StorageClass::Ordinary, session.head().cipher());
+    let replay = recorded_warm::recorded_request(
+        &session,
+        Some(runtime.backend(StorageClass::Ordinary)),
+        parts,
+        &module.key,
+        "run",
+        Some(2),
+        recorded_warm::Through::Request,
+    )
+    .await
+    .unwrap()
+    .request;
+    let config = serde_json::from_value(replay.config.frozen_render_config).unwrap();
+    assert_eq!(body(&config, &replay.opts), body(&config, &calls[1]));
+
+    let (preview, _, _) =
+        broca_session_loop::run::next_history_request(&session, parts, &module.key, None, None)
+            .await
+            .unwrap();
+    assert_cut_prompt(&preview);
+    assert_eq!(preview.applied_view_version, 1);
+    assert!(shown(&preview)
+        .iter()
+        .any(|(role, _, text)| *role == Role::Assistant && text.ends_with("done")));
+}
+
+#[tokio::test]
+async fn a_history_cut_resumes_the_same_post_tool_request_bytes() {
+    for pending in [false, true] {
+        let (module, mut session, through, view) = seed_for_cut().await;
+        if pending {
+            store_pending(&module, &mut session).await;
+        }
+        let (calls, session) =
+            send_with_live_view(&module, session, view, AfterSend::Restart).await;
+        let [_, first_send] = calls.as_slice() else {
+            panic!("the second step did not reach the provider");
+        };
+        assert_eq!(session.conversation.window_start(), through + 1);
+        assert_eq!(
+            session.operations.run.as_ref().unwrap().paused,
+            Some(broca_protocol::PauseReason::Restart)
+        );
+        assert_eq!(names(first_send).is_empty(), pending);
+        drop(session);
+
+        let session = module.load().await;
+        let mut executor = claude(vec![confirmed(text_step("a4", "done"))]);
+        let config =
+            serde_json::from_value(executor.provider.render_config.clone().unwrap()).unwrap();
+        executor.planes.compaction = Some(Arc::new(in_place::Compactor));
+        let executor = Arc::new(executor);
+        let mut actor = with_executor(&module, session, executor.clone());
+        let start = actor
+            .recovery_start(actor.session.operations.run.as_ref().unwrap())
+            .unwrap();
+        actor
+            .start_run(start, None, None, crate::executor::StoreRunMode::Resume)
+            .await;
+        guarded(actor.run_current_to_end()).await;
+        let resumed = executor.provider.inner.calls();
+        assert_eq!(resumed.len(), 1);
+        assert_eq!(
+            body(&config, &resumed[0]),
+            body(&config, first_send),
+            "pending plan: {pending}"
+        );
+    }
+}
+
+fn body(config: &FrozenRenderConfig, opts: &broca_protocol::CallOptions) -> Vec<u8> {
+    broca_provider::families::AnthropicMessages.render(&config.for_step(opts), opts)
+}
+
+fn assert_cut_prompt(request: &broca_protocol::CallOptions) {
+    assert!(request
+        .prompt
+        .iter()
+        .any(|message| message.role == Role::Tool));
+    assert!(!shown(request)
+        .iter()
+        .any(|(_, _, text)| text.contains("reply")));
+}
+
+async fn seed_for_cut() -> (Module, LocalSession, u64, View) {
+    let mut first = text_step("a1", "first reply");
+    let NormalizedEvent::Control(ProviderControl::AssistantMessage { message }) = &mut first[0]
+    else {
+        unreachable!()
+    };
+    // The sealed reply has more blocks than the live tool call at the shifted position.
+    message.content.push(broca_protocol::ContentBlock::Text {
+        text: "another block in the first reply".into(),
+    });
+    let (module, _) = seed_with_first_reply(first).await;
+    let session = module.load().await;
+    assert_eq!(
+        session.head().cipher(),
+        broca_session_store::keys::Cipher::XChaCha20Poly1305
+    );
+    let through = session.conversation.placed;
+    let tail = session.entries(through, 1).await.unwrap().pop().unwrap();
+    let view = View::seal(
+        1,
+        vec![Edit::new(
+            1,
+            EditOp::Cut {
+                through: tail.state.facts.unwrap().mid.clone(),
+            },
+        )],
+    );
+    (module, session, through, view)
+}
+
+enum AfterSend {
+    Finish,
+    Restart,
+}
+
+async fn send_with_live_view(
+    module: &Module,
+    session: LocalSession,
+    view: View,
+    after_send: AfterSend,
+) -> (Vec<broca_protocol::CallOptions>, LocalSession) {
+    use crate::{
+        actor::{LineageCmd, LineageStatus},
+        store_actor::tests::Hold,
+        store_import::{ApplyViewCommand, StoreCommand, StoreOutcome},
+    };
+
+    let mut exec = claude(vec![
+        confirmed(read_step("a3")),
+        confirmed(text_step("a4", "done")),
+    ]);
+    exec.planes.compaction = Some(Arc::new(in_place::Compactor));
+    let gate = Arc::new(Notify::new());
+    let hold = Arc::new(Hold::default());
+    exec.provider.gate = Some(Arc::clone(&gate));
+    exec.provider.hold = Some(Arc::clone(&hold));
+    let executor = Arc::new(exec);
+    let actor = with_executor(module, session, executor.clone());
+    let (commands, receiver) = mpsc::channel(1);
+    let serving = tokio::spawn(actor.serve_with_idle(receiver, None));
+    mid_run_preview::start_run(&commands, Some(200_000)).await;
+    guarded(hold.reached.notified()).await;
+    let (reply, answer) = oneshot::channel();
+    assert!(commands
+        .send(LineageCmd::Store {
+            command: StoreCommand::ApplyView(Box::new(ApplyViewCommand {
+                view: serde_json::value::to_raw_value(&view).unwrap(),
+                caller: Some("z-compactor".into()),
+            })),
+            reply,
+        })
+        .await
+        .is_ok());
+    assert!(
+        matches!(guarded(answer).await.unwrap(), StoreOutcome::ViewApplied(answer) if answer == r#"{"answer":"accepted"}"#)
+    );
+    gate.notify_one();
+    let interrupted = {
+        let idle = broca_test_support::wait_until("the run finishes", || async {
+            let (reply, status) = oneshot::channel();
+            assert!(commands.send(LineageCmd::Status { reply }).await.is_ok());
+            matches!(status.await.unwrap(), LineageStatus::Idle)
+                .then_some(())
+                .ok_or_else(|| "the run is still active".into())
+        });
+        tokio::pin!(idle);
+        tokio::select! {
+            () = &mut idle => None,
+            () = hold.reached.notified() => {
+                match after_send {
+                    AfterSend::Finish => {
+                        gate.notify_one();
+                        idle.await;
+                        None
+                    }
+                    // Closing the actor's command channel seals the in-flight model step.
+                    // Keep the options the provider received before it waited for the reply.
+                    AfterSend::Restart => Some(hold.options.lock().unwrap().as_ref().unwrap().upgrade().unwrap()),
+                }
+            }
+        }
+    };
+    drop(commands);
+    let session = guarded(serving).await.unwrap();
+    let mut calls = executor.provider.inner.calls();
+    if let Some(sent) = interrupted {
+        calls.push(Arc::unwrap_or_clone(sent));
+        return (calls, session);
+    }
+    let end = session
+        .open_log_records()
+        .await
+        .unwrap()
+        .into_iter()
+        .find_map(|(_, record)| match record {
+            Record::RunEnd(end) if end.run_id == "run" => Some(end),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        end.reason,
+        broca_protocol::RunFinishReason::Completed,
+        "{:?}",
+        end.error
+    );
+    (calls, session)
+}
+
+fn with_executor(
+    module: &Module,
+    session: LocalSession,
+    executor: Arc<LoopExecutor>,
+) -> StoreActor<broca_session_store::backend::LocalBackend> {
+    let runtime = module.registry.store_runtime().unwrap();
+    let cipher = session.head().cipher();
+    let storage = StorageClass::Ordinary;
+    let mut actor = StoreActor::new(
+        module.key.clone(),
+        session,
+        executor,
+        Box::new(runtime.parts_for(storage, cipher).clone()),
+    )
+    .with_deployment_storage(
+        runtime.backend(storage),
+        runtime.deployment_shared(),
+        cipher,
+    );
+    actor.registry = Some(module.registry.handle());
+    actor
 }
 
 async fn guarded<F: std::future::Future>(future: F) -> F::Output {
@@ -428,9 +631,13 @@ type LocalSession =
     broca_session_store::session::Session<broca_session_store::backend::LocalBackend>;
 
 async fn seeded_session() -> (Module, Arc<LoopExecutor>) {
+    seed_with_first_reply(text_step("a1", "first reply")).await
+}
+
+async fn seed_with_first_reply(reply: Vec<NormalizedEvent>) -> (Module, Arc<LoopExecutor>) {
     let first = in_place::compacted("before", &["read"], "plan-1");
     let mut exec = claude(vec![
-        confirmed(text_step("a1", "first reply")),
+        confirmed(reply),
         confirmed(text_step("a2", "second reply")),
         confirmed(text_step("a3", "done")),
     ]);

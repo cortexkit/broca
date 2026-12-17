@@ -169,7 +169,7 @@ pub(super) async fn rebuild_after_apply<W: Writer, P: Provider, T>(
     writer: &mut W,
     admission: &Admission,
     mut live: CallOptions,
-    signed_floor: Option<u64>,
+    episodes: &Arc<RenderHistory>,
     seams: &Seams<'_, P, T>,
     compaction: Option<&crate::compaction::Ctx>,
     step: u64,
@@ -178,7 +178,7 @@ pub(super) async fn rebuild_after_apply<W: Writer, P: Provider, T>(
     media_step: &mut crate::compaction::media::Step,
 ) -> Result<std::ops::ControlFlow<Finished, Box<CallOptions>>, LoopError> {
     live.tools = Arc::clone(&admission.tools);
-    Arc::make_mut(&mut live.render_episodes).signed_floor = signed_floor;
+    Arc::make_mut(&mut live.render_episodes).signed_floor = episodes.signed_floor;
     let Some(ctx) = compaction else {
         return Ok(std::ops::ControlFlow::Continue(Box::new(live)));
     };
@@ -189,6 +189,7 @@ pub(super) async fn rebuild_after_apply<W: Writer, P: Provider, T>(
         ctx,
         step,
         live,
+        episodes,
         kept,
         rendered,
         None,

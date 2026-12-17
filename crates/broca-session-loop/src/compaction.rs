@@ -1344,7 +1344,8 @@ pub(crate) async fn prepare<W: Writer, P: broca_core::provider::Provider, T>(
     seams: &Seams<'_, P, T>,
     ctx: &Ctx,
     step: u64,
-    opts: broca_protocol::request::CallOptions,
+    mut opts: broca_protocol::request::CallOptions,
+    episodes: &Arc<broca_protocol::request::RenderHistory>,
     kept: &mut prompt::KeptPrompt,
     rendered: &v2::render::RenderCache,
     moved_from: Option<&Admission>,
@@ -1353,10 +1354,30 @@ pub(crate) async fn prepare<W: Writer, P: broca_core::provider::Provider, T>(
     media_replay: bool,
     after_apply: v2::request::AfterApply,
 ) -> Result<Send, LoopError> {
+    let window_start = writer.conversation().window_start();
+    // Applying a waiting plan can prepare the same step again after its first render sealed a
+    // cut. The stored prompt and transcript must describe the same window: the renderer pairs
+    // them by position and reads released blocks back using ordinals in that window.
+    if kept.window_moved(window_start) {
+        let enrollment = writer.enrollment().await?;
+        kept.update(
+            writer,
+            episodes,
+            enrollment.as_ref(),
+            crate::repetition::after_input(&admission.render_config),
+        )
+        .await?;
+        Arc::make_mut(&mut opts.render_episodes)
+            .episodes
+            .clone_from(
+                &kept
+                    .request_episodes(episodes, enrollment.as_ref())
+                    .episodes,
+            );
+    }
     let transcript = transcript(writer, ctx).await?;
     // The stored prompt puts the sealed messages the transcript names in front of the window's.
     let front = transcript.sealed.len();
-    let window_start = writer.conversation().window_start();
     let stored = kept.stored(&transcript.sealed);
     let entries = Arc::clone(&transcript.entries);
     let now = (seams.now_ms)();

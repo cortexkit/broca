@@ -2281,20 +2281,16 @@ where
             run_tag_rules(writer, &episodes, &mut tag_rules).await?
         };
         let enrollment = writer.enrollment().await?;
-        // Deriving the stored prompt again reads every window message's content, so content
-        // the window released is read back first, for this step only.
-        let whole = if compaction.is_some()
-            && !writer.conversation().released_ordinals().is_empty()
-            && kept_prompt.rederives(
-                writer,
-                &episodes,
-                enrollment.as_ref(),
-                crate::repetition::after_input(&admission.render_config),
-            ) {
-            Some(crate::writer::whole_conversation(writer).await?)
-        } else {
-            None
-        };
+        if compaction.is_some() {
+            kept_prompt
+                .update(
+                    writer,
+                    &episodes,
+                    enrollment.as_ref(),
+                    crate::repetition::after_input(&admission.render_config),
+                )
+                .await?;
+        }
         let mut opts = call_options(
             writer,
             admission,
@@ -2307,9 +2303,8 @@ where
             defer_media_tags,
             enrollment.as_ref(),
             compaction.map(|_| &mut kept_prompt),
-            whole.as_ref(),
+            None,
         )?;
-        drop(whole);
         if let Some(removals) = &mut responses_removals {
             removals.apply(&mut opts, step_id);
         }
@@ -2368,6 +2363,7 @@ where
                 ctx,
                 step_id,
                 opts,
+                &episodes,
                 &mut kept_prompt,
                 &rendered,
                 entering.as_ref().map(|entering| &*entering.accepted_under),
@@ -2502,7 +2498,7 @@ where
                     writer,
                     &next,
                     live_before_apply.expect("a step testing a refresh keeps its live input"),
-                    episodes.signed_floor,
+                    &episodes,
                     seams,
                     compaction,
                     step_id,
@@ -3759,8 +3755,8 @@ pub use signed_floor::{signed_floor, ToolSetCache};
 /// position, its part numbers under the run's tag rules, and the run's place in the prompt.
 /// `enrollment` is what the session's move onto the current compaction contract decided about
 /// the messages placed before it, which a request on the contract renders them by. A compacted
-/// run on the contract passes the stored prompt it keeps, `kept`, which takes in the step's new
-/// messages instead of the request's prompt holding a copy of the window: the request's prompt
+/// run on the contract passes the stored prompt it already brought up to date, `kept`, instead of
+/// the request's prompt holding a copy of the window: the request's prompt
 /// is the one the compaction provider's view renders from it (`compaction::prepare`).
 #[allow(clippy::too_many_arguments)]
 fn call_options<W: Writer>(
@@ -3780,18 +3776,9 @@ fn call_options<W: Writer>(
     let contract = admission.compaction_plan_version.is_some();
     let conversation = whole.unwrap_or_else(|| writer.conversation());
     let overflow = |_| LoopError::Unsupported("part numbers past the numbering limit");
-    let mut kept = kept.filter(|_| contract && compacted);
-    let mut prompt = match kept.as_mut() {
-        Some(kept) => {
-            kept.update(
-                writer,
-                episodes,
-                enrollment,
-                crate::repetition::after_input(&admission.render_config),
-                whole,
-            )?;
-            Vec::new()
-        }
+    let kept = kept.filter(|_| contract && compacted);
+    let mut prompt = match kept {
+        Some(_) => Vec::new(),
         // A session on the current compaction contract renders its numbers from the entries.
         None if contract => {
             crate::compaction::prompt::taken(conversation.messages.len());

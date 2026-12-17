@@ -203,25 +203,10 @@ impl KeptPrompt {
         list
     }
 
-    /// Whether bringing the kept prompt up to `writer`'s window ([`KeptPrompt::update`]) would
-    /// derive it again from the whole window rather than take in only the newest messages. A
-    /// caller whose window has released content reads it back first then (see
-    /// [`crate::writer::whole_conversation`]): deriving reads every message's content.
-    pub(crate) fn rederives<W: Writer>(
-        &self,
-        writer: &W,
-        episodes: &Arc<RenderHistory>,
-        enrollment: Option<&EnrollmentOverlay>,
-        after_input: bool,
-    ) -> bool {
-        let key = Self::key(
-            writer,
-            writer.conversation(),
-            episodes,
-            enrollment,
-            after_input,
-        );
-        !self.keeps(&key, writer.conversation())
+    pub(crate) fn window_moved(&self, window_start: u64) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|kept| kept.key.window_start != window_start)
     }
 
     fn key<W: Writer>(
@@ -250,20 +235,24 @@ impl KeptPrompt {
 
     /// Brings the kept prompt up to `writer`'s window, read under `enrollment` with the window's
     /// runs `episodes`: takes in the messages placed since the last step, or derives it again
-    /// (see the module's notes). `whole` is the window with every message held, which a caller
-    /// reads back when [`KeptPrompt::rederives`] says so and some content was released; the
-    /// writer's own window serves otherwise.
-    pub(crate) fn update<W: Writer>(
+    /// (see the module's notes). Deriving it again needs even the content the window released.
+    pub(crate) async fn update<W: Writer>(
         &mut self,
         writer: &W,
         episodes: &Arc<RenderHistory>,
         enrollment: Option<&EnrollmentOverlay>,
         after_input: bool,
-        whole: Option<&Conversation>,
     ) -> Result<(), LoopError> {
-        let conversation = whole.unwrap_or_else(|| writer.conversation());
+        let conversation = writer.conversation();
         let key = Self::key(writer, conversation, episodes, enrollment, after_input);
         let keeps = self.keeps(&key, conversation);
+        let whole;
+        let conversation = if !keeps && !conversation.released_ordinals().is_empty() {
+            whole = crate::writer::whole_conversation(writer).await?;
+            &whole
+        } else {
+            conversation
+        };
         if !keeps {
             self.0 = Some(Kept {
                 key,
