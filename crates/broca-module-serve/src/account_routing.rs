@@ -831,6 +831,33 @@ pub enum AccountForOutcome {
 }
 
 impl AccountForOutcome {
+    /// Keep a diagnostic name, never the value of a rejected field or a list of accounts.
+    /// The request builder supplies the field names; the routing contract supplies the reasons.
+    fn refusal_hint(&self, params: &Value) -> Option<&str> {
+        use cortexkit_role_routing::errors::{AccountUnservableReason, NoRouteReason};
+
+        let Self::Refused(refusal) = self else {
+            return None;
+        };
+        let detail = refusal.routing_detail.as_deref()?;
+        match refusal.routing_code.as_str() {
+            "invalid_request" => detail["field"]
+                .as_str()
+                .filter(|field| params.get(*field).is_some()),
+            "no_route" => detail["reason"]
+                .as_str()
+                .filter(|reason| NoRouteReason::KNOWN.contains(reason)),
+            "account_unservable" => {
+                let reason = detail["reason"].as_str()?;
+                match AccountUnservableReason::deserialize(&detail["reason"]).ok()? {
+                    AccountUnservableReason::Unknown(_) => None,
+                    _ => Some(reason),
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// A short label for logs, without account or credential ids.
     pub fn kind(&self) -> &str {
         match self {
@@ -1936,6 +1963,7 @@ impl RoutingClient {
         // ahead of the rest of admission or has to run beside it.
         tracing::info!(
             target: "accounts",
+            refusal_hint = outcome.refusal_hint(params),
             "route.account_for round trip {} us ({})",
             started.elapsed().as_micros(),
             outcome.kind()

@@ -1927,6 +1927,59 @@ async fn a_spending_refusal_keeps_valid_detail_verbatim_but_never_forwards_a_req
 }
 
 #[tokio::test]
+async fn ordinary_refusal_diagnostics_name_known_causes_but_not_private_values() {
+    let key = conversation_key(&session());
+    for (code, detail, expected) in [
+        (
+            "invalid_request",
+            json!({"field":"conversation_key"}),
+            Some("conversation_key"),
+        ),
+        ("invalid_request", json!({"field":key}), None),
+        (
+            "no_route",
+            json!({"reason":"concurrency_full"}),
+            Some("concurrency_full"),
+        ),
+        ("no_route", json!({"reason":key}), None),
+        (
+            "account_unservable",
+            json!({"reason":"candidates_disjoint","offered_credential_ids":["example-private-login"]}),
+            Some("candidates_disjoint"),
+        ),
+        ("account_unservable", json!({"reason":key}), None),
+    ] {
+        let routing = FakeRouting::refusing(code, detail.clone());
+        let client = client(&routing);
+        let (choice, events) = broca_test_support::capture_logs(choose(
+            &client,
+            "apikey:anthropic",
+            false,
+            Some(two_accounts()),
+        ))
+        .await;
+        let Err(ChoiceRefusal::Refused(r)) = choice else {
+            panic!("expected a refusal")
+        };
+        assert_eq!(r.routing_detail.as_deref(), Some(&detail));
+        assert_eq!(
+            routing.requests.lock().unwrap()[0]["params"]["conversation_key"],
+            key
+        );
+        let event = events
+            .iter()
+            .find(|e| e.message().starts_with("route.account_for round trip"))
+            .unwrap();
+        assert_eq!(
+            event.fields.get("refusal_hint").map(String::as_str),
+            expected
+        );
+        let logs = format!("{events:?}");
+        assert!(!logs.contains(&key) && !logs.contains("example-private-login"));
+    }
+}
+
+#[tokio::test]
 async fn refusal_log_names_send_and_routing_decision() {
     let routing = FakeRouting::refusing(
         "account_hold",
