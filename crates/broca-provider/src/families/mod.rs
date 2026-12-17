@@ -588,6 +588,7 @@ pub fn default_quirks(family: WireFamilyId) -> Quirks {
             tool_call_content_empty_string: false,
             media: None,
             moonshot_schema_types: false,
+            drop_tool_schema_patterns: false,
         },
         WireFamilyId::OpenAiChat => Quirks {
             reasoning: ReasoningPolicy::None,
@@ -599,6 +600,7 @@ pub fn default_quirks(family: WireFamilyId) -> Quirks {
             tool_call_content_empty_string: false,
             media: None,
             moonshot_schema_types: false,
+            drop_tool_schema_patterns: false,
         },
         WireFamilyId::OpenAiResponses => Quirks {
             reasoning: ReasoningPolicy::None,
@@ -610,6 +612,7 @@ pub fn default_quirks(family: WireFamilyId) -> Quirks {
             tool_call_content_empty_string: false,
             media: None,
             moonshot_schema_types: false,
+            drop_tool_schema_patterns: false,
         },
         WireFamilyId::Gemini => Quirks {
             reasoning: ReasoningPolicy::None,
@@ -621,6 +624,7 @@ pub fn default_quirks(family: WireFamilyId) -> Quirks {
             tool_call_content_empty_string: false,
             media: None,
             moonshot_schema_types: false,
+            drop_tool_schema_patterns: false,
         },
         WireFamilyId::BedrockConverse => Quirks {
             reasoning: ReasoningPolicy::None,
@@ -632,6 +636,7 @@ pub fn default_quirks(family: WireFamilyId) -> Quirks {
             tool_call_content_empty_string: false,
             media: None,
             moonshot_schema_types: false,
+            drop_tool_schema_patterns: false,
         },
         // The inner body is the Gemini generateContent body, so the render quirks are
         // Gemini's; the family differs only in the envelope wrap + endpoint + OAuth auth.
@@ -730,6 +735,7 @@ pub fn resolve_frozen(
         opencode_go_deepseek_thinking: false,
         opencode_go_long_cache_retention_unsupported: false,
         moonshot_schema_types: provider.quirks.moonshot_schema_types,
+        drop_tool_schema_patterns: provider.quirks.drop_tool_schema_patterns,
         repetition_after_input: true,
         // Admission adds the profile with `media_profile::freeze_media_profile` once the
         // config's family and wire model are final; until then the config renders as before.
@@ -841,6 +847,7 @@ fn frozen_from_family_defaults(
         opencode_go_deepseek_thinking: false,
         opencode_go_long_cache_retention_unsupported: false,
         moonshot_schema_types: q.moonshot_schema_types,
+        drop_tool_schema_patterns: q.drop_tool_schema_patterns,
         repetition_after_input: false,
         media: None,
         refusal_fallback: None,

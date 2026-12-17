@@ -49,6 +49,11 @@ pub struct Quirks {
     /// `FrozenRenderConfig::moonshot_schema_types`. DEFAULT OFF.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub moonshot_schema_types: bool,
+    /// Whether the provider's API reads a tool schema's `pattern` as a match of the whole
+    /// string (xAI's), so rendered tool schemas must not carry it. Frozen into
+    /// `FrozenRenderConfig::drop_tool_schema_patterns`. DEFAULT OFF.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub drop_tool_schema_patterns: bool,
 }
 
 /// Which assistant turns carry continuation state. Neither scope trims history at a user turn.

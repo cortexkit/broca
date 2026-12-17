@@ -626,6 +626,15 @@ fn provider_quirks(provider_id: &str, family: WireFamilyId, base_url: &str) -> Q
         // flag; setting it on another family would freeze a promise no renderer keeps.
         quirks.moonshot_schema_types = is_moonshot_route(provider_id, base_url);
     }
+    // xAI constrains tool arguments to their schema and reads `pattern` as a whole-string
+    // match, so its routes drop the keyword from rendered tool schemas. Both wire families
+    // broca reaches xAI on render tools through the renderers that apply the flag.
+    if matches!(
+        family,
+        WireFamilyId::OpenAiChat | WireFamilyId::OpenAiResponses
+    ) {
+        quirks.drop_tool_schema_patterns = is_xai_route(provider_id, base_url);
+    }
     quirks
 }
 
@@ -664,6 +673,15 @@ pub(crate) fn is_moonshot_route(provider_id: &str, base_url: &str) -> bool {
             "api.kimi.ai" | "api.kimi.com" | "api.moonshot.ai" | "api.moonshot.cn"
         )
     })
+}
+
+/// Whether a route is served by xAI's own API: the `xai` provider, or any provider whose base URL
+/// host is `x.ai` or one of its subdomains (a renamed or user-added provider pointing at
+/// `https://api.x.ai`). Providers that merely serve a grok model through their own API are not
+/// matched: their schema handling is not xAI's.
+pub(crate) fn is_xai_route(provider_id: &str, base_url: &str) -> bool {
+    provider_id == "xai"
+        || url_host(base_url).is_some_and(|host| host == "x.ai" || host.ends_with(".x.ai"))
 }
 
 /// Whether a route is served by DeepSeek's own API: the `deepseek` provider, or any provider
@@ -2554,6 +2572,49 @@ mod tests {
             )
             .moonshot_schema_types
         );
+    }
+
+    /// xAI reads a tool schema's `pattern` as a whole-string match, so its routes freeze the flag
+    /// that drops the keyword, on both wire families broca reaches xAI on and no other.
+    #[test]
+    fn tool_schema_pattern_dropping_is_scoped_to_xai_routes() {
+        for family in [WireFamilyId::OpenAiResponses, WireFamilyId::OpenAiChat] {
+            for (id, url) in [
+                ("xai", "https://api.x.ai/v1"),
+                ("xai", ""),
+                ("custom", "https://api.x.ai/v1"),
+                ("custom", "https://X.AI/v1"),
+            ] {
+                assert!(
+                    provider_quirks(id, family, url).drop_tool_schema_patterns,
+                    "{family:?} {id} {url}"
+                );
+            }
+            for (id, url) in [
+                ("openai", "https://api.openai.com/v1"),
+                ("meta", "https://api.meta.ai/v1"),
+                ("openrouter", "https://openrouter.ai/api/v1"),
+                ("302ai", "https://api.302.ai/v1"),
+                ("custom", "https://api.x.ai.evil.test/v1"),
+                ("custom", "https://api.x.ai@evil.test/v1"),
+                ("custom", "https://evil.test/api.x.ai"),
+                ("custom", "https://box.ai/v1"),
+            ] {
+                assert!(
+                    !provider_quirks(id, family, url).drop_tool_schema_patterns,
+                    "{family:?} {id} {url}"
+                );
+            }
+        }
+        for family in [
+            WireFamilyId::AnthropicMessages,
+            WireFamilyId::Gemini,
+            WireFamilyId::BedrockConverse,
+        ] {
+            assert!(
+                !provider_quirks("xai", family, "https://api.x.ai/v1").drop_tool_schema_patterns
+            );
+        }
     }
 
     /// Every catalog Moonshot route renders as OpenAI Chat and freezes the flag; a provider that

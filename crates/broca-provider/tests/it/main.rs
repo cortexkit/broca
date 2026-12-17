@@ -98,6 +98,7 @@ mod tool_name_alias;
 #[cfg(feature = "live")]
 mod transport_errors_e2e;
 mod usage_presence;
+mod xai_tool_schema_patterns;
 
 mod chatgpt_effort_updates;
 mod hooks_render_golden;

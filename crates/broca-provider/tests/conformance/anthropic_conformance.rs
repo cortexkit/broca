@@ -122,6 +122,7 @@ fn anthropic_spec() -> (ProviderSpec, ModelSpec) {
             tool_call_content_empty_string: false,
             media: None,
             moonshot_schema_types: false,
+            drop_tool_schema_patterns: false,
         },
         raw: serde_json::Value::Null,
     };

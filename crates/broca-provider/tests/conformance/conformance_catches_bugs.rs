@@ -60,6 +60,7 @@ fn frozen() -> FrozenRenderConfig {
         opencode_go_deepseek_thinking: false,
         opencode_go_long_cache_retention_unsupported: false,
         moonshot_schema_types: false,
+        drop_tool_schema_patterns: false,
         repetition_after_input: false,
         media: None,
         refusal_fallback: None,

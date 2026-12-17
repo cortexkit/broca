@@ -1003,6 +1003,8 @@ fn resolve_provider_inner(
         // An endpoint on Moonshot's API needs its tool schemas typed, like the catalog's Kimi
         // routes.
         frozen.moonshot_schema_types = crate::is_moonshot_route("", base_url);
+        // An endpoint on xAI's API drops tool schema patterns, like the catalog's xAI routes.
+        frozen.drop_tool_schema_patterns = crate::is_xai_route("", base_url);
         frozen.renderer_version =
             broca_provider::families::openai_chat_renderer_version(frozen.moonshot_schema_types);
         frozen.max_output_tokens = max_tokens;

@@ -382,6 +382,16 @@ pub struct FrozenRenderConfig {
     /// keep their prior bytes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub moonshot_schema_types: bool,
+    /// Whether rendered tool schemas lose every `pattern` keyword (see
+    /// `crate::tool_schema_patterns`). xAI constrains tool arguments to their schema even when a
+    /// tool is sent non-strict, and it reads `pattern` as a match of the whole string, where JSON
+    /// Schema means a match anywhere in it: a `"\\S"` pattern made grok fill the field with one
+    /// letter. Set at admission on xAI routes; only the request body changes, the stored tools
+    /// keep their declared schemas. Older frozen configs omit this flag and keep their prior
+    /// bytes; a build that doesn't know the member drops it on decode and refuses the resume as
+    /// `frozen_render_config_drift`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub drop_tool_schema_patterns: bool,
     /// Count repetition only after a run's admitted input, never inside imported history.
     /// Missing on older admissions, whose request bytes keep the previous boundary.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]

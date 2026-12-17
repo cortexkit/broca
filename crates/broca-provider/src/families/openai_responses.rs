@@ -432,7 +432,14 @@ fn render_prepared_body<'a>(
     let mut tools: Vec<_> = opts
         .tools
         .iter()
-        .map(|tool| convert_tool(tool, name_map, frozen.responses_tools_non_strict))
+        .map(|tool| {
+            convert_tool(
+                tool,
+                name_map,
+                frozen.responses_tools_non_strict,
+                crate::tool_schema_patterns::drops_patterns(frozen, tool),
+            )
+        })
         .collect();
     if !tools.is_empty()
         || (*opts.tool_choice == ToolChoice::None
@@ -1162,6 +1169,7 @@ fn convert_tool<'a>(
     t: &'a Tool,
     name_map: &'a crate::tool_name_alias::ToolNameMap,
     non_strict: bool,
+    drop_patterns: bool,
 ) -> Node<'a> {
     // Live ChatGPT/Codex probes with read and zoom schemas showed that omitting `strict`
     // made every property required, including optional parameters. OpenAI's function-calling
@@ -1172,7 +1180,14 @@ fn convert_tool<'a>(
         ("type", Node::str("function")),
         ("name", Node::str(name_map.wire_name(&t.name))),
         ("description", Node::str(&t.description)),
-        ("parameters", Node::Json(&t.input_schema)),
+        (
+            "parameters",
+            if drop_patterns {
+                crate::tool_schema_patterns::without_patterns(&t.input_schema)
+            } else {
+                Node::Json(&t.input_schema)
+            },
+        ),
     ]);
     if non_strict {
         tool.insert("strict", Node::value(Value::Bool(false)));

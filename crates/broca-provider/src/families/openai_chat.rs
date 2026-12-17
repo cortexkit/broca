@@ -298,7 +298,14 @@ fn with_request_body<R>(
         let tools = opts
             .tools
             .iter()
-            .map(|tool| convert_tool(tool, name_map, frozen.moonshot_schema_types))
+            .map(|tool| {
+                convert_tool(
+                    tool,
+                    name_map,
+                    frozen.moonshot_schema_types,
+                    crate::tool_schema_patterns::drops_patterns(frozen, tool),
+                )
+            })
             .collect();
         members.push(("tools".into(), Node::Array(tools)));
     }
@@ -762,16 +769,23 @@ fn text_content(blocks: &[ContentBlock]) -> Node<'_> {
 }
 
 /// `type_enums` adds a `type` to each typeless `enum` node of the schema, for providers whose
-/// validator refuses such a node (see `crate::tool_schema_enum_types`).
+/// validator refuses such a node (see `crate::tool_schema_enum_types`). `drop_patterns` removes
+/// its `pattern` keywords, for providers that misread them (see `crate::tool_schema_patterns`).
 fn convert_tool<'a>(
     t: &'a Tool,
     name_map: &'a crate::tool_name_alias::ToolNameMap,
     type_enums: bool,
+    drop_patterns: bool,
 ) -> Node<'a> {
     let parameters = if type_enums {
         let mut typed = t.input_schema.parse();
         crate::tool_schema_enum_types::add_enum_types(&mut typed);
+        if drop_patterns {
+            crate::tool_schema_patterns::remove_patterns(&mut typed);
+        }
         Node::value(typed)
+    } else if drop_patterns {
+        crate::tool_schema_patterns::without_patterns(&t.input_schema)
     } else {
         Node::Json(&t.input_schema)
     };
