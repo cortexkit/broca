@@ -2197,7 +2197,7 @@ impl OpenAiResponsesNormalizer {
         if !self.completed {
             self.completed = true;
             let message = self.assemble_message(out)?;
-            out.extend(self.arguments_guard.events());
+            out.extend(self.arguments_guard.events(&self.response_evidence));
             out.push(NormalizedEvent::Control(
                 ProviderControl::AssistantMessage { message },
             ));

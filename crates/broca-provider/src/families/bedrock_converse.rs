@@ -1687,7 +1687,10 @@ impl BedrockStreamNormalizer {
         }
         self.emitted_final = true;
         let message = self.assemble_message()?;
-        let mut events: Vec<_> = self.arguments_guard.events().collect();
+        let mut events: Vec<_> = self
+            .arguments_guard
+            .events(&self.response_evidence)
+            .collect();
         events.extend([
             NormalizedEvent::Control(ProviderControl::AssistantMessage { message }),
             NormalizedEvent::Control(ProviderControl::StepFinished {

@@ -3262,8 +3262,16 @@ where
             route.model(&admission.model).clone(),
         );
         // The step's whole usage, over every model that ran when the provider handed the
-        // request on itself.
-        let whole = step.served.total(step.usage);
+        // request on itself. When the tool-argument limit cut the reply, the stopped attempt
+        // already recorded its usage. The reply still needs StepEnd to settle tools and continue.
+        let whole = (!step.usage_owned_by_cut).then(|| step.served.total(step.usage));
+        if step.usage_owned_by_cut {
+            step.served.usage_iterations = None;
+        }
+        // The total across iterations, when it differs from the recorded usage.
+        let total_usage = whole
+            .map(|usage| step.served.total(usage))
+            .filter(|total| Some(*total) != whole);
         let limits::CutCalls {
             records: cut,
             uncut,
@@ -3287,7 +3295,7 @@ where
                         step_id,
                         provider_message_id: step.message.message_id.clone(),
                         message: Arc::new(assistant),
-                        usage: Some(whole),
+                        usage: Some(whole.unwrap_or_default()),
                         written_at_ms: Some(now),
                         last_content_at_ms: None,
                         tags_v1: None,
@@ -3298,7 +3306,7 @@ where
                     Record::StepEnd(StepEnd {
                         run_id: admission.run_id.clone(),
                         step_id,
-                        usage: Some(whole),
+                        usage: whole,
                         finish_reason: Some(step.finish_reason),
                         retries_used: step.retries_used,
                         service_tier_used: step.served.service_tier_used.clone(),
@@ -3307,13 +3315,14 @@ where
                         fallback: (step.served.members(refusal)?).map(Into::into),
                         hooks: (step_hooks).map(Into::into),
                         budget_finalize: finalizing.then_some(true),
-                        // The total across iterations, when it differs from the recorded usage.
-                        total_usage: Some(step.served.total(whole)).filter(|total| *total != whole),
+                        total_usage,
                         stop_met: stop.is_some().then_some(true),
                         limiting_stop_met: limiting.then_some(true),
                         estimated: Vec::new(),
                         stopped: None,
-                        by_model: step.served.shares(admission, route_model.as_ref(), whole),
+                        by_model: whole.map_or_else(Vec::new, |usage| {
+                            step.served.shares(admission, route_model.as_ref(), usage)
+                        }),
                     }),
                 ]
                 .into_iter()
@@ -3952,6 +3961,7 @@ fn call_options<W: Writer>(
 struct Step {
     message: AssistantMessage,
     usage: Usage,
+    usage_owned_by_cut: bool,
     finish_reason: FinishReason,
     retries_used: u32,
     served: Served,

@@ -20,6 +20,7 @@ The same rule applies to unfinished calls when the provider itself reports the o
 The third consecutive length cut ends the run with a permanent `output_limit` error instead
 of dispatching any of that step's calls. See the [module surface](module-surface.md).
 
-The existing step, batch and result records carry these outcomes. Usage not yet reported by
-the provider remains unknown. Calls with an intent but no result keep the unknown-outcome
-rule and are never re-dispatched.
+The existing step, batch and result records carry these outcomes. When broca stops a reply at
+the tool-argument limit, the attempt records any provider-reported usage and estimates missing
+counters when it can, as for other stopped attempts. Calls with an intent but no result keep
+the unknown-outcome rule and are never re-dispatched.

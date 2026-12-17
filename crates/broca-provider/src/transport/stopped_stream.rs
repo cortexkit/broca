@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 pub(super) struct StreamUsage {
     pub(super) began: bool,
     reported: Usage,
+    reported_iterations: Option<Usage>,
     text: BTreeMap<Option<u64>, String>,
     reasoning: BTreeMap<Option<u64>, String>,
     arguments: BTreeMap<String, String>,
@@ -54,8 +55,18 @@ impl StreamUsage {
                         .or_default()
                         .push_str(delta);
                 }
-                NormalizedEvent::Control(ProviderControl::StepFinished { usage, .. }) => {
+                NormalizedEvent::Control(ProviderControl::StepFinished {
+                    usage,
+                    usage_iterations,
+                    ..
+                }) => {
                     self.reported = *usage;
+                    self.reported_iterations = usage_iterations
+                        .as_deref()
+                        .filter(|_| super::tool_args_cut(events))
+                        .map(|iterations| {
+                            broca_protocol::usage::step_usage(*usage, Some(iterations))
+                        });
                 }
                 _ => {}
             }
@@ -126,13 +137,20 @@ impl AttemptTrace {
     ) -> Option<Box<StoppedAttemptUsage>> {
         use broca_protocol::AttemptOutcome::{Complete, ToolArgsTrailingGarbage};
         let model = self.stopped_model.as_deref()?;
-        if matches!(outcome, Complete | ToolArgsTrailingGarbage) {
+        if matches!(outcome, Complete) {
             return None;
         }
         let mut evidence = self
             .response_evidence
             .as_ref()
             .map(|evidence| evidence.lock().unwrap());
+        if matches!(outcome, ToolArgsTrailingGarbage)
+            && !evidence
+                .as_ref()
+                .is_some_and(|evidence| evidence.tool_args_limit_hit)
+        {
+            return None;
+        }
         let reported = evidence
             .as_ref()
             .and_then(|evidence| evidence.reported_usage)
@@ -145,7 +163,16 @@ impl AttemptTrace {
             .as_ref()
             .and_then(|evidence| evidence.model_used.as_deref())
             .unwrap_or(model);
-        std::mem::take(&mut self.stream_usage).stopped(model, reported)
+        let mut usage = std::mem::take(&mut self.stream_usage);
+        // This attempt replaces the step's usage contribution. Keep its full reported total
+        // even though a stopped attempt cannot distinguish each serving model's share.
+        if let Some(total) = usage
+            .reported_iterations
+            .filter(|_| matches!(outcome, ToolArgsTrailingGarbage))
+        {
+            usage.reported = total;
+        }
+        usage.stopped(model, reported)
     }
 }
 

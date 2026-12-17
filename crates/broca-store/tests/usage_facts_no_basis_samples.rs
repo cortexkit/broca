@@ -117,6 +117,7 @@ fn step(seq: u64, input_tokens: u64, output_tokens: u64) -> BillingRecord {
             service_tier_used: None,
             speed_used: None,
             fallback: Default::default(),
+            usage_owned_by_attempt: false,
         },
     }
 }

@@ -66,6 +66,7 @@ pub struct BillingInput {
     own: bool,
     ended: bool,
     assistant: Option<Assistant>,
+    accounted_cut: Option<u64>,
 }
 
 impl BillingInput {
@@ -83,6 +84,7 @@ impl BillingInput {
                 self.own = true;
                 self.ended = false;
                 self.assistant = None;
+                self.accounted_cut = None;
                 Some(run_started(start, session, parts)?)
             }
             Record::RunStart(start) => {
@@ -112,6 +114,12 @@ impl BillingInput {
             }
             Record::StepEnd(end) if end.stopped == Some(true) => None,
             Record::Attempt(attempt) if attempt.run_id == run_id => {
+                if attempt.outcome == "tool_args_trailing_garbage"
+                    && (attempt.stopped_after_start == Some(true)
+                        || attempt.stopped_usage.is_some())
+                {
+                    self.accounted_cut = Some(attempt.step_id);
+                }
                 attempt
                     .stopped_usage
                     .map(|usage| BillingEvent::StoppedAttempt {
@@ -122,6 +130,8 @@ impl BillingInput {
                     })
             }
             Record::StepEnd(end) => {
+                let usage_owned_by_attempt =
+                    self.accounted_cut.take() == Some(end.step_id) && end.usage.is_none();
                 let message = self
                     .assistant
                     .take()
@@ -155,6 +165,7 @@ impl BillingInput {
                             end.step_id
                         )
                     })?,
+                    usage_owned_by_attempt,
                     retries_used: end.retries_used,
                     service_tier_used: end.service_tier_used.clone(),
                     speed_used: end.speed_used.clone(),

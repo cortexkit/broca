@@ -108,6 +108,7 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
     // The provider's `StepFinished` usage wins; its final `Finished` fills it only when the
     // step reported none.
     let mut step_usage = Usage::default();
+    let mut usage_owned_by_cut = false;
     let mut served = Served::default();
     let mut cuts = Vec::new();
     let mut refusal = None;
@@ -236,6 +237,7 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
                 break Ok(Step {
                     message,
                     usage,
+                    usage_owned_by_cut,
                     finish_reason,
                     retries_used,
                     served,
@@ -258,6 +260,9 @@ pub(super) async fn model_step<W: Writer, P: Provider, T>(
                 break Err(StepFailure::Error(Box::new(error), retries_used, limited));
             }
             Some(NormalizedEvent::Control(ProviderControl::AttemptFinished { attempt })) => {
+                usage_owned_by_cut = attempt.outcome
+                    == broca_protocol::AttemptOutcome::ToolArgsTrailingGarbage
+                    && attempt.stopped_usage.is_some();
                 request_body = (!attempt.request_body_sha256.is_empty()).then(|| {
                     (
                         attempt.request_body_sha256.clone(),

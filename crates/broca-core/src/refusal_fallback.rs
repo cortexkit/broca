@@ -284,7 +284,10 @@ impl<'a> StepServing<'a> {
         use crate::billing::BillingEvent;
         match event {
             BillingEvent::StepFinished {
-                usage, fallback, ..
+                usage,
+                fallback,
+                usage_owned_by_attempt: false,
+                ..
             } => Some(Self {
                 route_model: fallback.route.as_ref().map(|route| &route.model),
                 served_model: fallback.served_model.as_deref(),

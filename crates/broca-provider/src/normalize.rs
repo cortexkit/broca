@@ -37,6 +37,7 @@ pub struct ResponseEvidence {
     pub(crate) usage_raw: Option<Value>,
     pub(crate) model_used: Option<String>,
     pub(crate) finish_reason: Option<FinishReason>,
+    pub(crate) tool_args_limit_hit: bool,
     pub(crate) service_tier_used: Option<String>,
     pub(crate) speed_used: Option<String>,
     /// Anthropic can send visible content in a block's opening event, before any delta.
@@ -702,7 +703,7 @@ impl AnthropicNormalizer {
                 let served_model = self.served_model();
                 let message = self.assemble_message()?;
                 self.completed = true;
-                out.extend(self.arguments_guard.events());
+                out.extend(self.arguments_guard.events(&self.response_evidence));
                 out.push(NormalizedEvent::Control(
                     ProviderControl::AssistantMessage { message },
                 ));

@@ -1507,7 +1507,7 @@ impl StreamNormalizer for OpenAiChatNormalizer {
         } else {
             finish_reason
         };
-        out.extend(self.arguments_guard.events());
+        out.extend(self.arguments_guard.events(&self.response_evidence));
         out.extend([
             NormalizedEvent::Control(ProviderControl::AssistantMessage { message }),
             NormalizedEvent::Control(ProviderControl::StepFinished {

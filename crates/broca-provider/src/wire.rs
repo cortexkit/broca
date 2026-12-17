@@ -23,7 +23,7 @@
 //! feature), since `Provider::step` needs a network leg this pure layer doesn't
 //! carry.
 
-use broca_protocol::{CallOptions, NormalizedEvent, StepId};
+use broca_protocol::{CallOptions, FinishReason, NormalizedEvent, StepId};
 
 /// Re-exported so the frozen cache policy and its caller-declared tail can be named from one
 /// module, the way `CacheTtl` and `MarkerSyntax` already are.
@@ -1409,7 +1409,16 @@ impl ToolArgsGuard {
         }
     }
 
-    pub(crate) fn events(&mut self) -> impl Iterator<Item = NormalizedEvent> {
+    pub(crate) fn events(
+        &mut self,
+        evidence: &Option<crate::normalize::SharedResponseEvidence>,
+    ) -> impl Iterator<Item = NormalizedEvent> {
+        // A provider length stop can also leave incomplete tool calls, but it does not
+        // need the runner's stopped-attempt accounting.
+        if let Some(evidence) = evidence.as_ref().filter(|_| self.fired()) {
+            let mut evidence = evidence.lock().unwrap();
+            evidence.tool_args_limit_hit = evidence.finish_reason != Some(FinishReason::Length);
+        }
         std::mem::take(&mut self.cuts).into_iter().map(|cut| {
             NormalizedEvent::Control(broca_protocol::ProviderControl::ToolArgsTrailingGarbage {
                 cut,

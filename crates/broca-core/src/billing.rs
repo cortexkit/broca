@@ -356,9 +356,13 @@ impl OpenRun {
         service_tier: Option<&str>,
     ) -> u32 {
         let episode_model = self.config.model.clone();
-        let entries = crate::refusal_fallback::StepServing::of_event(record)
-            .map(|serving| serving.usage_by_model(&episode_model, None))
-            .unwrap_or_default();
+        let Some(serving) = crate::refusal_fallback::StepServing::of_event(record) else {
+            // The attempt already opened the spend segment; the reply still closes its step
+            // and supplies the retry count.
+            self.retries_used = self.retries_used.saturating_add(retries_used);
+            return 0;
+        };
+        let entries = serving.usage_by_model(&episode_model, None);
         let iterations = match record {
             BillingEvent::StepFinished { fallback, .. } => fallback.usage_iterations.as_deref(),
             BillingEvent::StepRefused {
@@ -1224,6 +1228,7 @@ mod tests {
                 reply_mid: None,
                 written_at_ms: None,
                 usage,
+                usage_owned_by_attempt: false,
                 retries_used,
                 service_tier_used: None,
                 speed_used: None,

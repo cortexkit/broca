@@ -58,6 +58,7 @@ impl AttemptSpend<'_> {
             step_id: StepId(1),
             written_at_ms: Some(self.finished_at_ms),
             usage: self.spend.usage,
+            usage_owned_by_attempt: false,
             retries_used: 0,
             service_tier_used: self.spend.service_tier_used.clone(),
             speed_used: None,

@@ -325,6 +325,155 @@ fn completed_reply() -> Vec<Value> {
     reply
 }
 
+async fn tool_arguments_usage(
+    reported: Option<Value>,
+    runner_cut: bool,
+) -> (Rig, AttemptFact, StepFinished, u64) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (rig, mut hints) = rig_with_events(
+        &format!("http://{}", listener.local_addr().unwrap()),
+        scratch_dir(),
+    )
+    .await;
+    let serving = tokio::spawn(async move {
+        let mut reply = arguments();
+        reply[0] = begin(reported);
+        if runner_cut {
+            for _ in 0..2 {
+                reply.push(json!({"type":"content_block_delta","index":0,"delta":{
+                    "type":"input_json_delta","partial_json":"a".repeat(130_000)
+                }}));
+            }
+        } else {
+            reply.extend(done("max_tokens"));
+        }
+        // Without a provider terminal frame, only the argument limit allows a next request.
+        let _cut = stream(&listener, &reply).await;
+        respond(&listener, &sse(&completed_reply())).await;
+    });
+    send(&rig).await;
+    rig.ended().await;
+    serving.await.unwrap();
+    assert_eq!(rig.replies().await, ["hello world"]);
+    let rows = attempts(&rig).await;
+    let [(_, cut), (_, completed)] = rows.as_slice() else {
+        panic!("expected a cut and the next request: {rows:?}");
+    };
+    assert_eq!(cut.outcome, "tool_args_trailing_garbage");
+    assert_eq!(completed.outcome, "complete");
+    let [fact, next]: [AttemptFact; 2] = attempt_facts(&rig).try_into().unwrap();
+    assert_eq!(fact.attempt_id, cut.attempt_id);
+    assert_eq!(fact.usage_by_model.as_ref().unwrap().len(), 1);
+    assert_eq!(next.usage_by_model.unwrap()[0].usage.output_tokens, Some(3));
+    let hint = event(&mut hints).await;
+    assert_eq!(hint.attempt_id, cut.attempt_id);
+    let next_hint = event(&mut hints).await;
+    assert_eq!(next_hint.attempt_id, completed.attempt_id);
+    assert_eq!(next_hint.output_tokens, Some(3));
+    assert!(matches!(
+        hints.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    (rig, fact, hint, cut.request_body_len)
+}
+
+async fn assert_tool_arguments_totals(rig: &Rig, usage: Usage, stopped: bool, estimated: &[&str]) {
+    let expected = usage
+        + Usage {
+            input_tokens: Some(20),
+            output_tokens: Some(3),
+            ..Usage::default()
+        };
+    let result = rig.result().await;
+    let total: broca_protocol::usage::RunUsage =
+        serde_json::from_value(result["usage"].clone()).unwrap();
+    assert!(total.consistent());
+    assert_eq!(total.steps, if stopped { 1 } else { 2 });
+    assert_eq!(total.stopped_steps, stopped.then_some(1));
+    assert_eq!(total.input_tokens, expected.input_tokens);
+    assert_eq!(total.output_tokens, expected.output_tokens);
+    assert_eq!(total.estimated.as_deref().unwrap_or_default(), estimated);
+    assert_eq!(
+        rig.view().await.operations.run.as_ref().unwrap().usage,
+        expected
+    );
+    let page = rig.export.read_export_page(None, 1_000).unwrap();
+    let [segment]: [_; 1] = page
+        .facts
+        .iter()
+        .filter_map(|fact| fact.segment.as_session())
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    assert_eq!(segment.usage, expected);
+}
+
+#[tokio::test]
+async fn oversized_tool_arguments_record_estimated_usage() {
+    let (rig, fact, hint, request_bytes) = tool_arguments_usage(None, true).await;
+    let usage = fact.usage_by_model.unwrap()[0].usage;
+    assert_eq!(usage.input_tokens, Some(request_bytes.div_ceil(4)));
+    assert!(usage.output_tokens.is_some_and(|tokens| tokens > 30_000));
+    let estimated = ["output_tokens", "input_tokens"];
+    assert_eq!(fact.estimated.as_deref().unwrap(), estimated);
+    assert_eq!(hint.input_tokens, usage.input_tokens);
+    assert_eq!(hint.output_tokens, usage.output_tokens);
+    assert_eq!(hint.estimated.as_deref().unwrap(), estimated);
+    assert_tool_arguments_totals(&rig, usage, true, &estimated).await;
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn oversized_tool_arguments_keep_reported_usage() {
+    let (rig, fact, hint, _) = tool_arguments_usage(
+        Some(json!({"input_tokens":31,"cache_read_input_tokens":9,"output_tokens":17})),
+        true,
+    )
+    .await;
+    let usage = fact.usage_by_model.unwrap()[0].usage;
+    assert_eq!(usage.input_tokens, Some(31));
+    assert_eq!(usage.cached_input_tokens, Some(9));
+    assert_eq!(usage.output_tokens, Some(17));
+    assert_eq!(fact.estimated, None);
+    assert_eq!(hint.input_tokens, Some(31));
+    assert_eq!(hint.output_tokens, Some(17));
+    assert_eq!(hint.estimated, None);
+    assert_tool_arguments_totals(&rig, usage, true, &[]).await;
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn oversized_tool_arguments_keep_total_reported_iteration_usage() {
+    let reported = json!({
+        "input_tokens": 11, "output_tokens": 5,
+        "iterations": [
+            {"model": SOURCE, "input_tokens": 23, "output_tokens": 13},
+            {"model": FALLBACK, "input_tokens": 11, "output_tokens": 5}
+        ]
+    });
+    let (rig, fact, hint, _) = tool_arguments_usage(Some(reported), true).await;
+    let usage = fact.usage_by_model.unwrap()[0].usage;
+    assert_eq!(usage.input_tokens, Some(34));
+    assert_eq!(usage.output_tokens, Some(18));
+    assert_eq!(fact.estimated, None);
+    assert_eq!(hint.input_tokens, Some(34));
+    assert_eq!(hint.output_tokens, Some(18));
+    assert_eq!(hint.estimated, None);
+    assert_tool_arguments_totals(&rig, usage, true, &[]).await;
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn provider_tool_arguments_ceiling_keeps_completed_step_usage() {
+    let (rig, fact, _, _) = tool_arguments_usage(Some(json!({"input_tokens":31})), false).await;
+    let usage = fact.usage_by_model.unwrap()[0].usage;
+    assert_eq!(usage.input_tokens, Some(31));
+    assert_eq!(usage.output_tokens, Some(3));
+    assert_eq!(fact.estimated, None);
+    assert_tool_arguments_totals(&rig, usage, false, &[]).await;
+    rig.stop().await;
+}
+
 #[tokio::test]
 async fn stopped_usage_crash_cut_is_billed_once_beside_the_identical_resend() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

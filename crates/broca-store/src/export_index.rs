@@ -1403,6 +1403,7 @@ pub(crate) mod tests {
                         output_tokens: Some(2),
                         ..Usage::default()
                     },
+                    usage_owned_by_attempt: false,
                     retries_used: ordinal as u32,
                     service_tier_used: None,
                     speed_used: None,

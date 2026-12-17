@@ -49,6 +49,9 @@ pub enum BillingEvent {
         reply_mid: Option<String>,
         written_at_ms: Option<u64>,
         usage: Usage,
+        /// A reply cut at the runner's tool-argument limit still closes its step, but the
+        /// stopped attempt owns its usage.
+        usage_owned_by_attempt: bool,
         retries_used: u32,
         service_tier_used: Option<String>,
         speed_used: Option<String>,

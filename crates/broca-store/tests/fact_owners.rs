@@ -94,6 +94,7 @@ fn session_facts(flow: bool) -> RunAttemptFacts {
                     output_tokens: Some(7),
                     ..Usage::default()
                 },
+                usage_owned_by_attempt: false,
                 retries_used: 0,
                 service_tier_used: None,
                 speed_used: None,
