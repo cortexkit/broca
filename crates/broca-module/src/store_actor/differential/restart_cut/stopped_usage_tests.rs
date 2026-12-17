@@ -116,6 +116,62 @@ async fn send(rig: &Rig) {
     assert!(matches!(rig.send(run).await, SendOutcome::Active { .. }));
 }
 
+#[tokio::test]
+async fn live_step_events_match_the_usage_of_each_refusal_fallback_attempt() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (rig, mut hints) = rig_with_events(&url, scratch_dir()).await;
+    let server = tokio::spawn(async move {
+        for (model, tokens, reason) in [(SOURCE, 123, "refusal"), (FALLBACK, 777, "end_turn")] {
+            let mut first = start("synthetic-message", model);
+            first["message"]["usage"]["input_tokens"] = json!(tokens);
+            let mut events = vec![
+                first,
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"synthetic response"}}),
+                json!({"type":"content_block_stop","index":0}),
+            ];
+            events.extend(done(reason));
+            respond(&listener, &sse(&events)).await;
+        }
+    });
+    send(&rig).await;
+    rig.ended().await;
+    broca_test_support::wait_for("the fallback request", server, || "no fallback".into())
+        .await
+        .unwrap();
+    let events = [event(&mut hints).await, event(&mut hints).await];
+    let facts = attempt_facts(&rig);
+    assert_eq!(facts.len(), 2);
+    let mut usage = Vec::new();
+    let mut published = Vec::new();
+    for (model, hint) in [SOURCE, FALLBACK].into_iter().zip(&events) {
+        let fact = facts
+            .iter()
+            .find(|fact| fact.attempt_id == hint.attempt_id)
+            .expect("the event names a durable attempt");
+        let [share] = fact.usage_by_model.as_deref().unwrap() else {
+            panic!("expected one serving model per attempt");
+        };
+        assert_eq!(share.model, model);
+        usage.push((
+            share.model.as_str(),
+            share.usage.input_tokens,
+            share.usage.output_tokens,
+        ));
+        published.push((hint.model.as_str(), hint.input_tokens, hint.output_tokens));
+    }
+    assert_eq!(
+        usage,
+        [(SOURCE, Some(123), Some(3)), (FALLBACK, Some(777), Some(3))]
+    );
+    assert_eq!(
+        published, usage,
+        "each hint reports its durable attempt's usage"
+    );
+    rig.stop().await;
+    assert!(hints.try_recv().is_err());
+}
+
 async fn stream(listener: &TcpListener, events: &[Value]) -> TcpStream {
     let mut socket = request_socket(listener).await;
     socket
@@ -541,6 +597,67 @@ async fn stopped_usage_crash_cut_is_billed_once_beside_the_identical_resend() {
     sample("hard-crash.model_attempt.json", &facts[0]);
     sample("hard-crash.run.result.json", result);
     restarted.stop().await;
+}
+
+#[tokio::test]
+async fn live_step_events_match_durable_usage_after_a_dropped_stream_retries() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (rig, mut hints) = rig_with_events(&url, scratch_dir()).await;
+    let server = tokio::spawn(async move {
+        let mut cut = text();
+        cut[0] = begin(Some(json!({"input_tokens":31,"cache_read_input_tokens":9})));
+        respond(&listener, &sse(&cut)).await;
+        respond(&listener, &sse(&completed_reply())).await;
+    });
+    send(&rig).await;
+    rig.ended().await;
+    broca_test_support::wait_for("the dropped request to retry", server, || "no retry".into())
+        .await
+        .unwrap();
+
+    let facts = attempt_facts(&rig);
+    let [cut, answered] = facts.as_slice() else {
+        panic!("the step must have one cut attempt and one retry");
+    };
+    assert_eq!(cut.outcome, "eof_before_completion");
+    assert_eq!(answered.outcome, "complete");
+    assert_eq!(cut.step_id, answered.step_id);
+    assert_eq!(cut.estimated.as_deref().unwrap(), ["output_tokens"]);
+    assert!(answered.estimated.is_none());
+    let cut_usage = cut.usage_by_model.as_ref().unwrap()[0].usage;
+    assert_eq!(cut_usage.input_tokens, Some(31));
+    assert_eq!(cut_usage.cached_input_tokens, Some(9));
+    assert!(cut_usage.output_tokens.is_some_and(|tokens| tokens > 0));
+    let answered_usage = answered.usage_by_model.as_ref().unwrap()[0].usage;
+    assert_eq!(answered_usage.input_tokens, Some(20));
+    assert_eq!(answered_usage.output_tokens, Some(3));
+
+    for (fact, status, usage) in [
+        (cut, "failed", cut_usage),
+        (answered, "completed", answered_usage),
+    ] {
+        let hint = event(&mut hints).await;
+        assert_eq!(hint.attempt_id, fact.attempt_id);
+        assert_eq!(hint.step_id, fact.step_id.to_string());
+        assert_eq!(hint.terminal_status, status);
+        assert_eq!(
+            Usage {
+                input_tokens: hint.input_tokens,
+                cached_input_tokens: hint.cached_input_tokens,
+                cache_write_tokens: hint.cache_write_tokens,
+                cache_write_5m_tokens: hint.cache_write_5m_tokens,
+                cache_write_1h_tokens: hint.cache_write_1h_tokens,
+                output_tokens: hint.output_tokens,
+                reasoning_tokens: hint.reasoning_tokens,
+            },
+            usage,
+            "the {status} hint must carry its own durable usage"
+        );
+        assert_eq!(hint.estimated, fact.estimated);
+    }
+    rig.stop().await;
+    assert!(hints.try_recv().is_err());
 }
 
 #[tokio::test]

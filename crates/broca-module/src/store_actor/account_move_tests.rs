@@ -132,18 +132,40 @@ impl Provider for DiesBeforeSending {
 }
 
 /// Routing, offering B at the wall.
-struct OffersB(Arc<Notify>);
+struct OffersB {
+    reached_b: Arc<Notify>,
+    context_limit: Option<u64>,
+}
 
 #[async_trait]
 impl AccountContinue<Box<dyn Provider>> for OffersB {
     async fn ask(&self, _wall: &Wall<'_>) -> Answer<Box<dyn Provider>> {
+        let provider: Box<dyn Provider> = if self.context_limit.is_some() {
+            let mut answer = super::tests::text_step("synthetic-answer", "synthetic response");
+            let now = now_ms();
+            answer.insert(
+                0,
+                NormalizedEvent::Control(ProviderControl::AttemptFinished {
+                    attempt: serde_json::from_value(json!({
+                        "attempt": 0, "request_body_len": 10,
+                        "request_body_sha256": "0".repeat(64), "http_status": 200,
+                        "response_body_len": 20, "response_body_sha256": "1".repeat(64),
+                        "outcome": "complete", "ts_ms": now, "sent_at_ms": now,
+                    }))
+                    .unwrap(),
+                }),
+            );
+            Box::new(broca_core::provider::StubProvider::new(vec![answer]))
+        } else {
+            Box::new(DiesBeforeSending(Arc::clone(&self.reached_b)))
+        };
         Answer::Move(Box::new(Move {
             selection: routed("B"),
             account: "B".into(),
             valid_until_ms: now_ms() + 300_000,
             render: None,
-            context_limit: None,
-            provider: Box::new(DiesBeforeSending(Arc::clone(&self.0))),
+            context_limit: self.context_limit,
+            provider,
         }))
     }
 
@@ -154,6 +176,7 @@ impl AccountContinue<Box<dyn Provider>> for OffersB {
 /// recovery decides to seal.
 struct MovingExecutor {
     reached_b: Arc<Notify>,
+    lowered_context_limit: Option<u64>,
 }
 
 #[async_trait]
@@ -172,8 +195,14 @@ impl RunExecutor for MovingExecutor {
             ..
         } = job;
         control.auth_selection = Some(routed("A"));
+        if self.lowered_context_limit.is_some() {
+            control.admitted_context_limit = Some(872_000);
+        }
         let provider: Box<dyn Provider> = Box::new(Walls);
-        let routing = OffersB(Arc::clone(&self.reached_b));
+        let routing = OffersB {
+            reached_b: Arc::clone(&self.reached_b),
+            context_limit: self.lowered_context_limit,
+        };
         let result = async {
             let tools = broca_core::StubToolPlane::new().with_canned_text("read", "contents");
             let now = now_ms;
@@ -247,6 +276,7 @@ async fn a_run_cut_off_after_its_move_pauses_on_open_and_sends_nothing_to_the_ne
     let reached_b = Arc::new(Notify::new());
     let executor = Arc::new(MovingExecutor {
         reached_b: Arc::clone(&reached_b),
+        lowered_context_limit: None,
     });
     let backend: &'static MemoryBackend = Box::leak(Box::default());
     let session = Session::create(
@@ -338,5 +368,80 @@ async fn a_run_cut_off_after_its_move_pauses_on_open_and_sends_nothing_to_the_ne
             .iter()
             .any(|(_, record)| matches!(record, Record::Attempt(_))),
         "the refused attempt on A precedes the move"
+    );
+}
+
+#[tokio::test]
+async fn live_step_events_match_the_context_window_frozen_for_each_send() {
+    use crate::step_events::{StepEventPublisher, StepEvents};
+    use cortexkit_role_llm_runner::step_events::decode_step_finished;
+
+    struct Capture(mpsc::UnboundedSender<(String, Vec<u8>)>);
+
+    #[async_trait]
+    impl StepEventPublisher for Capture {
+        async fn publish(&self, subject: &str, body: Vec<u8>) -> Result<(), String> {
+            self.0.send((subject.into(), body)).unwrap();
+            Ok(())
+        }
+    }
+
+    let (tx, mut hints) = mpsc::unbounded_channel();
+    let events = StepEvents::start("synthetic-account", "broca", Arc::new(Capture(tx))).unwrap();
+    let parts = SharedParts::new(Box::new(MemoryParts::default()));
+    let executor = Arc::new(MovingExecutor {
+        reached_b: Arc::new(Notify::new()),
+        lowered_context_limit: Some(500_000),
+    });
+    let backend: &'static MemoryBackend = Box::leak(Box::default());
+    let session = Session::create(
+        backend,
+        SessionAddr(ADDR.into()),
+        triple(),
+        &deployment(),
+        false,
+    )
+    .await
+    .unwrap();
+    let actor = StoreActor::new(bind(), session, executor, Box::new(parts))
+        .with_readers(Arc::new(move || backend))
+        .with_step_events(&events);
+    let (commands, receiver) = mpsc::unbounded_channel();
+    let served = tokio::spawn(actor.serve(receiver));
+    let commands = Commands::over(commands, backend);
+    assert!(matches!(
+        send(&commands, "r1", "synthetic request").await,
+        SendOutcome::Active { .. }
+    ));
+    let mut published = Vec::new();
+    for _ in 0..2 {
+        let (subject, body) =
+            broca_test_support::wait_for("the live step event", hints.recv(), || {
+                "no step event".into()
+            })
+            .await
+            .unwrap();
+        let hint = decode_step_finished(&subject, &body).unwrap();
+        published.push((hint.attempt_id, hint.context_limit));
+    }
+    drop(commands);
+    let session = served.await.unwrap();
+    let mut context_limit = None;
+    let mut durable = Vec::new();
+    for (_, record) in session.open_log_records().await.unwrap() {
+        match record {
+            Record::RunStart(start) => context_limit = start.context_limit,
+            Record::ConfigRefrozen(config) => {
+                context_limit = config.context_limit.or(context_limit);
+            }
+            Record::Attempt(attempt) => durable.push((attempt.attempt_id, context_limit)),
+            _ => {}
+        }
+    }
+    assert_eq!(durable.len(), 2);
+    assert_eq!((durable[0].1, durable[1].1), (Some(872_000), Some(500_000)));
+    assert_eq!(
+        published, durable,
+        "each hint reports the window frozen for its send"
     );
 }

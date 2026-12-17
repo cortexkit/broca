@@ -31,8 +31,10 @@ omit `message_id`: their events currently publish as `failed` before their
 assistant message is placed.
 
 The step-event observer is installed alongside, not instead of, transcript fanout. It buffers
-only attempt metadata until the append's durability barrier. A completed model attempt receives the usage its durable
-step-end records; an interrupted attempt carries no usage. Warm request sizes
+only attempt metadata until the append's durability barrier. A completed model attempt receives
+its own recorded usage, from the refusal record if the model refused and the step was retried,
+or from the step end otherwise. Its context limit is the one frozen when the request was sent,
+including any earlier recorded change to the window. Warm request sizes
 are included only when measured by the sender. Unknown measurements stay absent.
 New-storage model attempts do not record physical request size, so that optional
 field is omitted rather than filled with canonical uncompressed bytes. An attempt

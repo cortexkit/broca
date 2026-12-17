@@ -1,9 +1,9 @@
 //! A small metadata projection of session-store writes. No replay or transcript copy is needed.
 
 use super::*;
-use broca_protocol::BindIdentity;
+use broca_protocol::{BindIdentity, FinishReason, Usage};
 use broca_session_store::{
-    record::{Record, RunStart},
+    record::{ModelStepUsage, Record, RunStart},
     session::Appended,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -91,22 +91,28 @@ impl Run {
     }
 }
 
-fn apply_step_end(event: &mut StepFinished, end: &broca_session_store::record::StepEnd) {
-    if let [serving] = end.by_model.as_slice() {
+fn apply_serving(
+    event: &mut StepFinished,
+    by_model: &[ModelStepUsage],
+    served_model: Option<&str>,
+) {
+    if let [serving] = by_model {
         event.provider.clone_from(&serving.provider);
         event.model.clone_from(&serving.model);
-    } else if end.by_model.is_empty() {
-        if let Some(model) = end
-            .fallback
-            .as_ref()
-            .map(broca_protocol::json::Json::parse)
-            .as_ref()
-            .and_then(|v| v.get("served_model"))
-            .and_then(|v| v.as_str())
-        {
+    } else if by_model.is_empty() {
+        if let Some(model) = served_model {
             event.model = model.to_owned();
         }
     }
+}
+
+fn apply_step_end(event: &mut StepFinished, end: &broca_session_store::record::StepEnd) {
+    let fallback = end.fallback.as_ref().map(broca_protocol::json::Json::parse);
+    let served_model = fallback
+        .as_ref()
+        .and_then(|v| v.get("served_model"))
+        .and_then(|v| v.as_str());
+    apply_serving(event, &end.by_model, served_model);
 }
 
 /// What a completed step measured, from its stored end.
@@ -117,24 +123,30 @@ fn step_measured(end: &broca_session_store::record::StepEnd) -> Measured {
         Some(
             end.by_model
                 .iter()
-                .fold(broca_protocol::Usage::default(), |sum, model| {
-                    sum + model.usage
-                }),
+                .fold(Usage::default(), |sum, model| sum + model.usage),
         )
     };
+    let fallback = end.fallback.as_ref().map(broca_protocol::json::Json::parse);
+    measured(
+        usage,
+        end.finish_reason,
+        fallback.as_ref().and_then(|v| v.get("usage_iterations")),
+    )
+}
+
+fn measured(
+    usage: Option<Usage>,
+    finish_reason: Option<FinishReason>,
+    iterations: Option<&serde_json::Value>,
+) -> Measured {
     let mut measured = Measured {
         usage,
-        finish_reason: end.finish_reason,
+        finish_reason,
         // Usage is canonical: recorded reasoning is a subset of output, not extra output.
         reasoning_included_in_output: usage.and_then(|usage| usage.reasoning_tokens.map(|_| true)),
         ..Default::default()
     };
-    let fallback = end.fallback.as_ref().map(broca_protocol::json::Json::parse);
-    if let Some(iterations) = fallback
-        .as_ref()
-        .and_then(|v| v.get("usage_iterations"))
-        .and_then(|v| v.as_array())
-    {
+    if let Some(iterations) = iterations.and_then(serde_json::Value::as_array) {
         for iteration in iterations {
             // Only model-tagged measurements have attribution.
             if iteration
@@ -163,12 +175,17 @@ fn step_measured(end: &broca_session_store::record::StepEnd) -> Measured {
     measured
 }
 
+struct CompletedAttempt {
+    event: StepFinished,
+    refusal: Option<Measured>,
+}
+
 pub(crate) struct Observer {
     bind: BindIdentity,
     incarnation: String,
     first_live_seq: u64,
     runs: BTreeMap<String, Run>,
-    completed: BTreeMap<(String, u64), Vec<StepFinished>>,
+    completed: BTreeMap<(String, u64), Vec<CompletedAttempt>>,
     unsynced: Vec<StepFinished>,
     emitted: BTreeSet<String>,
     tx: tokio::sync::mpsc::Sender<StepFinished>,
@@ -272,17 +289,26 @@ impl Observer {
         refrozen_auth: Option<&serde_json::Value>,
     ) {
         self.run_start(start);
-        if let Some(config) = refrozen.and_then(|refrozen| refrozen.get("render_config")) {
-            self.refrozen(&start.run_id, config);
+        if let Some(refrozen) = refrozen {
+            if let Some(config) = refrozen.get("render_config") {
+                self.refrozen(
+                    &start.run_id,
+                    config,
+                    refrozen
+                        .get("context_limit")
+                        .and_then(|value| value.as_u64()),
+                );
+            }
         }
         if let (Some(selection), Some(run)) = (refrozen_auth, self.runs.get_mut(&start.run_id)) {
             run.account_ref = routed_ref(Some(selection));
         }
     }
 
-    fn refrozen(&mut self, run_id: &str, config: &serde_json::Value) {
+    fn refrozen(&mut self, run_id: &str, config: &serde_json::Value, context_limit: Option<u64>) {
         if let Some(run) = self.runs.get_mut(run_id) {
             run.frozen_render_config.clone_from(config);
+            run.context_limit = context_limit.or(run.context_limit);
         }
     }
 
@@ -342,7 +368,11 @@ impl Observer {
         match record {
             Record::RunStart(start) => self.run_start(start),
             Record::ConfigRefrozen(refrozen) => {
-                self.refrozen(&refrozen.run_id, &refrozen.render_config);
+                self.refrozen(
+                    &refrozen.run_id,
+                    &refrozen.render_config,
+                    refrozen.context_limit,
+                );
             }
             // The run moved to another account; its later requests name that one.
             Record::AuthRefrozen(refrozen) => {
@@ -444,11 +474,14 @@ impl Observer {
                     attempt.last_content_at_ms,
                 );
                 if status == "completed" {
-                    // The attempt is not a usage measurement. Its completed step supplies usage.
+                    // The attempt's refusal or the step's end supplies its usage.
                     self.completed
                         .entry((attempt.run_id.clone(), attempt.step_id))
                         .or_default()
-                        .push(event);
+                        .push(CompletedAttempt {
+                            event,
+                            refusal: None,
+                        });
                 } else {
                     if let Some(usage) = attempt.stopped_usage {
                         event.input_tokens = usage.input_tokens;
@@ -484,11 +517,33 @@ impl Observer {
                     self.unsynced.push(event);
                 }
             }
+            Record::StepRefused(refused) => {
+                // This settles the send that was refused, not the later send that answers.
+                if let Some(attempt) = self
+                    .completed
+                    .get_mut(&(refused.run_id.clone(), refused.step_id))
+                    .and_then(|attempts| attempts.last_mut())
+                    .filter(|attempt| attempt.refusal.is_none())
+                {
+                    apply_serving(
+                        &mut attempt.event,
+                        &refused.by_model,
+                        refused.served_model.as_deref(),
+                    );
+                    attempt.refusal = Some(measured(
+                        Some(refused.usage),
+                        Some(FinishReason::ContentFilter),
+                        refused.usage_iterations.as_ref(),
+                    ));
+                }
+            }
             Record::StepEnd(end) if end.stopped != Some(true) => {
                 let message_id = self.message_ids.take(&end.run_id, end.step_id);
                 if let Some(events) = self.completed.remove(&(end.run_id.clone(), end.step_id)) {
                     let last = events.len().saturating_sub(1);
-                    for (index, mut event) in events.into_iter().enumerate() {
+                    for (index, CompletedAttempt { mut event, refusal }) in
+                        events.into_iter().enumerate()
+                    {
                         // Only the final completed attempt supplied the reply placed by this step.
                         if index == last {
                             event.message_id.clone_from(&message_id);
@@ -503,9 +558,18 @@ impl Observer {
                                     "completed step has no assistant entry id; publishing without message_id");
                             }
                         }
-                        apply_step_end(&mut event, end);
+                        let measurement = refusal.or_else(|| {
+                            // No shipping transport completes two attempts in one step without a refusal.
+                            (index == last).then(|| {
+                                apply_step_end(&mut event, end);
+                                step_measured(end)
+                            })
+                        });
                         event.cache = self.cache(&event);
-                        self.unsynced.push(finish(event, &step_measured(end)));
+                        self.unsynced.push(match measurement {
+                            Some(measurement) => finish(event, &measurement),
+                            None => event,
+                        });
                     }
                 }
             }
@@ -585,10 +649,17 @@ impl Observer {
                     .cloned()
                     .collect();
                 for key in keys {
-                    for mut event in self.completed.remove(&key).unwrap_or_default() {
-                        // No step end survived the cancellation, so no usage can be attributed.
-                        event.terminal_status = "interrupted".into();
-                        self.unsynced.push(event);
+                    for CompletedAttempt { mut event, refusal } in
+                        self.completed.remove(&key).unwrap_or_default()
+                    {
+                        self.unsynced.push(match refusal {
+                            Some(measurement) => finish(event, &measurement),
+                            None => {
+                                // The attempt has no durable refusal or step end to supply usage.
+                                event.terminal_status = "interrupted".into();
+                                event
+                            }
+                        });
                     }
                 }
             }
@@ -634,7 +705,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn recovered_run_cache_uses_the_folded_refreeze_not_the_original_setup() {
+    fn recovered_run_uses_the_folded_cache_and_window_not_the_original_setup() {
         use broca_provider::{
             spec::WireFamilyId,
             wire::{CacheClass, CachePolicy, CacheTtl, MarkerSyntax},
@@ -653,12 +724,13 @@ mod tests {
         }});
         let mut parts = MemoryParts::default();
         let setup = vec![parts.put(PartKind::RenderConfig, &original).unwrap()];
-        let start = run_start(
+        let mut start = run_start(
             broca_protocol::ModelHandle::new("anthropic", "synthetic"),
             setup,
             json!({}),
             Some(json!("auto")),
         );
+        start.context_limit = Some(872_000);
         let mut operations = Operations::default();
         operations
             .apply(&Record::RunStart(Box::new(start)))
@@ -671,7 +743,7 @@ mod tests {
                 ts_ms: None,
                 renderer_version: 1,
                 render_config: refrozen,
-                context_limit: None,
+                context_limit: Some(500_000),
             }))
             .unwrap();
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
@@ -701,7 +773,9 @@ mod tests {
         );
         observer.seed_run(start, None, None);
         assert_eq!(observer.cache(&event).unwrap().ttl_ms, Some(300_000));
+        assert_eq!(observer.runs["run"].context_limit, Some(872_000));
         observer.seed_run(start, run.refrozen_render.as_ref(), None);
+        assert_eq!(observer.runs["run"].context_limit, Some(500_000));
         assert_eq!(
             serde_json::to_value(observer.cache(&event)).unwrap(),
             json!({"ttl_ms":3_600_000,"warming":{"on":true}})
