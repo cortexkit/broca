@@ -110,9 +110,8 @@ async fn a_refused_fresh_run_starts_and_pauses_in_one_batch() {
     rig.close().await;
 }
 
-/// The timer's rechecks ask the request the pause saved, across a restart: a repeated refusal
-/// keeps waiting on the same pause without writing another, and the approval runs the one model
-/// call. Routing is never asked anything else, and nothing is asked or sent once it approved.
+/// A new executor must repeat the saved admission check. A repeated refusal updates the live
+/// spending amount without writing another pause. Only approval permits the model call.
 #[tokio::test]
 async fn rechecks_ask_the_saved_request_until_it_is_approved_once() {
     if !run_catalog_drift_child(
@@ -122,19 +121,41 @@ async fn rechecks_ask_the_saved_request_until_it_is_approved_once() {
     }
     let _catalog = install_queued_ultrafast_catalog();
     let mut rig = Rig::start("refused-admission-approval").await;
-    rig.refused_fresh(None).await;
+    rig.pool = Some(PRIVATE.into());
+    let (_, logs) = broca_test_support::capture_logs(rig.refused_fresh(None)).await;
+    assert!(logs.iter().any(|e| e.target == "routing"
+        && e.fields
+            .get("routing_code")
+            .is_some_and(|s| s == "spend_limit_reached")));
+    assert!(!format!("{logs:?}").contains(PRIVATE));
     let refused = rig.routing.asked()[0].1.clone();
-    let (pause_seq, _) = rig.latest_pause().await;
+    assert_eq!(refused["pool"], PRIVATE);
+    let (pause_seq, pause) = rig.latest_pause().await;
+    assert_eq!(
+        pause
+            .validated_routing_admission(false)
+            .unwrap()
+            .unwrap()
+            .params_json()["pool"],
+        PRIVATE
+    );
 
     rig.restart_executor().await;
     rig.routing.answer(spend_refusal(21));
-    let end = rig.recheck(None).await;
+    let (end, logs) = broca_test_support::capture_logs(rig.recheck(None)).await;
+    assert!(!format!("{logs:?}").contains(PRIVATE));
+    assert_eq!(
+        end.result.as_ref().unwrap().paused,
+        Some(PauseReason::SpendLimit)
+    );
+    assert_eq!(rig.budget.latest().unwrap().limit.spent_nanos, 21);
     rig.assert_still_waiting(end, "a repeated refusal").await;
     assert_eq!(rig.latest_pause().await.0, pause_seq, "no second pause");
 
     rig.routing
         .answer(approved(OPENAI_ALIAS_KEY, "ultrafast", None));
-    let end = rig.recheck(None).await;
+    let (end, logs) = broca_test_support::capture_logs(rig.recheck(None)).await;
+    assert!(!format!("{logs:?}").contains(PRIVATE));
     assert_eq!(end.result.unwrap().reason, RunFinishReason::Completed);
     let asked = rig.routing.asked();
     assert_eq!(asked.len(), 3);

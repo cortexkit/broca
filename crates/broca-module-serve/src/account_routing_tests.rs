@@ -1830,7 +1830,7 @@ async fn refusal_for(code: &str) -> AccountSelectionRefusal {
 async fn a_spending_refusal_does_not_log_the_saved_request_or_an_echo() {
     let routing=FakeRouting::answering(Ok(Err(serde_json::to_vec(&json!({
         "code":SPEND_LIMIT_REACHED,"message":"example-echo-message",
-        "detail":{"decision_id":"example-refusal-id", "private":"example-echo-detail",
+        "detail":{"decision_id":conversation_key(&session()), "private":"example-echo-detail",
             "limit":{"scope":"overall", "period":"day", "limit_nanos":20, "spent_nanos":19, "resets_at_ms":30}}
     })).unwrap())));
     let client = client(&routing);
@@ -1861,6 +1861,48 @@ async fn a_spending_refusal_does_not_log_the_saved_request_or_an_echo() {
     );
     assert!(!logs.contains("example-echo-message"));
     assert!(!logs.contains("example-echo-detail"));
+}
+
+#[tokio::test]
+async fn a_spending_refusal_keeps_valid_detail_verbatim_but_never_forwards_a_request_echo() {
+    let limit = json!({"scope":"overall", "period":"day", "limit_nanos":20,
+        "spent_nanos":19, "resets_at_ms":30});
+    let valid = json!({"limit":limit,"card_id":"fixture-card"});
+    let mut nested = valid.clone();
+    nested["limit"]["extra"] = json!("echoed-question");
+    for (detail, expected) in [
+        (valid.clone(), Some(&valid)),
+        (json!({"limit":limit,"decision_id":"echoed-question"}), None),
+        (
+            json!({"limit":limit,"params":{"pool":"echoed-question"}}),
+            None,
+        ),
+        (json!({"params":{"pool":"echoed-question"}}), None),
+        (nested, None),
+    ] {
+        let routing = FakeRouting::refusing(SPEND_LIMIT_REACHED, detail);
+        let client = client(&routing);
+        let Err(ChoiceRefusal::Refused(r)) =
+            choose(&client, "apikey:anthropic", false, Some(two_accounts())).await
+        else {
+            panic!("expected a refusal")
+        };
+        assert_eq!(r.routing_code, SPEND_LIMIT_REACHED);
+        assert_eq!(r.class, ErrorClass::Transient);
+        assert!(!format!("{r:?}").contains("echoed-question"));
+        assert_eq!(r.routing_detail.as_deref(), expected);
+        assert_eq!(r.decision_id, None);
+        let wire = broca_wire::AccountSelectionRefused::new(
+            r.routing_code,
+            r.class,
+            r.retry_after_s,
+            r.decision_id,
+        )
+        .with_routing_detail(r.routing_detail, r.resets_at_ms);
+        assert!(!serde_json::to_string(&wire)
+            .unwrap()
+            .contains("echoed-question"));
+    }
 }
 
 #[tokio::test]
@@ -1924,6 +1966,19 @@ async fn refusal_log_names_send_and_routing_decision() {
         event.fields.get("decision_id").map(String::as_str),
         Some("acd-refused")
     );
+    let key = conversation_key(&session);
+    let requests = routing.requests.lock().unwrap();
+    let params = &requests[0]["params"];
+    assert_eq!(params["conversation_key"], key);
+    assert!(!params["candidates"]["accounts"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    assert!(
+        !event.fields.contains_key("params"),
+        "the diagnostic must not dump the routing request"
+    );
+    assert!(!format!("{events:?}").contains(&key));
 }
 
 fn transient(code: &str) -> AccountSelectionRefusal {

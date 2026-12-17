@@ -237,6 +237,7 @@ enum Stop {
 struct Rig {
     gateway: bool,
     fixed_decision: bool,
+    pool: Option<String>,
     root: std::path::PathBuf,
     executor: LiveLoopExecutor,
     vault: CapturingVaultDaemon,
@@ -262,6 +263,7 @@ impl Rig {
         Self {
             gateway: false,
             fixed_decision: false,
+            pool: None,
             root,
             executor,
             vault,
@@ -313,7 +315,7 @@ impl Rig {
         )
     }
 
-    /// A process restart: the same session and stand-ins, a new executor with nothing warm.
+    /// Replace the executor only. The session, spending reservation and stand-ins stay live.
     async fn restart_executor(&mut self) {
         self.executor = Self::executor(&self.root, &self.vault, &self.http, &self.routing).await;
     }
@@ -373,7 +375,7 @@ impl Rig {
             auth: (mode == StoreRunMode::Fresh).then(|| broca_protocol::AuthRequest {
                 method: if self.gateway { "gateway" } else { "apikey" }.into(),
                 account: None,
-                pool: None,
+                pool: self.pool.clone(),
                 credential_id: None,
             }),
             control,
@@ -430,9 +432,7 @@ impl Rig {
         .expect("the store run ends");
         collector.await.unwrap();
         self.public.extend(public.lock().unwrap().drain(..));
-        if let Ok(finished) = &end.result {
-            self.public.push(format!("{finished:?}"));
-        }
+        self.public.push(format!("{:?}", end.result));
         end
     }
 

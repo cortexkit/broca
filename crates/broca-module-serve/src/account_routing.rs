@@ -1011,7 +1011,20 @@ fn classify_reply(
                 message = error.message.as_deref().filter(|_| log_message).unwrap_or("<none>"),
                 "route.account_for refusal"
             );
-            let detail = error.detail.unwrap_or(Value::Null);
+            // A spending refusal carries only the limit and an optional approval card ID.
+            // Keep valid detail verbatim. Reject malformed detail before reading any
+            // diagnostic fields: even a decision_id can echo the private request.
+            let detail = if error.code == SPEND_LIMIT_REACHED {
+                error.detail.filter(|value| {
+                    broca_protocol::SpendLimitReached::deserialize(value)
+                        .ok()
+                        .and_then(|limit| serde_json::to_value(limit).ok())
+                        .is_some_and(|checked| checked == *value)
+                })
+            } else {
+                error.detail
+            }
+            .unwrap_or(Value::Null);
             let decision_id = detail["decision_id"].as_str().map(str::to_string);
             match error.code.as_str() {
                 AUTH_REQUIRED => AccountForOutcome::AuthRequired { decision_id },
@@ -2565,10 +2578,6 @@ where
     if inputs.hold_cap.evidence_unknown {
         HOLD_CAP_UNKNOWN.fetch_add(1, Ordering::Relaxed);
     }
-    // Kept for the refusal log: routing writes nothing for an `account_for` it refuses before
-    // admission, so the request broca sent is the only record of what was refused. It carries
-    // routing identifiers and sizes, never a credential.
-    let sent = params.to_string();
     let reuse = |reason: &str| {
         let (mut selection, method) = reuse.as_ref()?.selection(&inputs)?;
         tracing::info!(
@@ -2718,11 +2727,14 @@ where
             client
                 .counters
                 .bump(&format!("refused.{}", refusal.routing_code));
-            let diagnostic = refusal.routing_code != SPEND_LIMIT_REACHED;
+            // The request holds the conversation key and all candidate accounts.
+            // Identify the refused attempt without printing the request or routing's detail.
             tracing::warn!(
                 target: "routing",
                 session = %broca_core::session_addr(inputs.session),
                 send_id = inputs.send_id.unwrap_or("<none>"),
+                run_id = inputs.run_id,
+                model = inputs.model,
                 provider = %provider,
                 auth_method = method.as_token(),
                 routing_code = %refusal.routing_code,
@@ -2730,8 +2742,6 @@ where
                 retry_after_s = ?refusal.retry_after_s,
                 resets_at_ms = ?refusal.resets_at_ms,
                 decision_id = refusal.decision_id.as_deref().unwrap_or("<none>"),
-                routing_detail = ?refusal.routing_detail.as_deref().filter(|_| diagnostic),
-                params = diagnostic.then_some(sent.as_str()),
                 "routing refused account selection"
             );
             if matches!(
