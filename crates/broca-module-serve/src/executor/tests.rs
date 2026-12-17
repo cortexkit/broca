@@ -56,6 +56,9 @@ include!("../credential_source_guard_tests.rs");
 include!("../account_move_tests.rs");
 #[path = "../budget_request_samples.rs"]
 mod budget_request_samples;
+#[cfg(feature = "test-clock")]
+#[path = "../cold_spending_replay_tests.rs"]
+mod cold_spending_replay;
 #[path = "google_policy_tests.rs"]
 mod google_policy;
 #[path = "../saved_admission_tests.rs"]

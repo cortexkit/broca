@@ -1165,6 +1165,43 @@ async fn the_saved_admission_cannot_drop_or_replace_the_runs_decision() {
 }
 
 #[tokio::test]
+async fn replay_conflict_does_not_forward_or_log_the_saved_request() {
+    if !run_catalog_drift_child(
+        "saved_admission::replay_conflict_does_not_forward_or_log_the_saved_request",
+    ) {
+        return;
+    }
+    let _catalog = install_queued_ultrafast_catalog();
+    let mut rig = Rig::start("saved-admission-conflict").await;
+    rig.pool = Some(PRIVATE.into());
+    rig.refused_fresh(None).await;
+    let sent = rig.routing.asked()[0].1.clone();
+    assert_eq!(sent["pool"], PRIVATE);
+    let key = sent["conversation_key"].as_str().unwrap();
+    assert!(!key.is_empty());
+    rig.routing.answer(Ok(Err(serde_json::to_vec(&json!({
+        "code":"admission_conflict", "message":PRIVATE, "detail":{"echo":key, "params":sent}
+    }))
+    .unwrap())));
+    let (end, events) = broca_test_support::capture_logs(rig.recheck(None)).await;
+    let asked = rig.routing.asked();
+    assert_eq!(asked.len(), 2);
+    assert_eq!(asked[1].1, sent);
+    assert!(events.iter().any(|e| e
+        .fields
+        .get("code")
+        .is_some_and(|code| code == "admission_conflict")));
+    let observed = format!("{events:?} {:?} {:?}", end.result, rig.public);
+    assert!(!observed.contains(PRIVATE) && !observed.contains(key));
+    assert_eq!(
+        end.result.as_ref().unwrap().paused,
+        Some(PauseReason::SpendLimit)
+    );
+    rig.assert_still_waiting(end, "conflicting admission").await;
+    rig.close().await;
+}
+
+#[tokio::test]
 async fn malformed_recheck_detail_cannot_reach_the_actor_error_log() {
     if !run_catalog_drift_child(
         "saved_admission::malformed_recheck_detail_cannot_reach_the_actor_error_log",

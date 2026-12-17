@@ -26,9 +26,23 @@ impl TierServeRig {
     async fn start_in(
         root: &std::path::Path,
         url: Option<&str>,
+        live: LiveLoopExecutor,
+        subc: Option<tokio::task::JoinHandle<()>>,
+        billing: Option<broca_module::store_billing::StoreBilling>,
+    ) -> Self {
+        Self::start_bound(root, url, live, subc, billing, None, None).await
+    }
+
+    /// Like [`Self::start_in`], but a session with a scope binds as its owner.
+    /// Install the restart clock and enable recovery before the first bind can open the session.
+    async fn start_bound(
+        root: &std::path::Path,
+        url: Option<&str>,
         mut live: LiveLoopExecutor,
         subc: Option<tokio::task::JoinHandle<()>>,
         billing: Option<broca_module::store_billing::StoreBilling>,
+        scope: Option<subc_protocol::scope::ScopeStamp>,
+        restart: Option<Arc<broca_module::retention::RetentionService>>,
     ) -> Self {
         use broca_module::{DefaultOpener, LineageRegistry};
         use subc_protocol::{
@@ -61,6 +75,10 @@ impl TierServeRig {
         );
         let registry = LineageRegistry::new(Arc::new(opener));
         let registry = Arc::new(registry);
+        if let Some(retention) = restart {
+            registry.set_retention_service(retention);
+            registry.enable_restart_resumes();
+        }
         registry.set_session_address_inventory(store);
         let (client, server) = tokio::io::duplex(1024 * 1024);
         let (mut reader, mut writer) = tokio::io::split(client);
@@ -126,10 +144,10 @@ impl TierServeRig {
                 module_id: "broca".into(),
             },
             identity: subc_protocol::BindIdentity::new("tier-test", "session"),
-            principal: None,
+            principal: scope.as_ref().map(|scope| scope.owner.clone()),
             consumer_capabilities: None,
             admission_facts: None,
-            scope: None,
+            scope,
             role_versions: None,
             call_mode: None,
         };

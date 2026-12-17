@@ -1311,11 +1311,21 @@ pub(super) struct AdmissionBudget {
 
 impl AdmissionBudget {
     pub async fn start(root: &Path, runs: usize) -> Self {
+        Self::start_scoped(root, runs, vec![]).await
+    }
+
+    /// [`Self::start`] for runs on scoped sessions: the budget client looks up each run's scope
+    /// among `scopes`, which supply the agent a verdict is charged to.
+    pub async fn start_scoped(
+        root: &Path,
+        runs: usize,
+        scopes: Vec<subc_protocol::scope::ScopeStamp>,
+    ) -> Self {
         let (connection, exchanges, owner) = budget_socket_for_runs(root, runs).await;
         let client = Arc::new(Client::new(
             connection,
             BindIdentity::new(root, "broca", "budget"),
-            Arc::new(DaemonScopes(vec![])),
+            Arc::new(DaemonScopes(scopes)),
             Arc::new(broca_module_serve::ChargeBasisTable::shipped_defaults()),
         ));
         Self {
