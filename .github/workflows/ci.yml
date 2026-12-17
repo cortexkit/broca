@@ -185,11 +185,9 @@ jobs:
     # Prepare consumers alongside producers; each shard waits only for its own
     # platform's artifacts, not the other platform's matrix jobs or cache saves.
     runs-on: ${{ matrix.runner }}
-    # The artifact wait below may last as long as the slowest producer's own budget (45
-    # minutes, integration-build), and the replay needs its own time after that. A smaller job
-    # budget lets GitHub cancel a shard whose producer is still inside its allowance.
-    # scripts/test-ci-pipeline.py checks these three numbers against each other.
-    timeout-minutes: 60
+    # Allow 45 minutes for publication, 30 for downloads and 15 for setup and
+    # replay. scripts/test-ci-pipeline.py checks the total against the wait below.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:

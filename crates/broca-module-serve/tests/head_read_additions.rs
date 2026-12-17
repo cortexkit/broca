@@ -281,7 +281,12 @@ fn capture_runner_display_sample(name: &str, frame: &subc_protocol::Frame) {
 }
 
 async fn head_run_error_matches_status(storage: &str) {
-    let mut rig = Rig::start(&format!("head-run-error-{storage}")).await;
+    // Each case reads a closed session. Wait for the close, not the production 30-second idle period.
+    let mut rig = Rig::start_with_idle_ttl(
+        &format!("head-run-error-{storage}"),
+        std::time::Duration::from_millis(100),
+    )
+    .await;
     let _diagnostics = rig.failure_diagnostics();
     *rig.script.media_frozen.lock().unwrap() =
         Some(broca_provider::families::frozen_config_for_family(

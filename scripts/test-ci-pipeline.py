@@ -1081,10 +1081,8 @@ class WorkflowGraph(unittest.TestCase):
             "${{ github.event_name == 'pull_request' || startsWith(github.ref, 'refs/heads/train/') }}",
         )
 
-    def test_shard_budget_covers_the_slowest_producer_then_the_replay(self):
-        """Shards start alongside their producers and wait for them. The wait must outlast the
-        longest producer budget, and the shard's job budget must outlast the wait plus a
-        replay, or a shard is cancelled while its producer is still inside its allowance."""
+    def test_shard_budget_covers_production_download_and_replay(self):
+        """The artifact wait ends when GitHub lists the archive, not when it finishes downloading."""
         jobs = self.workflow('ci.yml')['jobs']
         producers = {
             'integration-build': int(jobs['integration-build']['timeout-minutes']),
@@ -1096,9 +1094,12 @@ class WorkflowGraph(unittest.TestCase):
         self.assertIn('--timeout', words, 'the artifact wait must state its own budget')
         wait_seconds = float(words[words.index('--timeout') + 1])
         self.assertGreaterEqual(wait_seconds, 60 * max(producers.values()), producers)
-        replay_minutes = 10
+        # A verified 4.28 GB Linux archive took 29m27s to download. Keep the
+        # replay allowance separate even when the producer uses its full budget.
+        download_minutes = 30
+        setup_and_replay_minutes = 15
         self.assertGreaterEqual(int(jobs['integration']['timeout-minutes']) * 60,
-                                wait_seconds + 60 * replay_minutes)
+                                wait_seconds + 60 * (download_minutes + setup_and_replay_minutes))
 
     def test_production_clock_code_is_linted_and_tested_and_msrv_checked(self):
         """Every other lane enables test-clock, so the release clock path had no lint or test."""
