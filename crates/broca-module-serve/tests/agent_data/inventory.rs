@@ -13,6 +13,12 @@ impl SessionDoor for ParkDoor {
     async fn durable_offset(&self, _: &str) -> Result<u64, SessionDoorError> {
         unreachable!()
     }
+    async fn digest(&self, _: &str, _: u64) -> Result<DoorDigest, SessionDoorError> {
+        unreachable!()
+    }
+    async fn read_stream(&self, _: &str, _: u64) -> Result<DoorPage, SessionDoorError> {
+        unreachable!()
+    }
     async fn export(&self, _: &str, _: &[u8]) -> Result<(), SessionDoorError> {
         unreachable!()
     }
@@ -91,6 +97,12 @@ impl SessionDoor for ParkExportDoor {
     async fn durable_offset(&self, _: &str) -> Result<u64, SessionDoorError> {
         self.covered.fetch_add(1, Ordering::SeqCst);
         Ok(0)
+    }
+    async fn digest(&self, _: &str, _: u64) -> Result<DoorDigest, SessionDoorError> {
+        unreachable!()
+    }
+    async fn read_stream(&self, _: &str, _: u64) -> Result<DoorPage, SessionDoorError> {
+        unreachable!()
     }
     async fn export(&self, _: &str, bytes: &[u8]) -> Result<(), SessionDoorError> {
         self.exporting.notify_one();
@@ -193,6 +205,12 @@ impl SessionDoor for ParkPrepareDoor {
         self.covers.fetch_add(1, Ordering::SeqCst);
         self.completed.notify_one();
         Ok(0)
+    }
+    async fn digest(&self, _: &str, _: u64) -> Result<DoorDigest, SessionDoorError> {
+        unreachable!()
+    }
+    async fn read_stream(&self, _: &str, _: u64) -> Result<DoorPage, SessionDoorError> {
+        unreachable!()
     }
     async fn export(&self, _: &str, _: &[u8]) -> Result<(), SessionDoorError> {
         unreachable!()

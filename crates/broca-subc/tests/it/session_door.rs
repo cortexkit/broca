@@ -664,3 +664,170 @@ async fn malformed_coverage_and_result_envelopes_are_unavailable() {
         assert_eq!(door.sent().len(), 1);
     }
 }
+
+fn scratch_file(bytes: &[u8]) -> PathBuf {
+    let path = broca_test_support::scratch_root().join(format!(
+        "door-checked-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::write(&path, bytes).unwrap();
+    path
+}
+
+/// A checked admission starts only at the durable end whose prefix the caller checked: a door
+/// that is already past it holds bytes nobody compared with the file.
+#[tokio::test]
+async fn checked_file_admission_refuses_a_door_end_it_did_not_check() {
+    let path = scratch_file(b"abc");
+    let door = FakeDoor::start(vec![offsets(2, 0)]).await;
+    let client = door.client(true).await;
+    let error = client
+        .admit_file_from(SESSION_REF, &path, 1, deadline())
+        .await
+        .unwrap_err();
+    assert!(error.message.contains("moved"), "{error}");
+    assert_eq!(error.door_code, None);
+    assert_eq!(
+        door.sent(),
+        vec![json!({"method": "session.offsets", "params": {"sessionRef": SESSION_REF}})]
+    );
+    std::fs::remove_file(path).unwrap();
+}
+
+/// Another writer that moves the door's end while a checked admission runs stops it: the bytes
+/// it added are unchecked. An unchecked admission resumes after them, as before.
+#[tokio::test]
+async fn checked_file_admission_stops_when_another_writer_moves_the_door() {
+    let path = scratch_file(b"abc");
+    let door = FakeDoor::start(vec![
+        offsets(1, 0),
+        Answer::Refuse(json!({"error": "offset_mismatch", "expectedOffset": 2})),
+        offsets(2, 0),
+    ])
+    .await;
+    let client = door.client(true).await;
+    let error = client
+        .admit_file_from(SESSION_REF, &path, 1, deadline())
+        .await
+        .unwrap_err();
+    assert!(error.message.contains("moved"), "{error}");
+    let sent = door.sent();
+    assert_eq!(sent.len(), 3);
+    assert_eq!(
+        sent[1],
+        json!({"method": "session.admit", "params": {"sessionRef": SESSION_REF, "fromOffset": 1, "bytes": "6263"}})
+    );
+    std::fs::remove_file(path).unwrap();
+}
+
+#[tokio::test]
+async fn checked_file_admission_sends_only_past_the_checked_end() {
+    let path = scratch_file(b"abc");
+    let door = FakeDoor::start(vec![offsets(1, 0), offsets(3, 0)]).await;
+    let client = door.client(true).await;
+    let coverage = client
+        .admit_file_from(SESSION_REF, &path, 1, deadline())
+        .await
+        .unwrap();
+    assert_eq!(coverage.durable_offset, 3);
+    assert_eq!(
+        door.sent()[1],
+        json!({"method": "session.admit", "params": {"sessionRef": SESSION_REF, "fromOffset": 1, "bytes": "6263"}})
+    );
+    std::fs::remove_file(path).unwrap();
+}
+
+/// `session.digest` names the end it hashes, retries a briefly unavailable door, and accepts
+/// only a lowercase SHA-256 for exactly the range it asked about.
+#[tokio::test]
+async fn digest_asks_for_the_checked_end_and_validates_the_answer() {
+    let door = FakeDoor::start(vec![
+        Answer::Refuse(json!({"error": "unavailable"})),
+        Answer::Result(json!({
+            "end": 3, "digest": DIGEST, "floor": 0,
+            "midstate": {"chaining": "0".repeat(64), "tail": ""},
+        })),
+    ])
+    .await;
+    let client = door.client(true).await;
+    let digest = client.digest(SESSION_REF, 3, deadline()).await.unwrap();
+    assert_eq!(
+        (digest.end, digest.digest.as_str(), digest.floor),
+        (3, DIGEST, 0)
+    );
+    let sent = door.sent();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0], sent[1]);
+    assert_eq!(
+        sent[0],
+        json!({"method": "session.digest", "params": {"sessionRef": SESSION_REF, "end": 3}})
+    );
+    for answer in [
+        json!({"end": 2, "digest": DIGEST, "floor": 0}),
+        json!({"end": 3, "digest": DIGEST.to_uppercase(), "floor": 0}),
+        json!({"end": 3, "digest": "short", "floor": 0}),
+        json!({"end": 3, "digest": DIGEST, "floor": 4}),
+        json!({"end": 3, "digest": DIGEST}),
+    ] {
+        let door = FakeDoor::start(vec![Answer::Result(answer)]).await;
+        let client = door.client(true).await;
+        client.digest(SESSION_REF, 3, deadline()).await.unwrap_err();
+    }
+    for refusal in [
+        json!({"error": "digest_unindexed"}),
+        json!({"error": "below_floor", "floor": 2}),
+        json!({"error": "offset_out_of_range", "streamEnd": 2}),
+    ] {
+        let code = refusal["error"].as_str().unwrap().to_owned();
+        let door = FakeDoor::start(vec![Answer::Refuse(refusal)]).await;
+        let client = door.client(true).await;
+        let error = client.digest(SESSION_REF, 3, deadline()).await.unwrap_err();
+        assert_eq!(error.door_code, Some(code));
+        assert_eq!(door.sent().len(), 1);
+    }
+}
+
+/// A plain read of the door's own stream carries no cut id and no digest, retries a briefly
+/// unavailable door, and checks its range like a cut-bound read.
+#[tokio::test]
+async fn stream_reads_are_unbound_and_range_checked() {
+    let door = FakeDoor::start(vec![
+        Answer::Refuse(json!({"error": "unavailable"})),
+        Answer::Result(json!({"bytes": "6263", "fromOffset": 1, "endOffset": 3, "streamEnd": 3})),
+    ])
+    .await;
+    let client = door.client(true).await;
+    let page = client
+        .read_stream(SESSION_REF, 1, 1_048_576, deadline())
+        .await
+        .unwrap();
+    assert_eq!(page.bytes, b"bc");
+    assert_eq!((page.end_offset, page.stream_end), (3, 3));
+    assert_eq!(
+        door.sent()[1],
+        json!({"method": "session.read", "params": {"sessionRef": SESSION_REF, "fromOffset": 1, "limit": 1_048_576}})
+    );
+    for answer in [
+        json!({"bytes": "62", "fromOffset": 1, "endOffset": 3, "streamEnd": 3}),
+        json!({"bytes": "6263", "fromOffset": 0, "endOffset": 3, "streamEnd": 3}),
+        json!({"bytes": "zz63", "fromOffset": 1, "endOffset": 3, "streamEnd": 3}),
+    ] {
+        let door = FakeDoor::start(vec![Answer::Result(answer)]).await;
+        let client = door.client(true).await;
+        client
+            .read_stream(SESSION_REF, 1, 1_048_576, deadline())
+            .await
+            .unwrap_err();
+    }
+    let door = FakeDoor::start(vec![]).await;
+    let client = door.client(true).await;
+    client
+        .read_stream(SESSION_REF, 0, 1_048_577, deadline())
+        .await
+        .unwrap_err();
+    assert!(door.sent().is_empty());
+}

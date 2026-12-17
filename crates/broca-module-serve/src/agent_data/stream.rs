@@ -157,6 +157,20 @@ mod tests {
         async fn durable_offset(&self, _: &str) -> Result<u64, SessionDoorError> {
             unreachable!()
         }
+        async fn digest(
+            &self,
+            _: &str,
+            _: u64,
+        ) -> Result<broca_subc::session_door::DoorDigest, SessionDoorError> {
+            unreachable!()
+        }
+        async fn read_stream(
+            &self,
+            _: &str,
+            _: u64,
+        ) -> Result<broca_subc::session_door::DoorPage, SessionDoorError> {
+            unreachable!()
+        }
         async fn export(&self, _: &str, _: &[u8]) -> Result<(), SessionDoorError> {
             unreachable!()
         }
@@ -206,6 +220,7 @@ mod tests {
                 )),
                 index: Arc::new(broca_store::SqliteStore::open_in_memory().unwrap()),
                 door: door.clone(),
+                streams: Default::default(),
             },
             door,
         )

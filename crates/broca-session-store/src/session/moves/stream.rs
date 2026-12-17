@@ -117,6 +117,46 @@ pub fn append_stream_file(path: &Path, prefix: u64, latest: &[u8]) -> Result<(u6
     Ok((end, hex(&digest_frame(&mut file, end)?)))
 }
 
+/// The lowercase hex SHA-256 of the stream file's first `end` bytes, the way the session door
+/// hashes its own copy (`session.digest`).
+pub fn prefix_digest(path: &Path, end: u64) -> Result<String, Error> {
+    let mut file = std::fs::File::open(path)?;
+    if file.metadata()?.len() < end {
+        return Err(invalid("cached stream is short"));
+    }
+    Ok(hex(&digest_frame(&mut file, end)?))
+}
+
+/// Where the stream file's first `end` bytes stop being whole, authenticated frames: `None`
+/// when they are the stream header and complete frames whose bodies match their hashes,
+/// ending exactly at `end`; otherwise the offset of the header or frame that fails or runs
+/// past `end`. The same walk as [`stream_prefix`], for bytes that came from somewhere else.
+pub fn frame_fault(path: &Path, end: u64) -> Result<Option<u64>, Error> {
+    let mut file = std::fs::File::open(path)?;
+    if file.metadata()?.len() < end || end < STREAM.len() as u64 {
+        return Ok(Some(0));
+    }
+    let mut magic = vec![0; STREAM.len()];
+    file.read_exact(&mut magic)?;
+    if magic != STREAM {
+        return Ok(Some(0));
+    }
+    let mut at = STREAM.len() as u64;
+    while at < end {
+        if end - at < 40 {
+            return Ok(Some(at));
+        }
+        let mut header = [0; 40];
+        file.read_exact(&mut header)?;
+        let len = u64::from_le_bytes(header[..8].try_into().unwrap());
+        if len > end - at - 40 || digest_frame(&mut file, len)? != header[8..] {
+            return Ok(Some(at));
+        }
+        at += 40 + len;
+    }
+    Ok(None)
+}
+
 pub fn planned_stream(path: &Path, prefix: u64, latest: &[u8]) -> Result<(u64, String), Error> {
     let mut hash = Sha256::new();
     if prefix != 0 {

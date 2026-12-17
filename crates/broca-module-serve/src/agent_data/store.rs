@@ -15,7 +15,7 @@ use broca_session_store::{
 };
 use broca_wire::agent_data::errors::RefusalCode;
 
-fn stream_lost(error: impl std::fmt::Debug) -> ErrorBody {
+pub(super) fn stream_lost(error: impl std::fmt::Debug) -> ErrorBody {
     tracing::warn!(error = ?error, "session move stream copy could not be verified");
     refusal(
         "unavailable",
@@ -80,6 +80,7 @@ impl Driver {
         use std::io::Write as _;
         let addr = SessionAddr(broca_core::session_addr(&plan.session));
         let path = self.root.join("session-store-moves/streams").join(&addr.0);
+        let _stream = self.streams.lock(&path).await;
         if let Some(prefix) = plan.store_prefix {
             let covered = self
                 .door
@@ -89,6 +90,11 @@ impl Driver {
             if moves::stream_prefix(&path, covered).map_err(stream_lost)? != prefix {
                 return Err(stream_lost("door prefix changed before freeze"));
             }
+            // The door's end can have moved since the plan, and its bytes below the end can
+            // differ from the copy's; appending to the copy then plans a stream the door won't
+            // seal. Only the bytes past `covered` are written below.
+            self.check_door_prefix(&plan.reference, &path, covered, op)
+                .await?;
             if prefix != 0 {
                 let file = std::fs::OpenOptions::new()
                     .write(true)
@@ -99,7 +105,7 @@ impl Driver {
                     .map_err(unavailable)?;
                 if prefix > covered {
                     self.door
-                        .export_file(&plan.reference, &path)
+                        .export_file(&plan.reference, &path, covered)
                         .await
                         .map_err(unavailable)?;
                 }
@@ -446,18 +452,27 @@ impl Driver {
         let cached = self.root.join("session-store-moves/streams").join(&addr.0);
         // A session that never moved has no cached stream; `diverged` compares it by its files.
         let streamless = op == Op::Diverged && !cached.exists();
+        let stream = if op == Op::Busy || streamless {
+            None
+        } else {
+            Some(self.streams.lock(&cached).await)
+        };
         let (bytes, end_offset, digest, store_prefix) = if op == Op::Busy || streamless {
             // A busy answer names only the session's state and format, never a stream.
             (Vec::new(), 0, String::new(), None)
         } else if op == Op::Prepare {
-            // The door's offsets carry no digest, so prepare checks only the local frame hashes.
-            // Import checks the whole-prefix digest returned by session.read {cutId}; admit
-            // sends only the suffix and cannot remotely compare already-covered bytes.
-            let covered = self
-                .door
-                .durable_offset(reference)
-                .await
-                .map_err(unavailable)?;
+            // Prepare reports the digest of the copy up to the door's durable end plus the new
+            // export, so the door's bytes below that end must be the copy's: they are checked,
+            // and the copy is repaired from the door when they differ. A cut frozen by another
+            // move is refused before anything changes, so its copy is left alone.
+            let covered = if freeze.as_ref().is_some_and(|freeze| freeze.cut_id != cut) {
+                self.door
+                    .durable_offset(reference)
+                    .await
+                    .map_err(unavailable)?
+            } else {
+                self.planned_door_end(reference, &cached, cut).await?
+            };
             let prefix = moves::stream_prefix(&cached, covered).map_err(stream_lost)?;
             let latest = moves::append_stream(&[], &export);
             let (end, digest) =
@@ -469,6 +484,7 @@ impl Driver {
                     .map_err(stream_lost)?;
             (bytes, end, digest, None)
         };
+        drop(stream);
         let mut divergence_reason = busy.map(str::to_owned);
         let divergence = if op == Op::Diverged {
             match self.incoming(reference, cut, op).await {

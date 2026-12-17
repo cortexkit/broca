@@ -75,6 +75,28 @@ impl subc_client_rs::ModuleHandler for DoorProvider {
                 file.sync_all().unwrap();
                 json!({"durableOffset":stream.len(),"cloudOffset":stream.len()})
             }
+            "session.digest" => {
+                let end = params["end"].as_u64().unwrap() as usize;
+                if end > stream.len() {
+                    return HandlerOutcome::Error {
+                        code: "offset_out_of_range".into(),
+                        message: "digest end is past the durable end".into(),
+                    };
+                }
+                json!({"end":end,"digest":broca_records::move_fence::digest(&stream[..end]),"floor":0})
+            }
+            "session.read" if params.get("cutId").is_none() => {
+                let from = params["fromOffset"].as_u64().unwrap() as usize;
+                let limit = params["limit"].as_u64().unwrap() as usize;
+                if !(1..=MAX_CALL_BYTES).contains(&limit) || from > stream.len() {
+                    return HandlerOutcome::Error {
+                        code: "offset_out_of_range".into(),
+                        message: "read starts past the durable end".into(),
+                    };
+                }
+                let end = stream.len().min(from.saturating_add(limit));
+                json!({"bytes":hex(&stream[from..end]),"fromOffset":from,"endOffset":end,"streamEnd":stream.len()})
+            }
             "session.read" => {
                 let cut = params["cutId"].as_str().unwrap();
                 contract::refs::CutId::new(cut).unwrap();
@@ -114,7 +136,10 @@ impl subc_client_rs::ModuleHandler for DoorProvider {
             }
             other => panic!("unexpected door op {other}"),
         };
-        if request["method"] == "session.read" && self.0.join("omit-digest").exists() {
+        if request["method"] == "session.read"
+            && params.get("cutId").is_some()
+            && self.0.join("omit-digest").exists()
+        {
             answer.as_object_mut().unwrap().remove("digest");
         }
         HandlerOutcome::Response(serde_json::to_vec(&json!({"result":answer})).unwrap())
@@ -141,6 +166,7 @@ fn supervised_fake_session_door() {
                 operations: vec![
                     "session.offsets".into(),
                     "session.admit".into(),
+                    "session.digest".into(),
                     "session.read".into(),
                 ],
             }])

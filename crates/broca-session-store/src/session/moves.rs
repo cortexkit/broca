@@ -355,7 +355,9 @@ pub use files::{
     abort, freeze, release, release_to_archive, save_stream, StagedCheck, StagedFiles,
 };
 mod stream;
-pub use stream::{append_stream_file, planned_stream, stream_file, stream_prefix};
+pub use stream::{
+    append_stream_file, frame_fault, planned_stream, prefix_digest, stream_file, stream_prefix,
+};
 
 #[cfg(test)]
 mod tests;

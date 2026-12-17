@@ -742,6 +742,54 @@ fn stream_frames_skip_old_exports_and_preserve_partial_admission_tails() {
     });
 }
 
+/// The walk a repaired stream copy must pass names the first frame that is damaged or runs
+/// past the checked end, and the prefix digest is the plain SHA-256 the door reports.
+#[test]
+fn frame_fault_names_the_first_bad_or_unfinished_frame() {
+    block_on(async {
+        let source = Root::new();
+        let store = LocalBackend::new(&source.0);
+        let deployment = DeploymentKey::new(7, &[4; 32]);
+        drop(history(&store, &deployment).await);
+        let (_, version) = store.read_head(&addr()).await.unwrap().unwrap();
+        let export = Export::pinned(&store, &addr(), version, "durable", &deployment)
+            .await
+            .unwrap();
+        let first = append_stream(&[], &export);
+        let second = append_stream(&first, &export);
+        let path = source.0.join("stream");
+        std::fs::write(&path, &second).unwrap();
+        let end = second.len() as u64;
+        assert_eq!(frame_fault(&path, end).unwrap(), None);
+        assert_eq!(frame_fault(&path, first.len() as u64).unwrap(), None);
+        assert_eq!(
+            prefix_digest(&path, first.len() as u64).unwrap(),
+            hex(&Sha256::digest(&first))
+        );
+        assert!(prefix_digest(&path, end + 1).is_err());
+        // A frame cut short by the checked end is named, as is a header cut short.
+        assert_eq!(
+            frame_fault(&path, end - 1).unwrap(),
+            Some(first.len() as u64)
+        );
+        assert_eq!(
+            frame_fault(&path, first.len() as u64 + 39).unwrap(),
+            Some(first.len() as u64)
+        );
+        assert_eq!(frame_fault(&path, 3).unwrap(), Some(0));
+        // A body byte that no longer matches its frame's hash is named by the frame's start.
+        let mut corrupted = second.clone();
+        corrupted[first.len() + 45] ^= 1;
+        std::fs::write(&path, &corrupted).unwrap();
+        assert_eq!(frame_fault(&path, end).unwrap(), Some(first.len() as u64));
+        assert_eq!(frame_fault(&path, first.len() as u64).unwrap(), None);
+        let mut header = second;
+        header[0] ^= 1;
+        std::fs::write(&path, &header).unwrap();
+        assert_eq!(frame_fault(&path, end).unwrap(), Some(0));
+    });
+}
+
 #[test]
 fn a_pinned_move_preserves_its_setup_names_after_another_key_loads() {
     block_on(async {

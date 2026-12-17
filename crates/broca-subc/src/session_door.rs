@@ -1,5 +1,7 @@
 //! ENGRAM's session-door client. Admits a frozen session log as hex-encoded opaque bytes and
-//! reads only sealed cuts, whose pages include the stream's sealed SHA-256 digest. Requests carry
+//! reads sealed cuts, whose pages include the stream's sealed SHA-256 digest. It can also hash
+//! and read back the door's own durable stream, so broca can check the bytes the door already
+//! holds against its local copy before it appends to them. Requests carry
 //! a session reference and byte offsets; the caller principal determines the stream, never a
 //! request field. Wire provenance: ENGRAM commit 50d65fc70ccc3e0082eaf1bde882ffaf7b2c2bcd on
 //! `integrate/session-door`.
@@ -21,6 +23,8 @@ use crate::connection::{RouteHandle, RouteOpenRetry, SubcConnection};
 pub const MAX_CALL_BYTES: usize = 1_048_576;
 const FIRST_BACKOFF: Duration = Duration::from_millis(50);
 const MAX_BACKOFF: Duration = Duration::from_secs(1);
+const END_MOVED: &str =
+    "session-door durable end moved past the checked prefix while admitting the stream";
 
 /// An unavailable door, retaining the door's refusal code when it supplied one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +77,27 @@ pub struct DoorRead {
     pub digest: String,
 }
 
+/// One page of the door's own durable stream, read without a cut (`session.read` with no
+/// `cutId`). It carries no digest: check what it returns against [`DoorDigest`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DoorPage {
+    pub bytes: Vec<u8>,
+    pub from_offset: u64,
+    pub end_offset: u64,
+    /// The door's durable end when it answered.
+    pub stream_end: u64,
+}
+
+/// The door's SHA-256 of its own stream `[0, end)` (`session.digest`). Bytes below `floor`
+/// can no longer be read back from the door.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DoorDigest {
+    pub end: u64,
+    pub digest: String,
+    pub floor: u64,
+}
+
 #[derive(Deserialize)]
 struct Reply<T> {
     result: T,
@@ -86,6 +111,15 @@ struct ReadReply {
     end_offset: u64,
     stream_end: u64,
     digest: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PageReply {
+    bytes: String,
+    from_offset: u64,
+    end_offset: u64,
+    stream_end: u64,
 }
 
 /// Uses a connection authenticated as the daemon-launched broca module. The daemon stamps that
@@ -140,6 +174,7 @@ impl SessionDoorClient {
             session_ref,
             log.len() as u64,
             "session-door durableOffset exceeds frozen log endOffset",
+            None,
             deadline,
             |from, end| std::future::ready(Ok(encode_hex(&log[from as usize..end as usize]))),
         )
@@ -156,6 +191,32 @@ impl SessionDoorClient {
         path: &std::path::Path,
         deadline: Instant,
     ) -> Result<DoorCoverage, SessionDoorError> {
+        self.admit_file_at(session_ref, path, None, deadline).await
+    }
+
+    /// Like [`Self::admit_file`], for a caller that has checked the door's bytes below
+    /// `verified` against the file (with [`Self::digest`]). The door's durable end must still be
+    /// `verified` when admission starts, and nothing else may advance it while this call
+    /// admits; otherwise it refuses without sending anything more. Bytes another writer added
+    /// are unchecked, and appending after them could seal a stream that differs from the file.
+    pub async fn admit_file_from(
+        &self,
+        session_ref: &str,
+        path: &std::path::Path,
+        verified: u64,
+        deadline: Instant,
+    ) -> Result<DoorCoverage, SessionDoorError> {
+        self.admit_file_at(session_ref, path, Some(verified), deadline)
+            .await
+    }
+
+    async fn admit_file_at(
+        &self,
+        session_ref: &str,
+        path: &std::path::Path,
+        verified: Option<u64>,
+        deadline: Instant,
+    ) -> Result<DoorCoverage, SessionDoorError> {
         let path = path.to_owned();
         let (file, len) = blocking(move || {
             let file = std::fs::File::open(&path)?;
@@ -167,6 +228,7 @@ impl SessionDoorClient {
             session_ref,
             len,
             "durable stream end exceeds local stream copy",
+            verified,
             deadline,
             |from, end| {
                 let file = Arc::clone(&file);
@@ -186,12 +248,14 @@ impl SessionDoorClient {
     /// Send `[durable end, len)` of a stream to `session.admit`, one chunk of at most
     /// [`MAX_CALL_BYTES`] per call, resuming from the door's durable end. `hex_chunk(from, end)`
     /// supplies the hex of the stream's bytes `[from, end)`. `overrun` names the error when the
-    /// door's durable end lies past `len`.
+    /// door's durable end lies past `len`. With `verified`, admission starts only at that
+    /// durable end and stops when another writer moves the door's end.
     async fn admit_chunks<F, Fut>(
         &self,
         session_ref: &str,
         len: u64,
         overrun: &'static str,
+        verified: Option<u64>,
         deadline: Instant,
         mut hex_chunk: F,
     ) -> Result<DoorCoverage, SessionDoorError>
@@ -200,6 +264,9 @@ impl SessionDoorClient {
         Fut: std::future::Future<Output = Result<String, SessionDoorError>>,
     {
         let mut coverage = self.offsets(session_ref, deadline).await?;
+        if verified.is_some_and(|verified| verified != coverage.durable_offset) {
+            return Err(unavailable(END_MOVED));
+        }
         let mut offset = coverage.durable_offset;
         let mut mismatch_backoff = FIRST_BACKOFF;
         loop {
@@ -247,6 +314,8 @@ impl SessionDoorClient {
                     }
                     if coverage.durable_offset == offset {
                         backoff(deadline, &mut mismatch_backoff, &error).await?;
+                    } else if verified.is_some() {
+                        return Err(unavailable(END_MOVED));
                     }
                     offset = coverage.durable_offset;
                 }
@@ -273,12 +342,7 @@ impl SessionDoorClient {
             "sessionRef": session_ref, "fromOffset": from_offset, "limit": limit, "cutId": cut_id,
         }), deadline).await?.map_err(|error| refused(&error))?;
         let reply: ReadReply = decode(answer)?;
-        if reply.digest.len() != 64
-            || !reply
-                .digest
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
+        if !is_digest(&reply.digest) {
             return Err(unavailable(
                 "session.read returned an invalid sealed digest",
             ));
@@ -304,6 +368,97 @@ impl SessionDoorClient {
             stream_end: reply.stream_end,
             digest: reply.digest,
         })
+    }
+
+    /// The door's SHA-256 of its own stream `[0, end)`. `end` should be a durable end the
+    /// door answered, which is always a record end; the door refuses any other offset
+    /// (`digest_unindexed`). Retries a door that is briefly `unavailable`.
+    pub async fn digest(
+        &self,
+        session_ref: &str,
+        end: u64,
+        deadline: Instant,
+    ) -> Result<DoorDigest, SessionDoorError> {
+        let answer = self
+            .call_retrying(
+                "session.digest",
+                json!({"sessionRef": session_ref, "end": end}),
+                deadline,
+            )
+            .await?
+            .map_err(|error| refused(&error))?;
+        let reply: DoorDigest = decode(answer)?;
+        if !is_digest(&reply.digest) {
+            return Err(unavailable("session.digest returned an invalid digest"));
+        }
+        if reply.end != end || reply.floor > end {
+            return Err(unavailable("session.digest answered for another range"));
+        }
+        Ok(reply)
+    }
+
+    /// Read one page of the door's own durable stream, not bound to any cut. The page has no
+    /// digest, so the caller checks the bytes it assembles against [`Self::digest`]. Retries a
+    /// door that is briefly `unavailable`.
+    pub async fn read_stream(
+        &self,
+        session_ref: &str,
+        from_offset: u64,
+        limit: usize,
+        deadline: Instant,
+    ) -> Result<DoorPage, SessionDoorError> {
+        if limit == 0 || limit > MAX_CALL_BYTES {
+            return Err(unavailable(format!(
+                "session.read limit must be in 1..={MAX_CALL_BYTES}"
+            )));
+        }
+        let answer = self
+            .call_retrying(
+                "session.read",
+                json!({"sessionRef": session_ref, "fromOffset": from_offset, "limit": limit}),
+                deadline,
+            )
+            .await?
+            .map_err(|error| refused(&error))?;
+        let reply: PageReply = decode(answer)?;
+        let bytes = decode_hex(&reply.bytes)
+            .ok_or_else(|| unavailable("session.read returned invalid hex bytes"))?;
+        if reply.from_offset != from_offset
+            || from_offset > reply.stream_end
+            || reply.end_offset
+                != from_offset
+                    .checked_add(bytes.len() as u64)
+                    .ok_or_else(|| unavailable("session.read offset overflow"))?
+            || bytes.len() as u64 != (reply.stream_end - from_offset).min(limit as u64)
+        {
+            return Err(unavailable(
+                "session.read returned inconsistent byte range offsets",
+            ));
+        }
+        Ok(DoorPage {
+            bytes,
+            from_offset,
+            end_offset: reply.end_offset,
+            stream_end: reply.stream_end,
+        })
+    }
+
+    /// [`Self::call`], also retrying the door's `unavailable` until `deadline`.
+    async fn call_retrying(
+        &self,
+        method: &str,
+        params: Value,
+        deadline: Instant,
+    ) -> Result<Result<Value, subc_protocol::ErrorBody>, SessionDoorError> {
+        let mut delay = FIRST_BACKOFF;
+        loop {
+            match self.call(method, params.clone(), deadline).await? {
+                Err(error) if error.code == "unavailable" => {
+                    backoff(deadline, &mut delay, &error).await?;
+                }
+                answer => return Ok(answer),
+            }
+        }
     }
 
     async fn call(
@@ -464,6 +619,14 @@ async fn blocking<T: Send + 'static>(
         .await
         .map_err(|error| unavailable(error.to_string()))?
         .map_err(|error| unavailable(error.to_string()))
+}
+
+/// A lowercase hex SHA-256, as the door spells digests.
+fn is_digest(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn encode_hex(bytes: &[u8]) -> String {

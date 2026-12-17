@@ -5,7 +5,7 @@ use broca_module_serve::{
     serve::{self, VaultGauge},
 };
 use broca_protocol::BindIdentity;
-use broca_subc::session_door::{DoorRead, SessionDoorError, MAX_CALL_BYTES};
+use broca_subc::session_door::{DoorDigest, DoorPage, DoorRead, SessionDoorError, MAX_CALL_BYTES};
 use broca_wire::agent_data as contract;
 use serde_json::{json, Value};
 use std::{
@@ -32,10 +32,16 @@ fn root(tag: &str) -> PathBuf {
 #[derive(Default)]
 struct FakeDoor {
     streams: Mutex<BTreeMap<String, Vec<u8>>>,
+    /// Where each admission call ended, per ref: the record ends `session.digest` accepts,
+    /// besides the stream's current end.
+    record_ends: Mutex<BTreeMap<String, std::collections::BTreeSet<u64>>>,
     sealed: Mutex<BTreeMap<(String, String), Vec<u8>>>,
     refusal: Mutex<Option<String>>,
     digest: Mutex<Option<String>>,
     calls: AtomicUsize,
+    /// `session.digest` calls, and plain reads of the door's own stream.
+    digests: AtomicUsize,
+    stream_reads: AtomicUsize,
     read_limit: AtomicUsize,
     drift: AtomicBool,
     fail_cover_once: AtomicBool,
@@ -75,11 +81,80 @@ impl SessionDoor for FakeDoor {
     }
     async fn export(&self, reference: &str, bytes: &[u8]) -> Result<(), SessionDoorError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        // Like Engram's admission, only the bytes past the door's durable end are taken, one
+        // record per call of at most `MAX_CALL_BYTES`; the bytes below it are never compared.
         let mut streams = self.streams.lock().unwrap();
         let local = streams.entry(reference.into()).or_default();
-        assert!(bytes.starts_with(local));
-        *local = bytes.to_vec();
+        if bytes.len() < local.len() {
+            return Err(SessionDoorError {
+                door_code: None,
+                message: "durable stream end exceeds local stream copy".into(),
+            });
+        }
+        let mut ends = self.record_ends.lock().unwrap();
+        let ends = ends.entry(reference.into()).or_default();
+        while local.len() < bytes.len() {
+            let end = bytes.len().min(local.len() + MAX_CALL_BYTES);
+            local.extend_from_slice(&bytes[local.len()..end]);
+            ends.insert(end as u64);
+        }
         Ok(())
+    }
+    async fn digest(&self, reference: &str, end: u64) -> Result<DoorDigest, SessionDoorError> {
+        self.digests.fetch_add(1, Ordering::SeqCst);
+        let streams = self.streams.lock().unwrap();
+        let stream = streams.get(reference).map_or(&[][..], Vec::as_slice);
+        let refuse = |code: &str| SessionDoorError {
+            door_code: Some(code.into()),
+            message: format!("session.digest refused: {code}"),
+        };
+        if end > stream.len() as u64 {
+            return Err(refuse("offset_out_of_range"));
+        }
+        let indexed = end == 0
+            || end == stream.len() as u64
+            || self
+                .record_ends
+                .lock()
+                .unwrap()
+                .get(reference)
+                .is_some_and(|ends| ends.contains(&end));
+        if !indexed {
+            return Err(refuse("digest_unindexed"));
+        }
+        Ok(DoorDigest {
+            end,
+            digest: broca_records::move_fence::digest(&stream[..end as usize]),
+            floor: 0,
+        })
+    }
+    async fn read_stream(
+        &self,
+        reference: &str,
+        offset: u64,
+    ) -> Result<DoorPage, SessionDoorError> {
+        self.stream_reads.fetch_add(1, Ordering::SeqCst);
+        let streams = self.streams.lock().unwrap();
+        let stream = streams.get(reference).map_or(&[][..], Vec::as_slice);
+        if offset > stream.len() as u64 {
+            return Err(SessionDoorError {
+                door_code: Some("offset_out_of_range".into()),
+                message: "session.read refused: offset_out_of_range".into(),
+            });
+        }
+        let configured = self.read_limit.load(Ordering::SeqCst);
+        let limit = if configured == 0 {
+            MAX_CALL_BYTES
+        } else {
+            configured
+        };
+        let end = stream.len().min(offset as usize + limit);
+        Ok(DoorPage {
+            bytes: stream[offset as usize..end].to_vec(),
+            from_offset: offset,
+            end_offset: end as u64,
+            stream_end: stream.len() as u64,
+        })
     }
     async fn read(
         &self,
@@ -1222,6 +1297,8 @@ mod inventory;
 mod activation;
 #[path = "agent_data/archive.rs"]
 mod archive;
+#[path = "agent_data/door_prefix.rs"]
+mod door_prefix;
 #[path = "agent_data/store_moves.rs"]
 mod store_moves;
 

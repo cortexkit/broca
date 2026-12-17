@@ -20,7 +20,9 @@ use broca_module::{
     LineageRegistry,
 };
 use broca_protocol::BindIdentity;
-use broca_subc::session_door::{DoorRead, SessionDoorClient, SessionDoorError, MAX_CALL_BYTES};
+use broca_subc::session_door::{
+    DoorDigest, DoorPage, DoorRead, SessionDoorClient, SessionDoorError, MAX_CALL_BYTES,
+};
 use broca_wire::agent_data::{self as contract, errors::ErrorBody, refs::Refs, Op};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -35,11 +37,16 @@ fn unavailable(error: impl std::fmt::Display) -> ErrorBody {
 /// the participant checks the complete stream's size, metadata and sealed digest.
 #[async_trait::async_trait]
 pub trait SessionDoor: Send + Sync {
+    /// Admit the stream file at `path`, resuming at the door's durable end. `verified` is the
+    /// durable end below which the caller checked the door's bytes against the file; the door
+    /// must not have moved past it, nor move while this admits.
     async fn export_file(
         &self,
         reference: &str,
         path: &std::path::Path,
+        verified: u64,
     ) -> Result<(), SessionDoorError> {
+        let _ = verified;
         let bytes = std::fs::read(path).map_err(|error| SessionDoorError {
             message: error.to_string(),
             door_code: None,
@@ -49,6 +56,12 @@ pub trait SessionDoor: Send + Sync {
     /// The door's durable byte end for `reference`: where an export resumes. Zero for a ref the
     /// door has never seen.
     async fn durable_offset(&self, reference: &str) -> Result<u64, SessionDoorError>;
+    /// The door's SHA-256 of its own stream `[0, end)`, where `end` is a durable end it
+    /// answered.
+    async fn digest(&self, reference: &str, end: u64) -> Result<DoorDigest, SessionDoorError>;
+    /// One page of the door's own durable stream from `offset`, bound to no cut.
+    async fn read_stream(&self, reference: &str, offset: u64)
+        -> Result<DoorPage, SessionDoorError>;
     async fn export(&self, reference: &str, bytes: &[u8]) -> Result<(), SessionDoorError>;
     async fn read(
         &self,
@@ -63,15 +76,44 @@ impl SessionDoor for SessionDoorClient {
         &self,
         reference: &str,
         path: &std::path::Path,
+        verified: u64,
     ) -> Result<(), SessionDoorError> {
-        self.admit_file(reference, path, Instant::now() + Duration::from_secs(120))
-            .await
-            .map(|_| ())
+        self.admit_file_from(
+            reference,
+            path,
+            verified,
+            Instant::now() + Duration::from_secs(120),
+        )
+        .await
+        .map(|_| ())
     }
     async fn durable_offset(&self, reference: &str) -> Result<u64, SessionDoorError> {
         self.offsets(reference, Instant::now() + Duration::from_secs(60))
             .await
             .map(|c| c.durable_offset)
+    }
+    async fn digest(&self, reference: &str, end: u64) -> Result<DoorDigest, SessionDoorError> {
+        SessionDoorClient::digest(
+            self,
+            reference,
+            end,
+            Instant::now() + Duration::from_secs(60),
+        )
+        .await
+    }
+    async fn read_stream(
+        &self,
+        reference: &str,
+        offset: u64,
+    ) -> Result<DoorPage, SessionDoorError> {
+        SessionDoorClient::read_stream(
+            self,
+            reference,
+            offset,
+            MAX_CALL_BYTES,
+            Instant::now() + Duration::from_secs(60),
+        )
+        .await
     }
     async fn export(&self, reference: &str, bytes: &[u8]) -> Result<(), SessionDoorError> {
         self.admit(reference, bytes, Instant::now() + Duration::from_secs(120))
@@ -117,6 +159,7 @@ impl AgentDataService {
             root: root.clone(),
             index: index.clone(),
             door,
+            streams: Default::default(),
         });
         let inventory_readiness = registry.set_session_inventory_readiness(Arc::new(
             crate::session_inventory::SessionInventory::with_inventory(root.clone(), index.clone()),
@@ -141,6 +184,7 @@ impl AgentDataService {
             root: root.clone(),
             index: index.clone(),
             door,
+            streams: Default::default(),
         });
         let inventory_readiness = registry.set_session_inventory_readiness(Arc::new(
             crate::session_inventory::SessionInventory::new(root.clone(), index.clone()),
@@ -291,8 +335,14 @@ struct Driver {
     root: PathBuf,
     index: Arc<dyn broca_core::SessionInventory>,
     door: Arc<dyn SessionDoor>,
+    /// One lock per session's cached move stream (`session-store-moves/streams/<addr>`). A
+    /// move's plan reads the copy, and may repair it from the door, before the move holds the
+    /// session; the lock keeps that from interleaving with another move rewriting or admitting
+    /// the same file.
+    streams: door_prefix::StreamLocks,
 }
 
+mod door_prefix;
 mod snapshot;
 mod store;
 mod stream;
@@ -658,15 +708,21 @@ impl MoveDriver for Driver {
                 harness: header.triple.harness,
                 session: header.triple.session,
             };
+            let path = self
+                .root
+                .join("session-store-moves/streams")
+                .join(broca_core::session_addr(&session));
+            let _stream = self.streams.lock(&path).await;
+            let verified = self
+                .door
+                .durable_offset(reference)
+                .await
+                .map_err(unavailable)?;
+            self.check_door_prefix(reference, &path, verified, Op::Export)
+                .await?;
             return self
                 .door
-                .export_file(
-                    reference,
-                    &self
-                        .root
-                        .join("session-store-moves/streams")
-                        .join(broca_core::session_addr(&session)),
-                )
+                .export_file(reference, &path, verified)
                 .await
                 .map_err(unavailable);
         }
@@ -902,6 +958,12 @@ mod operational_port_tests {
         async fn durable_offset(&self, _: &str) -> Result<u64, SessionDoorError> {
             panic!("inventory must not cover remote data")
         }
+        async fn digest(&self, _: &str, _: u64) -> Result<DoorDigest, SessionDoorError> {
+            panic!("inventory must not hash remote data")
+        }
+        async fn read_stream(&self, _: &str, _: u64) -> Result<DoorPage, SessionDoorError> {
+            panic!("inventory must not read remote data")
+        }
         async fn export(&self, _: &str, _: &[u8]) -> Result<(), SessionDoorError> {
             panic!("inventory must not export remote data")
         }
@@ -1033,6 +1095,7 @@ mod operational_port_tests {
                     root: root.clone(),
                     index: index.clone(),
                     door: Arc::new(NoDoor),
+                    streams: Default::default(),
                 };
                 assert!(!driver.local_sessions(&refs).unreadable.is_empty());
                 index.rebuild_inventory(&root).unwrap();

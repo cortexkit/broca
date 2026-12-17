@@ -27,6 +27,20 @@ impl SessionDoor for NoDoor {
     async fn durable_offset(&self, _: &str) -> Result<u64, SessionDoorError> {
         unreachable!("a busy probe does not contact the door")
     }
+    async fn digest(
+        &self,
+        _: &str,
+        _: u64,
+    ) -> Result<broca_subc::session_door::DoorDigest, SessionDoorError> {
+        unreachable!("a busy probe does not contact the door")
+    }
+    async fn read_stream(
+        &self,
+        _: &str,
+        _: u64,
+    ) -> Result<broca_subc::session_door::DoorPage, SessionDoorError> {
+        unreachable!("a busy probe does not contact the door")
+    }
     async fn export(&self, _: &str, _: &[u8]) -> Result<(), SessionDoorError> {
         unreachable!("a busy probe does not contact the door")
     }
@@ -64,6 +78,7 @@ async fn busy_refuses_when_the_head_disappears_after_the_first_read() {
         root,
         index: Arc::new(broca_store::SqliteStore::open_in_memory().unwrap()),
         door: Arc::new(NoDoor),
+        streams: Default::default(),
     };
 
     // Retention removes the current head first. Delete it after planning has read it but
