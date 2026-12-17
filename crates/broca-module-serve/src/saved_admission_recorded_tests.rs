@@ -7,6 +7,9 @@ use broca_session_store::backend::SessionBackend;
 
 const ADDR: &str = "0123456789abcdef";
 
+#[path = "moved_spending_replay_tests.rs"]
+mod moved_spending_replay;
+
 impl Rig {
     /// The session as it reopens from `backend`.
     async fn reopened(backend: &'static MemoryBackend) -> Session<&'static MemoryBackend> {
