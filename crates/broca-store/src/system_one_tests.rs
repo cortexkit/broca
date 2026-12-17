@@ -531,17 +531,33 @@ fn paid_outcome_and_outbox_survive_reopen_and_publish_only_once() {
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].fact.run_id.as_deref(), Some("run"));
     assert_eq!(pending[0].fact.usage.input_tokens, Some(100));
+    assert_eq!(
+        pending[0].fact.charge_basis,
+        Some(broca_core::ChargeBasis::MeteredApi)
+    );
+    assert_eq!(pending[0].fact.charge_basis_mapping_version, Some(5));
+    assert_eq!(
+        pending[0].fact.charge_basis_overrides.as_deref(),
+        Some("none")
+    );
     use crate::export_index::SystemOneFactEmission;
     assert_eq!(
         export.emit_system_one_fact(&pending[0].fact).unwrap(),
         SystemOneFactEmission::Inserted
     );
     drop(export);
+    drop(store);
     // A crash after export committed but before the outbox was acknowledged replays the same
     // bytes. The unique export identity, not an in-memory sent flag, makes that replay harmless.
     let export = crate::SqliteStore::open(&export_path).unwrap();
+    let store = SystemOneStore::open(&path).unwrap();
+    let reopened_pending = store.pending_facts().unwrap();
+    assert_eq!(reopened_pending.len(), 1);
+    assert_eq!(reopened_pending[0].fact, pending[0].fact);
     assert_eq!(
-        export.emit_system_one_fact(&pending[0].fact).unwrap(),
+        export
+            .emit_system_one_fact(&reopened_pending[0].fact)
+            .unwrap(),
         SystemOneFactEmission::AlreadyPresent
     );
     let page = export.read_export_page(None, 100).unwrap();
@@ -591,4 +607,103 @@ fn paid_outcome_and_outbox_survive_reopen_and_publish_only_once() {
         SystemOneFactEmission::Inserted
     );
     assert_eq!(export.read_export_page(None, 100).unwrap().facts.len(), 2);
+}
+
+#[test]
+fn usage_reader_rejects_the_whole_pending_outbox_on_every_read() {
+    let path = scratch("mixed-outbox");
+    let store = SystemOneStore::open(&path).unwrap();
+    let context = FactContext {
+        source_instance_id: "synthetic-source".into(),
+        provider: "typesafe".into(),
+        model: "jev-1.13.0".into(),
+        auth_selection: Some("apikey:typesafe:synthetic".into()),
+        account_ref: Some("synthetic".into()),
+        charge_basis: broca_core::ChargeBasis::MeteredApi,
+        charge_basis_mapping_version: 5,
+        charge_basis_overrides: "none".into(),
+        spend_nanos: 42,
+    };
+    for batch_id in ["stamped", "unstamped", "partial"] {
+        assert_eq!(
+            store
+                .claim(&claim(batch_id, "digest", None, "owner", 1))
+                .unwrap(),
+            Claimed::Fresh
+        );
+        assert!(store
+            .record_paid(
+                ROLE,
+                batch_id,
+                "owner",
+                &answered(0, "{}", Some(10)),
+                &PaidRecord {
+                    now_ms: 2,
+                    spend_nanos: 42,
+                    fact: Some(&context),
+                }
+            )
+            .unwrap());
+    }
+    let pending = store.pending_facts().unwrap();
+    assert_eq!(pending.len(), 3);
+    let write = |store: &SystemOneStore, index: usize, keys: &[&str]| {
+        let fact = &pending[index].fact;
+        let mut row = serde_json::to_value(fact).unwrap();
+        for key in keys {
+            assert!(row.as_object_mut().unwrap().remove(*key).is_some());
+        }
+        store
+            .lock()
+            .execute(
+                "UPDATE usage_outbox SET fact_json=?2 WHERE fact_id=?1",
+                rusqlite::params![fact.fact_id, row.to_string()],
+            )
+            .unwrap();
+    };
+    write(
+        &store,
+        1,
+        &[
+            "charge_basis",
+            "charge_basis_mapping_version",
+            "charge_basis_overrides",
+        ],
+    );
+    drop(store);
+
+    let store = SystemOneStore::open(&path).unwrap();
+    let mixed = store.pending_facts().unwrap();
+    assert_eq!(mixed.len(), 3);
+    let mut unstamped = pending[1].fact.clone();
+    unstamped.charge_basis = None;
+    unstamped.charge_basis_mapping_version = None;
+    unstamped.charge_basis_overrides = None;
+    assert_eq!(mixed[0].fact, pending[0].fact);
+    assert_eq!(mixed[1].fact, unstamped);
+    assert_eq!(mixed[1].spend_nanos, 42);
+
+    write(&store, 2, &["charge_basis_overrides"]);
+    let snapshot = || {
+        let conn = store.lock();
+        let mut statement = conn
+            .prepare("SELECT fact_json, spend_nanos FROM usage_outbox ORDER BY rowid")
+            .unwrap();
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .unwrap();
+        rows.collect::<rusqlite::Result<Vec<_>>>().unwrap()
+    };
+    let before = snapshot();
+    for _ in 0..2 {
+        let result = store.pending_facts();
+        assert!(
+            matches!(result, Err(error) if error.to_string().contains("invalid charge basis field group"))
+        );
+        assert_eq!(snapshot(), before);
+    }
+    drop(store);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }

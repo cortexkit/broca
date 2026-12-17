@@ -210,7 +210,10 @@ mod tests {
             RunId("fork:1c5eb44ba863f5575b157804a784d72aee9e330ad3e7d5d8806e99272eabd6a0".into())
         );
         assert_eq!(segment.session, fork);
-        assert_eq!(segment.charge_basis, ChargeBasis::SubscriptionIncluded);
+        assert_eq!(
+            segment.charge_basis,
+            Some(ChargeBasis::SubscriptionIncluded)
+        );
         assert_eq!(segment.account_ref.as_deref(), Some("synthetic-account"));
         assert_eq!(
             (segment.provider.as_str(), segment.model.as_str()),

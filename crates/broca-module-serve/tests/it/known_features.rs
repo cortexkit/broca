@@ -23,16 +23,17 @@ fn known_features_prints_the_sorted_table_and_nothing_else() {
     .unwrap();
     assert!(output.status.success(), "{output:?}");
 
-    let mut expected = broca_records::floor::KNOWN_FEATURES.to_vec();
+    let mut expected: Vec<_> = broca_records::floor::placement_features().collect();
     expected.sort_unstable();
     let expected: String = expected.iter().map(|name| format!("{name}\n")).collect();
     assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
     // Also compare with a literal list: deriving both the probe output and the expectation
-    // from `KNOWN_FEATURES` alone would let an unintended table change pass unnoticed.
+    // from the helper alone would let an unintended table change pass unnoticed.
     assert_eq!(
         expected,
-        "record-fields/v1\nrecord-fields/v10\nrecord-fields/v11\nrecord-fields/v12\nrecord-fields/v13\nrecord-fields/v2\nrecord-fields/v3\nrecord-fields/v4\nrecord-fields/v5\nrecord-fields/v6\nrecord-fields/v7\nrecord-fields/v8\nrecord-fields/v9\nsession-storage/v1\ntool-routes/v1\n"
+        "record-fields/v1\nrecord-fields/v10\nrecord-fields/v11\nrecord-fields/v12\nrecord-fields/v13\nrecord-fields/v2\nrecord-fields/v3\nrecord-fields/v4\nrecord-fields/v5\nrecord-fields/v6\nrecord-fields/v7\nrecord-fields/v8\nrecord-fields/v9\nsession-storage/v1\ntool-routes/v1\nusage-facts/v1\n"
     );
+    assert!(!broca_records::floor::KNOWN_FEATURES.contains(&"usage-facts/v1"));
     assert!(output.stderr.is_empty(), "{:?}", output.stderr);
     assert!(
         !data_home.exists(),

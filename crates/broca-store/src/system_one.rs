@@ -835,9 +835,9 @@ impl SystemOneStore {
                 agent_id,
                 run_id,
                 flow_id,
-                charge_basis: context.charge_basis,
-                charge_basis_mapping_version: context.charge_basis_mapping_version,
-                charge_basis_overrides: context.charge_basis_overrides.clone(),
+                charge_basis: Some(context.charge_basis),
+                charge_basis_mapping_version: Some(context.charge_basis_mapping_version),
+                charge_basis_overrides: Some(context.charge_basis_overrides.clone()),
                 usage: SystemOneUsage {
                     input_tokens: outcome.input_tokens,
                     output_tokens: outcome.output_tokens,

@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 
 pub mod attempt;
 mod fact_session;
+pub(crate) mod fact_wire;
 pub mod input;
 
 pub use input::{BillingEvent, BillingRecord};
@@ -124,9 +125,10 @@ where
     }
 }
 
+fact_wire::usage_fact! {
 /// One maximal run of records with a homogeneous billing identity.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SpendSegment {
+#[serde(rename = "SpendSegment")]
+pub struct SpendSegment (legacy_overrides = true) {
     pub run_id: RunId,
     /// The agent ID from the scope saved on `RunStarted`, never inferred from a session name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -170,17 +172,7 @@ pub struct SpendSegment {
     /// Opaque workload class declared by the caller and frozen at run admission.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_class: Option<String>,
-    pub charge_basis: ChargeBasis,
-    /// The shipped charge-basis table version of the build that wrote this fact. Local
-    /// configuration never raises it; see `charge_basis_overrides` for local rows.
-    pub charge_basis_mapping_version: u32,
-    /// Which local override rows were applied on top of the shipped table:
-    /// `"none"` means none were (exactly the shipped table); any other value is a 64-character
-    /// lowercase hex SHA-256 identifying the override rows. ABSENT only on facts written
-    /// before this field existed -- the producer always sets it, so absence alone carries
-    /// that meaning and stored facts keep their exact bytes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub charge_basis_overrides: Option<String>,
+    charge_basis_group,
     /// Identifies the frozen usage interpretation under which this segment was normalized.
     ///
     /// To find xAI facts affected by the pre-v2 undercount, use:
@@ -251,6 +243,7 @@ pub struct SpendSegment {
     /// their segment.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub usage_in_attempts: bool,
+}
 }
 
 /// One model's share of one step's billed usage, as a segment counted it: the unit an attempt
@@ -514,8 +507,8 @@ impl OpenRun {
             vault_request,
             account_decision,
             work_class,
-            charge_basis,
-            charge_basis_mapping_version: mapping_version,
+            charge_basis: Some(charge_basis),
+            charge_basis_mapping_version: Some(mapping_version),
             charge_basis_overrides: Some(charge_basis_overrides),
             usage_policy_version: usage_policy_version(&self.config.frozen_render_config),
             usage: self.usage,
@@ -975,8 +968,8 @@ fn warm_segment<R: ChargeBasisResolver>(
             .and_then(|selection| selection.account_decision.as_ref())
             .map(|decision| decision.path.clone()),
         work_class: config.work_class.clone(),
-        charge_basis,
-        charge_basis_mapping_version: mapping_version,
+        charge_basis: Some(charge_basis),
+        charge_basis_mapping_version: Some(mapping_version),
         charge_basis_overrides: Some(resolver.charge_basis_overrides()),
         usage_policy_version: usage_policy_version(&config.frozen_render_config),
         usage,

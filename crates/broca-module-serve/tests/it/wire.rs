@@ -825,7 +825,7 @@ async fn retired_usage_export_is_unknown_and_terminal_facts_remain() {
     assert_eq!(page.facts.len(), 1);
     assert_eq!(
         page.facts[0].segment.as_session().unwrap().charge_basis,
-        ChargeBasis::Unknown
+        Some(ChargeBasis::Unknown)
     );
     assert_eq!(page.facts[0].segment.as_session().unwrap().session, session);
     drop(cwriter);

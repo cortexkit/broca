@@ -561,7 +561,7 @@ async fn the_cut_attempt_gets_an_export_fact_with_unknown_usage_once_the_run_end
     assert_eq!(cut.account_ref, resent.account_ref);
     assert_eq!(
         cut.charge_basis,
-        broca_core::ChargeBasis::SubscriptionIncluded
+        Some(broca_core::ChargeBasis::SubscriptionIncluded)
     );
     assert_eq!(cut.charge_basis, resent.charge_basis);
     assert_eq!((resent.step_id, resent.attempt), (1, 1));

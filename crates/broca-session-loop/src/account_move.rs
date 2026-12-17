@@ -261,8 +261,11 @@ pub(crate) async fn at_wall<W: Writer, P, T>(
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct QuotaWall {
     pub attempt_seq: u64,
-    /// A routing approval covers the move, not a step exempted on the first sign-in.
-    /// Earlier pauses did not distinguish an exemption from a completed check.
+    /// Whether the runner checked this step against the spending limit before the quota wall.
+    /// `Some(true)`: it did. `Some(false)`: the first sign-in was exempt (plan-covered), so the
+    /// step was never checked, and routing approving the account move does not count as a
+    /// check; the step is checked on the new sign-in before it is sent. `None`: a pause written
+    /// before this field existed, treated as checked, as those builds did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_checked: Option<bool>,
     account: Option<String>,

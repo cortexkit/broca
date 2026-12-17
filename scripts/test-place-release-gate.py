@@ -1121,6 +1121,29 @@ else:
         self.assertIn("cannot read the floor", result.stderr)
         self.assertEqual(self.dest.read_bytes(), self.deployed_bytes)
 
+    def test_usage_facts_floor_requires_the_unstamped_fact_reader(self) -> None:
+        self.deploy(signed="adhoc,runtime")
+        previous = [f"record-fields/v{n}" for n in range(1, 14)]
+        previous += ["session-storage/v1", "tool-routes/v1"]
+        reader = sorted([*previous, "usage-facts/v1"])
+
+        # After the writer raises the floor, only builds that read unstamped facts can place.
+        self.floor.write_text("\n".join(reader) + "\n")
+        stub_binary(self.staged, signed="adhoc,runtime", features=previous)
+        refused = self.place()
+        self.assert_refused(refused, "feature-floor")
+        self.assertIn("does not know: usage-facts/v1", refused.stderr)
+
+        stub_binary(self.staged, signed="adhoc,runtime", features=reader)
+        placed = self.place()
+        self.assertEqual(placed.returncode, 0, placed.stdout + placed.stderr)
+
+        # Advertising support alone does not close rollback before the writer raises the floor.
+        self.floor.write_text("\n".join(sorted(previous)) + "\n")
+        stub_binary(self.staged, signed="adhoc,runtime", features=previous)
+        placed = self.place()
+        self.assertEqual(placed.returncode, 0, placed.stdout + placed.stderr)
+
     # ---- positive arms -------------------------------------------------------------------
 
     def assert_placed(self, result: subprocess.CompletedProcess[str]) -> None:

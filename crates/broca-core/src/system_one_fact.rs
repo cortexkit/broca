@@ -3,11 +3,11 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ChargeBasis, SpendSegment};
+use crate::SpendSegment;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+crate::billing::fact_wire::usage_fact! {
 #[serde(tag = "kind", rename = "system_one")]
-pub struct SystemOneFact {
+pub struct SystemOneFact (legacy_overrides = false) {
     pub fact_id: String,
     pub batch_id: String,
     pub item_index: u64,
@@ -27,11 +27,10 @@ pub struct SystemOneFact {
     pub run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flow_id: Option<String>,
-    pub charge_basis: ChargeBasis,
-    pub charge_basis_mapping_version: u32,
-    pub charge_basis_overrides: String,
+    charge_basis_group,
     pub usage: SystemOneUsage,
     pub occurred_at_ms: u64,
+}
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,3 +80,6 @@ impl<'de> Deserialize<'de> for UsageExportSegment {
         .map_err(serde::de::Error::custom)
     }
 }
+
+#[cfg(test)]
+mod tests;

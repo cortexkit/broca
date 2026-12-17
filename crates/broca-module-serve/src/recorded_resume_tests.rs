@@ -276,7 +276,7 @@ async fn openai_platform_account_route_uses_openai_wire_and_rates() {
             &broca_module_serve::ChargeBasisTable::shipped_defaults());
         let [spend] = segments.as_slice() else { panic!("expected one billed spend segment") };
         assert_eq!(spend.resolved_credential_id.as_deref(), Some("apikey:openai:fixture-b"));
-        assert_eq!(spend.charge_basis, broca_core::ChargeBasis::MeteredApi);
+        assert_eq!(spend.charge_basis, Some(broca_core::ChargeBasis::MeteredApi));
         assert_eq!((&*spend.provider, &*spend.model), ("openai", "test-standard-only"));
         let prices = broca_catalog::catalog().unwrap()
             .warm_cost_schedule(&spend.provider, &spend.model).unwrap();
@@ -871,7 +871,7 @@ async fn a_gateway_key_run_goes_to_its_gateway_with_the_gateways_headers() {
     assert_eq!(segments[0].provider, "anthropic", "the provider the spend is priced as");
     assert_eq!(
         segments[0].charge_basis,
-        broca_core::ChargeBasis::MeteredApi,
+        Some(broca_core::ChargeBasis::MeteredApi),
         "priced at Anthropic's rates"
     );
     // Sample files for the modules that read these bytes, written only when asked: the
@@ -913,5 +913,5 @@ async fn a_send_without_auth_on_a_gateway_provider_runs_on_the_gateway_key() {
     assert_eq!(selection.credential_id, "gateway:anthropic-gw-acme", "the gateway method");
     assert_eq!(selection.resolved_credential_id.as_deref(), Some("apikey:anthropic-gw-acme"));
     assert_eq!(run.segments.len(), 1);
-    assert_eq!(run.segments[0].charge_basis, broca_core::ChargeBasis::MeteredApi);
+    assert_eq!(run.segments[0].charge_basis, Some(broca_core::ChargeBasis::MeteredApi));
 }

@@ -30,7 +30,7 @@ fn assert_subscription(fact: &AttemptFact) {
     );
     assert_eq!(
         fact.charge_basis,
-        broca_core::ChargeBasis::SubscriptionIncluded
+        Some(broca_core::ChargeBasis::SubscriptionIncluded)
     );
 }
 

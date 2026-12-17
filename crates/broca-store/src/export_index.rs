@@ -1220,6 +1220,8 @@ pub(crate) mod tests {
         assert_eq!(export_fact_rows(&conn), original_rows);
     }
 
+    mod usage_reader;
+
     fn records(run_id: &str, segments: usize) -> Vec<BillingRecord> {
         records_with_usage_policy(
             run_id,
@@ -1614,7 +1616,7 @@ pub(crate) mod tests {
         );
         assert_eq!(
             page.facts[0].segment.as_session().unwrap().charge_basis,
-            ChargeBasis::MeteredApi
+            Some(ChargeBasis::MeteredApi)
         );
         assert_eq!(
             page.facts[0]

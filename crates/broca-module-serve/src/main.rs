@@ -119,7 +119,7 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
         LaunchArgs::WalKnownFeatures => {
             // scripts/place-release.sh compares these sorted names with the features in
             // existing WALs to avoid installing a build that cannot read them.
-            let mut names = broca_records::floor::KNOWN_FEATURES.to_vec();
+            let mut names: Vec<_> = broca_records::floor::placement_features().collect();
             names.sort_unstable();
             for name in names {
                 println!("{name}");

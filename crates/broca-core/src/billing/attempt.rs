@@ -30,7 +30,7 @@ use sha2::{Digest, Sha256};
 
 use super::{
     append_len_prefixed, compute_run_billing, credential_id_method, usage_policy_version,
-    ChargeBasis, ChargeBasisResolver, ModelShare, OpenRun, SpendSegment,
+    ChargeBasisResolver, ModelShare, OpenRun, SpendSegment,
 };
 
 /// What the session recorded about one model attempt, as the attempt fact needs it.
@@ -79,10 +79,10 @@ pub struct AttemptUsage {
     pub segment_fact_id: String,
 }
 
+super::fact_wire::usage_fact! {
 /// The usage export fact for one model attempt.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename = "model_attempt")]
-pub struct AttemptFact {
+pub struct AttemptFact (legacy_overrides = false) {
     pub fact_id: String,
     pub run_id: RunId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -138,9 +138,7 @@ pub struct AttemptFact {
     pub account_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub served_account_ref: Option<String>,
-    pub charge_basis: ChargeBasis,
-    pub charge_basis_mapping_version: u32,
-    pub charge_basis_overrides: String,
+    charge_basis_group,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sent_at_ms: Option<u64>,
     pub recorded_at_ms: u64,
@@ -153,6 +151,7 @@ pub struct AttemptFact {
     /// report or the request didn't ask for one, which is unknown, never "no change".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_transformations: Option<Vec<broca_protocol::InputTransformation>>,
+}
 }
 
 /// A run's export facts with its attempts: its segments, and one fact per attempt.
@@ -638,9 +637,9 @@ fn attempt_fact<R: ChargeBasisResolver>(
             .and_then(|selection| selection.resolved_credential_id.clone()),
         account_ref: selection.and_then(|selection| selection.account_ref.clone()),
         served_account_ref: attempt.served_account_ref.clone(),
-        charge_basis,
-        charge_basis_mapping_version,
-        charge_basis_overrides: resolver.charge_basis_overrides(),
+        charge_basis: Some(charge_basis),
+        charge_basis_mapping_version: Some(charge_basis_mapping_version),
+        charge_basis_overrides: Some(resolver.charge_basis_overrides()),
         sent_at_ms: attempt.sent_at_ms,
         recorded_at_ms: attempt.recorded_at_ms,
         input_transformations: attempt.input_transformations.clone(),

@@ -544,7 +544,7 @@ async fn scoped_classifier_exports_one_measurement_per_paid_item_and_none_on_res
             assert_eq!(fact.account_ref.as_deref(), Some("primary"));
             assert_eq!(fact.usage.input_tokens, Some(100));
             assert_eq!(fact.usage.output_tokens, None);
-            assert_eq!(fact.charge_basis, broca_core::ChargeBasis::MeteredApi);
+            assert_eq!(fact.charge_basis, Some(broca_core::ChargeBasis::MeteredApi));
             assert_eq!(fact.provider, "typesafe");
             assert_eq!(fact.model, "jev-1.13.0");
         }

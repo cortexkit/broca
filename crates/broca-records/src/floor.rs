@@ -1,7 +1,7 @@
-//! The feature floor: the storage formats this machine's state root already holds sessions in.
+//! The feature floor: the storage formats in use under this machine's state root.
 //!
-//! A build that does not know one of those names cannot serve the sessions written in it, so
-//! placing it would roll the machine back onto data it cannot read. `scripts/place-release.sh`
+//! A build that does not know one of those names cannot read data in that format, so placing it
+//! would roll the machine back onto data it cannot read. `scripts/place-release.sh`
 //! reads this file and refuses a staged build whose known-name table
 //! (`ck-broca --known-features`) does not cover it; `scripts/feature-floor.sh` describes the
 //! same format from the reading side.
@@ -97,8 +97,7 @@ pub const TOOL_REMOVALS_FEATURE: &str = "record-fields/v12";
 /// recheck the pause with the saved request.
 pub const ROUTING_ADMISSION_FEATURE: &str = "record-fields/v13";
 
-/// Every feature name this build knows, which `ck-broca --known-features` prints for release
-/// placement to check against the floor.
+/// Feature names this build accepts from session logs, store cuts and session moves.
 pub const KNOWN_FEATURES: &[&str] = &[
     RECORD_FIELDS_FEATURE_V1,
     RECORD_FIELDS_FEATURE_V2,
@@ -116,6 +115,18 @@ pub const KNOWN_FEATURES: &[&str] = &[
     SESSION_STORAGE_FEATURE,
     TOOL_ROUTES_FEATURE,
 ];
+
+/// State-root-only floor for usage facts that omit the charge basis group.
+pub const USAGE_FACTS_FEATURE: &str = "usage-facts/v1";
+
+/// Everything `ck-broca --known-features` advertises for release placement, including
+/// state-root-only formats that are not valid in a session. The first generation reads both
+/// stamped and unstamped usage facts but still writes stamped ones. The next generation must
+/// raise the state-root floor before writing unstamped facts, so rollback can reach the first
+/// generation but cannot place a build that only reads stamped facts.
+pub fn placement_features() -> impl Iterator<Item = &'static str> {
+    KNOWN_FEATURES.iter().copied().chain([USAGE_FACTS_FEATURE])
+}
 
 /// The prefix every record-fields floor name starts with, followed by `v` and its number.
 const RECORD_FIELDS_PREFIX: &str = "record-fields/v";

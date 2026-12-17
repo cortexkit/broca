@@ -243,10 +243,22 @@ fn rig() -> Rig {
 
 #[tokio::test]
 async fn usage_fact_conflict_does_not_block_classify_or_later_facts() {
-    let mut rig = rig();
-    let export = Arc::new(broca_store::SqliteStore::open_in_memory().unwrap());
-    let scoped = test_scope();
-    let service = Arc::get_mut(&mut rig.service).unwrap();
+    use broca_store::export_index::SystemOneFactEmission;
+    use broca_store::system_one::{BatchClaim, Claimed, Outcome, PaidRecord, StoredOutcome};
+
+    let root = broca_test_support::scratch_root().join(format!(
+        "system-one-export-before-ack-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let store_path = root.join("system-one.db");
+    let export_path = root.join("run-index.db");
+    let initial = rig_with(
+        Arc::new(SystemOneStore::open(&store_path).unwrap()),
+        Config::default(),
+    );
+    let export = broca_store::SqliteStore::open(&export_path).unwrap();
     let fact = broca_store::system_one::FactContext {
         source_instance_id: export.source_instance_id().into(),
         provider: "typesafe".into(),
@@ -255,53 +267,86 @@ async fn usage_fact_conflict_does_not_block_classify_or_later_facts() {
         account_ref: None,
         charge_basis: broca_core::ChargeBasis::MeteredApi,
         charge_basis_mapping_version: 1,
-        charge_basis_overrides: "{}".into(),
+        charge_basis_overrides: "none".into(),
         spend_nanos: 42,
     };
-    assert!(matches!(
-        rig.store
-            .claim(&broca_store::system_one::BatchClaim {
-                role: STORE_ROLE,
-                batch_id: "old",
-                model: JEV,
-                identity: "{}",
-                body_digest: "old",
-                frozen_row: "{}",
-                scope: &scoped,
-                ceiling_nanos: None,
-                owner: &service.owner,
-                now_ms: 1,
-            })
-            .unwrap(),
-        broca_store::system_one::Claimed::Fresh
-    ));
-    assert!(rig
-        .store
-        .record_paid(
-            STORE_ROLE,
-            "old",
-            &service.owner,
-            &broca_store::system_one::StoredOutcome {
-                index: 0,
-                outcome: broca_store::system_one::Outcome::Answered("{}".into()),
-                input_tokens: Some(1),
-                output_tokens: None,
-            },
-            &broca_store::system_one::PaidRecord {
-                spend_nanos: 42,
-                now_ms: 1,
-                fact: Some(&fact)
-            },
-        )
-        .unwrap());
-    let pending = rig.store.pending_facts().unwrap().pop().unwrap().fact;
-    let mut conflicting = pending.clone();
-    conflicting.usage.input_tokens = Some(2);
+    for batch_id in ["identical", "old"] {
+        assert!(matches!(
+            initial
+                .store
+                .claim(&BatchClaim {
+                    role: STORE_ROLE,
+                    batch_id,
+                    model: JEV,
+                    identity: "{}",
+                    body_digest: batch_id,
+                    frozen_row: "{}",
+                    scope: &test_scope(),
+                    ceiling_nanos: None,
+                    owner: &initial.service.owner,
+                    now_ms: 1,
+                })
+                .unwrap(),
+            Claimed::Fresh
+        ));
+        assert!(initial
+            .store
+            .record_paid(
+                STORE_ROLE,
+                batch_id,
+                &initial.service.owner,
+                &StoredOutcome {
+                    index: 0,
+                    outcome: Outcome::Answered("{}".into()),
+                    input_tokens: Some(1),
+                    output_tokens: None,
+                },
+                &PaidRecord {
+                    spend_nanos: 42,
+                    now_ms: 1,
+                    fact: Some(&fact)
+                },
+            )
+            .unwrap());
+    }
+    let pending = initial.store.pending_facts().unwrap();
+    assert_eq!(pending.len(), 2);
+    let identical = &pending[0].fact;
+    assert_eq!(
+        export.emit_system_one_fact(identical).unwrap(),
+        SystemOneFactEmission::Inserted
+    );
+    let old = &pending[1].fact;
+    assert_eq!(old.charge_basis, Some(broca_core::ChargeBasis::MeteredApi));
+    assert_eq!(old.charge_basis_mapping_version, Some(1));
+    assert_eq!(old.charge_basis_overrides.as_deref(), Some("none"));
+    let mut conflicting = old.clone();
+    conflicting.charge_basis = None;
+    conflicting.charge_basis_mapping_version = None;
+    conflicting.charge_basis_overrides = None;
     assert_eq!(
         export.emit_system_one_fact(&conflicting).unwrap(),
-        broca_store::export_index::SystemOneFactEmission::Inserted
+        SystemOneFactEmission::Inserted
     );
-    service.export = Some(export.clone());
+    let before = export.read_export_page(None, 10).unwrap();
+    drop(initial);
+    drop(export);
+
+    let export = Arc::new(broca_store::SqliteStore::open(&export_path).unwrap());
+    let mut rig = rig_owned(
+        Arc::new(SystemOneStore::open(&store_path).unwrap()),
+        Config::default(),
+        "reopened-process",
+    );
+    Arc::get_mut(&mut rig.service).unwrap().export = Some(export.clone());
+    assert_eq!(
+        export.emit_system_one_fact(identical).unwrap(),
+        SystemOneFactEmission::AlreadyPresent
+    );
+    assert_eq!(
+        export.emit_system_one_fact(old).unwrap(),
+        SystemOneFactEmission::ConflictingBytes
+    );
     rig.stand_in.script(
         "new",
         vec![Script::Answer(noul("0.5", Some(r#"{"input_tokens":10}"#)))],
@@ -319,6 +364,15 @@ async fn usage_fact_conflict_does_not_block_classify_or_later_facts() {
             .count(),
         1
     );
+    assert_eq!(export.read_export_page(None, 10).unwrap(), before);
+    assert!(rig.service.health()["spend_nanos_by_model"]
+        .as_object()
+        .unwrap()
+        .is_empty());
+    let remaining = rig.store.pending_facts().unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].fact, *old);
+    assert_eq!(remaining[0].spend_nanos, 42);
     let first = admitted(&rig, request.clone()).await;
     let replay = admitted(&rig, request).await;
     assert_eq!(first, replay);
@@ -328,10 +382,22 @@ async fn usage_fact_conflict_does_not_block_classify_or_later_facts() {
         "scan the initial outbox and once after the new fact, but not on replay"
     );
     assert_eq!(rig.stand_in.calls("new"), 1);
-    assert_eq!(export.high_water(), 2);
+    // Ignored inserts can leave sequence gaps, but only the later paid fact is new.
+    let tail = export.read_export_page(before.next, 10).unwrap();
+    assert_eq!(tail.facts.len(), 1);
+    let broca_core::system_one_fact::UsageExportSegment::SystemOne(new) = &tail.facts[0].segment
+    else {
+        panic!("expected a System One fact");
+    };
+    assert_eq!(new.batch_id, "new");
+    assert_eq!(new.usage.input_tokens, Some(10));
+    assert_eq!(tail.high_water, tail.facts[0].export_seq);
     let remaining = rig.store.pending_facts().unwrap();
     assert_eq!(remaining.len(), 1);
-    assert_eq!(remaining[0].fact.fact_id, pending.fact_id);
+    assert_eq!(remaining[0].fact, *old);
+    drop(rig);
+    drop(export);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
