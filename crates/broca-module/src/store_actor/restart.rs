@@ -24,8 +24,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// - A running run is sealed without calling the model, unless it has a cancel pending. The
     ///   actor owns the session while a run runs, and a graceful stop ends or pauses it, so a
     ///   running run left on open was left by a process that ended without doing either. The
-    ///   seal pauses it for the restart when no call of its step was dispatched, and the restart
-    ///   pause then resumes as below; otherwise it ends `Interrupted`
+    ///   seal finishes a recorded submit, pauses it for the restart when it can continue safely,
+    ///   or seals it `Interrupted`, including when a call's outcome is unknown
     ///   (`broca_session_loop::seal`);
     /// - a running run with a cancel pending resumes so the cancel can end it;
     /// - a run whose last step ended it naturally, with only its end lost, resumes, which writes

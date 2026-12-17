@@ -31,6 +31,7 @@ struct Cutting {
     /// The ordinal each call's first attempt is recorded with (`StepRuntime::first_attempt`).
     first_attempts: Arc<std::sync::Mutex<Vec<u32>>>,
     sent_at_ms: u64,
+    render_config: Option<Value>,
 }
 
 /// What a cut call does with its step's shutdown seal.
@@ -59,6 +60,7 @@ impl Cutting {
             on_seal: OnSeal::Ignores,
             first_attempts: Arc::default(),
             sent_at_ms: 1_000,
+            render_config: None,
         }
     }
 
@@ -209,6 +211,12 @@ fn cut_attempt(request_sha256: &str, outcome: &str) -> broca_protocol::ModelAtte
 
 #[async_trait]
 impl broca_core::provider::Provider for Cutting {
+    fn render_config_blob(&self) -> Value {
+        self.render_config
+            .clone()
+            .unwrap_or_else(|| broca_core::provider::Provider::render_config_blob(&self.inner))
+    }
+
     fn refusal_fallback_model(&self) -> Option<broca_protocol::ModelHandle> {
         self.inner.refusal_fallback_model()
     }
@@ -346,16 +354,29 @@ impl Rig {
     ) -> Self {
         let mut base = executor(Vec::new(), None);
         base.auth_selection.clone_from(&auth_selection);
-        let executor = Arc::new(CutExecutor {
-            provider: provider.clone(),
+        let executor = CutExecutor {
+            provider,
             live,
             base,
-        });
+        };
+        Self::at_with_executor(dir, key, executor, events, Cipher::None).await
+    }
+
+    async fn at_with_executor(
+        dir: std::path::PathBuf,
+        key: BindIdentity,
+        executor: CutExecutor,
+        events: Option<Arc<crate::step_events::StepEvents>>,
+        cipher: Cipher,
+    ) -> Self {
+        let provider = executor.provider.clone();
+        let auth_selection = executor.base.auth_selection.clone();
+        let executor = Arc::new(executor);
         std::fs::create_dir_all(&dir).unwrap();
         let export = Arc::new(broca_store::SqliteStore::open(dir.join("run-index.db")).unwrap());
         let runtime = crate::store_open::StoreRuntime::open(
             &dir,
-            DeploymentKey::new(1, &[7; 32]).creating(Cipher::None),
+            DeploymentKey::new(1, &[7; 32]).creating(cipher),
             executor.clone(),
             IDLE,
         )
@@ -817,3 +838,4 @@ async fn a_cut_step_does_not_count_against_the_step_limit() {
 
 mod cut_attempt;
 mod samples;
+mod tool_batches;

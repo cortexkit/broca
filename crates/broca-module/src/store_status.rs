@@ -1450,10 +1450,12 @@ fn predicted_end<B: SessionBackend>(
     };
     match crate::store_actor::recovery_mode(run) {
         None => Ok(None),
-        // The open pauses it and sends its cut step again, or ends it at the restart cut bound,
-        // which only the log says.
+        // The writer must close out a recorded submit or decide whether to resume the cut run.
+        // Don't expose the predicted interruption while it can still complete or continue.
         Some(StoreRunMode::Seal(SealCause::CrashOrphan))
-            if broca_session_loop::run::continues_after_cut(run) =>
+            if broca_session_loop::run::continues_after_cut(run)
+                || (run.resolution() == Resolution::Resume
+                    && walk.structured_output_result.is_some()) =>
         {
             Err(unrecorded())
         }

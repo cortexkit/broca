@@ -2,6 +2,7 @@
 //! the restart and continues afterwards, or it ends `Interrupted`.
 
 use super::*;
+use broca_session_store::fold::operations::OpenBatch;
 
 /// How many times in a row a restart may cut the same model step and have it sent again. A cut
 /// beyond this ends the run `Interrupted` (`restart_loop`): a step that keeps stopping
@@ -10,19 +11,21 @@ pub const RESTART_RESENDS: usize = 2;
 
 /// Whether a run cut off where it stands, by a stopping broca or by a crash, continues after the
 /// restart rather than ending `Interrupted`, as far as the run's state folded from its records
-/// decides it: nobody asked it to stop, and no tool call of its current step was dispatched. That holds while its model
-/// step is in flight (awaiting the response, or streaming text or tool-call arguments) and while
-/// a tool turn's calls wait for their batch to start. A model request has no side effect, so a
-/// step cut mid-way is sent again from its start. A run with an open batch keeps the at-most-once
-/// rules of a tool call that may have run, and ends as it did before.
+/// decides it: nobody asked it to stop, and either no batch started or its last batch has all
+/// its outcomes. A model request cut mid-way is sent again from its start. A batch that only
+/// lacks its close can be finished without dispatching any of its calls again.
 ///
 /// The restart cut bound ([`RESTART_RESENDS`]) is read from the log by [`seal`], so a run this
 /// says continues may still end at that bound.
 pub fn continues_after_cut(run: &broca_session_store::fold::operations::Run) -> bool {
     run.finished.is_none()
         && run.cancel.is_none()
-        && run.open_batch.is_none()
+        && run.open_batch.as_ref().is_none_or(batch_has_all_outcomes)
         && run.resolution() == Resolution::Resume
+}
+
+pub(super) fn batch_has_all_outcomes(batch: &OpenBatch) -> bool {
+    batch.calls.iter().all(|call| call.terminal.is_some())
 }
 
 /// How many times restarts already cut the run's current step: the restart pauses written after
@@ -51,8 +54,8 @@ async fn restart_cuts<W: Writer>(writer: &W, run_id: &str) -> Result<usize, Loop
 /// (`SealCause::CrashOrphan`), which first records the resume.
 ///
 /// A run that [`continues_after_cut`] pauses for the restart (`Pause{restart}`), as a run stopped
-/// at a step boundary does, and the restart resume sends its current step again from its start,
-/// rendered from the records as the cut attempt was. On a graceful stop, the actor trips the
+/// at a step boundary does. The restart resumes the tool turn if it was recorded, or resends a
+/// model step with the request rendered as before the cut. On a graceful stop, the actor trips the
 /// run's shutdown seal and waits a short bound for the transport to hand over the attempt it
 /// had in flight (`broca_core::ShutdownSeal`); that record, outcome `sealed_in_flight`, is
 /// appended ahead of the pause or the close-out below. It can carry reported counters and
@@ -61,10 +64,10 @@ async fn restart_cuts<W: Writer>(writer: &W, run_id: &str) -> Result<usize, Loop
 /// input without assuming any response. A cut past [`RESTART_RESENDS`] of the same
 /// step ends the run as below, naming `restart_loop`.
 ///
-/// Any other run ends `Interrupted`. An open batch closes as a crash resume closes it
-/// ([`open_batch_close_out`]), whatever its calls' state. With no open batch, a tool turn whose
-/// calls were never dispatched is kept, each call answered as never run, so nothing already
-/// written is dropped. Then the run ends, all in one batch, naming the crash or the shutdown.
+/// A durable submit ends the run with its recorded answer. Otherwise a run that cannot pause
+/// ends `Interrupted`. An open batch closes as a crash resume closes it ([`open_batch_close_out`]);
+/// with no open batch, undispatched calls are answered as never run. The same write ends the run,
+/// naming the crash or the shutdown.
 ///
 /// Only a run that was running is sealed here: a paused run waits for its own resume, and a run
 /// whose last step already ended is finished by [`resume`].
@@ -94,6 +97,8 @@ where
         return Err(LoopError::Unsupported("sealing a run that wasn't running"));
     }
     let continues = continues_after_cut(run);
+    let recover_submit = resolution == Resolution::Resume && run.cancel.is_none();
+    let step_could_be_in_flight = run.open_batch.is_none();
     let admission = frozen_admission(run, parts)?;
     let runner = runner_of_start(writer, parts, &run_id).await?;
     // The closing results message is placed with the facts its run's frozen rules give it, as a
@@ -116,6 +121,12 @@ where
     };
     let writer = &mut placed;
     let now = (seams.now_ms)();
+    if recover_submit {
+        let resume = (cause == SealCause::CrashOrphan).then_some(&resolution);
+        if let Some(done) = submit::finish_recorded(writer, &admission, now, resume).await? {
+            return Ok(done);
+        }
+    }
     let mut records = Vec::new();
     if cause == SealCause::CrashOrphan {
         let mut resumed = resumed_record(writer, &resolution);
@@ -144,7 +155,7 @@ where
             attempt::stage_request(writer, &record, &request);
         }
         records.push(record);
-    } else if cause == SealCause::CrashOrphan && continues {
+    } else if cause == SealCause::CrashOrphan && continues && step_could_be_in_flight {
         if let Some(record) = Box::pin(stopped_usage::crash_attempt(
             writer,
             parts,

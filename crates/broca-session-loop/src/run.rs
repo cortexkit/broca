@@ -112,7 +112,9 @@ use stops::{
     pause_before_batch, stop_before_batch, stopped_batch, stopped_batch_in,
 };
 mod sealing;
+mod submit;
 pub use sealing::{continues_after_cut, seal, RESTART_RESENDS};
+use submit::{pending_submit, submitted, PendingSubmit};
 mod send_facts;
 pub use send_facts::SendFacts;
 mod setup;
@@ -610,6 +612,17 @@ where
     {
         return finish(writer, seams, &admission.run_id, RunFinishReason::Cancelled).await;
     }
+    if matches!(
+        resolution,
+        Resolution::Resume | Resolution::Paused(PauseReason::Restart)
+    ) && run_state(writer).cancel.is_none()
+    {
+        if let Some(done) =
+            submit::finish_recorded(writer, &admission, (seams.now_ms)(), Some(&resolution)).await?
+        {
+            return Ok(done);
+        }
+    }
     let (spend_move, spend_admitted) = if resolution == Resolution::Paused(PauseReason::SpendLimit)
     {
         let wake = Box::pin(spend_limit::wake(writer, parts, seams, &admission)).await.unwrap_or_else(|error| {
@@ -908,18 +921,26 @@ where
         }
     }
     let drift = drift.filter(|_| !matches!(resolution, Resolution::Paused(_)));
+    // Restart admission changes the resolution to Paused, not the decision at an already
+    // recorded tool turn. Apply the same submit and repeat checks before dispatching it.
+    let replay_tool_turn = matches!(
+        resolution,
+        Resolution::Resume | Resolution::Paused(PauseReason::Restart)
+    );
     // A durable step that called `submit_result` may survive a crash before the barrier that
     // ends its run. Its calls are never sent on recovery: the run ends here exactly as the live
     // path would have ended it, and the resume redoes nothing.
-    let submit = match (&resolution, structured_of(&admission)) {
-        (Resolution::Resume, Some(frozen)) => pending_submit(writer, &frozen).map(|s| (frozen, s)),
-        _ => None,
+    let submit = if replay_tool_turn {
+        structured_of(&admission)
+            .and_then(|frozen| pending_submit(writer, &frozen).map(|submit| (frozen, submit)))
+    } else {
+        None
     };
     let run_limit = if limits::resumed_output_limit(writer).await? {
         Some(limits::RunLimit::Output)
     } else if limits::resumed_reasoning_deadline(writer, &admission.render_config).await? {
         Some(limits::RunLimit::ReasoningDeadline)
-    } else if resolution == Resolution::Resume && run_state(writer).open_batch.is_none() {
+    } else if replay_tool_turn && run_state(writer).open_batch.is_none() {
         limits::tool_loop(writer, planned_calls(writer).first())?.map(limits::RunLimit::ToolLoop)
     } else {
         None
@@ -1881,8 +1902,7 @@ where
     // A crash after every call of a batch had its result but before the batch closed: it
     // closes now.
     if let Some(batch) = run_state(writer).open_batch.as_ref() {
-        let ended =
-            (0..batch.calls.len()).all(|position| batch.state(position) == CallState::Terminated);
+        let ended = sealing::batch_has_all_outcomes(batch);
         if ended {
             let record = Record::BatchEnd(BatchEnd {
                 run_id: admission.run_id.clone(),
@@ -4740,47 +4760,6 @@ pub(crate) fn requested_cache_ttl(admission: &Admission) -> Option<u64> {
     broca_provider::cache_warm::requested_ttl_ms(&admission.model.provider_module_id, &frozen)
 }
 
-/// What a resume finds of a submit the crash stopped before the run's end: the open turn's
-/// step, its calls, the counted `submit_result` call, and whether the turn's batch already
-/// started with the calls already answered. The answered calls keep their results, and a call
-/// that has one isn't counted as the submit.
-struct PendingSubmit {
-    step_id: u64,
-    calls: Vec<ToolCall>,
-    submit: ToolCall,
-    started: bool,
-    answered: Vec<ToolCallId>,
-}
-
-fn pending_submit<W: Writer>(
-    writer: &W,
-    frozen: &broca_protocol::structured_output::FrozenStructuredOutput,
-) -> Option<PendingSubmit> {
-    let run = run_state(writer);
-    let open = writer.conversation().open_tool_turn()?;
-    let message = broca_protocol::content::AssistantMessage {
-        message_id: broca_protocol::MessageId(String::new()),
-        content: open.content.clone(),
-    };
-    let calls: Vec<ToolCall> = message.tool_calls().cloned().collect();
-    let answered: Vec<ToolCallId> = run.open_batch.as_ref().map_or_else(Vec::new, |batch| {
-        calls
-            .iter()
-            .filter(|call| batch.state_of(&call.tool_call_id) == Some(CallState::Terminated))
-            .map(|call| call.tool_call_id.clone())
-            .collect()
-    });
-    let existing: Vec<ToolResult> = answered.iter().map(|id| error_result(id, "")).collect();
-    let submit = broca_core::structured_output::counted_submit(frozen, &message, &existing)?;
-    Some(PendingSubmit {
-        step_id: run.completed_steps,
-        calls,
-        submit,
-        started: run.open_batch.is_some(),
-        answered,
-    })
-}
-
 /// A structured-output result record for run `run_id`.
 fn structured_result(
     run_id: &str,
@@ -4790,96 +4769,6 @@ fn structured_result(
         run_id: run_id.into(),
         result: serde_json::to_value(result).expect("a structured result encodes"),
     })
-}
-
-/// A `submit_tool` run's step called `submit_result`. None of the step's calls is dispatched:
-/// the counted submit gets the runner's own result, each other call a never-run
-/// `skipped_after_submit` result, and the run's structured result is written with them and the
-/// run's end, in one barrier.
-async fn submitted<W: Writer, P, T>(
-    writer: &mut W,
-    seams: &Seams<'_, P, T>,
-    run_id: &str,
-    frozen: &broca_protocol::structured_output::FrozenStructuredOutput,
-    pending: &PendingSubmit,
-) -> Result<Finished, LoopError> {
-    let PendingSubmit {
-        step_id,
-        calls,
-        submit,
-        started,
-        answered,
-    } = pending;
-    let step_id = *step_id;
-    use broca_protocol::structured_output::{
-        SkippedSibling, SKIPPED_AFTER_SUBMIT, SKIPPED_AFTER_SUBMIT_MESSAGE, SUBMIT_RESULT_RECORDED,
-    };
-    let skipped = calls
-        .iter()
-        .filter(|call| call.tool_call_id != submit.tool_call_id)
-        .map(|call| SkippedSibling::new(call.tool_call_id.0.clone(), call.tool_name.clone()))
-        .collect();
-    let batch_id = format!("{run_id}-b{step_id}");
-    let now = (seams.now_ms)();
-    let mut records = vec![structured_result(
-        run_id,
-        broca_protocol::structured_output::result(
-            frozen,
-            true,
-            Some(&(submit.input).parse()),
-            None,
-            skipped,
-        ),
-    )];
-    if !started {
-        records.push(Record::BatchStart(BatchStart {
-            run_id: run_id.into(),
-            batch_id: batch_id.clone(),
-            step_id,
-            planned: calls.iter().map(|call| call.tool_call_id.clone()).collect(),
-            mid: None,
-            shown_tags: Vec::new(),
-        }));
-    }
-    for call in calls {
-        if answered.contains(&call.tool_call_id) {
-            continue;
-        }
-        if call.tool_call_id == submit.tool_call_id {
-            let result = ToolResult {
-                tool_call_id: call.tool_call_id.clone(),
-                output: ToolOutput::Text {
-                    text: SUBMIT_RESULT_RECORDED.into(),
-                },
-                is_error: false,
-            };
-            terminal(
-                &mut records,
-                run_id,
-                &batch_id,
-                result,
-                CallOutcome::Completed,
-                now,
-            );
-        } else {
-            terminal_with_reason(
-                &mut records,
-                run_id,
-                &batch_id,
-                error_result(&call.tool_call_id, SKIPPED_AFTER_SUBMIT_MESSAGE),
-                CallOutcome::MaxSteps,
-                Some(SKIPPED_AFTER_SUBMIT.into()),
-                Some(now),
-            );
-        }
-    }
-    records.push(Record::BatchEnd(BatchEnd {
-        run_id: run_id.into(),
-        batch_id,
-    }));
-    records.push(run_end(writer, run_id, RunFinishReason::Completed, now));
-    append_end(writer, run_id, records).await?;
-    Ok(finished(writer, RunFinishReason::Completed))
 }
 
 /// Whether the run's route would take a turn-scoped system message right after a tool batch's

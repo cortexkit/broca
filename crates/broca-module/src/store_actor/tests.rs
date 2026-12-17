@@ -366,6 +366,8 @@ pub(super) struct LoopExecutor {
     /// The planes the executor offers the session's runs.
     pub(super) planes: Planes,
     pub(super) tool_dispatches: Option<Arc<std::sync::Mutex<Vec<String>>>>,
+    /// Holds the tool plane's batch close after tool results are durable.
+    pub(super) batch_close_gate: Option<(Arc<Notify>, Arc<Notify>)>,
     /// When set, each tool call's approval signals the first `Notify` and waits on the second,
     /// so a test can act after a step that called tools was appended and before its batch's
     /// intents make it durable.
@@ -447,6 +449,7 @@ pub(super) struct Planes {
 pub(super) struct GatedTools {
     inner: StubToolPlane,
     gate: Option<(Arc<Notify>, Arc<Notify>)>,
+    batch_close_gate: Option<(Arc<Notify>, Arc<Notify>)>,
     dispatches: Option<Arc<std::sync::Mutex<Vec<String>>>>,
     major_changed: Option<serde_json::Value>,
     compatible_tools: Vec<broca_core::tool_plane::CompatibleTool>,
@@ -459,6 +462,7 @@ impl GatedTools {
                 .with_canned_text("read", text)
                 .with_canned_text("reader", text),
             gate,
+            batch_close_gate: None,
             dispatches: None,
             major_changed: None,
             compatible_tools: Vec::new(),
@@ -526,6 +530,10 @@ impl broca_core::tool_plane::ToolPlane for GatedTools {
         &self,
         ctx: &broca_core::tool_plane::BatchCtx,
     ) -> Result<(), broca_core::tool_plane::ToolPlaneError> {
+        if let Some((reached, release)) = &self.batch_close_gate {
+            reached.notify_one();
+            release.notified().await;
+        }
         self.inner.batch_finished(ctx).await
     }
 }
@@ -550,6 +558,7 @@ pub(super) fn executor(
         drain_gate: None,
         planes: Planes::default(),
         tool_dispatches: None,
+        batch_close_gate: None,
         approval_gate: None,
         close_gate: None,
         tool_text: "file contents".into(),
@@ -686,6 +695,7 @@ impl LoopExecutor {
                 )
             };
             let mut tools = GatedTools::new(&self.tool_text, self.planes.tool_gate.clone());
+            tools.batch_close_gate.clone_from(&self.batch_close_gate);
             tools.dispatches.clone_from(&self.tool_dispatches);
             tools.major_changed.clone_from(&self.planes.major_changed);
             tools
