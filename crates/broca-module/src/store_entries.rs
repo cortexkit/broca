@@ -486,7 +486,7 @@ pub async fn apply_view(
 }
 
 /// A stored message as the compaction entry `session.entries` serves.
-fn project(stored: &StoredEntry) -> Result<Entry, String> {
+pub(crate) fn project(stored: &StoredEntry) -> Result<Entry, String> {
     #[cfg(test)]
     PROJECTED.with(|projected| projected.set(projected.get() + 1));
     broca_session_loop::entries::project(stored)

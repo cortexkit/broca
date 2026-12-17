@@ -352,8 +352,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         serde_json::to_string(&answer).map_err(|error| error.to_string())
     }
 
-    /// A warm cut checks the retained tail, every named entry, and the sealed entries a cut
-    /// can refuse for even though it drops them. No cut keeps the full transcript in the check.
+    /// A cut checks the retained tail, every named entry, and sealed entries whose removal
+    /// could cause a refusal. A view without a cut needs the whole transcript.
     pub(super) async fn entries_to_check(
         &self,
         view: &ProviderView,
@@ -362,24 +362,29 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             return crate::store_entries::all_entries(&self.session).await;
         };
         let before = self.summary_before();
+        if before == 1 {
+            return crate::store_entries::all_entries(&self.session).await;
+        }
         let history = History::of(&self.session);
         let address = self.session.address();
-        let Some(mut summary) = self.sealed_view_summaries.get(address, &history, before) else {
-            let entries = crate::store_entries::all_entries(&self.session).await?;
-            let summary = SealedSummary::new(history, before, &entries);
+        let cached = self.sealed_view_summaries.get(address, &history, before);
+        let cold = cached.is_none();
+        let mut summary =
+            cached.unwrap_or_else(|| std::sync::Arc::new(SealedSummary::new(history)));
+        // A later seal grows the immutable prefix. Catch up only its newly sealed entries.
+        if summary.before < before && summary.ordinals().is_some() {
+            let result = self
+                .extend_summary(std::sync::Arc::make_mut(&mut summary), before)
+                .await;
+            if cold && result.is_err() {
+                // The full read gives a later storage error precedence over a projection error.
+                return crate::store_entries::all_entries(&self.session).await;
+            }
+            result?;
             #[cfg(test)]
-            if entries.len() > 300_000 {
+            if cold && before > 300_000 {
                 eprintln!("sealed view summary: {} bytes", summary.bytes());
             }
-            self.sealed_view_summaries
-                .put(address.clone(), std::sync::Arc::new(summary));
-            return Ok(entries);
-        };
-        // A later seal grows the immutable prefix. Catch up only its newly sealed entries,
-        // before selecting inputs from the summary again.
-        if summary.before < before && summary.ordinals().is_some() {
-            self.extend_summary(std::sync::Arc::make_mut(&mut summary), before)
-                .await?;
             self.sealed_view_summaries
                 .put(address.clone(), std::sync::Arc::clone(&summary));
         }
@@ -412,11 +417,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 crate::store_read::served_compaction_entries(&self.session, summary.before, limit)
                     .await
                     .map_err(|error| format!("{error:?}"))?;
-            let entries = sealed
-                .iter()
-                .map(broca_session_loop::entries::project)
-                .collect::<Result<Vec<_>, _>>()?;
-            summary.add(&entries);
+            for entry in &sealed {
+                summary.add(entry)?;
+            }
             summary.before += limit as u64;
         }
         Ok(())

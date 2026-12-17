@@ -1,11 +1,12 @@
 use broca_core::compaction_v2::protocol::{
     part::{PartBody, ToolStatus},
-    read::{Entry, Role},
+    read::Role,
 };
+use broca_protocol::content::{ContentBlock, Role as StoredRole};
 use broca_session_store::{
     backend::{SessionAddr, SessionBackend},
     record::EnrollmentOverlayRef,
-    session::Session,
+    session::{Session, StoredEntry},
 };
 use std::{
     collections::HashMap,
@@ -123,42 +124,47 @@ impl SealedSummaryCache {
 }
 
 impl SealedSummary {
-    pub(super) fn new(history: History, before: u64, entries: &[Entry]) -> Self {
-        let mut summary = Self {
+    pub(super) fn new(history: History) -> Self {
+        Self {
             history,
-            before,
+            before: 1,
             running: Some(Vec::new()),
             last_visible: None,
             last_non_system: None,
-        };
-        summary.add(entries.iter().take_while(|entry| entry.ordinal < before));
-        summary
+        }
     }
 
-    pub(super) fn add<'a>(&mut self, entries: impl IntoIterator<Item = &'a Entry>) {
-        for entry in entries {
+    pub(super) fn add(&mut self, stored: &StoredEntry) -> Result<(), String> {
+        let (visible, system, running) = if let Some(visible) = plain_text_visibility(stored) {
+            (visible, stored.message.role == StoredRole::System, false)
+        } else {
+            let entry = crate::store_entries::project(stored)?;
             let mut visible = entry.parts.iter().filter(|part| !part.omitted).peekable();
-            if visible.peek().is_some() {
-                // The planner protects these original entries, not the last entries that
-                // survive the view. Refusing their removal doesn't search for replacements.
-                self.last_visible = Some(entry.ordinal);
-                if entry.role != Role::System {
-                    self.last_non_system = Some(entry.ordinal);
-                }
-            }
-            if let Some(running) = &mut self.running {
-                if visible.any(|part| {
+            (
+                visible.peek().is_some(),
+                entry.role == Role::System,
+                visible.any(|part| {
                     matches!(&part.body, PartBody::Tool(tool) if !matches!(tool.status,
                         ToolStatus::Completed | ToolStatus::Error | ToolStatus::Denied))
-                }) {
-                    if running.len() == RUNNING_LIMIT {
-                        self.running = None;
-                    } else {
-                        running.push(entry.ordinal);
-                    }
-                }
+                }),
+            )
+        };
+        if visible {
+            // The planner protects these original entries, not the last entries that
+            // survive the view. Refusing their removal doesn't search for replacements.
+            self.last_visible = Some(stored.ordinal);
+            if !system {
+                self.last_non_system = Some(stored.ordinal);
             }
         }
+        if let Some(ordinals) = self.running.as_mut().filter(|_| running) {
+            if ordinals.len() == RUNNING_LIMIT {
+                self.running = None;
+            } else {
+                ordinals.push(stored.ordinal);
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn ordinals(&self) -> Option<impl Iterator<Item = u64> + '_> {
@@ -181,6 +187,29 @@ impl SealedSummary {
     }
 }
 
+/// A nonempty text block becomes a visible part even if cleaning empties its text. A tool
+/// result alone adds no part. If there's a tool call or metadata to decode, use the normal
+/// projection so the summary sees the same output status and errors as a full read.
+fn plain_text_visibility(entry: &StoredEntry) -> Option<bool> {
+    let facts = entry.state.facts.as_ref()?;
+    facts.written_at_ms?;
+    if facts.marks.is_some() || facts.generated_under.is_some() || !entry.state.delivered.is_empty()
+    {
+        return None;
+    }
+    let mut visible = false;
+    for block in &entry.message.content {
+        match block {
+            ContentBlock::Text { text } | ContentBlock::TextWithState { text, .. } => {
+                visible |= !text.is_empty();
+            }
+            ContentBlock::ToolResult(_) => {}
+            _ => return None,
+        }
+    }
+    Some(visible)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -194,7 +223,7 @@ mod tests {
             enrollment: None,
         };
         let addr = |i| SessionAddr(format!("{i:016x}"));
-        let summary = Arc::new(SealedSummary::new(history.clone(), 42, &[]));
+        let summary = Arc::new(SealedSummary::new(history.clone()));
         for i in 0..SESSION_LIMIT {
             cache.put(addr(i), Arc::clone(&summary));
         }

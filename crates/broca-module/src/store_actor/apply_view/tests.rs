@@ -205,8 +205,8 @@ async fn compare(
         let expected = check(full);
         let actual = check(&selected);
         assert_eq!(
-            refusal_code(&actual),
-            refusal_code(&expected),
+            serde_json::to_string(&actual).unwrap(),
+            serde_json::to_string(&expected).unwrap(),
             "view {view:?}, selected ordinals {:?}",
             selected
                 .iter()
@@ -240,13 +240,10 @@ async fn cut_summary_keeps_the_unnamed_final_turn_and_running_calls() {
             .await
             .unwrap();
         let view = ProviderView::seal(1, vec![cut(1, &full[15])]);
-        assert_eq!(
-            actor.entries_to_check(&view).await.unwrap(),
-            full,
-            "cold build"
-        );
-        let (warm, answer) = compare(&mut actor, &full, None, &view, None).await;
-        assert!(warm.len() < full.len());
+        let (cold, answer) = compare(&mut actor, &full, None, &view, None).await;
+        assert!(cold.len() < full.len());
+        let (warm, _) = compare(&mut actor, &full, None, &view, None).await;
+        assert_eq!(cold, warm, "cold and warm cuts check the same entries");
         let code = refusal_code(&answer).unwrap();
         assert_eq!(code.0, expected);
         if expected == "rule" {
@@ -486,14 +483,14 @@ async fn cut_summary_rebuilds_after_revert_and_does_not_reuse_an_old_id() {
         .unwrap();
     assert_ne!(repl.last().unwrap().mid, facts.mid);
     crate::store_entries::WHOLE_READS.with(|count| count.set(0));
-    let selected = actor.entries_to_check(&view).await.unwrap();
-    assert_eq!(selected, repl, "a new branch needs a new full scan");
-    assert_eq!(
-        crate::store_entries::WHOLE_READS.with(|count| count.get()),
-        1
-    );
     let (selected, _) = compare(&mut actor, &repl, None, &view, None).await;
     assert!(selected.len() < repl.len());
+    assert_eq!(
+        crate::store_entries::WHOLE_READS.with(|count| count.get()),
+        0,
+        "summarizing the new branch does not project the full transcript"
+    );
+    assert!(summaries.contains(actor.session.address()));
 
     let view = ProviderView::seal(
         1,

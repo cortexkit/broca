@@ -1,7 +1,9 @@
 use super::*;
+use broca_core::compaction_v2::received::ReceivedView;
+use broca_session_loop::compaction::{restore_live, view_record};
 
 #[tokio::test]
-async fn apply_view_batches_full_sealed_scans_for_a_sealed_cut_and_no_cut() {
+async fn apply_view_only_projects_the_cut_tail_after_restart() {
     let backend: &'static MemoryBackend = Box::leak(Box::default());
     let addr = SessionAddr(ADDR.into());
     let deployment = deployment().creating(broca_session_store::keys::Cipher::XChaCha20Poly1305);
@@ -23,6 +25,7 @@ async fn apply_view_batches_full_sealed_scans_for_a_sealed_cut_and_no_cut() {
     drop(commands);
     let mut session = seeded.await.unwrap();
     let mut edits = history(&mut session, SEALED, 32, ViewCut::Sealed).await;
+    session.close().await.unwrap();
     let summaries = Arc::new(crate::store_actor::SealedSummaryCache::default());
     let transcript = backend
         .object_names(&addr)
@@ -40,28 +43,44 @@ async fn apply_view_batches_full_sealed_scans_for_a_sealed_cut_and_no_cut() {
     drop(segment);
 
     let mut counts = Vec::new();
-    let mut next_session = Some(session);
+    let mut next_session = Some(
+        Session::load(backend, addr.clone(), &triple(), &deployment)
+            .await
+            .unwrap(),
+    );
     for (versions, reopen) in [
-        (&[(2, "first cut"), (3, "second cut")][..], true),
+        (
+            &[(2, "first cut after restart"), (3, "second cut")][..],
+            true,
+        ),
         (&[(4, "reopened cut"), (5, "no cut")][..], false),
     ] {
         let session = next_session.take().unwrap();
+        let next_seq = session.next_seq();
+        let restored = restore_live(&session, &bind()).await.unwrap();
+        let mut previous = restored.latest_received().cloned();
+        let mut expected = Vec::new();
         let actor = actor(session, parts.clone(), None, None)
             .with_sealed_view_summaries(Arc::clone(&summaries));
         let (commands, served) = serve_until_idle(actor, backend);
         for &(version, phase) in versions {
+            let view = View::seal(version, edits.clone());
+            let received = ReceivedView::parse(&to_raw_value(&view).unwrap()).unwrap();
+            let record = view_record(previous.as_ref(), &received, Some("ck-mc")).unwrap();
+            expected.push((record.kind(), record.encode_body()));
+            previous = Some(received);
             crate::store_entries::PROJECTED.with(|count| count.set(0));
             backend.trace_object_reads();
-            let outcome = apply(&commands, View::seal(version, edits.clone())).await;
+            let outcome = apply(&commands, view).await;
             assert!(
                 matches!(&outcome, StoreOutcome::ViewApplied(answer) if answer == r#"{"answer":"accepted"}"#),
                 "{phase}: {outcome:?}"
             );
             let projected = crate::store_entries::PROJECTED.with(|count| count.get());
-            if matches!(version, 3 | 4) {
+            if version != 5 {
                 assert_eq!(
                     projected, 9,
-                    "the cut only projects its tail through the range reader"
+                    "{phase}: the cut only projects its tail through the range reader"
                 );
             } else {
                 assert_eq!(
@@ -90,6 +109,18 @@ async fn apply_view_batches_full_sealed_scans_for_a_sealed_cut_and_no_cut() {
             .unwrap()
             .unwrap();
         drop(commands);
+        let actual: Vec<_> = session
+            .open_log_records()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|(seq, _)| *seq >= next_seq)
+            .map(|(_, record)| (record.kind(), record.encode_body()))
+            .collect();
+        assert!(
+            actual == expected,
+            "apply must append only the exact view records"
+        );
         session.close().await.unwrap();
         if reopen {
             next_session = Some(
@@ -100,8 +131,8 @@ async fn apply_view_batches_full_sealed_scans_for_a_sealed_cut_and_no_cut() {
         }
     }
 
-    // Even the text alone spans more than a thousand blocks. The cold cut and no-cut view
-    // need them all, in batches; the warm cut only needs its named entries and short tail.
+    // The cold cut must still read the sealed blocks to summarize them. The warm cuts need
+    // only their named entries and short tail; the no-cut view still projects every entry.
     assert!(
         counts.iter().all(|(ranges, _)| (1..128).contains(ranges)),
         "first cut, second cut, reopened cut, and no-cut range reads: {counts:?}"

@@ -472,8 +472,19 @@ async fn apply_view_measure_large_encrypted_history() {
         Ok(other) => panic!("unknown cut shape {other}"),
     };
     let edits = history(&mut session, 393_620, 403, shape).await;
+    session.close().await.unwrap();
+    let reopen = || async {
+        Session::load(
+            backend,
+            SessionAddr(ADDR.into()),
+            &triple(),
+            &deployment().creating(broca_session_store::keys::Cipher::XChaCha20Poly1305),
+        )
+        .await
+        .unwrap()
+    };
     let summaries = Arc::new(crate::store_actor::SealedSummaryCache::default());
-    let mut next_session = Some(session);
+    let mut next_session = Some(reopen().await);
     for (versions, reopened) in [(&[2, 3][..], false), (&[4][..], true)] {
         let session = next_session.take().unwrap();
         let actor = actor(session, parts.clone(), None, None)
@@ -488,9 +499,13 @@ async fn apply_view_measure_large_encrypted_history() {
                 "second"
             };
             backend.trace_object_reads();
+            // Reset the Linux resident-set-size peak so seeding doesn't count toward apply.
+            let reset_peak = std::fs::write("/proc/self/clear_refs", "5").is_ok();
+            let before = broca_memory_relief::process_memory();
             let started = std::time::Instant::now();
             let outcome = apply(&commands, View::seal(version, edits.clone())).await;
             let elapsed = started.elapsed();
+            let after = broca_memory_relief::process_memory();
             let trace = backend.take_object_read_trace();
             let ranges = trace
                 .iter()
@@ -501,8 +516,15 @@ async fn apply_view_measure_large_encrypted_history() {
                 "{outcome:?}"
             );
             eprintln!(
-            "{shape:?} {phase}: {outcome:?}, {ranges} sealed transcript range reads in {elapsed:?}"
-        );
+                "{shape:?} {phase}: {outcome:?}, {ranges} sealed transcript range reads in {elapsed:?}"
+            );
+            if let (true, Some(before), Some(after)) = (reset_peak, before, after) {
+                eprintln!(
+                    "{phase} apply RSS: {} KiB before, {} KiB peak",
+                    before.footprint_bytes / 1024,
+                    after.peak_bytes / 1024
+                );
+            }
         }
         let session = tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, served)
             .await
@@ -511,16 +533,7 @@ async fn apply_view_measure_large_encrypted_history() {
         drop(commands);
         session.close().await.unwrap();
         if !reopened {
-            next_session = Some(
-                Session::load(
-                    backend,
-                    SessionAddr(ADDR.into()),
-                    &triple(),
-                    &deployment().creating(broca_session_store::keys::Cipher::XChaCha20Poly1305),
-                )
-                .await
-                .unwrap(),
-            );
+            next_session = Some(reopen().await);
         }
     }
 }
