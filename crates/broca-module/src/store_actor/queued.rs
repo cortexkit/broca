@@ -438,7 +438,24 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 return SendOutcome::Error(SAVE_SEND_FAILED.into());
             }
         };
-        let batch = self.with_retention_set(record, start_prepared.retention_policy);
+        let mut batch = self.with_retention_set(record, start_prepared.retention_policy);
+        // An interrupt accepted while the task is handing back a held pause owes cancellation.
+        // Record it with the queued send: on reopen, a queue entry alone still waits for held calls.
+        if delivery == broca_protocol::Delivery::Interrupt {
+            if let Some(run) = self.unfinished_run().filter(|run| {
+                run.paused == Some(broca_protocol::PauseReason::ToolHeld)
+                    && run.cancel != Some(CancelPoint::Now)
+                    && self
+                        .run
+                        .as_ref()
+                        .is_some_and(|active| active.run_id.0 == run.run_id)
+            }) {
+                batch.push(Record::CancelRequest(CancelRequest {
+                    run_id: run.run_id.clone(),
+                    at: CancelPoint::Now,
+                }));
+            }
+        }
         if let Err(error) = send_phase!(
             phases,
             QueueWrite,

@@ -52,9 +52,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     }
 
     /// Ends the session's paused run `Cancelled`: the run is resumed with cancellation already
-    /// tripped, and the run loop checks this before any other resume work, so the run's end is
-    /// all it writes and no model is called. The end drains the queue (`finish_run`). A run
-    /// that can't be read back stays paused, and the session's next open tries again.
+    /// tripped, so the loop ends the turn (settling any held calls) without calling the model.
+    /// The end drains the queue (`finish_run`). A run that can't be read back stays paused, and
+    /// the session's next open tries again.
     pub(super) async fn end_paused(&mut self) {
         self.end_paused_for_send(None, &mut SendPhases::default())
             .await;
@@ -93,7 +93,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 session = %self.key.session,
                 run_id = %run.run_id,
                 error = %error,
-                "an interrupt could not end the paused run yet: its start could not be read back",
+                "the paused run could not be cancelled yet: its start could not be read back",
             ),
         }
     }

@@ -3505,6 +3505,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             ))),
         };
         let completed = result.is_ok();
+        // The loop can write a pause before it returns, even if its final result is an error.
+        // Stop or an accepted interrupt at that boundary wins over any pause continuation.
+        let pause_owes_end = self.unfinished_run().is_some_and(|run| {
+            run.run_id == active.run_id.0
+                && run.paused.is_some()
+                && (run.cancel.is_some() || self.interrupt_waits_on_pause())
+        });
         let spend_paused = result
             .as_ref()
             .is_ok_and(|finished| finished.paused == Some(broca_protocol::PauseReason::SpendLimit));
@@ -3519,7 +3526,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         } else {
             None
         };
-        if active.account_limit_resume {
+        if active.account_limit_resume && !pause_owes_end {
             if let Err(error) = &result {
                 // A refused admission keeps its own class, as for any other paused run; a
                 // failure inside the loop is permanent.
@@ -3552,7 +3559,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .ok()
             .and_then(|finished| finished.sign_in.clone());
         let loop_failed = match &result {
-            Err(error) if started && restart_error.is_none() && !active.account_limit_resume => {
+            Err(error)
+                if started
+                    && restart_error.is_none()
+                    && !active.account_limit_resume
+                    && !pause_owes_end =>
+            {
                 let unfinished = self.session.operations().run.as_ref().is_some_and(|run| {
                     run.run_id == active.run_id.0
                         && run.finished.is_none()
@@ -3654,10 +3666,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 );
             }
         }
-        if self.restart_admitting && (spend_paused || malformed_spend_refusal) {
+        if self.restart_admitting && (pause_owes_end || spend_paused || malformed_spend_refusal) {
             // Routing may decline even a resume's admission. A new spend pause stays parked;
             // a malformed refusal leaves the prior pause intact for another admission.
-            self.finish_restart_waiters(if spend_paused {
+            // A pause that owes cancellation won't resume either.
+            self.finish_restart_waiters(if pause_owes_end || spend_paused {
                 Ok(RestartRecovery::NotResumed)
             } else {
                 Err(restart_error
@@ -3716,19 +3729,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         // to; closing now deletes it, so the address reads as having no session at once, not
         // after the idle timeout.
         self.close_when_idle = one_shot_ended || self.created_and_untouched();
-        // A recheck can fail before it reports the pause. The durable Stop or
-        // interrupt still wins over another spending check, just as on reopen.
-        if !self.session.poisoned()
-            && self.unfinished_run().is_some_and(|run| {
-                run.run_id == active.run_id.0
-                    && run.paused == Some(broca_protocol::PauseReason::SpendLimit)
-                    && (run.cancel.is_some() || self.interrupt_waits_on_pause())
-            })
-        {
+        if pause_owes_end || (self.session.poisoned() && active.cancelling_pause.is_some()) {
+            self.account_limit_timer = None;
             self.spend_limit_timer = None;
             // If cancellation itself failed, leave recovery to the next open
             // rather than spawning the same failed job in a loop.
-            if active.cancelling_pause.is_none() {
+            if !self.session.poisoned() && active.cancelling_pause.is_none() {
                 self.end_paused().await;
             }
             return;
@@ -4380,11 +4386,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .as_ref()
             .filter(|run| run.run_id == run_id.0 && run.finished.is_none())
             .and_then(|run| run.cancel);
-        // A budget recheck owns a job but hasn't lifted the pause or sent the held step. A
-        // step-boundary cancel there must behave like a cancel on the parked run.
-        let spend_paused = self.session.operations().run.as_ref().is_some_and(|run| {
-            run.run_id == run_id.0 && run.paused == Some(broca_protocol::PauseReason::SpendLimit)
-        });
+        // A job that still owns a durable pause has no step boundary left to wait for.
+        let paused = self
+            .unfinished_run()
+            .is_some_and(|run| run.run_id == run_id.0 && run.paused.is_some());
         let already = owed == Some(CancelPoint::Now) || owed == Some(point);
         let Some(active) = self.run.as_mut().filter(|active| &active.run_id == run_id) else {
             return CancelOutcome::NotActive;
@@ -4408,7 +4413,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             Ok(seq) => active.link.note_own(seq, &[record]),
             Err(error) => return CancelOutcome::Error(format!("{error:?}")),
         }
-        if point == CancelPoint::Now || spend_paused {
+        if point == CancelPoint::Now || paused {
             active.cancel.cancel();
         }
         self.close_releases_of_closing_run();

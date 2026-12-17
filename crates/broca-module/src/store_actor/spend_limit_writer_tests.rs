@@ -1,7 +1,7 @@
 use super::super::tests::request;
 use super::super::*;
 use super::*;
-use broca_core::{Clock, OutputEvent, Provider, StubToolPlane};
+use broca_core::{Clock, OutputEvent, Provider};
 use broca_protocol::spend_budget::{Period, Scope, SpendLimit, Verdict, VerdictRequest};
 use broca_protocol::{NormalizedEvent, StepId};
 use broca_session_loop::account_move::{AccountContinue, Answer, Move, Wall};
@@ -12,6 +12,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[path = "spend_limit_writer_audit.rs"]
 mod audit;
+#[path = "pause_handoff_tests.rs"]
+mod pause_handoff;
 
 const START: u64 = 1_900_000_235_000;
 const RESET: u64 = START + 65_000;
@@ -95,6 +97,19 @@ enum Lane {
     Admission,
     Continuation,
     Tool,
+    AuthRequired,
+    AccountLimit,
+    Restart,
+    ToolHeld,
+}
+
+impl Lane {
+    fn metered_fixture(self) -> bool {
+        matches!(
+            self,
+            Self::Api | Self::Continuation | Self::Tool | Self::Admission
+        )
+    }
 }
 
 struct Executor {
@@ -107,6 +122,7 @@ struct Executor {
     rechecks: AtomicUsize,
     recheck_waited: Mutex<Option<bool>>,
     walls: Mutex<Vec<(u64, u64, Option<u64>)>>,
+    held: Arc<crate::held_slots::HeldSlots>,
 }
 
 struct Model {
@@ -168,7 +184,7 @@ impl Provider for Model {
 fn selection(lane: Lane, account: &str) -> broca_records::record::AuthSelection {
     serde_json::from_value(json!({
         "credential_id": format!("credential-{account}"), "account_ref": account,
-        "auth_method": if matches!(lane, Lane::Subscription) { "oauth" } else { "apikey" },
+        "auth_method": if lane.metered_fixture() { "apikey" } else { "oauth" },
         "account_decision": {"path":"routed", "admission_id": RUN,
             "decision_id": format!("decision-{account}"), "conversation_key": "example-conversation"}
     })).unwrap()
@@ -201,6 +217,13 @@ impl AccountContinue<Model> for Accounts<'_> {
                     requests: self.executor.requests.clone(),
                     quota_wall: false,
                 },
+            }))
+        } else if matches!(self.executor.lane, Lane::AccountLimit) {
+            Answer::Stay(Some(broca_protocol::error::AccountContinueAnswer {
+                routing_code: "no_route".into(),
+                until_ms: Some(RESET),
+                reason: Some("concurrency_full".into()),
+                spend_limit: None,
             }))
         } else {
             Answer::Hold(broca_protocol::error::AccountContinueAnswer {
@@ -244,6 +267,7 @@ impl RunExecutor for Executor {
             ..
         } = job;
         let fresh = mode == StoreRunMode::Fresh;
+        let initial = fresh && req.run_id.0 == RUN;
         if fresh && self.cancel_on_entry.swap(false, Ordering::SeqCst) {
             control.cancel.as_ref().unwrap().cancel();
         }
@@ -278,10 +302,16 @@ impl RunExecutor for Executor {
         };
         let provider = Model {
             requests: self.requests.clone(),
-            quota_wall: fresh && matches!(self.lane, Lane::Continuation),
-            first_tool: matches!(self.lane, Lane::Tool),
+            quota_wall: (fresh && matches!(self.lane, Lane::Continuation))
+                || (initial && matches!(self.lane, Lane::AccountLimit)),
+            first_tool: matches!(self.lane, Lane::Tool)
+                || (initial && matches!(self.lane, Lane::ToolHeld)),
         };
-        let tools = StubToolPlane::new();
+        let tools = pause_handoff::Tools::new(matches!(self.lane, Lane::ToolHeld));
+        let stop = CancellationToken::new();
+        if initial && matches!(self.lane, Lane::Restart) {
+            stop.cancel();
+        }
         let now = || control.clock.as_ref().unwrap().now_ms();
         let seams = broca_session_loop::Seams {
             ordered: None,
@@ -290,8 +320,12 @@ impl RunExecutor for Executor {
             bind: req.session.clone(),
             out: Some(&out),
             cancel: control.cancel.clone().unwrap_or_default(),
-            stop: Default::default(),
-            held: None,
+            stop,
+            held: if matches!(self.lane, Lane::ToolHeld) {
+                Some(self.held.as_ref())
+            } else {
+                None
+            },
             approval: &broca_core::AllowAll,
             hook_plane: None,
             now_ms: &now,
@@ -307,7 +341,12 @@ impl RunExecutor for Executor {
             step_progress: None,
             model_call_ready: None,
             shutdown_seal: None,
-            pause_for_auth_at_start: None,
+            pause_for_auth_at_start: (initial && matches!(self.lane, Lane::AuthRequired)).then(|| {
+                serde_json::from_value(json!({
+                    "class": "auth_required", "provider_code": "needs_reauth", "message": "vault needs sign-in"
+                }))
+                .unwrap()
+            }),
             account_continue: Some(&accounts),
             steer_yields: None,
         };
@@ -342,10 +381,7 @@ impl RunExecutor for Executor {
                     .is_ok_and(|finished| finished.paused == Some(PauseReason::SpendLimit)),
             );
         }
-        if result
-            .as_ref()
-            .is_ok_and(|done| done.paused == Some(PauseReason::SpendLimit))
-        {
+        if result.as_ref().is_ok_and(|done| done.paused.is_some()) {
             let gate = self.pause_return.lock().unwrap().take();
             if let Some((ready, release)) = gate {
                 ready.send(()).unwrap();
@@ -412,6 +448,7 @@ impl Fixture {
             rechecks: AtomicUsize::new(0),
             recheck_waited: Mutex::new(None),
             walls: Default::default(),
+            held: crate::held_slots::HeldSlots::new(),
         });
         let actor = StoreActor::new(bind(), session, executor.clone(), Box::new(parts.clone()))
             .with_retention_clock(clock.clone());
