@@ -891,8 +891,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let at = queue::Queued {
             written_at_ms: prepared.at_ms,
             ts_ms: run_prepared.retention.map(|_| (self.now_ms)()),
-            keep_creating_cache: self.is_accepting_drain()
-                && !expired
+            // Even an immediate idle_start rebuilds the run from the queued record.
+            keep_creating_cache: !expired
                 && order.starts_runs()
                 && manifest.is_none()
                 && self.session.operations().owner.needs_admission(),

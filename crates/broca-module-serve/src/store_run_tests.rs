@@ -331,6 +331,116 @@ async fn a_store_session_runs_through_the_production_executor() {
 }
 
 #[tokio::test]
+async fn an_idle_start_creating_send_freezes_the_same_cache_as_a_plain_send() {
+    use broca_module::session_cmd::{LineageCmd, LineageStatus, SendKey, SendOutcome};
+    use broca_session_store::record::Record;
+    use serde_json::json;
+
+    let root = fresh_vault_root("idle-start-cache");
+    let server = resume_http_fixture().await;
+    let _catalog = install_test_catalog();
+    let vault = CapturingVaultDaemon::start(&root).await;
+    let executor = Arc::new(
+        executor_with_vault_addressing(
+            &root,
+            &vault,
+            Duration::from_secs(2),
+            listed_credentials([("apikey:anthropic", "apikey:anthropic")]),
+            supervised_broca_identity(),
+        )
+        .await
+        .with_provider_overrides(runtime_overrides(&server.url)),
+    );
+    let mut frozen = Vec::new();
+    for order in [None, Some(json!({"modes": ["idle_start"]}))] {
+        let parts = broca_session_loop::parts::SharedParts::new(Box::new(
+            broca_session_loop::parts::MemoryParts::default(),
+        ));
+        let actor = broca_module::store_actor::StoreActor::new(
+            broca_protocol::BindIdentity::new("/project", "test", "session"),
+            store_session().await,
+            executor.clone(),
+            Box::new(parts.clone()),
+        );
+        let (commands, receiver) = mpsc::unbounded_channel();
+        let served = tokio::spawn(actor.serve(receiver));
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        let mut request: broca_protocol::SubmissionRequest = serde_json::from_value(json!({
+            "model": {"provider_module_id": "anthropic", "model_id": "claude-haiku-4-5"},
+            "input": [{"role": "user", "content": [{"type": "text", "text": "hello"}]}],
+            "tools": [], "auth": {"method": "apikey"},
+        }))
+        .unwrap();
+        request.cache = Some(
+            serde_json::from_value(json!({
+                "key": "shared-test-key", "ttl": "long", "keep_warm": "tool_waits",
+            }))
+            .unwrap(),
+        );
+        commands
+            .send(LineageCmd::Send {
+                session_class: None,
+                retention: None,
+                stop_sequences_named: false,
+                conversation_key: None,
+                title: None,
+                run_id: broca_protocol::RunId("first".into()),
+                request: Box::new(request),
+                kind: broca_module::executor::RunKind::FreshOrResume,
+                key: SendKey::Minted,
+                skip_materialization: false,
+                delivery: broca_protocol::Delivery::Queue,
+                plan: None,
+                order: order.map(|value| Box::new(serde_json::from_value(value).unwrap())),
+                reply,
+            })
+            .unwrap();
+        let outcome = answer.await.unwrap();
+        assert!(matches!(outcome, SendOutcome::Active { .. }), "{outcome:?}");
+        broca_test_support::wait_until("creating run ends", || async {
+            let (reply, answer) = tokio::sync::oneshot::channel();
+            commands.send(LineageCmd::Status { reply }).unwrap();
+            match answer.await.unwrap() {
+                LineageStatus::Idle => Ok(()),
+                _ => Err("creating run still active".into()),
+            }
+        })
+        .await;
+        drop(commands);
+        let session = served.await.unwrap();
+        let start = session
+            .open_log_records()
+            .await
+            .unwrap()
+            .into_iter()
+            .find_map(|(_, record)| match record {
+                Record::RunStart(start) => Some(start),
+                _ => None,
+            })
+            .expect("a creating send writes RunStart");
+        let config = broca_session_loop::run::run_config_of_start(&start, &parts).unwrap();
+        let render = &config.frozen_render_config;
+        frozen.push((
+            render["prompt_cache_key"].clone(),
+            render["cache"].clone(),
+            start.keep_warm,
+        ));
+    }
+    vault.assert_healthy();
+    drop(executor);
+    drop(vault);
+    std::fs::remove_dir_all(root).unwrap();
+
+    let expected = (
+        json!("shared-test-key"),
+        serde_json::to_value(marker_policy(broca_provider::wire::CacheTtl::OneHour)).unwrap(),
+        Some(json!("tool_waits")),
+    );
+    assert_eq!(frozen[0], expected, "plain first send's frozen cache");
+    assert_eq!(frozen[1], frozen[0], "idle_start first send's frozen cache");
+}
+
+#[tokio::test]
 async fn a_store_run_with_unresolved_provider_url_is_refused_before_start() {
     if !run_catalog_drift_child("a_store_run_with_unresolved_provider_url_is_refused_before_start") {
         return;

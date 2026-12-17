@@ -751,7 +751,7 @@ pub struct SubmissionRequest {
     #[serde(default)]
     pub generation: GenerationConfig,
     /// The cache policy a planless session's creating send carries (llm-runner `cache`). The
-    /// store adds it explicitly to the queued request only when a drain defers that send.
+    /// store keeps it explicitly when the creating send is recorded in the queue before it runs.
     #[serde(skip)]
     pub cache: Option<cortexkit_role_llm_runner::cache::Cache>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

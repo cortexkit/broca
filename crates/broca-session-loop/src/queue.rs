@@ -65,7 +65,7 @@ pub struct Queued {
     pub ts_ms: Option<u64>,
     /// `None` for a plain queued send, whose record names no mode.
     pub delivery: Option<broca_protocol::Delivery>,
-    /// Keep a planless creating send's cache policy when an accepting drain deferred it.
+    /// Keep a planless creating send's cache policy until its queued request starts a run.
     pub keep_creating_cache: bool,
 }
 
@@ -86,7 +86,7 @@ pub fn queued_send(
     };
     if let Some(cache) = request.cache.as_ref().filter(|_| at.keep_creating_cache) {
         // An older reader can still open this record, but will use its default policy if
-        // rolled back before the deferred send starts. Ordinary queued request bytes stay the same.
+        // rolled back before the queued send starts. Ordinary queued request bytes stay the same.
         rest.insert("cache".into(), serde_json::to_value(cache).map_err(json)?);
     }
     let input = match rest.remove("input") {
