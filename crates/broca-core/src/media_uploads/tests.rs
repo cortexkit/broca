@@ -241,6 +241,62 @@ fn begin_skips_a_ref_removed_after_listing() {
 }
 
 #[test]
+fn begin_after_reopen_ignores_an_interrupted_metadata_save() {
+    let (root, uploads) = fixture();
+    let owner = identity();
+    let req = request(b"abc");
+    let committed = uploads.begin(&owner, &req, 0).unwrap().upload_id;
+    uploads.append(&owner, &committed, 0, b"abc", 1).unwrap();
+    uploads.commit(&owner, &committed, 2).unwrap();
+    let interrupted = uploads.begin(&owner, &req, 3).unwrap().upload_id;
+    uploads.append(&owner, &interrupted, 0, b"abc", 3).unwrap();
+    let temp = uploads
+        .metadata_path(&interrupted)
+        .with_extension("json.tmp");
+    // A cut during commit can leave a partly written temp beside the open ref.
+    fs::write(&temp, br#"{"identity": "#).unwrap();
+    let before = snapshot(&root);
+    drop(uploads);
+
+    let reopened = Uploads::at(&root);
+    let other = BindIdentity {
+        session: "other".into(),
+        ..identity()
+    };
+    for session in [&owner, &other] {
+        let started = reopened.begin(session, &req, 4);
+        assert!(
+            started.is_ok(),
+            "{} could not begin an upload after reopen: {started:?}",
+            session.session
+        );
+    }
+    for (path, bytes) in before {
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn begin_still_refuses_other_invalid_ref_names() {
+    let (root, uploads) = fixture();
+    let refs = root.join("media-uploads/refs");
+    for name in [
+        format!("{}.json.tmp", "A".repeat(64)),
+        format!("{}.json.tmp", "a".repeat(63)),
+        format!("{}.tmp", "a".repeat(64)),
+    ] {
+        let path = refs.join(&name);
+        fs::write(&path, b"unrecognized").unwrap();
+        let before = snapshot(&root);
+        let error = uploads.begin(&identity(), &request(b"abc"), 0).unwrap_err();
+        assert_eq!(error.code, "upload_store_failed", "{name}");
+        assert_eq!(error.subject, "invalid upload filename", "{name}");
+        assert_eq!(snapshot(&root), before);
+        fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
 fn identical_chunk_and_commit_retries_survive_reopen() {
     let (root, uploads) = fixture();
     let id = uploads

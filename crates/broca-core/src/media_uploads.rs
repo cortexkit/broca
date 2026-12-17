@@ -196,6 +196,11 @@ impl Uploads {
                 .file_name()
                 .into_string()
                 .map_err(|_| io::Error::other("invalid upload filename"))?;
+            // Metadata saves rename <id>.json.tmp into place under the same uploads.lock
+            // held by this scan. A temp here is from an interrupted save, not a reservation.
+            if is_metadata_temp(&id) && entry.file_type()?.is_file() {
+                continue;
+            }
             if !valid_id(&id) {
                 return Err(io::Error::other("invalid upload filename").into());
             }
@@ -467,6 +472,15 @@ fn remove_if_present(path: &Path) -> io::Result<()> {
 
 fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn is_metadata_temp(name: &str) -> bool {
+    name.strip_suffix(".json.tmp").is_some_and(|id| {
+        id.len() == 64
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+    })
 }
 
 fn check_reservation(
