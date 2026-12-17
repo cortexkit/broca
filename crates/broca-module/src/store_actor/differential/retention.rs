@@ -16,6 +16,10 @@ struct Retained {
 }
 
 async fn retained(cipher: Cipher, idle: Duration, gate: Option<Arc<Notify>>) -> Retained {
+    retained_at(retention_dir(), cipher, idle, gate, 2).await
+}
+
+fn retention_dir() -> std::path::PathBuf {
     let dir = scratch_dir();
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
@@ -23,9 +27,19 @@ async fn retained(cipher: Cipher, idle: Duration, gate: Option<Arc<Notify>>) -> 
         serde_json::json!({"now_ms": NOW}).to_string(),
     )
     .unwrap();
+    dir
+}
+
+async fn retained_at(
+    dir: std::path::PathBuf,
+    cipher: Cipher,
+    idle: Duration,
+    gate: Option<Arc<Notify>>,
+    runs: usize,
+) -> Retained {
     let leases = Arc::new(FileLeaseStore::new(dir.join("leases")));
     let service = Arc::new(RetentionService::new(&dir, leases.clone()).unwrap());
-    let steps = [hello(), hello()].concat();
+    let steps = (0..runs).flat_map(|_| hello()).collect();
     let executor: Arc<dyn RunExecutor> = Arc::new(executor(steps, gate));
     let runtime = Arc::new(
         crate::store_open::StoreRuntime::open(
@@ -620,6 +634,15 @@ impl Retained {
         run: &str,
         request: broca_protocol::SubmissionRequest,
     ) -> Result<SendOutcome, crate::registry::OpenError> {
+        self.submit_with_retention(run, request, None).await
+    }
+
+    async fn submit_with_retention(
+        &self,
+        run: &str,
+        request: broca_protocol::SubmissionRequest,
+        retention: Option<u64>,
+    ) -> Result<SendOutcome, crate::registry::OpenError> {
         self.module
             .registry
             .route_submission_with_retention(
@@ -633,7 +656,7 @@ impl Retained {
                 None,
                 None,
                 None,
-                None,
+                retention,
                 false,
             )
             .await
@@ -848,6 +871,107 @@ async fn only_the_owner_replaces_an_assigned_policy(cipher: Cipher) {
         "{replaced:?}"
     );
     new.stop().await;
+}
+
+#[tokio::test]
+async fn an_explicit_keep_forever_survives_reopen_restart_and_sweep() {
+    use crate::retention::policy::Refusal;
+    use cortexkit_role_llm_runner::session_retention::{Keep, RetentionPolicy};
+
+    let cipher = Cipher::XChaCha20Poly1305;
+    let idle = Duration::from_millis(1);
+    let forever = RetentionPolicy::new(Keep::forever(), 0, false, false);
+    // A choice made at creation is the control for the same choice made on a later send.
+    for at_creation in [true, false] {
+        let session = retained_at(retention_dir(), cipher, idle, None, 3).await;
+        let first = session
+            .send_policy("r1", at_creation.then(|| forever.clone()), Some(owner()))
+            .await;
+        assert!(matches!(first, SendOutcome::Active { .. }), "{first:?}");
+        session.module.closed().await;
+        let choice = session
+            .send_policy("r2", Some(forever.clone()), Some(owner()))
+            .await;
+        assert!(matches!(choice, SendOutcome::Active { .. }), "{choice:?}");
+        session.module.closed().await;
+
+        let reopened = session.send_kept("r3", Keep::days(2), Some(owner())).await;
+        session.module.closed().await;
+
+        session.stop().await;
+        // The stopped fixture still owns the scratch directory. Start with a new runtime,
+        // registry and executor so the policy can only come from the stored session.
+        let restarted = retained_at(session.module.dir.clone(), cipher, idle, None, 1).await;
+        let after_restart = restarted
+            .send_kept("r4", Keep::days(2), Some(owner()))
+            .await;
+        restarted.module.closed().await;
+
+        let after_two_days = broca_core::clock::epoch_millis().unwrap() + 3 * 86_400_000;
+        restarted.advance(after_two_days);
+        let swept = restarted
+            .module
+            .registry
+            .sweep_once(after_two_days)
+            .await
+            .unwrap();
+        let survives = restarted.runtime.holds(&restarted.module.key).unwrap();
+        let is_conflict = |outcome: &SendOutcome| matches!(outcome, SendOutcome::RetentionRefused(Refusal::Conflict { frozen }) if *frozen == forever);
+        assert!(
+            is_conflict(&reopened) && is_conflict(&after_restart) && swept == 0 && survives,
+            "at_creation={at_creation}: reopened={reopened:?}, after_restart={after_restart:?}, swept={swept}, survives={survives}"
+        );
+        restarted.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn choosing_assigned_days_replaces_the_legacy_seconds_deadline() {
+    use cortexkit_role_llm_runner::session_retention::{Keep, RetentionPolicy};
+
+    let cipher = Cipher::XChaCha20Poly1305;
+    let idle = Duration::from_millis(1);
+    let exact = NOW + SECONDS * 1000;
+    let whole_day = NOW + 86_400_000;
+    // Both sessions start with 60 seconds, displayed as one day. Only the owner's explicit
+    // choice of one day replaces the seconds deadline.
+    for chooses_days in [false, true] {
+        let session = retained(cipher, idle, None).await;
+        let mut first_request = request("hello");
+        first_request.principal = Some(owner());
+        let first = session
+            .submit_with_retention("r1", first_request, Some(SECONDS))
+            .await
+            .unwrap();
+        assert!(matches!(first, SendOutcome::Active { .. }), "{first:?}");
+        session.module.closed().await;
+
+        let policy = chooses_days.then(|| RetentionPolicy::new(Keep::days(1), 0, false, false));
+        let second = session.send_policy("r2", policy, Some(owner())).await;
+        assert!(matches!(second, SendOutcome::Active { .. }), "{second:?}");
+        session.module.closed().await;
+
+        let deadline = if chooses_days { whole_day } else { exact };
+        session.advance(deadline - 1);
+        assert_eq!(
+            session
+                .module
+                .registry
+                .sweep_once(deadline - 1)
+                .await
+                .unwrap(),
+            0,
+            "chooses_days={chooses_days}: the session must survive until its deadline"
+        );
+        assert!(session.runtime.holds(&session.module.key).unwrap());
+        session.advance(deadline);
+        assert_eq!(
+            session.module.registry.sweep_once(deadline).await.unwrap(),
+            1
+        );
+        assert!(!session.runtime.holds(&session.module.key).unwrap());
+        session.stop().await;
+    }
 }
 
 /// A notice never creates a session (llm-runner §9.7.3): to a name with no session, never

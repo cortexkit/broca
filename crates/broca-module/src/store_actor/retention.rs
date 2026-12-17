@@ -51,10 +51,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// send's storage policy is checked against the one the session keeps. Returns the policy the
     /// send freezes, encoded for its `Retention` `Set` record: only a session's first send
     /// carrying one freezes it. A starter's frozen policy never changes: an equal one is accepted
-    /// and freezes nothing, any other is a conflict. One broca assigned is the session's owner's
-    /// (its first run's principal) to replace, once, and never in whether the session is backed
-    /// up, which the root it was created in decides. A send from anyone else that carries a
-    /// policy for such a session is refused as not the owner, even when the policy is equal.
+    /// and freezes nothing, any other is a conflict. Only the session's owner (its first run's
+    /// principal) can replace an assigned policy. The owner's first explicit choice freezes it,
+    /// even if the values match the assigned policy, which otherwise remains replaceable. The
+    /// choice cannot change whether the session is backed up; its storage root decides that.
     pub(super) fn admit_storage_policy(
         &self,
         request: &SubmissionRequest,
@@ -124,9 +124,6 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             // The first send recorded no principal, so the session has no owner to replace its
             // policy: it stays the one broca assigned.
             None => return Err(conflict()),
-        }
-        if kept.policy == *sent {
-            return Ok(None);
         }
         if sent.backup != kept.policy.backup {
             return Err(SendOutcome::RetentionRefused(Refusal::BackupFixed));
