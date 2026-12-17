@@ -229,7 +229,9 @@ async fn recover_sessions(
             for error in sweep.failed {
                 tracing::warn!(target: "lifecycle", %error, "could not recover a store session");
             }
-            if sweep.deferred == 0 {
+            if sweep.inventory_failed || sweep.stopped {
+                Left::Everything
+            } else if sweep.deferred == 0 {
                 Left::Nothing
             } else {
                 Left::Sessions(sweep.unfinished)

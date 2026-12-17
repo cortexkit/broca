@@ -96,6 +96,9 @@ impl<L: LeaseStore + 'static> LineageOpener for DefaultOpener<L> {
     fn store_slot(&self) -> &Arc<crate::store_open::StoreSlot> {
         &self.store
     }
+    fn try_recovery_lease(&self, key: &LineageKey) -> Option<Box<dyn broca_core::LeaseHandle>> {
+        self.lease_store.acquire(&lease_key_for(key)).ok()
+    }
     fn step_events(&self) -> Option<Arc<crate::step_events::StepEvents>> {
         self.step_events.clone()
     }

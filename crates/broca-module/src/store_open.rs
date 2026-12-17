@@ -78,6 +78,11 @@ impl<B> std::ops::Deref for ClosedProjection<B> {
     }
 }
 
+#[cfg(all(test, feature = "test-clock"))]
+type RecoveryHeadReadHook = Box<dyn Fn(&SessionAddr) + Send + Sync>;
+#[cfg(all(test, feature = "test-clock"))]
+type RecoveryInventoryReadHook = Box<dyn Fn(StorageClass) -> std::io::Result<()> + Send + Sync>;
+
 /// What the module needs to serve sessions kept in the session store. Keys are installed into
 /// the shared runtime as they arrive, so already-open sessions see new setup name spaces too.
 pub struct StoreRuntime {
@@ -127,6 +132,10 @@ pub struct StoreRuntime {
     /// Session heads read through the backend, which every position probe reads, in tests.
     #[cfg(all(test, feature = "test-clock"))]
     pub(crate) head_reads: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(all(test, feature = "test-clock"))]
+    pub(crate) recovery_head_read_hook: OnceLock<RecoveryHeadReadHook>,
+    #[cfg(all(test, feature = "test-clock"))]
+    pub(crate) recovery_inventory_read_hook: OnceLock<RecoveryInventoryReadHook>,
     /// Looks for the root a session's head is kept in, in tests.
     #[cfg(all(test, feature = "test-clock"))]
     pub(crate) class_probes: Arc<std::sync::atomic::AtomicUsize>,
@@ -376,6 +385,10 @@ impl StoreRuntime {
             checkpoint_frame_reads: Arc::default(),
             #[cfg(all(test, feature = "test-clock"))]
             head_reads: Arc::default(),
+            #[cfg(all(test, feature = "test-clock"))]
+            recovery_head_read_hook: OnceLock::new(),
+            #[cfg(all(test, feature = "test-clock"))]
+            recovery_inventory_read_hook: OnceLock::new(),
             #[cfg(all(test, feature = "test-clock"))]
             class_probes: Arc::default(),
             #[cfg(all(test, feature = "test-clock"))]

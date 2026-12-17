@@ -315,6 +315,11 @@ pub trait LineageOpener: Send + Sync {
     }
     /// The session store this opener serves sessions from and creates them in.
     fn store_slot(&self) -> &Arc<crate::store_open::StoreSlot>;
+    /// Try the writer lease without opening an actor. A missing or busy lease leaves recovery
+    /// registrations alone.
+    fn try_recovery_lease(&self, _key: &LineageKey) -> Option<Box<dyn broca_core::LeaseHandle>> {
+        None
+    }
     /// The session store's runtime, once it has opened. It opens at the module's start, before
     /// any request is served, unless that open failed; then it opens when the deployment key
     /// loads.
@@ -2798,6 +2803,13 @@ impl LineageRegistry {
     /// Cancelling the child cannot stop the registry itself.
     pub fn stopping_signal(&self) -> tokio_util::sync::CancellationToken {
         self.inner.stopping.child_token()
+    }
+
+    pub(crate) fn try_recovery_lease(
+        &self,
+        key: &LineageKey,
+    ) -> Option<Box<dyn broca_core::LeaseHandle>> {
+        self.inner.opener.try_recovery_lease(key)
     }
 
     /// Stop admission, allow short runs to finish, then seal and close all remaining actors.

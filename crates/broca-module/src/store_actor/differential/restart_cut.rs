@@ -32,6 +32,7 @@ struct Cutting {
     first_attempts: Arc<std::sync::Mutex<Vec<u32>>>,
     sent_at_ms: u64,
     render_config: Option<Value>,
+    resume_gates: Vec<Arc<independent::ResumeGate>>,
 }
 
 /// What a cut call does with its step's shutdown seal.
@@ -61,6 +62,7 @@ impl Cutting {
             first_attempts: Arc::default(),
             sent_at_ms: 1_000,
             render_config: None,
+            resume_gates: Vec::new(),
         }
     }
 
@@ -286,6 +288,12 @@ impl RunExecutor for CutExecutor {
         job: StoreRunJob,
         out: mpsc::Sender<OutputEvent>,
     ) -> StoreRunEnd {
+        independent::ResumeGate::before_run(
+            &self.provider.resume_gates,
+            job.mode,
+            &job.req.session,
+        )
+        .await;
         if let Some(provider) = &self.live {
             return self
                 .base
@@ -829,5 +837,6 @@ async fn a_cut_step_does_not_count_against_the_step_limit() {
 }
 
 mod cut_attempt;
+mod independent;
 mod samples;
 mod tool_batches;

@@ -1,20 +1,37 @@
 use super::*;
 use broca_test_support::LogCapture;
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn startup_request_shape_warm_spends_its_budget_on_the_newest_idle_heads() {
     let dir = scratch();
     let config = warmable();
     let sent = Arc::default();
     let now = crate::actor::epoch_ms();
-    let steps = (0..29)
-        .map(|index| attempted_step("answer", "done", now - 29 + index))
+    let keys: Vec<_> = (0..29)
+        .map(|index| BindIdentity::new(dir.join("project"), "store-actor", format!("head-{index}")))
+        .collect();
+    let addresses: Vec<_> = keys.iter().map(broca_core::session_addr).collect();
+    let mut small_heads: Vec<_> = (0..26).collect();
+    small_heads.sort_by_key(|&i| &addresses[i]);
+    let [tie_first, tie_second] = [small_heads[0], small_heads[1]];
+    // Twenty-three heads are newer than the two tied heads, so only one of the tie fits.
+    let mut offsets = (0..29).filter(|i| ![4, 5].contains(i));
+    let times: Vec<_> = (0..keys.len())
+        .map(|i| {
+            now - 29
+                + if [tie_first, tie_second].contains(&i) {
+                    5
+                } else {
+                    offsets.next().unwrap()
+                }
+        })
+        .collect();
+    let steps = times
+        .iter()
+        .map(|&time| attempted_step("answer", "done", time))
         .collect();
     let original = registry_at(&dir, false, Some(&config), steps, &sent, Cipher::None).await;
-    let mut newest = Vec::new();
-    let mut newest_key = None;
-    for index in 0..29 {
-        let key = BindIdentity::new(dir.join("project"), "store-actor", format!("head-{index}"));
+    for (index, key) in keys.iter().enumerate() {
         let mut req = request("hello");
         req.model = broca_protocol::ModelHandle::new("anthropic", "claude-opus-4-8");
         if index >= 26 {
@@ -37,7 +54,7 @@ async fn startup_request_shape_warm_spends_its_budget_on_the_newest_idle_heads()
         }
         let outcome = original
             .route_submission_with_order(
-                &key,
+                key,
                 RunId("seed".into()),
                 req,
                 RunKind::FreshOrResume,
@@ -56,18 +73,20 @@ async fn startup_request_shape_warm_spends_its_budget_on_the_newest_idle_heads()
             .unwrap();
         assert!(matches!(outcome, SendOutcome::Active { .. }), "{outcome:?}");
         broca_test_support::wait_until("the seed run ends", || async {
-            match original.route_status(&key).await {
+            match original.route_status(key).await {
                 Ok(LineageStatus::Idle) => Ok(()),
                 other => Err(format!("{other:?}")),
             }
         })
         .await;
-        let address = broca_core::session_addr(&key);
-        newest.push(address);
-        newest_key = Some(key);
     }
     assert!(original.stop_and_seal().await);
     let reboot = registry_at(&dir, false, Some(&config), Vec::new(), &sent, Cipher::None).await;
+    #[cfg(feature = "test-clock")]
+    let mut sweep =
+        sweep_with_first_tied_head_blocked(&reboot, &addresses[tie_first], &addresses[tie_second])
+            .await;
+    #[cfg(not(feature = "test-clock"))]
     let mut sweep = reboot.recover_store_crash_orphans().await.unwrap();
     assert!(sweep.failed.is_empty(), "{sweep:?}");
     // The warm task inherits this span. A process-wide observer would also see
@@ -93,12 +112,21 @@ async fn startup_request_shape_warm_spends_its_budget_on_the_newest_idle_heads()
     assert_eq!(event.fields["ready"], "24");
     assert_eq!(event.fields["skipped_budget"], "5");
     let chosen: Vec<String> = serde_json::from_str(&event.fields["chosen"]).unwrap();
-    newest.reverse();
-    assert_eq!(chosen, &newest[..24]);
+    let mut newest: Vec<_> = addresses.iter().zip(times).collect();
+    newest.sort_by(|(a, ta), (b, tb)| tb.cmp(ta).then_with(|| a.cmp(b)));
+    assert_eq!(
+        chosen,
+        newest[..24]
+            .iter()
+            .map(|(address, _)| (*address).clone())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(chosen.last(), Some(&addresses[tie_first]));
+    assert!(!chosen.contains(&addresses[tie_second]));
 
     let runtime = reboot.store_runtime().unwrap();
     let view = runtime
-        .current_view(&newest_key.unwrap())
+        .current_view(keys.last().unwrap())
         .await
         .unwrap()
         .unwrap();
@@ -126,4 +154,48 @@ async fn startup_request_shape_warm_spends_its_budget_on_the_newest_idle_heads()
     );
     assert!(reboot.stop_and_seal().await);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(feature = "test-clock")]
+async fn sweep_with_first_tied_head_blocked(
+    registry: &LineageRegistry,
+    first: &str,
+    second: &str,
+) -> crate::store_open::recovery::StoreRecoverySweep {
+    let runtime = registry.store_runtime().unwrap();
+    let (release, latch) = std::sync::mpsc::channel::<()>();
+    let latch = Mutex::new(latch);
+    let first = first.to_owned();
+    assert!(runtime
+        .recovery_head_read_hook
+        .set(Box::new(move |addr| {
+            if addr.0 == first {
+                let _ = latch.lock().unwrap().recv();
+            }
+        }))
+        .is_ok());
+    let logs = LogCapture::new();
+    let registry = registry.clone();
+    let sweep = tokio::spawn(
+        logs.scope_future(async move { registry.recover_store_crash_orphans().await.unwrap() }),
+    );
+    broca_test_support::wait_until(
+        "the second tied head to finish before the first",
+        || async {
+            logs.events()
+                .iter()
+                .any(|event| {
+                    event.message() == "store session recovery finished"
+                        && event
+                            .fields
+                            .get("session")
+                            .is_some_and(|session| session == second)
+                })
+                .then_some(())
+                .ok_or_else(|| "the second tied head has not finished".into())
+        },
+    )
+    .await;
+    release.send(()).unwrap();
+    sweep.await.unwrap()
 }

@@ -2,6 +2,13 @@
 
 use super::*;
 use broca_session_store::{fold::operations::Operations, session::StoredLedger};
+use std::collections::HashMap;
+use std::time::Instant;
+use tokio::task::JoinSet;
+use tracing::Instrument as _;
+
+use crate::session_cmd::RestartRecovery;
+use crate::startup_memory::{Pass, PassMemory};
 
 mod startup_shapes;
 pub(super) use startup_shapes::StartupShapes;
@@ -219,6 +226,11 @@ pub struct StoreRecoverySweep {
     pub lease_held: usize,
     pub deferred: usize,
     pub failed: Vec<String>,
+    /// At least one class could not be enumerated or certified. A key-triggered retry must list
+    /// the roots again, not just retry addresses that were already discovered.
+    pub inventory_failed: bool,
+    /// Shutdown interrupted the pass; it may have uninspected sessions even with no key deferrals.
+    pub stopped: bool,
     /// The sessions opened, counted by what they owed ([`recovery_owed`]). A count that stays
     /// the same across restarts names something opening doesn't settle.
     pub opened_for: std::collections::BTreeMap<&'static str, usize>,
@@ -231,6 +243,195 @@ pub struct StoreRecoverySweep {
     shape_candidates: Vec<crate::store_actor::preview_warm::Candidate>,
     shape_skipped_resumed: usize,
     shape_skipped_pending_routes: usize,
+}
+
+struct Inventory {
+    class: StorageClass,
+    root: PathBuf,
+    rebuilding: bool,
+    registered: HashSet<String>,
+}
+
+impl Inventory {
+    fn read(
+        runtime: &StoreRuntime,
+        class: StorageClass,
+        left: Option<&[(StorageClass, SessionAddr)]>,
+    ) -> Result<(Self, Vec<SessionAddr>), String> {
+        #[cfg(all(test, feature = "test-clock"))]
+        if let Some(hook) = runtime.recovery_inventory_read_hook.get() {
+            hook(class).map_err(|error| format!("list {class} store sessions: {error}"))?;
+        }
+        let root = class.store_root(&runtime.state_root);
+        let indexed = super::recovery_index::candidates(&root).ok().flatten();
+        let rebuilding = indexed.is_none();
+        let registered = indexed
+            .iter()
+            .flatten()
+            .map(|addr| addr.0.clone())
+            .collect();
+        // Every durable head is read; other sessions only when registered, so workers' idle
+        // sessions don't turn each restart into an all-session read. A session that warms
+        // itself stays registered so the next restart can restore its warming timer.
+        let addresses = match left {
+            Some(left) => {
+                let mut seen = HashSet::new();
+                left.iter()
+                    .filter(|(left_class, addr)| {
+                        *left_class == class && seen.insert(addr.0.as_str())
+                    })
+                    .map(|(_, addr)| addr.clone())
+                    .collect()
+            }
+            None => candidate_addresses(indexed, class, || {
+                runtime
+                    .backend(class)
+                    .stored_sessions()
+                    .map_err(|error| format!("list {class} store sessions: {error:?}"))
+            })?,
+        };
+        Ok((
+            Self {
+                class,
+                root,
+                rebuilding,
+                registered,
+            },
+            addresses,
+        ))
+    }
+}
+
+enum Disposition {
+    Settled,
+    Stopping,
+    Retired,
+    WarmArmed,
+    DeferredKey,
+    LeaseHeld,
+    Recovered(&'static str, RestartRecovery),
+}
+
+impl Disposition {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Settled => "settled",
+            Self::Stopping => "stopping",
+            Self::Retired => "retired",
+            Self::WarmArmed => "warm_armed",
+            Self::DeferredKey => "pending_deployment_key",
+            Self::LeaseHeld => "lease_held",
+            Self::Recovered(_, RestartRecovery::Continued) => "continued",
+            Self::Recovered(_, RestartRecovery::PendingRoutes) => "pending_routes",
+            Self::Recovered(_, RestartRecovery::NotResumed) => "not_resumed",
+        }
+    }
+}
+
+struct CandidateRecovery {
+    inspected: bool,
+    deferred: bool,
+    shape: Option<crate::store_actor::preview_warm::Candidate>,
+    result: Result<Disposition, String>,
+}
+
+impl StoreRecoverySweep {
+    fn record(&mut self, class: StorageClass, addr: &SessionAddr, recovery: CandidateRecovery) {
+        self.inspected += usize::from(recovery.inspected);
+        self.deferred += usize::from(recovery.deferred);
+        let mut shape = recovery.shape;
+        match recovery.result {
+            Ok(Disposition::Settled | Disposition::Stopping) => (),
+            Ok(Disposition::Retired) => self.retired += 1,
+            Ok(Disposition::WarmArmed) => self.warm_armed += 1,
+            Ok(Disposition::LeaseHeld) => self.lease_held += 1,
+            Ok(Disposition::Recovered(opened_for, restart)) => {
+                self.recovered += 1;
+                *self.opened_for.entry(opened_for).or_default() += 1;
+                // A continued run caches the shape of the model request it sends. Other work
+                // owed by an unfinished session may never send a request.
+                if shape.is_some() {
+                    match restart {
+                        RestartRecovery::Continued => {
+                            self.shape_skipped_resumed += 1;
+                            shape = None;
+                        }
+                        RestartRecovery::PendingRoutes => {
+                            self.shape_skipped_pending_routes += 1;
+                            shape = None;
+                        }
+                        RestartRecovery::NotResumed => (),
+                    }
+                }
+            }
+            Ok(Disposition::DeferredKey) => self.unfinished.push((class, addr.clone())),
+            Err(error) => self.record_failure(class, addr, error),
+        }
+        if let Some(shape) = shape {
+            self.shape_candidates.push(shape);
+        }
+    }
+
+    fn record_failure(&mut self, class: StorageClass, addr: &SessionAddr, error: String) {
+        self.failed.push(format!("{}: {error}", addr.0));
+        self.unfinished.push((class, addr.clone()));
+    }
+
+    fn record_inventory_failure(&mut self, error: String) {
+        self.inventory_failed = true;
+        self.failed.push(error);
+    }
+}
+
+#[derive(Default)]
+struct RecoveryWaits {
+    head_read: Duration,
+    read_slot: Duration,
+    writer_open: Duration,
+    actor_recovery: Duration,
+    resume_admission: Duration,
+}
+
+impl RecoveryWaits {
+    fn report(
+        &self,
+        addr: &SessionAddr,
+        class: StorageClass,
+        queued: Duration,
+        elapsed: Duration,
+        opened_for: Option<&str>,
+        recovery: &CandidateRecovery,
+    ) {
+        let inspection = elapsed.saturating_sub(
+            self.head_read
+                + self.read_slot
+                + self.writer_open
+                + self.actor_recovery
+                + self.resume_admission,
+        );
+        let waited_on = [
+            ("recovery_queue", queued),
+            ("head_read", self.head_read),
+            ("read_slot", self.read_slot),
+            ("inspection", inspection),
+            ("writer_open", self.writer_open),
+            ("actor_recovery", self.actor_recovery),
+            ("resume_admission", self.resume_admission),
+        ]
+        .into_iter()
+        .max_by_key(|(_, elapsed)| *elapsed)
+        .map(|(stage, _)| stage);
+        let elapsed_ms = |time: Duration| time.as_millis() as u64;
+        tracing::info!(target: "lifecycle", session = %addr.0, %class, opened_for,
+            outcome = recovery.result.as_ref().map_or("failed", Disposition::label),
+            deferred_key = recovery.deferred, waited_on,
+            elapsed_ms = elapsed_ms(elapsed), queued_ms = elapsed_ms(queued),
+            head_read_ms = elapsed_ms(self.head_read), read_slot_ms = elapsed_ms(self.read_slot),
+            inspection_ms = elapsed_ms(inspection),
+            writer_open_ms = elapsed_ms(self.writer_open), actor_recovery_ms = elapsed_ms(self.actor_recovery),
+            resume_admission_ms = elapsed_ms(self.resume_admission),
+            "store session recovery finished");
+    }
 }
 
 fn now_ms() -> u64 {
@@ -249,8 +450,12 @@ async fn recovery_operations(
     addr: &SessionAddr,
     triple: &SessionTriple,
     memory: &mut crate::startup_memory::SessionMemory<'_>,
+    waits: &mut RecoveryWaits,
 ) -> Result<Box<Operations>, SessionError> {
-    crate::closed_view_load::load(&addr.0, "startup.recovery", async {
+    let queued = Instant::now();
+    let slot = crate::closed_view_load::acquire(&addr.0, "startup.recovery").await;
+    waits.read_slot += queued.elapsed();
+    slot.load(async {
         if let Ok(Some(ledger)) = Box::pin(StoredLedger::project_at(
             runtime.backend(class),
             addr.clone(),
@@ -350,242 +555,438 @@ impl crate::registry::LineageRegistry {
         &self,
         left: Option<&[(StorageClass, SessionAddr)]>,
     ) -> Result<StoreRecoverySweep, String> {
-        use crate::startup_memory::Pass;
-
         let _memory = Pass::RestartCandidates.start();
-        // Writer opens are interleaved with candidate inspection rather than queued in a
-        // separate sweep. Measure their window from the first open to the end of the sweep.
-        let mut writer_memory = None;
+        let writer_memory = Arc::new(OnceLock::new());
         let Some(runtime) = self.store_runtime() else {
             return Ok(StoreRecoverySweep::default());
         };
+        let stopping = self.stopping_signal();
         let mut sweep = StoreRecoverySweep::default();
-        for class in StorageClass::ALL {
-            let backend = runtime.backend(class);
-            let root = class.store_root(&runtime.state_root);
-            let indexed = super::recovery_index::candidates(&root).ok().flatten();
-            let rebuilding = indexed.is_none();
-            let registered: std::collections::HashSet<_> = indexed
-                .as_ref()
-                .into_iter()
-                .flatten()
-                .map(|addr| addr.0.clone())
-                .collect();
-            // Every durable head is read; other sessions only when registered, so workers' idle
-            // sessions don't turn each restart into an all-session read. A session that warms
-            // itself stays registered for that (see `StoreActor::retire_recovery`).
-            let addresses = match left {
-                Some(left) => left
-                    .iter()
-                    .filter(|(left_class, _)| *left_class == class)
-                    .map(|(_, addr)| addr.clone())
-                    .collect(),
-                None => candidate_addresses(indexed, class, || {
-                    backend
-                        .stored_sessions()
-                        .map_err(|error| format!("list {class} store sessions: {error:?}"))
-                })?,
-            };
-            let failures_before = sweep.failed.len();
-            let deferred_before = sweep.deferred;
-            for addr in addresses {
-                if self.stopping_signal().is_cancelled() {
+        let queued_at = Instant::now();
+        let left = left.map(Arc::<[(StorageClass, SessionAddr)]>::from);
+        let mut classes = StorageClass::ALL.into_iter();
+        let mut rebuilding = Vec::new();
+        let mut candidates: Option<(Arc<Inventory>, std::vec::IntoIter<SessionAddr>)> = None;
+        // Store reads can block inside a poll, so each candidate needs its own task. Bound the
+        // tasks to the closed-view load width, but hold actual load permits only for disk loads.
+        let mut recoveries = JoinSet::new();
+        let mut in_flight = HashMap::new();
+        loop {
+            while recoveries.len() < crate::closed_view_load::MAX_BUILDS && !stopping.is_cancelled()
+            {
+                let Some((inventory, addr)) =
+                    candidates.as_mut().and_then(|(inventory, addresses)| {
+                        addresses.next().map(|addr| (Arc::clone(inventory), addr))
+                    })
+                else {
+                    let Some(class) = classes.next() else {
+                        break;
+                    };
+                    let runtime = Arc::clone(&runtime);
+                    let left = left.clone();
+                    // A later root's directory scan must not occupy the executor thread that
+                    // just scheduled a candidate from an earlier root.
+                    let mut read = tokio::task::spawn_blocking(move || {
+                        Inventory::read(&runtime, class, left.as_deref())
+                    });
+                    let listed = tokio::select! {
+                        biased;
+                        _ = stopping.cancelled() => {
+                            read.abort();
+                            sweep.stopped = true;
+                            return Ok(sweep);
+                        }
+                        result = &mut read => result,
+                    };
+                    match listed {
+                        Ok(Ok((inventory, addresses))) => {
+                            if inventory.rebuilding {
+                                rebuilding.push((class, inventory.root.clone()));
+                            }
+                            candidates = Some((Arc::new(inventory), addresses.into_iter()));
+                        }
+                        Ok(Err(error)) => sweep.record_inventory_failure(error),
+                        Err(error) => sweep.record_inventory_failure(format!(
+                            "list {class} store sessions: inventory task failed: {error}"
+                        )),
+                    }
+                    continue;
+                };
+                let (registry, runtime) = (self.clone(), Arc::clone(&runtime));
+                let candidate = (inventory.class, addr.clone());
+                let writer_memory = Arc::clone(&writer_memory);
+                let task = recoveries.spawn(
+                    async move {
+                        Box::pin(registry.recover_store_candidate(
+                            &runtime,
+                            &inventory,
+                            &addr,
+                            &writer_memory,
+                            queued_at,
+                        ))
+                        .await
+                    }
+                    .in_current_span(),
+                );
+                in_flight.insert(task.id(), candidate);
+            }
+            let joined = tokio::select! {
+                biased;
+                _ = stopping.cancelled() => {
+                    sweep.stopped = true;
                     return Ok(sweep);
                 }
-                tokio::task::yield_now().await;
-                let result = async {
-                    let mut memory = Pass::RestartCandidates.session(&addr.0);
-                    let Some((head, _)) = backend
-                        .read_stored_head(&addr)
-                        .map_err(|error| format!("read head: {error:?}"))?
-                    else {
-                        if registered.contains(&addr.0) {
-                            match runtime.policy_deleted_key_at(&addr) {
-                                Ok(Some(key)) => {
-                                    // An installer can register before it publishes a head.
-                                    // Recheck under its lease so we cannot unlink its marker.
-                                    let lease = self
-                                        .handle()
-                                        .retention_service()
-                                        .and_then(|retention| retention.lease(&key).ok());
-                                    if lease.is_some() && runtime.policy_deleted_without_head(&key)
-                                    {
-                                        super::recovery_index::remove(&root, &addr)
-                                            .map_err(|error| format!("retire recovery: {error}"))?;
-                                        sweep.retired += 1;
-                                        return Ok(());
-                                    }
-                                }
-                                Err(broca_session_store::expired::Error::KeyUnavailable) => {
-                                    // Keep the missing-head warning, but check again once the key
-                                    // can prove whether retention deleted this session.
-                                    sweep.deferred += 1;
-                                }
-                                _ => {}
-                            }
-                        }
-                        return Err("head disappeared".into());
-                    };
-                    let cipher = broca_session_store::head::stored_cipher(&head)
-                        .map_err(|error| format!("decode head mode: {error:?}"))?;
-                    sweep.inspected += 1;
-                    let triple = broca_session_store::head::stored_triple(&head)
-                        .map_err(|error| format!("decode head identity: {error:?}"))?;
-                    let key = BindIdentity::new(
-                        PathBuf::from(&triple.project_root),
-                        &triple.harness,
-                        &triple.session,
+                joined = recoveries.join_next_with_id() => joined,
+            };
+            let Some(joined) = joined else {
+                break;
+            };
+            let (id, result) = match joined {
+                Ok((id, recovery)) => (id, Ok(recovery)),
+                Err(error) => (error.id(), Err(error)),
+            };
+            let (class, addr) = in_flight.remove(&id).expect("joined candidate was tracked");
+            match result {
+                Ok(recovery) => sweep.record(class, &addr, recovery),
+                Err(error) => {
+                    sweep.record_failure(
+                        class,
+                        &addr,
+                        format!("store recovery task failed: {error}"),
                     );
-                    if broca_core::session_addr(&key) != addr.0 {
-                        return Err("head identity does not match its address".into());
-                    }
-                    // The fold reads every record that reached the store, the ones a crash left
-                    // past the head included, so a session it finds with nothing owed has
-                    // nothing for an open to do. A registration only says a session might owe
-                    // something; when it owes nothing the registration is retired here, without
-                    // opening the session.
-                    let before_shapes = sweep.shape_candidates.len();
-                    let mut warm_due = None;
-                    let operations =
-                        recovery_operations(&runtime, class, &addr, &triple, &mut memory).await;
-                    let owed = match operations {
-                        Ok(operations) => {
-                            if runtime
-                                .check_recovery_setup(class, cipher, &operations)
-                                .is_err()
-                            {
-                                sweep.deferred += 1;
-                                sweep.unfinished.push((class, addr.clone()));
-                                return Ok(());
-                            }
-                            let parts = runtime.parts_for(class, cipher)
-                                as &dyn broca_session_loop::parts::Parts;
-                            if startup_shapes::recent_send_hint(&operations, now_ms()) {
-                                sweep.shape_candidates.push(
-                                    crate::store_actor::preview_warm::Candidate {
-                                        class,
-                                        addr: addr.clone(),
-                                        key: key.clone(),
-                                        triple: triple.clone(),
-                                    },
-                                );
-                            }
-                            let owed =
-                                recovery_owed(&operations, runtime.billing.is_some(), Some(parts));
-                            if owed.is_none() && warms_itself(&operations) {
-                                warm_due = self.idle_warm_due_at(
-                                    &operations,
-                                    parts,
-                                    runtime.executor.as_ref(),
-                                    now_ms(),
-                                );
-                            }
-                            owed
-                        }
-                        // Released sessions can't be opened here. Recover them where the move
-                        // installed them or once the archive is restored.
-                        Err(
-                            SessionError::SessionMoved { .. }
-                            | SessionError::SessionArchived { .. },
-                        ) => None,
-                        Err(SessionError::NeedsRecovery) => Some("needs_recovery"),
-                        Err(error) if super::needs_deployment_key(&error) => {
-                            sweep.inspected -= 1;
-                            sweep.deferred += 1;
-                            sweep.unfinished.push((class, addr.clone()));
-                            return Ok(());
-                        }
-                        Err(error) => return Err(format!("read operational state: {error:?}")),
-                    };
-                    if let Some(due_ms) = warm_due {
-                        // It stays registered, so the next boot arms its timer again.
-                        super::recovery_index::insert(&root, &addr)
-                            .map_err(|error| format!("register recovery: {error}"))?;
-                        self.handle().arm_idle_warm(&key, due_ms, now_ms());
-                        sweep.warm_armed += 1;
-                        return Ok(());
-                    }
-                    let Some(opened_for) = owed else {
-                        if registered.contains(&addr.0) {
-                            super::recovery_index::remove(&root, &addr)
-                                .map_err(|error| format!("retire recovery: {error}"))?;
-                            sweep.retired += 1;
-                        }
-                        return Ok(());
-                    };
-                    super::recovery_index::insert(&root, &addr)
-                        .map_err(|error| format!("register recovery: {error}"))?;
-                    writer_memory.get_or_insert_with(|| Pass::ResumedWriterOpens.start());
-                    let recovered = async {
-                        let actor = crate::closed_view_load::startup_writer(
-                            Some(Pass::ResumedWriterOpens),
-                            Box::pin(self.actor_for_mode(&key, None, None, true)),
-                        )
-                        .await?;
-                        let (reply, response) = tokio::sync::oneshot::channel();
-                        actor
-                            .send(crate::actor::LineageCmd::Status { reply })
-                            .await
-                            .map_err(|_| OpenError::Open("recovery actor closed".into()))?;
-                        response
-                            .await
-                            .map_err(|_| OpenError::Open("recovery barrier lost".into()))?;
-                        let (reply, response) = tokio::sync::oneshot::channel();
-                        actor
-                            .send(crate::actor::LineageCmd::ResumeRestart { reply })
-                            .await
-                            .map_err(|_| OpenError::Open("restart recovery actor closed".into()))?;
-                        let restart = response
-                            .await
-                            .map_err(|_| OpenError::Open("restart recovery reply lost".into()))?
-                            .map_err(OpenError::Open)?;
-                        Ok::<_, OpenError>(restart)
-                    }
-                    .await;
-                    match recovered {
-                        Ok(restart) => {
-                            sweep.recovered += 1;
-                            *sweep.opened_for.entry(opened_for).or_default() += 1;
-                            use crate::session_cmd::RestartRecovery;
-                            // A resumed run caches the shape of the request it sends. Other work
-                            // owed by an unfinished session may never send a request.
-                            if sweep.shape_candidates.len() != before_shapes {
-                                let skipped = match restart {
-                                    RestartRecovery::Continued => {
-                                        Some(&mut sweep.shape_skipped_resumed)
-                                    }
-                                    RestartRecovery::PendingRoutes => {
-                                        Some(&mut sweep.shape_skipped_pending_routes)
-                                    }
-                                    RestartRecovery::NotResumed => None,
-                                };
-                                if let Some(skipped) = skipped {
-                                    *skipped += 1;
-                                    sweep.shape_candidates.pop();
-                                }
-                            }
-                        }
-                        Err(OpenError::LeaseHeld(_)) => sweep.lease_held += 1,
-                        Err(error) => return Err(format!("open recovery: {error}")),
-                    }
-                    Ok(())
-                }
-                .await;
-                if let Err(error) = result {
-                    sweep.failed.push(format!("{}: {error}", addr.0));
-                    sweep.unfinished.push((class, addr));
                 }
             }
-            // Encrypted heads cannot be classified until the key arrives. Leave the marker
-            // absent on deferral or failure so a later pass cannot mistake a partial scan for coverage.
-            if rebuilding
-                && sweep.failed.len() == failures_before
-                && sweep.deferred == deferred_before
+        }
+        if stopping.is_cancelled() {
+            sweep.stopped = true;
+            return Ok(sweep);
+        }
+        // The request-shape warmer ranks by last send time. For equal times, keep the same
+        // address order as the inventory so the result does not depend on which task finished first.
+        sweep
+            .shape_candidates
+            .sort_by(|a, b| (a.class.index(), &a.addr.0).cmp(&(b.class.index(), &b.addr.0)));
+        sweep
+            .unfinished
+            .sort_by(|(class_a, addr_a), (class_b, addr_b)| {
+                (class_a.index(), &addr_a.0).cmp(&(class_b.index(), &addr_b.0))
+            });
+        for (class, root) in rebuilding {
+            if stopping.is_cancelled() {
+                sweep.stopped = true;
+                return Ok(sweep);
+            }
+            // A cancelled or partial scan cannot vouch for the completeness of the index.
+            if sweep
+                .unfinished
+                .iter()
+                .any(|(unfinished, _)| *unfinished == class)
             {
-                super::recovery_index::complete(&root)
-                    .map_err(|error| format!("complete {class} recovery inventory: {error}"))?;
+                continue;
+            }
+            if let Err(error) = super::recovery_index::complete(&root) {
+                sweep.record_inventory_failure(format!(
+                    "complete {class} recovery inventory: {error}"
+                ));
             }
         }
         Ok(sweep)
+    }
+
+    async fn recover_store_candidate(
+        &self,
+        runtime: &StoreRuntime,
+        inventory: &Inventory,
+        addr: &SessionAddr,
+        writer_memory: &OnceLock<PassMemory>,
+        queued_at: Instant,
+    ) -> CandidateRecovery {
+        let Inventory {
+            class,
+            root,
+            registered,
+            ..
+        } = inventory;
+        let class = *class;
+        let started = Instant::now();
+        let queued = started.duration_since(queued_at);
+        tracing::info!(target: "lifecycle", session = %addr.0, %class,
+            queued_ms = queued.as_millis() as u64, "store session recovery started");
+        let mut waits = RecoveryWaits::default();
+        let mut recovery = CandidateRecovery {
+            inspected: false,
+            deferred: false,
+            shape: None,
+            result: Ok(Disposition::Settled),
+        };
+        let mut opened_for = None;
+        let stopping = self.stopping_signal();
+        recovery.result = async {
+            if stopping.is_cancelled() {
+                return Ok(Disposition::Stopping);
+            }
+            let mut memory = Pass::RestartCandidates.session(&addr.0);
+            let started = Instant::now();
+            let head = runtime.read_recovery_head(class, addr);
+            waits.head_read = started.elapsed();
+            if stopping.is_cancelled() {
+                return Ok(Disposition::Stopping);
+            }
+            let Some(head) = head? else {
+                if registered.contains(&addr.0) {
+                    match runtime.policy_deleted_key_at(addr) {
+                        Ok(Some(key)) => {
+                            // An installer can register before it publishes a head.
+                            // Recheck under its lease so we cannot unlink its marker.
+                            let lease = self
+                                .handle()
+                                .retention_service()
+                                .and_then(|retention| retention.lease(&key).ok());
+                            if lease.is_some() && runtime.policy_deleted_without_head(&key) {
+                                super::recovery_index::remove(root, addr)
+                                    .map_err(|error| format!("retire recovery: {error}"))?;
+                                return Ok(Disposition::Retired);
+                            }
+                        }
+                        Err(broca_session_store::expired::Error::KeyUnavailable) => {
+                            // Keep the missing-head warning, but check again once the key
+                            // can prove whether retention deleted this session.
+                            recovery.deferred = true;
+                        }
+                        _ => {}
+                    }
+                }
+                return Err("head disappeared".into());
+            };
+            let cipher = broca_session_store::head::stored_cipher(&head)
+                .map_err(|error| format!("decode head mode: {error:?}"))?;
+            recovery.inspected = true;
+            let triple = broca_session_store::head::stored_triple(&head)
+                .map_err(|error| format!("decode head identity: {error:?}"))?;
+            let key = BindIdentity::new(
+                PathBuf::from(&triple.project_root),
+                &triple.harness,
+                &triple.session,
+            );
+            if broca_core::session_addr(&key) != addr.0 {
+                return Err("head identity does not match its address".into());
+            }
+            // The fold reads every record that reached the store, the ones a crash left
+            // past the head included, so a session it finds with nothing owed has
+            // nothing for an open to do. A registration only says a session might owe
+            // something; when it owes nothing the registration is retired here, without
+            // opening the session.
+            let mut warm_due = None;
+            let operations =
+                recovery_operations(runtime, class, addr, &triple, &mut memory, &mut waits).await;
+            if stopping.is_cancelled() {
+                return Ok(Disposition::Stopping);
+            }
+            let owed = match operations {
+                Ok(operations) => {
+                    if runtime
+                        .check_recovery_setup(class, cipher, &operations)
+                        .is_err()
+                    {
+                        recovery.deferred = true;
+                        return Ok(Disposition::DeferredKey);
+                    }
+                    let parts =
+                        runtime.parts_for(class, cipher) as &dyn broca_session_loop::parts::Parts;
+                    if startup_shapes::recent_send_hint(&operations, now_ms()) {
+                        recovery.shape = Some(crate::store_actor::preview_warm::Candidate {
+                            class,
+                            addr: addr.clone(),
+                            key: key.clone(),
+                            triple: triple.clone(),
+                        });
+                    }
+                    let owed = recovery_owed(&operations, runtime.billing.is_some(), Some(parts));
+                    if owed.is_none() && warms_itself(&operations) {
+                        warm_due = self.idle_warm_due_at(
+                            &operations,
+                            parts,
+                            runtime.executor.as_ref(),
+                            now_ms(),
+                        );
+                    }
+                    owed
+                }
+                // Released sessions can't be opened here. Recover them where the move
+                // installed them or once the archive is restored.
+                Err(SessionError::SessionMoved { .. } | SessionError::SessionArchived { .. }) => {
+                    None
+                }
+                Err(SessionError::NeedsRecovery) => Some("needs_recovery"),
+                Err(error) if super::needs_deployment_key(&error) => {
+                    recovery.inspected = false;
+                    recovery.deferred = true;
+                    return Ok(Disposition::DeferredKey);
+                }
+                Err(error) => return Err(format!("read operational state: {error:?}")),
+            };
+            if stopping.is_cancelled() {
+                return Ok(Disposition::Stopping);
+            }
+            if let Some(due_ms) = warm_due {
+                // It stays registered, so the next boot arms its timer again.
+                super::recovery_index::insert(root, addr)
+                    .map_err(|error| format!("register recovery: {error}"))?;
+                self.handle().arm_idle_warm(&key, due_ms, now_ms());
+                return Ok(Disposition::WarmArmed);
+            }
+            let Some(owed) = owed else {
+                if registered.contains(&addr.0) {
+                    return self
+                        .retire_settled_candidate(
+                            runtime,
+                            inventory,
+                            addr,
+                            &key,
+                            &mut memory,
+                            &mut waits,
+                        )
+                        .await;
+                }
+                return Ok(Disposition::Settled);
+            };
+            opened_for = Some(owed);
+            super::recovery_index::insert(root, addr)
+                .map_err(|error| format!("register recovery: {error}"))?;
+            writer_memory.get_or_init(|| Pass::ResumedWriterOpens.start());
+            let recovered = self.recover_store_writer(&key, &mut waits).await;
+            match recovered {
+                Ok(restart) => Ok(Disposition::Recovered(owed, restart)),
+                Err(OpenError::LeaseHeld(_)) => Ok(Disposition::LeaseHeld),
+                Err(error) => Err(format!("open recovery: {error}")),
+            }
+        }
+        .await;
+        waits.report(
+            addr,
+            class,
+            queued,
+            started.elapsed(),
+            opened_for,
+            &recovery,
+        );
+        recovery
+    }
+
+    async fn retire_settled_candidate(
+        &self,
+        runtime: &StoreRuntime,
+        inventory: &Inventory,
+        addr: &SessionAddr,
+        key: &BindIdentity,
+        memory: &mut crate::startup_memory::SessionMemory<'_>,
+        waits: &mut RecoveryWaits,
+    ) -> Result<Disposition, String> {
+        // A foreground writer may have synced a recovery marker since the first read. Keep
+        // the writer lease through a fresh fold and the unlink so that marker cannot be lost.
+        let Some(_lease) = self.try_recovery_lease(key) else {
+            return Ok(Disposition::Settled);
+        };
+        let class = inventory.class;
+        if !matches!(runtime.class_of(key), Ok(Some(current)) if current == class) {
+            return Ok(Disposition::Settled);
+        }
+        let Ok(Some((head, _))) = runtime.backend(class).read_stored_head(addr) else {
+            return Ok(Disposition::Settled);
+        };
+        let Ok(cipher) = broca_session_store::head::stored_cipher(&head) else {
+            return Ok(Disposition::Settled);
+        };
+        let settled = match recovery_operations(runtime, class, addr, &triple(key), memory, waits)
+            .await
+        {
+            Ok(operations) => {
+                let parts = runtime.parts_for(class, cipher);
+                runtime
+                    .check_recovery_setup(class, cipher, &operations)
+                    .is_ok()
+                    && !owes_recovery(&operations, runtime.billing.is_some(), Some(parts))
+                    && (!warms_itself(&operations)
+                        || self
+                            .idle_warm_due_at(
+                                &operations,
+                                parts,
+                                runtime.executor.as_ref(),
+                                now_ms(),
+                            )
+                            .is_none())
+            }
+            Err(SessionError::SessionMoved { .. } | SessionError::SessionArchived { .. }) => true,
+            Err(_) => false,
+        };
+        if !settled || self.stopping_signal().is_cancelled() {
+            return Ok(Disposition::Settled);
+        }
+        super::recovery_index::remove(&inventory.root, addr)
+            .map_err(|error| format!("retire recovery: {error}"))?;
+        Ok(Disposition::Retired)
+    }
+
+    async fn recover_store_writer(
+        &self,
+        key: &BindIdentity,
+        waits: &mut RecoveryWaits,
+    ) -> Result<RestartRecovery, OpenError> {
+        let started = Instant::now();
+        let actor = crate::closed_view_load::startup_writer(
+            Some(Pass::ResumedWriterOpens),
+            Box::pin(self.actor_for_mode(key, None, None, true)),
+        )
+        .await;
+        waits.writer_open = started.elapsed();
+        let actor = actor?;
+
+        let started = Instant::now();
+        let barrier = async {
+            let (reply, response) = tokio::sync::oneshot::channel();
+            actor
+                .send(crate::actor::LineageCmd::Status { reply })
+                .await
+                .map_err(|_| OpenError::Open("recovery actor closed".into()))?;
+            response
+                .await
+                .map_err(|_| OpenError::Open("recovery barrier lost".into()))
+        }
+        .await;
+        waits.actor_recovery = started.elapsed();
+        barrier?;
+
+        let started = Instant::now();
+        let resumed = async {
+            let (reply, response) = tokio::sync::oneshot::channel();
+            actor
+                .send(crate::actor::LineageCmd::ResumeRestart { reply })
+                .await
+                .map_err(|_| OpenError::Open("restart recovery actor closed".into()))?;
+            response
+                .await
+                .map_err(|_| OpenError::Open("restart recovery reply lost".into()))?
+                .map_err(OpenError::Open)
+        }
+        .await;
+        waits.resume_admission = started.elapsed();
+        resumed
+    }
+}
+
+impl StoreRuntime {
+    fn read_recovery_head(
+        &self,
+        class: StorageClass,
+        addr: &SessionAddr,
+    ) -> Result<Option<Vec<u8>>, String> {
+        #[cfg(all(test, feature = "test-clock"))]
+        if let Some(hook) = self.recovery_head_read_hook.get() {
+            hook(addr);
+        }
+        self.backend(class)
+            .read_stored_head(addr)
+            .map(|read| read.map(|(head, _)| head))
+            .map_err(|error| format!("read head: {error:?}"))
     }
 }

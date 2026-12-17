@@ -14,7 +14,7 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::startup_memory::Pass;
 
-const MAX_BUILDS: usize = 2;
+pub(crate) const MAX_BUILDS: usize = 2;
 const LOG_WAIT: Duration = Duration::from_secs(1);
 
 static SLOTS: Semaphore = Semaphore::const_new(MAX_BUILDS);
