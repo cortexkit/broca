@@ -29,23 +29,17 @@ impl broca_module_serve::llm_tools::complete::Gate for AnyProvider {
     }
 }
 
-#[tokio::test]
-async fn llm_complete_runs_one_tool_free_run_through_the_session_runtime() {
-    if !run_catalog_drift_child("llm_complete_runs_one_tool_free_run_through_the_session_runtime")
-    {
-        return;
-    }
+fn completion_on(
+    root: &std::path::Path,
+    rig: &TierServeRig,
+) -> Arc<broca_module_serve::llm_tools::complete::Complete> {
     use cortexkit_role_routing::price::{Price, RatesPerMtok};
     use cortexkit_role_routing::select::{RouteRef, RunnerRef, SelectAnswer};
-    let _catalog = install_queued_ultrafast_catalog();
-    let root = fresh_vault_root("llm-complete");
-    let http = tier_http_fixture(vec![None], false, None).await;
-    let rig = TierServeRig::start(&root, &http.url).await;
     // A completion's session has a retention policy, which the daemon's registry serves with its
     // retention service; this rig's registry has none until it is given one.
     rig.registry.set_retention_service(Arc::new(
         broca_module::retention::RetentionService::new(
-            &root,
+            root,
             Arc::new(broca_core::FileLeaseStore::new(root.join("leases"))),
         )
         .unwrap(),
@@ -63,20 +57,22 @@ async fn llm_complete_runs_one_tool_free_run_through_the_session_runtime() {
         )
         .with_price(Price::metered(RatesPerMtok::new(3u64.into(), 15u64.into()))),
     ));
-    let complete = Arc::new(
+    Arc::new(
         broca_module_serve::llm_tools::complete::Complete::new(
-            Arc::new(broca_store::system_one::SystemOneStore::open_in_memory().unwrap()),
+            Arc::new(
+                broca_store::system_one::SystemOneStore::open(root.join("system-one.db")).unwrap(),
+            ),
             "test-owner",
             select,
             rig.registry.clone(),
             "broca",
         )
         .with_poll(Duration::from_millis(10)),
-    );
-    let basal = broca_protocol::BindPrincipal::Reserved {
-        module_id: "basal".into(),
-    };
-    let scope = broca_protocol::SendScope::Stamped(broca_protocol::BindScope {
+    )
+}
+
+fn completion_scope(basal: &broca_protocol::BindPrincipal) -> broca_protocol::SendScope {
+    broca_protocol::SendScope::Stamped(broca_protocol::BindScope {
         scope: broca_protocol::SessionScope {
             owner: basal.clone(),
             agent_id_frozen: false,
@@ -91,12 +87,32 @@ async fn llm_complete_runs_one_tool_free_run_through_the_session_runtime() {
         kind: broca_protocol::ScopeKind::Head,
         parent: None,
         parent_state: None,
-    });
-    let arguments = serde_json::value::to_raw_value(&serde_json::json!({
+    })
+}
+
+fn completion_arguments() -> Box<serde_json::value::RawValue> {
+    serde_json::value::to_raw_value(&serde_json::json!({
         "demand": {"iq": 50}, "prompt": "Say done.", "max_output_tokens": 64,
         "max_cost_usd": 0.01,
     }))
-    .unwrap();
+    .unwrap()
+}
+
+#[tokio::test]
+async fn llm_complete_runs_one_tool_free_run_through_the_session_runtime() {
+    if !run_catalog_drift_child("llm_complete_runs_one_tool_free_run_through_the_session_runtime") {
+        return;
+    }
+    let _catalog = install_queued_ultrafast_catalog();
+    let root = fresh_vault_root("llm-complete");
+    let http = tier_http_fixture(vec![None], false, None).await;
+    let rig = TierServeRig::start(&root, &http.url).await;
+    let complete = completion_on(&root, &rig);
+    let basal = broca_protocol::BindPrincipal::Reserved {
+        module_id: "basal".into(),
+    };
+    let scope = completion_scope(&basal);
+    let arguments = completion_arguments();
     let call = || complete.answer(Some(&basal), &scope, &arguments, Some("k1"), &AnyProvider, None);
     let answer = call().await.unwrap_or_else(|body| {
         panic!("the call was refused: {}", String::from_utf8_lossy(&body))
@@ -129,6 +145,158 @@ async fn llm_complete_runs_one_tool_free_run_through_the_session_runtime() {
     // them go before the rig closes, or Windows refuses to remove the folder they are in.
     drop(complete);
     rig.close().await;
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn llm_complete_reports_spend_unknown_when_a_partial_stream_retries_into_a_400() {
+    if !run_catalog_drift_child(
+        "llm_complete_reports_spend_unknown_when_a_partial_stream_retries_into_a_400",
+    ) {
+        return;
+    }
+    let refusal = completion_after_partial_stream(true).await;
+    assert_eq!(refusal["code"], "invalid_item", "{refusal}");
+    assert_eq!(refusal["detail"]["cost_unknown"], true, "{refusal}");
+    assert!(refusal["detail"].get("no_spend").is_none(), "{refusal}");
+}
+
+#[tokio::test]
+async fn llm_complete_never_prices_a_partial_streams_estimates_as_measured() {
+    if !run_catalog_drift_child("llm_complete_never_prices_a_partial_streams_estimates_as_measured")
+    {
+        return;
+    }
+    let refusal = completion_after_partial_stream(false).await;
+    assert_eq!(refusal["code"], "cost_unmeasured", "{refusal}");
+    assert!(refusal["detail"].get("cost_usd").is_none(), "{refusal}");
+}
+
+async fn completion_after_partial_stream(retry_refused: bool) -> serde_json::Value {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let _catalog = install_queued_ultrafast_catalog();
+    let root = fresh_vault_root("llm-complete-retry");
+    let requests = AtomicUsize::new(0);
+    let http = resume_http_fixture_with_response(move |_| {
+        if requests.fetch_add(1, Ordering::Relaxed) == 0 {
+            // End the event stream after a text delta, without finish, usage or [DONE].
+            Some((
+                200,
+                concat!(
+                    "data: {\"id\":\"cut\",\"choices\":[{\"index\":0,\"delta\":",
+                    "{\"role\":\"assistant\",\"content\":\"partial text\"},\"finish_reason\":null}]}\n\n",
+                )
+                .to_owned(),
+            ))
+        } else if retry_refused {
+            Some((
+                400,
+                r#"{"error":{"message":"invalid fixture request"}}"#.to_owned(),
+            ))
+        } else {
+            None
+        }
+    })
+    .await;
+    let rig = TierServeRig::start(&root, &http.url).await;
+    let complete = completion_on(&root, &rig);
+    let basal = broca_protocol::BindPrincipal::Reserved {
+        module_id: "basal".into(),
+    };
+    let scope = completion_scope(&basal);
+    let arguments = completion_arguments();
+    let call = || {
+        complete.answer(Some(&basal), &scope, &arguments, Some("retry"), &AnyProvider, None)
+    };
+    let answer = call().await;
+    assert_eq!(
+        http.requests.lock().unwrap().len(),
+        2,
+        "one partial stream and one retry",
+    );
+    let body = answer.expect_err("an attempt's estimated cost is not a measured result");
+    assert_eq!(call().await.unwrap_err(), body, "same key replays the refusal");
+    assert_eq!(http.requests.lock().unwrap().len(), 2, "replay sends nothing");
+    drop(complete);
+    rig.close().await;
+    std::fs::remove_dir_all(root).unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
+#[tokio::test]
+async fn llm_complete_reports_no_spend_only_after_withdrawing_a_restart_queued_send() {
+    use broca_session_store::record::Record;
+    if !run_catalog_drift_child(
+        "llm_complete_reports_no_spend_only_after_withdrawing_a_restart_queued_send",
+    ) {
+        return;
+    }
+    let _catalog = install_queued_ultrafast_catalog();
+    let root = fresh_vault_root("llm-complete-restart");
+    let http = resume_http_fixture().await;
+    let rig = TierServeRig::start(&root, &http.url).await;
+    let complete = completion_on(&root, &rig);
+    let basal = broca_protocol::BindPrincipal::Reserved {
+        module_id: "basal".into(),
+    };
+    let scope = completion_scope(&basal);
+    let arguments = completion_arguments();
+    let call = |complete: &Arc<broca_module_serve::llm_tools::complete::Complete>| {
+        let complete = complete.clone();
+        let (basal, scope, arguments) = (&basal, &scope, &arguments);
+        async move {
+            complete
+                .answer(Some(basal), scope, arguments, Some("restart"), &AnyProvider, None)
+                .await
+        }
+    };
+    rig.registry
+        .begin_accepting_drain(broca_core::clock::epoch_millis().unwrap() + 60_000);
+    let answer = call(&complete).await.unwrap_err();
+    let refusal: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+    assert_eq!(refusal["detail"]["no_spend"], true, "{refusal}");
+    assert_eq!(refusal["detail"]["class"], "transient", "{refusal}");
+    assert!(http.requests.lock().unwrap().is_empty());
+    let session = rig
+        .registry
+        .open_sessions()
+        .into_iter()
+        .find(|key| key.session.starts_with("llm-complete:"))
+        .unwrap();
+    drop(complete);
+    rig.close().await;
+
+    let reopened = TierServeRig::start(&root, &http.url).await;
+    let complete = completion_on(&root, &reopened);
+    // Open the actor in the replacement runtime so it can recover any remaining queued send.
+    reopened.registry.route_warm(&session, None).await.unwrap();
+    broca_test_support::wait_until("the queued completion is withdrawn or has run", || async {
+        let view = reopened.runtime.current_view(&session).await.unwrap().unwrap();
+        if view
+            .open_log_records()
+            .await
+            .unwrap()
+            .iter()
+            .any(|(_, record)| matches!(record, Record::Retraction(_) | Record::RunEnd(_)))
+        {
+            Ok(())
+        } else {
+            Err("the completion's submission is still unsettled".into())
+        }
+    })
+    .await;
+    assert_eq!(
+        call(&complete).await.unwrap_err(),
+        answer,
+        "the key replays the stored refusal",
+    );
+    assert_eq!(
+        http.requests.lock().unwrap().len(),
+        0,
+        "a no_spend completion ran after restart",
+    );
+    drop(complete);
+    reopened.close().await;
     std::fs::remove_dir_all(root).unwrap();
 }
 

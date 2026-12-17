@@ -130,6 +130,14 @@ impl Sessions for FakeSessions {
         })
     }
 
+    async fn retract(
+        &self,
+        _session: &LineageKey,
+        _submission_id: SubmissionId,
+    ) -> Result<RetractResponse, ServeError> {
+        unreachable!("this session runtime never queues a send")
+    }
+
     async fn run_result(
         &self,
         session: &LineageKey,

@@ -30,8 +30,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use broca_module::{LineageKey, SendRequest, SendResponse, ServeError};
-use broca_protocol::{BindIdentity, BindPrincipal, RunId, SendScope};
+use broca_module::{LineageKey, RetractResponse, SendRequest, SendResponse, ServeError};
+use broca_protocol::{BindIdentity, BindPrincipal, RunId, SendScope, SubmissionId};
 use broca_store::system_one::{
     BatchClaim, BatchScope, Claimed, Outcome, StoredOutcome, SystemOneStore,
 };
@@ -185,10 +185,15 @@ pub struct Approved {
 }
 
 /// The session runtime a completion's run goes through: the same calls a `session.send`,
-/// `run.result` and `run.cancel` reach.
+/// `session.retract`, `run.result` and `run.cancel` reach.
 #[async_trait]
 pub trait Sessions: Send + Sync {
     async fn send(&self, request: SendRequest) -> Result<SendResponse, ServeError>;
+    async fn retract(
+        &self,
+        session: &LineageKey,
+        submission_id: SubmissionId,
+    ) -> Result<RetractResponse, ServeError>;
     async fn run_result(
         &self,
         session: &LineageKey,
@@ -201,6 +206,14 @@ pub trait Sessions: Send + Sync {
 impl Sessions for broca_module::LineageRegistry {
     async fn send(&self, request: SendRequest) -> Result<SendResponse, ServeError> {
         broca_module::ServeHandler::send(self, request).await
+    }
+
+    async fn retract(
+        &self,
+        session: &LineageKey,
+        submission_id: SubmissionId,
+    ) -> Result<RetractResponse, ServeError> {
+        broca_module::ServeHandler::retract(self, session, submission_id).await
     }
 
     async fn run_result(
@@ -690,8 +703,8 @@ impl Complete {
         Ok(frozen)
     }
 
-    /// Run one attempt and turn its end into the answer and what the ended run spent, or no
-    /// spend when broca didn't see the run end.
+    /// Run one attempt and turn its end into the answer and what the ended run spent. If broca
+    /// can't establish an outcome, the reply is not recorded so a repeat can read the same run.
     async fn execute(
         &self,
         call: &Admitted,
@@ -712,16 +725,22 @@ impl Complete {
         };
         let run_id = send.run_id.clone();
         match self.sessions.send(send).await {
-            Ok(SendResponse::Pending { .. }) => {
-                // A completion's session only ever holds its own run, so nothing can be ahead of
-                // it. Nothing was sent to a provider.
-                let _ = self.sessions.cancel(&session, run_id).await;
-                return (
-                    Err(unspent(internal("the completion's session was busy"))),
-                    nothing,
-                );
-            }
+            Ok(SendResponse::Pending { submission_id, .. }) => match self
+                .sessions
+                .retract(&session, SubmissionId(submission_id))
+                .await
+            {
+                // A queued send survives a restart. Only a durable retraction proves it won't run.
+                Ok(RetractResponse::Retracted) => return (Err(withdrawn()), nothing),
+                Ok(RetractResponse::AlreadyStarted) => {}
+                Ok(RetractResponse::NotPending) | Err(_) => {
+                    let refusal = internal("broca could not withdraw the queued completion");
+                    return (Err(serialize(Spend::Unknown.mark(refusal))), None);
+                }
+            },
             Ok(_) => {}
+            // The retraction may have been synced before broca recorded the tool's answer.
+            Err(ServeError::SendRetracted { .. }) => return (Err(withdrawn()), nothing),
             Err(error) => return (Err(unspent(send_refusal(&error))), nothing),
         }
         match self.wait(&session, &run_id).await {
@@ -1110,7 +1129,9 @@ fn finish(
     ceiling_nanos: u64,
 ) -> (Answer, u64, (Option<u64>, Option<u64>)) {
     let usage = &result.usage;
-    let tokens = (usage.input_tokens, usage.output_tokens);
+    let measured = tool_usage(usage);
+    let tokens = (measured.input_tokens, measured.output_tokens);
+    let ran = usage.steps > 0 || usage.stopped_steps.unwrap_or(0) > 0;
     let cost = cost_of(usage, frozen);
     let spent = cost.unwrap_or(ceiling_nanos);
     if stop.is_some() || result.state != "completed" {
@@ -1125,11 +1146,10 @@ fn finish(
             ),
             None => run_refusal(result),
         };
-        // A provider refusal it doesn't bill spent nothing, unless a model step was measured
-        // before it; anything else measured is charged as measured, and the rest is unknown.
+        // A free refusal does not erase an earlier attempt that began streaming.
         let spend = match cost {
-            Some(nanos) if usage.steps > 0 => Spend::Measured(usd(nanos)),
-            _ if unbilled && usage.steps == 0 => Spend::Nothing,
+            Some(nanos) => Spend::Measured(usd(nanos)),
+            None if unbilled && !ran => Spend::Nothing,
             _ => Spend::Unknown,
         };
         let debit = if spend == Spend::Nothing { 0 } else { spent };
@@ -1192,7 +1212,7 @@ fn finish(
         text,
         json,
         model,
-        usage: tool_usage(usage),
+        usage: measured,
         cost_usd: nanos_to_usd(nanos),
     };
     if let Err(error) = complete::validate_result_for_request(request, &answer) {
@@ -1225,11 +1245,26 @@ fn finish(
     )
 }
 
-/// The run's cost at the frozen rates, or `None` when a count the price needs is missing. A
+/// The run's cost at the frozen rates, or `None` when the price needs an unmeasured count. A
 /// cache count the provider didn't report contributes nothing: such a provider counts the whole
 /// input as input. A cache count it did report needs that rate.
 fn cost_of(usage: &broca_protocol::usage::RunUsage, frozen: &Frozen) -> Option<u64> {
-    if usage.steps == 0 || usage.unreported_steps > 0 {
+    let stopped = u64::from(usage.stopped_steps.unwrap_or(0));
+    let calls = usage.steps.saturating_add(stopped);
+    // A total across a retry cannot tell us whether the stopped attempt contributed to every
+    // priced count. The later attempt's report does not measure the earlier one's missing counts.
+    if calls == 0 || usage.unreported_steps > 0 || (stopped > 0 && calls > 1) {
+        return None;
+    }
+    if [
+        "input_tokens",
+        "output_tokens",
+        "cached_input_tokens",
+        "cache_write_tokens",
+    ]
+    .into_iter()
+    .any(|count| is_estimated(usage, count))
+    {
         return None;
     }
     let part = |tokens: Option<u64>, rate: Option<RateNanosPerMtok>| match tokens {
@@ -1246,18 +1281,23 @@ fn cost_of(usage: &broca_protocol::usage::RunUsage, frozen: &Frozen) -> Option<u
     .try_fold(0u64, |total, part| total.checked_add(part?))
 }
 
+fn is_estimated(usage: &broca_protocol::usage::RunUsage, count: &str) -> bool {
+    usage.estimated.iter().flatten().any(|name| name == count)
+}
+
 fn tool_usage(usage: &broca_protocol::usage::RunUsage) -> cortexkit_llm_tools::Usage {
+    // Run totals can include guessed counters from interrupted streams. The tool's usage and
+    // the measured counts stored for replay must never include those estimates.
+    let measured = |count, value: Option<u64>| value.filter(|_| !is_estimated(usage, count));
+    let output_tokens = measured("output_tokens", usage.output_tokens);
     cortexkit_llm_tools::Usage {
-        input_tokens: usage.input_tokens,
-        cached_input_tokens: usage.cached_input_tokens,
-        cache_write_tokens: usage.cache_write_tokens,
-        output_tokens: usage.output_tokens,
+        input_tokens: measured("input_tokens", usage.input_tokens),
+        cached_input_tokens: measured("cached_input_tokens", usage.cached_input_tokens),
+        cache_write_tokens: measured("cache_write_tokens", usage.cache_write_tokens),
+        output_tokens,
         // A breakdown of the output count only; a provider that reports it otherwise is left out.
-        reasoning_tokens: usage.reasoning_tokens.filter(|reasoning| {
-            usage
-                .output_tokens
-                .is_some_and(|output| reasoning <= &output)
-        }),
+        reasoning_tokens: measured("reasoning_tokens", usage.reasoning_tokens)
+            .filter(|reasoning| output_tokens.is_some_and(|output| *reasoning <= output)),
     }
 }
 
@@ -1361,6 +1401,12 @@ fn send_refusal(error: &ServeError) -> Refusal {
         batch::PROVIDER_ERROR,
         format!("the completion's run could not start: {error}"),
     )
+}
+
+fn withdrawn() -> Vec<u8> {
+    unspent(internal(
+        "the completion was withdrawn before it could start",
+    ))
 }
 
 fn select_refusal(error: RoutingCallError) -> Refusal {
