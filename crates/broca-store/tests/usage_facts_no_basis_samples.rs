@@ -237,10 +237,11 @@ fn capture(dir: &Path) -> BTreeMap<&'static str, Vec<u8>> {
             &[attempt(120, "connect_failed", false)],
         )
         .unwrap();
-    // A run admitted before its account was chosen: the span before the choice bills nothing.
+    // A run admitted before its sign-in was chosen, exported the way a session's run is, with
+    // its model attempts: the span before the choice sent no request and bills nothing.
     let preselected = RunId("preselected".into());
     export
-        .emit_export_run(
+        .emit_export_run_with_attempts(
             &[
                 started(210, &preselected.0, None),
                 BillingRecord {
@@ -254,6 +255,7 @@ fn capture(dir: &Path) -> BTreeMap<&'static str, Vec<u8>> {
                 finished(240),
             ],
             &preselected,
+            &[attempt(225, "complete", true)],
         )
         .unwrap();
     // A cache warm re-sending the run's step, billed as its own fact.
@@ -419,6 +421,9 @@ fn check(pack: &BTreeMap<&'static str, Vec<u8>>) {
     let empty = fact("preselection.segment.json");
     assert_eq!(empty["auth_selection"], Value::Null);
     assert_eq!(empty["usage"], json!({}));
+    // No request reached a provider before the sign-in was chosen, so the segment is counted
+    // in attempts (none) rather than read as one call with unknown usage.
+    assert_eq!(empty["usage_in_attempts"], true, "{empty}");
     let warm = fact("warm.segment.json");
     assert_eq!(warm["warm"], true);
     assert!(warm.get("usage_in_attempts").is_none(), "{warm}");
@@ -459,8 +464,10 @@ fn manifest(pack: &BTreeMap<&'static str, Vec<u8>>) -> Vec<u8> {
         "independent_inputs": {
             "unmeasured.model_attempt.json": "A request that got no answer: no usage shares, \
                 so its usage is unknown, not zero.",
-            "preselection.segment.json": "The span of a run before its account was chosen: \
-                no credential and empty usage.",
+            "preselection.segment.json": "The span of a run before its sign-in was chosen: \
+                no credential and empty usage. No request reached a provider in it, so it is \
+                marked usage_in_attempts true with no attempt sharing it: record it, price \
+                nothing.",
             "warm.segment.json": "One cache warm, priced from its own usage.",
             "system_one.paid.json": "A paid System One item, through the outbox and its flush."
         },

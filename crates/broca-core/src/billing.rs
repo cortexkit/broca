@@ -240,9 +240,12 @@ pub struct SpendSegment (legacy_overrides = true) {
     /// `true` when the run's usage is also exported one fact per model attempt
     /// ([`attempt::AttemptFact`]), each share of which names its segment. A reader
     /// prices the attempts and records a segment marked this way without pricing it, so no usage
-    /// is counted twice. Absent on a run without attempt facts, whose segments price as before;
-    /// a reader must not infer the rule from finding attempts, which it may read before or after
-    /// their segment.
+    /// is counted twice. Also `true` on a segment with no sign-in, no billed call and no model
+    /// attempt, such as the span of a run before its sign-in was chosen: no request was sent in
+    /// it, so no attempt shares it and there is nothing to price. Absent on a run without
+    /// attempt facts, whose other
+    /// segments price as before; a reader must not infer the rule from finding attempts, which
+    /// it may read before or after their segment.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub usage_in_attempts: bool,
 }
@@ -300,6 +303,12 @@ struct OpenRun {
     serving: Option<ModelHandle>,
     /// Model calls folded into the open segment.
     segment_calls: u32,
+    /// Whether the caller supplied the run's model attempts, so a segment without one is known
+    /// to have sent no request. Without them nothing is known about requests that billed
+    /// nothing.
+    attempts_known: bool,
+    /// Whether a model attempt was recorded while the open segment was open.
+    segment_attempted: bool,
     /// Every share counted so far, in record order.
     shares: Vec<ModelShare>,
 }
@@ -330,6 +339,8 @@ impl OpenRun {
             segment_open: true,
             serving: None,
             segment_calls: 0,
+            attempts_known: false,
+            segment_attempted: false,
             shares: Vec::new(),
         }
     }
@@ -461,6 +472,10 @@ impl OpenRun {
             .and_then(|selection| selection.account_decision.as_ref())
             .map(|decision| decision.path.clone());
         let work_class = self.config.work_class.clone();
+        let no_request = self.attempts_known
+            && !self.segment_attempted
+            && credential_id.is_none()
+            && self.segment_calls == 0;
         let segment_ordinal = self.segments.len() as u64;
         let pricing_at_ms = self.freeze_ts_ms.or(self.terminal_ts_ms);
         let pricing_at_precision = if self.freeze_ts_ms.is_some() {
@@ -515,7 +530,12 @@ impl OpenRun {
                 .then_some(self.terminal_reason.unwrap_or(RunFinishReason::Interrupted)),
             warm: false,
             warm_outcome: None,
-            usage_in_attempts: false,
+            // A span with no sign-in, no billed call and no model attempt sent no request.
+            // Marking it counted in attempts (none of which share it) keeps a reader from
+            // pricing it as one call with unknown usage, while the segment keeps its ordinal
+            // and fact id. A span with an attempt or a call, or whose attempts are not known,
+            // keeps pricing itself: an unmeasured request stays an unknown.
+            usage_in_attempts: no_request,
         });
         self.usage = Usage::default();
         self.usage_by_service_tier.clear();
@@ -523,6 +543,7 @@ impl OpenRun {
         self.freeze_ts_ms = None;
         self.segment_open = false;
         self.segment_calls = 0;
+        self.segment_attempted = false;
     }
 
     /// Closes the run's open segment and returns its segments, moving its shares to `shares`.
@@ -551,7 +572,7 @@ impl OpenRun {
 /// and freeze timestamps come only from fields present in the records. Records that
 /// lack those fields therefore produce `None` rather than using a rebuild-time clock.
 pub fn compute_segments(records: &[BillingRecord], source_instance_id: &str) -> Vec<SpendSegment> {
-    compute_segments_matching(records, None, source_instance_id, &mut Vec::new())
+    compute_segments_matching(records, None, source_instance_id, None, &mut Vec::new())
 }
 
 /// Compute billing-homogeneous segments for one target run without constructing
@@ -561,18 +582,33 @@ pub fn compute_segments_for_run(
     run_id: &RunId,
     source_instance_id: &str,
 ) -> Vec<SpendSegment> {
-    compute_segments_matching(records, Some(run_id), source_instance_id, &mut Vec::new())
+    compute_segments_matching(
+        records,
+        Some(run_id),
+        source_instance_id,
+        None,
+        &mut Vec::new(),
+    )
 }
 
-/// [`compute_segments_for_run`], with the step shares its segments counted.
+/// [`compute_segments_for_run`], with the step shares its segments counted. `attempt_seqs`
+/// are the seqs of the run's model attempt records, in order, in the numbering of `records`:
+/// a segment that holds none of them, no call and no sign-in sent no request, and is marked
+/// [`SpendSegment::usage_in_attempts`].
 pub fn compute_run_billing(
     records: &[BillingRecord],
     run_id: &RunId,
     source_instance_id: &str,
+    attempt_seqs: &[u64],
 ) -> RunBilling {
     let mut shares = Vec::new();
-    let segments =
-        compute_segments_matching(records, Some(run_id), source_instance_id, &mut shares);
+    let segments = compute_segments_matching(
+        records,
+        Some(run_id),
+        source_instance_id,
+        Some(attempt_seqs),
+        &mut shares,
+    );
     RunBilling { segments, shares }
 }
 
@@ -580,10 +616,13 @@ fn compute_segments_matching(
     records: &[BillingRecord],
     target_run: Option<&RunId>,
     source_instance_id: &str,
+    attempt_seqs: Option<&[u64]>,
     shares: &mut Vec<ModelShare>,
 ) -> Vec<SpendSegment> {
     let mut output = Vec::new();
     let mut open: Option<OpenRun> = None;
+    // The next attempt not yet placed in the segment that was open when it was recorded.
+    let mut next_attempt = 0;
     let mut closed_retries_used = 0u32;
     // Every episode's session and effective config (refreezes applied), by run id, tracked even
     // when only another run's facts are wanted, plus which episode is the latest. A cache warm is
@@ -604,6 +643,15 @@ fn compute_segments_matching(
         std::collections::HashMap::new();
 
     for framed in records {
+        while let Some(&seq) = attempt_seqs.and_then(|seqs| seqs.get(next_attempt)) {
+            if seq >= framed.seq {
+                break;
+            }
+            if let Some(current) = open.as_mut() {
+                current.segment_attempted = true;
+            }
+            next_attempt += 1;
+        }
         match &framed.event {
             BillingEvent::RunStarted {
                 run_id,
@@ -623,14 +671,16 @@ fn compute_segments_matching(
                 }
                 closed_retries_used = 0;
                 if target_run.is_none_or(|target| target == run_id) {
-                    open = Some(OpenRun::new(
+                    let mut run = OpenRun::new(
                         source_instance_id,
                         run_id.clone(),
                         session.clone(),
                         (**config).clone(),
                         *ts_ms,
                         scope.clone(),
-                    ));
+                    );
+                    run.attempts_known = attempt_seqs.is_some();
+                    open = Some(run);
                 }
             }
             BillingEvent::ConfigRefrozen {
@@ -799,6 +849,10 @@ fn compute_segments_matching(
     }
 
     if let Some(mut current) = open {
+        // An attempt recorded after the last billing record belongs to the dangling segment.
+        if attempt_seqs.is_some_and(|seqs| next_attempt < seqs.len()) {
+            current.segment_attempted = true;
+        }
         // Without RunFinished there is no durable run-total aggregate to reconcile; preserve
         // only retries derived from completed steps in the dangling segment.
         if let Some(ts_ms) = current.pause_candidate.take() {
@@ -1029,6 +1083,80 @@ mod tests {
             let read: SpendSegment = serde_json::from_value(wire).unwrap();
             assert_eq!(&read, segment);
         }
+    }
+
+    /// A span with no sign-in, no billed call and no model attempt sent no request. Its segment
+    /// stays, under the same ordinal and fact id, but is marked as counted in attempts, so no
+    /// reader prices it as one call with unknown usage. A span where a request was attempted,
+    /// or one that billed a call, keeps pricing itself, and so does every span when the run's
+    /// attempts are not known.
+    #[test]
+    fn a_segment_with_no_sign_in_and_no_request_is_counted_in_attempts() {
+        // The sign-in is chosen at 2; the run's only attempt is recorded at 3, after it.
+        let records = vec![
+            started_with_account(1, "chosen", Some(100), None, None),
+            frame(
+                2,
+                BillingEvent::AuthRefrozen {
+                    ts_ms: Some(110),
+                    auth_selection: config("anthropic", "claude", Some("apikey:anthropic"))
+                        .auth_selection
+                        .unwrap(),
+                },
+            ),
+            step(4, 1, usage(10, 2), 0),
+            terminal(5, Some(200)),
+        ];
+        let run = RunId("chosen".into());
+        let segments = compute_run_billing(&records, &run, "instance-a", &[3]).segments;
+        assert_eq!(segments.len(), 2, "{segments:?}");
+        let (before, after) = (&segments[0], &segments[1]);
+        assert_eq!(before.segment_ordinal, 0);
+        assert_eq!(
+            before.fact_id,
+            fact_id("instance-a", &before.session, &run, 0),
+            "the segment keeps its identity"
+        );
+        assert_eq!(before.auth_selection, None);
+        assert_eq!(before.usage, Usage::default());
+        assert!(before.usage_in_attempts, "{before:?}");
+        let wire = serde_json::to_value(before).unwrap();
+        assert_eq!(wire["usage_in_attempts"], true, "{wire}");
+        assert_eq!(after.auth_selection.as_deref(), Some("apikey:anthropic"));
+        assert_eq!(after.usage, usage(10, 2));
+        assert!(
+            !after.usage_in_attempts,
+            "the chosen span still prices itself"
+        );
+        // Without the run's attempts, nothing shows that no request was sent.
+        assert!(compute_segments_for_run(&records, &run, "instance-a")
+            .iter()
+            .all(|segment| !segment.usage_in_attempts));
+
+        // A request sent without a sign-in and cut off before any usage stays an unknown.
+        let cut = vec![
+            started_with_account(1, "cut", Some(100), None, None),
+            terminal(3, Some(101)),
+        ];
+        let cut_run = RunId("cut".into());
+        let segments = compute_run_billing(&cut, &cut_run, "instance-a", &[2]).segments;
+        assert_eq!(segments.len(), 1);
+        assert!(!segments[0].usage_in_attempts, "{:?}", segments[0]);
+        // The same run with no attempt never sent a request.
+        let segments = compute_run_billing(&cut, &cut_run, "instance-a", &[]).segments;
+        assert!(segments[0].usage_in_attempts, "{:?}", segments[0]);
+
+        // A run that never chose a sign-in but did bill a call keeps that call priced.
+        let unsigned = vec![
+            started_with_account(1, "unsigned", Some(100), None, None),
+            step(2, 1, usage(3, 1), 0),
+            terminal(3, Some(101)),
+        ];
+        let segments =
+            compute_run_billing(&unsigned, &RunId("unsigned".into()), "instance-a", &[]).segments;
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].usage, usage(3, 1));
+        assert!(!segments[0].usage_in_attempts);
     }
 
     pub(super) fn config(provider: &str, model: &str, credential_id: Option<&str>) -> RunConfig {

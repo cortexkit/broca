@@ -1959,6 +1959,70 @@ pub(crate) mod tests {
         assert_eq!(rows[0].3, stamped_bytes.as_bytes());
         assert_eq!(store.high_water(), 1);
     }
+
+    /// A run that ended before it chose a sign-in sent no request, so its segment is written
+    /// counted in attempts. An older build stored that segment unmarked and stamped with a
+    /// charge basis. Re-deriving it over those bytes would retire the charge-basis group with
+    /// `usage_in_attempts` as an added key, quietly. The export does not even get that far:
+    /// it finds the stored segment unmarked and keeps the run unmarked, a plain retirement.
+    /// Either way the stored bytes stay.
+    #[test]
+    fn a_stamped_pre_sign_in_segment_retires_quietly_and_keeps_its_bytes() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let run_id = RunId("run-pre-sign-in".into());
+        let mut records = records(&run_id.0, 0);
+        let BillingEvent::RunStarted { config, .. } = &mut records[0].event else {
+            panic!("the run starts first");
+        };
+        config.auth_selection = None;
+        store
+            .emit_export_run_with_attempts(&records, &run_id, &[])
+            .unwrap();
+        let fresh = store.read_export_page(None, 10).unwrap().facts;
+        assert_eq!(fresh.len(), 1);
+        let current = fresh[0].segment.as_session().unwrap().clone();
+        assert!(current.auth_selection.is_none() && current.usage_in_attempts);
+        let current_bytes = serde_json::to_string(&current).unwrap();
+        let stamped = |digest: Option<&str>| {
+            let mut stamped = current.clone();
+            stamped.usage_in_attempts = false;
+            stamped.charge_basis = Some(broca_core::ChargeBasis::Unknown);
+            stamped.charge_basis_mapping_version = Some(6);
+            stamped.charge_basis_overrides = digest.map(str::to_owned);
+            serde_json::to_string(&stamped).unwrap()
+        };
+        for (digest, retired) in [
+            (Some("none"), &CHARGE_BASIS_GROUP[..]),
+            (None, &CHARGE_BASIS_GROUP[..2]),
+        ] {
+            assert_eq!(
+                classify_collision(&stamped(digest), &current_bytes),
+                CollisionKind::ChargeBasisRetired {
+                    retired: retired.iter().map(|key| (*key).to_string()).collect(),
+                    added: vec!["usage_in_attempts".into()],
+                }
+            );
+        }
+
+        let stamped_bytes = stamped(Some("none"));
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE export_facts SET segment_json=?2 WHERE fact_id=?1",
+                rusqlite::params![current.fact_id, stamped_bytes],
+            )
+            .unwrap();
+        let stored = export_fact_rows(&store.conn.lock().unwrap());
+        assert_eq!(stored.len(), 1);
+        store
+            .emit_export_run_with_attempts(&records, &run_id, &[])
+            .unwrap();
+        store.emit_export_run(&records, &run_id).unwrap();
+        assert_eq!(export_fact_rows(&store.conn.lock().unwrap()), stored);
+        assert_eq!(store.high_water(), 1);
+    }
 }
 
 #[cfg(test)]

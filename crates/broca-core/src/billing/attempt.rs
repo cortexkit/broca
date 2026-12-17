@@ -158,7 +158,7 @@ pub struct AttemptFact (legacy_overrides = false) {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunAttemptFacts {
     /// The run's segments, every one but a warm's marked [`SpendSegment::usage_in_attempts`]
-    /// when `attempts` is not empty.
+    /// when `attempts` is not empty; otherwise only a segment that sent no request is marked.
     pub segments: Vec<SpendSegment>,
     /// Empty when the run's attempts and shares don't line up (see the module doc).
     pub attempts: Vec<AttemptFact>,
@@ -174,7 +174,8 @@ pub fn compute_attempt_facts(
     attempts: &[AttemptEvidence],
     source_instance_id: &str,
 ) -> RunAttemptFacts {
-    let billing = compute_run_billing(records, run_id, source_instance_id);
+    let attempt_seqs: Vec<u64> = attempts.iter().map(|attempt| attempt.seq).collect();
+    let billing = compute_run_billing(records, run_id, source_instance_id, &attempt_seqs);
     let owners = match share_owners(attempts, &billing.shares) {
         Ok(owners) => owners,
         Err(step_id) => {
