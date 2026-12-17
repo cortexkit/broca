@@ -1,4 +1,4 @@
-PASS turn_end_word_undeclared_refused
-N/A turn_end_word_invalid_refused: missing groups: turn_end_word
-N/A turn_end_word_applies_next_run: missing groups: turn_end_word
-N/A turn_end_word_not_model_input: missing groups: turn_end_word
+N/A turn_end_word_undeclared_refused: the subject declares every one of turn_end_word, so none is left to refuse
+PASS turn_end_word_invalid_refused
+PASS turn_end_word_applies_next_run
+PASS turn_end_word_not_model_input

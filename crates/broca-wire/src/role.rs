@@ -460,6 +460,9 @@ pub fn broca_role_describe_with_writers(
         "session_class",
         // Served in the session store, where every head lives.
         cortexkit_role_llm_runner::capabilities::PLAN_VIEW,
+        // A plan may carry the word that only ends a turn. Admission checks its shape, it never
+        // reaches the model, and `session.plan_view` serves the word of the plan in force.
+        cortexkit_role_llm_runner::capabilities::TURN_END_WORD,
         // Reader policies are served in the session store.
         cortexkit_role_llm_runner::capabilities::APP_READERS,
         cortexkit_role_llm_runner::capabilities::STRUCTURED_OUTPUT,
@@ -1592,6 +1595,20 @@ mod pinned_reply_bytes {
         assert!(describe.declares(capabilities::CACHE_TOOL_WAITS));
     }
 
+    /// Every build declares the word that only ends a turn, with the plan and plan-view groups
+    /// it requires, so plan composers may send it to any broca.
+    #[test]
+    fn every_build_declares_turn_end_word() {
+        use cortexkit_role_llm_runner::{capabilities, describe::check_describe};
+        for describe in [
+            broca_role_describe("test"),
+            broca_role_describe_with_writers("test", true, true, true),
+        ] {
+            let checked = check_describe(&serde_json::to_value(describe).unwrap()).unwrap();
+            assert!(checked.declares(capabilities::TURN_END_WORD));
+        }
+    }
+
     #[test]
     fn temperature_describe_serializer_sample() {
         let Some(dir) = std::env::var_os("BROCA_TEMPERATURE_SAMPLES") else {
@@ -1651,7 +1668,7 @@ mod pinned_reply_bytes {
         assert_golden(
             broca_role_describe("0.0.0-reader-golden"),
             "role_describe_reader.json",
-            "f48b113f545b5d08161cb01b557b61cef617bfd4300ac9e99e0999906d17d5a9",
+            "c33a556a356203b1303cbcd35c36a0d62297690d0c316b34e9c7e9e9b26ac470",
         );
     }
 
@@ -1854,7 +1871,7 @@ mod pinned_reply_bytes {
     const SEND_REPLY_PENDING_SHA256: &str =
         "64757351eb175035f70b80cb349f0ecc17f83549bd912d17a739a5351f628772";
     const ROLE_DESCRIBE_SHA256: &str =
-        "8aa3e6cc9acd2b75093b2c0be2e35b888f92935ffa45d55046da3fe612dd7733";
+        "a823235060e6491d02cb38824e523e8e5dabf62650ac72f7c87e5b380d2e6193";
     const RUN_TOOL_CALLS_PAGE_SHA256: &str =
         "6978763bd48c30edffbf61a4b4a0966d7efdfc146b94023f4a36cca4bda0881d";
     const DELIVERED_STEP_SHA256: &str =

@@ -5,7 +5,7 @@ use tokio::sync::Notify;
 
 use crate::store_actor::tests::Hold;
 
-const NEW_DESCRIPTION: &str = "Read the contents of a file.";
+pub(super) const NEW_DESCRIPTION: &str = "Read the contents of a file.";
 
 fn plans() -> (broca_records::record::PlanManifest, Value) {
     let mut original = plan("Use the read tool when needed.", &["read"], None, None);
@@ -23,7 +23,7 @@ fn plans() -> (broca_records::record::PlanManifest, Value) {
     (first, refreshed)
 }
 
-fn signed_read() -> Vec<NormalizedEvent> {
+pub(super) fn signed_read() -> Vec<NormalizedEvent> {
     let mut step = read_step("a1");
     let NormalizedEvent::Control(ProviderControl::AssistantMessage { message }) = &mut step[0]
     else {
@@ -39,7 +39,13 @@ fn signed_read() -> Vec<NormalizedEvent> {
     confirmed(step)
 }
 
-async fn accept_templates(module: &Module, policy: &str, plan: &Value, next: bool, active: bool) {
+pub(super) async fn accept_templates(
+    module: &Module,
+    policy: &str,
+    plan: &Value,
+    next: bool,
+    active: bool,
+) {
     let reply = module
         .registry
         .session_refresh(
@@ -60,7 +66,7 @@ async fn accept_templates(module: &Module, policy: &str, plan: &Value, next: boo
 }
 
 #[derive(Clone, Copy)]
-enum NextRoute {
+pub(super) enum NextRoute {
     Anthropic,
     Responses,
 }
@@ -73,7 +79,7 @@ impl NextRoute {
         }
     }
 
-    fn render(self, opts: &broca_protocol::CallOptions) -> Vec<u8> {
+    pub(super) fn render(self, opts: &broca_protocol::CallOptions) -> Vec<u8> {
         match self {
             Self::Anthropic => AnthropicMessages.render(&config(), opts),
             Self::Responses => {
@@ -83,7 +89,7 @@ impl NextRoute {
     }
 }
 
-async fn start(
+pub(super) async fn start(
     module: &Module,
     run: &str,
     route: NextRoute,

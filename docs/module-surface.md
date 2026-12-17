@@ -2276,6 +2276,10 @@ built the latest run's requests, not a provider-rendered prompt:
 - Optional `pending: {generation}` identifies an accepted refresh that has not
   yet applied. It does not replace the applied system text or tools and has no
   `notes` member because broca has not told the model about the pending change.
+- Optional `turn_end_word` is the word that only ends a turn (llm-runner
+  `turn_end_word`, §9.27) carried by the applied plan, and is absent when that
+  plan carries none. A pending plan's word is served only once a run applies that
+  plan.
 - `as_planned` is always `true`. It excludes the identity line broca prepends on
   a Claude subscription route and tool-name rewrites to a provider's grammar
   during rendering.
@@ -2285,6 +2289,21 @@ manifest, refuses with `no_plan`; it never returns an empty substitute plan. A
 reply that would exceed the read frame limit refuses with `too_large`; it is
 never truncated.
 Sessions kept on the old storage refuse with `not_served_on_old_storage`.
+
+### The word that only ends a turn
+
+Broca declares `turn_end_word`. A plan, on a first send, a queued send or a
+`session.refresh`, may carry `turn_end_word`: 1 to 32 bytes of UTF-8 with no
+leading or trailing whitespace, no control character and no line break. Any
+other value refuses `invalid_params` with `detail.field: "plan.turn_end_word"`
+before anything is fetched or written. The word is kept in the plan as admitted,
+so it is part of the plan's identity, and no record gains a field for it.
+
+The word is display data. Broca never sends it to the model and never matches it
+against a reply, so request bytes are the same with or without it. A refresh that
+changes only the word applies at the next run start like any refresh, and
+applying it does not by itself make that run a prefix rebuild: the run keeps the
+session's tool definitions and its prompt cache.
 
 ## 15b. Plan-named readers
 

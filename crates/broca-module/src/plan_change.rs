@@ -553,6 +553,39 @@ pub(crate) fn with_newer_stamp(
     Some(Arc::new(stamped))
 }
 
+/// Whether `applying`, the pending change a run applies, differs from `current`, the manifest it
+/// replaces, only in the plan's `turn_end_word` (llm-runner §9.27) and the identity that covers
+/// it. The word is display data the model never sees, so applying such a change rewrites nothing
+/// the model is sent: the run that applies it is no prefix rebuild and keeps the session's tool
+/// definitions as they are.
+pub(crate) fn changes_only_turn_end_word(
+    applying: Option<&PendingState>,
+    current: Option<&PlanManifest>,
+) -> bool {
+    use cortexkit_role_llm_runner::turn_end_word::PLAN_TURN_END_WORD;
+    /// The manifest split into its word, its plan without the word, and every other field but
+    /// the plan's identity.
+    type Parts = (Option<serde_json::Value>, serde_json::Value, PlanManifest);
+    fn split(manifest: &PlanManifest) -> Option<Parts> {
+        let mut plan: serde_json::Value =
+            serde_json::from_str(manifest.plan.as_json_text()).ok()?;
+        let word = plan.as_object_mut()?.remove(PLAN_TURN_END_WORD);
+        let mut rest = manifest.clone();
+        rest.plan = broca_records::record::OpaqueJson::from_json_text("{}").ok()?;
+        rest.plan_identity.clear();
+        Some((word, plan, rest))
+    }
+    let (Some(pending), Some(current)) = (applying, current) else {
+        return false;
+    };
+    match (split(current), split(&pending.manifest)) {
+        (Some(current), Some(pending)) => {
+            current.0 != pending.0 && current.1 == pending.1 && current.2 == pending.2
+        }
+        _ => false,
+    }
+}
+
 /// Whether a later send's plan, of identity `sent`, may run on the session. Before any refresh
 /// it must be the plan the first run froze, `frozen`. Once a refresh was accepted
 /// (`refreshed`), it may be the plan the latest run froze or the latest accepted one, given in
@@ -1305,5 +1338,58 @@ mod tests {
         assert!(!prefix_rebuilt(false, false, None, u64::MAX));
         assert!(prefix_rebuilt(true, false, Some(&sent(hour)), 2_000));
         assert!(prefix_rebuilt(false, true, None, 2_000));
+    }
+
+    /// A run that applies a change of the plan's display word alone rewrites nothing the model
+    /// is sent; any other difference, beside the word or instead of it, still counts.
+    #[test]
+    fn a_change_of_only_the_turn_end_word_is_told_apart_from_any_other_change() {
+        let edit =
+            |base: &PlanManifest, identity: &str, member: Option<(&str, serde_json::Value)>| {
+                let mut plan: serde_json::Value =
+                    serde_json::from_str(base.plan.as_json_text()).unwrap();
+                if let Some((name, value)) = member {
+                    plan[name] = value;
+                }
+                let mut next = base.clone();
+                next.plan =
+                    broca_records::record::OpaqueJson::from_json_text(plan.to_string()).unwrap();
+                next.plan_identity = identity.into();
+                next
+            };
+        let word = |base: &PlanManifest, identity: &str, word: &str| {
+            edit(base, identity, Some(("turn_end_word", word.into())))
+        };
+        let only_word = |next: PlanManifest, current: &PlanManifest| {
+            let pending = PendingState {
+                generation: 1,
+                policy: "immediately".into(),
+                manifest: Arc::new(next),
+            };
+            changes_only_turn_end_word(Some(&pending), Some(current))
+        };
+        let plain = manifest("plain", &["a"], "text");
+        let sent = word(&plain, "sent", "sent");
+        assert!(only_word(sent.clone(), &plain), "a word added");
+        assert!(
+            only_word(word(&plain, "over", "over"), &sent),
+            "a word changed"
+        );
+        assert!(only_word(plain.clone(), &sent), "a word removed");
+        assert!(!only_word(sent.clone(), &sent), "nothing changed");
+        assert!(
+            !only_word(word(&manifest("p", &["a"], "other"), "p", "sent"), &plain),
+            "the system text changed too"
+        );
+        assert!(
+            !only_word(word(&manifest("p", &["b"], "text"), "p", "sent"), &plain),
+            "the tools changed too"
+        );
+        let tagged = edit(&sent, "tagged", Some(("render_tags", true.into())));
+        assert!(
+            !only_word(tagged, &plain),
+            "another plan member changed too"
+        );
+        assert!(!changes_only_turn_end_word(None, Some(&plain)));
     }
 }

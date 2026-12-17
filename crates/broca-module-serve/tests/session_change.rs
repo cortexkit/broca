@@ -195,16 +195,20 @@ fn capture(name: &str, frame: &Frame) {
     }
 }
 
+/// Broca declares `turn_end_word`, so a refresh's plan may carry the word, but a malformed word is
+/// refused naming the member before the refresh fetches a provider or writes a record.
 #[tokio::test]
-async fn undeclared_turn_end_word_refuses_refresh_before_fetch_or_write() {
+async fn malformed_turn_end_word_refuses_refresh_before_fetch_or_write() {
     let (mut rig, admitter, _) = ready("turn-end-word-refresh").await;
     let plan = plan(&[], "refreshed system");
-    let mut undeclared = plan.clone();
-    undeclared["turn_end_word"] = json!("sent");
+    let mut malformed = plan.clone();
+    malformed["turn_end_word"] = json!("sent ");
     let records = rig.records().await;
     let admissions = admitter.0.load(Ordering::SeqCst);
 
-    let refused = error(&refresh(&mut rig, &undeclared, "immediately", 1).await);
+    let frame = refresh(&mut rig, &malformed, "immediately", 1).await;
+    capture("session.refresh.turn_end_word_invalid.json", &frame);
+    let refused = error(&frame);
     assert_eq!(refused["code"], "invalid_params", "{refused}");
     assert_eq!(refused["detail"]["field"], "plan.turn_end_word");
     assert_eq!(
@@ -221,6 +225,54 @@ async fn undeclared_turn_end_word_refuses_refresh_before_fetch_or_write() {
     let accepted = refresh(&mut rig, &plan, "immediately", 1).await;
     assert_eq!(result(&accepted)["accepted_generation"], 1);
     assert_eq!(admitter.0.load(Ordering::SeqCst), admissions + 1);
+    rig.finish().await;
+}
+
+async fn plan_view(rig: &mut Rig, sample: &str) -> Value {
+    let frame = call(rig, "session.plan_view", json!({})).await;
+    capture(sample, &frame);
+    let view = result(&frame);
+    serde_json::from_value::<cortexkit_role_llm_runner::plan_view::PlanView>(view.clone())
+        .expect("the reply decodes as the contract's closed plan view");
+    view
+}
+
+/// A refresh that changes only the plan's `turn_end_word` applies at the next run start, never
+/// at acceptance: until then `session.plan_view` serves the applied plan without the word and
+/// names the pending generation, and from that run on it serves the word. The model is offered
+/// the same tools and system text throughout.
+#[tokio::test]
+async fn a_turn_end_word_refresh_is_served_by_plan_view_from_the_next_run() {
+    let (mut rig, _, initial) = ready("turn-end-word-next-run").await;
+    let before = plan_view(&mut rig, "session.plan_view.before_word.json").await;
+    assert_eq!(before["generation"], 0);
+    assert!(before.get("turn_end_word").is_none(), "{before}");
+
+    let mut worded = initial.clone();
+    worded["turn_end_word"] = json!("sent");
+    let accepted = refresh(&mut rig, &worded, "immediately", 1).await;
+    assert_eq!(result(&accepted)["accepted_generation"], 1);
+    let pending = plan_view(&mut rig, "session.plan_view.word_pending.json").await;
+    assert_eq!(pending["generation"], 0);
+    assert_eq!(pending["pending"], json!({"generation": 1}));
+    assert!(pending.get("turn_end_word").is_none(), "{pending}");
+    assert_eq!(pending["system"], before["system"]);
+    assert_eq!(pending["tools"], before["tools"]);
+
+    rig.script.push(&[Step::Text("next")]);
+    let sent = send(&mut rig, "second", None, "fake").await;
+    assert_eq!(sent.header.ty, FrameType::Response, "{sent:?}");
+    rig.wait_idle().await;
+    let applied = plan_view(&mut rig, "session.plan_view.word_applied.json").await;
+    assert_eq!(applied["generation"], 1);
+    assert_eq!(applied["turn_end_word"], "sent");
+    assert!(applied.get("pending").is_none(), "{applied}");
+    assert_eq!(applied["system"], before["system"]);
+    assert_eq!(applied["tools"], before["tools"]);
+    assert_eq!(
+        *rig.script.offered_tools.lock().unwrap(),
+        vec![vec!["work".to_string()], vec!["work".to_string()]]
+    );
     rig.finish().await;
 }
 

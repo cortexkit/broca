@@ -2994,7 +2994,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             Some((previous, effort)) => (previous.as_deref(), *effort),
             None => (plan.last_model.as_deref(), effort_rebuild),
         };
-        let rebuild_point = (applies.is_some() && (!unchanged_without_notes || adds_compaction))
+        // Applying a change of the plan's display word alone rewrites nothing the model is sent.
+        let rewrites = applies.is_some()
+            && !crate::plan_change::changes_only_turn_end_word(applying, current.as_deref());
+        let rebuild_point = (rewrites && (!unchanged_without_notes || adds_compaction))
             || effort_rebuild
             || crate::plan_change::run_rebuilds_prefix(
                 previous_model,

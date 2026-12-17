@@ -103,6 +103,11 @@ pub(crate) async fn build<B: SessionBackend>(
     if let Some(pending) = &plan.pending {
         reply = reply.with_pending(PlanViewPending::new(pending.generation));
     }
+    if let Some(word) = turn_end_word(&manifest)? {
+        reply = reply
+            .with_turn_end_word(word)
+            .map_err(|member| damaged(format!("the frozen plan's {member} is invalid")))?;
+    }
     // The contract's own check, so broca never serves a reply its readers refuse to decode.
     reply
         .check()
@@ -111,6 +116,24 @@ pub(crate) async fn build<B: SessionBackend>(
         return Err(Error::TooLarge);
     }
     Ok(reply)
+}
+
+/// The word that only ends a turn (llm-runner `turn_end_word`) in the plan `manifest` froze, as
+/// admitted. The word is display data kept in the plan itself; it is read from the plan in force
+/// only, so a pending plan's word is not served until a run applies that plan.
+fn turn_end_word(manifest: &broca_records::record::PlanManifest) -> Result<Option<String>, Error> {
+    #[derive(serde::Deserialize)]
+    struct Member {
+        #[serde(default)]
+        turn_end_word: Option<String>,
+    }
+    serde_json::from_str::<Member>(manifest.plan.as_json_text())
+        .map(|member| member.turn_end_word)
+        .map_err(|error| {
+            damaged(format!(
+                "the frozen plan's turn_end_word can't be read: {error}"
+            ))
+        })
 }
 
 fn system_items(manifest: &broca_records::record::PlanManifest) -> Option<Vec<PlanViewSystemItem>> {

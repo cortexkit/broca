@@ -391,6 +391,8 @@ mod signed_floor;
 mod step_events;
 #[path = "llm_runner_conformance/tool_outcomes.rs"]
 mod tool_outcomes;
+#[path = "llm_runner_conformance/turn_end_word.rs"]
+mod turn_end_word;
 #[path = "llm_runner_conformance/voice_handoff.rs"]
 mod voice_handoff;
 
@@ -1827,33 +1829,19 @@ fn a_dropped_rig_hands_fixtures_back_to_the_daemon_started_before_it() {
     assert_eq!(connections.current(), None);
 }
 
-/// Whether `session` is the head of one of the kit's plan_view cases (`cf-plan-view-<n>`).
-/// `session.plan_view` serves only heads kept in the session store, and the case that sends
-/// without a plan must still reach its `no_plan` answer there, so these heads start in the new
-/// storage whatever their first send carries.
+/// Whether `session` is the head of one of the kit's plan_view cases (`cf-plan-view-<n>`) or
+/// turn_end_word cases (`cf-turn-end-word-<case>-<n>`), which read the word back from
+/// `session.plan_view`. That read serves only heads kept in the session store, and the case that
+/// sends without a plan must still reach its `no_plan` answer there, so these heads start in the
+/// new storage whatever their first send carries.
 fn plan_view_session(session: &str) -> bool {
-    session.starts_with("cf-plan-view-")
+    session.starts_with("cf-plan-view-") || session.starts_with("cf-turn-end-word-")
 }
 
 /// A cache-policy case's session. Its creating send carries a plan, so the plan cases can put
 /// their policy in `plan.cache`; the send cases remove the plan and send `cache` beside it.
 fn cache_policy_session(session: &str) -> bool {
     session.starts_with("cf-cache-policy-")
-}
-
-#[test]
-fn turn_end_word_refusal_fixture_supplies_a_plan_without_declaring_the_group() {
-    let subject = held_call_tests::subject(Arc::new(Shared::default()));
-    let declared = subject.capabilities();
-    assert!(declared.contains(&Capability::Plans));
-    assert!(declared.contains(&Capability::Queue));
-    assert!(!declared.contains(&Capability::TurnEndWord));
-
-    let fields = subject.send_fields("cf-turn-end-word-refused-1", true);
-    let plan = fields["plan"]
-        .as_object()
-        .expect("an admission plan for the kit to amend");
-    assert!(!plan.contains_key("turn_end_word"));
 }
 
 #[test]
@@ -3333,11 +3321,9 @@ impl BrocaSubject {
                 .send_fields_with_plan(session, first, &Map::new())
                 .unwrap();
         }
-        // These conformance fixtures need an initial plan. The turn_end_word refusal case
-        // inserts the member into that plan, while plan_view_no_plan removes the whole plan.
-        if (session_change_kit_session(session)
-            || plan_view_session(session)
-            || session.starts_with("cf-turn-end-word-refused-"))
+        // These conformance fixtures need an initial plan. The turn_end_word cases insert the
+        // member into that plan or refresh it, while plan_view_no_plan removes the whole plan.
+        if (session_change_kit_session(session) || plan_view_session(session))
             && !self.shared.plan_sessions.lock().unwrap().contains(session)
         {
             return self
@@ -3993,6 +3979,8 @@ impl LlmRunnerSubject for BrocaSubject {
             // role.describe declares plan_view. Its cases read session.plan_view through
             // ordinary routes and need nothing more from the subject.
             Capability::PlanView,
+            // role.describe declares turn_end_word; its cases need a plan and raw model capture.
+            Capability::TurnEndWord,
             // The cut cases render model-visible part numbers from a compaction plan.
             // The refusal and owner cases use ordinary routes.
             Capability::TagRead,

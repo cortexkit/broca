@@ -333,29 +333,47 @@ async fn a_worker_preset_plan_requires_a_scoped_route() {
     rig.finish().await;
 }
 
+/// Broca declares `turn_end_word`, so a first send's plan may carry the word. A malformed word is
+/// refused naming the member before any provider is fetched or any record is written, and a
+/// well-formed one is admitted and kept in the frozen plan.
 #[tokio::test]
-async fn undeclared_turn_end_word_refuses_first_send_before_fetch_or_write() {
+async fn malformed_turn_end_word_refuses_first_send_before_fetch_or_write() {
     let (mut rig, admitter) = plan_rig("turn-end-word-first-send").await;
     let plan = vector("plans/broca-head-no-compaction.json");
-    let mut undeclared = plan.clone();
-    undeclared["turn_end_word"] = json!("sent");
     rig.script.push(&[Step::Text("answer")]);
 
-    let refused = send_plan(&mut rig, 7, "first", "hi", Some(&undeclared), json!({})).await;
-    let body = error_body(&refused);
-    assert_eq!(body["code"], "invalid_params", "{body}");
-    assert_eq!(body["detail"]["field"], "plan.turn_end_word");
-    assert!(admitter.calls().is_empty(), "no provider was fetched");
-    assert!(
-        rig.records().await.is_empty(),
-        "no session record was written"
-    );
+    for word in ["", "sent ", "se\nnt", "123456789012345678901234567890123"] {
+        let mut malformed = plan.clone();
+        malformed["turn_end_word"] = json!(word);
+        let refused = send_plan(&mut rig, 7, "first", "hi", Some(&malformed), json!({})).await;
+        let body = error_body(&refused);
+        assert_eq!(body["code"], "invalid_params", "{word:?}: {body}");
+        assert_eq!(body["detail"]["field"], "plan.turn_end_word", "{word:?}");
+        assert!(admitter.calls().is_empty(), "no provider was fetched");
+        assert!(
+            rig.records().await.is_empty(),
+            "no session record was written"
+        );
+    }
 
-    let accepted = send_plan(&mut rig, 7, "first", "hi", Some(&plan), json!({})).await;
+    let mut worded = plan.clone();
+    worded["turn_end_word"] = json!("sent");
+    let accepted = send_plan(&mut rig, 7, "first", "hi", Some(&worded), json!({})).await;
     result(&accepted);
     rig.wait_for_finished(1).await;
     assert!(!admitter.calls().is_empty());
-    assert_eq!(rig.admissions().await.len(), 1);
+    let admissions = rig.admissions().await;
+    assert_eq!(admissions.len(), 1);
+    let frozen: serde_json::Value = serde_json::from_str(
+        admissions[0]
+            .manifest
+            .as_ref()
+            .expect("a planned admission freezes its manifest")
+            .plan
+            .as_json_text(),
+    )
+    .unwrap();
+    assert_eq!(frozen, worded, "the word is kept in the plan as admitted");
     rig.finish().await;
 }
 
@@ -965,8 +983,10 @@ async fn a_queued_send_on_a_planned_session_drains_with_the_frozen_manifest() {
     rig.finish().await;
 }
 
+/// A queued send whose plan carries a malformed `turn_end_word` is refused naming the member
+/// before it is written or fetches anything, even though broca declares the group.
 #[tokio::test]
-async fn undeclared_turn_end_word_refuses_queued_send_before_write() {
+async fn malformed_turn_end_word_refuses_queued_send_before_write() {
     let (mut rig, admitter) = plan_rig("turn-end-word-queued-send").await;
     let plan = vector("plans/broca-head-no-compaction.json");
     rig.script
@@ -977,15 +997,15 @@ async fn undeclared_turn_end_word_refuses_queued_send_before_write() {
     let fetched = admitter.calls();
     let records = rig.records().await;
 
-    let mut undeclared = plan.clone();
-    undeclared["turn_end_word"] = json!("sent");
+    let mut malformed = plan.clone();
+    malformed["turn_end_word"] = json!(" sent");
     let delivery = json!({"delivery": "queue"});
     let refused = send_plan(
         &mut rig,
         7,
         "next",
         "hi",
-        Some(&undeclared),
+        Some(&malformed),
         delivery.clone(),
     )
     .await;

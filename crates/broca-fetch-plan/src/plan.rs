@@ -459,6 +459,11 @@ pub fn parse_plan(plan: &Value, compaction: CompactionSupport) -> Result<Plan, R
     parse_plan_with(plan, compaction, OutputRefsSupport::Unsupported)
 }
 
+/// The `role.describe` groups broca declares that decide whether a new plan may carry
+/// `turn_end_word` (llm-runner §9.27). Broca declares the group, so admission checks only the
+/// word's shape.
+pub const TURN_END_WORD_GROUPS: &[&str] = &[cortexkit_role_llm_runner::capabilities::TURN_END_WORD];
+
 /// [`parse_plan`] on a runner whose `output_refs` support is `output_refs`: with
 /// [`OutputRefsSupport::Supported`], a
 /// plan item may carry a boolean `output_refs` member.
@@ -467,9 +472,21 @@ pub fn parse_plan_with(
     compaction: CompactionSupport,
     output_refs: OutputRefsSupport,
 ) -> Result<Plan, Refusal> {
-    // Broca does not declare turn_end_word. Check incoming plans without revalidating stored ones.
+    parse_new_plan(plan, compaction, output_refs, TURN_END_WORD_GROUPS)
+}
+
+/// [`parse_plan_with`] for a runner declaring `declared` groups. A plan carrying
+/// `turn_end_word` is refused `invalid_params {field: "plan.turn_end_word"}` before any other
+/// check when `declared` lacks the group, and so is a word of the wrong shape. Only incoming
+/// plans are checked here: a stored plan was checked when it was admitted.
+pub fn parse_new_plan(
+    plan: &Value,
+    compaction: CompactionSupport,
+    output_refs: OutputRefsSupport,
+    declared: &[&str],
+) -> Result<Plan, Refusal> {
     if let Some(object) = plan.as_object() {
-        cortexkit_role_llm_runner::turn_end_word::check_plan::<&str>(object, &[])
+        cortexkit_role_llm_runner::turn_end_word::check_plan(object, declared)
             .map_err(Refusal::invalid)?;
     }
     parse_plan_supporting_routes(
@@ -1170,5 +1187,107 @@ mod unsupported_output_refs_tests {
             );
         }
         parse_plan(&tool_plan(None), CompactionSupport::Supported).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod turn_end_word_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn worded(word: Value) -> Value {
+        let mut plan = json!({
+            "tool_items": [], "system_text_items": [], "step_transform_items": [],
+            "composition": {"providers": [], "step_transform_items": []},
+        });
+        plan["composition_digest"] = json!(
+            cortexkit_role_tool_provider::catalog::composition_digest(&plan["composition"])
+                .unwrap()
+        );
+        plan["turn_end_word"] = word;
+        plan
+    }
+
+    fn refused_field(plan: &Value, declared: &[&str]) -> Value {
+        parse_new_plan(
+            plan,
+            CompactionSupport::Supported,
+            OutputRefsSupport::Supported,
+            declared,
+        )
+        .unwrap_err()
+        .detail()["field"]
+            .clone()
+    }
+
+    #[test]
+    fn a_runner_without_the_group_refuses_any_word_before_reading_the_rest_of_the_plan() {
+        for word in [json!("sent"), json!(""), Value::Null] {
+            assert_eq!(
+                refused_field(&worded(word.clone()), &[]),
+                "plan.turn_end_word",
+                "{word}"
+            );
+            // Even a plan that is otherwise malformed names the word first.
+            assert_eq!(
+                refused_field(&json!({"turn_end_word": word}), &[]),
+                "plan.turn_end_word"
+            );
+        }
+        let mut plain = worded(Value::Null);
+        plain.as_object_mut().unwrap().remove("turn_end_word");
+        parse_new_plan(
+            &plain,
+            CompactionSupport::Supported,
+            OutputRefsSupport::Supported,
+            &[],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn broca_admits_a_well_formed_word_and_refuses_any_other_shape() {
+        let mut plain = worded(Value::Null);
+        plain.as_object_mut().unwrap().remove("turn_end_word");
+        let plain = parse_plan(&plain, CompactionSupport::Supported).unwrap();
+        for word in ["sent".to_owned(), "é".repeat(16), "a".repeat(32)] {
+            let plan = worded(json!(word));
+            let admitted = parse_plan(&plan, CompactionSupport::Supported)
+                .unwrap_or_else(|refusal| panic!("{plan} refused: {refusal:?}"));
+            // The word is kept in the stored plan text, and like any member it changes the
+            // plan's identity.
+            let stored: Value = serde_json::from_str(&admitted.text).unwrap();
+            assert_eq!(stored["turn_end_word"], json!(word));
+            assert_ne!(admitted.identity, plain.identity);
+        }
+        for word in [
+            Value::Null,
+            json!(42),
+            json!(""),
+            json!(" sent"),
+            json!("sent "),
+            json!("a".repeat(33)),
+            json!("se\nnt"),
+            json!("se\tnt"),
+            json!("se\u{2028}nt"),
+        ] {
+            assert_eq!(
+                refused_field(&worded(word.clone()), TURN_END_WORD_GROUPS),
+                "plan.turn_end_word",
+                "{word}"
+            );
+            assert_eq!(
+                parse_plan(&worded(word.clone()), CompactionSupport::Supported)
+                    .unwrap_err()
+                    .detail()["field"],
+                "plan.turn_end_word",
+                "{word}"
+            );
+        }
+        // A malformed word is named before the rest of an otherwise malformed plan.
+        assert_eq!(
+            refused_field(&json!({"turn_end_word": ""}), TURN_END_WORD_GROUPS),
+            "plan.turn_end_word"
+        );
     }
 }

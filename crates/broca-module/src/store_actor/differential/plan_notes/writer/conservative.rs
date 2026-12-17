@@ -7,6 +7,7 @@ use broca_provider::{
 };
 
 mod sender_templates;
+mod turn_end_word;
 
 const SIG: &str = "reasoning-from-the-old-prefix";
 
