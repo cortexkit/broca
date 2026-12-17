@@ -3710,6 +3710,18 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         // to; closing now deletes it, so the address reads as having no session at once, not
         // after the idle timeout.
         self.close_when_idle = one_shot_ended || self.created_and_untouched();
+        // Stop or an interrupt can land after the loop's last cancellation check.
+        // Before arming a spending timer, honor the same durable requests that
+        // recovery would act on if the session reopened here.
+        if spend_paused
+            && (self.interrupt_waits_on_pause()
+                || self
+                    .unfinished_run()
+                    .is_some_and(|run| run.cancel.is_some()))
+        {
+            self.end_paused().await;
+            return;
+        }
         self.rearm_after_park().await;
         if std::mem::take(&mut self.held_resume_owed) {
             if let Err(error) = self.resume_held().await {

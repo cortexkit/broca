@@ -98,6 +98,7 @@ enum Lane {
 }
 
 struct Executor {
+    pause_return: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     budget: Arc<Budget>,
     lane: Lane,
     requests: Arc<Mutex<Vec<Vec<u8>>>>,
@@ -327,6 +328,16 @@ impl RunExecutor for Executor {
                     .is_ok_and(|finished| finished.paused == Some(PauseReason::SpendLimit)),
             );
         }
+        if result
+            .as_ref()
+            .is_ok_and(|done| done.paused == Some(PauseReason::SpendLimit))
+        {
+            let gate = self.pause_return.lock().unwrap().take();
+            if let Some((ready, release)) = gate {
+                ready.send(()).unwrap();
+                release.await.unwrap();
+            }
+        }
         StoreRunEnd { parts, result }
     }
 }
@@ -366,6 +377,7 @@ impl Fixture {
         let bus = Arc::new(Bus::default());
         crate::store_run_events::observe(&mut session, &bind(), bus.clone());
         let executor = Arc::new(Executor {
+            pause_return: Mutex::new(None),
             budget: Arc::new(Budget {
                 replies: Mutex::new(replies.into()),
                 ..Budget::default()
@@ -390,6 +402,16 @@ impl Fixture {
     }
 
     async fn start(&mut self) {
+        let result = self.begin(RUN, broca_protocol::Delivery::Queue).await;
+        self.actor.run_current_to_end().await;
+        assert!(matches!(result.await.unwrap(), SendOutcome::Active { .. }));
+    }
+
+    async fn begin(
+        &mut self,
+        id: &str,
+        delivery: broca_protocol::Delivery,
+    ) -> oneshot::Receiver<SendOutcome> {
         let (reply, result) = oneshot::channel();
         self.actor
             .handle(LineageCmd::Send {
@@ -398,19 +420,18 @@ impl Fixture {
                 stop_sequences_named: false,
                 conversation_key: None,
                 title: None,
-                run_id: RunId(RUN.into()),
+                run_id: RunId(id.into()),
                 request: Box::new(request("Continue when the limit clears.")),
                 kind: RunKind::FreshOrResume,
                 key: crate::session_cmd::SendKey::RunId,
                 skip_materialization: false,
-                delivery: broca_protocol::Delivery::Queue,
+                delivery,
                 plan: None,
                 order: None,
                 reply,
             })
             .await;
-        self.actor.run_current_to_end().await;
-        assert!(matches!(result.await.unwrap(), SendOutcome::Active { .. }));
+        result
     }
 
     async fn tick(&mut self, now: u64) {
@@ -714,6 +735,73 @@ async fn spend_limit_writer_outage_holds_a_definite_pause_but_removal_releases_i
     assert_eq!(fixture.actor.spend_deadline(), Some(RESET));
     fixture.tick(RESET).await;
     assert_eq!(fixture.count_sends(), 1);
+}
+
+#[tokio::test]
+async fn spend_limit_stop_after_the_executor_decided_to_park_is_not_lost() {
+    use broca_records::record::RunCancelAt;
+    for at in [
+        None,
+        Some(RunCancelAt::Now),
+        Some(RunCancelAt::StepBoundary),
+    ] {
+        let mut f = Fixture::new("cancel-handback", Lane::Admission, vec![]).await;
+        let (ready, mut parked) = oneshot::channel();
+        let (release, wait) = oneshot::channel();
+        *f.executor.pause_return.lock().unwrap() = Some((ready, wait));
+        let started = f.begin(RUN, broca_protocol::Delivery::Queue).await;
+        // Let the loop finish deciding what to return. The actor can still take a
+        // command before the task hands back its result.
+        loop {
+            let active = f.actor.run.as_mut().unwrap();
+            tokio::select! {
+                ready = &mut parked => { ready.unwrap(); break; }
+                req = active.link.next() => f.actor.serve_request(req.unwrap()).await,
+            }
+        }
+        assert!(matches!(started.await.unwrap(), SendOutcome::Active { .. }));
+        assert_eq!(
+            f.actor.session.operations().run.as_ref().unwrap().paused,
+            Some(PauseReason::SpendLimit)
+        );
+        if let Some(point) = at {
+            assert_eq!(
+                f.actor.cancel(&RunId(RUN.into()), point).await,
+                CancelOutcome::Ack
+            );
+        } else {
+            let reply = f
+                .begin("replacement", broca_protocol::Delivery::Interrupt)
+                .await;
+            let queued = reply.await.unwrap();
+            assert!(matches!(queued, SendOutcome::Pending { .. }), "{queued:?}");
+        }
+        release.send(()).unwrap();
+        f.actor.run_to_end().await;
+        let records = f.actor.session.open_log_records().await.unwrap();
+        let terminal: Vec<_> = records
+            .iter()
+            .filter_map(|(_, r)| match r {
+                Record::RunEnd(end) if end.run_id == RUN => Some(end.reason),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            terminal,
+            [broca_protocol::RunFinishReason::Cancelled],
+            "Stop ({at:?}) or the queued interrupt must finish the original turn exactly once"
+        );
+        assert_eq!(f.count_sends(), 0);
+        assert_eq!(f.executor.rechecks.load(Ordering::SeqCst), 0);
+        assert!(f.actor.session.operations().queue.is_empty());
+        if at.is_some() {
+            assert!(f.actor.spend_deadline().is_none());
+        } else {
+            let run = f.actor.session.operations().run.as_ref().unwrap();
+            assert_eq!(run.run_id, "replacement");
+            assert_eq!(run.paused, Some(PauseReason::SpendLimit));
+        }
+    }
 }
 
 #[tokio::test]
