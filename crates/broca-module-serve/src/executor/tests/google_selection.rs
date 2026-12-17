@@ -205,6 +205,32 @@ async fn google_plan_needs_the_selected_models_own_login() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// The wire a selection names is checked against Model Runner's declared service tiers, which
+/// list Gemini's API and not Code Assist. Naming Code Assist as the Gemini API would offer it
+/// Gemini's Fast tier.
+#[tokio::test]
+async fn code_assist_selections_name_their_own_wire() {
+    if !run_catalog_drift_child("google_selection::code_assist_selections_name_their_own_wire") {
+        return;
+    }
+    let _catalog = catalog();
+    let root = fresh_vault_root("gemini-wires");
+    let daemon = CapturingVaultDaemon::start(&root).await;
+    let live = executor_with_capturing_vault(&root, &daemon).await;
+    set_logins(&live, &["antigravity", "apikey"]);
+    for (model, wire) in [
+        (API, "google.generate_content"),
+        (SUBSCRIPTION, "google.code_assist"),
+    ] {
+        let selection = cortexkit_role_llm_runner::head_selection::PlanModel::new("google", model);
+        assert_eq!(live.model_selection_wire(&selection).as_deref(), Some(wire));
+    }
+    assert!(daemon.requests().is_empty());
+    drop(live);
+    drop(daemon);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// A subscription refusal must not offer a paid credential, even when both
 /// credentials are readable. Likewise an explicit method is never rewritten.
 #[tokio::test]

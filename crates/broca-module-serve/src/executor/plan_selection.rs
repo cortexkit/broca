@@ -69,7 +69,8 @@ impl CatalogModelSelection<'_> {
             WireFamilyId::OpenAiResponses => "openai.responses",
             WireFamilyId::OpenAiResponsesChatgpt => "openai.chatgpt_responses",
             WireFamilyId::AnthropicMessages => "anthropic.messages",
-            WireFamilyId::Gemini | WireFamilyId::GoogleCodeAssist => "google.generate_content",
+            WireFamilyId::Gemini => "google.generate_content",
+            WireFamilyId::GoogleCodeAssist => "google.code_assist",
             WireFamilyId::BedrockConverse => "aws.bedrock_converse",
         }
         .into()
