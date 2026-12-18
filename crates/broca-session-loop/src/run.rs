@@ -514,7 +514,24 @@ fn previous_is_import(run: &broca_session_store::fold::operations::Run) -> Resul
 /// Continues the session's latest run from its last durable record, after a crash or a
 /// restart. What happens next is what the operational fold says the run must do; a call that
 /// may have run is never sent again.
+///
+/// Boxed for the same reason as [`run`]: a caller awaiting it in place keeps only a pointer on
+/// its stack.
 pub async fn resume<W, P, T>(
+    writer: &mut W,
+    parts: &dyn Parts,
+    seams: &Seams<'_, P, T>,
+) -> Result<Finished, LoopError>
+where
+    W: Writer,
+    P: Provider,
+    T: ToolPlane,
+{
+    Box::pin(resume_loop(writer, parts, seams)).await
+}
+
+/// The body of [`resume`], which boxes it.
+async fn resume_loop<W, P, T>(
     writer: &mut W,
     parts: &dyn Parts,
     seams: &Seams<'_, P, T>,

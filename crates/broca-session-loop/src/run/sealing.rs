@@ -71,7 +71,25 @@ async fn restart_cuts<W: Writer>(writer: &W, run_id: &str) -> Result<usize, Loop
 ///
 /// Only a run that was running is sealed here: a paused run waits for its own resume, and a run
 /// whose last step already ended is finished by [`resume`].
+///
+/// Boxed for the same reason as [`run`](super::run): a caller awaiting it in place keeps only a
+/// pointer on its stack.
 pub async fn seal<W, P, T>(
+    writer: &mut W,
+    parts: &dyn Parts,
+    seams: &Seams<'_, P, T>,
+    cause: broca_core::seal::SealCause,
+) -> Result<Finished, LoopError>
+where
+    W: Writer,
+    P: Provider,
+    T: ToolPlane,
+{
+    Box::pin(seal_run(writer, parts, seams, cause)).await
+}
+
+/// The body of [`seal`], which boxes it.
+async fn seal_run<W, P, T>(
     writer: &mut W,
     parts: &dyn Parts,
     seams: &Seams<'_, P, T>,
