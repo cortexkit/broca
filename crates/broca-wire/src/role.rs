@@ -511,6 +511,16 @@ pub fn broca_role_describe_with_writers(
     ]
     .map(String::from)
     .to_vec();
+    if broca_protocol::REPLY_METHOD_SERVED {
+        let at = capabilities
+            .iter()
+            .position(|name| name == cortexkit_role_llm_runner::capabilities::TURN_END_WORD)
+            .unwrap();
+        capabilities.insert(
+            at + 1,
+            cortexkit_role_llm_runner::capabilities::REPLY_METHOD.into(),
+        );
+    }
     if broca_protocol::tool_routes_served() {
         let at = capabilities
             .iter()
@@ -1680,7 +1690,7 @@ mod pinned_reply_bytes {
         assert_golden(
             broca_role_describe("0.0.0-reader-golden"),
             "role_describe_reader.json",
-            "350e7602d48c66fa881c3c32230cdcc9339911dd2437c80016db190905f7b88e",
+            "0147480972464385235226b5c1f2b75d143372e91b55eb4be336ae41180b40fb",
         );
     }
 
@@ -1884,7 +1894,7 @@ mod pinned_reply_bytes {
     const SEND_REPLY_PENDING_SHA256: &str =
         "64757351eb175035f70b80cb349f0ecc17f83549bd912d17a739a5351f628772";
     const ROLE_DESCRIBE_SHA256: &str =
-        "c596d8b3f8c93f97aee77432fdd88a7ae595c6e11a57e9a7befc4f64bf4f2407";
+        "d2345afbfb91c23da02c58ff9b9012a3681b7c7ebaabdc3c13effb674a4b14e5";
     const RUN_TOOL_CALLS_PAGE_SHA256: &str =
         "6978763bd48c30edffbf61a4b4a0966d7efdfc146b94023f4a36cca4bda0881d";
     const DELIVERED_STEP_SHA256: &str =

@@ -126,7 +126,7 @@ compile_error!("test-attachments is a non-shipping feature");
 pub const FORK_ANSWER_SERVED: bool = true;
 
 /// Whether admission accepts `plan.reply_method` and discovery advertises that support.
-pub const REPLY_METHOD_SERVED: bool = false;
+pub const REPLY_METHOD_SERVED: bool = true;
 
 pub mod reply_method;
 
