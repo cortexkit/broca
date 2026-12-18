@@ -3,28 +3,64 @@ Active {
     run_id: RunId(
         "r1",
     ),
-    delivered: None,
+    delivered: Some(
+        Delivered {
+            as: "turn",
+            ref: Some(
+                "r1",
+            ),
+            call_key: None,
+            call_carrier: None,
+        },
+    ),
 }
 == the reply to q1
 Active {
     run_id: RunId(
         "q1",
     ),
-    delivered: None,
+    delivered: Some(
+        Delivered {
+            as: "turn",
+            ref: Some(
+                "q1",
+            ),
+            call_key: None,
+            call_carrier: None,
+        },
+    ),
 }
 == the reply to q2
 Active {
     run_id: RunId(
         "q2",
     ),
-    delivered: None,
+    delivered: Some(
+        Delivered {
+            as: "turn",
+            ref: Some(
+                "q2",
+            ),
+            call_key: None,
+            call_carrier: None,
+        },
+    ),
 }
 == the reply to q3
 Active {
     run_id: RunId(
         "q3",
     ),
-    delivered: None,
+    delivered: Some(
+        Delivered {
+            as: "turn",
+            ref: Some(
+                "q3",
+            ),
+            call_key: None,
+            call_carrier: None,
+        },
+    ),
 }
 == control stream
 sha256:2012287bc082dba06a6681b7d6cbc952acc627e3173ddfa80ea6137e669f03c1 (6060 bytes)

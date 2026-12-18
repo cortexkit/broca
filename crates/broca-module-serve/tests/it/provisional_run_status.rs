@@ -16,6 +16,7 @@ use broca_session_store::record::Record;
 
 use std::time::Duration;
 
+use serde_json::{json, Value};
 use subc_protocol::Frame;
 
 /// Short, so an idle session's actor closes quickly and a restart reopens a closed session.
@@ -334,6 +335,100 @@ async fn an_ordered_send_that_starts_its_own_run_answers_that_run() {
 }
 
 #[tokio::test]
+async fn immediate_plain_send_has_a_durable_turn_receipt() {
+    immediate_turn_receipt("plain", json!({})).await;
+}
+
+#[tokio::test]
+async fn immediate_interrupt_send_has_a_durable_turn_receipt() {
+    immediate_turn_receipt("interrupt", json!({"delivery": "interrupt"})).await;
+}
+
+#[tokio::test]
+async fn immediate_ordered_idle_start_has_a_durable_turn_receipt() {
+    immediate_turn_receipt("idle-start", steer_or_idle_start()).await;
+}
+
+async fn immediate_turn_receipt(kind: &str, delivery: Value) {
+    const SEND_ID: &str = "immediate";
+    const PROMPT: &str = "start a turn now";
+    let status = || json!({"method": "session.send_status", "params": {"send_id": SEND_ID}});
+    let mut rig = Rig::start_with_idle_ttl(&format!("receipt-{kind}"), IDLE_TTL).await;
+    rig.script.push(&[Step::Text("ready"), Step::Text("done")]);
+    // The opening turn admits the session. Test each delivery mode once it is idle, with
+    // the same frozen settings before and after the retry.
+    let opening = run_id_of(&rig.send("open", "open the session", None).await);
+    rig.wait_for_finished(1).await;
+    rig.wait_idle().await;
+    rig.script.hold_model(true);
+    let initial = rig.send_with(SEND_ID, PROMPT, None, delivery.clone()).await;
+    let run_id = run_id_of(&initial);
+    let turn = json!({"as": "turn", "ref": run_id});
+    assert_eq!(result(&initial)["state"], "active");
+    assert_eq!(result(&initial)["delivered"], turn, "initial {kind} send");
+
+    rig.wait_entered().await;
+    let live_status = rig.request(7, status()).await;
+    let live_retry = rig.send_with(SEND_ID, PROMPT, None, delivery.clone()).await;
+    assert_eq!(result(&live_retry), result(&live_status));
+    assert_eq!(live_retry.body, live_status.body);
+    assert_eq!(result(&live_status)["state"], "active");
+    assert_eq!(result(&live_status)["run_id"], run_id);
+    assert_eq!(result(&live_status)["delivered"], turn);
+
+    rig.script.hold_model(false);
+    rig.wait_for_finished(2).await;
+    rig.wait_idle().await;
+    let finished_status = rig.request(7, status()).await;
+    let finished_retry = rig.send_with(SEND_ID, PROMPT, None, delivery.clone()).await;
+    assert_eq!(finished_retry.body, finished_status.body);
+    assert_eq!(result(&finished_status)["state"], "finished");
+    assert_eq!(result(&finished_status)["run_id"], run_id);
+    assert_eq!(result(&finished_status)["delivered"], turn);
+    rig.wait_closed().await;
+    let records = rig.records().await;
+    assert_eq!(started_runs(&records), [opening, run_id]);
+    assert!(send_delivered(&records).is_empty());
+
+    rig = rig.restart().await;
+    let restarted_status = rig.request(7, status()).await;
+    assert_eq!(rig.registry().slot_counts().open, 0);
+    let restarted_retry = rig.send_with(SEND_ID, PROMPT, None, delivery).await;
+    assert_eq!(restarted_status.body, finished_status.body);
+    assert_eq!(restarted_retry.body, finished_retry.body);
+    assert_eq!(
+        without_writer_opens(rig.records().await),
+        without_writer_opens(records)
+    );
+    assert!(rig.script.prompts.lock().unwrap().is_empty());
+    rig.finish().await;
+
+    capture_immediate_turn_replies(
+        kind,
+        &[
+            ("initial.session.send", &initial),
+            ("active.session.send_status", &live_status),
+            ("active.session.send", &live_retry),
+            ("finished.session.send_status", &finished_status),
+            ("finished.session.send", &finished_retry),
+            ("restarted.session.send_status", &restarted_status),
+            ("restarted.session.send", &restarted_retry),
+        ],
+    );
+}
+
+fn capture_immediate_turn_replies(kind: &str, replies: &[(&str, &Frame)]) {
+    let Some(dir) = std::env::var_os("BROCA_IMMEDIATE_TURN_SAMPLE_DIR") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, frame) in replies {
+        std::fs::write(dir.join(format!("{kind}.{name}.json")), &frame.body).unwrap();
+    }
+}
+
+#[tokio::test]
 async fn a_plain_queued_send_reports_its_own_turn_across_reopen() {
     let mut rig = Rig::start_with_idle_ttl("plain-queued-turn", IDLE_TTL).await;
     rig.script
@@ -344,8 +439,9 @@ async fn a_plain_queued_send_reports_its_own_turn_across_reopen() {
     rig.script.hold_stream(true);
     let immediate = result(&rig.send("direct", "first turn", Some("queue")).await);
     assert_eq!(immediate["state"], "active");
-    assert!(immediate.get("delivered").is_none(), "{immediate}");
     let first = immediate["run_id"].as_str().unwrap();
+    let first_turn = json!({"as": "turn", "ref": first});
+    assert_eq!(immediate["delivered"], first_turn);
     rig.wait_entered().await;
     assert_eq!(rig.script.prompts.lock().unwrap().len(), 1);
 
@@ -394,7 +490,7 @@ async fn a_plain_queued_send_reports_its_own_turn_across_reopen() {
         let reply = result(&frame);
         assert_eq!(reply["state"], "finished", "{reply}");
         assert_eq!(reply["run_id"], first, "{reply}");
-        assert!(reply.get("delivered").is_none(), "{reply}");
+        assert_eq!(reply["delivered"], first_turn, "{reply}");
     }
     for frame in &finished {
         assert_golden(frame, "send_status.turn.json", &own_run);

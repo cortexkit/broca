@@ -3,14 +3,32 @@ Active {
     run_id: RunId(
         "s1",
     ),
-    delivered: None,
+    delivered: Some(
+        Delivered {
+            as: "turn",
+            ref: Some(
+                "s1",
+            ),
+            call_key: None,
+            call_carrier: None,
+        },
+    ),
 }
 == step 2: reply
 Active {
     run_id: RunId(
         "r-k1",
     ),
-    delivered: None,
+    delivered: Some(
+        Delivered {
+            as: "turn",
+            ref: Some(
+                "r-k1",
+            ),
+            call_key: None,
+            call_carrier: None,
+        },
+    ),
 }
 == control stream
 sha256:a6ce96f677bc281a02cc798817f6c0abb23f3050f4fd8a271e97a92843159cb4 (3022 bytes)

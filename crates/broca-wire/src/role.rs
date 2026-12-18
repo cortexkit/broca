@@ -883,12 +883,13 @@ impl BaselineReply {
 /// retry of it under the same `send_id`) the session's baseline, read from the record that send
 /// wrote.
 ///
-/// A retry of a steer also carries `delivered` once a model step has rendered the steered
+/// A send that starts its own run carries `delivered: {as: "turn", ref: run_id}` once its start
+/// is durable, whether it started immediately or drained from the queue.
+/// A retry of a steer carries `delivered` once a model step has rendered the steered
 /// message: `step` with the run it joined when that run rendered it, `turn` with a later run
 /// when the joined run ended first and the next episode carried it. Absent means not rendered
 /// yet, which on broca still means it will be (`role.describe` declares `steer_receipt:
-/// guaranteed`). Every other reply carries none, and its bytes are what they were before the
-/// member existed.
+/// guaranteed`). Pending sends and steers not yet rendered carry no receipt.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SendReplyWire {
     #[serde(flatten)]
@@ -909,6 +910,7 @@ pub struct SendReplyWire {
 mod pinned_reply_bytes {
     use super::*;
     use crate::scope_refusal_golden::assert_golden;
+    use cortexkit_role_llm_runner::send::{delivered_as, Delivered};
     use sha2::{Digest, Sha256};
 
     #[test]
@@ -1203,7 +1205,7 @@ mod pinned_reply_bytes {
                 run_id: "run-1".into(),
             },
             baseline: Some(BaselineWire::plan_less(vec!["read".into()], sample_rungs())),
-            delivered: None,
+            delivered: Some(Delivered::new(delivered_as::TURN).with_ref("run-1")),
             send_awaits: None,
         };
         let file = golden("send_reply.admission.json");
@@ -1278,7 +1280,6 @@ mod pinned_reply_bytes {
     /// `turn` the later run whose episode carried it after the joined run ended first.
     #[test]
     fn send_reply_bytes_with_a_delivery_receipt_are_pinned() {
-        use cortexkit_role_llm_runner::send::{delivered_as, Delivered};
         let step = SendReplyWire {
             result: crate::SendResult::Active {
                 run_id: "run-1".into(),
@@ -1323,7 +1324,7 @@ mod pinned_reply_bytes {
     /// `step` and `turn` receipts with a `ref`, the only receipts broca answers.
     #[test]
     fn send_reply_vectors_broca_can_answer_encode_as_the_role_decodes_them() {
-        use cortexkit_role_llm_runner::send::{delivered_as, Delivered, SendReply};
+        use cortexkit_role_llm_runner::send::SendReply;
         let vectors = role_vectors("send.json");
         let mut receipts = Vec::new();
         for case in vectors["replies"].as_array().unwrap() {
@@ -1864,7 +1865,7 @@ mod pinned_reply_bytes {
     const SESSION_BASELINE_SHA256: &str =
         "e450a5b79e0b17af513f8c7c07a9be821e87134d03359e27e75c11e8282c7df1";
     const ADMISSION_REPLY_SHA256: &str =
-        "0f297c8bbab61c85c565b56b1ed01a50fa592d4dea3d4a2e2e660262c2ccf600";
+        "76af081c1a9c9e99c35b4bef0d7c245dfa679f9577e0334049f1ca367a3c17b9";
     const SEND_REPLY_ACTIVE_SHA256: &str =
         "dc7a5ff7296e2da72633c6caaa9ed16fb23352c4b9cfedfa32c393d6a8943c60";
     const SEND_REPLY_FINISHED_SHA256: &str =

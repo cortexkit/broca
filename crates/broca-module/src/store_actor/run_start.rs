@@ -358,7 +358,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             if let Some(reply) = reply.take() {
                 let _ = reply.send(SendOutcome::Active {
                     run_id: run_id.clone(),
-                    delivered: None,
+                    delivered: Some(turn_receipt(&run_id)),
                 });
             }
         }

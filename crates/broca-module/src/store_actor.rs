@@ -1787,9 +1787,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                                 send_phase!(phases, SignIn, self.sign_in_recheck_mode().await);
                             if self.is_accepting_drain() {
                                 let _ = reply.send(SendOutcome::Paused {
+                                    delivered: Some(turn_receipt(&run_id)),
                                     run_id,
                                     reason: broca_protocol::PauseReason::AuthRequired,
-                                    delivered: None,
                                 });
                             } else {
                                 self.start_run_with_preview(
@@ -3440,7 +3440,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 }
                 let _ = reply.send(SendOutcome::Active {
                     run_id: active.run_id.clone(),
-                    delivered: None,
+                    delivered: Some(turn_receipt(&active.run_id)),
                 });
             }
         }
@@ -4590,7 +4590,7 @@ fn finished(run_id: &RunId, reason: broca_protocol::RunFinishReason) -> SendOutc
     SendOutcome::Finished {
         run_id: run_id.clone(),
         reason,
-        delivered: None,
+        delivered: Some(turn_receipt(run_id)),
     }
 }
 
@@ -4910,32 +4910,8 @@ fn frozen_account_route(
         .and_then(|route| serde_json::from_value(route.clone()).ok())
 }
 
-/// `outcome`, a retry's answer naming the run `run_id`, with the `turn` delivery receipt naming
-/// that run.
-fn with_turn_receipt(outcome: SendOutcome, run_id: &RunId) -> SendOutcome {
-    let turn = || {
-        Some(
-            cortexkit_role_llm_runner::send::Delivered::new(
-                cortexkit_role_llm_runner::send::delivered_as::TURN,
-            )
-            .with_ref(run_id.0.clone()),
-        )
-    };
-    match outcome {
-        SendOutcome::Finished { run_id, reason, .. } => SendOutcome::Finished {
-            run_id,
-            reason,
-            delivered: turn(),
-        },
-        SendOutcome::Active { run_id, .. } => SendOutcome::Active {
-            run_id,
-            delivered: turn(),
-        },
-        SendOutcome::Paused { run_id, reason, .. } => SendOutcome::Paused {
-            run_id,
-            reason,
-            delivered: turn(),
-        },
-        other => other,
-    }
+/// A durable `RunStart` is the receipt for the send that started that run, queued or not.
+pub(crate) fn turn_receipt(run_id: &RunId) -> cortexkit_role_llm_runner::send::Delivered {
+    use cortexkit_role_llm_runner::send::{delivered_as, Delivered};
+    Delivered::new(delivered_as::TURN).with_ref(run_id.0.clone())
 }

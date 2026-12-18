@@ -19,7 +19,7 @@ use broca_session_store::record::Record;
 use broca_session_store::session::Session;
 use tokio::sync::{mpsc, oneshot, Notify};
 
-use super::StoreActor;
+use super::{turn_receipt, StoreActor};
 use crate::actor::{CancelOutcome, LineageCmd, LineageStatus, SendKey, SendOutcome};
 use crate::executor::{
     RunExecutor, RunKind, StoreRunEnd, StoreRunError, StoreRunJob, StoreRunMode,
@@ -1060,7 +1060,7 @@ fn finished(run_id: &str) -> SendOutcome {
     SendOutcome::Finished {
         run_id: RunId(run_id.into()),
         reason: broca_protocol::RunFinishReason::Completed,
-        delivered: None,
+        delivered: Some(turn_receipt(&RunId(run_id.into()))),
     }
 }
 
@@ -1273,7 +1273,7 @@ async fn a_send_on_an_idle_session_runs_through_the_actor() {
         send(&commands, "r1", "first").await,
         SendOutcome::Active {
             run_id: RunId("r1".into()),
-            delivered: None
+            delivered: Some(turn_receipt(&RunId("r1".into()))),
         }
     );
     idle(&commands).await;
@@ -1607,7 +1607,7 @@ async fn a_retry_of_the_running_run_is_active_until_it_ends() {
     .await;
     let active = SendOutcome::Active {
         run_id: RunId("r-k1".into()),
-        delivered: None,
+        delivered: Some(turn_receipt(&RunId("r-k1".into()))),
     };
     assert_eq!(keyed(&commands, "k1", "first").await, active);
     assert_eq!(keyed(&commands, "k1", "first").await, active);
@@ -1669,7 +1669,7 @@ async fn a_sign_in_pause_resumes_on_its_retry() {
         keyed(&commands, "k1", "first").await,
         SendOutcome::Active {
             run_id: RunId("r-k1".into()),
-            delivered: None
+            delivered: Some(turn_receipt(&RunId("r-k1".into()))),
         }
     );
     idle(&commands).await;

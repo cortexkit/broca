@@ -21,6 +21,10 @@
                 String("read"),
             ],
         },
+        "delivered": Object {
+            "as": String("turn"),
+            "ref": String("r-k1"),
+        },
         "run_id": String("r-k1"),
         "state": String("active"),
     },
@@ -50,6 +54,10 @@ Object {
         "tool_names": Array [
             String("read"),
         ],
+    },
+    "delivered": Object {
+        "as": String("turn"),
+        "ref": String("r-k1"),
     },
     "reason": String("completed"),
     "run_id": String("r-k1"),

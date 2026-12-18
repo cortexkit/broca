@@ -186,7 +186,9 @@ async fn classed_sends_route_freeze_and_keep_placement_after_restart() {
         );
         if session == "durable-head" {
             let mut normalized = sent.clone();
+            assert_eq!(sent["delivered"]["ref"], sent["run_id"]);
             normalized["run_id"] = json!("run-1");
+            normalized["delivered"]["ref"] = json!("run-1");
             golden("send_reply.session_class.json", normalized);
         }
         finish(&route, &sent["run_id"]).await;

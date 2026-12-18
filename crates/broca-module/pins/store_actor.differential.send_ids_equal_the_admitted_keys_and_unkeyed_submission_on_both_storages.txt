@@ -3,7 +3,16 @@ Active {
     run_id: RunId(
         "native-first",
     ),
-    delivered: None,
+    delivered: Some(
+        Delivered {
+            as: "turn",
+            ref: Some(
+                "native-first",
+            ),
+            call_key: None,
+            call_carrier: None,
+        },
+    ),
 }
 == reply
 Pending {
@@ -17,7 +26,16 @@ Active {
     run_id: RunId(
         "native-first",
     ),
-    delivered: None,
+    delivered: Some(
+        Delivered {
+            as: "turn",
+            ref: Some(
+                "native-first",
+            ),
+            call_key: None,
+            call_carrier: None,
+        },
+    ),
 }
 == reply
 Active {

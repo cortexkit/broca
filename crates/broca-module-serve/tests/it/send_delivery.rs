@@ -1231,7 +1231,7 @@ async fn restart_paused_steer_reply_bytes_are_pinned_and_render_on_resume() {
     rig.finish().await;
 }
 
-/// Retrying the paused run's own key leaves it paused, without a baseline or a delivery receipt.
+/// A retry with the paused run's original `send_id` leaves it paused and keeps its turn receipt.
 #[tokio::test]
 async fn restart_paused_resend_reply_bytes_are_pinned_and_start_no_run() {
     let (mut rig, run_id) = restart_paused_rig("restart-resend-golden").await;
@@ -1248,7 +1248,7 @@ async fn restart_paused_resend_reply_bytes_are_pinned_and_start_no_run() {
         &resend,
         "send_reply.paused_restart.resend.json",
         &run_id,
-        "d83d96f442423a7f32c1071514b331252b9d4fb167e05253a2ada82e99612de5",
+        "b1e08f2168471e05bb5395b7e0636bbffffc33b8aac51355cb96875209157309",
     );
     assert_eq!(
         without_writer_opens(rig.records().await),

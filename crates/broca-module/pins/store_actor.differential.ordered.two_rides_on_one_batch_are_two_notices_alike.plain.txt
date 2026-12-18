@@ -3,7 +3,16 @@ Active {
     run_id: RunId(
         "r1",
     ),
-    delivered: None,
+    delivered: Some(
+        Delivered {
+            as: "turn",
+            ref: Some(
+                "r1",
+            ),
+            call_key: None,
+            call_carrier: None,
+        },
+    ),
 }
 == the reply to q1
 Pending {
@@ -24,7 +33,16 @@ Active {
     run_id: RunId(
         "r2",
     ),
-    delivered: None,
+    delivered: Some(
+        Delivered {
+            as: "turn",
+            ref: Some(
+                "r2",
+            ),
+            call_key: None,
+            call_carrier: None,
+        },
+    ),
 }
 == control stream
 sha256:76914f49d1882d3fd68bff1e6d45ace76d01c527213b32602c17056f97d1b2f6 (5904 bytes)

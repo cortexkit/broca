@@ -3,7 +3,16 @@ Active {
     run_id: RunId(
         "run-send_sample_first_0123456789abcdef",
     ),
-    delivered: None,
+    delivered: Some(
+        Delivered {
+            as: "turn",
+            ref: Some(
+                "run-send_sample_first_0123456789abcdef",
+            ),
+            call_key: None,
+            call_carrier: None,
+        },
+    ),
 }
 == the retry's answer
 SendIdReuse {

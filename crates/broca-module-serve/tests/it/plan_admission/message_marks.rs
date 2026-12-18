@@ -692,18 +692,17 @@ async fn notice_yield_checks_a_first_send_before_fetch_and_can_start_idle() {
 }
 
 #[tokio::test]
-async fn send_without_undeclared_notice_members_preserves_legacy_reply_bytes() {
+async fn send_without_undeclared_notice_members_matches_the_plain_turn_reply() {
     let mut rig = Rig::start("ordinary-notice-member-bytes").await;
     rig.script.hold_model(true);
     let reply = rig.send("ordinary", "ordinary words", None).await;
     sample("unmarked-send.json", &reply);
     let body = result(&reply);
-    let expected = format!(
-        "{{\"result\":{{\"state\":\"active\",\"run_id\":{}{}}}}}",
-        serde_json::to_string(body["run_id"].as_str().unwrap()).unwrap(),
-        crate::delivery_rig::admitting_baseline(),
+    crate::delivery_rig::assert_golden_admitting(
+        &reply,
+        "send_reply.active.json",
+        body["run_id"].as_str().unwrap(),
     );
-    assert_eq!(reply.body.as_slice(), expected.as_bytes());
     rig.script.hold_model(false);
     rig.wait_for_finished(1).await;
     rig.wait_idle().await;

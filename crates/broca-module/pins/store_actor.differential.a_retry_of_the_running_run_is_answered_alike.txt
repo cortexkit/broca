@@ -3,14 +3,32 @@ Active {
     run_id: RunId(
         "r-k1",
     ),
-    delivered: None,
+    delivered: Some(
+        Delivered {
+            as: "turn",
+            ref: Some(
+                "r-k1",
+            ),
+            call_key: None,
+            call_carrier: None,
+        },
+    ),
 }
 == step 1: reply
 Active {
     run_id: RunId(
         "r-k1",
     ),
-    delivered: None,
+    delivered: Some(
+        Delivered {
+            as: "turn",
+            ref: Some(
+                "r-k1",
+            ),
+            call_key: None,
+            call_carrier: None,
+        },
+    ),
 }
 == step 4: reply
 Finished {
@@ -18,7 +36,16 @@ Finished {
         "r-k1",
     ),
     reason: Completed,
-    delivered: None,
+    delivered: Some(
+        Delivered {
+            as: "turn",
+            ref: Some(
+                "r-k1",
+            ),
+            call_key: None,
+            call_carrier: None,
+        },
+    ),
 }
 == control stream
 [

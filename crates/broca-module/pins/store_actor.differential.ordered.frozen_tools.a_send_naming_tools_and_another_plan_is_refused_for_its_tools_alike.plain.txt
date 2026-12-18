@@ -3,7 +3,16 @@ Active {
     run_id: RunId(
         "r1",
     ),
-    delivered: None,
+    delivered: Some(
+        Delivered {
+            as: "turn",
+            ref: Some(
+                "r1",
+            ),
+            call_key: None,
+            call_carrier: None,
+        },
+    ),
 }
 == a later send naming tools and another plan
 DeliveryRefused {
@@ -16,7 +25,16 @@ Active {
     run_id: RunId(
         "r3",
     ),
-    delivered: None,
+    delivered: Some(
+        Delivered {
+            as: "turn",
+            ref: Some(
+                "r3",
+            ),
+            call_key: None,
+            call_carrier: None,
+        },
+    ),
 }
 == control stream
 sha256:ab3776c71b7fc87b9ef72c0110db3e337e2631da218f1ae108245f85fb2998ea (3335 bytes)

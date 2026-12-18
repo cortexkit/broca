@@ -2032,10 +2032,10 @@ keep their existing behavior and omit this diagnostic.
     `{state: "retracted"}`, for good.
   An identical re-send, `send.status`, and `session.send_status` report the queued send's fate
   (§9 of the llm-runner role contract). Once delivered into X, they answer X's state with `run_id: X` and
-  `delivered: {as: "step", ref: X}`. Once a queued send starts its own run Y, plain or ordered,
-  they answer Y's state with `run_id: Y` and `delivered: {as: "turn", ref: Y}`. These receipts
-  are rebuilt from durable delivery or start records, so a restart never takes them back to
-  `pending`. A plain send that started directly without queuing still has no receipt.
+  `delivered: {as: "step", ref: X}`. Once a send starts its own run Y, whether immediately or
+  from the queue, `session.send` and the status methods answer Y's state with `run_id: Y` and
+  `delivered: {as: "turn", ref: Y}`. These receipts come from durable delivery or start records,
+  so a restart never takes them back to `pending` or absent.
 
 ### Run waits on the new storage
 

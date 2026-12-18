@@ -3,21 +3,48 @@ Active {
     run_id: RunId(
         "r1",
     ),
-    delivered: None,
+    delivered: Some(
+        Delivered {
+            as: "turn",
+            ref: Some(
+                "r1",
+            ),
+            call_key: None,
+            call_carrier: None,
+        },
+    ),
 }
 == r2: reply
 Active {
     run_id: RunId(
         "r2",
     ),
-    delivered: None,
+    delivered: Some(
+        Delivered {
+            as: "turn",
+            ref: Some(
+                "r2",
+            ),
+            call_key: None,
+            call_carrier: None,
+        },
+    ),
 }
 == r3: reply
 Active {
     run_id: RunId(
         "r3",
     ),
-    delivered: None,
+    delivered: Some(
+        Delivered {
+            as: "turn",
+            ref: Some(
+                "r3",
+            ),
+            call_key: None,
+            call_carrier: None,
+        },
+    ),
 }
 == r4: reply
 ScopeRefused(

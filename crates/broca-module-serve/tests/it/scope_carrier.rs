@@ -1255,7 +1255,7 @@ pub(crate) fn assert_reply_golden(frame: &Frame, file: &str, run_id: Option<&str
 }
 
 const REOPENED_REPLY_SHA256: &str =
-    "b41d0ec62f90d1db8bff4562da0e2c31fa58dd111ca9cb31a6bd63b7a9bf9470";
+    "c0595b2c257e5a04c6ec6ad3da5f47d02049db79aa10737dd65e7b80ee61fff9";
 const REOPEN_STEER_REFUSAL_SHA256: &str =
     "eec2329c3c4d4145408534724d9c1de36248e5974d591d68bff5952f63efde4f";
 const REOPEN_BUSY_SHA256: &str = "b8ee3557caff3e0b6e5d105b96a7c6b8d05f3a5b7c02338a22a901b43ae36450";

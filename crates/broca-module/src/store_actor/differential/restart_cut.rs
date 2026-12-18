@@ -690,7 +690,7 @@ async fn a_short_drain_while_a_request_awaits_its_response_resends_the_step_afte
         SendOutcome::Paused {
             run_id: RunId("r1".into()),
             reason: broca_protocol::PauseReason::Restart,
-            delivered: None,
+            delivered: Some(crate::store_actor::turn_receipt(&RunId("r1".into()))),
         }
     );
     let cut = original.provider.sent();

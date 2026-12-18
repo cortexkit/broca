@@ -325,12 +325,11 @@ pub enum SendOutcome {
     ProviderUrlUnresolved(broca_core::run::ProviderUrlUnresolved),
     Upload(broca_core::media_uploads::UploadError),
     MediaTooLarge(cortexkit_role_llm_runner::errors::MediaTooLargeDetail),
-    /// The run started immediately (the lineage was idle).
+    /// The send started or joined an active run.
     Active {
         run_id: RunId,
-        /// On a retried steer only: its delivery receipt, naming the run whose model step first
-        /// rendered the steered message, once the log shows one has (see `steer_delivery`).
-        /// `None` on every other send.
+        /// A `turn` receipt when the send started its own run. For a steer, the receipt is
+        /// absent until a model step has rendered its message (see `steer_delivery`).
         delivered: Option<Delivered>,
     },
     /// A retry with the same send identity and payload names a run whose finish reason
@@ -338,8 +337,7 @@ pub enum SendOutcome {
     Finished {
         run_id: RunId,
         reason: broca_protocol::RunFinishReason,
-        /// On a retried steer only: its delivery receipt, as on `Active`. `None` on every other
-        /// send.
+        /// The recorded delivery receipt, as on `Active`.
         delivered: Option<Delivered>,
     },
     /// This prompt was durably queued. Carries the assigned
@@ -395,8 +393,7 @@ pub enum SendOutcome {
     Paused {
         run_id: RunId,
         reason: broca_protocol::PauseReason,
-        /// As on `Active`: on a retried ordered send that was delivered into the paused run, the
-        /// receipt naming that run. `None` on every other send.
+        /// The recorded delivery receipt, as on `Active`.
         delivered: Option<Delivered>,
     },
     RunPaused {

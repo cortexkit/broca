@@ -3,7 +3,16 @@ Active {
     run_id: RunId(
         "r-k1",
     ),
-    delivered: None,
+    delivered: Some(
+        Delivered {
+            as: "turn",
+            ref: Some(
+                "r-k1",
+            ),
+            call_key: None,
+            call_carrier: None,
+        },
+    ),
 }
 == the creating send's retry
 Finished {
@@ -11,7 +20,16 @@ Finished {
         "r-k1",
     ),
     reason: Completed,
-    delivered: None,
+    delivered: Some(
+        Delivered {
+            as: "turn",
+            ref: Some(
+                "r-k1",
+            ),
+            call_key: None,
+            call_carrier: None,
+        },
+    ),
 }
 == a later send naming tools
 DeliveryRefused {
@@ -30,7 +48,16 @@ Active {
     run_id: RunId(
         "r4",
     ),
-    delivered: None,
+    delivered: Some(
+        Delivered {
+            as: "turn",
+            ref: Some(
+                "r4",
+            ),
+            call_key: None,
+            call_carrier: None,
+        },
+    ),
 }
 == the runs' tools
 [

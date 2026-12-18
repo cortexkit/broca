@@ -2232,17 +2232,17 @@ pub fn plan_less_baseline_golden() -> PathBuf {
 }
 
 /// [`assert_golden`] for the reply to the send that admitted the session: the pinned bytes of
-/// `file` with exactly [`admitting_baseline`] added at the end of `result`.
+/// `file` with exactly [`admitting_baseline`] before the receipt (or at the end without one).
 pub fn assert_golden_admitting(frame: &Frame, file: &str, run_id: &str) {
     let pinned = std::fs::read_to_string(golden_path(file)).unwrap();
-    let pinned = pinned.trim_end_matches('\n').replace("@RUN_ID@", run_id);
-    let expected = format!(
-        "{}{}}}}}",
-        pinned
+    let mut expected = pinned.trim_end_matches('\n').replace("@RUN_ID@", run_id);
+    let at = expected.find(",\"delivered\":").unwrap_or_else(|| {
+        expected
             .strip_suffix("}}")
-            .expect("a pinned reply ends its result and body"),
-        admitting_baseline(),
-    );
+            .expect("a pinned reply ends its result and body")
+            .len()
+    });
+    expected.insert_str(at, &admitting_baseline());
     assert_eq!(
         String::from_utf8_lossy(&frame.body),
         expected,

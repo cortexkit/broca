@@ -19,7 +19,7 @@ use super::tests::{
     actor_with, auth_failure, bind, deployment, executor, idle, reopen, request, send_with,
     text_step, triple, Commands, LoopExecutor, ADDR,
 };
-use super::StoreActor;
+use super::{turn_receipt, StoreActor};
 use crate::actor::{SendKey, SendOutcome};
 use crate::executor::{RunExecutor, StoreRunEnd, StoreRunError, StoreRunJob};
 
@@ -250,7 +250,7 @@ async fn a_retry_of_a_run_whose_executor_failed_reads_its_recorded_end() {
         SendOutcome::Finished {
             run_id: RunId("r-k1".into()),
             reason: broca_protocol::RunFinishReason::Error,
-            delivered: None,
+            delivered: Some(turn_receipt(&RunId("r-k1".into()))),
         }
     );
     drop(commands);

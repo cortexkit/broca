@@ -2999,14 +2999,10 @@ impl Reader<'_> {
         }
         let submission_id = broca_protocol::SubmissionId(format!("sub-{}", own_run.0));
         let mut queued = None;
-        let mut ordered = false;
         for (_, record) in lookup.submission(own_run).await? {
             match record {
                 Record::QueuedSend(send) if send.submission_id == submission_id.0 => {
                     queued = Some(send);
-                }
-                Record::DeliveryOrdered(order) if order.submission_id == submission_id.0 => {
-                    ordered = true;
                 }
                 Record::Retraction(retraction) => {
                     if let Some(failure) = retraction.failure.as_ref() {
@@ -3049,11 +3045,14 @@ impl Reader<'_> {
                     .await?
             }
             QueuedSendFate::Started => {
-                // A plain send that started directly has no queue record and no receipt.
-                let delivered = (queued.is_some() || ordered)
-                    .then(|| Delivered::new(delivered_as::TURN).with_ref(own_run.0.clone()));
-                self.run_outcome(lookup.source, own_run, delivered, true, status_only)
-                    .await?
+                self.run_outcome(
+                    lookup.source,
+                    own_run,
+                    Some(crate::store_actor::turn_receipt(own_run)),
+                    true,
+                    status_only,
+                )
+                .await?
             }
         }))
     }

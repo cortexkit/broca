@@ -1,1 +1,1 @@
-{"result":{"state":"paused","run_id":"@RUN_ID@","pause_reason":"restart"}}
+{"result":{"state":"paused","run_id":"@RUN_ID@","pause_reason":"restart","delivered":{"as":"turn","ref":"@RUN_ID@"}}}

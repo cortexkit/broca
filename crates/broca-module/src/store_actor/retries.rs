@@ -10,7 +10,7 @@ use broca_session_store::backend::SessionBackend;
 use broca_session_store::idindex::IdKind;
 use broca_session_store::record::Record;
 
-use super::{finished, warn_refusal, with_turn_receipt, Keyed, StoreActor, READ_SEND_FAILED};
+use super::{finished, turn_receipt, warn_refusal, Keyed, StoreActor, READ_SEND_FAILED};
 use crate::actor::{SendKey, SendOutcome};
 
 /// What a keyed send's retry is compared on.
@@ -86,18 +86,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         // The delivery order is part of a keyed send's identity: a run an ordered send started
         // is answered only to a retry asking for the same order, and a run a plain send started
         // only to a plain retry.
-        let mut queued = false;
-        let mut earlier = None;
-        for (_, record) in &submission {
-            match record {
-                Record::QueuedSend(_) => queued = true,
-                Record::DeliveryOrdered(ordered) => {
-                    earlier = Some(&ordered.order);
-                    break;
-                }
-                _ => {}
-            }
-        }
+        let earlier = submission.iter().find_map(|(_, record)| match record {
+            Record::DeliveryOrdered(ordered) => Some(&ordered.order),
+            _ => None,
+        });
         let same_order = match (earlier, order) {
             (None, None) => true,
             (Some(earlier), Some(retry)) => {
@@ -140,7 +132,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 (Some(reason), _) => finished(run_id, reason),
                 _ if self.run.is_some() => SendOutcome::Active {
                     run_id: run_id.clone(),
-                    delivered: None,
+                    delivered: Some(turn_receipt(run_id)),
                 },
                 // A run paused for sign-in is resumed by its retry; whether the
                 // credential is ready now is the executor's to decide. Runner-owned pauses are
@@ -159,13 +151,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 ) => SendOutcome::Paused {
                     run_id: run_id.clone(),
                     reason,
-                    delivered: None,
+                    delivered: Some(turn_receipt(run_id)),
                 },
                 // An unfinished run that opening the session did not recover is not driven here:
                 // a retry is answered from the run's records, which read it as active.
                 (None, None) => SendOutcome::Active {
                     run_id: run_id.clone(),
-                    delivered: None,
+                    delivered: Some(turn_receipt(run_id)),
                 },
             },
             // An earlier run: a later run started only after this one ended.
@@ -184,13 +176,6 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     SendOutcome::Error(READ_SEND_FAILED.into())
                 }
             },
-        };
-        // A queued or ordered send that started its own run was delivered as that run's turn.
-        // A plain send that started directly has neither record and needs no receipt.
-        let outcome = if queued || earlier.is_some() {
-            with_turn_receipt(outcome, run_id)
-        } else {
-            outcome
         };
         Ok(Keyed::Answered(outcome))
     }

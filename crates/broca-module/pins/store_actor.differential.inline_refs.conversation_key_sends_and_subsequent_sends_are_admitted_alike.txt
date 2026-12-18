@@ -3,14 +3,32 @@ Active {
     run_id: RunId(
         "r1",
     ),
-    delivered: None,
+    delivered: Some(
+        Delivered {
+            as: "turn",
+            ref: Some(
+                "r1",
+            ),
+            call_key: None,
+            call_carrier: None,
+        },
+    ),
 }
 == alike
 Active {
     run_id: RunId(
         "r2",
     ),
-    delivered: None,
+    delivered: Some(
+        Delivered {
+            as: "turn",
+            ref: Some(
+                "r2",
+            ),
+            call_key: None,
+            call_carrier: None,
+        },
+    ),
 }
 == conversation-key sends: display facts, tools, rich ui (true, false, false), page (None, None)
 sha256:26cb3b7220d66ba1344428c14830d76be1978ab42e5f99e8b0b1423ca160314f (3471 bytes)

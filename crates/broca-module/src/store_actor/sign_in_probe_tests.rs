@@ -1,7 +1,9 @@
 use super::tests::{
-    auth_failure, bind, deployment, executor, idle, send, text_step, triple, Commands, ADDR,
+    auth_failure, bind, deployment, executor, idle, request, send_with, text_step, triple,
+    Commands, ADDR,
 };
 use super::*;
+use crate::session_cmd::SendKey;
 use broca_core::OutputEvent;
 use broca_session_loop::parts::{MemoryParts, SharedParts};
 use broca_session_store::backend::{MemoryBackend, SessionAddr};
@@ -49,6 +51,15 @@ async fn paused_probe(label: &str) -> ProbeFixture {
 /// A session whose run paused for sign-in, on an account routing chose when `routed`, and
 /// started `started_ms_ago` before the wall clock the recovery sweep reads.
 async fn paused_on(label: &str, routed: bool, started_ms_ago: u64) -> ProbeFixture {
+    paused_on_with_key(label, routed, started_ms_ago, SendKey::Minted).await
+}
+
+async fn paused_on_with_key(
+    label: &str,
+    routed: bool,
+    started_ms_ago: u64,
+    key: SendKey,
+) -> ProbeFixture {
     let backend: &'static MemoryBackend = Box::leak(Box::default());
     let parts = SharedParts::new(Box::new(MemoryParts::default()));
     let mut inner = executor(vec![auth_failure(), text_step("answer", "done")], None);
@@ -73,7 +84,7 @@ async fn paused_on(label: &str, routed: bool, started_ms_ago: u64) -> ProbeFixtu
     let task = tokio::spawn(
         StoreActor::new(bind(), session, runner.clone(), Box::new(parts.clone())).serve(rx),
     );
-    send(&commands, "r1", "first").await;
+    send_with(&commands, "r1", request("first"), key).await;
     idle(&commands).await;
     drop(commands);
     drop(task.await.unwrap());
@@ -144,6 +155,42 @@ async fn only_a_routed_or_old_sign_in_pause_stays_registered_for_recovery() {
 
 /// How long the probe tests' actors wait idle before their idle deadline.
 const IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[tokio::test]
+async fn a_sign_in_retry_during_accepting_drain_keeps_its_turn_receipt() {
+    use cortexkit_role_llm_runner::send::{delivered_as, Delivered};
+
+    let send_key = || SendKey::SendId("first-send".into());
+    let ProbeFixture {
+        actor,
+        runner,
+        registry,
+        backend,
+    } = paused_on_with_key("retry-during-drain", false, 0, send_key()).await;
+    let before = actor.session.open_log_records().await.unwrap();
+    let (tx, rx) = mpsc::unbounded_channel();
+    let commands = Commands::over(tx, backend);
+    let task = tokio::spawn(actor.serve(rx));
+    idle(&commands).await;
+    registry.begin_accepting_drain(u64::MAX);
+
+    assert_eq!(
+        send_with(&commands, "r1", request("first"), send_key()).await,
+        SendOutcome::Paused {
+            run_id: RunId("r1".into()),
+            reason: broca_protocol::PauseReason::AuthRequired,
+            delivered: Some(Delivered::new(delivered_as::TURN).with_ref("r1")),
+        }
+    );
+    drop(commands);
+    let session = task.await.unwrap();
+    assert_eq!(runner.calls.load(Ordering::SeqCst), 1, "no resume started");
+    assert_eq!(
+        serde_json::to_value(session.open_log_records().await.unwrap()).unwrap(),
+        serde_json::to_value(before).unwrap(),
+        "answering the retry did not change the durable pause"
+    );
+}
 
 #[tokio::test(start_paused = true)]
 async fn actor_open_sign_in_probe_waits_for_dependency_readiness() {

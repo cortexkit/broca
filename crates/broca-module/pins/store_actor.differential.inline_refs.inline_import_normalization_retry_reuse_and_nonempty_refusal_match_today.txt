@@ -377,7 +377,16 @@ Active {
     run_id: RunId(
         "continued",
     ),
-    delivered: None,
+    delivered: Some(
+        Delivered {
+            as: "turn",
+            ref: Some(
+                "continued",
+            ),
+            call_key: None,
+            call_carrier: None,
+        },
+    ),
 }
 == continued inline import: display facts, tools, rich ui (true, false, false), page (None, None)
 sha256:5e138db917265f93d67c96da50bc79a7930a0fd6e116e772d5d1164a30e91296 (4184 bytes)

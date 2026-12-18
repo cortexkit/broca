@@ -13,7 +13,16 @@ Active {
     run_id: RunId(
         "r3",
     ),
-    delivered: None,
+    delivered: Some(
+        Delivered {
+            as: "turn",
+            ref: Some(
+                "r3",
+            ),
+            call_key: None,
+            call_carrier: None,
+        },
+    ),
 }
 == after its run: media_read {"length":69,"offset":0,"sha256":"b1ff9c8ea3a780bad09b346c423d2d0e46815926879b18e841d928376a946640"}
 Ok(

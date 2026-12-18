@@ -3,14 +3,32 @@ Active {
     run_id: RunId(
         "r1",
     ),
-    delivered: None,
+    delivered: Some(
+        Delivered {
+            as: "turn",
+            ref: Some(
+                "r1",
+            ),
+            call_key: None,
+            call_carrier: None,
+        },
+    ),
 }
 == step 3: reply
 Active {
     run_id: RunId(
         "r-k2",
     ),
-    delivered: None,
+    delivered: Some(
+        Delivered {
+            as: "turn",
+            ref: Some(
+                "r-k2",
+            ),
+            call_key: None,
+            call_carrier: None,
+        },
+    ),
 }
 == step 4: reply
 ScopeRefused(
@@ -156,7 +174,16 @@ Active {
     run_id: RunId(
         "r8",
     ),
-    delivered: None,
+    delivered: Some(
+        Delivered {
+            as: "turn",
+            ref: Some(
+                "r8",
+            ),
+            call_key: None,
+            call_carrier: None,
+        },
+    ),
 }
 == control stream
 sha256:c8cf21f1d1d7f1e74cbc65ce9897ba04ea5e17427fdc1073023a76239732fa90 (6067 bytes)

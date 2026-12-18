@@ -3,7 +3,16 @@ Active {
     run_id: RunId(
         "r-k1",
     ),
-    delivered: None,
+    delivered: Some(
+        Delivered {
+            as: "turn",
+            ref: Some(
+                "r-k1",
+            ),
+            call_key: None,
+            call_carrier: None,
+        },
+    ),
 }
 == step 2: reply
 ScopeFreezeBusy {
@@ -95,14 +104,32 @@ Active {
     run_id: RunId(
         "r-k1",
     ),
-    delivered: None,
+    delivered: Some(
+        Delivered {
+            as: "turn",
+            ref: Some(
+                "r-k1",
+            ),
+            call_key: None,
+            call_carrier: None,
+        },
+    ),
 }
 == step 7: reply
 Active {
     run_id: RunId(
         "r4",
     ),
-    delivered: None,
+    delivered: Some(
+        Delivered {
+            as: "turn",
+            ref: Some(
+                "r4",
+            ),
+            call_key: None,
+            call_carrier: None,
+        },
+    ),
 }
 == control stream
 sha256:ee71780218832f13ba13fba3d6c9d2185f3ae66ee2b8a78860211d975a57c799 (3551 bytes)
