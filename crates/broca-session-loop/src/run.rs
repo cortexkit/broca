@@ -56,6 +56,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::entries::{Placed, Tags};
 use crate::parts::{canonical, Parts};
+use crate::restart_timing::RestartTiming;
 use crate::writer::Writer;
 
 mod account_limit;
@@ -523,20 +524,28 @@ where
     P: Provider,
     T: ToolPlane,
 {
+    let timing = RestartTiming::from_run(&seams.bind, writer.operations().run.as_ref());
     let mut transport = crate::transport::Guard::for_run(writer, seams.provider, &seams.bind);
     if let Some(run) = writer.operations().run.as_ref() {
-        let admission = frozen_admission(run, parts)?;
-        crate::transport::seed(
-            writer,
-            seams.provider,
-            seams
-                .auth_selection
-                .as_ref()
-                .and_then(|selection| selection.account_ref.as_deref()),
-            &admission.render_config,
-            (seams.now_ms)(),
-        )
-        .await?;
+        let started = timing.start();
+        let admission = frozen_admission(run, parts);
+        timing.finish("frozen_run_config", started);
+        let admission = admission?;
+        timing
+            .measure(
+                "transport_cache_evidence",
+                crate::transport::seed(
+                    writer,
+                    seams.provider,
+                    seams
+                        .auth_selection
+                        .as_ref()
+                        .and_then(|selection| selection.account_ref.as_deref()),
+                    &admission.render_config,
+                    (seams.now_ms)(),
+                ),
+            )
+            .await?;
     }
     let unfinished = writer
         .operations()
@@ -545,11 +554,16 @@ where
         .is_some_and(|run| run.finished.is_none());
     let replay = match writer.operations().run.as_ref() {
         Some(run) if run.finished.is_none() => {
-            mid_run::read(writer, parts, &run.run_id, run.completed_steps + 1).await?
+            timing
+                .measure(
+                    "mid_run_replay",
+                    mid_run::read(writer, parts, &run.run_id, run.completed_steps + 1),
+                )
+                .await?
         }
         _ => Default::default(),
     };
-    let finished = resume_run(writer, parts, seams, &replay).await?;
+    let finished = resume_run(writer, parts, seams, &replay, &timing).await?;
     // A resume that wrote the run's end is followed by a notice of the session's changes.
     if unfinished && finished.paused.is_none() {
         if let Some(Ok(admission)) = writer
@@ -571,6 +585,7 @@ async fn resume_run<W, P, T>(
     parts: &dyn Parts,
     seams: &Seams<'_, P, T>,
     replay: &mid_run::Replay,
+    timing: &RestartTiming,
 ) -> Result<Finished, LoopError>
 where
     W: Writer,
@@ -583,7 +598,10 @@ where
         .run
         .as_ref()
         .ok_or(LoopError::Unsupported("a session with no run to resume"))?;
-    let admission = resumed_admission(run, parts, replay)?;
+    let started = timing.start();
+    let admission = resumed_admission(run, parts, replay);
+    timing.finish("replayed_run_config", started);
+    let admission = admission?;
     refuse_unbuilt(&admission)?;
     if let Some(reason) = run.finished {
         return Ok(finished(writer, reason));
@@ -599,7 +617,12 @@ where
     // missing sign-in, a changed account): such an end closes the tool turn the run left open,
     // and the results message it places must carry its facts like any other, or reads of the
     // session refuse it.
-    let runner = runner_of_start(writer, parts, &admission.run_id).await?;
+    let runner = timing
+        .measure(
+            "runner_of_start",
+            runner_of_start(writer, parts, &admission.run_id),
+        )
+        .await?;
     let contract = admission.compaction_plan_version.is_some();
     let mut placed = Placed::for_run(writer, &admission, contract, runner);
     let writer = &mut placed;
@@ -617,8 +640,12 @@ where
         Resolution::Resume | Resolution::Paused(PauseReason::Restart)
     ) && run_state(writer).cancel.is_none()
     {
-        if let Some(done) =
-            submit::finish_recorded(writer, &admission, (seams.now_ms)(), Some(&resolution)).await?
+        if let Some(done) = timing
+            .measure(
+                "finish_recorded_submit",
+                submit::finish_recorded(writer, &admission, (seams.now_ms)(), Some(&resolution)),
+            )
+            .await?
         {
             return Ok(done);
         }
@@ -936,9 +963,18 @@ where
     } else {
         None
     };
-    let run_limit = if limits::resumed_output_limit(writer).await? {
+    let run_limit = if timing
+        .measure("output_limit_replay", limits::resumed_output_limit(writer))
+        .await?
+    {
         Some(limits::RunLimit::Output)
-    } else if limits::resumed_reasoning_deadline(writer, &admission.render_config).await? {
+    } else if timing
+        .measure(
+            "reasoning_deadline_replay",
+            limits::resumed_reasoning_deadline(writer, &admission.render_config),
+        )
+        .await?
+    {
         Some(limits::RunLimit::ReasoningDeadline)
     } else if replay_tool_turn && run_state(writer).open_batch.is_none() {
         limits::tool_loop(writer, planned_calls(writer).first())?.map(limits::RunLimit::ToolLoop)
@@ -971,7 +1007,8 @@ where
     refrozen.push(Record::Resumed(resumed));
     let mut batch = Some(refrozen);
     let mut auth_seq = None;
-    writer
+    let started = timing.start();
+    let appended = writer
         .append_with(
             &mut |_, _, first_seq| {
                 let mut batch = batch.take().expect("one batch");
@@ -981,7 +1018,9 @@ where
             },
             barrier,
         )
-        .await?;
+        .await;
+    timing.finish("append_resumed", started);
+    appended?;
     if let Some(moved) = &moved {
         if let (Some(reports), Some(seq)) = (&seams.account_reports, auth_seq) {
             reports.account_moved(&event_id(writer, seq), seq, &moved.selection);

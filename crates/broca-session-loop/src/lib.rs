@@ -51,6 +51,8 @@ pub mod queue;
 mod refusal;
 mod repetition;
 pub mod responses_reasoning;
+#[doc(hidden)]
+pub mod restart_timing;
 pub mod run;
 pub mod shared;
 pub mod spend_limit;

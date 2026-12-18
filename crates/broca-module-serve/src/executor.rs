@@ -2473,6 +2473,8 @@ impl LiveLoopExecutor {
         job: EpisodeJob<'_>,
         history: &EpisodeHistory<'_>,
     ) -> Result<EpisodeAdmission, RunError> {
+        use broca_session_loop::restart_timing::RestartTiming;
+
         // The run's model id is `<provider>/<model>` from the wire request. A base_url
         // override for the mock endpoint (`BROCA_PROVIDER_BASE_URL`) sends the model
         // verbatim as OpenAI-compatible.
@@ -2481,6 +2483,10 @@ impl LiveLoopExecutor {
             || prior_run
                 .as_ref()
                 .is_none_or(|prior| prior.idle && prior.run_id != job.req.run_id);
+        let timing = RestartTiming::from_run(
+            &job.req.session,
+            history.prior_folded_run.filter(|_| !fresh_episode),
+        );
         // A provider the catalog doesn't carry (`anthropic-platform`, a company gateway)
         // takes the rows of the catalog provider its vault credentials serve: the run's
         // facts, wire family and quirks come from that row, under the provider the caller
@@ -2596,6 +2602,7 @@ impl LiveLoopExecutor {
                         .as_ref()
                         .and_then(|prior| frozen_abstract_routing_tier(&prior.config))
                 };
+                let started = timing.start();
                 let (chosen, refused) = self
                     .choose_account_for_episode(
                         job.req,
@@ -2634,6 +2641,7 @@ impl LiveLoopExecutor {
                         routing_tier,
                     )
                     .await;
+                timing.finish("account_choice", started);
                 refused_request = refused;
                 chosen
             }
@@ -2775,7 +2783,9 @@ impl LiveLoopExecutor {
                     .await
                 };
             }
+            let started = timing.start();
             let mut decided = decide_auth!(&account_choice);
+            timing.finish("vault_auth", started);
             if let Some(saved) = job.saved_admission {
                 // No fallback to a recorded or static credential: the run keeps waiting.
                 decided = Ok(
@@ -2809,7 +2819,9 @@ impl LiveLoopExecutor {
                     );
                     resume_asks = false;
                     account_choice = AccountChoice::NotApplicable;
+                    let started = timing.start();
                     decided = decide_auth!(&account_choice);
+                    timing.finish("vault_auth_frozen_fallback", started);
                 }
             }
             match decided {
@@ -3127,7 +3139,8 @@ impl LiveLoopExecutor {
         // A refused resume keeps its frozen config and cannot build an authenticated provider.
         let inert =
             || unverifiable_recorded_resolution(&model_id, resolution.method, family_override);
-        let resolved = match if still_waiting_admission && !fresh_episode {
+        let started = timing.start();
+        let resolved = if still_waiting_admission && !fresh_episode {
             Ok(inert())
         } else if let Some(Err(error)) = &recorded_render_config {
             tracing::warn!(%error, "recorded render config is unverifiable");
@@ -3174,7 +3187,9 @@ impl LiveLoopExecutor {
                 (pause_only, job.send_disabled_tools),
             ))
             .await
-        } {
+        };
+        timing.finish("provider_rebuild", started);
+        let resolved = match resolved {
             Ok(r) => r,
             Err(e) => {
                 // Pre-loop resolution failure → fire the admission ack with the error and
@@ -3474,6 +3489,7 @@ impl LiveLoopExecutor {
         out: &mpsc::Sender<OutputEvent>,
     ) -> Result<broca_session_loop::Finished, broca_module::executor::StoreRunError> {
         use broca_module::executor::{StoreRunError, StoreRunMode};
+        use broca_session_loop::restart_timing::RestartTiming;
         use broca_session_loop::writer::Writer as _;
         let clock = control.clock.clone();
         let now = || {
@@ -3560,7 +3576,16 @@ impl LiveLoopExecutor {
             }
             return Ok(finished);
         }
-        let stored = store_history(writer, parts)
+        let timing = RestartTiming::from_run(
+            &req.session,
+            writer
+                .operations()
+                .run
+                .as_ref()
+                .filter(|_| mode == StoreRunMode::Resume),
+        );
+        let stored = timing
+            .measure("store_history", store_history(writer, parts))
             .await
             .map_err(StoreRunError::Loop)?;
         // Whether a moved run's resume may ask routing for its account: only when routing
@@ -3570,7 +3595,12 @@ impl LiveLoopExecutor {
             .prior_run
             .as_ref()
             .is_some_and(|prior| prior.moved && prior.records_account_change && !prior.idle)
-            && self.routing_serves_continuation(req).await;
+            && timing
+                .measure(
+                    "routing_capabilities",
+                    self.routing_serves_continuation(req),
+                )
+                .await;
         let last_config = stored.prior_run.as_ref().map(|prior| prior.config.clone());
         if let Some(config) = &last_config {
             if let Some(account) = config
@@ -3578,16 +3608,20 @@ impl LiveLoopExecutor {
                 .as_ref()
                 .and_then(|auth| auth.account_ref.as_deref())
             {
-                seed_store_accepted_send(
-                    &self.provider_client,
-                    writer,
-                    &req.session,
-                    account,
-                    &config.frozen_render_config,
-                    now(),
-                )
-                .await
-                .map_err(|error| StoreRunError::Loop(error.into()))?;
+                timing
+                    .measure(
+                        "routing_cache_evidence",
+                        seed_store_accepted_send(
+                            &self.provider_client,
+                            writer,
+                            &req.session,
+                            account,
+                            &config.frozen_render_config,
+                            now(),
+                        ),
+                    )
+                    .await
+                    .map_err(|error| StoreRunError::Loop(error.into()))?;
             }
         }
         let history = EpisodeHistory {

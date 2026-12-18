@@ -101,6 +101,97 @@ fn resume_request(mut req: broca_core::RunRequest) -> broca_core::RunRequest {
 }
 
 #[tokio::test]
+async fn restart_resume_keeps_the_pause_while_waiting_for_a_scoped_vault_read() {
+    let _catalog = install_fallback_catalog();
+    let root = fresh_vault_root("scoped-read-restart");
+    let vault = CapturingVaultDaemon::start(&root).await;
+    let server = resume_http_fixture_with_body(Some(SUBMIT_REPLY)).await;
+    let req = submit_request(&root);
+    let parts = broca_session_loop::parts::SharedParts::new(Box::new(
+        broca_session_loop::parts::MemoryParts::default(),
+    ));
+    let mut original = store_session().await;
+    let initial = executor_with_capturing_vault(&root, &vault)
+        .await
+        .with_provider_overrides(runtime_overrides(&server.url));
+    let end = serve_store_run(
+        &initial,
+        &mut original,
+        &parts,
+        req.clone(),
+        StoreRunMode::Fresh,
+    )
+    .await;
+    assert_eq!(end.result.unwrap().reason, RunFinishReason::Completed);
+    server.requests.lock().unwrap().clear();
+
+    let mut prefix = Vec::new();
+    for (_, record) in original.open_log_records().await.unwrap() {
+        let started = matches!(record, Record::StepStart(_));
+        prefix.push(record);
+        if started {
+            break;
+        }
+    }
+    assert!(matches!(prefix.last(), Some(Record::StepStart(_))));
+    let mut session = store_session().await;
+    session.append(&prefix, true).await.unwrap();
+    let req = resume_request(req);
+    let end = serve_store_run(
+        &initial,
+        &mut session,
+        &parts,
+        req.clone(),
+        StoreRunMode::Seal(broca_core::seal::SealCause::Shutdown),
+    )
+    .await;
+    assert_eq!(end.result.unwrap().paused, Some(PauseReason::Restart));
+    drop(initial);
+
+    let resumed = tokio_util::sync::CancellationToken::new();
+    let observed = resumed.clone();
+    session.add_append_observer(Box::new(move |appended| {
+        use broca_session_store::session::Appended;
+        if let Appended::Records { records, .. } = appended {
+            if records
+                .iter()
+                .any(|record| matches!(record, Record::Resumed(_)))
+            {
+                observed.cancel();
+            }
+        }
+    }));
+
+    let restarted = executor_with_capturing_vault(&root, &vault).await;
+    let (arrived, release) = vault.hold_next_scoped_read();
+    let run = serve_store_run(&restarted, &mut session, &parts, req, StoreRunMode::Resume);
+    tokio::pin!(run);
+    tokio::select! {
+        result = arrived => result.expect("the vault saw the scoped read"),
+        () = resumed.cancelled() => panic!("the restart pause cleared without a vault reply"),
+        _ = &mut run => panic!("the run ended without a vault reply"),
+    }
+    assert!(futures::poll!(&mut run).is_pending());
+    assert!(
+        !resumed.is_cancelled(),
+        "the restart pause is still recorded"
+    );
+    assert!(server.requests.lock().unwrap().is_empty());
+    release.send(()).expect("the vault is waiting to reply");
+
+    let end = run.await;
+    assert_eq!(end.result.unwrap().reason, RunFinishReason::Completed);
+    assert!(
+        resumed.is_cancelled(),
+        "the run recorded its resume after the reply"
+    );
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
+    vault.assert_healthy();
+    drop(vault);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[tokio::test]
 async fn restart_keeps_the_admitted_anthropic_fallback_mode() {
     use RefusalFallbackMode::{Client, Off, Server};
     let _catalog = install_fallback_catalog();

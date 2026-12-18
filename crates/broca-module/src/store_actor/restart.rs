@@ -3,6 +3,7 @@
 //! Interrupted.
 
 use super::*;
+use broca_session_loop::restart_timing::RestartTiming;
 
 /// How long after a run paused for a restart broca still continues it by itself.
 ///
@@ -179,7 +180,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         };
         let cancelled = run.cancel.is_some();
         let run_id = RunId(run.run_id.clone());
+        let timing = RestartTiming::new(&self.key, &run_id.0, !cancelled);
+        let started = timing.start();
         let prepared = self.recovery_start(run);
+        timing.finish("frozen_run_request", started);
         // Caller intent still ends a pause; readiness gates only automatic continuation.
         if self.interrupt_waits_on_pause() {
             self.end_paused().await;
@@ -189,7 +193,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         // needs none of them. A cancelled run skips this and ends Cancelled below, as its
         // caller asked.
         if !cancelled {
-            let paused_at_ms = self.restart_paused_at_ms(&run_id.0).await?;
+            let paused_at_ms = timing
+                .measure("restart_pause_read", self.restart_paused_at_ms(&run_id.0))
+                .await?;
             let now_ms = (self.now_ms)();
             if restart_pause_expired(paused_at_ms, now_ms) {
                 let message = match paused_at_ms {

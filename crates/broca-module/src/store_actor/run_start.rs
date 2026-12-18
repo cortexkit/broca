@@ -1,6 +1,7 @@
 //! Preparing a run on the session actor before spawning its executor.
 
 use super::*;
+use broca_session_loop::restart_timing::RestartTiming;
 
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// Starts a run of `start` on the idle session: a send's own run, whose sender's `reply`
@@ -107,9 +108,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         cancel: CancellationToken,
         (mailbox, phases): (Option<&mut Commands>, &mut send_preview::SendPhases),
     ) {
+        let timing = RestartTiming::new(&self.key, &start.run_id.0, self.restart_admitting);
+        let started = timing.start();
         let recovery_started = std::time::Instant::now();
         let recovery = self.track_recovery();
         phases.recovery += recovery_started.elapsed();
+        timing.finish("track_recovery", started);
         if let Err(error) = recovery {
             self.refuse_run_preparation(&start.run_id, drained.as_ref(), reply, error)
                 .await;
@@ -120,20 +124,28 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         self.account_limit_timer = None;
         if self.warm.as_ref().is_some_and(|warm| warm.held) {
             // Count an in-flight warm before resuming the same batch, which shares its budget.
-            self.finish_pending_warm().await;
+            timing
+                .measure("finish_pending_warm", self.finish_pending_warm())
+                .await;
         } else if self.warm.as_ref().is_some_and(|warm| warm.idle_auto) {
             let pending = self.warm.as_mut().expect("idle warm exists");
             pending.task.abort();
+            let started = timing.start();
             let result = send_phase!(phases, IdleWarmJoin, (&mut pending.task).await);
+            timing.finish("idle_warm_join", started);
+            let started = timing.start();
             send_phase!(phases, IdleWarmFinish, self.finish_warm(result).await);
+            timing.finish("idle_warm_finish", started);
         }
         if let Some(registry) = &self.registry {
             registry.stop_idle_warm(&self.key, "real_run");
         }
+        let started = timing.start();
         let mut media = match mode {
             StoreRunMode::Seal(_) => None,
             _ => Some(send_phase!(phases, RunMedia, self.run_media().await)),
         };
+        timing.finish("run_media", started);
         let Start {
             run_id,
             one_shot,
@@ -169,11 +181,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let fresh_warming = run_cache
             .as_ref()
             .and_then(|run_cache| run_cache.keep_warm.as_ref());
+        let started = timing.start();
         let keep_warm = send_phase!(
             phases,
             KeepWarm,
             self.keep_warm_for(fresh_warming, mode, &mut media).await
         );
+        timing.finish("keep_warm_restore", started);
         // Every run's model steps carry a seal a graceful stop trips (`stop_for_shutdown`):
         // keep-warm's, on which each send is noted, or a plain one. A run sealing a stopped run
         // gets that run's seal, which holds the attempt the stop cut.
@@ -241,7 +255,14 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                             | broca_protocol::session_change::ON_NEXT_VIEW
                     )
                 }) {
-            Some(Box::pin(self.preview_note_route(mailbox, phases)).await)
+            Some(
+                timing
+                    .measure(
+                        "note_route_preview",
+                        Box::pin(self.preview_note_route(mailbox, phases)),
+                    )
+                    .await,
+            )
         } else {
             None
         };
@@ -293,6 +314,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         };
         let tool_media = Arc::new(broca_session_loop::PendingMedia::default());
         let window = broca_session_loop::shared::RunWindow::default();
+        let started = timing.start();
         let attempt_evidence = match (&self.step_exports, &self.billing, mode) {
             (Some(exports), Some(billing), mode) if !matches!(mode, StoreRunMode::Seal(_)) => {
                 send_phase!(
@@ -312,6 +334,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             }
             _ => None,
         };
+        timing.finish("step_exports", started);
         let (writer, mut link) = ActorWriter::new(
             &self.session,
             Some(Arc::clone(&tool_media) as Arc<dyn broca_core::tool_media::MediaCapture>),
@@ -373,7 +396,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             self.run.is_none(),
             "a run starts while another run's task is out"
         );
-        let done = tokio::spawn(async move { executor.execute_on_store(job, out).await });
+        let started = timing.start();
+        let done = tokio::spawn(async move {
+            timing.finish("executor_dispatch", started);
+            executor.execute_on_store(job, out).await
+        });
         self.run = Some(ActiveRun {
             restart_from_seq: self.restart_admitting.then(|| self.session.next_seq()),
             cancelling_pause,

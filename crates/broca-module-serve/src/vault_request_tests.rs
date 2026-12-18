@@ -186,6 +186,16 @@ impl CapturingVaultDaemon {
         };
     }
 
+    fn hold_next_scoped_read(&self) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (arrived, request) = tokio::sync::oneshot::channel();
+        let (release, resume) = tokio::sync::oneshot::channel();
+        self.record.lock().unwrap().held_read = Some(HeldScopedRead { arrived, resume });
+        (request, release)
+    }
+
     /// The params of every `credential.get_scoped`, in arrival order.
     fn scoped_reads(&self) -> Vec<serde_json::Value> {
         self.requests
@@ -279,9 +289,15 @@ struct StandInRecord {
     expires_at_ms: Option<i64>,
     /// How many `credential.get_scoped` reads have arrived.
     scoped_reads: usize,
+    held_read: Option<HeldScopedRead>,
     /// The deployment-key records (`opaque:broca-deployment:<id>`) and their values. A
     /// deployment-key id not listed is answered `not_found`.
     deployment_keys: std::collections::HashMap<String, Vec<u8>>,
+}
+
+struct HeldScopedRead {
+    arrived: tokio::sync::oneshot::Sender<()>,
+    resume: tokio::sync::oneshot::Receiver<()>,
 }
 
 #[derive(Clone)]
@@ -510,6 +526,11 @@ async fn serve_capturing_vault(
                     "code": "not_found"
                 }}});
                 if method == "credential.get_scoped" {
+                    let held = record.lock().unwrap().held_read.take();
+                    if let Some(held) = held {
+                        let _ = held.arrived.send(());
+                        let _ = held.resume.await;
+                    }
                     let mut state = record.lock().unwrap();
                     if expiry.drop_read.is_some_and(|wanted| state.scoped_reads + 1 >= wanted) {
                         state.scoped_reads += 1;
