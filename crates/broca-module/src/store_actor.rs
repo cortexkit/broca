@@ -2229,8 +2229,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             }
             // The loop answers a recorded release once it knows whether the session is deleted
             // now (`release_reply` and the close).
-            LineageCmd::Release { principal, reply } => {
-                match self.release(principal).await {
+            LineageCmd::Release {
+                principal,
+                scope,
+                expect,
+                reply,
+            } => {
+                match Box::pin(self.release(principal, &scope, expect.as_ref())).await {
                     Ok(()) => self.release_waiter = Some(reply),
                     Err(outcome) => drop(reply.send(outcome)),
                 }

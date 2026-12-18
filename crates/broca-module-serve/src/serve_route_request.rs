@@ -1848,15 +1848,33 @@ where
             }
         }
         OP_RELEASE => {
-            if let Err((field, message)) = decode_params::<
-                cortexkit_role_llm_runner::session_retention::ReleaseRequest,
-            >(&req.params)
-            {
-                return send_invalid_params(writer, ver, channel, epoch, corr, field, &message)
-                    .await;
+            use cortexkit_role_llm_runner::session_retention::ReleaseRequest;
+            let request = match decode_params::<ReleaseRequest>(&req.params) {
+                Ok(request) => request,
+                Err((field, message)) => {
+                    return send_invalid_params(writer, ver, channel, epoch, corr, field, &message)
+                        .await;
+                }
+            };
+            if request.expect.is_some() && !crate::RETENTION_WRITER_ENABLED {
+                return send_invalid_params(
+                    writer,
+                    ver,
+                    channel,
+                    epoch,
+                    corr,
+                    Some("expect".into()),
+                    "conditional release is not enabled",
+                )
+                .await;
             }
             match handler
-                .session_release(session, bind.principal.as_ref())
+                .session_release(
+                    session,
+                    bind.principal.as_ref(),
+                    &bind.scope,
+                    request.expect,
+                )
                 .await
             {
                 Ok(reply) => send_json_response(writer, ver, channel, epoch, corr, &reply).await,

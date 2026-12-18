@@ -1,0 +1,5 @@
+PASS session_retention_release_expect_current
+PASS session_retention_release_expect_revision_changed
+PASS session_retention_release_expect_run_active
+PASS session_retention_release_expect_repeat
+N/A session_retention_release_expect_undeclared: runner declares release_expect

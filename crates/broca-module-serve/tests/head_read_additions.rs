@@ -1,5 +1,6 @@
 //! Default reply bytes captured through the session-bound management route.
 mod delivery_rig;
+mod release_expect;
 use broca_session_store::record::Record;
 use delivery_rig::*;
 use serde_json::json;

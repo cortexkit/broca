@@ -4143,9 +4143,9 @@ async fn send_invalid_params(
     send_error_body(writer, ver, channel, epoch, corr, body).await
 }
 
-/// Answer a `session.refresh`, `session.refresh_policy` or `session.flush_prefix` refusal.
+/// Answer a session change or release refusal.
 /// Every refusal writes nothing. Owner mismatches reuse the session-baseline owner check
-/// so a non-owner gets `scope_owner_mismatch` on all three ops.
+/// so a non-owner gets `scope_owner_mismatch` on each operation.
 async fn send_session_change_error(
     writer: &EgressSender<Frame>,
     ver: u8,
@@ -4159,6 +4159,23 @@ async fn send_session_change_error(
         SessionChangeError::OwnerMismatch(mismatch) => {
             let serve = ServeError::ScopeRefused(broca_core::ScopeRefusal::OwnerMismatch(mismatch));
             send_serve_error(writer, ver, channel, epoch, corr, &serve).await
+        }
+        SessionChangeError::RevisionChanged(head) => {
+            let body = ErrorBody::new(
+                cortexkit_role_llm_runner::errors::REVISION_CHANGED,
+                "the session's revision changed; read its head before deciding whether to release",
+            )
+            .with_detail(serde_json::json!({"head": head}));
+            send_error_body(writer, ver, channel, epoch, corr, body).await
+        }
+        SessionChangeError::RunActive(state) => {
+            let detail = cortexkit_role_llm_runner::session_retention::RunActiveDetail::new(state);
+            let body = ErrorBody::new(
+                cortexkit_role_llm_runner::errors::RUN_ACTIVE,
+                "a run or queued send still holds the session; read its head before deciding whether to release",
+            )
+            .with_detail(serde_json::to_value(detail).map_err(|e| ServeIoError(e.to_string()))?);
+            send_error_body(writer, ver, channel, epoch, corr, body).await
         }
         SessionChangeError::InvalidParams { field, message } => {
             send_invalid_params(writer, ver, channel, epoch, corr, Some(field), &message).await

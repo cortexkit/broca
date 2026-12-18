@@ -48,6 +48,14 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 fanout.ensure_seeded(&self.session);
             }
         }
+        self.store_read_snapshot(request).await
+    }
+
+    /// Projects the actor's current state without flushing or appending any records.
+    pub(super) async fn store_read_snapshot(
+        &mut self,
+        request: &crate::store_reads::StoreReadRequest,
+    ) -> crate::store_reads::StoreReadOutcome {
         let addr = broca_core::session_addr(&self.key);
         let live_step = self
             .run

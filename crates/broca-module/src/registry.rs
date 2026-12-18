@@ -2614,6 +2614,8 @@ impl LineageRegistry {
         &self,
         key: &LineageKey,
         principal: Option<broca_protocol::BindPrincipal>,
+        scope: &broca_protocol::SendScope,
+        expect: Option<cortexkit_role_llm_runner::session_retention::ReleaseExpect>,
     ) -> Result<crate::actor::ReleaseOutcome, OpenError> {
         use crate::actor::{LineageCmd, ReleaseOutcome};
         use cortexkit_role_llm_runner::session_retention::ReleaseState;
@@ -2633,6 +2635,8 @@ impl LineageRegistry {
             let (reply, rx) = tokio::sync::oneshot::channel();
             let cmd = LineageCmd::Release {
                 principal: principal.clone(),
+                scope: scope.clone(),
+                expect: expect.clone(),
                 reply,
             };
             if handle.send(cmd).await.is_err() {
@@ -3180,6 +3184,22 @@ impl LineageRegistry {
 }
 
 impl RegistryHandle {
+    /// Adds the serving layer's fields to a head the actor already read, without routing
+    /// another read to that actor.
+    pub(crate) async fn finish_head(
+        &self,
+        store: &crate::store_open::StoreRuntime,
+        key: &LineageKey,
+        built: crate::store_head::StoreHead,
+        principal: Option<&broca_protocol::BindPrincipal>,
+        scope: &broca_protocol::SendScope,
+    ) -> broca_wire::HeadResponse {
+        let registry = LineageRegistry {
+            inner: Arc::clone(&self.inner),
+        };
+        crate::store_head::finish_head(&registry, store, key, built, principal, scope).await
+    }
+
     /// Takes the mark that the send or import opening `key` is one the store actor serves, which
     /// says how the session it creates is placed.
     pub(crate) fn take_store_eligible(&self, key: &LineageKey) -> Option<StoreCreation> {

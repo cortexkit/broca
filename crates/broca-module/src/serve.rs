@@ -276,12 +276,16 @@ pub enum PlanState {
     Admitted { frozen: Option<String> },
 }
 
-/// Why a `session.refresh`, `session.refresh_policy` or `session.flush_prefix` is refused,
+/// Why a session change or release is refused,
 /// as the wire reply's code, message and detail. Every refusal writes nothing.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SessionChangeError {
     /// The caller is not the session's owner.
     OwnerMismatch(Box<broca_core::OwnerMismatch>),
+    /// The release expectation did not match the session's current head.
+    RevisionChanged(Box<broca_wire::HeadResponse>),
+    /// The conditional release matched, but a run or queued send still holds the session.
+    RunActive(cortexkit_role_llm_runner::session_retention::RunActiveState),
     /// The request is malformed, naming the field.
     InvalidParams { field: String, message: String },
     /// A `send_id` was reused with a different body, naming the differing field.
@@ -315,6 +319,8 @@ impl SessionChangeError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::OwnerMismatch(_) => cortexkit_role_llm_runner::errors::SCOPE_OWNER_MISMATCH,
+            Self::RevisionChanged(_) => cortexkit_role_llm_runner::errors::REVISION_CHANGED,
+            Self::RunActive(_) => cortexkit_role_llm_runner::errors::RUN_ACTIVE,
             Self::InvalidParams { .. } => cortexkit_role_llm_runner::errors::INVALID_PARAMS,
             Self::SendIdReuse { .. } => cortexkit_role_llm_runner::errors::SEND_ID_REUSE,
             Self::RungUnsupported { .. } => cortexkit_role_llm_runner::errors::RUNG_UNSUPPORTED,
@@ -2565,6 +2571,8 @@ pub trait ServeHandler: Send + Sync {
         &self,
         _session: &LineageKey,
         _principal: Option<&broca_protocol::BindPrincipal>,
+        _scope: &broca_protocol::SendScope,
+        _expect: Option<cortexkit_role_llm_runner::session_retention::ReleaseExpect>,
     ) -> Result<cortexkit_role_llm_runner::session_retention::ReleaseReply, SessionChangeError>
     {
         Err(SessionChangeError::unsupported("session.release"))
@@ -4250,18 +4258,24 @@ impl ServeHandler for crate::LineageRegistry {
         &self,
         session: &LineageKey,
         principal: Option<&broca_protocol::BindPrincipal>,
+        scope: &broca_protocol::SendScope,
+        expect: Option<cortexkit_role_llm_runner::session_retention::ReleaseExpect>,
     ) -> Result<cortexkit_role_llm_runner::session_retention::ReleaseReply, SessionChangeError>
     {
         use crate::actor::ReleaseOutcome;
         use cortexkit_role_llm_runner::session_retention::ReleaseReply;
         match self
-            .route_session_release(session, principal.cloned())
+            .route_session_release(session, principal.cloned(), scope, expect)
             .await
         {
             Ok(ReleaseOutcome::Released(state)) => Ok(ReleaseReply::new(state)),
             Ok(ReleaseOutcome::NotOwner(mismatch)) => {
                 Err(SessionChangeError::OwnerMismatch(mismatch))
             }
+            Ok(ReleaseOutcome::RevisionChanged(head)) => {
+                Err(SessionChangeError::RevisionChanged(head))
+            }
+            Ok(ReleaseOutcome::RunActive(state)) => Err(SessionChangeError::RunActive(state)),
             Ok(ReleaseOutcome::Unowned) => Err(SessionChangeError::Unsupported(
                 "session.release: the session's first send recorded no principal, so no caller \
                  presenting one owns it"

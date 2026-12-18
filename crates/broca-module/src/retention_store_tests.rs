@@ -642,9 +642,17 @@ async fn released_retention_session(name: &str) -> (Rig, BindIdentity, PathBuf) 
         false,
     )
     .await;
-    let reply = rig.registry.session_release(&key, None).await.unwrap();
+    let reply = rig
+        .registry
+        .session_release(&key, None, &Default::default(), None)
+        .await
+        .unwrap();
     assert_eq!(reply.state, ReleaseState::deleted());
-    let clean_repeat = rig.registry.session_release(&key, None).await.unwrap();
+    let clean_repeat = rig
+        .registry
+        .session_release(&key, None, &Default::default(), None)
+        .await
+        .unwrap();
     assert_eq!(clean_repeat.state, ReleaseState::absent());
     let head = broca_records::session_storage::session_storage_head(
         &rig.root,
@@ -665,7 +673,10 @@ async fn repeated_session_release_after_proven_deletion_answers_absent() {
     // The marker and directory listing still prove that there is no session to release.
     for code in [5, 303] {
         fail_head_metadata_probe(head.clone(), code, || {});
-        let reply = rig.registry.session_release(&key, None).await;
+        let reply = rig
+            .registry
+            .session_release(&key, None, &Default::default(), None)
+            .await;
         assert!(
             matches!(&reply, Ok(reply) if reply.state == ReleaseState::absent()),
             "{code}: {reply:?}"
@@ -688,7 +699,10 @@ async fn repeated_session_release_with_a_live_copy_preserves_open_failed() {
     )
     .await;
     fail_windows_head_lookup(head, 5);
-    let reply = rig.registry.session_release(&key, None).await;
+    let reply = rig
+        .registry
+        .session_release(&key, None, &Default::default(), None)
+        .await;
     assert!(
         matches!(&reply, Err(SessionChangeError::Transient(reason)) if reason == "open failed: broca could not locate this session. Try again."),
         "{reply:?}"

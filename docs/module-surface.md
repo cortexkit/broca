@@ -2911,7 +2911,8 @@ leases remain keyed by the original session triple.
 ### Storage policies and release
 
 `role.describe` declares llm-runner's `session_retention` with `max_days: 3650`,
-`max_unreleased_hold_ms: 86400000` and `required: false`, and lists `session.release`.
+`max_unreleased_hold_ms: 86400000`, `required: false` and `release_expect: true`, and lists
+`session.release`.
 
 `session.send.retention_policy` is `{keep, archive_after_days, backup, request_dumps}`, where
 `keep` is `"none"`, `{"days": N}` (1 to 3650) or `"forever"`. A value that fails the contract's
@@ -2944,6 +2945,16 @@ principal, a parent scope's owner included, refuses `scope_owner_mismatch`. A re
 idle cache warming at once. Until deletion, `session.head` carries `released: {at_ms,
 delete_after_ms}`, reads serve as before, and every send refuses `session_released` with
 `detail.delete_after_ms`.
+
+To release only the revision you read, pass `session.release {expect: {incarnation,
+history_version, last_ordinal?}}` with values copied from `session.head`. Omit `last_ordinal`
+only if the head omitted it (an empty transcript). After checking ownership, broca answers an
+already released or absent session as it does without `expect`. Otherwise it compares the three
+values before checking for work: a mismatch refuses `revision_changed` with the current
+`session.head` result in `detail.head`. A matching head with work refuses `run_active` with
+`detail.state` (`active`, `paused` or `queued`). Neither refusal records a release. Read the
+head again and decide again before retrying. Without `expect`, release still records while a
+run or queued send holds the session.
 
 `session.head` carries `retention_policy` (the frozen or assigned policy, exactly as accepted)
 and `retention_state: {source, request_dumps_unsupported?}`. broca saves no request dumps

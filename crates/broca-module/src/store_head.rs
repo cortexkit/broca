@@ -220,7 +220,7 @@ pub fn head_reply(facts: HeadFacts) -> broca_wire::HeadResponse {
         model,
         service_tier,
         usage: usage.filter(|usage| usage.consistent()),
-        last_ordinal: (prompt_len > 0).then_some(prompt_len),
+        last_ordinal: last_ordinal(prompt_len),
         first_ordinal,
         cut,
         last_run_state: state.last_run_id.map(|run_id| broca_wire::LastRunState {
@@ -238,6 +238,29 @@ pub fn head_reply(facts: HeadFacts) -> broca_wire::HeadResponse {
         updated_at,
         title,
         ..Default::default()
+    }
+}
+
+fn last_ordinal(prompt_len: u64) -> Option<u64> {
+    (prompt_len > 0).then_some(prompt_len)
+}
+
+/// The revision of the transcript as served, not its storage generation or stored version.
+pub(crate) fn revision<B: SessionBackend>(
+    session: &Session<B>,
+) -> cortexkit_role_llm_runner::session_retention::ReleaseExpect {
+    let head = session.head();
+    let version = crate::store_exposure::display_history_version(
+        head.history_version,
+        crate::store_exposure::clean_imports(&session.operations),
+    );
+    let expect = cortexkit_role_llm_runner::session_retention::ReleaseExpect::new(
+        broca_session_store::codec::hex(&head.incarnation.0),
+        version,
+    );
+    match last_ordinal(crate::store_read::transcript_len(session)) {
+        Some(ordinal) => expect.with_last_ordinal(ordinal),
+        None => expect,
     }
 }
 
@@ -414,12 +437,9 @@ pub(crate) async fn build_with_retry<B: SessionBackend>(
             }
         }
     }
-    let head = session.head();
-    reply.history_version = crate::store_exposure::display_history_version(
-        head.history_version,
-        crate::store_exposure::clean_imports(&session.operations),
-    );
-    reply.incarnation = broca_session_store::codec::hex(&head.incarnation.0);
+    let revision = revision(session);
+    reply.history_version = revision.history_version;
+    reply.incarnation = revision.incarnation;
     let round = fallback::Round::from_fold(operations, reply.model.as_ref(), live).map(Arc::new);
     Ok(StoreHead {
         reply,
@@ -538,6 +558,18 @@ pub(crate) async fn serve_head(
             built
         }
     };
+    Ok(finish_head(registry, store, key, built, principal, scope).await)
+}
+
+/// Adds the same caller and runtime fields to an ordinary head or a release refusal's head.
+pub(crate) async fn finish_head(
+    registry: &crate::registry::LineageRegistry,
+    store: &crate::store_open::StoreRuntime,
+    key: &BindIdentity,
+    built: StoreHead,
+    principal: Option<&BindPrincipal>,
+    scope: &SendScope,
+) -> broca_wire::HeadResponse {
     let sender = built.sender(principal, scope);
     let fallback = built.round.as_ref().and_then(|round| {
         let now_ms = registry
@@ -565,7 +597,7 @@ pub(crate) async fn serve_head(
             prefix_tokens: reading.prefix_tokens,
             expiry_basis: broca_wire::EXPIRY_BASIS_ESTIMATED.into(),
         });
-    Ok(reply)
+    reply
 }
 
 pub(crate) fn kept_head(

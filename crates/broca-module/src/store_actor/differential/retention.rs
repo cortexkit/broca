@@ -674,7 +674,7 @@ impl Retained {
     ) -> crate::actor::ReleaseOutcome {
         self.module
             .registry
-            .route_session_release(&self.module.key, principal)
+            .route_session_release(&self.module.key, principal, &Default::default(), None)
             .await
             .unwrap()
     }

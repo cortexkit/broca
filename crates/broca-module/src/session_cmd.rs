@@ -199,6 +199,8 @@ pub enum LineageCmd {
     /// `session.release` (llm-runner `session_retention`) from the attested `principal`.
     Release {
         principal: Option<broca_protocol::BindPrincipal>,
+        scope: broca_protocol::SendScope,
+        expect: Option<cortexkit_role_llm_runner::session_retention::ReleaseExpect>,
         reply: oneshot::Sender<ReleaseOutcome>,
     },
     /// Report the actor's current status.
@@ -546,6 +548,8 @@ pub enum ReleaseOutcome {
     /// The session's first send recorded no principal, and the caller presented one: no
     /// caller with an identity owns the session.
     Unowned,
+    RevisionChanged(Box<broca_wire::HeadResponse>),
+    RunActive(cortexkit_role_llm_runner::session_retention::RunActiveState),
     Reopen,
     Error(String),
 }

@@ -8,7 +8,7 @@ use super::*;
 use crate::retention::policy::{self, Effective, Refusal};
 use broca_records::session_storage::StorageClass;
 use broca_session_store::record::{Retention, RetentionEvent};
-use cortexkit_role_llm_runner::session_retention::Keep;
+use cortexkit_role_llm_runner::session_retention::{Keep, ReleaseExpect, RunActiveState};
 
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// The retention a send's run starts with: the one it asks for, once checked against the
@@ -140,6 +140,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     pub(super) async fn release(
         &mut self,
         principal: Option<broca_protocol::BindPrincipal>,
+        scope: &broca_protocol::SendScope,
+        expect: Option<&ReleaseExpect>,
     ) -> Result<(), crate::actor::ReleaseOutcome> {
         use crate::actor::ReleaseOutcome;
         let operations = self.session.operations();
@@ -163,6 +165,29 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             });
         }
         if operations.released_at_ms.is_none() {
+            if let Some(expect) = expect {
+                // The actor holds the writer lease and processes the check and append as one
+                // command. If the session was closed, opening the writer adds only internal
+                // bookkeeping. Neither refusal marks the session or records a release.
+                if *expect != crate::store_head::revision(&self.session) {
+                    return Err(self
+                        .release_revision_changed(principal.as_ref(), scope)
+                        .await);
+                }
+                let unfinished = self.unfinished_run();
+                let busy = if unfinished.is_some_and(|run| run.paused.is_some()) {
+                    Some(RunActiveState::paused())
+                } else if self.run.is_some() || unfinished.is_some() {
+                    Some(RunActiveState::active())
+                } else if !operations.queue.is_empty() {
+                    Some(RunActiveState::queued())
+                } else {
+                    None
+                };
+                if let Some(state) = busy {
+                    return Err(ReleaseOutcome::RunActive(state));
+                }
+            }
             self.mark_for_retention(true)
                 .map_err(ReleaseOutcome::Error)?;
             let record = Record::Retention(Retention {
@@ -178,6 +203,38 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             registry.stop_idle_warm(&self.key, "released");
         }
         Ok(())
+    }
+
+    /// Builds the refusal's head from the state just compared, before another command can
+    /// change it. Use the same projection as a head read, without its durability flush.
+    async fn release_revision_changed(
+        &mut self,
+        principal: Option<&broca_protocol::BindPrincipal>,
+        scope: &broca_protocol::SendScope,
+    ) -> crate::actor::ReleaseOutcome {
+        use crate::actor::ReleaseOutcome;
+        use crate::store_reads::{StoreReadOutcome, StoreReadReply, StoreReadRequest};
+        let StoreReadOutcome::Served(reply) =
+            Box::pin(self.store_read_snapshot(&StoreReadRequest::Head)).await
+        else {
+            return ReleaseOutcome::Error("the session head could not be read".into());
+        };
+        let built = match *reply {
+            StoreReadReply::Head(Ok(built)) => *built,
+            StoreReadReply::Head(Err(error)) => return ReleaseOutcome::Error(error.to_string()),
+            _ => return ReleaseOutcome::Error("the session head could not be read".into()),
+        };
+        let Some((registry, store)) = self
+            .registry
+            .as_ref()
+            .and_then(|registry| registry.store_runtime().map(|store| (registry, store)))
+        else {
+            return ReleaseOutcome::Error("the session store is not available".into());
+        };
+        let head = registry
+            .finish_head(&store, &self.key, built, principal, scope)
+            .await;
+        ReleaseOutcome::RevisionChanged(Box::new(head))
     }
 
     /// Answers a recorded release still waiting for its answer: `deleted` when this actor just

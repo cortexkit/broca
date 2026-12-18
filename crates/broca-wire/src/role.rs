@@ -667,7 +667,8 @@ pub fn broca_role_describe_with_writers(
                 crate::RETENTION_MAX_DAYS,
                 crate::MAX_UNRELEASED_HOLD_MS,
                 false,
-            ),
+            )
+            .with_release_expect(),
         );
     }
     describe
@@ -1871,7 +1872,7 @@ mod pinned_reply_bytes {
     const SEND_REPLY_PENDING_SHA256: &str =
         "64757351eb175035f70b80cb349f0ecc17f83549bd912d17a739a5351f628772";
     const ROLE_DESCRIBE_SHA256: &str =
-        "a823235060e6491d02cb38824e523e8e5dabf62650ac72f7c87e5b380d2e6193";
+        "e2d55d4213afeeb91c268ed7b3ad716ea914788d91b5aeb8ab61d9c514f35d31";
     const RUN_TOOL_CALLS_PAGE_SHA256: &str =
         "6978763bd48c30edffbf61a4b4a0966d7efdfc146b94023f4a36cca4bda0881d";
     const DELIVERED_STEP_SHA256: &str =
