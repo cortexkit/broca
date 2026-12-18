@@ -421,8 +421,9 @@ async fn target_cingulate_admission(project: bool) {
     })
     .await;
     let request = json!({"name":"llm_classify","arguments":{"model":"typesafe/jev-1.13.0","questions":{"q":{"type":"noul","instructions":"Likely?"}},"item":{"state":"example private content"},"max_cost_usd":1},"call_key":"cingulate-admission"});
-    // broca's route can open before the stand-in cerebellum has registered, and a call in that
-    // window fails closed as unreachable without writing anything, so it is asked again, as the
+    // broca's route can open before the stand-in cerebellum has registered, or before broca has
+    // loaded the vault's credential listing. A call in either window is refused without writing
+    // anything (unreachable, or a retryable provider_error), so it is asked again, as the
     // private-content tests do. Any other refusal is the answer and fails the test.
     let reply = broca_test_support::wait_until("a call that reaches cerebellum", || async {
         match conn
@@ -444,6 +445,9 @@ async fn target_cingulate_admission(project: bool) {
                     == Some("private_content_unreachable") =>
             {
                 Err(format!("cerebellum is not reachable yet: {error:?}"))
+            }
+            Err(error) if error.code == "provider_error" => {
+                Err(format!("the vault listing is not loaded yet: {error:?}"))
             }
             Err(error) => panic!("the admission call was refused: {error:?}"),
         }

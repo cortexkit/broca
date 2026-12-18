@@ -526,12 +526,12 @@ impl SystemOne {
     pub(crate) fn tool_provider(
         &self,
         provider: &Arc<dyn ClassifierProvider>,
-    ) -> Result<Arc<dyn ClassifierProvider>, String> {
+    ) -> Result<Arc<dyn ClassifierProvider>, ToolSignIn> {
         match self.tool_credential(provider.credential_id(), provider.credential())? {
             None => Ok(provider.clone()),
-            Some(source) => provider
-                .with_credential(source)
-                .ok_or_else(|| "the adapter cannot bind a checked credential".to_owned()),
+            Some(source) => provider.with_credential(source).ok_or_else(|| {
+                ToolSignIn::Ineligible("the adapter cannot bind a checked credential".to_owned())
+            }),
         }
     }
 
@@ -541,25 +541,34 @@ impl SystemOne {
         &self,
         credential_id: Option<String>,
         source: Option<Arc<dyn credential::CredentialSource>>,
-    ) -> Result<Option<Arc<dyn credential::CredentialSource>>, String> {
+    ) -> Result<Option<Arc<dyn credential::CredentialSource>>, ToolSignIn> {
         let Some(credential_id) = credential_id else {
             return Ok(None);
         };
         let unchecked = || {
-            format!("the credential {credential_id} is not a vault sign-in whose billing can be checked")
+            ToolSignIn::Ineligible(format!(
+                "the credential {credential_id} is not a vault sign-in whose billing can be checked"
+            ))
         };
         let source = source.ok_or_else(unchecked)?;
         let vault_id = source
             .vault_id()
-            .map_err(|error| {
-                let (credential::CredentialError::Refused(reason)
-                | credential::CredentialError::Unavailable(reason)
-                | credential::CredentialError::Unbillable(reason)) = error;
-                format!("the sign-in for {credential_id} could not be resolved: {reason}")
+            .map_err(|error| match error {
+                // The vault can't answer yet (its listing hasn't loaded, as right after a start,
+                // or it is unreachable). That says nothing about the sign-in itself.
+                credential::CredentialError::Unavailable(reason) => ToolSignIn::Unavailable(
+                    format!("the sign-in for {credential_id} could not be resolved yet: {reason}"),
+                ),
+                credential::CredentialError::Refused(reason)
+                | credential::CredentialError::Unbillable(reason) => ToolSignIn::Ineligible(
+                    format!("the sign-in for {credential_id} could not be resolved: {reason}"),
+                ),
             })?
             .ok_or_else(unchecked)?;
         if !credential::billed_per_token(self.tool_billing.as_ref(), &vault_id) {
-            return Err(format!("the sign-in {vault_id} is not billed per token"));
+            return Err(ToolSignIn::Ineligible(format!(
+                "the sign-in {vault_id} is not billed per token"
+            )));
         }
         Ok(Some(Arc::new(credential::ToolBilledCredential {
             inner: source,
@@ -1339,5 +1348,24 @@ mod tool_admission_tests {
         assert_eq!(service.sweep().await.unwrap(), 0);
         clock.fetch_add(1, Ordering::SeqCst);
         assert_eq!(service.sweep().await.unwrap(), 1);
+    }
+}
+
+/// Why a model tool can't send with its sign-in now.
+#[derive(Debug)]
+pub(crate) enum ToolSignIn {
+    /// The vault can't answer for the sign-in yet: its credential listing hasn't loaded, as
+    /// right after a start, or the vault is unreachable. The same call can be repeated later.
+    Unavailable(String),
+    /// The sign-in isn't one a model tool may send with.
+    Ineligible(String),
+}
+
+impl ToolSignIn {
+    /// The message of the retryable refusal for a vault that can't answer yet.
+    pub(crate) fn retry_message(reason: &str) -> String {
+        format!(
+            "the vault can't answer for the model tool's sign-in yet ({reason}); repeat the call with the same call_key later"
+        )
     }
 }

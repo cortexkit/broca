@@ -476,6 +476,19 @@ pub(super) fn unbillable_error(message: &str) -> ItemError {
     )
 }
 
+/// The refusal for a model tool whose sign-in can't be used now, before anything is sent. A
+/// vault that can't answer yet gets a retryable `provider_error`; an ineligible sign-in gets
+/// `cost_unpriceable`.
+pub(crate) fn sign_in_refusal(reason: super::ToolSignIn) -> Refusal {
+    match reason {
+        super::ToolSignIn::Ineligible(reason) => unbillable_refusal(&reason),
+        super::ToolSignIn::Unavailable(reason) => Refusal::new(
+            errors::PROVIDER_ERROR,
+            super::ToolSignIn::retry_message(&reason),
+        ),
+    }
+}
+
 /// The refusal for a model tool whose sign-in is not billed per token, before anything is sent.
 pub(crate) fn unbillable_refusal(reason: &str) -> Refusal {
     Refusal::new(
@@ -778,7 +791,7 @@ pub(super) fn admit_tool(
         .ok_or_else(|| Refusal::model_unavailable(model))?;
     service
         .tool_provider(&pin.provider)
-        .map_err(|reason| unbillable_refusal(&reason))?;
+        .map_err(sign_in_refusal)?;
     Ok(ToolAdmission {
         frozen_row: serde_json::to_string(&frozen).expect("admitted pricing encodes"),
     })
@@ -1122,7 +1135,7 @@ async fn serve_claimed(
                     discard_fresh(service, &request.batch_id).await;
                     hold.stored = false;
                 }
-                return Err(Spend::Nothing.mark(unbillable_refusal(&reason)));
+                return Err(Spend::Nothing.mark(sign_in_refusal(reason)));
             }
         }
     } else {

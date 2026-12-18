@@ -5,7 +5,7 @@ use cortexkit_role_extractor::errors::RefusalDetail;
 use serde_json::{json, Value};
 
 use super::*;
-use crate::system_one::{images::PreparedImages, GaugeGuard, ToolAdmission};
+use crate::system_one::{images::PreparedImages, GaugeGuard, ToolAdmission, ToolSignIn};
 
 const TOOL_STORE_ROLE: &str = "llm.extract";
 
@@ -79,7 +79,12 @@ impl Extractor {
         {
             Ok(None) => Ok(self.clairic.clone()),
             Ok(Some(source)) => Ok(Arc::new(self.clairic.with_source(source))),
-            Err(reason) => Err(unbillable(&reason)),
+            Err(ToolSignIn::Ineligible(reason)) => Err(unbillable(&reason)),
+            Err(ToolSignIn::Unavailable(reason)) => Err(cortexkit_llm_tools::errors::refusal(
+                "provider_error",
+                ToolSignIn::retry_message(&reason),
+            )
+            .expect("the contract classifies provider_error")),
         }
     }
 

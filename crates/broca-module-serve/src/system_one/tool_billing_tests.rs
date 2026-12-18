@@ -189,6 +189,43 @@ async fn one_provider_answers_on_a_metered_sign_in_and_refuses_the_others() {
     }
 }
 
+/// A sign-in whose vault row can't be resolved yet, as right after a start before the vault's
+/// listing has loaded.
+struct Unloaded;
+
+#[async_trait::async_trait]
+impl CredentialSource for Unloaded {
+    fn credential_id(&self) -> Option<String> {
+        Some(ROW.into())
+    }
+
+    async fn bearer(&self) -> Result<Option<String>, super::credential::CredentialError> {
+        Ok(None)
+    }
+
+    fn vault_id(&self) -> Result<Option<String>, super::credential::CredentialError> {
+        Err(super::credential::CredentialError::Unavailable(
+            "the vault credential listing has not loaded yet".into(),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn a_vault_that_cannot_answer_yet_is_a_retryable_refusal_that_sends_nothing() {
+    let billing = Billing::metered(&[ROW]);
+    let rig = serving(Arc::new(Unloaded), Some(&billing)).await;
+    let body = rig.call("unloaded", arguments(1.0)).await.unwrap_err();
+    let (code, spend, message) = refused(&body);
+    assert_eq!(
+        (code.as_str(), spend),
+        ("provider_error", RefusalSpend::NoSpend),
+        "{message}"
+    );
+    assert!(message.contains("call_key"), "{message}");
+    assert_eq!((rig.sends(), rig.charges()), (0, 0));
+    assert!(rig.tool.stored_batch("unloaded").await.unwrap().is_none());
+}
+
 #[tokio::test]
 async fn an_unconfigured_lookup_admits_no_vault_sign_in_but_keeps_a_credential_free_stand_in() {
     let rig = serving(key(), None).await;
