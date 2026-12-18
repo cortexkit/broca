@@ -697,6 +697,7 @@ pub fn manifest_configured(module_id: &str, consumer_routes: &ConsumerRoutes) ->
             "tool-provider/v1".to_string(),
             "permissions/v1".to_string(),
             "grant-revoke/v1".to_string(),
+            "doctor/v1".to_string(),
             subc_protocol::scope::FLOW_SCOPES_CAPABILITY.to_string(),
             subc_protocol::scope::AGENT_RUN_SCOPES_CAPABILITY.to_string(),
             subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY.to_string(),
@@ -951,11 +952,11 @@ mod provenance_tests {
         assert_eq!(
             obj["capabilities"],
             serde_json::json!({
-                "provides": ["accepting-drain/v1", "llm-runner/v1", "compaction-runner/v1", "agent-data/v1", "classifier/v1", "extractor/v1", "tool-provider/v1", "permissions/v1", "grant-revoke/v1", "flow-scopes/v1", "agent-run-scopes/v1", "scope-workdir/v1", "bind-no-project/v1"],
+                "provides": ["accepting-drain/v1", "llm-runner/v1", "compaction-runner/v1", "agent-data/v1", "classifier/v1", "extractor/v1", "tool-provider/v1", "permissions/v1", "grant-revoke/v1", "doctor/v1", "flow-scopes/v1", "agent-run-scopes/v1", "scope-workdir/v1", "bind-no-project/v1"],
                 "requires": [],
                 "must_never_reach": [],
             }),
-            "broca declares accepting drain, runner, agent-data, classifier, model-tool and permissions roles, flow and agent-run scope handling, scope workdir stamps, and requires or denies nothing"
+            "broca declares accepting drain, runner, agent-data, classifier, model-tool, permissions and doctor roles, flow and agent-run scope handling, scope workdir stamps, and requires or denies nothing"
         );
         //
         // `consumes` has skip_serializing_if = "Vec::is_empty" since subc-protocol 0.19.0, so

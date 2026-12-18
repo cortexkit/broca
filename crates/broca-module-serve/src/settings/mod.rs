@@ -129,6 +129,22 @@ impl Settings {
         }
     }
 
+    /// Whether the converted document satisfies the schema advertised to the daemon.
+    /// The doctor uses this to leave schema-detectable problems to the service's settings
+    /// finding, and diagnoses only the derived-config failures that schema cannot express.
+    pub fn accepted_by_declared_schema(&self) -> bool {
+        let context = subc_config::ValidationContext::new("broca", None);
+        schema()
+            .review_tuple(
+                &[subc_config::LayerValue::new(
+                    subc_config::Layer::User,
+                    Value::Object(self.root.clone()),
+                )],
+                &context,
+            )
+            .is_ok()
+    }
+
     /// Log what converting the document from older shapes changed, so its owner can update the
     /// file.
     pub fn log_conversion(&self) {

@@ -7,6 +7,7 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,6 +20,7 @@ use subc_protocol::SUBC_MODULE_ID_ENV;
 use subc_transport::{authenticate_client, connection_file};
 use tokio::net::TcpStream;
 
+mod doctor;
 mod log_crate_policy;
 mod state_format;
 
@@ -44,12 +46,20 @@ const SYSTEM_ONE_RELEASE_WAIT: Duration = Duration::from_secs(5);
 /// sends read the session store before it lists every session's head.
 const LEASE_SWEEP_DELAY: Duration = Duration::from_secs(300);
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<ExitCode, Box<dyn std::error::Error>> {
+    // Doctor owns stdout and must run before TLS, diagnostics, launch handoff, argument parsing,
+    // logging, settings or any store can initialize. In particular, a discovery check cannot take
+    // the state-root lock or create a log segment merely by inspecting a stopped installation.
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("doctor")) {
+        let args: Vec<_> = std::env::args_os().skip(2).collect();
+        return Ok(doctor::run(&args));
+    }
     broca_provider::tls::install_crypto_provider();
     let startup_at = Instant::now();
     broca_module::diagnostics::initialize();
     broca_module_serve::serve::initialize_session_readers();
-    run_runtime(serve_main(startup_at))?
+    run_runtime(serve_main(startup_at))??;
+    Ok(ExitCode::SUCCESS)
 }
 
 fn run_runtime<F: std::future::Future>(work: F) -> std::io::Result<F::Output> {

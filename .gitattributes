@@ -12,5 +12,6 @@ crates/broca-provider/tests/fixtures/codex_reasoning_turn_response.sse -text
 crates/broca-provider/tests/fixtures/codex_toolcall_turn_function_call_pairing.json -text
 crates/broca-provider/tests/fixtures/cc_system_reminder_request.json -text
 crates/broca-provider/tests/fixtures/codex_spark_toolcall_done_only.sse -text
+crates/broca-module-serve/doctor-manifest.json -text
 # Sealed WAL archive containers are binary fixtures pinned by digest.
 *.ark binary

@@ -66,6 +66,15 @@ const READERS: &[Reader] = &[
 #[cfg(test)]
 const SCHEMA_ONLY: &[&str] = &["chatgpt_force_https"];
 
+/// The first top-level key whose derived configuration cannot be built, without logging the
+/// reader's error. Those errors may quote values; doctor returns only this fixed schema key.
+pub fn derived_config_refusal(settings: &Settings) -> Option<String> {
+    READERS.iter().find_map(|reader| {
+        (reader.check)(settings).err()?;
+        Some(reader.keys[0].to_owned())
+    })
+}
+
 /// Review the user layer `user`: the effective view and where each value came from, or the
 /// first refusal.
 pub fn review(schema: &Schema, user: &Value) -> Result<ReviewedTuple, Refusal> {

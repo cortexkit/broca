@@ -148,6 +148,9 @@ fn manifest_prints_the_registration_manifest_without_side_effects() {
     assert_eq!(manifest["module_id"], "broca");
     assert_eq!(manifest["display_name"], "Model Runner");
     assert_eq!(manifest["module_name"], "Broca");
+    assert!(manifest["capabilities"]["provides"]
+        .as_array()
+        .is_some_and(|provides| provides.iter().any(|capability| capability == "doctor/v1")));
     assert_eq!(manifest["module_version"], env!("CARGO_PKG_VERSION"));
     assert!(manifest["protocol_ver"].is_u64(), "{manifest}");
     assert!(manifest.get("ready").is_none(), "{manifest}");

@@ -20,3 +20,5 @@ broca-module-serve|move_numbers_serve|-|crates/broca-module-serve/tests/move_num
 # Runs the session loop's record pins when its package changes: a new field on any record the
 # loop writes changes them, and only this target notices.
 broca-session-loop|differential|-|crates/broca-session-loop/tests/differential.rs|pre_tool_hooks_mutate_deny_and_refuse_when_unavailable|Pins every record the new run loop writes; a record field added without re-recording fails here.
+# Runs the real ck-broca doctor checks and the published doctor/v1 conformance kit.
+broca-module-serve|doctor|broca-module-serve/test-clock|crates/broca-module-serve/tests/doctor.rs|cortexkit_doctor_conformance|Proves read-only checks, seeded quick/full fixes and every doctor/v1 rule without a daemon.

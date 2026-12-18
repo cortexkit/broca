@@ -78,10 +78,13 @@ subc-os = { workspace = true }
 # The fleet logger this module installs as its process-global tracing subscriber.
 # Default features stay on: `store-paths` is what supplies `init_from_env`.
 cortexkit-log = { workspace = true }
+cortexkit-doctor.workspace = true
 sha2.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 # Offline cache selection reads the run index without creating or migrating it.
 rusqlite = { version = "0.43", features = ["bundled"] }
+# Volume free-space readings use the same small cross-platform filesystem crate as the lease crate.
+fs2 = "=0.4.3"
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
@@ -103,6 +106,9 @@ subc-jsonc = { workspace = true }
 # the safe wrapper the fleet settled on for exactly this contract.
 [target.'cfg(unix)'.dependencies]
 signal-hook = "0.4"
+# Doctor opens permission-fix targets with O_NOFOLLOW. Tests also use libc to fstat descriptor 3:
+# going through /dev/fd reports a different inode than fstat on the descriptor itself on macOS.
+libc = "0.2"
 
 [dev-dependencies]
 ck-session-import = { path = "../ck-session-import" }
@@ -135,6 +141,9 @@ cortexkit-role-tool-provider = { workspace = true }
 # (tests/llm_runner_conformance.rs). Its scripted tool provider registers with the rig's daemon
 # as a module from inside the test process, through the module SDK.
 cortexkit-role-llm-runner-conformance = { workspace = true }
+cortexkit-doctor-conformance.workspace = true
+# The example wrapper lets the manifest gate execute the pinned generator's own --check mode.
+cortexkit-log-manifest.workspace = true
 cortexkit-role-harness = { workspace = true }
 # The classifier/v1 conformance suite, run against the real classify.run serve path.
 cortexkit-role-classifier-conformance = { workspace = true }
@@ -149,12 +158,6 @@ tokio-tungstenite.workspace = true
 # for gzip and zlib bodies and CRC checksums. Same backend tungstenite already builds, so the
 # lockfile gains no new crate.
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
-
-# The launch-nonce tests fstat descriptor 3 to tell whether the nonce pipe is still there. Going
-# through /dev/fd does not work for this: on macOS a stat of /dev/fd/N reports a different inode
-# than fstat on the descriptor itself.
-[target.'cfg(unix)'.dev-dependencies]
-libc = "0.2"
 
 [features]
 # Opt-in only for the real-daemon Goodbye retry regression; never enabled in production.

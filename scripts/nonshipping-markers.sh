@@ -34,5 +34,7 @@ test-attachments broca-nonshipping-attachments-v1
 fs-override BROCA_TEST_FS_OVERRIDE_V1
 test-loopback-credentials BROCA_TEST_LOOPBACK_CREDENTIALS_V1
 test-hooks BROCA_TEST_HOOKS_RESUME_HELLO_DELAY_V1
+doctor-conformance CORTEXKIT_DOCTOR_CONFORMANCE
+doctor-test-presence CORTEXKIT_DOCTOR_TEST_PRESENCE
 MARKERS
 }

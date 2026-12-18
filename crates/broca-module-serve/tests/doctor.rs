@@ -1,0 +1,274 @@
+use std::collections::BTreeMap;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use cortexkit_doctor::runner::{self, Options};
+use cortexkit_doctor::{CheckOutput, FindingId, Mode};
+use cortexkit_doctor_conformance::{Adapter, Outcome};
+
+struct Fixture {
+    root: PathBuf,
+}
+
+impl Fixture {
+    fn new(name: &str) -> Self {
+        let root = broca_test_support::scratch_root().join(format!(
+            "broca-doctor-integration-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        Self { root }
+    }
+
+    fn data(&self) -> PathBuf {
+        self.root.join("data")
+    }
+
+    fn config(&self) -> PathBuf {
+        self.root.join("config")
+    }
+
+    fn state(&self) -> PathBuf {
+        self.data().join("cortexkit/broca")
+    }
+
+    fn options(&self) -> Options {
+        Options::new()
+            .with_data_home(self.data())
+            .with_config_home(self.config())
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+#[test]
+fn doctor_dispatches_before_startup_and_ignores_explicit_store_overrides() {
+    let fixture = Fixture::new("dispatch");
+    let outside = fixture.root.join("outside-state");
+    let output = Command::new(env!("CARGO_BIN_EXE_ck-broca"))
+        .args(["doctor", "check", "--json"])
+        .env_clear()
+        .env("XDG_DATA_HOME", fixture.data())
+        .env("XDG_CONFIG_HOME", fixture.config())
+        .env("BROCA_STATE_ROOT", &outside)
+        .env("BROCA_CONFIG_PATH", fixture.root.join("missing-settings"))
+        // A launch-nonce read here would fail before doctor; dispatch must precede that handoff.
+        .env("SUBC_LAUNCH_NONCE_FD", "3")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let decoded = CheckOutput::decode(&output.stdout).unwrap();
+    assert!(decoded
+        .findings()
+        .iter()
+        .any(|finding| finding.id().as_str() == "state.not_initialized"));
+    assert!(!fixture.state().exists());
+    assert!(!outside.exists());
+}
+
+#[test]
+fn full_check_leaves_both_homes_byte_for_byte_unchanged_with_live_wal_stores() {
+    let fixture = Fixture::new("wal-read-only");
+    let state = fixture.state();
+    std::fs::create_dir_all(&state).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let database = state.join("run-index.db");
+    let connection = rusqlite::Connection::open(&database).unwrap();
+    connection
+        .execute_batch(
+            "PRAGMA journal_mode = WAL;
+             CREATE TABLE fixture (id INTEGER PRIMARY KEY, body TEXT);
+             INSERT INTO fixture (body) VALUES ('committed in WAL');",
+        )
+        .unwrap();
+    assert!(state.join("run-index.db-wal").exists());
+    assert!(state.join("run-index.db-shm").exists());
+    let before = snapshot_pair(fixture.data(), fixture.config()).unwrap();
+    let output = runner::check(
+        env!("CARGO_BIN_EXE_ck-broca"),
+        Mode::Full,
+        &fixture.options(),
+    )
+    .unwrap();
+    assert!(output
+        .findings()
+        .iter()
+        .any(|finding| finding.id().as_str() == "store.in_use"));
+    let after = snapshot_pair(fixture.data(), fixture.config()).unwrap();
+    assert_eq!(before, after);
+    drop(connection);
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SnapshotEntry {
+    Directory,
+    File(Vec<u8>),
+    #[cfg(unix)]
+    Symlink(std::ffi::OsString),
+}
+
+fn snapshot_pair(data: PathBuf, config: PathBuf) -> io::Result<BTreeMap<String, SnapshotEntry>> {
+    let mut entries = BTreeMap::new();
+    for (label, root) in [("data", data), ("config", config)] {
+        snapshot(&root, &root, label, &mut entries)?;
+    }
+    Ok(entries)
+}
+
+fn snapshot(
+    root: &Path,
+    path: &Path,
+    prefix: &str,
+    entries: &mut BTreeMap<String, SnapshotEntry>,
+) -> io::Result<()> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    let relative = path.strip_prefix(root).unwrap();
+    let name = format!("{prefix}/{}", relative.to_string_lossy());
+    if metadata.file_type().is_symlink() {
+        #[cfg(unix)]
+        entries.insert(
+            name,
+            SnapshotEntry::Symlink(std::fs::read_link(path)?.into_os_string()),
+        );
+        return Ok(());
+    }
+    if metadata.is_dir() {
+        entries.insert(name, SnapshotEntry::Directory);
+        for entry in std::fs::read_dir(path)? {
+            snapshot(root, &entry?.path(), prefix, entries)?;
+        }
+    } else if metadata.is_file() {
+        entries.insert(name, SnapshotEntry::File(std::fs::read(path)?));
+    }
+    Ok(())
+}
+
+struct BrocaAdapter {
+    program: PathBuf,
+    quick: FindingId,
+    full: FindingId,
+}
+
+impl BrocaAdapter {
+    fn new() -> Self {
+        Self {
+            program: env!("CARGO_BIN_EXE_ck-broca").into(),
+            quick: FindingId::new("permissions.not_owner_only").unwrap(),
+            full: FindingId::new("permissions.files_not_owner_only").unwrap(),
+        }
+    }
+}
+
+impl Adapter for BrocaAdapter {
+    fn program(&self) -> &Path {
+        &self.program
+    }
+
+    fn seed(&mut self, data: &Path, config: &Path) -> io::Result<()> {
+        let state = data.join("cortexkit/broca");
+        let deep = state.join("sessions/example/deep-private-data");
+        std::fs::create_dir_all(deep.parent().unwrap())?;
+        std::fs::write(&deep, b"representative session bytes")?;
+        let settings = config.join("cortexkit/broca.jsonc");
+        std::fs::create_dir_all(settings.parent().unwrap())?;
+        std::fs::write(&settings, b"{}")?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for directory in [state.join("sessions"), state.join("sessions/example")] {
+                std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))?;
+            }
+            std::fs::set_permissions(&deep, std::fs::Permissions::from_mode(0o644))?;
+            std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o755))?;
+            std::fs::set_permissions(&settings, std::fs::Permissions::from_mode(0o600))?;
+        }
+        #[cfg(windows)]
+        {
+            broca_owner_only::test_support::broaden(&deep);
+            broca_owner_only::test_support::broaden(&state);
+        }
+        Ok(())
+    }
+
+    fn fixable_id(&self) -> Option<&FindingId> {
+        Some(&self.quick)
+    }
+
+    fn full_fixable_id(&self) -> Option<&FindingId> {
+        Some(&self.full)
+    }
+
+    fn non_prompting(&self) -> bool {
+        true
+    }
+}
+
+#[test]
+fn doctor_log_manifest_passes_the_pinned_generators_check() {
+    let status = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+        .args([
+            "run",
+            "--quiet",
+            "--locked",
+            "-p",
+            "broca-module-serve",
+            "-F",
+            "test-clock",
+            "--example",
+            "doctor-manifest",
+            "--",
+            "--check",
+            "--crate",
+            "crates/broca-module-serve",
+            "--out",
+            "crates/broca-module-serve/doctor-manifest.json",
+            "--module-id",
+            "broca",
+            "--repository",
+            "https://github.com/cortexkit/broca",
+            "--log-glob",
+            "logs/broca.*.log",
+        ])
+        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .status()
+        .unwrap();
+    assert!(status.success(), "cortexkit-log-manifest --check failed");
+}
+
+#[test]
+fn cortexkit_doctor_conformance() {
+    let results = cortexkit_doctor_conformance::run(&mut BrocaAdapter::new());
+    for result in &results {
+        println!("{}: {:?}", result.name, result.outcome);
+    }
+    assert_eq!(results.len(), 11);
+    for result in results {
+        match result.name {
+            // This module deliberately has no finding whose approved plan requires a stop.
+            "fix.module_running" => assert_eq!(
+                result.outcome,
+                Outcome::Skipped {
+                    reason: "missing_adapter_input"
+                }
+            ),
+            _ => assert_eq!(
+                result.outcome,
+                Outcome::Passed,
+                "{} did not pass",
+                result.name
+            ),
+        }
+    }
+}
