@@ -1,0 +1,24 @@
+{
+  "case": "success-marked",
+  "contract": "private-content-query-v2",
+  "principal": "reserved:broca",
+  "reply": {
+    "body_length": 53,
+    "body_utf8": "{\"private_content\":true,\"sources\":[\"signed_in_site\"]}",
+    "channel": 9,
+    "corr": 11,
+    "epoch": 1,
+    "type": "Response",
+    "wire_hex": "350000000201020900010000000b000000000000007b22707269766174655f636f6e74656e74223a747275652c22736f7572636573223a5b227369676e65645f696e5f73697465225d7d"
+  },
+  "request": {
+    "body_length": 145,
+    "body_utf8": "{\"method\":\"private_content.query\",\"params\":{\"scope\":{\"owner\":{\"kind\":\"reserved\",\"module_id\":\"prefrontal\"},\"ref\":\"test-session\",\"scope_epoch\":1}}}",
+    "channel": 9,
+    "corr": 11,
+    "epoch": 1,
+    "type": "Request",
+    "wire_hex": "910000000200020900010000000b000000000000007b226d6574686f64223a22707269766174655f636f6e74656e742e7175657279222c22706172616d73223a7b2273636f7065223a7b226f776e6572223a7b226b696e64223a227265736572766564222c226d6f64756c655f6964223a2270726566726f6e74616c227d2c22726566223a22746573742d73657373696f6e222c2273636f70655f65706f6368223a317d7d7d"
+  },
+  "state": "the snapshotted scope read a signed-in page"
+}

@@ -17,11 +17,11 @@ use super::SystemOne;
 
 #[async_trait]
 pub trait ImageResolver: Send + Sync {
+    /// Resolve `handle` under the stamped identities [`broca_subc::StampedScope::of`] selected.
     async fn resolve(
         &self,
         handle: &str,
-        scope_ref: &str,
-        parent_scope_ref: Option<&str>,
+        scope: &broca_subc::StampedScope,
     ) -> Result<broca_subc::ResolvedImage, broca_subc::ImageResolveError>;
 }
 
@@ -30,10 +30,9 @@ impl ImageResolver for broca_subc::PrivateContentClient {
     async fn resolve(
         &self,
         handle: &str,
-        scope_ref: &str,
-        parent_scope_ref: Option<&str>,
+        scope: &broca_subc::StampedScope,
     ) -> Result<broca_subc::ResolvedImage, broca_subc::ImageResolveError> {
-        self.resolve_image(handle, scope_ref, parent_scope_ref)
+        self.resolve_image(handle, scope.scope(), scope.parent())
             .await
     }
 }
@@ -200,15 +199,18 @@ impl SystemOne {
                 else {
                     return Err(ResolveFailure::Unavailable.refusal(&field));
                 };
-                let parent = if bind.scope.flow_id.is_some()
-                    || bind.parent_state != Some(broca_protocol::ParentState::Linked)
-                {
-                    None
-                } else {
-                    bind.parent.as_ref().map(|parent| parent.scope_ref.as_str())
-                };
+                // A stamp that cannot be named to Cerebellum resolves nothing: no request is
+                // sent and no bytes are used.
+                let stamped = broca_subc::StampedScope::of(bind).map_err(|reason| {
+                    tracing::warn!(
+                        target: "system_one",
+                        reason = reason.reason_code(),
+                        "the scope stamp cannot be named to image.resolve"
+                    );
+                    ResolveFailure::Unavailable.refusal(&field)
+                })?;
                 let reply = resolver
-                    .resolve(&reference.handle, &bind.scope.scope_ref, parent)
+                    .resolve(&reference.handle, &stamped)
                     .await
                     .map_err(|error| match error {
                         broca_subc::ImageResolveError::SourceUnavailable => {

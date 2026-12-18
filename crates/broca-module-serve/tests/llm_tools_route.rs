@@ -1061,10 +1061,25 @@ struct ProgramMarks {
 impl broca_module_serve::llm_tools::Asks for ProgramMarks {
     async fn marked(
         &self,
-        scope_ref: &str,
-        parent_scope_ref: Option<&str>,
+        scope: &broca_subc::StampedScope,
     ) -> Result<broca_subc::PrivateContent, broca_subc::PrivateContentError> {
-        assert_eq!(scope_ref, "program-scope");
+        let reserved = |module_id: &str, scope_ref: &str, epoch: u64| {
+            subc_protocol::scope::ScopeParent::new(
+                subc_protocol::Principal::Reserved {
+                    module_id: module_id.into(),
+                },
+                scope_ref,
+                epoch,
+            )
+        };
+        assert_eq!(
+            scope.scope(),
+            &reserved("prefrontal-core", "program-scope", 7)
+        );
+        let parent_scope_ref = scope.parent().map(|parent| {
+            assert_eq!(parent, &reserved("prefrontal-core", "head-scope", 3));
+            parent.scope_ref.as_str()
+        });
         self.queries
             .lock()
             .unwrap()

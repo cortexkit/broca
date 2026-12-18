@@ -1,0 +1,24 @@
+{
+  "case": "unknown-field",
+  "contract": "private-content-query-v2",
+  "principal": "reserved:broca",
+  "reply": {
+    "body_length": 116,
+    "body_utf8": "{\"context\":null,\"detail\":{\"field\":\"owner\",\"reason_code\":\"unknown_field\"},\"outcome\":\"invalid_request\",\"session\":null}",
+    "channel": 9,
+    "corr": 13,
+    "epoch": 1,
+    "type": "Response",
+    "wire_hex": "740000000201020900010000000d000000000000007b22636f6e74657874223a6e756c6c2c2264657461696c223a7b226669656c64223a226f776e6572222c22726561736f6e5f636f6465223a22756e6b6e6f776e5f6669656c64227d2c226f7574636f6d65223a22696e76616c69645f72657175657374222c2273657373696f6e223a6e756c6c7d"
+  },
+  "request": {
+    "body_length": 170,
+    "body_utf8": "{\"method\":\"private_content.query\",\"params\":{\"owner\":\"reserved:broca\",\"scope\":{\"owner\":{\"kind\":\"reserved\",\"module_id\":\"prefrontal\"},\"ref\":\"test-session\",\"scope_epoch\":1}}}",
+    "channel": 9,
+    "corr": 13,
+    "epoch": 1,
+    "type": "Request",
+    "wire_hex": "aa0000000200020900010000000d000000000000007b226d6574686f64223a22707269766174655f636f6e74656e742e7175657279222c22706172616d73223a7b226f776e6572223a2272657365727665643a62726f6361222c2273636f7065223a7b226f776e6572223a7b226b696e64223a227265736572766564222c226d6f64756c655f6964223a2270726566726f6e74616c227d2c22726566223a22746573742d73657373696f6e222c2273636f70655f65706f6368223a317d7d7d"
+  },
+  "state": "the live call's extra owner parameter is refused"
+}

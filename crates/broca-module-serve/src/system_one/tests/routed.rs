@@ -1492,8 +1492,7 @@ async fn routed_image_preparation_checks_pinned_limits_before_resolving() {
         async fn resolve(
             &self,
             _handle: &str,
-            _scope_ref: &str,
-            _parent_scope_ref: Option<&str>,
+            _scope: &broca_subc::StampedScope,
         ) -> Result<broca_subc::ResolvedImage, broca_subc::ImageResolveError> {
             panic!("invalid pinned requests must not resolve images");
         }

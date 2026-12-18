@@ -64,7 +64,9 @@ struct ParentIdentity {
 
 impl ScopeIdentity {
     /// The stamp this route froze at admission. A call without a stamp never reaches this
-    /// policy: admission refuses it with `scope_required` first.
+    /// policy: admission refuses it with `scope_required` first. The parent is the one
+    /// [`broca_subc::private_content::linked_parent`] selects, so the key names exactly the
+    /// parent a question about this scope names.
     pub(super) fn of(scope: &SendScope) -> Option<Self> {
         let SendScope::Stamped(bind) = scope else {
             return None;
@@ -74,18 +76,30 @@ impl ScopeIdentity {
             scope_ref: bind.scope.scope_ref.clone(),
             scope_epoch: bind.scope.scope_epoch,
             flow_id: bind.scope.flow_id.clone(),
-            parent: bind
-                .parent
-                .as_ref()
-                .filter(|_| {
-                    bind.scope.flow_id.is_none()
-                        && bind.parent_state == Some(broca_protocol::ParentState::Linked)
-                })
-                .map(|parent| ParentIdentity {
-                    owner: parent.owner.as_owner_string(),
-                    scope_ref: parent.scope_ref.clone(),
-                    scope_epoch: parent.scope_epoch,
-                }),
+            parent: broca_subc::private_content::linked_parent(bind).map(|parent| ParentIdentity {
+                owner: parent.owner.as_owner_string(),
+                scope_ref: parent.scope_ref.clone(),
+                scope_epoch: parent.scope_epoch,
+            }),
+        })
+    }
+}
+
+/// One admitted call's scope: the cache key, and the identities a question names, or why the
+/// stamp cannot be named.
+struct Subject {
+    key: ScopeIdentity,
+    wire: Result<broca_subc::StampedScope, broca_subc::UnverifiableScope>,
+}
+
+impl Subject {
+    fn of(scope: &SendScope) -> Option<Self> {
+        let SendScope::Stamped(bind) = scope else {
+            return None;
+        };
+        Some(Self {
+            key: ScopeIdentity::of(scope)?,
+            wire: broca_subc::StampedScope::of(bind),
         })
     }
 }
@@ -119,10 +133,11 @@ impl MarkedScope {
 #[async_trait::async_trait]
 pub trait Asks: Send + Sync {
     /// Cerebellum's union of the scope and linked parent's marks, or why it could not answer.
+    /// `scope` holds the stamped identities exactly as [`broca_subc::StampedScope::of`]
+    /// selected them.
     async fn marked(
         &self,
-        scope_ref: &str,
-        parent_scope_ref: Option<&str>,
+        scope: &broca_subc::StampedScope,
     ) -> Result<broca_subc::PrivateContent, PrivateContentError>;
 
     /// Basal's answer for the flow's approved version, or why there is none.
@@ -154,20 +169,19 @@ impl SubcAsks {
 impl Asks for SubcAsks {
     async fn marked(
         &self,
-        scope_ref: &str,
-        parent_scope_ref: Option<&str>,
+        scope: &broca_subc::StampedScope,
     ) -> Result<broca_subc::PrivateContent, PrivateContentError> {
         let answer = self
             .private_content
-            .query(scope_ref, parent_scope_ref)
+            .query(scope.scope(), scope.parent())
             .await;
         match &answer {
             Err(error @ PrivateContentError::SessionUnverified { .. }) => {
-                tracing::warn!(target: "llm_tools", scope = scope_ref,
+                tracing::warn!(target: "llm_tools", scope = %scope.scope().scope_ref,
                     "private_content.query could not verify the session ({error}); the call must be retried");
             }
             Err(error) => {
-                tracing::warn!(target: "llm_tools", scope = scope_ref,
+                tracing::warn!(target: "llm_tools", scope = %scope.scope().scope_ref,
                     "private_content.query did not answer ({error}); the scope counts as marked");
             }
             Ok(_) => {}
@@ -287,7 +301,7 @@ impl PrivateContent {
     /// Whether the call may reach `provider`. Runs once per admitted call, before any provider
     /// attempt, after replay and pricing.
     pub(super) async fn admit(&self, scope: &SendScope, provider: &str) -> Result<(), Vec<u8>> {
-        let Some(identity) = ScopeIdentity::of(scope) else {
+        let Some(subject) = Subject::of(scope) else {
             // Admission refuses an unstamped scope before this point.
             return Err(encoded_refusal(
                 "scope_required",
@@ -299,9 +313,9 @@ impl PrivateContent {
             self.counters.verdict(Verdict::NotAsked);
             return Ok(());
         }
-        match identity.flow_id.clone() {
-            Some(flow_id) => self.admit_flow(&identity, &flow_id, provider).await,
-            None => self.admit_run(&identity, provider).await,
+        match subject.key.flow_id.clone() {
+            Some(flow_id) => self.admit_flow(&subject, &flow_id, provider).await,
+            None => self.admit_run(&subject, provider).await,
         }
     }
 
@@ -312,14 +326,14 @@ impl PrivateContent {
         &self,
         scope: &SendScope,
     ) -> Result<Vec<broca_subc::SourceKind>, Vec<u8>> {
-        let Some(identity) = ScopeIdentity::of(scope) else {
+        let Some(subject) = Subject::of(scope) else {
             return Ok(Vec::new());
         };
-        self.ask(&identity)
+        self.ask(&subject)
             .await
             .map_err(|_| self.retry_unverified_session())?;
         Ok(self
-            .cached(&identity)
+            .cached(&subject.key)
             .map_or_else(Vec::new, |marked| marked.sources))
     }
 
@@ -330,8 +344,8 @@ impl PrivateContent {
             .any(|listed| listed == provider)
     }
 
-    async fn admit_run(&self, identity: &ScopeIdentity, provider: &str) -> Result<(), Vec<u8>> {
-        let (marked, answered) = self.admission_mark(identity).await?;
+    async fn admit_run(&self, subject: &Subject, provider: &str) -> Result<(), Vec<u8>> {
+        let (marked, answered) = self.admission_mark(subject).await?;
         if !marked.marked {
             return Ok(());
         }
@@ -349,10 +363,11 @@ impl PrivateContent {
 
     async fn admit_flow(
         &self,
-        identity: &ScopeIdentity,
+        subject: &Subject,
         flow_id: &str,
         provider: &str,
     ) -> Result<(), Vec<u8>> {
+        let identity = &subject.key;
         let allowed = match self.cached_flow(identity) {
             Some(allowed) => Some(allowed),
             None => match self.asks.flow_providers(flow_id).await {
@@ -394,7 +409,7 @@ impl PrivateContent {
         }
         // A flow broca asked about is one cerebellum may have marked. An unmarked flow may call
         // any provider; Basal's list adds providers to the base set for a marked one.
-        let (marked, _) = self.admission_mark(identity).await?;
+        let (marked, _) = self.admission_mark(subject).await?;
         if !marked.marked {
             return Ok(());
         }
@@ -405,15 +420,12 @@ impl PrivateContent {
         ))
     }
 
-    async fn admission_mark(
-        &self,
-        identity: &ScopeIdentity,
-    ) -> Result<(MarkedScope, bool), Vec<u8>> {
+    async fn admission_mark(&self, subject: &Subject) -> Result<(MarkedScope, bool), Vec<u8>> {
         // A cached mark still counts as marked. An unmarked reply is never cached, because a
         // mark written between two calls must be seen.
-        let (marked, answered) = match self.cached(identity) {
+        let (marked, answered) = match self.cached(&subject.key) {
             Some(marked) => (marked, true),
-            None => self.ask(identity).await.map_err(|_| {
+            None => self.ask(subject).await.map_err(|_| {
                 self.counters.verdict(Verdict::SessionUnverified);
                 self.retry_unverified_session()
             })?,
@@ -433,25 +445,21 @@ impl PrivateContent {
         serde_json::to_vec(&super::spend::Spend::Nothing.mark(refusal)).expect("a refusal encodes")
     }
 
-    /// Cache only marked answers. An unverified session must be retried, while other failures
-    /// are treated as marked with no known source.
-    async fn ask(
-        &self,
-        identity: &ScopeIdentity,
-    ) -> Result<(MarkedScope, bool), PrivateContentError> {
-        let answer = match self
-            .asks
-            // Cerebellum deliberately keys marks by ref alone across owners and epochs. The
-            // daemon-attested full parent remains in our cache key, but its ref is the query API.
-            .marked(
-                &identity.scope_ref,
-                identity
-                    .parent
-                    .as_ref()
-                    .map(|parent| parent.scope_ref.as_str()),
-            )
-            .await
-        {
+    /// Ask cerebellum and cache only a marked answer. An unmarked answer, an error and a timeout
+    /// all leave the cache alone, so a failed question is asked again on the next call. An
+    /// unverified session must be retried; other failures are treated as marked with no known
+    /// source, and the flag says nothing answered. A stamp that cannot be named to cerebellum
+    /// is not asked about at all and counts as no answer.
+    async fn ask(&self, subject: &Subject) -> Result<(MarkedScope, bool), PrivateContentError> {
+        let asked = match &subject.wire {
+            Ok(stamped) => self.asks.marked(stamped).await,
+            Err(reason) => {
+                tracing::warn!(target: "llm_tools", reason = reason.reason_code(),
+                    "the scope stamp cannot be named to cerebellum; the scope counts as marked");
+                Err(PrivateContentError::Unnameable(*reason))
+            }
+        };
+        let answer = match asked {
             Ok(answer) => answer,
             Err(error @ PrivateContentError::SessionUnverified { .. }) => return Err(error),
             Err(_) => {
@@ -466,7 +474,7 @@ impl PrivateContent {
         };
         let fresh = recognized(answer);
         if fresh.marked {
-            self.remember(identity.clone(), fresh.clone());
+            self.remember(subject.key.clone(), fresh.clone());
         }
         Ok((fresh, true))
     }
@@ -589,6 +597,8 @@ mod tests {
         flow: Mutex<Option<Result<broca_subc::FlowPolicy, broca_subc::FlowProvidersError>>>,
         marked_asks: AtomicUsize,
         flow_asks: AtomicUsize,
+        /// The identities each question named, in order.
+        asked: Mutex<Vec<broca_subc::StampedScope>>,
     }
 
     impl Stub {
@@ -614,10 +624,10 @@ mod tests {
     impl Asks for Stub {
         async fn marked(
             &self,
-            _scope_ref: &str,
-            _parent_scope_ref: Option<&str>,
+            scope: &broca_subc::StampedScope,
         ) -> Result<broca_subc::PrivateContent, PrivateContentError> {
             self.marked_asks.fetch_add(1, Ordering::SeqCst);
+            self.asked.lock().unwrap().push(scope.clone());
             if self.marked_fails.load(Ordering::SeqCst) {
                 return Err(PrivateContentError::Unanswered("no answer".into()));
             }
@@ -742,6 +752,160 @@ mod tests {
             }
             assert_ne!(identity(&other), linked);
         }
+    }
+
+    fn wire(module_id: &str, scope_ref: &str, epoch: u64) -> subc_protocol::scope::ScopeParent {
+        subc_protocol::scope::ScopeParent::new(
+            Principal::Reserved {
+                module_id: module_id.into(),
+            },
+            scope_ref,
+            epoch,
+        )
+    }
+
+    fn with_linked_parent(
+        mut scope: SendScope,
+        owner: &str,
+        scope_ref: &str,
+        epoch: u64,
+    ) -> SendScope {
+        if let SendScope::Stamped(bind) = &mut scope {
+            bind.parent = Some(Box::new(broca_protocol::ScopeParent {
+                owner: broca_protocol::BindPrincipal::Reserved {
+                    module_id: owner.into(),
+                },
+                scope_ref: scope_ref.into(),
+                scope_epoch: epoch,
+            }));
+            bind.parent_state = Some(broca_protocol::ParentState::Linked);
+        }
+        scope
+    }
+
+    #[tokio::test]
+    async fn questions_name_the_stamped_owner_ref_and_epoch_and_only_a_linked_run_parent() {
+        let stub = Stub::answering(broca_subc::PrivateContent::unmarked());
+        let policy = policy(LlmToolsConfig::default(), stub.clone());
+        admitted(policy.admit(&run(4), "typesafe").await);
+        admitted(
+            policy
+                .admit(
+                    &with_linked_parent(run(5), "prefrontal", "head", 9),
+                    "typesafe",
+                )
+                .await,
+        );
+        // A flow's linked parent is never named.
+        admitted(
+            policy
+                .admit(
+                    &with_linked_parent(flow(6), "prefrontal", "head", 9),
+                    "typesafe",
+                )
+                .await,
+        );
+        // Epoch 0 is a present epoch, for the run and its linked parent.
+        admitted(
+            policy
+                .admit(
+                    &with_linked_parent(run(0), "prefrontal", "head", 0),
+                    "typesafe",
+                )
+                .await,
+        );
+        let asked = stub.asked.lock().unwrap().clone();
+        let named: Vec<_> = asked
+            .iter()
+            .map(|scope| (scope.scope().clone(), scope.parent().cloned()))
+            .collect();
+        assert_eq!(
+            named,
+            vec![
+                (wire("owner", "run", 4), None),
+                (wire("owner", "run", 5), Some(wire("prefrontal", "head", 9))),
+                (wire("owner", "flow", 6), None),
+                (wire("owner", "run", 0), Some(wire("prefrontal", "head", 0))),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unverifiable_stamp_is_never_asked_about_and_needs_approval() {
+        use broca_protocol::BindPrincipal;
+        let with_owner = |owner: BindPrincipal| {
+            let mut scope = run(1);
+            if let SendScope::Stamped(bind) = &mut scope {
+                bind.scope.owner = owner;
+            }
+            scope
+        };
+        let with_parent_owner = |owner: BindPrincipal| {
+            let mut scope = with_linked_parent(run(1), "prefrontal", "head", 1);
+            if let SendScope::Stamped(bind) = &mut scope {
+                bind.parent.as_mut().unwrap().owner = owner;
+            }
+            scope
+        };
+        let mut linked_without_parent = run(1);
+        if let SendScope::Stamped(bind) = &mut linked_without_parent {
+            bind.parent_state = Some(broca_protocol::ParentState::Linked);
+        }
+        // An unknown kind, and the valid principals that never own a session, for the scope
+        // and for its linked parent.
+        let mut scopes = vec![linked_without_parent];
+        for owner in [
+            BindPrincipal::Unknown(serde_json::json!({"kind": "operator"})),
+            BindPrincipal::Direct,
+            BindPrincipal::Unverified,
+        ] {
+            scopes.push(with_owner(owner.clone()));
+            scopes.push(with_parent_owner(owner));
+        }
+        for scope in scopes {
+            // An answer that would admit anything is on offer, and is never asked for.
+            let stub = Stub::answering(broca_subc::PrivateContent::unmarked());
+            let policy = policy(listed(), stub.clone());
+            for _ in 0..2 {
+                let error = refused(policy.admit(&scope, "typesafe").await);
+                assert_eq!(error["detail"]["consent"], PRIVATE_CONTENT_UNREACHABLE);
+            }
+            assert!(policy.card_sources(&scope).await.unwrap().is_empty());
+            assert_eq!(stub.marked_asks.load(Ordering::SeqCst), 0);
+            assert!(policy.marked.lock().unwrap().is_empty());
+            // Local models and the operator's list keep their existing policy.
+            admitted(policy.admit(&scope, "ollama").await);
+            admitted(policy.admit(&scope, "anthropic").await);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cached_mark_belongs_to_one_owner_and_one_parent() {
+        let stub = Stub::answering(marked(&["person_browser"]));
+        let policy = policy(listed(), stub.clone());
+        refused(policy.admit(&run(1), "typesafe").await);
+        assert_eq!(stub.marked_asks.load(Ordering::SeqCst), 1);
+        // The same ref and epoch under another owner, and the same run under another linked
+        // parent owner or epoch, are other scopes: each asks again.
+        let mut other_owner = run(1);
+        if let SendScope::Stamped(bind) = &mut other_owner {
+            bind.scope.owner = broca_protocol::BindPrincipal::Reserved {
+                module_id: "basal".into(),
+            };
+        }
+        *stub.marked.lock().unwrap() = Some(broca_subc::PrivateContent::unmarked());
+        for scope in [
+            other_owner,
+            with_linked_parent(run(1), "prefrontal", "head", 1),
+            with_linked_parent(run(1), "basal", "head", 1),
+            with_linked_parent(run(1), "prefrontal", "head", 2),
+        ] {
+            admitted(policy.admit(&scope, "typesafe").await);
+        }
+        assert_eq!(stub.marked_asks.load(Ordering::SeqCst), 5);
+        // The original scope's mark is still cached.
+        refused(policy.admit(&run(1), "typesafe").await);
+        assert_eq!(stub.marked_asks.load(Ordering::SeqCst), 5);
     }
 
     fn marked(kinds: &[&str]) -> broca_subc::PrivateContent {

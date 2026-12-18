@@ -62,7 +62,10 @@ pub use hook_plane::SubcHookPlane;
 pub use late_results::{late_entry_tool_result, LateResultsError, LateResultsFeed};
 pub use plan_fetch::{SubcPlanAdmitter, SubcPlanFetcher};
 pub use private_content::{ImageResolveError, ResolvedImage};
-pub use private_content::{PrivateContent, PrivateContentClient, PrivateContentError, SourceKind};
+pub use private_content::{
+    PrivateContent, PrivateContentClient, PrivateContentError, SourceKind, StampedScope,
+    UnverifiableScope,
+};
 pub use provider_catalog::{catalog_entry_provides, find_module, live_module_id};
 pub use role_route_diagnostics::scoped_role_route_refusals;
 pub use scope_describe::{DescribedScope, ModuleScopeDescriber, ScopeDescriber};

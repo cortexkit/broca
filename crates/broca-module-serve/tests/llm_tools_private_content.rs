@@ -1129,7 +1129,12 @@ async fn an_unmarked_run_calls_an_unlisted_provider() {
             .unwrap(),
     )
     .unwrap();
-    assert_eq!(params, json!({"scope_ref": "run"}));
+    // The daemon's own scope-parent shape for the stamped head: its owner, ref and epoch, and
+    // no parent.
+    assert_eq!(
+        params,
+        json!({"scope": {"owner": {"kind": "reserved", "module_id": "owner"}, "ref": "run", "scope_epoch": 1}})
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

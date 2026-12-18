@@ -1,0 +1,24 @@
+{
+  "case": "success-unmarked",
+  "contract": "private-content-query-v2",
+  "principal": "reserved:broca",
+  "reply": {
+    "body_length": 38,
+    "body_utf8": "{\"private_content\":false,\"sources\":[]}",
+    "channel": 9,
+    "corr": 12,
+    "epoch": 1,
+    "type": "Response",
+    "wire_hex": "260000000201020900010000000c000000000000007b22707269766174655f636f6e74656e74223a66616c73652c22736f7572636573223a5b5d7d"
+  },
+  "request": {
+    "body_length": 151,
+    "body_utf8": "{\"method\":\"private_content.query\",\"params\":{\"scope\":{\"owner\":{\"kind\":\"reserved\",\"module_id\":\"basal\"},\"ref\":\"flow/installation/first\",\"scope_epoch\":1}}}",
+    "channel": 9,
+    "corr": 12,
+    "epoch": 1,
+    "type": "Request",
+    "wire_hex": "970000000200020900010000000c000000000000007b226d6574686f64223a22707269766174655f636f6e74656e742e7175657279222c22706172616d73223a7b2273636f7065223a7b226f776e6572223a7b226b696e64223a227265736572766564222c226d6f64756c655f6964223a22626173616c227d2c22726566223a22666c6f772f696e7374616c6c6174696f6e2f6669727374222c2273636f70655f65706f6368223a317d7d7d"
+  },
+  "state": "no scope read private content"
+}

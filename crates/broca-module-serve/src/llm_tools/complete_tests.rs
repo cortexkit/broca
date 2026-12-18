@@ -1180,8 +1180,7 @@ async fn route_replies_for_the_callers() {
     impl super::super::Asks for Unmarked {
         async fn marked(
             &self,
-            _scope_ref: &str,
-            _parent_scope_ref: Option<&str>,
+            _scope: &broca_subc::StampedScope,
         ) -> Result<broca_subc::PrivateContent, broca_subc::PrivateContentError> {
             Ok(broca_subc::PrivateContent::unmarked())
         }

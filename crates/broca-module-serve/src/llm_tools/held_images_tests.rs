@@ -29,7 +29,13 @@ const HANDLE: &str = "ih0123456789abcdef0123456789abcdef";
 pub(crate) struct Source {
     pub(crate) present: AtomicBool,
     pub(crate) calls: AtomicUsize,
-    pub(crate) scopes: Mutex<Vec<(String, Option<String>)>>,
+    /// The scope and parent each resolution named, as the daemon's scope-parent values.
+    pub(crate) scopes: Mutex<
+        Vec<(
+            subc_protocol::scope::ScopeParent,
+            Option<subc_protocol::scope::ScopeParent>,
+        )>,
+    >,
 }
 
 #[async_trait]
@@ -37,14 +43,13 @@ impl ImageResolver for Source {
     async fn resolve(
         &self,
         _: &str,
-        scope: &str,
-        parent: Option<&str>,
+        scope: &broca_subc::StampedScope,
     ) -> Result<ResolvedImage, ImageResolveError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.scopes
             .lock()
             .unwrap()
-            .push((scope.into(), parent.map(str::to_owned)));
+            .push((scope.scope().clone(), scope.parent().cloned()));
         if !self.present.load(Ordering::SeqCst) {
             return Err(ImageResolveError::Unavailable);
         }
@@ -103,8 +108,7 @@ pub(crate) struct Marked;
 impl Asks for Marked {
     async fn marked(
         &self,
-        _: &str,
-        _: Option<&str>,
+        _: &broca_subc::StampedScope,
     ) -> Result<broca_subc::PrivateContent, broca_subc::PrivateContentError> {
         Ok(broca_subc::PrivateContent {
             marked: true,
@@ -408,12 +412,21 @@ async fn held_image_over_cap_still_holds_without_bytes_then_resolves_again() {
             );
         }
         assert_eq!(rig.source.calls.load(Ordering::SeqCst), 2);
+        // Both resolutions, before the hold and after approval, name the original stamp's
+        // owner, ref and epoch and its linked parent.
+        let named = |scope_ref: &str| {
+            subc_protocol::scope::ScopeParent::new(
+                subc_protocol::Principal::Reserved {
+                    module_id: "owner".into(),
+                },
+                scope_ref,
+                1,
+            )
+        };
+        let expected = (named("run"), Some(named("original-parent")));
         assert_eq!(
             rig.source.scopes.lock().unwrap().as_slice(),
-            &[
-                ("run".into(), Some("original-parent".into())),
-                ("run".into(), Some("original-parent".into()))
-            ]
+            &[expected.clone(), expected]
         );
     }
 }

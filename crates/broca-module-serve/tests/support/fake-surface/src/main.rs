@@ -13,9 +13,16 @@
 //! - `FAKE_AFT_MODULE_ID`, `FAKE_AFT_LAUNCH_NONCE_PATH`: the module identity, taken exactly as
 //!   `fake-aft-stub` takes them.
 //! - `SURFACE_FIXTURES`: a file holding one fixture or an array of them, each
-//!   `{"match": {"method", "scope_ref"?}, "stdout"}`. A request whose method matches (and whose
-//!   `scope_ref` equals the fixture's, when it names one) is answered with that fixture's
-//!   `stdout` bytes after JSON validation. Basal `ErrorBody` fixtures use error frames;
+//!   `{"match": {"method", "scope_ref"?, "scope"?, "parent_scope"?, "handle"?}, "stdout"}`. A
+//!   request whose method matches is answered with that fixture's `stdout` bytes after JSON
+//!   validation, when every other key the fixture names matches too: `scope_ref` the request
+//!   scope's `ref`, `scope` and `parent_scope` the whole request objects (a `null`
+//!   `parent_scope` matches only a request without one), and `handle` the image handle. Before
+//!   any fixture is consulted, a `private_content.query` or `image.resolve` request must carry
+//!   exactly `scope` and an optional `parent_scope` (plus `handle` for `image.resolve`), each
+//!   in the daemon's own scope-parent shape with a reserved-module owner; anything else, a
+//!   bare `scope_ref` included, is answered with Cerebellum's `invalid_request` refusal body.
+//!   Basal `ErrorBody` fixtures use error frames;
 //!   Cerebellum's answers and outcome refusals use response frames. A `private_content.query`
 //!   with no matching fixture is answered marked, with no sources, when the file names a
 //!   recognized source kind, and unmarked when it does not; any other unmatched operation is
@@ -409,6 +416,13 @@ fn manifest(module_id: &str) -> ModuleManifest {
             description: None,
         })
         .collect();
+    if module_id == "entorhinal" {
+        operations = vec![ManagementOperation {
+            name: "agent.waiting_for".into(),
+            kind: ManagementOperationKind::Query,
+            description: None,
+        }];
+    }
     if module_id == "cingulate" {
         operations.push(ManagementOperation {
             name: "consent.request".into(),
@@ -445,16 +459,12 @@ fn answer(fixtures: &PathBuf, method: &str, params: &serde_json::Value) -> Resul
     {
         return Err(br#"{"code":"invalid_params","message":"params must contain only flow_id"}"#.to_vec());
     }
-    if method == "private_content.query" {
-        if let Some(field) = params.as_object().and_then(|params| {
-            params
-                .keys()
-                .find(|key| !matches!(key.as_str(), "scope_ref" | "parent_scope_ref"))
-        }) {
+    if matches!(method, "private_content.query" | "image.resolve") {
+        if let Err((field, reason_code)) = check_scope_params(method, params) {
             return Ok(Surfaced::plain(
                 serde_json::to_vec(&serde_json::json!({
                     "outcome": "invalid_request", "context": null, "session": null,
-                    "detail": {"field": field, "reason_code": "unknown_field"}
+                    "detail": {"field": field, "reason_code": reason_code}
                 }))
                 .unwrap(),
             ));
@@ -479,12 +489,27 @@ fn answer(fixtures: &PathBuf, method: &str, params: &serde_json::Value) -> Resul
         if fixture["match"]["method"].as_str() != Some(method) {
             continue;
         }
+        if fixture["match"].get("params").is_some_and(|expected| expected != params) {
+            continue;
+        }
         // A fixture may name the scope it answers for. A request for another scope falls
         // through to the default below.
         if fixture["match"]["scope_ref"]
             .as_str()
-            .is_some_and(|scope| params["scope_ref"].as_str() != Some(scope))
+            .is_some_and(|scope| params["scope"]["ref"].as_str() != Some(scope))
         {
+            continue;
+        }
+        if fixture["match"]
+            .get("scope")
+            .is_some_and(|scope| params.get("scope") != Some(scope))
+        {
+            continue;
+        }
+        if fixture["match"].get("parent_scope").is_some_and(|parent| match parent {
+            serde_json::Value::Null => params.get("parent_scope").is_some(),
+            parent => params.get("parent_scope") != Some(parent),
+        }) {
             continue;
         }
         if fixture["match"]["handle"].as_str()
@@ -536,6 +561,54 @@ fn answer(fixtures: &PathBuf, method: &str, params: &serde_json::Value) -> Resul
         "unknown_method",
         format!("the stand-in surface does not serve {method}"),
     ))
+}
+
+/// Check a `private_content.query` or `image.resolve` request's params the way Cerebellum
+/// does: exactly `scope` and an optional `parent_scope` (and `handle` for `image.resolve`),
+/// each the daemon's own `{owner, ref, scope_epoch}` scope-parent value owned by a reserved
+/// module, decoded strictly and
+/// re-encoding to the same JSON. The error names the offending field and a reason code.
+fn check_scope_params(
+    method: &str,
+    params: &serde_json::Value,
+) -> Result<(), (String, &'static str)> {
+    let Some(object) = params.as_object() else {
+        return Err(("params".into(), "invalid_type"));
+    };
+    let image = method == "image.resolve";
+    if let Some(field) = object.keys().find(|key| {
+        !matches!(key.as_str(), "scope" | "parent_scope") && !(image && key.as_str() == "handle")
+    }) {
+        return Err((field.clone(), "unknown_field"));
+    }
+    if image {
+        match object.get("handle") {
+            Some(serde_json::Value::String(_)) => {}
+            Some(_) => return Err(("handle".into(), "invalid_type")),
+            None => return Err(("handle".into(), "missing_field")),
+        }
+    }
+    if !object.contains_key("scope") {
+        return Err(("scope".into(), "missing_field"));
+    }
+    for field in ["scope", "parent_scope"] {
+        let Some(value) = object.get(field) else {
+            continue;
+        };
+        let exact = serde_json::from_value::<subc_protocol::scope::ScopeParent>(value.clone())
+            .ok()
+            // Only a reserved module with a nonempty id owns a session Cerebellum can name;
+            // `direct` and `unverified` are valid principals but never session owners.
+            .filter(|scope| {
+                matches!(&scope.owner, subc_protocol::Principal::Reserved { module_id } if !module_id.is_empty())
+            })
+            .and_then(|scope| serde_json::to_value(scope).ok())
+            .is_some_and(|encoded| &encoded == value);
+        if !exact {
+            return Err((field.into(), "invalid_scope"));
+        }
+    }
+    Ok(())
 }
 
 /// A fixture's answer: the reply body, and whether it is a binary body rather than JSON.
@@ -604,6 +677,102 @@ mod tests {
 
     use super::*;
 
+    /// The daemon's scope-parent value for a scope owned by `reserved:<owner>`.
+    fn scope(owner: &str, scope_ref: &str, epoch: u64) -> serde_json::Value {
+        serde_json::json!({"owner": {"kind": "reserved", "module_id": owner}, "ref": scope_ref, "scope_epoch": epoch})
+    }
+
+    /// The `invalid_request` refusal Cerebellum answers a request it cannot read.
+    fn invalid(field: &str, reason_code: &str) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "outcome": "invalid_request", "context": null, "session": null,
+            "detail": {"field": field, "reason_code": reason_code}
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn scope_requests_must_carry_exactly_the_daemon_scope_parent_shape() {
+        let good = scope("prefrontal", "0123456789abcdef0123456789abcdef", 1);
+        for (params, field, reason) in [
+            // The superseded bare-ref shapes: no fallback reads them.
+            (serde_json::json!({"scope_ref": "run"}), "scope_ref", "unknown_field"),
+            (serde_json::json!({"scope_ref": "run", "parent_scope_ref": "head"}), "parent_scope_ref", "unknown_field"),
+            (serde_json::json!({"scope": good, "scope_ref": "run"}), "scope_ref", "unknown_field"),
+            (serde_json::json!({"parent_scope": good}), "scope", "missing_field"),
+            (serde_json::json!({}), "scope", "missing_field"),
+            (serde_json::json!(null), "params", "invalid_type"),
+            (serde_json::json!({"scope": "run"}), "scope", "invalid_scope"),
+            (serde_json::json!({"scope": good, "parent_scope": null}), "parent_scope", "invalid_scope"),
+            (serde_json::json!({"scope": {"owner": "reserved:prefrontal", "ref": "run", "scope_epoch": 1}}), "scope", "invalid_scope"),
+            (serde_json::json!({"scope": {"owner": {"kind": "operator"}, "ref": "run", "scope_epoch": 1}}), "scope", "invalid_scope"),
+            (serde_json::json!({"scope": {"owner": {"kind": "reserved", "module_id": "prefrontal", "extra": 1}, "ref": "run", "scope_epoch": 1}}), "scope", "invalid_scope"),
+            (serde_json::json!({"scope": {"owner": {"kind": "reserved", "module_id": "prefrontal"}, "ref": "run"}}), "scope", "invalid_scope"),
+            (serde_json::json!({"scope": {"owner": {"kind": "reserved", "module_id": "prefrontal"}, "ref": "run", "scope_epoch": "1"}}), "scope", "invalid_scope"),
+            (serde_json::json!({"scope": {"owner": {"kind": "reserved", "module_id": "prefrontal"}, "ref": "run", "scope_epoch": 1, "kind": "head"}}), "scope", "invalid_scope"),
+            (serde_json::json!({"scope": good, "parent_scope": {"ref": "head", "scope_epoch": 1}}), "parent_scope", "invalid_scope"),
+            // Valid principals that never own a session, and an empty module id.
+            (serde_json::json!({"scope": {"owner": {"kind": "direct"}, "ref": "run", "scope_epoch": 0}}), "scope", "invalid_scope"),
+            (serde_json::json!({"scope": {"owner": {"kind": "unverified"}, "ref": "run", "scope_epoch": 1}}), "scope", "invalid_scope"),
+            (serde_json::json!({"scope": {"owner": {"kind": "reserved", "module_id": ""}, "ref": "run", "scope_epoch": 1}}), "scope", "invalid_scope"),
+            (serde_json::json!({"scope": good, "parent_scope": {"owner": {"kind": "direct"}, "ref": "head", "scope_epoch": 1}}), "parent_scope", "invalid_scope"),
+            (serde_json::json!({"scope": good, "parent_scope": {"owner": {"kind": "unverified"}, "ref": "head", "scope_epoch": 1}}), "parent_scope", "invalid_scope"),
+        ] {
+            let body = answer(&PathBuf::new(), "private_content.query", &params).unwrap().body;
+            assert_eq!(body, invalid(field, reason), "{params}");
+            // `image.resolve` reads the same scope shapes, after its handle.
+            let mut image = params.clone();
+            if let Some(object) = image.as_object_mut() {
+                object.insert("handle".into(), "ih123".into());
+            }
+            let refused = answer(&PathBuf::new(), "image.resolve", &image).unwrap();
+            assert!(!refused.binary);
+            assert_eq!(refused.body, invalid(field, reason), "{image}");
+        }
+        for (params, field, reason) in [
+            (serde_json::json!({"scope": good}), "handle", "missing_field"),
+            (serde_json::json!({"handle": 1, "scope": good}), "handle", "invalid_type"),
+        ] {
+            let refused = answer(&PathBuf::new(), "image.resolve", &params).unwrap();
+            assert_eq!(refused.body, invalid(field, reason), "{params}");
+        }
+        // The exact shapes are read; with no fixture, the query answers unmarked and an image
+        // is unavailable.
+        for params in [
+            serde_json::json!({"scope": good}),
+            serde_json::json!({"scope": scope("prefrontal", "fedcba9876543210fedcba9876543210", 7), "parent_scope": good}),
+            // Epoch 0 is a present epoch for a linked parent as well.
+            serde_json::json!({"scope": scope("prefrontal", "run", 0), "parent_scope": scope("prefrontal", "head", 0)}),
+        ] {
+            let body = answer(&PathBuf::new(), "private_content.query", &params).unwrap().body;
+            assert_eq!(body, br#"{"private_content":false,"sources":[]}"#, "{params}");
+        }
+    }
+
+    #[test]
+    fn private_content_fixtures_match_the_whole_scope_and_parent() {
+        let root = fixture_root("scope-match");
+        let fixture = root.join("fixtures.json");
+        let head = scope("prefrontal", "0123456789abcdef0123456789abcdef", 1);
+        let flow = scope("basal", "0123456789abcdef0123456789abcdef", 1);
+        let marked = r#"{"private_content":true,"sources":["person_browser"]}"#;
+        std::fs::write(&fixture, serde_json::json!([{
+            "match": {"method": "private_content.query", "scope": head, "parent_scope": null}, "stdout": marked
+        }]).to_string()).unwrap();
+        let query = |params: serde_json::Value| answer(&fixture, "private_content.query", &params).unwrap().body;
+        assert_eq!(query(serde_json::json!({"scope": head})), marked.as_bytes());
+        // A flow sharing the head's ref and epoch is another scope, and so is the head named
+        // with a parent or at another epoch: each falls through to the default answer.
+        for params in [
+            serde_json::json!({"scope": flow}),
+            serde_json::json!({"scope": head, "parent_scope": flow}),
+            serde_json::json!({"scope": scope("prefrontal", "0123456789abcdef0123456789abcdef", 2)}),
+        ] {
+            assert_eq!(query(params), br#"{"private_content":true,"sources":[]}"#);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn image_resolution_fixtures_are_scoped_by_handle_and_answer_binary() {
         let root = fixture_root("image-fixtures");
@@ -616,12 +785,29 @@ mod tests {
         body.extend_from_slice(image);
         let stdout = STANDARD.encode(&body);
         std::fs::write(&path, serde_json::json!([{
-            "match":{"method":"image.resolve","scope_ref":"run","handle":"ih123"},"stdout":stdout
+            "match":{"method":"image.resolve","scope":scope("owner", "run", 1),
+                "parent_scope":scope("owner", "head", 1),"handle":"ih123"},"stdout":stdout
         }]).to_string()).unwrap();
-        let answered = answer(&path, "image.resolve", &serde_json::json!({"handle":"ih123","scope_ref":"run"})).unwrap();
+        let request = |handle: &str, run: serde_json::Value, parent: Option<serde_json::Value>| {
+            let mut params = serde_json::json!({"handle": handle, "scope": run});
+            if let Some(parent) = parent {
+                params["parent_scope"] = parent;
+            }
+            params
+        };
+        let answered = answer(&path, "image.resolve", &request("ih123", scope("owner", "run", 1), Some(scope("owner", "head", 1)))).unwrap();
         assert!(answered.binary);
         assert_eq!(answered.body, body);
-        for params in [serde_json::json!({"handle":"foreign","scope_ref":"run"}), serde_json::json!({"handle":"ih123","scope_ref":"foreign"})] {
+        // Another handle, or any part of either identity differing, releases no image bytes.
+        for params in [
+            request("foreign", scope("owner", "run", 1), Some(scope("owner", "head", 1))),
+            request("ih123", scope("owner", "foreign", 1), Some(scope("owner", "head", 1))),
+            request("ih123", scope("other", "run", 1), Some(scope("owner", "head", 1))),
+            request("ih123", scope("owner", "run", 2), Some(scope("owner", "head", 1))),
+            request("ih123", scope("owner", "run", 1), Some(scope("other", "head", 1))),
+            request("ih123", scope("owner", "run", 1), Some(scope("owner", "head", 2))),
+            request("ih123", scope("owner", "run", 1), None),
+        ] {
             let refused = answer(&path, "image.resolve", &params).unwrap();
             assert!(!refused.binary);
             assert_eq!(refused.body, br#"{"outcome":"image_unavailable"}"#);
@@ -652,7 +838,7 @@ mod tests {
             &PathBuf::new(),
             "private_content.query",
             &serde_json::json!({
-                "scope_ref": "run", "parent_scope_ref": "head"
+                "scope": scope("owner", "run", 1), "parent_scope": scope("owner", "head", 1)
             }),
         )
         .unwrap()
@@ -683,10 +869,10 @@ mod tests {
             std::fs::write(&fixture, serde_json::json!([{
                 "match": {"method": "private_content.query", "scope_ref": "test-session"}, "stdout": body
             }]).to_string()).unwrap();
-            let bytes = answer(&fixture, "private_content.query", &serde_json::json!({"scope_ref": "test-session"})).unwrap().body;
+            let bytes = answer(&fixture, "private_content.query", &serde_json::json!({"scope": scope("owner", "test-session", 1)})).unwrap().body;
             assert_eq!(bytes, body.as_bytes());
             if body.contains("signed_in_site") {
-                let fallback = answer(&fixture, "private_content.query", &serde_json::json!({"scope_ref": "other-scope"})).unwrap().body;
+                let fallback = answer(&fixture, "private_content.query", &serde_json::json!({"scope": scope("owner", "other-scope", 1)})).unwrap().body;
                 assert_eq!(fallback, br#"{"private_content":true,"sources":[]}"#);
             }
         }

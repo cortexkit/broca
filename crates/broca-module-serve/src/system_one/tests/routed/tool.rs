@@ -14,8 +14,7 @@ struct Unmarked;
 impl Asks for Unmarked {
     async fn marked(
         &self,
-        _: &str,
-        _: Option<&str>,
+        _: &broca_subc::StampedScope,
     ) -> Result<broca_subc::PrivateContent, broca_subc::PrivateContentError> {
         Ok(broca_subc::PrivateContent::unmarked())
     }

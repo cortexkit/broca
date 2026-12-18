@@ -26,8 +26,7 @@ pub struct NoPrivateContent;
 impl super::Asks for NoPrivateContent {
     async fn marked(
         &self,
-        _scope_ref: &str,
-        _parent_scope_ref: Option<&str>,
+        _scope: &broca_subc::StampedScope,
     ) -> Result<broca_subc::PrivateContent, broca_subc::PrivateContentError> {
         Err(broca_subc::PrivateContentError::Unanswered(
             "no Cerebellum behind this route".into(),

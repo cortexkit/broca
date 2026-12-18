@@ -57,11 +57,19 @@ impl Queries {
 impl Asks for Queries {
     async fn marked(
         &self,
-        scope: &str,
-        parent: Option<&str>,
+        scope: &broca_subc::StampedScope,
     ) -> Result<PrivateContent, PrivateContentError> {
-        assert_eq!(scope, "run");
-        assert_eq!(parent, Some("original-parent"));
+        let owner = |scope_ref: &str| {
+            subc_protocol::scope::ScopeParent::new(
+                subc_protocol::Principal::Reserved {
+                    module_id: "owner".into(),
+                },
+                scope_ref,
+                1,
+            )
+        };
+        assert_eq!(scope.scope(), &owner("run"));
+        assert_eq!(scope.parent(), Some(&owner("original-parent")));
         self.0
             .lock()
             .unwrap()

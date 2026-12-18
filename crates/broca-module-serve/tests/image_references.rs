@@ -26,9 +26,22 @@ const HANDLE: &str = "ih0123456789abcdef0123456789abcdef";
 #[derive(Default)]
 struct Cerebellum {
     replies: Mutex<HashMap<String, ImageReply>>,
-    calls: Mutex<Vec<(String, String, Option<String>)>>,
+    /// Each resolution's handle, scope and parent, as the daemon's scope-parent values.
+    calls: Mutex<Vec<(String, WireScope, Option<WireScope>)>>,
 }
 type ImageReply = Result<(String, Vec<u8>), ImageResolveError>;
+type WireScope = subc_protocol::scope::ScopeParent;
+
+/// The daemon's scope-parent value for a scope owned by `reserved:owner` at epoch 1.
+fn wire(scope_ref: &str) -> WireScope {
+    WireScope::new(
+        subc_protocol::Principal::Reserved {
+            module_id: "owner".into(),
+        },
+        scope_ref,
+        1,
+    )
+}
 
 impl Cerebellum {
     fn image(&self, handle: &str, mime: &str, bytes: Vec<u8>) {
@@ -44,13 +57,13 @@ impl ImageResolver for Cerebellum {
     async fn resolve(
         &self,
         handle: &str,
-        scope: &str,
-        parent: Option<&str>,
+        scope: &broca_subc::StampedScope,
     ) -> Result<ResolvedImage, ImageResolveError> {
-        self.calls
-            .lock()
-            .unwrap()
-            .push((handle.into(), scope.into(), parent.map(str::to_owned)));
+        self.calls.lock().unwrap().push((
+            handle.into(),
+            scope.scope().clone(),
+            scope.parent().cloned(),
+        ));
         let (content_type, bytes) = self
             .replies
             .lock()
@@ -319,8 +332,8 @@ async fn image_reference_resolves_for_clef_and_same_key_replays_after_handle_exp
         calls,
         vec![(
             HANDLE.into(),
-            "stamped-scope".into(),
-            Some("stamped-parent".into())
+            wire("stamped-scope"),
+            Some(wire("stamped-parent"))
         )]
     );
     let bodies = rig.provider.0.lock().unwrap().clone();
@@ -383,6 +396,51 @@ async fn image_reference_refusals_are_fixed_class_and_write_nothing() {
     }
 }
 
+/// A stamp whose linked parent cannot be named resolves nothing: the image is available, but no
+/// resolution is asked for, no bytes are used and the call is refused as an unavailable image.
+#[tokio::test]
+async fn image_reference_with_an_unverifiable_stamp_resolves_nothing() {
+    let without_parent = {
+        let mut send = scope(false);
+        if let SendScope::Stamped(bind) = &mut send {
+            bind.parent = None;
+        }
+        send
+    };
+    let unknown_parent_owner = {
+        let mut send = scope(false);
+        if let SendScope::Stamped(bind) = &mut send {
+            bind.parent.as_mut().unwrap().owner =
+                BindPrincipal::Unknown(json!({"kind": "operator"}));
+        }
+        send
+    };
+    let parent_owned_by = |owner: BindPrincipal| {
+        let mut send = scope(false);
+        if let SendScope::Stamped(bind) = &mut send {
+            bind.parent.as_mut().unwrap().owner = owner;
+        }
+        send
+    };
+    // A linked parent owned by an unknown principal kind, or by a valid principal that never
+    // owns a session.
+    for send in [
+        without_parent,
+        unknown_parent_owner,
+        parent_owned_by(BindPrincipal::Direct),
+        parent_owned_by(BindPrincipal::Unverified),
+    ] {
+        let rig = rig();
+        let refusal = tool(&rig, arguments(CLEF, json!([{"handle":HANDLE}])), &send)
+            .await
+            .unwrap_err();
+        assert_eq!(refusal["code"], "image_unavailable");
+        assert_eq!(refusal["detail"]["field"], "items[0].images[0]");
+        assert!(rig.source.calls.lock().unwrap().is_empty());
+        assert_nothing_written(&rig);
+    }
+}
+
 #[tokio::test]
 async fn image_reference_scope_and_attachment_admission_precede_resolution() {
     let rig = rig();
@@ -415,7 +473,10 @@ async fn image_reference_scope_and_attachment_admission_precede_resolution() {
     )
     .await
     .unwrap();
-    assert_eq!(rig.source.calls.lock().unwrap()[0].2, None);
+    // A flow names its own stamped scope and never its linked parent.
+    let calls = rig.source.calls.lock().unwrap().clone();
+    assert_eq!(calls[0].1, wire("stamped-scope"));
+    assert_eq!(calls[0].2, None);
 }
 
 #[tokio::test]

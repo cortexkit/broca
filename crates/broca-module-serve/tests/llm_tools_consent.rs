@@ -986,8 +986,7 @@ struct Marked;
 impl Asks for Marked {
     async fn marked(
         &self,
-        _: &str,
-        _: Option<&str>,
+        _: &broca_subc::StampedScope,
     ) -> Result<broca_subc::PrivateContent, broca_subc::PrivateContentError> {
         Ok(broca_subc::PrivateContent {
             marked: true,
@@ -1880,8 +1879,7 @@ impl Answering {
 impl Asks for Answering {
     async fn marked(
         &self,
-        _: &str,
-        _: Option<&str>,
+        _: &broca_subc::StampedScope,
     ) -> Result<broca_subc::PrivateContent, broca_subc::PrivateContentError> {
         self.0
             .lock()
