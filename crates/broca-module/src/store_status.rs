@@ -2438,7 +2438,15 @@ impl<B: SessionBackend> SendLookup<'_, '_, B> {
             .await?
             .into_iter()
             .find(|id| crate::send_fate::sender_base(id).is_none())
-            .unwrap_or_else(|| crate::send_fate::fresh_keyed_run_id(self.source.head(), send_id)))
+            .unwrap_or_else(|| self.fresh_run_id(send_id)))
+    }
+
+    fn fresh_run_id(&self, send_id: &str) -> RunId {
+        crate::send_fate::fresh_keyed_run_id(
+            self.source.head(),
+            send_id,
+            self.source.deletion_generation,
+        )
     }
 
     /// Resolve a module's own receipt first. If the unqualified key belongs to someone else,
@@ -2471,7 +2479,7 @@ impl<B: SessionBackend> SendLookup<'_, '_, B> {
                 occupied = true;
             }
         }
-        let base = crate::send_fate::fresh_keyed_run_id(self.source.head(), send_id);
+        let base = self.fresh_run_id(send_id);
         if occupied || self.steer(send_id).await?.is_some() {
             Ok(crate::send_fate::qualified_sender_run_id(&base, sender))
         } else {

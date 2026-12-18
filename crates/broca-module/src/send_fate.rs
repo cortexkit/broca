@@ -4,9 +4,7 @@
 use broca_protocol::{BindPrincipal, RunId};
 use broca_session_store::head::Head;
 
-/// A session's permanent identity separates sends in recreated chats without changing a run
-/// when the chat is restored. The version tag separates new inputs from the legacy hash, where
-/// a caller could have used the lineage text as part of its key.
+/// The lineage encoding recognized when looking up a previously recorded receipt.
 pub(crate) fn lineage_keyed_run_id(head: &Head, send_id: &str) -> RunId {
     let triple = &head.triple;
     let (root, harness, session) = (&triple.project_root, &triple.harness, &triple.session);
@@ -19,9 +17,10 @@ pub(crate) fn lineage_keyed_run_id(head: &Head, send_id: &str) -> RunId {
     ))
 }
 
-/// Nothing is written under a new derivation until deployed readers can find its receipts.
-pub(crate) fn fresh_keyed_run_id(head: &Head, send_id: &str) -> RunId {
-    legacy_keyed_run_id(head, send_id)
+/// Allocate an ID for a key with no recorded receipt. An untouched head may be discarded, but
+/// only a durable deletion advances the address's generation.
+pub(crate) fn fresh_keyed_run_id(head: &Head, send_id: &str, generation: u64) -> RunId {
+    generation_keyed_run_id(head, send_id, generation)
 }
 
 /// A deletion marker separates reused addresses without depending on a provisional head's ID.

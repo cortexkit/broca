@@ -239,6 +239,94 @@ async fn an_empty_send_id_reads_and_retries_a_generation_receipt() {
 }
 
 #[tokio::test]
+async fn a_never_deleted_address_uses_the_exact_legacy_run_id() {
+    let mut rig = Rig::start("never-deleted-key", vec![text_step("a", "answer")]).await;
+    rig.bind_session(1, Principal::Direct).await;
+    let send_id = "first-key";
+    let expected = legacy_id(&rig.key, send_id);
+    let reply = rig.result(1, "session.send", keyed_params(send_id)).await;
+    assert_eq!(reply["run_id"], expected);
+    rig.settled(&expected).await;
+}
+
+#[tokio::test]
+async fn a_refused_first_send_after_deletion_retries_the_same_admission() {
+    use broca_records::session_storage::{session_storage_class, StorageClass};
+    use broca_session_store::{
+        backend::{LocalBackend, SessionAddr},
+        head::SessionTriple,
+        keys::DeploymentKey,
+        session::Session,
+    };
+
+    let mut rig = Rig::start_with_billing(
+        "refused-recreated-send",
+        vec![text_step("a", "original"), text_step("b", "recreated")],
+        ReadyProvider::default(),
+        None,
+        None,
+        false,
+        true,
+    )
+    .await;
+    rig.install_retention();
+    rig.bind_session(1, Principal::Direct).await;
+    let send_id = "reused-key";
+    let first = rig.result(1, "session.send", keyed_params(send_id)).await;
+    let first_id = first["run_id"].as_str().unwrap();
+    rig.settled(first_id).await;
+    rig.delete_settled_session(1).await;
+
+    *rig.admission_ids.lock().unwrap() = Some(Vec::new());
+    let refusal = rig.refused(1, "session.send", keyed_params(send_id)).await;
+    assert_eq!(refusal, "account_selection_final");
+    assert_eq!(
+        rig.requests.lock().unwrap().len(),
+        1,
+        "refused before the model"
+    );
+    let addr = broca_core::session_addr(&rig.key);
+    broca_test_support::wait_until("the refused send's provisional head is gone", || async {
+        let slot = rig.registry.slot_state(&rig.key);
+        let stored = session_storage_class(&rig.dir, &addr).unwrap();
+        if slot.is_none() && stored.is_none() {
+            Ok(())
+        } else {
+            Err(format!("slot: {slot:?}; storage: {stored:?}"))
+        }
+    })
+    .await;
+
+    let retried = rig.result(1, "session.send", keyed_params(send_id)).await;
+    let run_id = retried["run_id"].as_str().unwrap();
+    assert_ne!(run_id, first_id, "real deletion changed the ID");
+    rig.settled(run_id).await;
+    let admitted = rig.admission_ids.lock().unwrap().clone().unwrap();
+    assert_eq!(
+        admitted,
+        [run_id, run_id],
+        "refusal did not change admission"
+    );
+    assert_eq!(rig.requests.lock().unwrap().len(), 2);
+
+    let view = Session::view(
+        LocalBackend::new(StorageClass::Ordinary.store_root(&rig.dir)),
+        SessionAddr(addr),
+        &SessionTriple {
+            project_root: rig.key.project_root.display().to_string(),
+            harness: rig.key.harness.clone(),
+            session: rig.key.session.clone(),
+        },
+        &DeploymentKey::new(1, &[7; 32]),
+    )
+    .await
+    .unwrap();
+    let started = view.find_run_start(run_id).await.unwrap().unwrap();
+    let decision = started.auth_selection.unwrap();
+    assert_eq!(decision["account_decision"]["admission_id"], admitted[0]);
+}
+
+#[tokio::test]
 async fn a_retry_of_the_creating_send_gets_the_same_run_id_before_start_is_durable() {
     let mut rig = Rig::start("first-key-retry", vec![text_step("a", "answer")]).await;
     rig.bind_session(1, Principal::Direct).await;

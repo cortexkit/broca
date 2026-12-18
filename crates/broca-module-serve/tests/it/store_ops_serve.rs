@@ -118,6 +118,8 @@ struct StoreLoop {
     provider: broca_core::provider::StubProvider,
     gate: Option<Arc<app_readers::RunGate>>,
     admission_gate: Arc<app_readers::RunGate>,
+    /// When armed, records fresh admissions and refuses the first before starting its run.
+    admission_ids: Arc<std::sync::Mutex<Option<Vec<String>>>>,
     requests: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
     compaction: Arc<ReadyProvider>,
     /// The display marks every send's run records, as admission would have checked them.
@@ -165,6 +167,41 @@ impl RunExecutor for StoreLoop {
             ..
         } = job;
         self.admission_gate.wait_if_held().await;
+        if matches!(mode, StoreRunMode::Fresh) {
+            if let Some(admission_ids) = self.admission_ids.lock().unwrap().as_mut() {
+                let admission_id = broca_module_serve::account_routing::admission_id(&req.run_id.0);
+                let refuse = admission_ids.is_empty();
+                admission_ids.push(admission_id.clone());
+                if refuse {
+                    return StoreRunEnd {
+                        parts,
+                        result: Err(StoreRunError::Admission(
+                            broca_core::RunError::AccountSelectionRefused(
+                                broca_core::AccountSelectionRefusal {
+                                    routing_code: "account_not_authorized".into(),
+                                    retry_after_s: None,
+                                    resets_at_ms: None,
+                                    routing_detail: None,
+                                    decision_id: Some("fixture-decision".into()),
+                                    class: broca_protocol::ErrorClass::Permanent,
+                                },
+                            ),
+                        )),
+                    };
+                }
+                control.auth_selection = Some(
+                    serde_json::from_value(json!({
+                        "credential_id": "oauth:stub:fixture",
+                        "account_decision": {
+                            "path": "routed",
+                            "admission_id": admission_id,
+                            "decision_id": "fixture-decision",
+                        },
+                    }))
+                    .unwrap(),
+                );
+            }
+        }
         if Self::compacts(&control) {
             control.new_log_compaction_plan_version =
                 Some(broca_core::compaction_v2::conditions::RECORDED_PLAN_VERSION);
@@ -299,6 +336,7 @@ struct Rig {
     corr: u64,
     requests: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
     admission_gate: Arc<app_readers::RunGate>,
+    admission_ids: Arc<std::sync::Mutex<Option<Vec<String>>>>,
 }
 
 impl Drop for Rig {
@@ -360,10 +398,12 @@ impl Rig {
         broca_core::media_uploads::create_upload_directories(&dir).unwrap();
         let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
         let admission_gate = app_readers::RunGate::disarmed();
+        let admission_ids = Arc::new(std::sync::Mutex::new(None));
         let executor: Arc<dyn RunExecutor> = Arc::new(StoreLoop {
             provider: broca_core::provider::StubProvider::new(steps),
             gate,
             admission_gate: admission_gate.clone(),
+            admission_ids: admission_ids.clone(),
             requests: requests.clone(),
             compaction: Arc::new(compaction),
             attempts,
@@ -417,6 +457,7 @@ impl Rig {
             corr: 1,
             requests,
             admission_gate,
+            admission_ids,
         }
     }
 
@@ -1380,6 +1421,77 @@ async fn delete_reaches_the_store_for_the_operator_only() {
         "the session can't be deleted: a run's spend is not exported yet"
     );
     rig.assert_store_only();
+}
+
+#[tokio::test]
+async fn recreated_session_with_the_same_send_id_exports_both_model_calls() {
+    let mut rig = Rig::start_with_billing(
+        "recreated-session-usage",
+        vec![
+            text_step("a1", "first answer"),
+            text_step("a2", "second answer"),
+        ],
+        ReadyProvider::default(),
+        None,
+        None,
+        false,
+        true,
+    )
+    .await;
+    rig.install_retention();
+    rig.bind_session(1, Principal::Direct).await;
+    let store = broca_store::SqliteStore::open(rig.dir.join("store.db")).unwrap();
+    let mut runs = Vec::new();
+
+    for call_count in 1..=2 {
+        let sent = rig
+            .result(
+                1,
+                "session.send",
+                json!({
+                    "send_id": "same-message", "client_message_id": "same-message",
+                    "prompt": "synthetic prompt", "model": {"provider": "stub", "model": "m"},
+                }),
+            )
+            .await;
+        let run_id = sent["run_id"].as_str().expect("send admitted a run");
+        let digest = run_id.strip_prefix("run-sid-").expect("keyed run prefix");
+        assert!(!digest.is_empty() && digest.bytes().all(|byte| byte.is_ascii_alphanumeric()));
+        rig.settled(run_id).await;
+        let status = rig
+            .result(1, "session.send_status", json!({"send_id": "same-message"}))
+            .await;
+        assert_eq!(status["reason"], "completed", "{status}");
+        assert_eq!(status["run_id"], run_id, "{status}");
+        assert_eq!(rig.requests.lock().unwrap().len(), call_count);
+        if let Some(old_run) = runs.last() {
+            assert_ne!(run_id, old_run);
+            let code = rig
+                .refused(1, "run.result", json!({"run_id": old_run}))
+                .await;
+            assert!(matches!(code.as_str(), "expired" | "unknown_run"), "{code}");
+        }
+        runs.push(run_id.to_owned());
+
+        // Deletion removes the send's durable idempotency state, not the exported facts.
+        rig.delete_settled_session(1).await;
+
+        let page = store.read_export_page(None, 10).unwrap();
+        assert_eq!(
+            page.facts.len(),
+            call_count,
+            "each completed model call should leave a distinct usage fact"
+        );
+        let segments: Vec<_> = page
+            .facts
+            .iter()
+            .map(|fact| fact.segment.as_session().expect("a session usage fact"))
+            .collect();
+        assert!(segments.iter().map(|segment| &segment.run_id.0).eq(&runs));
+        if let [first, second] = segments.as_slice() {
+            assert_ne!(first.fact_id, second.fact_id);
+        }
+    }
 }
 
 /// `session.tag_map` reaches the store through the serve path on the operator's own route only:
