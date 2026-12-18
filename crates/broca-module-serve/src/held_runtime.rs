@@ -303,6 +303,7 @@ impl HeldRuntime {
         feed: Arc<dyn LateResultsFeed>,
         withdraw: Arc<dyn WithdrawTransport>,
         resumer: Arc<dyn HeldRunResumer>,
+        cut_policy: broca_subc::content_v1::ToolResultCutPolicy,
     ) -> Result<Arc<Self>, String> {
         let path = state_root.join(LATE_RESULTS_DB);
         let (store, needs_rebuild) = open_or_recreate(&path)?;
@@ -310,7 +311,9 @@ impl HeldRuntime {
         let slots = HeldSlots::new();
         let withdrawals = HeldWithdrawals::new(store.clone(), withdraw);
         slots.with_withdrawals(withdrawals.clone());
-        let mapper: Arc<EntryMapper> = Arc::new(broca_subc::late_entry_tool_result);
+        let mapper: Arc<EntryMapper> = Arc::new(move |id, entry| {
+            broca_subc::late_entry_tool_result_with_cut(id, entry, cut_policy.enabled())
+        });
         let delivery: Arc<dyn HeldDelivery> =
             Arc::new(SlotDelivery::new(Arc::clone(&slots), resumer, mapper));
         let intake = LateResultsIntake::new(Arc::clone(&store), consumer_module, delivery, feed);

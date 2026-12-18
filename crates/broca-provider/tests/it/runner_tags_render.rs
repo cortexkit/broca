@@ -82,6 +82,8 @@ fn prompt(with_tags: bool) -> Vec<Message> {
                         output: ToolOutput::Text {
                             text: "found it".into(),
                         },
+                        cut: None,
+                        provider_error_code: None,
                         is_error: false,
                     }),
                     ContentBlock::ToolResult(ToolResult {
@@ -89,6 +91,8 @@ fn prompt(with_tags: bool) -> Vec<Message> {
                         output: ToolOutput::Json {
                             value: serde_json::json!({"hits": 2}).into(),
                         },
+                        cut: None,
+                        provider_error_code: None,
                         is_error: false,
                     }),
                 ],

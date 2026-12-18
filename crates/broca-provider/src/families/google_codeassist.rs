@@ -828,6 +828,8 @@ mod tests {
                 vec![ContentBlock::ToolResult(broca_protocol::ToolResult {
                     tool_call_id: ToolCallId("call_0".into()),
                     output: broca_protocol::ToolOutput::Text { text: "ok".into() },
+                    cut: None,
+                    provider_error_code: None,
                     is_error: false,
                 })],
             )
@@ -1032,6 +1034,8 @@ mod tests {
                     ContentBlock::ToolResult(ToolResult {
                         tool_call_id: ToolCallId("call_lookup".into()),
                         output: ToolOutput::Text { text: "ok".into() },
+                        cut: None,
+                        provider_error_code: None,
                         is_error: false,
                     }),
                     ContentBlock::Text {

@@ -205,6 +205,8 @@ fn answered_in(run: &str, id: &str, batch_id: &str) -> [Record; 2] {
                 output: ToolOutput::Text {
                     text: "done".into(),
                 },
+                cut: None,
+                provider_error_code: None,
                 is_error: false,
             },
             finished_at_ms: None,

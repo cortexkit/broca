@@ -135,6 +135,8 @@ impl Intake {
                         output: ToolOutput::Text {
                             text: "late answer".into(),
                         },
+                        cut: None,
+                        provider_error_code: None,
                         is_error: false,
                     })
                 }),

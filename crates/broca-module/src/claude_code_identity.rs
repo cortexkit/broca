@@ -626,6 +626,8 @@ mod tests {
                     output: broca_protocol::ToolOutput::Text {
                         text: "done".into(),
                     },
+                    cut: None,
+                    provider_error_code: None,
                     is_error: false,
                 },
             )],

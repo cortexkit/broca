@@ -435,6 +435,8 @@ fn tool_result(
             vec![ContentBlock::ToolResult(ToolResult {
                 tool_call_id: ToolCallId(call_id.to_owned()),
                 output,
+                cut: None,
+                provider_error_code: None,
                 is_error,
             })],
         ),

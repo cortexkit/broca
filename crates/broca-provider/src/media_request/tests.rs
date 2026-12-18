@@ -433,6 +433,8 @@ impl Fixture {
                         media: self.media.clone(),
                     }],
                 },
+                cut: None,
+                provider_error_code: None,
                 is_error: false,
             })],
         )

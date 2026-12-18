@@ -509,6 +509,8 @@ impl<B: SessionBackend> Session<B> {
                         result: ToolResult {
                             tool_call_id: id.clone(),
                             output: ToolOutput::error(text),
+                            cut: None,
+                            provider_error_code: None,
                             is_error: true,
                         },
                         finished_at_ms: Some(now_ms),

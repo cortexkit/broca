@@ -236,6 +236,8 @@ impl Shape {
                             })
                             .collect(),
                     },
+                    cut: None,
+                    provider_error_code: None,
                     is_error: result.is_error,
                 }),
             })
@@ -303,6 +305,8 @@ mod tests {
                             },
                         ],
                     },
+                    cut: None,
+                    provider_error_code: None,
                     is_error: true,
                 }),
             ],

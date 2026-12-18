@@ -174,6 +174,8 @@ fn run_with_tool_turns(calls: &[&str]) -> Vec<Record> {
                 output: ToolOutput::Text {
                     text: format!("result of {call}").into(),
                 },
+                cut: None,
+                provider_error_code: None,
                 is_error: false,
             },
             finished_at_ms: Some(3),

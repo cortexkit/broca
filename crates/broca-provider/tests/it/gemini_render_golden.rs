@@ -70,6 +70,8 @@ pub(crate) fn fixed_request() -> CallOptions {
                 output: ToolOutput::Text {
                     text: "14:32".into(),
                 },
+                cut: None,
+                provider_error_code: None,
                 is_error: false,
             })],
         },
@@ -137,6 +139,8 @@ fn json_tool_result_request(value: Value) -> CallOptions {
                 output: ToolOutput::Json {
                     value: value.into(),
                 },
+                cut: None,
+                provider_error_code: None,
                 is_error: false,
             })],
         },
@@ -187,6 +191,8 @@ fn two_tool_turn_request(first_id: &str, second_id: &str) -> CallOptions {
                 output: ToolOutput::Text {
                     text: "search-result".into(),
                 },
+                cut: None,
+                provider_error_code: None,
                 is_error: false,
             })],
         },
@@ -219,6 +225,8 @@ fn two_tool_turn_request(first_id: &str, second_id: &str) -> CallOptions {
                 output: ToolOutput::Text {
                     text: "read-result".into(),
                 },
+                cut: None,
+                provider_error_code: None,
                 is_error: false,
             })],
         },

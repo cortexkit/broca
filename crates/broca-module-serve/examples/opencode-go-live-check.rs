@@ -466,6 +466,8 @@ fn append_tool_results(
                 output: ToolOutput::Json {
                     value: value.into(),
                 },
+                cut: None,
+                provider_error_code: None,
                 is_error: false,
             })],
         ));
@@ -497,6 +499,8 @@ fn append_dry_run_tool_exchange(
             output: ToolOutput::Json {
                 value: value.into(),
             },
+            cut: None,
+            provider_error_code: None,
             is_error: false,
         })],
     ));

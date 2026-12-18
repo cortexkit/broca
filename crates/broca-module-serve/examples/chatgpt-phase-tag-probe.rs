@@ -161,6 +161,8 @@ fn tool_results(content: &[ContentBlock]) -> Option<Message> {
                 output: ToolOutput::Text {
                     text: TOOL_OUTPUT.into(),
                 },
+                cut: None,
+                provider_error_code: None,
                 is_error: false,
             })),
             _ => None,

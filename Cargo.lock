@@ -740,6 +740,7 @@ dependencies = [
  "cortexkit-role-tool-provider-conformance",
  "futures",
  "serde",
+ "serde_jcs",
  "serde_json",
  "sha2",
  "subc-client-rs",

@@ -155,6 +155,8 @@ impl ToolPlane for Aft {
             output: ToolOutput::Text {
                 text: TOOL_TEXT.into(),
             },
+            cut: None,
+            provider_error_code: None,
             is_error: false,
         })
     }

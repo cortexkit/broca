@@ -239,6 +239,8 @@ fn broca_request(case: &Value) -> CallOptions {
                     output: ToolOutput::Text {
                         text: block["content"].as_str().unwrap().to_string().into(),
                     },
+                    cut: None,
+                    provider_error_code: None,
                     is_error: false,
                 })),
                 other => panic!("no broca form for a {other} block"),

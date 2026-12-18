@@ -437,6 +437,8 @@ impl Gen for ToolResult {
         ToolResult {
             tool_call_id: gen(g),
             output: gen(g),
+            cut: None,
+            provider_error_code: None,
             is_error: gen(g),
         }
     }

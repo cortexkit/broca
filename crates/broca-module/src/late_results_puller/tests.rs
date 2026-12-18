@@ -2835,6 +2835,8 @@ async fn a_delivery_that_times_out_is_delivered_from_its_pin_and_acked() {
             output: broca_protocol::ToolOutput::Text {
                 text: "late".into(),
             },
+            cut: None,
+            provider_error_code: None,
             is_error: false,
         })
     });

@@ -418,10 +418,20 @@ pub fn late_entry_tool_result(
     tool_call_id: &broca_protocol::ToolCallId,
     entry: &cortexkit_role_tool_provider::late_results::LateEntry,
 ) -> Option<broca_protocol::ToolResult> {
+    late_entry_tool_result_with_cut(tool_call_id, entry, false)
+}
+
+pub fn late_entry_tool_result_with_cut(
+    tool_call_id: &broca_protocol::ToolCallId,
+    entry: &cortexkit_role_tool_provider::late_results::LateEntry,
+    cut_enabled: bool,
+) -> Option<broca_protocol::ToolResult> {
     use cortexkit_role_tool_provider::late_results::EntryKind;
     let error = |message: String| broca_protocol::ToolResult {
         tool_call_id: tool_call_id.clone(),
         output: broca_protocol::ToolOutput::error(message),
+        cut: None,
+        provider_error_code: None,
         is_error: true,
     };
     let unknown =
@@ -437,12 +447,16 @@ pub fn late_entry_tool_result(
                 match serde_json::from_value::<cortexkit_role_tool_provider::result::ToolResult>(
                     body.clone(),
                 ) {
-                    Ok(reply) => crate::content_v1::map_content_v1_result(tool_call_id, &reply)
-                        .unwrap_or_else(|problem| {
-                            unknown(&format!(
-                                "its provider settled the call with an unreadable result: {problem}"
-                            ))
-                        }),
+                    Ok(reply) => crate::content_v1::map_content_v1_result_with_cut(
+                        tool_call_id,
+                        &reply,
+                        cut_enabled,
+                    )
+                    .unwrap_or_else(|problem| {
+                        unknown(&format!(
+                            "its provider settled the call with an unreadable result: {problem}"
+                        ))
+                    }),
                     Err(problem) => unknown(&format!(
                         "its provider settled the call with an unreadable result: {problem}"
                     )),
@@ -860,6 +874,24 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn late_result_cut_measures_only_the_negotiated_payload() {
+        let id = broca_protocol::ToolCallId("late".into());
+        let kept = "q\n".repeat(2_000);
+        let mut entry = settled("result");
+        entry.result = Some(
+            json!({"content":[{"type":"text","text":format!("{kept}q\n")}],
+            "structuredContent":{"long":"ignored".repeat(20_000)}}),
+        );
+        let cut = late_entry_tool_result_with_cut(&id, &entry, true).unwrap();
+        assert_eq!(cut.cut, Some(broca_protocol::content::ResultCut::new(1, 2)));
+        assert_eq!(
+            cut.output.model_text().strip_prefix(&kept),
+            Some("[The runner cut this result: 1 more lines (2 bytes) were left out.]")
+        );
+        assert!(late_entry_tool_result(&id, &entry).unwrap().cut.is_none());
     }
 
     #[test]

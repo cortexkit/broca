@@ -43,6 +43,8 @@ fn read_result(id: &str, text: &str) -> Message {
         vec![ContentBlock::ToolResult(ToolResult {
             tool_call_id: ToolCallId(id.into()),
             output: ToolOutput::Text { text: text.into() },
+            cut: None,
+            provider_error_code: None,
             is_error: false,
         })],
     )

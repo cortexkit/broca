@@ -1671,6 +1671,8 @@ mod tests {
         ContentBlock::ToolResult(ToolResult {
             tool_call_id: ToolCallId(id.to_string()),
             output,
+            cut: None,
+            provider_error_code: None,
             is_error: false,
         })
     }

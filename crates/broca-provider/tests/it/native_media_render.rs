@@ -38,6 +38,8 @@ fn request(media: &MediaRef, role: Role, is_error: bool) -> CallOptions {
     let content = if role == Role::Tool {
         vec![ContentBlock::ToolResult(ToolResult {
             tool_call_id: ToolCallId("call".into()),
+            cut: None,
+            provider_error_code: None,
             is_error,
             output: ToolOutput::Parts {
                 parts: vec![
@@ -227,6 +229,8 @@ fn media_only_and_marker_only_results_keep_their_parts() {
                     output: ToolOutput::Parts {
                         parts: parts.clone(),
                     },
+                    cut: None,
+                    provider_error_code: None,
                     is_error: true,
                 })],
             )]);

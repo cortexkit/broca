@@ -240,6 +240,7 @@ pub struct Gate {
     /// The view broca runs on; `None` when the daemon has no gate and broca read its file.
     applied: Mutex<Option<Applied>>,
     startup_at: Mutex<Option<Instant>>,
+    tool_result_cut: broca_subc::content_v1::ToolResultCutPolicy,
 }
 
 /// How [`wait_for_settings`] ended.
@@ -342,11 +343,15 @@ where
                         tracing::info!(target: "config", generation = view.generation,
                             status = view.status.as_str(), "starting from the daemon's settings");
                         crate::transport_config::set_managed(force_https(&view.effective));
+                        let tool_result_cut =
+                            broca_subc::content_v1::ToolResultCutPolicy::default();
+                        tool_result_cut.set(cut_tool_results(&view.effective));
                         let gate = Gate {
                             calls,
                             schema,
                             user_file: Some(user_file.to_owned()),
                             startup_at: Mutex::new(None),
+                            tool_result_cut,
                             applied: Mutex::new(Some(Applied {
                                 effective: view.effective.clone(),
                                 generation: view.generation,
@@ -487,7 +492,12 @@ impl Gate {
             user_file: None,
             applied: Mutex::new(None),
             startup_at: Mutex::new(None),
+            tool_result_cut: Default::default(),
         })
+    }
+
+    pub fn tool_result_cut_policy(&self) -> broca_subc::content_v1::ToolResultCutPolicy {
+        self.tool_result_cut.clone()
     }
 
     /// Record when this process began, for the first successful READY acknowledgement.
@@ -609,6 +619,7 @@ impl Gate {
             user_file: self.user_file.clone(),
             applied: Mutex::new(self.applied.lock().unwrap().clone()),
             startup_at: Mutex::new(*self.startup_at.lock().unwrap()),
+            tool_result_cut: self.tool_result_cut.clone(),
         })
     }
 
@@ -751,6 +762,7 @@ impl Gate {
                 return InPlace::WaitsForRestart;
             }
             crate::transport_config::set_managed(force_https(&view.effective));
+            self.tool_result_cut.set(cut_tool_results(&view.effective));
             applied.effective = view.effective.clone();
             applied.generation = view.generation;
             applied.attempt = view.attempt;
@@ -780,6 +792,7 @@ impl Gate {
             return;
         }
         crate::transport_config::set_managed(force_https(&view.effective));
+        self.tool_result_cut.set(cut_tool_results(&view.effective));
         applied.waiting_restart =
             restart_fields_changed(self.schema, &applied.started, &view.effective);
         applied.effective = view.effective;
@@ -848,6 +861,13 @@ fn restart_fields_changed(schema: &Schema, old: &Value, new: &Value) -> Vec<Stri
 fn force_https(effective: &Value) -> bool {
     effective
         .get("chatgpt_force_https")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn cut_tool_results(effective: &Value) -> bool {
+    effective
+        .pointer("/tool_results/cut")
         .and_then(Value::as_bool)
         .unwrap_or(false)
 }

@@ -4,10 +4,31 @@
 //! decoding a reply with the role's types; reply shape alone is not negotiation.
 
 use base64::{engine::general_purpose::STANDARD, Engine};
-use broca_protocol::{ToolCallId, ToolResult};
+use broca_protocol::{ToolCallId, ToolOutput, ToolResult};
+use cortexkit_role_llm_runner::tool_result_limit::{self, ResultCut};
 use cortexkit_role_tool_provider::result::{self, ContentPart};
+use serde_json::Value;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 pub(crate) use broca_protocol::content::dropped_media_notice;
+
+/// Shared by the settings gate, the tool plane and the late-result mapper. Each answer
+/// samples it at intake, not when its call is sent or its stored output rendered.
+#[derive(Clone, Debug, Default)]
+pub struct ToolResultCutPolicy(Arc<AtomicBool>);
+
+impl ToolResultCutPolicy {
+    pub fn enabled(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    pub fn set(&self, enabled: bool) {
+        self.0.store(enabled, Ordering::Relaxed);
+    }
+}
 
 pub(crate) fn json_dump_text_bytes<'a>(
     tool_name: &str,
@@ -120,18 +141,35 @@ pub fn map_content_v1_result(
     id: &ToolCallId,
     reply: &result::ToolResult,
 ) -> Result<ToolResult, MapError> {
+    map_content_v1_result_with_cut(id, reply, false)
+}
+
+pub fn map_content_v1_result_with_cut(
+    id: &ToolCallId,
+    reply: &result::ToolResult,
+    cut_enabled: bool,
+) -> Result<ToolResult, MapError> {
+    map_content_v1_intake(id, reply, cut_enabled).map(|(result, _)| result)
+}
+
+/// Alongside the stored result, return the normalized input for optional media capture.
+/// Keeping both from the same reply prevents media capture from restoring cut text.
+pub(crate) fn map_content_v1_intake(
+    id: &ToolCallId,
+    reply: &result::ToolResult,
+    cut_enabled: bool,
+) -> Result<(ToolResult, Option<Value>), MapError> {
     if reply.held().is_some() {
         return Err(MapError::ProviderHeld);
     }
-    let bytes = result::model_visible_bytes(reply);
-    // The shared model-visible limit is 51,200 bytes, but this mapper still applies the
-    // earlier rule and discards only a result over 65,536 bytes (llm-runner §11.3.1 lets a
-    // runner keep it until it switches to cutting oversized results).
-    if bytes > cortexkit_role_llm_runner::tool_result_limit::LEGACY_DISCARD_BYTES {
-        return Ok(size_error_result(
-            id,
-            cortexkit_role_llm_runner::tool_result_limit::SizeError::new(bytes),
-        ));
+    if !cut_enabled {
+        let bytes = result::model_visible_bytes(reply);
+        if bytes > tool_result_limit::LEGACY_DISCARD_BYTES {
+            return Ok((
+                size_error_result(id, tool_result_limit::SizeError::new(bytes)),
+                None,
+            ));
+        }
     }
     result::validate(reply).map_err(MapError::Invalid)?;
     for part in &reply.content {
@@ -139,8 +177,102 @@ pub fn map_content_v1_result(
             STANDARD.decode(&image.data).map_err(MapError::ImageData)?;
         }
     }
+    if cut_enabled {
+        let mut reply = reply.clone();
+        if let Some(cut) = tool_result_limit::cut(&mut reply) {
+            let provider_error_code = reply.error_code.clone();
+            // Unknown parts count as canonical JSON and stay whole when they fit. Make them
+            // text only after measuring and cutting, so media capture won't mistake their data
+            // for a known attachment type.
+            for part in &mut reply.content {
+                if let ContentPart::Unknown(value) = part {
+                    *part = ContentPart::text(
+                        serde_jcs::to_string(value).expect("a JSON value has a canonical form"),
+                    );
+                }
+            }
+            let raw = serde_json::to_value(&reply).expect("tool results serialize as JSON");
+            let mut mapped = result_from_cut(id, &reply, cut);
+            mapped.provider_error_code = provider_error_code;
+            return Ok((mapped, Some(raw)));
+        }
+    }
     let raw = serde_json::to_value(reply).expect("tool results serialize as JSON");
-    Ok(crate::subc_plane::map_legacy_call_tool_result(id, &raw))
+    Ok((
+        crate::subc_plane::map_legacy_call_tool_result(id, &raw),
+        Some(raw),
+    ))
+}
+
+/// Maps a cut legacy body as canonical JSON text (or the original string), not as a
+/// negotiated result inferred from the body's members.
+pub(crate) fn cut_legacy_result(id: &ToolCallId, raw: &Value) -> Option<ToolResult> {
+    let (mut reply, cut) = tool_result_limit::cut_legacy(raw)?;
+    reply.is_error = raw.get("isError").and_then(Value::as_bool);
+    let mut mapped = result_from_cut(id, &reply, cut);
+    if mapped.is_error {
+        mapped.provider_error_code = raw
+            .get("errorCode")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+    }
+    Some(mapped)
+}
+
+fn result_from_cut(id: &ToolCallId, reply: &result::ToolResult, cut: ResultCut) -> ToolResult {
+    let mut text = String::new();
+    for part in &reply.content {
+        match part {
+            ContentPart::Text { text: part } => text.push_str(part),
+            ContentPart::Image(image) => {
+                if !text.is_empty() && !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str(&dropped_media_notice(&image.mime_type));
+                text.push('\n');
+            }
+            _ => {}
+        }
+    }
+    let is_error = reply.is_error == Some(true);
+    let output = if is_error {
+        ToolOutput::error(text)
+    } else {
+        ToolOutput::Text { text: text.into() }
+    };
+    ToolResult {
+        tool_call_id: id.clone(),
+        output,
+        is_error,
+        cut: Some(cut),
+        provider_error_code: None,
+    }
+}
+
+pub(crate) fn bounded_refusal(
+    id: &ToolCallId,
+    code: &str,
+    message: &str,
+    cut_enabled: bool,
+) -> Option<ToolResult> {
+    let (output, cut, provider_error_code) = if cut_enabled {
+        let mut message = message.to_owned();
+        let cut = tool_result_limit::cut_refusal(&mut message)?;
+        (
+            ToolOutput::error(message),
+            Some(cut),
+            (!code.is_empty()).then(|| code.to_owned()),
+        )
+    } else {
+        (oversized_refusal(code, message)?, None, None)
+    };
+    Some(ToolResult {
+        tool_call_id: id.clone(),
+        output,
+        is_error: true,
+        cut,
+        provider_error_code,
+    })
 }
 
 /// The earlier discard rule's checks, which llm-runner deprecates in favour of cutting an
@@ -192,6 +324,8 @@ pub(crate) fn size_error_result(
     ToolResult {
         tool_call_id: id.clone(),
         output,
+        cut: None,
+        provider_error_code: None,
         is_error: true,
     }
 }
@@ -217,6 +351,146 @@ pub(crate) mod tests {
     fn map(raw: serde_json::Value) -> Result<ToolResult, MapError> {
         let reply = serde_json::from_value(raw).unwrap();
         map_content_v1_result(&ToolCallId("call_01".into()), &reply)
+    }
+
+    #[test]
+    fn cut_content_v1_keeps_the_prefix_and_appends_the_exact_note() {
+        let kept = "ab\r\n".repeat(2_000);
+        let reply = result::ToolResult::new(vec![ContentPart::text(format!("{kept}ab\r\n"))]);
+        let stored =
+            map_content_v1_result_with_cut(&ToolCallId("cut".into()), &reply, true).unwrap();
+        let ToolOutput::Text { text } = &stored.output else {
+            panic!("a cut successful reply must remain text");
+        };
+        assert_eq!(
+            text.strip_prefix(&kept),
+            Some("[The runner cut this result: 1 more lines (4 bytes) were left out.]"),
+            "keep exactly the first 2,000 complete CRLF lines, then the cut note"
+        );
+    }
+
+    #[test]
+    fn cut_content_v1_keeps_error_code_unknown_parts_and_images() {
+        let kept = "line\n".repeat(1_999);
+        let reply = serde_json::from_value(json!({
+            "isError":true, "errorCode":"script_failed",
+            "structuredContent":{"ignored":"x".repeat(65_537)},
+            "content":[
+                {"type":"text","text":kept},
+                {"type":"future","value":1.0},
+                {"type":"text","text":"omitted\n"},
+                {"type":"image","mimeType":"image/png","data":"AA==","width":1,"height":1},
+                {"type":"text","text":"gone"}
+            ]
+        }))
+        .unwrap();
+        let (stored, capture_input) =
+            map_content_v1_intake(&ToolCallId("cut".into()), &reply, true).unwrap();
+        assert!(stored.is_error);
+        assert_eq!(stored.provider_error_code.as_deref(), Some("script_failed"));
+        assert_eq!(stored.cut, Some(ResultCut::new(2, 12)));
+        let raw = capture_input.unwrap();
+        assert_eq!(
+            raw["structuredContent"]["ignored"].as_str().unwrap().len(),
+            65_537
+        );
+        assert_eq!(raw["content"][1]["text"], r#"{"type":"future","value":1}"#);
+        assert_eq!(raw["content"][2]["type"], "image");
+        assert_eq!(
+            raw["content"][3]["text"],
+            "[The runner cut this result: 2 more lines (12 bytes) were left out.]"
+        );
+        assert_eq!(raw["content"].as_array().unwrap().len(), 4);
+        assert!(stored
+            .output
+            .model_text()
+            .ends_with(raw["content"][3]["text"].as_str().unwrap()));
+    }
+
+    #[test]
+    fn cut_refusal_keeps_the_code_and_places_the_note_on_its_own_line() {
+        let id = ToolCallId("cut".into());
+        let kept = "r".repeat(51_200);
+        let body = format!("{kept}r");
+        assert!(bounded_refusal(&id, "provider_refused", &body, false).is_none());
+        let stored = bounded_refusal(&id, "provider_refused", &body, true).unwrap();
+        assert!(stored.is_error);
+        assert_eq!(
+            stored.provider_error_code.as_deref(),
+            Some("provider_refused")
+        );
+        assert_eq!(stored.cut, Some(ResultCut::new(0, 1)));
+        assert_eq!(
+            stored.output.model_text().strip_prefix(&kept),
+            Some("\n[The runner cut this result: 0 more lines (1 bytes) were left out.]")
+        );
+    }
+
+    #[test]
+    fn cut_legacy_measures_a_result_shaped_object_as_canonical_json() {
+        let id = ToolCallId("cut".into());
+        let raw = json!({"content":[{"type":"text","text":"ok"}],
+            "structuredContent":{"long":"x".repeat(51_200)}});
+        assert!(map_content_v1_result_with_cut(
+            &id,
+            &serde_json::from_value(raw.clone()).unwrap(),
+            true
+        )
+        .unwrap()
+        .cut
+        .is_none());
+        let stored = cut_legacy_result(&id, &raw).unwrap();
+        assert_eq!(stored.cut.unwrap().lines_omitted, 0);
+        assert!(stored.output.model_text().starts_with(
+            r#"{"content":[{"text":"ok","type":"text"}],"structuredContent":{"long":""#
+        ));
+    }
+
+    #[test]
+    fn model_visible_sizes_match_the_shared_byte_and_line_vectors() {
+        use cortexkit_role_tool_provider::vectors::MODEL_VISIBLE_SIZE_JSON;
+        use serde_json::Value;
+
+        let vectors: Value = serde_json::from_str(MODEL_VISIBLE_SIZE_JSON).unwrap();
+        assert_eq!(vectors["limit"], result::MAX_MODEL_VISIBLE_BYTES);
+        assert_eq!(vectors["line_limit"], result::MAX_MODEL_VISIBLE_LINES);
+        let assert_counts = |case: &Value, bytes, lines| {
+            assert_eq!(case["bytes"], bytes, "{} bytes", case["name"]);
+            assert_eq!(case["lines"], lines, "{} lines", case["name"]);
+        };
+        for case in vectors["results"].as_array().unwrap() {
+            let reply = serde_json::from_value(case["result"].clone()).unwrap();
+            assert_counts(
+                case,
+                result::model_visible_bytes(&reply),
+                result::model_visible_lines(&reply),
+            );
+        }
+        for case in vectors["legacy"].as_array().unwrap() {
+            assert_counts(
+                case,
+                result::legacy_model_visible_bytes(&case["body"]),
+                result::legacy_model_visible_lines(&case["body"]),
+            );
+        }
+        for case in vectors["boundary"].as_array().unwrap() {
+            let text = case["text_unit"]
+                .as_str()
+                .unwrap()
+                .repeat(case["repeat"].as_u64().unwrap() as usize);
+            let mut reply = result::ToolResult::new(vec![ContentPart::text(text)]);
+            assert_counts(
+                case,
+                result::model_visible_bytes(&reply),
+                result::model_visible_lines(&reply),
+            );
+            assert_eq!(
+                cortexkit_role_llm_runner::tool_result_limit::cut(&mut reply).is_some(),
+                case["over"].as_bool().unwrap(),
+                "{}",
+                case["name"]
+            );
+        }
     }
 
     fn json_object(bytes: usize) -> String {

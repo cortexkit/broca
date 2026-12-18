@@ -285,6 +285,8 @@ async fn tool_changed_contract_samples() {
                 output: broca_protocol::content::ToolOutput::error(
                     "tool/route rejected: tool_major_changed — this tool changed incompatibly",
                 ),
+                cut: None,
+                provider_error_code: None,
                 is_error: true,
             },
             code: "tool_major_changed".into(),

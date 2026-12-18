@@ -19,6 +19,18 @@ pub mod rewrite;
 
 use crate::config_home::ConfigHome;
 
+#[derive(Debug, Default, PartialEq, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ToolResultsConfig {
+    pub cut: bool,
+}
+
+impl ToolResultsConfig {
+    pub fn from_settings(settings: &Settings) -> Result<Self, String> {
+        settings.section("tool_results")
+    }
+}
+
 /// The settings document and where it came from.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {

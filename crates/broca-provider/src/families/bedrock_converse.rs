@@ -2088,6 +2088,8 @@ mod tests {
                     broca_protocol::content::ToolResult {
                         tool_call_id,
                         output,
+                        cut: None,
+                        provider_error_code: None,
                         is_error,
                     },
                 )],

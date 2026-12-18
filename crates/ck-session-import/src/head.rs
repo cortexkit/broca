@@ -460,6 +460,8 @@ impl OpenTurn {
                         vec![ContentBlock::ToolResult(broca_protocol::ToolResult {
                             tool_call_id: ToolCallId(assigned),
                             output: broca_protocol::ToolOutput::error(text),
+                            cut: None,
+                            provider_error_code: None,
                             is_error: true,
                         })],
                     ),

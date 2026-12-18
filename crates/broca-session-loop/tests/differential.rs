@@ -615,6 +615,8 @@ impl HeldScript {
             output: ToolOutput::Text {
                 text: format!("late result for {}", id.0).into(),
             },
+            cut: None,
+            provider_error_code: None,
             is_error: false,
         });
     }
@@ -902,6 +904,8 @@ impl ToolPlane for Spy {
                 return DispatchResult::Completed(ToolResult {
                     tool_call_id: call.tool_call_id.clone(),
                     output: ToolOutput::module_unavailable("aft", "module_warming", "test refusal"),
+                    cut: None,
+                    provider_error_code: None,
                     is_error: true,
                 });
             }
@@ -963,6 +967,8 @@ impl ToolPlane for Spy {
                     output: ToolOutput::Text {
                         text: "still building".into(),
                     },
+                    cut: None,
+                    provider_error_code: None,
                     is_error: false,
                 },
                 carrier: "provider".into(),
@@ -979,6 +985,8 @@ impl ToolPlane for Spy {
                 output: ToolOutput::Text {
                     text: "x".repeat(8_000).into(),
                 },
+                cut: None,
+                provider_error_code: None,
                 is_error: false,
             });
         }
@@ -989,6 +997,8 @@ impl ToolPlane for Spy {
                 output: ToolOutput::Json {
                     value: json!({"rows": 2}).into(),
                 },
+                cut: None,
+                provider_error_code: None,
                 is_error: false,
             });
         }
@@ -998,6 +1008,8 @@ impl ToolPlane for Spy {
                 output: ToolOutput::Text {
                     text: call.tool_call_id.0.clone().into(),
                 },
+                cut: None,
+                provider_error_code: None,
                 is_error: false,
             });
         }
@@ -1006,6 +1018,8 @@ impl ToolPlane for Spy {
             return DispatchResult::Completed(ToolResult {
                 tool_call_id: call.tool_call_id.clone(),
                 output: ToolOutput::error("no such file"),
+                cut: None,
+                provider_error_code: None,
                 is_error: true,
             });
         }
@@ -1082,6 +1096,8 @@ async fn photo(ctx: &BatchCtx, call: &ToolCall) -> DispatchResult {
     DispatchResult::Completed(ToolResult {
         tool_call_id: call.tool_call_id.clone(),
         output: ToolOutput::Parts { parts },
+        cut: None,
+        provider_error_code: None,
         is_error: false,
     })
 }

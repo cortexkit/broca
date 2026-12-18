@@ -497,6 +497,8 @@ fn tool(
     let result = ToolResult {
         tool_call_id: ToolCallId(call_id.clone()),
         output,
+        cut: None,
+        provider_error_code: None,
         is_error,
     };
     Ok((call, format!("{mid}/{call_id}"), result, media))

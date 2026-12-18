@@ -162,6 +162,8 @@ fn add_exchange(
             vec![ContentBlock::ToolResult(ToolResult {
                 tool_call_id: ToolCallId(format!("synthetic_{stage}")),
                 output: ToolOutput::Parts { parts },
+                cut: None,
+                provider_error_code: None,
                 is_error: false,
             })],
         ));

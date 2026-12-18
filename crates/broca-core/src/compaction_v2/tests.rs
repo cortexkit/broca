@@ -58,6 +58,8 @@ fn result(output: ToolOutput) -> Message {
         vec![ContentBlock::ToolResult(ToolResult {
             tool_call_id: ToolCallId("call".into()),
             output,
+            cut: None,
+            provider_error_code: None,
             is_error: false,
         })],
     )
@@ -131,6 +133,8 @@ fn rides_after_results_are_held_beside_the_tool_message() {
         ContentBlock::ToolResult(ToolResult {
             tool_call_id: ToolCallId(id.into()),
             output: ToolOutput::Text { text: text.into() },
+            cut: None,
+            provider_error_code: None,
             is_error: false,
         })
     };
@@ -1624,11 +1628,15 @@ fn compaction_v2_every_final_result_kind_is_a_delivery_carrier() {
             output: ToolOutput::Text {
                 text: "first".into(),
             },
+            cut: None,
+            provider_error_code: None,
             is_error: false,
         };
         let last = ToolResult {
             tool_call_id: ToolCallId("last".into()),
             output,
+            cut: None,
+            provider_error_code: None,
             is_error: false,
         };
         assert_eq!(
@@ -1641,6 +1649,8 @@ fn compaction_v2_every_final_result_kind_is_a_delivery_carrier() {
         output: ToolOutput::Json {
             value: json!(1).into(),
         },
+        cut: None,
+        provider_error_code: None,
         is_error: false,
     };
     assert_eq!(

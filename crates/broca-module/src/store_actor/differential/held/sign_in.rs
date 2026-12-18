@@ -239,6 +239,8 @@ async fn a_held_resume_pauses_for_sign_in(cipher: Cipher) {
                 output: ToolOutput::Text {
                     text: "late answer".into(),
                 },
+                cut: None,
+                provider_error_code: None,
                 is_error: false,
             },
         );

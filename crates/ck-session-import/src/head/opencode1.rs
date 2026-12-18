@@ -412,6 +412,8 @@ fn assistant(
                 results.push(ContentBlock::ToolResult(ToolResult {
                     tool_call_id: ToolCallId(id),
                     output,
+                    cut: None,
+                    provider_error_code: None,
                     is_error,
                 }));
             }

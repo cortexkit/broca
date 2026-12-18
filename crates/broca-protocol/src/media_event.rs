@@ -106,6 +106,8 @@ impl MediaMessage {
                         *block = ContentBlock::ToolResult(crate::ToolResult {
                             tool_call_id: call.clone(),
                             output: ToolOutput::Parts { parts: Vec::new() },
+                            cut: None,
+                            provider_error_code: None,
                             is_error: false,
                         });
                     }
@@ -271,6 +273,8 @@ mod tests {
                             },
                         ],
                     },
+                    cut: None,
+                    provider_error_code: None,
                     is_error: true,
                 }),
             ],

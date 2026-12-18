@@ -25,6 +25,8 @@ fn parts_result(parts: Vec<ToolOutputPart>) -> ContentBlock {
     ContentBlock::ToolResult(ToolResult {
         tool_call_id: ToolCallId("call".into()),
         output: ToolOutput::Parts { parts },
+        cut: None,
+        provider_error_code: None,
         is_error: false,
     })
 }

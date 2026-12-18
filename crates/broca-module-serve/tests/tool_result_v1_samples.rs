@@ -54,6 +54,8 @@ async fn sample(v1: bool) -> Vec<u8> {
                 } else {
                     ToolOutput::Text { text: text.into() }
                 },
+                cut: None,
+                provider_error_code: None,
                 is_error: error,
             }
         };

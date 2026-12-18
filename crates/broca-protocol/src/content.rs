@@ -588,16 +588,43 @@ impl std::fmt::Debug for ToolCall {
     }
 }
 
+pub use cortexkit_role_llm_runner::tool_result_limit::ResultCut;
+
 /// A tool result fed back to the model. Produced by the runner (via subc→AFT),
 /// or a denied/error placeholder so every assistant tool-call has a matching
 /// result before the next provider send (a tool_use with no matching result is a
 /// provider-invalid conversation).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolResult {
     pub tool_call_id: ToolCallId,
     pub output: ToolOutput,
     #[serde(default)]
     pub is_error: bool,
+    /// What intake omitted from this output, absent for uncut or older results.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut: Option<ResultCut>,
+    /// The provider's code on a cut error, separate from model text and runner errors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_error_code: Option<String>,
+}
+
+// Request pins hash the debug representation. Keep the existing representation for results
+// without cut metadata, just as their serialized form leaves both optional fields out.
+impl std::fmt::Debug for ToolResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut result = f.debug_struct("ToolResult");
+        result
+            .field("tool_call_id", &self.tool_call_id)
+            .field("output", &self.output)
+            .field("is_error", &self.is_error);
+        if let Some(cut) = &self.cut {
+            result.field("cut", cut);
+        }
+        if let Some(code) = &self.provider_error_code {
+            result.field("provider_error_code", code);
+        }
+        result.finish()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

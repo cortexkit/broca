@@ -45,6 +45,8 @@ fn prompt(turns: usize) -> Vec<Message> {
                 output: ToolOutput::Text {
                     text: text.repeat(2).into(),
                 },
+                cut: None,
+                provider_error_code: None,
                 is_error: false,
             })],
         ));

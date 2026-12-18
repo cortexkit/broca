@@ -452,6 +452,8 @@ impl Writer {
                     output: ToolOutput::Text {
                         text: self.text.words(self.shape.tool_result_bytes / calls).into(),
                     },
+                    cut: None,
+                    provider_error_code: None,
                     is_error: false,
                 },
                 finished_at_ms: Some(self.now() + 700),

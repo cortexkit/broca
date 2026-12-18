@@ -1161,6 +1161,8 @@ async fn an_oversized_subscribe_unit_ends_the_stream_with_a_typed_error() {
             output: broca_protocol::ToolOutput::Text {
                 text: "\u{1}".repeat(1 << 20).into(),
             },
+            cut: None,
+            provider_error_code: None,
             is_error: false,
         },
     };

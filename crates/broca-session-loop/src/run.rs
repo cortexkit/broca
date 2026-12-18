@@ -1145,6 +1145,8 @@ fn error_result(id: &ToolCallId, message: &str) -> ToolResult {
     ToolResult {
         tool_call_id: id.clone(),
         output: ToolOutput::error(message.to_string()),
+        cut: None,
+        provider_error_code: None,
         is_error: true,
     }
 }

@@ -40,6 +40,8 @@ fn cross_family_prompt(id: &str) -> Vec<Message> {
                 output: ToolOutput::Text {
                     text: "12:00".into(),
                 },
+                cut: None,
+                provider_error_code: None,
                 is_error: false,
             })],
         ),

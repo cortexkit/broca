@@ -20,6 +20,8 @@ fn assistant_and_system_tool_results_remain_dropped() {
         output: ToolOutput::Text {
             text: "must not render".into(),
         },
+        cut: None,
+        provider_error_code: None,
         is_error: false,
     });
     let opts = CallOptions::new(vec![

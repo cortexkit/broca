@@ -200,6 +200,8 @@ impl<'a, 'b> Converter<'a, 'b> {
                         content.push(ContentBlock::ToolResult(ToolResult {
                             tool_call_id,
                             output: ToolOutput::Parts { parts },
+                            cut: None,
+                            provider_error_code: None,
                             is_error: source["isError"] == true,
                         }));
                         Role::Tool

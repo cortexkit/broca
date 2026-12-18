@@ -42,6 +42,8 @@ fn result(id: &str) -> ContentBlock {
     ContentBlock::ToolResult(ToolResult {
         tool_call_id: ToolCallId(id.into()),
         output: ToolOutput::error("not available"),
+        cut: None,
+        provider_error_code: None,
         is_error: true,
     })
 }

@@ -136,6 +136,8 @@ pub(super) fn classify(
         ToolResult {
             tool_call_id: id.clone(),
             output: ToolOutput::Parts { parts },
+            cut: None,
+            provider_error_code: None,
             is_error: raw
                 .get("isError")
                 .and_then(serde_json::Value::as_bool)
@@ -152,7 +154,7 @@ pub(super) fn content_v1_captures(
     raw: &serde_json::Value,
 ) -> Vec<PendingCapture> {
     let (captured_result, captures) = classify(&result.tool_call_id, raw);
-    *result = captured_result;
+    result.output = captured_result.output;
     captures
 }
 

@@ -14,8 +14,8 @@
 //! prompt is assembled.
 
 use broca_protocol::content::{
-    ContentBlock, EncryptedReasoningFormat, FinishReason, MediaKind, MediaRef, Message, Role,
-    TextProviderFormat, TextProviderState, ToolCall, ToolOutput, ToolOutputPart, ToolResult,
+    ContentBlock, EncryptedReasoningFormat, FinishReason, MediaKind, MediaRef, Message, ResultCut,
+    Role, TextProviderFormat, TextProviderState, ToolCall, ToolOutput, ToolOutputPart, ToolResult,
 };
 use broca_protocol::ids::{MessageId, ToolCallId};
 use broca_protocol::request::ModelHandle;
@@ -826,6 +826,25 @@ impl Value for ToolOutput {
     }
 }
 
+impl Value for ResultCut {
+    const WIRE: Wire = Wire::Len;
+    const NAME: &'static str = "ResultCut";
+    fn write(&self, out: &mut Vec<u8>) {
+        put_req(out, 1, false, &self.lines_omitted);
+        put_req(out, 2, false, &self.bytes_omitted);
+    }
+    fn read(raw: Raw<'_>) -> Result<Self, DecodeError> {
+        const AT: &str = "ResultCut";
+        let (mut lines, mut bytes) = (None, None);
+        read_fields(raw, AT, |field| match field.number {
+            1 => take_req(&mut lines, field, AT),
+            2 => take_req(&mut bytes, field, AT),
+            _ => skip_unknown(field, AT),
+        })?;
+        Ok(Self::new(finish_req(lines, AT)?, finish_req(bytes, AT)?))
+    }
+}
+
 impl Value for ToolResult {
     const WIRE: Wire = Wire::Len;
     const NAME: &'static str = "ToolResult";
@@ -834,24 +853,33 @@ impl Value for ToolResult {
             tool_call_id,
             output,
             is_error,
+            cut,
+            provider_error_code,
         } = self;
         put_req(out, 1, false, tool_call_id);
         crate::codec::put_one(out, 2, false, output);
         put_req(out, 3, false, is_error);
+        put_opt(out, 4, false, cut);
+        put_opt(out, 5, false, provider_error_code);
     }
     fn read(raw: Raw<'_>) -> Result<Self, DecodeError> {
         const AT: &str = "ToolResult";
         let (mut id, mut output, mut is_error) = (None, None, None);
+        let (mut cut, mut provider_error_code) = (None, None);
         read_fields(raw, AT, |f| match f.number {
             1 => take_req(&mut id, f, AT),
             2 => take_one(&mut output, f, AT),
             3 => take_req(&mut is_error, f, AT),
+            4 => take_one(&mut cut, f, AT),
+            5 => take_req(&mut provider_error_code, f, AT),
             _ => skip_unknown(f, AT),
         })?;
         Ok(ToolResult {
             tool_call_id: finish_req(id, AT)?,
             output: finish_req(output, AT)?,
             is_error: finish_req(is_error, AT)?,
+            cut,
+            provider_error_code,
         })
     }
 }

@@ -78,6 +78,8 @@ fn multi_message_batch() -> Vec<Record> {
                 output: ToolOutput::Text {
                     text: "result".into(),
                 },
+                cut: None,
+                provider_error_code: None,
                 is_error: false,
             },
             finished_at_ms: Some(12),

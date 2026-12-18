@@ -170,6 +170,8 @@ fn close_submit_batch(records: &mut Vec<Record>, run_id: &str, pending: &Pending
                 output: ToolOutput::Text {
                     text: SUBMIT_RESULT_RECORDED.into(),
                 },
+                cut: None,
+                provider_error_code: None,
                 is_error: false,
             };
             terminal(

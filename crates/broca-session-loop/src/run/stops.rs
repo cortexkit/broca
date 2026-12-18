@@ -87,6 +87,8 @@ pub(super) async fn hard_stop<W: Writer, P, T>(
         let result = ToolResult {
             tool_call_id: call.tool_call_id.clone(),
             output: ToolOutput::error(message.to_string()),
+            cut: None,
+            provider_error_code: None,
             is_error: true,
         };
         terminal(&mut records, run_id, &batch_id, result, outcome, now);
@@ -179,6 +181,8 @@ pub(super) async fn stopped_batch_in<W: Writer, P, T>(
         let result = ToolResult {
             tool_call_id: call.tool_call_id.clone(),
             output: ToolOutput::error(NOT_DISPATCHED.to_string()),
+            cut: None,
+            provider_error_code: None,
             is_error: true,
         };
         terminal(

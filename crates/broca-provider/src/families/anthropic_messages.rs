@@ -1899,6 +1899,8 @@ mod tests {
                         output: ToolOutput::Text {
                             text: format!("tick {n}").into(),
                         },
+                        cut: None,
+                        provider_error_code: None,
                         is_error: false,
                     },
                 )],

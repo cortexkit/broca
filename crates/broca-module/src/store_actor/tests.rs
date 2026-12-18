@@ -509,6 +509,8 @@ impl broca_core::tool_plane::ToolPlane for GatedTools {
                     output: broca_protocol::content::ToolOutput::error(
                         "tool/route rejected: tool_major_changed",
                     ),
+                    cut: None,
+                    provider_error_code: None,
                     is_error: true,
                 },
                 code: "tool_major_changed".into(),

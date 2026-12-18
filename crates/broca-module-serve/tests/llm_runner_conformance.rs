@@ -393,6 +393,8 @@ mod signed_floor;
 mod step_events;
 #[path = "llm_runner_conformance/tool_outcomes.rs"]
 mod tool_outcomes;
+#[path = "llm_runner_conformance/tool_result_cut.rs"]
+mod tool_result_cut;
 #[path = "llm_runner_conformance/turn_end_word.rs"]
 mod turn_end_word;
 #[path = "llm_runner_conformance/voice_handoff.rs"]
@@ -1500,6 +1502,11 @@ impl ToolProvider {
                 .push(stamp);
         }
         held_late_results::declare_in_catalog(&self.shared, &session, &mut answer);
+        if tool_result_cut::legacy_reply(&session) {
+            if let Some(tool) = answer["tools"].get_mut(0).and_then(Value::as_object_mut) {
+                tool.remove("result_format");
+            }
+        }
         answer
     }
 }
@@ -1610,6 +1617,9 @@ impl subc_client_rs::ModuleHandler for ToolProvider {
             }
         }
         let result = self.shared.results.lock().unwrap().get(&arguments).cloned();
+        if tool_result_cut::legacy_reply(&session) {
+            return subc_client_rs::HandlerOutcome::Response(serde_json::to_vec(&result).unwrap());
+        }
         // A scripted result naming its own content blocks (an image-only result) is answered
         // with them as they are.
         if let Some(content) = result.as_ref().and_then(|result| result.get(OWN_CONTENT)) {
@@ -2361,6 +2371,13 @@ impl BrocaSubject {
         }
         let broca_config = config_home.join("cortexkit/broca.jsonc");
         let mut settings = json!({});
+        if root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(tool_result_cut::cut_session)
+        {
+            settings["tool_results"] = json!({"cut":true});
+        }
         if let Some(classes) = &self.backup_classes {
             settings["backup_classes"] = json!(classes);
         }
@@ -3316,7 +3333,7 @@ impl BrocaSubject {
             );
             return fields;
         }
-        if session.contains("tool_result_too_large")
+        if (session.contains("tool_result_too_large") || tool_result_cut::cut_session(session))
             && !self.shared.plan_sessions.lock().unwrap().contains(session)
         {
             return self
@@ -3925,6 +3942,7 @@ impl LlmRunnerSubject for BrocaSubject {
     fn capabilities(&self) -> BTreeSet<Capability> {
         let mut capabilities: BTreeSet<_> = [
             Capability::TranscriptReads,
+            Capability::ToolResultCut,
             Capability::Serves,
             Capability::HostHistory,
             Capability::HistoryDisplay,
@@ -4132,7 +4150,9 @@ impl LlmRunnerSubject for BrocaSubject {
         stamp: &RouteStamp,
     ) -> Result<BrocaRoute, HarnessError> {
         let stamp = message_marks_route_stamp(session, stamp);
-        let private_live = if tool_outcomes::needs_private_runner(session) {
+        let private_live = if tool_outcomes::needs_private_runner(session)
+            || tool_result_cut::cut_session(session)
+        {
             Some(tool_outcomes::start_private_runner(self, handle, session).await?)
         } else {
             routed_accounts::session_live(self, handle, session).await?
@@ -4939,6 +4959,14 @@ impl LlmRunnerSubject for BrocaSubject {
                 block["is_error"].as_bool()?,
             ),
         )
+    }
+
+    fn cut_tool_result(
+        &self,
+        message: &Value,
+        tool_call_id: &str,
+    ) -> Option<cortexkit_role_llm_runner_conformance::ToolResultCutObservation> {
+        tool_result_cut::observe(message, tool_call_id)
     }
 
     fn shown_part_number(&self, session: &str, mid: &str, part: &str) -> Option<u64> {
@@ -5912,6 +5940,7 @@ fn expected_native_case_pins() -> Vec<(&'static str, CaseOutcome)> {
             };
             (name, outcome)
         })
+        .chain(tool_result_cut::pins())
         .collect()
 }
 
@@ -6056,7 +6085,7 @@ fn runner_contract_cases_pin_exact_native_outcomes() {
             }
         })
         .collect();
-    assert_eq!(cases.len(), 144);
+    assert_eq!(cases.len(), 150);
     check_native_case_pins(&cases, false).unwrap();
     for index in 0..cases.len() {
         for outcome in [

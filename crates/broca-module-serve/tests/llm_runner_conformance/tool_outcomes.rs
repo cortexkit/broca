@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use cortexkit_role_harness::HarnessError;
 use cortexkit_role_llm_runner_conformance::{ModelToolResultObservation, ScriptedToolOutcome};
-use serde_json::Value;
+use serde_json::{json, Value};
 use subc_client_rs::{HandlerOutcome, ModuleStopHandle};
 
 use super::{BrocaSubject, Live};
@@ -44,6 +44,11 @@ pub(super) async fn answer(
             code: PROVIDER_ERROR.into(),
             message,
         },
+        ScriptedToolOutcome::ErrorResult { code, text } => HandlerOutcome::Response(
+            serde_json::to_vec(&json!({"content":[{"type":"text","text":text}],
+                "isError":true,"errorCode":code}))
+            .unwrap(),
+        ),
         ScriptedToolOutcome::CutOff => {
             // Stop the private tool provider with the request still pending so the daemon
             // tears down the route without a reply.

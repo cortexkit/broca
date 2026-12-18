@@ -169,6 +169,8 @@ fn request(blocks: Vec<ContentBlock>, route: &str) -> CallOptions {
                 output: ToolOutput::Text {
                     text: format!("result {index}").into(),
                 },
+                cut: None,
+                provider_error_code: None,
                 is_error: false,
             })],
         ));

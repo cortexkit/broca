@@ -67,6 +67,8 @@ fn reply(id: &str) -> Record {
         result: ToolResult {
             tool_call_id: ToolCallId(id.into()),
             output: ToolOutput::Text { text: "ok".into() },
+            cut: None,
+            provider_error_code: None,
             is_error: false,
         },
         finished_at_ms: None,

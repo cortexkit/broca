@@ -42,6 +42,8 @@ pub(super) fn resolve(call: &ToolCall, result: DispatchResult) -> (ToolResult, C
     let error = |message: String| ToolResult {
         tool_call_id: call.tool_call_id.clone(),
         output: ToolOutput::error(message),
+        cut: None,
+        provider_error_code: None,
         is_error: true,
     };
     match result {

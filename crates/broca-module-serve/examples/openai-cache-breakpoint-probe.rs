@@ -818,6 +818,8 @@ fn append_tool_result(prompt: &mut Vec<Message>, answer: Answer, tool: &str, val
     let result = ToolResult {
         tool_call_id: call_id,
         output: ToolOutput::Text { text: value.into() },
+        cut: None,
+        provider_error_code: None,
         is_error: false,
     };
     prompt.extend([
@@ -1266,6 +1268,8 @@ async fn run_persistent(
             output: ToolOutput::Text {
                 text: output.into(),
             },
+            cut: None,
+            provider_error_code: None,
             is_error: false,
         })],
     );

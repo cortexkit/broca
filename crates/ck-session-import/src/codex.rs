@@ -510,6 +510,8 @@ fn convert_response_item(
                 ContentBlock::ToolResult(ToolResult {
                     tool_call_id: ToolCallId(call_id.to_string()),
                     output,
+                    cut: None,
+                    provider_error_code: None,
                     is_error: false,
                 }),
                 None,

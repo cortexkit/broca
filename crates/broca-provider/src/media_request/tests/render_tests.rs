@@ -425,6 +425,8 @@ async fn failed_image_capture_keeps_the_numbered_label_before_its_failure_line()
         vec![ContentBlock::ToolResult(broca_protocol::ToolResult {
             tool_call_id: broca_protocol::ToolCallId("failed".into()),
             output: stored_output,
+            cut: None,
+            provider_error_code: None,
             is_error: false,
         })],
     );
@@ -899,6 +901,8 @@ fn frozen_profiles_leave_text_only_request_bytes_unchanged_in_every_family() {
                 output: ToolOutput::Text {
                     text: "[image/png not shown to the model] is ordinary text".into(),
                 },
+                cut: None,
+                provider_error_code: None,
                 is_error: false,
             })],
         ),

@@ -249,6 +249,8 @@ impl ToolPlane for PhotoPlane {
                 output: ToolOutput::Text {
                     text: "waited".into(),
                 },
+                cut: None,
+                provider_error_code: None,
                 is_error: false,
             });
         }
@@ -278,6 +280,8 @@ impl ToolPlane for PhotoPlane {
                     ToolOutputPart::Media { media },
                 ],
             },
+            cut: None,
+            provider_error_code: None,
             is_error: false,
         })
     }

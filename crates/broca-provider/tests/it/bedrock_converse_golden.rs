@@ -73,6 +73,8 @@ fn fixed_request() -> CallOptions {
                 output: ToolOutput::Text {
                     text: "14:32".into(),
                 },
+                cut: None,
+                provider_error_code: None,
                 is_error: false,
             })],
         },

@@ -130,6 +130,8 @@ mod gated {
                     output: ToolOutput::Text {
                         text: "14:32".into(),
                     },
+                    cut: None,
+                    provider_error_code: None,
                     is_error: false,
                 })],
             },
@@ -404,6 +406,8 @@ mod gated {
                 output: ToolOutput::Text {
                     text: format!("tick {n}").into(),
                 },
+                cut: None,
+                provider_error_code: None,
                 is_error: false,
             })],
         }
@@ -707,6 +711,8 @@ mod gated {
                     output: ToolOutput::Text {
                         text: format!("ticked {label}").into(),
                     },
+                    cut: None,
+                    provider_error_code: None,
                     is_error: false,
                 })],
             )

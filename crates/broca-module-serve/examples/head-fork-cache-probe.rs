@@ -259,6 +259,8 @@ fn head_options(corpus: &Corpus, result_bytes: usize) -> CallOptions {
                 output: ToolOutput::Text {
                     text: corpus.chunk(bytes, &mut cursor).into(),
                 },
+                cut: None,
+                provider_error_code: None,
                 is_error: false,
             }));
             call_index += 1;

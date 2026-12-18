@@ -349,6 +349,8 @@ async fn run_conversation(token: &str, run_label: &str, rule: CrossModelThinking
                             )
                             .into(),
                         },
+                        cut: None,
+                        provider_error_code: None,
                         is_error: false,
                     })
                 })

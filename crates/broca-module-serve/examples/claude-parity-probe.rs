@@ -274,6 +274,8 @@ fn tool_results(content: &[ContentBlock]) -> Message {
             ContentBlock::ToolCall(call) => Some(ContentBlock::ToolResult(ToolResult {
                 tool_call_id: call.tool_call_id.clone(),
                 output: ToolOutput::Text { text: "42".into() },
+                cut: None,
+                provider_error_code: None,
                 is_error: false,
             })),
             _ => None,

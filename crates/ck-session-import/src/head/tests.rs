@@ -856,6 +856,8 @@ fn no_result(call: &str) -> ContentBlock {
     ContentBlock::ToolResult(broca_protocol::ToolResult {
         tool_call_id: broca_protocol::ToolCallId(call.into()),
         output: ToolOutput::error("No result provided"),
+        cut: None,
+        provider_error_code: None,
         is_error: true,
     })
 }

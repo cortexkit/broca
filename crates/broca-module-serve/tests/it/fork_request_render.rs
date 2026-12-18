@@ -54,6 +54,8 @@ fn head_request() -> CallOptions {
                 output: ToolOutput::Text {
                     text: "pub fn lib() {}".into(),
                 },
+                cut: None,
+                provider_error_code: None,
                 is_error: false,
             })],
         ),

@@ -182,6 +182,8 @@ async fn a_held_release_follows_its_durable_steer(ordered: bool) {
             output: ToolOutput::Text {
                 text: "release result".into(),
             },
+            cut: None,
+            provider_error_code: None,
             is_error: false,
         },
     );
@@ -688,6 +690,8 @@ async fn a_batch_parked_again_on_its_next_hold_asks_for_the_waiting_steer() {
             output: ToolOutput::Text {
                 text: "first done".into(),
             },
+            cut: None,
+            provider_error_code: None,
             is_error: false,
         },
     );

@@ -46,6 +46,8 @@ fn result(id: &str, output: &str) -> ContentBlock {
         output: ToolOutput::Text {
             text: output.into(),
         },
+        cut: None,
+        provider_error_code: None,
         is_error: false,
     })
 }

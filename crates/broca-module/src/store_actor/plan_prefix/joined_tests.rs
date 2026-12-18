@@ -22,6 +22,8 @@ fn result(id: &str) -> Message {
             output: ToolOutput::Text {
                 text: "result".into(),
             },
+            cut: None,
+            provider_error_code: None,
             is_error: false,
         })],
     )

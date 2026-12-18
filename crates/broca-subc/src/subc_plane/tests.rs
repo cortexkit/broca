@@ -20,6 +20,7 @@ use super::*;
 mod release_tool_capture_tests;
 #[cfg(feature = "test-attachments")]
 mod tool_capture_tests;
+mod tool_result_cut;
 
 #[derive(Clone)]
 struct RouteOpenGate {
@@ -1514,6 +1515,8 @@ fn legacy_map_call_tool_result(id: &ToolCallId, raw: &serde_json::Value) -> Tool
     ToolResult {
         tool_call_id: id.clone(),
         output,
+        cut: None,
+        provider_error_code: None,
         is_error,
     }
 }
@@ -1708,6 +1711,8 @@ fn result(text: &str) -> ToolResult {
     ToolResult {
         tool_call_id: ToolCallId("ignored".into()),
         output: ToolOutput::Text { text: text.into() },
+        cut: None,
+        provider_error_code: None,
         is_error: false,
     }
 }

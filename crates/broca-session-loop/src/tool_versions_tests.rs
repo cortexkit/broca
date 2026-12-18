@@ -116,6 +116,8 @@ impl ToolPlane for Tools {
             result: ToolResult {
                 tool_call_id: call.tool_call_id.clone(),
                 output: ToolOutput::error("tool/route rejected: tool_major_changed"),
+                cut: None,
+                provider_error_code: None,
                 is_error: true,
             },
             code: "tool_major_changed".into(),

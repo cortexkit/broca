@@ -399,12 +399,21 @@ impl HeldDelivery for SlotDelivery {
         tool_call_id: &ToolCallId,
         entry: &LateEntry,
     ) -> Result<(), String> {
-        let Some(mut result) = (self.mapper)(tool_call_id, entry) else {
-            return Err(format!("a {} entry settles no call", entry.kind));
+        // A feed retries delivery when the actor hasn't synced the result yet. Keep the
+        // first intake's bytes even if settings have changed since that delivery attempt.
+        let slot_key = (registration.bind.clone(), tool_call_id.clone());
+        let result = if let Some(result) = self.slots.take_ready(&slot_key, &registration.call_key)
+        {
+            result
+        } else {
+            let Some(mut result) = (self.mapper)(tool_call_id, entry) else {
+                return Err(format!("a {} entry settles no call", entry.kind));
+            };
+            if registration.routed {
+                annotate_routed_late_result(entry.kind(), &mut result);
+            }
+            result
         };
-        if registration.routed {
-            annotate_routed_late_result(entry.kind(), &mut result);
-        }
         let delivered = self.slots.deposit(
             &registration.bind,
             tool_call_id,
@@ -466,6 +475,8 @@ mod tests {
         let result = ToolResult {
             tool_call_id: ToolCallId("call".into()),
             output: ToolOutput::error("The tool never ran."),
+            cut: None,
+            provider_error_code: None,
             is_error: true,
         };
         let mut not_started = result.clone();
@@ -512,6 +523,8 @@ mod tests {
         ToolResult {
             tool_call_id: ToolCallId("tc_1".into()),
             output: ToolOutput::Text { text: text.into() },
+            cut: None,
+            provider_error_code: None,
             is_error: false,
         }
     }

@@ -147,6 +147,8 @@ fn prompt() -> CallOptions {
             vec![ContentBlock::ToolResult(ToolResult {
                 tool_call_id: ToolCallId("call_1".into()),
                 output: ToolOutput::Text { text: "7".into() },
+                cut: None,
+                provider_error_code: None,
                 is_error: false,
             })],
         ),

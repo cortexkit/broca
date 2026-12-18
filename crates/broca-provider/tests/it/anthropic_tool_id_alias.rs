@@ -62,6 +62,8 @@ fn cross_family_prompt(id: &str) -> Vec<Message> {
                 output: ToolOutput::Text {
                     text: "12:00".into(),
                 },
+                cut: None,
+                provider_error_code: None,
                 is_error: false,
             })],
         ),
@@ -136,11 +138,15 @@ fn two_arc_prompt(first: &str, second: &str) -> Vec<Message> {
                 ContentBlock::ToolResult(ToolResult {
                     tool_call_id: ToolCallId(first.into()),
                     output: ToolOutput::Text { text: "a".into() },
+                    cut: None,
+                    provider_error_code: None,
                     is_error: false,
                 }),
                 ContentBlock::ToolResult(ToolResult {
                     tool_call_id: ToolCallId(second.into()),
                     output: ToolOutput::Text { text: "b".into() },
+                    cut: None,
+                    provider_error_code: None,
                     is_error: false,
                 }),
             ],
@@ -298,11 +304,15 @@ fn distinct_long_ids_sharing_a_64_char_prefix_get_distinct_aliases() {
                 ContentBlock::ToolResult(ToolResult {
                     tool_call_id: ToolCallId(id1.clone()),
                     output: ToolOutput::Text { text: "x".into() },
+                    cut: None,
+                    provider_error_code: None,
                     is_error: false,
                 }),
                 ContentBlock::ToolResult(ToolResult {
                     tool_call_id: ToolCallId(id2.clone()),
                     output: ToolOutput::Text { text: "y".into() },
+                    cut: None,
+                    provider_error_code: None,
                     is_error: false,
                 }),
             ],

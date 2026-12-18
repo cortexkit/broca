@@ -11,6 +11,8 @@ pub fn route_drained_result(id: &ToolCallId, reason: &str) -> ToolResult {
         output: ToolOutput::error(format!(
             "route_drained: the tool was not run because its route was closed ({reason})"
         )),
+        cut: None,
+        provider_error_code: None,
         is_error: true,
     }
 }
@@ -19,6 +21,8 @@ pub(crate) fn error_result(call: &ToolCall, message: &str) -> ToolResult {
     ToolResult {
         tool_call_id: call.tool_call_id.clone(),
         output: ToolOutput::error(message),
+        cut: None,
+        provider_error_code: None,
         is_error: true,
     }
 }
@@ -67,6 +71,8 @@ pub fn no_dispatch_result(tool_call_id: &ToolCallId, reason: &NoDispatchReason) 
     ToolResult {
         tool_call_id: tool_call_id.clone(),
         output,
+        cut: None,
+        provider_error_code: None,
         is_error: true,
     }
 }
@@ -90,6 +96,8 @@ pub fn live_outcome_unknown_result(tool_call_id: &ToolCallId, reason: &str) -> T
     ToolResult {
         tool_call_id: tool_call_id.clone(),
         output,
+        cut: None,
+        provider_error_code: None,
         is_error: true,
     }
 }
@@ -106,6 +114,8 @@ pub fn outcome_unknown_result(tool_call_id: &ToolCallId) -> ToolResult {
     ToolResult {
         tool_call_id: tool_call_id.clone(),
         output: ToolOutput::error(OUTCOME_UNKNOWN_TEXT),
+        cut: None,
+        provider_error_code: None,
         is_error: true,
     }
 }
@@ -118,6 +128,8 @@ pub fn not_dispatched_result(tool_call_id: &ToolCallId) -> ToolResult {
     ToolResult {
         tool_call_id: tool_call_id.clone(),
         output: ToolOutput::error(NOT_DISPATCHED_TEXT),
+        cut: None,
+        provider_error_code: None,
         is_error: true,
     }
 }
@@ -145,6 +157,8 @@ pub fn provider_held_close_result(
             output: ToolOutput::error(format!(
                 "{code}: the run was {text} while the provider held the call"
             )),
+            cut: None,
+            provider_error_code: None,
             is_error: true,
         },
         outcome,

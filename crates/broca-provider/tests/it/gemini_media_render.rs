@@ -75,6 +75,8 @@ fn request(role: Role, content: Vec<ContentBlock>) -> CallOptions {
 fn tool_result(media: &MediaRef, is_error: bool) -> ContentBlock {
     ContentBlock::ToolResult(ToolResult {
         tool_call_id: ToolCallId("call".into()),
+        cut: None,
+        provider_error_code: None,
         is_error,
         output: ToolOutput::Parts {
             parts: vec![
@@ -234,6 +236,8 @@ fn gemini_media_only_and_marker_only_tool_results_are_not_dropped() {
                 Role::Tool,
                 vec![ContentBlock::ToolResult(ToolResult {
                     tool_call_id: ToolCallId("call".into()),
+                    cut: None,
+                    provider_error_code: None,
                     is_error: true,
                     output: ToolOutput::Parts {
                         parts: parts.clone(),

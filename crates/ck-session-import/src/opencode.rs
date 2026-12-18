@@ -563,6 +563,8 @@ fn convert_tool(part: &Value) -> (ToolCall, Option<ToolResult>) {
             Some(ToolResult {
                 tool_call_id: ToolCallId(call_id.to_string()),
                 output,
+                cut: None,
+                provider_error_code: None,
                 is_error: false,
             })
         }
@@ -574,6 +576,8 @@ fn convert_tool(part: &Value) -> (ToolCall, Option<ToolResult>) {
                     .and_then(Value::as_str)
                     .unwrap_or("OpenCode tool execution failed"),
             ),
+            cut: None,
+            provider_error_code: None,
             is_error: true,
         }),
         _ => None,

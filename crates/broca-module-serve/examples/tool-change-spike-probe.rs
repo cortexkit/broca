@@ -1082,6 +1082,8 @@ fn tool_results(content: &[ContentBlock]) -> Option<Message> {
                     output: broca_protocol::ToolOutput::Text {
                         text: "{\"value\":\"FIXED-REFERENCE-42\"}".into(),
                     },
+                    cut: None,
+                    provider_error_code: None,
                     is_error: false,
                 }))
             }

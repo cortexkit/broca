@@ -56,6 +56,8 @@ fn options() -> CallOptions {
                     output: ToolOutput::Json {
                         value: (&serde_json::json!({"exit": 0, "out": "hi\n"})).into(),
                     },
+                    cut: None,
+                    provider_error_code: None,
                     is_error: false,
                 }),
                 ContentBlock::ToolResult(ToolResult {
@@ -63,6 +65,8 @@ fn options() -> CallOptions {
                     output: ToolOutput::Text {
                         text: "line one\nline two".into(),
                     },
+                    cut: None,
+                    provider_error_code: None,
                     is_error: true,
                 }),
             ],

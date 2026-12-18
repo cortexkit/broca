@@ -83,6 +83,8 @@ fn every_block() -> Vec<ContentBlock> {
                     ToolOutputPart::Media { media: image },
                 ],
             },
+            cut: None,
+            provider_error_code: None,
             is_error: false,
         }),
         ContentBlock::ToolResult(ToolResult {
@@ -95,6 +97,8 @@ fn every_block() -> Vec<ContentBlock> {
                 nothing_sent: Some(false),
                 retry: None,
             },
+            cut: None,
+            provider_error_code: None,
             is_error: true,
         }),
         ContentBlock::ToolResult(ToolResult {
@@ -102,6 +106,8 @@ fn every_block() -> Vec<ContentBlock> {
             output: ToolOutput::Json {
                 value: serde_json::json!({"k": 0}).into(),
             },
+            cut: None,
+            provider_error_code: None,
             is_error: false,
         }),
         ContentBlock::ToolResult(ToolResult {
@@ -109,6 +115,8 @@ fn every_block() -> Vec<ContentBlock> {
             output: ToolOutput::Denied {
                 reason: "policy".into(),
             },
+            cut: None,
+            provider_error_code: None,
             is_error: true,
         }),
         ContentBlock::ProviderFallback {
@@ -127,6 +135,32 @@ fn every_content_block_round_trips() {
         assert_eq!(back, block);
         assert_eq!(back.encode(), bytes);
     }
+}
+
+#[test]
+fn tool_result_cut_metadata_is_optional_and_does_not_change_legacy_bytes() {
+    let mut result: ToolResult = serde_json::from_value(serde_json::json!({
+        "tool_call_id":"call", "output":{"kind":"error","message":"kept text"}, "is_error":true
+    }))
+    .unwrap();
+    let legacy = result.encode();
+    assert!(result.cut.is_none());
+    assert!(result.provider_error_code.is_none());
+
+    result.cut = Some(broca_protocol::content::ResultCut::new(1, 4));
+    result.provider_error_code = Some("tool_failed".into());
+    let updated = result.encode();
+    assert_eq!(ToolResult::decode(&updated).unwrap(), result);
+
+    crate::codec::read_fields(Raw::Len(&updated), "legacy ToolResult", |field| {
+        if field.number > 3 {
+            crate::codec::skip_unknown(field, "legacy ToolResult")?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_ne!(legacy, updated);
+    assert!(updated.starts_with(&legacy));
 }
 
 #[test]

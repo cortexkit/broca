@@ -263,6 +263,8 @@ fn append_response(
                 output: ToolOutput::Json {
                     value: value.into(),
                 },
+                cut: None,
+                provider_error_code: None,
                 is_error: false,
             })],
         ));

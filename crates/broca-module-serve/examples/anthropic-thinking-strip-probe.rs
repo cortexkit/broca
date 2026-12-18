@@ -406,6 +406,8 @@ fn tool_results(content: &[ContentBlock]) -> Vec<ContentBlock> {
                 output: ToolOutput::Text {
                     text: "The sample file contains the number 42.".into(),
                 },
+                cut: None,
+                provider_error_code: None,
                 is_error: false,
             })),
             _ => None,

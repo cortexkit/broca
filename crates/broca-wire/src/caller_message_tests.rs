@@ -61,6 +61,8 @@ fn media_refs_keep_large_payloads_and_flattened_tool_results() {
         }),
         ContentBlock::ToolResult(ToolResult {
             tool_call_id: ToolCallId("call".into()),
+            cut: None,
+            provider_error_code: None,
             is_error: false,
             output: ToolOutput::Parts {
                 parts: vec![
@@ -73,6 +75,8 @@ fn media_refs_keep_large_payloads_and_flattened_tool_results() {
         }),
         ContentBlock::ToolResult(ToolResult {
             tool_call_id: ToolCallId("text-only".into()),
+            cut: None,
+            provider_error_code: None,
             is_error: false,
             output: ToolOutput::Parts {
                 parts: vec![
@@ -182,6 +186,8 @@ fn default_media_read_uses_text_markers_without_changing_the_stored_message() {
         ContentBlock::Media(media.clone()),
         ContentBlock::ToolResult(ToolResult {
             tool_call_id: ToolCallId("call".into()),
+            cut: None,
+            provider_error_code: None,
             is_error: true,
             output: ToolOutput::Parts {
                 parts: vec![
@@ -248,6 +254,8 @@ fn the_default_read_shape_adds_only_the_known_role_to_legacy_members() {
         ContentBlock::ToolResult(ToolResult {
             tool_call_id: broca_protocol::ToolCallId(id.into()),
             output,
+            cut: None,
+            provider_error_code: None,
             is_error: false,
         })
     };

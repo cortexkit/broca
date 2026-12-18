@@ -560,6 +560,8 @@ async fn sleep<W: Writer, P, T>(
         broca_protocol::ToolResult {
             tool_call_id: call.tool_call_id.clone(),
             output: ToolOutput::Text { text: text.into() },
+            cut: None,
+            provider_error_code: None,
             is_error: false,
         },
         end,

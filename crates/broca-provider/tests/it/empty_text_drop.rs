@@ -179,6 +179,8 @@ fn bedrock_drops_empty_text_parts() {
             output: ToolOutput::Text {
                 text: String::new().into(),
             },
+            cut: None,
+            provider_error_code: None,
             is_error: false,
         })],
     ));

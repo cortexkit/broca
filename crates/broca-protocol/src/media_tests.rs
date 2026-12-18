@@ -52,6 +52,8 @@ fn media_serialization_goldens_round_trip() {
         blocks.push(ContentBlock::ToolResult(ToolResult {
             tool_call_id: ToolCallId("call".into()),
             output: ToolOutput::Parts { parts },
+            cut: None,
+            provider_error_code: None,
             is_error,
         }));
     }
@@ -161,6 +163,8 @@ fn multipart_tagging_preserves_media_and_numbers_only_once() {
             vec![ContentBlock::ToolResult(ToolResult {
                 tool_call_id: ToolCallId("call".into()),
                 output: ToolOutput::Parts { parts },
+                cut: None,
+                provider_error_code: None,
                 is_error: false,
             })],
         );

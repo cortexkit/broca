@@ -44,6 +44,27 @@
         "user"
       ]
     },
+    "tool_results": {
+      "type": "object",
+      "title": "Tool results",
+      "description": "Choose how Model Runner handles tool results that exceed the input limit.",
+      "unevaluatedProperties": false,
+      "x-ck-apply": "live",
+      "x-ck-layers": ["user"],
+      "properties": {
+        "cut": {
+          "type": "boolean",
+          "title": "Keep the start of oversized tool results",
+          "description": "Turn on after tool providers fit their results within 51,200 bytes and 2,000 lines. Adds a note about omitted output instead of discarding the whole result.",
+          "default": false,
+          "x-ck-level": "expert",
+          "x-ck-section": "Providers",
+          "x-ck-order": 4,
+          "x-ck-apply": "live",
+          "x-ck-layers": ["user"]
+        }
+      }
+    },
     "backup_classes": {
       "type": "array",
       "title": "Chats kept in backups (Alfonso chats, workers, sidekicks...)",

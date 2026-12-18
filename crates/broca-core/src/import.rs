@@ -379,6 +379,8 @@ fn flush_pending(
             ContentBlock::ToolResult(ToolResult {
                 tool_call_id,
                 output: ToolOutput::error("tool not run: interrupted before dispatch"),
+                cut: None,
+                provider_error_code: None,
                 is_error: true,
             })
         })
@@ -409,6 +411,8 @@ mod tests {
         ContentBlock::ToolResult(ToolResult {
             tool_call_id: ToolCallId(id.into()),
             output: ToolOutput::Text { text: label.into() },
+            cut: None,
+            provider_error_code: None,
             is_error: false,
         })
     }
@@ -530,6 +534,8 @@ mod tests {
                 ContentBlock::ToolResult(ToolResult {
                     tool_call_id,
                     output: ToolOutput::Error { message, .. },
+                    cut: None,
+                    provider_error_code: None,
                     is_error: true,
                 }) if message == "tool not run: interrupted before dispatch" => {
                     Some(tool_call_id.0.clone())
@@ -665,11 +671,15 @@ mod tests {
                     ContentBlock::ToolResult(ToolResult {
                         tool_call_id: ToolCallId("a".into()),
                         output: ToolOutput::error("tool not run: interrupted before dispatch"),
+                        cut: None,
+                        provider_error_code: None,
                         is_error: true,
                     }),
                     ContentBlock::ToolResult(ToolResult {
                         tool_call_id: ToolCallId("d".into()),
                         output: ToolOutput::error("tool not run: interrupted before dispatch"),
+                        cut: None,
+                        provider_error_code: None,
                         is_error: true,
                     }),
                 ],

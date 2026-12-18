@@ -160,11 +160,15 @@ impl ToolPlane for FedFixture {
             entries_samples::ANSWERED_ERROR => DispatchResult::Completed(ToolResult {
                 tool_call_id: call.tool_call_id.clone(),
                 output: entries_samples::answered_error(),
+                cut: None,
+                provider_error_code: None,
                 is_error: true,
             }),
             entries_samples::PARTS => DispatchResult::Completed(ToolResult {
                 tool_call_id: call.tool_call_id.clone(),
                 output: entries_samples::parts(),
+                cut: None,
+                provider_error_code: None,
                 is_error: false,
             }),
             "never" => DispatchResult::NotSent {
@@ -185,6 +189,8 @@ impl ToolPlane for FedFixture {
                 output: ToolOutput::Text {
                     text: "file contents".into(),
                 },
+                cut: None,
+                provider_error_code: None,
                 is_error: false,
             }),
         }

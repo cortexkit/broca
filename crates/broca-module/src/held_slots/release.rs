@@ -408,6 +408,8 @@ mod tests {
                     output: ToolOutput::Text {
                         text: "done".into(),
                     },
+                    cut: None,
+                    provider_error_code: None,
                     is_error: false,
                 };
                 drop(slots.deposit(&bind, &tool_call_id, key, result));

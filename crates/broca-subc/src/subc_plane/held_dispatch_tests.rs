@@ -254,6 +254,8 @@ impl ProviderHeldLifecycle for Rig {
             output: ToolOutput::Text {
                 text: "late terminal".into(),
             },
+            cut: None,
+            provider_error_code: None,
             is_error: false,
         })
     }

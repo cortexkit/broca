@@ -149,6 +149,8 @@ fn one_of_each() -> Vec<Record> {
     let result = ToolResult {
         tool_call_id: ToolCallId("c1".into()),
         output: ToolOutput::Text { text: "ok".into() },
+        cut: None,
+        provider_error_code: None,
         is_error: false,
     };
     let part = PartRef {

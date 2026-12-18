@@ -229,6 +229,8 @@ fn meta_replays_normalized_encrypted_reasoning_across_tool_and_user_turns() {
             vec![ContentBlock::ToolResult(ToolResult {
                 tool_call_id: ToolCallId("call_meta".into()),
                 output: ToolOutput::Text { text: "7".into() },
+                cut: None,
+                provider_error_code: None,
                 is_error: false,
             })],
         ),

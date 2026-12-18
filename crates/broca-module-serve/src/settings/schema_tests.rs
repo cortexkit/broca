@@ -33,6 +33,7 @@ const NEW_SHAPES: [&str; 6] = [
 fn the_schema_defaults_are_the_readers_defaults() {
     let mut defaults = schema().defaults();
     assert_eq!(defaults["session_storage"], json!({"encryption": "on"}));
+    assert_eq!(defaults["tool_results"], json!({"cut": false}));
     let object = defaults.as_object_mut().unwrap();
     for key in NEW_SHAPES {
         object
@@ -55,6 +56,7 @@ fn the_schema_defaults_are_the_readers_defaults() {
         SessionStorageConfig,
         AnthropicFallbackConfig,
         crate::session_class::BackupClasses,
+        super::ToolResultsConfig,
     );
     let providers = |settings| {
         format!(
@@ -253,6 +255,13 @@ fn visible_settings_carry_their_level_section_order_and_plain_title() {
             "expert",
             "Providers",
             3,
+        ),
+        (
+            "/tool_results/cut",
+            "Keep the start of oversized tool results",
+            "expert",
+            "Providers",
+            4,
         ),
         (
             "/billing/charge_basis",

@@ -146,11 +146,15 @@ impl ToolPlane for StubToolPlane {
             StubReply::Output(output) => ToolResult {
                 tool_call_id: call.tool_call_id.clone(),
                 output,
+                cut: None,
+                provider_error_code: None,
                 is_error: false,
             },
             StubReply::ExecError(message) => ToolResult {
                 tool_call_id: call.tool_call_id.clone(),
                 output: ToolOutput::error(message),
+                cut: None,
+                provider_error_code: None,
                 is_error: true,
             },
             // The request never left → SAFE. Not cached (not a result).

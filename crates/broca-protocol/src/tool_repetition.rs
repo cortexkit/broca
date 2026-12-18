@@ -170,6 +170,8 @@ mod tests {
             output: ToolOutput::Json {
                 value: serde_json::json!({"rows": 2}).into(),
             },
+            cut: None,
+            provider_error_code: None,
             is_error: false,
         }
     }

@@ -68,6 +68,8 @@ fn prompt(with_handoff: bool) -> CallOptions {
                 output: ToolOutput::Text {
                     text: "record 1".into(),
                 },
+                cut: None,
+                provider_error_code: None,
                 is_error: false,
             })],
         ),

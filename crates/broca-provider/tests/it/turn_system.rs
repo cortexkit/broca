@@ -50,6 +50,8 @@ fn message(value: &Value) -> Message {
                     output: ToolOutput::Text {
                         text: part["content"].as_str().unwrap().into(),
                     },
+                    cut: None,
+                    provider_error_code: None,
                     is_error: false,
                 }));
             }
@@ -264,6 +266,8 @@ fn anthropic_template_outside_a_user_to_reply_gap_renders_as_a_user_note() {
             vec![ContentBlock::ToolResult(ToolResult {
                 tool_call_id: ToolCallId(id.into()),
                 output: ToolOutput::Text { text: "a".into() },
+                cut: None,
+                provider_error_code: None,
                 is_error: false,
             })],
         );

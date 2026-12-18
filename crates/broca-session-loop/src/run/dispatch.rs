@@ -815,6 +815,8 @@ fn tool_routes_answer_suffix_preserves_structured_error_and_existing_parts() {
             nothing_sent: None,
             retry: None,
         },
+        cut: None,
+        provider_error_code: None,
         is_error: true,
     };
     assert!(target_answered(&result));
@@ -846,7 +848,7 @@ fn tool_routes_answer_suffix_preserves_structured_error_and_existing_parts() {
 }
 
 #[test]
-// Builds the earlier discard rule's refusal detail, which the runner still applies.
+// With cutting off, a refusal message over 65,536 bytes is discarded.
 #[allow(deprecated)]
 fn tool_routes_an_oversized_target_refusal_keeps_where_it_ran() {
     let detail = serde_json::to_string(
@@ -857,6 +859,8 @@ fn tool_routes_an_oversized_target_refusal_keeps_where_it_ran() {
     let message = "The provider refused the tool call, but its refusal message exceeded 64 KiB and was discarded. Do not repeat the call just to see that message.";
     let mut answer = ToolResult {
         tool_call_id: ToolCallId("read".into()),
+        cut: None,
+        provider_error_code: None,
         is_error: true,
         output: ToolOutput::Error {
             message: message.into(),

@@ -899,6 +899,8 @@ mod tests {
                     ContentBlock::ToolResult(ToolResult {
                         tool_call_id: ToolCallId("c".into()),
                         output: ToolOutput::Text { text: "out".into() },
+                        cut: None,
+                        provider_error_code: None,
                         is_error: false,
                     }),
                     ContentBlock::ToolResult(ToolResult {
@@ -906,6 +908,8 @@ mod tests {
                         output: ToolOutput::Json {
                             value: serde_json::json!({"k": "v"}).into(),
                         },
+                        cut: None,
+                        provider_error_code: None,
                         is_error: false,
                     }),
                 ],
@@ -1062,6 +1066,8 @@ mod tests {
                 )
                 .into(),
             },
+            cut: None,
+            provider_error_code: None,
             is_error: false,
         })
     }
@@ -1104,11 +1110,15 @@ mod tests {
                     output: ToolOutput::Json {
                         value: serde_json::json!({"k": "v"}).into(),
                     },
+                    cut: None,
+                    provider_error_code: None,
                     is_error: false,
                 }),
                 ContentBlock::ToolResult(ToolResult {
                     tool_call_id: ToolCallId("e".into()),
                     output: ToolOutput::error("failed"),
+                    cut: None,
+                    provider_error_code: None,
                     is_error: true,
                 }),
             ],
@@ -1198,6 +1208,8 @@ mod tests {
                 output: ToolOutput::Text {
                     text: notices.clone().into(),
                 },
+                cut: None,
+                provider_error_code: None,
                 is_error: false,
             })],
         );

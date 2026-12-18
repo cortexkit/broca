@@ -588,6 +588,8 @@ mod tests {
                 output: ToolOutput::Text {
                     text: "private-output".into(),
                 },
+                cut: None,
+                provider_error_code: None,
                 is_error: false,
             })],
         );
@@ -808,6 +810,8 @@ mod tests {
                 output: ToolOutput::Text {
                     text: "private output".into(),
                 },
+                cut: None,
+                provider_error_code: None,
                 is_error: false,
             })],
         );
@@ -983,6 +987,8 @@ mod prompt_fold_tests {
             output: ToolOutput::Text {
                 text: text.to_string().into(),
             },
+            cut: None,
+            provider_error_code: None,
             is_error,
         })
     }

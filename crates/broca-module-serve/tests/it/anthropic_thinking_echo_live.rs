@@ -341,6 +341,8 @@ async fn run_conversation(token: &str, model: &str, run_label: &str) -> Outcome 
                             )
                             .into(),
                         },
+                        cut: None,
+                        provider_error_code: None,
                         is_error: false,
                     })
                 })

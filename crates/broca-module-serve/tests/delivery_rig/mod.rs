@@ -621,6 +621,8 @@ impl ToolPlane for ScriptedTools {
             output: ToolOutput::Text {
                 text: "worked".into(),
             },
+            cut: None,
+            provider_error_code: None,
             is_error: false,
         })
     }

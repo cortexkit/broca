@@ -652,6 +652,8 @@ fn convert_block(
                         .to_string(),
                 ),
                 output,
+                cut: None,
+                provider_error_code: None,
                 is_error: block
                     .get("is_error")
                     .and_then(Value::as_bool)

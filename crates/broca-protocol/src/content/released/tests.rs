@@ -16,6 +16,8 @@ fn result(output: ToolOutput) -> ContentBlock {
     ContentBlock::ToolResult(ToolResult {
         tool_call_id: ToolCallId("call-1".into()),
         output,
+        cut: None,
+        provider_error_code: None,
         is_error: true,
     })
 }

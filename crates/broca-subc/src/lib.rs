@@ -59,7 +59,9 @@ pub use flow_providers::{
     ApprovedFlowProviders, FlowPolicy, FlowProvidersClient, FlowProvidersError,
 };
 pub use hook_plane::SubcHookPlane;
-pub use late_results::{late_entry_tool_result, LateResultsError, LateResultsFeed};
+pub use late_results::{
+    late_entry_tool_result, late_entry_tool_result_with_cut, LateResultsError, LateResultsFeed,
+};
 pub use plan_fetch::{SubcPlanAdmitter, SubcPlanFetcher};
 pub use private_content::{ImageResolveError, ResolvedImage};
 pub use private_content::{PrivateContent, PrivateContentClient, PrivateContentError, SourceKind};

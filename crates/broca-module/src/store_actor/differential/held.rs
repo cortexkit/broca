@@ -735,6 +735,8 @@ async fn held_restart(cipher: Cipher, yield_at_stop: bool) {
                 output: ToolOutput::Text {
                     text: "late answer".into(),
                 },
+                cut: None,
+                provider_error_code: None,
                 is_error: false,
             },
         );
@@ -1213,6 +1215,8 @@ async fn held_record_boundary_cuts_rejoin_without_redispatch(cipher: Cipher) {
         output: ToolOutput::Text {
             text: "late answer".into(),
         },
+        cut: None,
+        provider_error_code: None,
         is_error: false,
     };
     let synced =

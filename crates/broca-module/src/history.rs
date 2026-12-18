@@ -208,14 +208,16 @@ pub fn project(entry: &SessionReadMessage, limits: Option<&Limits>) -> DisplayRo
                                 .collect(),
                         ),
                     };
-                    DisplayPart::ToolResult(ToolResultPart::new(
+                    let mut part = ToolResultPart::new(
                         key,
                         &result.tool_call_id.0,
                         result.is_error,
                         &text,
                         files,
                         limits,
-                    ))
+                    );
+                    part.cut = result.cut;
+                    DisplayPart::ToolResult(part)
                 }
             }
         })

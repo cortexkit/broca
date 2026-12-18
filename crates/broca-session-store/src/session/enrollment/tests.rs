@@ -612,6 +612,8 @@ fn reply(run: &str, id: &str) -> Record {
             output: ToolOutput::Text {
                 text: "contents".into(),
             },
+            cut: None,
+            provider_error_code: None,
             is_error: false,
         },
         finished_at_ms: None,

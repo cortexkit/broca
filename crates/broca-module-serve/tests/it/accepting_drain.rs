@@ -735,6 +735,8 @@ impl ToolPlane for ScopedToolRoutes {
         DispatchResult::Completed(ToolResult {
             tool_call_id: call.tool_call_id.clone(),
             output: ToolOutput::Text { text: "ok".into() },
+            cut: None,
+            provider_error_code: None,
             is_error: false,
         })
     }

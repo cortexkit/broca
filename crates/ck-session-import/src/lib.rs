@@ -484,6 +484,8 @@ fn flush_tracked_pending(
                     output: broca_protocol::ToolOutput::error(
                         "tool not run: interrupted before dispatch",
                     ),
+                    cut: None,
+                    provider_error_code: None,
                     is_error: true,
                 }),
                 None,
@@ -781,6 +783,8 @@ mod tests {
         ContentBlock::ToolResult(ToolResult {
             tool_call_id: ToolCallId(id.into()),
             output: ToolOutput::Text { text: text.into() },
+            cut: None,
+            provider_error_code: None,
             is_error: false,
         })
     }
@@ -975,6 +979,8 @@ mod tests {
                         output: ToolOutput::Text {
                             text: "done".into(),
                         },
+                        cut: None,
+                        provider_error_code: None,
                         is_error: false,
                     }),
                 ],
@@ -1013,6 +1019,8 @@ mod tests {
                     output: ToolOutput::Text {
                         text: "done".into()
                     },
+                    cut: None,
+                    provider_error_code: None,
                     is_error: false,
                 })
             );
@@ -1146,6 +1154,8 @@ mod tests {
                 output: ToolOutput::Text {
                     text: "result".into(),
                 },
+                cut: None,
+                provider_error_code: None,
                 is_error: false,
             })
         };
