@@ -1720,9 +1720,6 @@ async fn health_check_reports_slot_counts_and_stale_lkg_without_degrading() {
         return;
     }
     let _drop_counter_guard = SERVE_FRAME_DROP_COUNTER_TEST_LOCK.lock().await;
-    // The serve binary publishes the table it loaded before serving; this harness has no
-    // config, so it publishes the shipped table the same way.
-    broca_module_serve::ChargeBasisTable::shipped_defaults().publish_for_health();
     let dir = tmpdir("health");
     // The run is HELD open across the health probe rather than left to finish on its own, so
     // runs_in_flight is observed while a run genuinely is in flight.
@@ -1951,11 +1948,6 @@ async fn health_check_reports_slot_counts_and_stale_lkg_without_degrading() {
         // shows here rather than as a refusal, because the rest of the catalog still refreshed.
         "catalog_rows_excluded",
         "catalog_rows_excluded_reason",
-        // The charge-basis table new facts are resolved against, as the facts carry it, and
-        // how many local override rows make it up. A deployment with no override reads
-        // "none" and 0; an override swap check compares these instead of scraping logs.
-        "charge_basis_overrides",
-        "charge_basis_override_rows",
         // Entries providers listed as changes they made to a request's input (for Anthropic,
         // thinking blocks dropped because an earlier part of the conversation changed). Present
         // at zero so a daemon that stopped counting cannot pass for a healthy one.
@@ -2234,8 +2226,6 @@ async fn health_check_reports_slot_counts_and_stale_lkg_without_degrading() {
         metrics["catalog_rows_excluded_reason"],
         serde_json::Value::Null
     );
-    assert_eq!(metrics["charge_basis_overrides"], serde_json::json!("none"));
-    assert_eq!(metrics["charge_basis_override_rows"], serde_json::json!(0));
     // Zero is the healthy reading: this rig's provider reports no transformations, and any
     // other number means some request was not an append-only extension of the one before.
     assert_eq!(metrics["input_transformations"], serde_json::json!(0));

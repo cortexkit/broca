@@ -2029,17 +2029,6 @@ async fn handle_control_request(
             "control_deliveries": broca_module::fanout::control_deliveries(),
             "display_deliveries": broca_module::fanout::display_deliveries(),
             "display_gaps": broca_module::fanout::display_gaps(),
-            // Which charge-basis table spending checks and tool admission resolve against:
-            // "none" (the shipped table unchanged) or the digest of the local override rows, in
-            // the form older spend facts carry as charge_basis_overrides (new facts carry
-            // none), plus the row count. A check that an
-            // override swap took effect reads these rather than the startup log. Null only in
-            // a process that never loaded a table, which the serve binary always does before
-            // serving -- null rather than "none" so a missing load cannot read as "no overrides".
-            "charge_basis_overrides": crate::billing_routing::published_overrides()
-                .map(|published| published.digest.clone()),
-            "charge_basis_override_rows": crate::billing_routing::published_overrides()
-                .map(|published| published.rows),
             // How each new run's provider account was chosen (asked of routing, routing
             // switched off, refused because routing was unreachable, pinned by the caller...),
             // how the run's reports to routing fared, and `unmapped_credentials`: listed vault
