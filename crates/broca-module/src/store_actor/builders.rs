@@ -4,6 +4,12 @@
 use super::*;
 
 impl<B: SessionBackend> StoreActor<B> {
+    /// Keeps the address's deletion generation as read under the writer lease.
+    pub(crate) fn with_deletion_generation(mut self, generation: u64) -> Self {
+        self.deletion_generation = generation;
+        self
+    }
+
     pub(crate) fn with_restart_cache(
         mut self,
         state_root: &std::path::Path,

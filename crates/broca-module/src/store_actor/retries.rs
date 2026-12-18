@@ -196,7 +196,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         send_phase!(
             phases,
             SenderLookup,
-            crate::store_status::base_send_run_id(&self.session, send_id).await
+            crate::store_status::base_send_run_id(&self.session, send_id, self.deletion_generation)
+                .await
         )
         .map_err(|error| {
             warn_refusal(&self.key, None, "resolve the send's run id", error);
@@ -221,6 +222,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     assigned,
                     send_id,
                     sender,
+                    self.deletion_generation,
                 )
                 .await
                 .map(|(run_id, _)| run_id)

@@ -782,7 +782,7 @@ impl StoreRuntime {
             Ok(view) => {
                 let position = view.position();
                 Box::pin(self.learn_plan_reads(key, class, &view, false)).await;
-                Box::pin(self.learn_parked_status(key, class, &view)).await;
+                Box::pin(self.learn_parked_status(key, class, &view, None)).await;
                 let view = crate::store_read::StoredView::lazy(view, position, None);
                 self.views.count_unkept(&view.address().0, reason, &view);
                 Ok(Some(Arc::new(view)))
@@ -906,7 +906,7 @@ impl StoreRuntime {
                 None,
             );
             Box::pin(self.learn_plan_reads(key, class, &view, false)).await;
-            Box::pin(self.learn_parked_status(key, class, &view)).await;
+            Box::pin(self.learn_parked_status(key, class, &view, None)).await;
         }
         Ok(crate::store_read::StoredView::lazy(
             view,
@@ -1082,7 +1082,14 @@ impl StoreRuntime {
                 }
             }
             if let Some((reply, at)) = self
-                .read_parked_status(registry, key, class, expiry.unexpired_position, &request)
+                .read_parked_status(
+                    registry,
+                    key,
+                    class,
+                    expiry.unexpired_position,
+                    &request,
+                    expiry.deletion_generation,
+                )
                 .await
             {
                 return Ok(Some((reply, Some(at))));
@@ -1093,6 +1100,7 @@ impl StoreRuntime {
                 class,
                 expiry.unexpired_position.or(position),
                 &request,
+                expiry.deletion_generation,
             ))
             .await
             {
@@ -1219,9 +1227,15 @@ impl StoreRuntime {
                 registry.slot_state(key).is_none()
                     && (class != StorageClass::Ephemeral || expiry.unexpired_position == Some(*at))
             }) {
-                if let Some(reply) =
-                    Box::pin(self.read_closed_authorization(registry, key, class, at, &request))
-                        .await
+                if let Some(reply) = Box::pin(self.read_closed_authorization(
+                    registry,
+                    key,
+                    class,
+                    at,
+                    &request,
+                    expiry.deletion_generation,
+                ))
+                .await
                 {
                     return Ok(Some((reply, Some(at))));
                 }
@@ -1277,7 +1291,16 @@ impl StoreRuntime {
         {
             self.keep_parked_status(key, class, &view);
         }
-        let reply = self.read_stored(key, class, &view, slot, &request).await;
+        let reply = self
+            .read_stored(
+                key,
+                class,
+                &view,
+                slot,
+                &request,
+                expiry.deletion_generation,
+            )
+            .await;
         if let Some(served) = served {
             *served = Some(view);
         }
@@ -1334,7 +1357,7 @@ impl StoreRuntime {
         };
         let slot = registry.and_then(|registry| registry.slot_state(key));
         Ok(Some(
-            self.read_stored(key, class, &view, slot, request).await,
+            self.read_stored(key, class, &view, slot, request, 0).await,
         ))
     }
 
@@ -1414,6 +1437,7 @@ impl StoreRuntime {
                 Some(StoreReadOutcome::Refused(error)) => return ByActor::Answered(Err(error)),
                 Some(StoreReadOutcome::Stored {
                     position,
+                    deletion_generation,
                     live_step,
                     entry_speaks_for,
                     stream_head,
@@ -1473,11 +1497,19 @@ impl StoreRuntime {
                                 Some(compaction) => &compaction.runtime.tokens,
                                 None => &*kept_counts,
                             };
-                            let mut context =
-                                self.read_context(key, &addr, class, &view, request).await;
+                            let mut context = self
+                                .read_context(
+                                    key,
+                                    &addr,
+                                    class,
+                                    &view,
+                                    request,
+                                    deletion_generation,
+                                )
+                                .await;
                             context.held = true;
                             context.open = true;
-                            context.live_step = live_step.as_ref();
+                            context.live_step = live_step.as_deref();
                             context.entry_speaks_for = entry_speaks_for;
                             context.token_counts = Some(counts);
                             return ByActor::Answered(Ok(Box::new(
@@ -1505,6 +1537,7 @@ impl StoreRuntime {
         view: &crate::store_read::StoredView<LocalBackend>,
         slot: Option<&'static str>,
         request: &crate::store_reads::StoreReadRequest,
+        deletion_generation: u64,
     ) -> crate::store_reads::StoreReadReply {
         if slot.is_none()
             && matches!(
@@ -1519,7 +1552,9 @@ impl StoreRuntime {
         }
         let addr = broca_core::session_addr(key);
         let counts = self.views.token_counts(&addr);
-        let mut context = self.read_context(key, &addr, class, view, request).await;
+        let mut context = self
+            .read_context(key, &addr, class, view, request, deletion_generation)
+            .await;
         context.held = slot.is_some();
         context.open = slot == Some("open");
         context.token_counts = Some(&counts);
@@ -1539,6 +1574,7 @@ impl StoreRuntime {
         class: StorageClass,
         view: &crate::store_read::StoredView<LocalBackend>,
         request: &crate::store_reads::StoreReadRequest,
+        deletion_generation: u64,
     ) -> crate::store_reads::ReadContext<'a> {
         use crate::store_reads::StoreReadRequest;
         let stream_head = match request {
@@ -1550,6 +1586,7 @@ impl StoreRuntime {
             token_counts: None,
             // A read resolves setup parts in the root and mode of the session it reads.
             parts: self.parts_for(class, view.head().cipher()),
+            deletion_generation,
             held: false,
             open: false,
             settled: Some((self.settled_runs(), addr)),
@@ -1674,6 +1711,7 @@ impl StoreRuntime {
             Arc::clone(&self.executor),
             Box::new(self.parts_for(class, cipher).clone()),
         )
+        .with_deletion_generation(expiry::deletion_generation(&floors))
         .with_recovery_index(class.store_root(&self.state_root))
         .with_restart_cache(&self.state_root, self.restart_shapes.clone())
         .with_deployment_storage(self.backend(class), self.deployment_shared(), cipher)

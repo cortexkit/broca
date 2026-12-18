@@ -149,6 +149,7 @@ async fn ask(commands: &Harness, request: StoreReadRequest) -> StoreReadReply {
             .await
             .unwrap();
             let context = crate::store_reads::ReadContext {
+                deletion_generation: 0,
                 labels: Default::default(),
                 token_counts: None,
                 parts: &commands.parts,
@@ -157,7 +158,7 @@ async fn ask(commands: &Harness, request: StoreReadRequest) -> StoreReadReply {
                 settled: None,
                 heads: None,
                 session_name: "s1",
-                live_step: live_step.as_ref(),
+                live_step: live_step.as_deref(),
                 stream_head: None,
                 entry_speaks_for,
                 class: None,

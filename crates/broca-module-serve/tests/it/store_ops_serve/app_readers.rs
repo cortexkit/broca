@@ -12,8 +12,14 @@ pub(super) struct RunGate {
 
 impl RunGate {
     pub(super) fn new() -> Arc<Self> {
+        let gate = Self::disarmed();
+        gate.hold_next();
+        gate
+    }
+
+    pub(super) fn disarmed() -> Arc<Self> {
         Arc::new(Self {
-            held: true.into(),
+            held: false.into(),
             entered: tokio::sync::Semaphore::new(0),
             release: tokio::sync::Semaphore::new(0),
         })
@@ -22,6 +28,13 @@ impl RunGate {
     /// Holds the next model request too: the gate holds only the first one it sees.
     pub(super) fn hold_next(&self) {
         self.held.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(super) async fn wait_if_held(&self) {
+        if self.held.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.entered.add_permits(1);
+            self.release.acquire().await.unwrap().forget();
+        }
     }
 }
 
@@ -41,12 +54,8 @@ impl broca_core::Provider for GatedProvider<'_> {
         step: broca_protocol::StepId,
         options: &broca_protocol::CallOptions,
     ) -> mpsc::Receiver<NormalizedEvent> {
-        if let Some(gate) = self
-            .gate
-            .filter(|gate| gate.held.swap(false, std::sync::atomic::Ordering::SeqCst))
-        {
-            gate.entered.add_permits(1);
-            gate.release.acquire().await.unwrap().forget();
+        if let Some(gate) = self.gate {
+            gate.wait_if_held().await;
         }
         let body = self.provider.render_request(options);
         let digest = broca_core::render::request_digest_hex(&body);

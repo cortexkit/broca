@@ -117,6 +117,7 @@ impl broca_core::CompactionPlane for ReadyProvider {
 struct StoreLoop {
     provider: broca_core::provider::StubProvider,
     gate: Option<Arc<app_readers::RunGate>>,
+    admission_gate: Arc<app_readers::RunGate>,
     requests: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
     compaction: Arc<ReadyProvider>,
     /// The display marks every send's run records, as admission would have checked them.
@@ -163,6 +164,7 @@ impl RunExecutor for StoreLoop {
             mode,
             ..
         } = job;
+        self.admission_gate.wait_if_held().await;
         if Self::compacts(&control) {
             control.new_log_compaction_plan_version =
                 Some(broca_core::compaction_v2::conditions::RECORDED_PLAN_VERSION);
@@ -296,6 +298,7 @@ struct Rig {
     _serve: tokio::task::JoinHandle<Result<ServeEnd, broca_module_serve::serve::ServeIoError>>,
     corr: u64,
     requests: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    admission_gate: Arc<app_readers::RunGate>,
 }
 
 impl Drop for Rig {
@@ -336,6 +339,18 @@ impl Rig {
         gate: Option<Arc<app_readers::RunGate>>,
         attempts: bool,
     ) -> Self {
+        Self::start_with_billing(tag, steps, compaction, marks, gate, attempts, false).await
+    }
+
+    async fn start_with_billing(
+        tag: &str,
+        steps: Vec<Vec<NormalizedEvent>>,
+        compaction: ReadyProvider,
+        marks: Option<broca_protocol::MessageMarks>,
+        gate: Option<Arc<app_readers::RunGate>>,
+        attempts: bool,
+        billing: bool,
+    ) -> Self {
         let dir = broca_test_support::scratch_root().join(format!(
             "broca-store-ops-serve-{}-{tag}",
             std::process::id()
@@ -344,15 +359,18 @@ impl Rig {
         std::fs::create_dir_all(&dir).unwrap();
         broca_core::media_uploads::create_upload_directories(&dir).unwrap();
         let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let admission_gate = app_readers::RunGate::disarmed();
         let executor: Arc<dyn RunExecutor> = Arc::new(StoreLoop {
             provider: broca_core::provider::StubProvider::new(steps),
             gate,
+            admission_gate: admission_gate.clone(),
             requests: requests.clone(),
             compaction: Arc::new(compaction),
             attempts,
             marks,
         });
-        let runtime = broca_module::store_open::StoreRuntime::open(
+        let store = Arc::new(broca_store::SqliteStore::open(dir.join("store.db")).unwrap());
+        let mut runtime = broca_module::store_open::StoreRuntime::open(
             &dir,
             broca_session_store::keys::DeploymentKey::new(1, &[7; 32]),
             executor.clone(),
@@ -360,6 +378,11 @@ impl Rig {
         )
         .await
         .unwrap();
+        if billing {
+            runtime = runtime.with_billing(broca_module::store_billing::StoreBilling {
+                index: store.clone(),
+            });
+        }
         let opener = DefaultOpener::new(
             Arc::new(FileLeaseStore::new(dir.join("leases"))),
             executor,
@@ -371,7 +394,6 @@ impl Rig {
         let registry = LineageRegistry::new(Arc::new(opener));
         // A bind resolves the session's address through the deployment's inventory, which
         // today's store keeps.
-        let store = Arc::new(broca_store::SqliteStore::open(dir.join("store.db")).unwrap());
         broca_store::session_refs::migrate(
             &dir.join("store.db"),
             &broca_store::session_refs::StoredSessions::new(&dir),
@@ -394,6 +416,7 @@ impl Rig {
             _serve: serve,
             corr: 1,
             requests,
+            admission_gate,
         }
     }
 
@@ -577,6 +600,29 @@ impl Rig {
         ));
     }
 
+    async fn delete_settled_session(&mut self, channel: u16) {
+        // Deletion requires the actor to settle billing and release its lease.
+        broca_test_support::wait_for(
+            "the completed session to be deletable",
+            async {
+                loop {
+                    let reply = self
+                        .request(channel, json!({"method": "session.delete", "params": {}}))
+                        .await;
+                    let body: Value = serde_json::from_slice(&reply.body).unwrap();
+                    if reply.header.ty == FrameType::Response {
+                        assert_eq!(body["result"]["deleted"], true, "{body}");
+                        break;
+                    }
+                    assert_eq!(body["code"], "transient", "{body}");
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            },
+            || "the session still holds its lease".into(),
+        )
+        .await;
+    }
+
     fn assert_store_only(&self) {
         assert!(
             broca_records::session_storage::session_storage_class(
@@ -590,6 +636,15 @@ impl Rig {
     }
 
     async fn request(&mut self, channel: u16, body: Value) -> Frame {
+        let corr = self.send_frame(channel, body).await;
+        // A successful subscription opens with stream data, not a unary response.
+        self.read_matching_frame(|frame| {
+            frame.header.channel == channel && frame.header.corr == corr
+        })
+        .await
+    }
+
+    async fn send_frame(&mut self, channel: u16, body: Value) -> u64 {
         self.corr += 1;
         let frame = Frame::build(
             FrameType::Request,
@@ -601,10 +656,23 @@ impl Rig {
         )
         .unwrap();
         write_frame(&mut self.writer, &frame).await.unwrap();
+        self.corr
+    }
+
+    /// Read either response when two outstanding requests can finish in either order.
+    async fn read_response(&mut self, correlations: &[u64]) -> Frame {
+        self.read_matching_frame(|frame| {
+            matches!(frame.header.ty, FrameType::Response | FrameType::Error)
+                && correlations.contains(&frame.header.corr)
+        })
+        .await
+    }
+
+    async fn read_matching_frame(&mut self, matches: impl Fn(&Frame) -> bool) -> Frame {
         tokio::time::timeout(Duration::from_secs(20), async {
             loop {
                 let reply = read_frame(&mut self.reader).await.unwrap().unwrap();
-                if reply.header.channel == channel && reply.header.corr == self.corr {
+                if matches(&reply) {
                     return reply;
                 }
             }

@@ -412,6 +412,7 @@ async fn measure(built: &Built, parts: &SharedParts, sealed: bool, written: Dura
         stream_head: Option<Option<broca_core::Cursor>>,
     ) -> ReadContext<'a> {
         ReadContext {
+            deletion_generation: 0,
             labels: Default::default(),
             token_counts: None,
             parts,

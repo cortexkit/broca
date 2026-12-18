@@ -127,7 +127,7 @@ impl Fixture {
                     live: true,
                     settled: None,
                     session_name: &self.actor.key.session,
-                    live_step: live_step.as_ref(),
+                    live_step: live_step.as_deref(),
                 };
                 StoreReadReply::RunStatusReply(
                     reader.run_status_reply(&self.actor.session, &run_id).await,

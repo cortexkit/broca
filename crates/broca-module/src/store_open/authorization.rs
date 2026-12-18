@@ -21,6 +21,7 @@ impl StoreRuntime {
         class: StorageClass,
         at: Position,
         request: &StoreReadRequest,
+        deletion_generation: u64,
     ) -> Option<StoreReadReply> {
         let addr = SessionAddr(broca_core::session_addr(key));
         if let Some(facts) = self.authorization.get(key, class, at) {
@@ -30,7 +31,8 @@ impl StoreRuntime {
             if let StoreReadRequest::AuthorizationRead(access) = request {
                 if let Some(policy) = facts.read_policy() {
                     if let Some(memo) = self.parked_status_memo(key, class, at, request) {
-                        let source = StatusSource::<LocalBackend>::memo(&memo);
+                        let source = StatusSource::<LocalBackend>::memo(&memo)
+                            .with_deletion_generation(deletion_generation);
                         let reply =
                             Box::pin(read_with_receipt(&addr.0, &source, policy, access)).await;
                         if !source.missed() && registry.slot_state(key).is_none() {
@@ -79,7 +81,8 @@ impl StoreRuntime {
             reply
         } else if let StoreReadRequest::AuthorizationRead(access) = request {
             let policy = facts.read_policy()?;
-            let source = StatusSource::ledger(&ledger);
+            let source =
+                StatusSource::ledger(&ledger).with_deletion_generation(deletion_generation);
             let reply = Box::pin(read_with_receipt(&addr.0, &source, policy, access)).await;
             if source.missed() {
                 return None;

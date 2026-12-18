@@ -73,6 +73,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             labels: crate::store_awaits::Labels(Some(self.executor.clone()), None),
             token_counts: Some(&self.compaction_session.runtime.tokens),
             parts: &self.parts,
+            deletion_generation: self.deletion_generation,
             held: true,
             open: true,
             settled: self
@@ -194,7 +195,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             parts,
             self.admission.known(),
         );
-        Box::pin(store.learn_parked_status(&self.key, class, &self.session)).await;
+        Box::pin(store.learn_parked_status(
+            &self.key,
+            class,
+            &self.session,
+            Some(self.deletion_generation),
+        ))
+        .await;
         if class == broca_records::session_storage::StorageClass::Ephemeral {
             if let Some(retention) = registry.retention_service() {
                 let Some(deadline) = self.retention_timer.known(&self.session) else {
@@ -214,6 +221,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             labels: crate::store_awaits::Labels(Some(self.executor.clone()), None),
             token_counts: None,
             parts,
+            deletion_generation: self.deletion_generation,
             held: false,
             open: false,
             settled: Some((store.settled_runs(), addr.as_str())),

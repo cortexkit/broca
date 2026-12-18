@@ -10,6 +10,11 @@ pub(crate) struct ExpiryRead {
     pub(crate) view: Option<crate::store_read::StoredLocalView>,
     /// The exact position at which a retained deadline proved the session wasn't due.
     pub(crate) unexpired_position: Option<Position>,
+    pub(crate) deletion_generation: u64,
+}
+
+pub(super) fn deletion_generation(markers: &[Marker]) -> u64 {
+    newest_marker(markers).map_or(0, |marker| marker.seq)
 }
 
 impl StoreRuntime {
@@ -158,8 +163,12 @@ impl StoreRuntime {
         known_class: Option<Option<StorageClass>>,
     ) -> Result<ExpiryRead, OpenError> {
         let markers = self.expiry_markers(key)?;
+        let current = ExpiryRead {
+            deletion_generation: deletion_generation(&markers),
+            ..Default::default()
+        };
         if now_ms == 0 && markers.is_empty() {
-            return Ok(ExpiryRead::default());
+            return Ok(current);
         }
         // A session a storage policy or a release deleted is no longer there at all (llm-runner
         // `session_retention`): its runs aren't known, and with no session at the address since,
@@ -167,7 +176,7 @@ impl StoreRuntime {
         if let Some(marker) = run.and_then(|run| expired_run_marker(&markers, run)) {
             return Ok(ExpiryRead {
                 deadline: Some(marker.expired_at_ms),
-                ..Default::default()
+                ..current
             });
         }
         // Only a session with a retention policy expires, and such a session is created in the
@@ -177,14 +186,14 @@ impl StoreRuntime {
         // session a full read of its log, which its actor then answered anyway. A running
         // session's log moves on between two operations, so each load was a new one.
         if actor_open {
-            return Ok(ExpiryRead::default());
+            return Ok(current);
         }
         let class = match known_class {
             Some(class) => class,
             None => self.class_of(key)?,
         };
         if class.is_some_and(|class| class != StorageClass::Ephemeral) {
-            return Ok(ExpiryRead::default());
+            return Ok(current);
         }
         // A deadline retention already knows for the session's current head decides it without
         // its records: a pass or an earlier read worked it out, and the head hasn't moved since.
@@ -199,7 +208,7 @@ impl StoreRuntime {
                     if deadline.is_none_or(|deadline| deadline > now_ms) {
                         return Ok(ExpiryRead {
                             unexpired_position: Some(position),
-                            ..Default::default()
+                            ..current
                         });
                     }
                 }
@@ -222,7 +231,7 @@ impl StoreRuntime {
                     .is_none()
                     .then(|| newest.map(|m| m.expired_at_ms))
                     .flatten(),
-                ..Default::default()
+                ..current
             });
         };
         let Some(deadline) = self
@@ -232,7 +241,7 @@ impl StoreRuntime {
         else {
             return Ok(ExpiryRead {
                 view: Some(view),
-                ..Default::default()
+                ..current
             });
         };
         // A run this session never ran isn't expired with it. Only a session already due pays
@@ -245,13 +254,13 @@ impl StoreRuntime {
             if !records.iter().any(|(_, record)| {
                 matches!(record, broca_session_store::record::Record::RunStart(start) if start.run_id == run)
             }) {
-                return Ok(ExpiryRead { view: Some(view), ..Default::default() });
+                return Ok(ExpiryRead { view: Some(view), ..current });
             }
         }
         Ok(ExpiryRead {
             deadline: Some(deadline),
             view: Some(view),
-            ..Default::default()
+            ..current
         })
     }
 

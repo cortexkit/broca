@@ -144,6 +144,7 @@ pub struct StoreActor<B: SessionBackend> {
     held_release_pending: Option<broca_core::tool_plane::SteerYield>,
     key: BindIdentity,
     session: Session<B>,
+    deletion_generation: u64,
     cache_evidence: Option<broca_core::provider::CacheEvidenceSource>,
     restart_shapes: Option<Arc<restart_shapes::RestartShapes>>,
     executor: Arc<dyn RunExecutor>,
@@ -555,6 +556,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         Self {
             key,
             session,
+            deletion_generation: 0,
             cache_evidence: None,
             restart_shapes: None,
             executor,

@@ -6668,7 +6668,9 @@ async fn ck_broca_passes_the_llm_runner_conformance_suite() {
     let options = SuiteOptions::new().with_progress(move |event| {
         shared.case_evidence.lock().unwrap().progress(event);
     });
-    let report = run_suite_with(&subject, &work_dir, options)
+    // The suite's future holds every case's state; on the heap it stays off the test thread's
+    // stack, which a debug Windows build otherwise overflows.
+    let report = Box::pin(run_suite_with(&subject, &work_dir, options))
         .await
         .expect("the suite set up");
     println!("{}", report.render());

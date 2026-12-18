@@ -165,16 +165,23 @@ async fn a_manual_warm_is_exported_as_its_own_fact(cipher: Cipher) {
         .insert(&actor.session, &bind(), &actor.parts, "r1")
         .await
         .unwrap();
-    let before = export.read_export_page(None, 1000).unwrap().facts.len();
+    let before = export.read_export_page(None, 1000).unwrap().facts;
+    assert!(!before.is_empty(), "the prior run already exported spend");
     actor.billing = Some(billing);
     assert!(matches!(
         manual(&mut actor).await,
         crate::actor::WarmOutcome::Warmed(_)
     ));
+    let after = export.read_export_page(None, 1000).unwrap().facts;
     assert_eq!(
-        export.read_export_page(None, 1000).unwrap().facts.len(),
-        before + 1,
+        after.len(),
+        before.len() + 1,
         "the warm inserts its own spend fact"
+    );
+    assert_eq!(
+        &after[..before.len()],
+        &before,
+        "existing spend keeps its fact IDs and bytes"
     );
     assert!(holds_the_warm(&export));
     side.registry.stop_and_seal().await;

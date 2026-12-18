@@ -277,6 +277,7 @@ pub async fn admit<B: SessionBackend>(
     session: &Session<B>,
     parts: &dyn Parts,
     access: &ReadAccess,
+    deletion_generation: u64,
 ) -> Result<(), ServeError> {
     let policy = read_policy(session, parts)?;
     if let Some(decided) = decide(&session.address().0, &policy, access, None) {
@@ -290,6 +291,7 @@ pub async fn admit<B: SessionBackend>(
                 run.as_ref(),
                 send_id,
                 access.principal.as_ref(),
+                deletion_generation,
             )
             .await?
         }

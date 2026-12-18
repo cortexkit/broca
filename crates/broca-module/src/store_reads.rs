@@ -319,7 +319,8 @@ pub enum StoreReadOutcome {
     /// it.
     Stored {
         position: Position,
-        live_step: Option<LiveStep>,
+        deletion_generation: u64,
+        live_step: Option<Box<LiveStep>>,
         /// The actor's `ReadContext::entry_speaks_for`, which the read keeps.
         entry_speaks_for: crate::store_entries::EntryAttribution,
         /// The cursor of the session's last control unit at `position`, as the actor's live
@@ -350,6 +351,8 @@ pub struct ReadContext<'a> {
     pub token_counts: Option<&'a std::sync::Mutex<broca_core::compaction_v2::tokens::Counts>>,
     /// The deployment's setup parts, which a run's start names.
     pub parts: &'a dyn Parts,
+    /// The highest expiry marker sequence at this session address, or zero without markers.
+    pub deletion_generation: u64,
     /// The registry holds a slot for the session (an actor is open, opening or closing), so an
     /// unfinished run is running rather than cut off by a crash.
     pub held: bool,
@@ -499,7 +502,13 @@ async fn execute_with_actor<B: SessionBackend>(
             principal,
         } => StoreReadReply::SendStatus(
             reader
-                .send_status(session, assigned.as_ref(), send_id, principal.as_ref())
+                .send_status(
+                    session,
+                    assigned.as_ref(),
+                    send_id,
+                    principal.as_ref(),
+                    ctx.deletion_generation,
+                )
                 .await,
         ),
         StoreReadRequest::Head => {
@@ -531,7 +540,8 @@ async fn execute_with_actor<B: SessionBackend>(
                 .map_err(|error| format!("the session's stored owner can't be read: {error}")),
         ),
         StoreReadRequest::AuthorizationRead(access) => StoreReadReply::AuthorizationRead(
-            crate::reader_admission::admit(session, read_parts, access).await,
+            crate::reader_admission::admit(session, read_parts, access, ctx.deletion_generation)
+                .await,
         ),
         StoreReadRequest::AuthorizationSubmissionSender(id) => {
             StoreReadReply::AuthorizationSubmissionSender(
@@ -777,8 +787,9 @@ pub async fn answer_in_memory<B: SessionBackend>(
         _ => {
             count_stored_read(&stored_read_name(request), refused_at);
             StoreReadOutcome::Stored {
+                deletion_generation: ctx.deletion_generation,
                 position: session.position(),
-                live_step: ctx.live_step.cloned(),
+                live_step: ctx.live_step.cloned().map(Box::new),
                 entry_speaks_for: ctx.entry_speaks_for.clone(),
                 stream_head: ctx.stream_head,
                 compaction: None,

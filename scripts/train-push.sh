@@ -953,8 +953,21 @@ while true; do
     exit 2
   fi
 
-  verified_sha="$head_sha"
   say "CI green: $run_url"
+  # The Windows native release suites run in their own workflow, which ci.yml doesn't cover.
+  # Master only takes a commit on which both are green.
+  say "watching the Windows native release suites for $head_sha"
+  set +e
+  WATCH_CI_WORKFLOW=native-release-windows.yml WATCH_CI_NOT_BEFORE="$pushed_at" \
+    "$script_dir/watch-ci.sh" "$head_sha" 2>&1 | tee "$watch_log"
+  watch_rc="${PIPESTATUS[0]}"
+  set -e
+  if [ "$watch_rc" -ne 0 ]; then
+    printf 'train-push: Windows native release suites not green for %s (watch-ci exit %s); %s/%s holds it, master is unchanged\n' \
+      "$head_sha" "$watch_rc" "$remote" "$train_ref" >&2
+    exit 1
+  fi
+  verified_sha="$head_sha"
 
   # Re-check right before the push, not just at the start of the script.
   git fetch -q "$remote" "$default_branch" || refuse "git fetch $remote $default_branch failed"

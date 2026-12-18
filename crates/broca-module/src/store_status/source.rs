@@ -54,6 +54,7 @@ pub(crate) struct StatusSource<'a, B: SessionBackend> {
     data: Data<'a, B>,
     recording: Mutex<Option<Box<StatusMemo>>>,
     unavailable: AtomicBool,
+    pub(super) deletion_generation: u64,
 }
 
 impl<'a, B: SessionBackend> StatusSource<'a, B> {
@@ -62,6 +63,7 @@ impl<'a, B: SessionBackend> StatusSource<'a, B> {
             data,
             recording: Mutex::new(None),
             unavailable: AtomicBool::new(false),
+            deletion_generation: 0,
         }
     }
 
@@ -75,6 +77,11 @@ impl<'a, B: SessionBackend> StatusSource<'a, B> {
 
     pub(crate) fn memo(memo: &'a StatusMemo) -> Self {
         Self::new(Data::Memo(memo))
+    }
+
+    pub(crate) fn with_deletion_generation(mut self, generation: u64) -> Self {
+        self.deletion_generation = generation;
+        self
     }
 
     pub(crate) fn recording(self) -> Self {

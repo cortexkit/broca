@@ -2244,6 +2244,7 @@ pub(crate) async fn authorization_own_send<B: SessionBackend>(
     assigned: Option<&RunId>,
     send_id: &str,
     principal: Option<&broca_protocol::BindPrincipal>,
+    deletion_generation: u64,
 ) -> Result<bool, crate::serve::ServeError> {
     let Some(sender @ broca_protocol::BindPrincipal::Reserved { .. }) = principal else {
         return Ok(false);
@@ -2251,7 +2252,7 @@ pub(crate) async fn authorization_own_send<B: SessionBackend>(
     let senders = broca_session_loop::plan::senders(&session.operations, parts)
         .map_err(|error| plan_unreadable(&session.head().triple, send_id, error))?;
     authorization_own_send_from(
-        &StatusSource::session(session),
+        &StatusSource::session(session).with_deletion_generation(deletion_generation),
         assigned,
         send_id,
         Some(sender),
@@ -2322,9 +2323,10 @@ pub(crate) async fn sender_send_run_id<B: SessionBackend>(
     assigned: Option<&RunId>,
     send_id: &str,
     sender: &broca_protocol::BindPrincipal,
+    deletion_generation: u64,
 ) -> Result<(RunId, broca_protocol::BindPrincipal), String> {
     let senders = broca_session_loop::plan::senders(&session.operations, parts)?;
-    let source = StatusSource::session(session);
+    let source = StatusSource::session(session).with_deletion_generation(deletion_generation);
     SendLookup { source: &source }
         .retry_run_id(assigned, send_id, sender, &senders)
         .await
@@ -2334,9 +2336,10 @@ pub(crate) async fn sender_send_run_id<B: SessionBackend>(
 pub(crate) async fn base_send_run_id<B: SessionBackend>(
     session: &Session<B>,
     send_id: &str,
+    deletion_generation: u64,
 ) -> Result<RunId, String> {
     SendLookup {
-        source: &StatusSource::session(session),
+        source: &StatusSource::session(session).with_deletion_generation(deletion_generation),
     }
     .base_run_id(send_id)
     .await
@@ -2384,15 +2387,21 @@ impl<B: SessionBackend> SendLookup<'_, '_, B> {
         sender: Option<&broca_protocol::BindPrincipal>,
     ) -> Result<Vec<RunId>, StatusError> {
         if send_id.is_empty() {
-            // Empty keys are not filed under SendId. Probe both encodings and their
-            // sender-qualified variants against this head so an older writer can still replay
-            // an empty-key send a newer writer admitted.
+            // Empty keys are not filed under SendId. Probe each encoding and its
+            // sender-qualified variants so a writer can replay an empty-key send recorded
+            // under a different encoding.
             let head = self.source.head();
             let mut candidates = Vec::new();
+            let generation = self.source.deletion_generation;
             for base in [
-                crate::send_fate::legacy_keyed_run_id(head, send_id),
-                crate::send_fate::lineage_keyed_run_id(head, send_id),
-            ] {
+                Some(crate::send_fate::legacy_keyed_run_id(head, send_id)),
+                Some(crate::send_fate::lineage_keyed_run_id(head, send_id)),
+                (generation != 0)
+                    .then(|| crate::send_fate::generation_keyed_run_id(head, send_id, generation)),
+            ]
+            .into_iter()
+            .flatten()
+            {
                 if let Some(qualified) = sender.and_then(|sender| {
                     crate::send_fate::qualified_sender_run_id(&base, sender).ok()
                 }) {
@@ -2848,9 +2857,10 @@ impl Reader<'_> {
         assigned: Option<&RunId>,
         send_id: &str,
         principal: Option<&broca_protocol::BindPrincipal>,
+        deletion_generation: u64,
     ) -> Result<broca_wire::SendReplyWire, crate::serve::ServeError> {
         self.send_status_from(
-            &StatusSource::session(session),
+            &StatusSource::session(session).with_deletion_generation(deletion_generation),
             assigned,
             send_id,
             principal,

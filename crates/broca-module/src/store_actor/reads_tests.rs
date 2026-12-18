@@ -630,6 +630,7 @@ impl Module {
         let settled = SettledRuns::default();
         let addr = self.addr().0;
         let context = ReadContext {
+            deletion_generation: 0,
             labels: Default::default(),
             token_counts: None,
             parts: runtime.parts_for(

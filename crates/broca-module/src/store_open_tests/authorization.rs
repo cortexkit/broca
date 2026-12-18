@@ -69,7 +69,7 @@ async fn assert_stored_answers(
             ownership.for_owner_access()
         );
         for access in accesses() {
-            let expected = crate::reader_admission::admit(&stored, parts, &access).await;
+            let expected = crate::reader_admission::admit(&stored, parts, &access, 0).await;
             let served = registry.authorize_session_read(key, &access).await;
             assert_eq!(format!("{served:?}"), format!("{expected:?}"), "{access:?}");
             let scope = SendScope::default();

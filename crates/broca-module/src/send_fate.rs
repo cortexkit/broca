@@ -24,6 +24,22 @@ pub(crate) fn fresh_keyed_run_id(head: &Head, send_id: &str) -> RunId {
     legacy_keyed_run_id(head, send_id)
 }
 
+/// A deletion marker separates reused addresses without depending on a provisional head's ID.
+pub(crate) fn generation_keyed_run_id(head: &Head, send_id: &str, generation: u64) -> RunId {
+    if generation == 0 {
+        return legacy_keyed_run_id(head, send_id);
+    }
+    let triple = &head.triple;
+    let (root, harness, session) = (&triple.project_root, &triple.harness, &triple.session);
+    keyed_id(&format!(
+        "keyed-send/v2:{generation}:{}:{root}{}:{harness}{}:{session}{}:{send_id}",
+        root.len(),
+        harness.len(),
+        session.len(),
+        send_id.len(),
+    ))
+}
+
 /// The address-scoped encoding used before run IDs included the session's permanent identity.
 pub(crate) fn legacy_keyed_run_id(head: &Head, send_id: &str) -> RunId {
     let triple = &head.triple;

@@ -195,6 +195,7 @@ impl StoreRuntime {
         class: StorageClass,
         checked_at: Option<Position>,
         request: &StoreReadRequest,
+        deletion_generation: u64,
     ) -> Option<(StoreReadReply, Position)> {
         let send = matches!(request, StoreReadRequest::SendStatus { .. });
         let status = send
@@ -218,7 +219,8 @@ impl StoreRuntime {
             };
             if let (Some(facts), Some((addr, cached))) = (facts, &position) {
                 let source =
-                    StatusSource::<broca_session_store::backend::LocalBackend>::memo(&facts);
+                    StatusSource::<broca_session_store::backend::LocalBackend>::memo(&facts)
+                        .with_deletion_generation(deletion_generation);
                 let reply = Box::pin(self.read_status_source(class, addr, &source, request)).await;
                 if send {
                     self.parked_status.lock().sends.count(reply.is_some());
@@ -267,6 +269,7 @@ impl StoreRuntime {
         class: StorageClass,
         at: Option<Position>,
         request: &StoreReadRequest,
+        deletion_generation: u64,
     ) -> Option<(StoreReadReply, Position)> {
         if !matches!(
             request,
@@ -310,7 +313,7 @@ impl StoreRuntime {
         {
             return None;
         }
-        let source = StatusSource::ledger(&ledger);
+        let source = StatusSource::ledger(&ledger).with_deletion_generation(deletion_generation);
         let reply = Box::pin(self.read_status_source(class, &addr.0, &source, request)).await?;
         // A queued send can come to need recovery just because time passed (it expires), with no
         // new record. Don't keep status facts read at a position where that can happen.
@@ -334,6 +337,7 @@ impl StoreRuntime {
         key: &BindIdentity,
         class: StorageClass,
         session: &Session<B>,
+        deletion_generation: Option<u64>,
     ) {
         self.keep_parked_status(key, class, session);
         let Some(run) = session.operations.run.as_ref() else {
@@ -365,6 +369,16 @@ impl StoreRuntime {
             return;
         };
         if let Some(send_id) = start.send_id {
+            let deletion_generation = match deletion_generation {
+                Some(generation) => generation,
+                None if send_id.is_empty() => {
+                    let Ok(markers) = self.expiry_markers(key) else {
+                        return;
+                    };
+                    super::expiry::deletion_generation(&markers)
+                }
+                None => 0,
+            };
             let principal = start
                 .principal
                 .and_then(|value| serde_json::from_value::<BindPrincipal>(value).ok());
@@ -373,7 +387,9 @@ impl StoreRuntime {
                 send_id,
                 principal,
             };
-            let source = StatusSource::session(session).recording();
+            let source = StatusSource::session(session)
+                .with_deletion_generation(deletion_generation)
+                .recording();
             Box::pin(self.read_status_source(class, &addr, &source, &request)).await;
             if let Some(facts) = source.take_memo() {
                 self.keep_status_memo(key, class, session.position(), &request, facts);

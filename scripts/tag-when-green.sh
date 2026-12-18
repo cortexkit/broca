@@ -66,7 +66,10 @@ else
 fi
 # The ref is immutable: an existing CI run for this exact SHA is also valid on retry.
 bash "$ROOT/scripts/watch-ci.sh" "$sha"
-echo "tag-when-green: CI green for $sha; attempting fast-forward of origin/master"
+# The Windows native release suites run in their own workflow, not in ci.yml, and a published
+# release needs them green on the same commit as well.
+WATCH_CI_WORKFLOW=native-release-windows.yml bash "$ROOT/scripts/watch-ci.sh" "$sha"
+echo "tag-when-green: CI and Windows native suites green for $sha; attempting fast-forward of origin/master"
 if ! git push origin "$sha:refs/heads/master"; then
   echo "tag-when-green: origin/master was NOT advanced (non-fast-forward or push failed); leaving master alone, no rebase or force attempted." >&2
 fi

@@ -52,7 +52,7 @@ async fn reads_match(m: &Module, cases: &[(ReadAccess, bool)], using_full_view: 
     let store = runtime(m);
     let parts = store.parts_for(CLASS, view.head().cipher());
     for (access, allowed) in cases {
-        let expected = admit(&view, parts, access).await;
+        let expected = admit(&view, parts, access, 0).await;
         assert_eq!(expected.is_ok(), *allowed, "{access:?}: {expected:?}");
         for _ in 0..2 {
             let StoreReadReply::AuthorizationRead(actual) =
@@ -305,7 +305,7 @@ async fn closed_authorization_matches_legacy_and_import_ownership() {
     let parts = store.parts_for(CLASS, view.head().cipher());
     let mut expected = Vec::new();
     for access in cases {
-        let allowed = admit(&view, parts, &access).await.is_ok();
+        let allowed = admit(&view, parts, &access, 0).await.is_ok();
         expected.push((access, allowed));
     }
     drop(view);
@@ -465,7 +465,7 @@ fn closed_authorization_40k_peak() {
                 let parts = full_runtime.parts_for(CLASS, view.head().cipher());
                 let expected = match &request {
                     StoreReadRequest::AuthorizationRead(access) => {
-                        assert!(admit(&view, parts, access).await.is_ok());
+                        assert!(admit(&view, parts, access, 0).await.is_ok());
                         None
                     }
                     StoreReadRequest::AuthorizationOwnership => Some(
