@@ -6594,8 +6594,30 @@ mod named_contract_case_tests {
 /// Every case required by this subject's advertised capabilities must run and pass.
 /// Other cases report their missing capability explicitly, and the kill ledger must
 /// include a real process kill rather than only simulated recovery.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn ck_broca_passes_the_llm_runner_conformance_suite() {
+#[test]
+fn ck_broca_passes_the_llm_runner_conformance_suite() {
+    // Model Runner runs its tasks on 8 MiB threads (`main.rs`), and the suite is polled on a
+    // thread of the same size. libtest's own test thread has 2 MiB, which the suite's nested
+    // polls overflow in a debug Windows build even with the suite future boxed below.
+    const STACK: usize = 8 * 1024 * 1024;
+    std::thread::Builder::new()
+        .name("ck_broca_passes_the_llm_runner_conformance_suite".into())
+        .stack_size(STACK)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(4)
+                .thread_stack_size(STACK)
+                .enable_all()
+                .build()
+                .expect("the conformance runtime starts")
+                .block_on(conformance_suite_passes())
+        })
+        .expect("the conformance thread starts")
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+}
+
+async fn conformance_suite_passes() {
     let test_clock_enabled = cfg!(feature = "test-clock");
     assert!(
         test_clock_enabled,

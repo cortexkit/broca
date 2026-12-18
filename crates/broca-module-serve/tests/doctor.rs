@@ -215,36 +215,40 @@ impl Adapter for BrocaAdapter {
     }
 }
 
+/// The same comparison as `cargo run --example doctor-manifest -- --check`, run in this process.
+/// Launching that command from a test rebuilt the crate under another feature set, which took
+/// longer than the test timeout on a Windows CI runner. The generator itself only asks
+/// `cargo metadata` for the targets and scans their source.
 #[test]
 fn doctor_log_manifest_passes_the_pinned_generators_check() {
-    let status = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
-        .args([
-            "run",
-            "--quiet",
-            "--locked",
-            "-p",
-            "broca-module-serve",
-            "-F",
-            "test-clock",
-            "--example",
-            "doctor-manifest",
-            "--",
-            "--check",
-            "--crate",
-            "crates/broca-module-serve",
-            "--out",
-            "crates/broca-module-serve/doctor-manifest.json",
-            "--module-id",
-            "broca",
-            "--repository",
-            "https://github.com/cortexkit/broca",
-            "--log-glob",
-            "logs/broca.*.log",
-        ])
-        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
-        .status()
-        .unwrap();
-    assert!(status.success(), "cortexkit-log-manifest --check failed");
+    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let stored_bytes = std::fs::read(crate_dir.join("doctor-manifest.json")).unwrap();
+    let stored = cortexkit_doctor::Manifest::decode(&stored_bytes).unwrap();
+    let metadata = cortexkit_log_manifest::ManifestMetadata::new(
+        cortexkit_doctor::ModuleId::new("broca").unwrap(),
+        "https://github.com/cortexkit/broca",
+        vec![cortexkit_doctor::LogSource::new("logs/broca.*.log").unwrap()],
+    );
+    let stored_metadata = cortexkit_log_manifest::ManifestMetadata::new(
+        stored.module_id().clone(),
+        stored.repository(),
+        stored.logs().to_vec(),
+    );
+    assert_eq!(
+        stored_metadata, metadata,
+        "doctor-manifest.json names another module, repository or log glob"
+    );
+    let (generated, diagnostics) = cortexkit_log_manifest::generate(crate_dir, &metadata)
+        .unwrap_or_else(|err| panic!("{err}: {:?}", err.diagnostics()));
+    for diagnostic in &diagnostics {
+        eprintln!("{diagnostic}");
+    }
+    assert!(
+        generated.to_canonical_bytes().unwrap() == stored_bytes,
+        "doctor-manifest.json is stale or not canonical; regenerate it with \
+         `cargo run -p broca-module-serve --example doctor-manifest -- --crate \
+         crates/broca-module-serve --out crates/broca-module-serve/doctor-manifest.json`"
+    );
 }
 
 #[test]

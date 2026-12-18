@@ -110,9 +110,10 @@ fn is_import_seed(config: &broca_records::record::RunConfig) -> bool {
 
 /// Compare project roots without letting a trailing slash decide whether a default applies.
 fn project_key(root: &str) -> &str {
-    let trimmed = root.trim_end_matches('/');
-    if trimmed.is_empty() && root.starts_with('/') {
-        "/"
+    let trimmed = root.trim_end_matches(['/', '\\']);
+    // A filesystem root keeps one separator: `/` and `C:\` name a folder, but `` and `C:` don't.
+    if trimmed.len() < root.len() && (trimmed.is_empty() || trimmed.ends_with(':')) {
+        &root[..=trimmed.len()]
     } else {
         trimmed
     }
@@ -304,6 +305,30 @@ mod tests {
             "projects": {"/work/scratch/": "none",},
         },
     }"#;
+
+    #[test]
+    fn windows_project_folders_match_with_or_without_a_trailing_separator() {
+        // "none" is the only choice broca runs today, so this checks the folder keys directly.
+        let config = config(
+            r#"{"context_management": {"projects": {
+                "C:\\Work\\scratch\\": {"kind": "none"},
+                "\\\\server\\share\\repo": {"kind": "none"},
+                "D:\\": {"kind": "none"},
+            }}}"#,
+        );
+        for root in [
+            r"C:\Work\scratch",
+            r"C:\Work\scratch\",
+            r"\\server\share\repo\",
+            r"D:\",
+        ] {
+            assert!(config.projects.contains_key(project_key(root)), "{root}");
+        }
+        assert!(!config.projects.contains_key(project_key(r"C:\Work")));
+        assert_eq!(project_key(r"D:\"), r"D:\");
+        assert_eq!(project_key("/"), "/");
+        assert_eq!(project_key("/work/scratch/"), "/work/scratch");
+    }
 
     #[test]
     fn nothing_configured_is_none() {

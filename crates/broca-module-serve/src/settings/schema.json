@@ -433,9 +433,9 @@
         "projects": {
           "type": "object",
           "title": "Project overrides",
-          "description": "Choose a different context manager by absolute project folder.",
+          "description": "Choose a different context manager by absolute project folder (a Unix path, or a Windows path with a drive letter or a network share).",
           "patternProperties": {
-            "^/.*$": {
+            "^(/|[A-Za-z]:[\\\\/]|\\\\\\\\).*$": {
               "title": "Project",
               "description": "The context management choice for this project.",
               "default": {

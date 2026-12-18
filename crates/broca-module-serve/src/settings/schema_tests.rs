@@ -140,6 +140,8 @@ fn a_file_in_todays_unchanged_shapes_is_a_valid_user_layer() {
         json!({"max_same_account_wait": 61}),
         json!({"session_storage": {"encryption": "maybe"}}),
         json!({"billing": {"charge_basis": {}}}),
+        json!({"context_management": {"projects": {"synthetic": {"kind": "none"}}}}),
+        json!({"context_management": {"projects": {"C:synthetic": {"kind": "none"}}}}),
     ] {
         assert!(
             schema()
@@ -158,7 +160,12 @@ fn every_new_shape_takes_each_of_its_forms() {
             "anthropic": {"kind": "markers", "primary": "1h", "ephemeral": "5m"},
             "openai": {"kind": "retention", "retention": "24h"},
         }},
-        "context_management": {"projects": {"/synthetic": {"kind": "none"}}},
+        "context_management": {"projects": {
+            "/synthetic": {"kind": "none"},
+            "C:\\Synthetic": {"kind": "none"},
+            "d:/synthetic": {"kind": "none"},
+            "\\\\server\\share": {"kind": "none"},
+        }},
     });
     schema()
         .validate_layer(Layer::User, &file, &context())
