@@ -1882,6 +1882,7 @@ async fn routed_chatgpt_choice() -> AccountChoice {
             record_version: 1, operations: vec!["read".into()], account_id: Some(account.into()),
             email: None, org_name: None,
             provider_ids: vec!["openai".into()], auth_method: Some("chatgpt".into()),
+            charge_basis: None, charge_basis_source: None, charge_basis_until_ms: None,
         }).collect();
     let listing = Arc::new(broca_subc::vault::ScopedList {
         credentials: candidates, grants: 1, grant_tuples: Vec::new(), view: "chatgpt-view".into(),

@@ -550,7 +550,13 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
         // Every credential is read by grant, by credential id. The daemon deliberately never
         // opens the capability-handle file: the vault revokes this module's handles once no
         // placed build reads them, so a handle read here would fail for every run.
-        let listing_cache = Arc::new(broca_module_serve::account_routing::ListingCache::default());
+        let charge_basis_log =
+            Arc::new(broca_module_serve::account_routing::ChargeBasisLog::default());
+        let listing_cache = Arc::new(
+            broca_module_serve::account_routing::ListingCache::with_charge_basis_log(Arc::clone(
+                &charge_basis_log,
+            )),
+        );
         store_key_listing = Some(Arc::clone(&listing_cache));
         let addressing = broca_module_serve::VaultAddressing::new(Arc::clone(&listing_cache));
         // A process-global identity for broca's vault calls, not a conversation identity.
@@ -652,6 +658,7 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
             client: routing.clone(),
             credentials: Arc::new(broca_module_serve::system_one::VaultRoutingCredentials(
                 system_one_vault.clone(),
+                Arc::clone(&charge_basis_log),
             )),
             module_id: "broca".into(),
         });

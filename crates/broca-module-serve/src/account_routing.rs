@@ -3610,6 +3610,91 @@ pub fn report_scoped_not_found<F>(
 // The vault listing
 // ------------------------------------------------------------------------------------------
 
+/// Process-wide charge-basis evidence, shared by the ordinary listing cache and the separate
+/// vault client used by model-tool routes. Remembering each id independently prevents clients with different row
+/// subsets from making one another log the same unchanged answer again.
+#[derive(Default)]
+pub struct ChargeBasisLog {
+    last: Mutex<BTreeMap<String, (&'static str, &'static str)>>,
+}
+
+impl ChargeBasisLog {
+    /// Log each model sign-in on first sight and whenever its normalized basis or source changes.
+    /// Missing rows say nothing about the sign-ins a different client can see, so they are ignored.
+    pub fn observe(&self, listing: &ScopedList) {
+        let answers = charge_basis_log_answers(listing);
+        let mut last = self.last.lock().unwrap();
+        for (credential_id, answer) in answers {
+            let signature = (answer.basis, answer.source);
+            if last.get(&credential_id).copied() == Some(signature) {
+                continue;
+            }
+            // Only the opaque id and normalized metadata are logged; account details and every
+            // credential payload stay out of this evidence. An answer without an end time logs
+            // no `until_ms` field rather than a placeholder.
+            match answer.until_ms {
+                Some(until_ms) => tracing::info!(
+                    target: "accounts",
+                    credential_id = %credential_id,
+                    basis = answer.basis,
+                    source = answer.source,
+                    until_ms,
+                    "vault charge basis answer"
+                ),
+                None => tracing::info!(
+                    target: "accounts",
+                    credential_id = %credential_id,
+                    basis = answer.basis,
+                    source = answer.source,
+                    "vault charge basis answer"
+                ),
+            }
+            last.insert(credential_id, signature);
+        }
+    }
+}
+
+/// The vault answer worth recording for a model sign-in.
+#[derive(Debug, PartialEq, Eq)]
+struct ChargeBasisLogAnswer {
+    basis: &'static str,
+    source: &'static str,
+    until_ms: Option<u64>,
+}
+
+fn charge_basis_log_answers(listing: &ScopedList) -> BTreeMap<String, ChargeBasisLogAnswer> {
+    listing
+        .credentials
+        .iter()
+        .filter(|row| {
+            // Exact grants can give a model key no model category (gateways, for example), while
+            // older model rows can lack auth_method. Either signal includes the sign-in; explicit
+            // non-model adapters and records with neither signal do not.
+            (row.auth_method.is_some()
+                || row
+                    .categories
+                    .iter()
+                    .any(|category| category == MODEL_CATEGORY))
+                && !row
+                    .refresh_adapter
+                    .as_deref()
+                    .is_some_and(|adapter| NON_MODEL_REFRESH_ADAPTERS.contains(&adapter))
+        })
+        .map(|row| {
+            (
+                row.id.clone(),
+                ChargeBasisLogAnswer {
+                    basis: row
+                        .vault_charge_basis()
+                        .map_or("unknown", |basis| basis.as_str()),
+                    source: row.vault_charge_basis_source().unwrap_or("unknown"),
+                    until_ms: row.charge_basis_until_ms,
+                },
+            )
+        })
+        .collect()
+}
+
 /// broca's latest `credential.list_scoped` answer, the source of the candidates it sends
 /// routing. Kept for [`LISTING_MAX_AGE`]; an older one is still used while a refresh runs.
 #[derive(Default)]
@@ -3620,9 +3705,18 @@ pub struct ListingCache {
     refreshing: std::sync::atomic::AtomicBool,
     /// The credentials of the latest listing that lack account-selection metadata.
     unmapped: Arc<UnmappedCredentials>,
+    charge_basis_log: Arc<ChargeBasisLog>,
 }
 
 impl ListingCache {
+    /// A cache that shares charge-basis evidence with other vault clients in this process.
+    pub fn with_charge_basis_log(charge_basis_log: Arc<ChargeBasisLog>) -> Self {
+        Self {
+            charge_basis_log,
+            ..Self::default()
+        }
+    }
+
     /// Claim the one background refresh; false when one is already running.
     pub fn begin_refresh(&self) -> bool {
         !self.refreshing.swap(true, Ordering::AcqRel)
@@ -3632,10 +3726,11 @@ impl ListingCache {
         self.refreshing.store(false, Ordering::Release);
     }
 
-    /// Keep `listing` as the latest, and record (warning once per newly unmapped id) which of
-    /// its credentials lack account-selection metadata.
+    /// Keep `listing` as the latest, record (warning once per newly unmapped id) which of its
+    /// credentials lack account-selection metadata, and log any new charge-basis answers.
     pub fn store(&self, listing: ScopedList) -> Arc<ScopedList> {
         self.unmapped.observe(&listing);
+        self.charge_basis_log.observe(&listing);
         let listing = Arc::new(listing);
         *self.latest.lock().unwrap() = Some((Arc::clone(&listing), std::time::Instant::now()));
         self.changed.send_replace(());

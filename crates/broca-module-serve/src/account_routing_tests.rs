@@ -342,6 +342,9 @@ fn row(id: &str, account_id: Option<&str>, provider: &str, method: &str) -> Scop
         org_name: None,
         provider_ids: vec![provider.into()],
         auth_method: Some(method.into()),
+        charge_basis: None,
+        charge_basis_source: None,
+        charge_basis_until_ms: None,
     }
 }
 
@@ -1582,6 +1585,116 @@ fn candidates_accept_new_provider_ids_without_parsing_credential_names() {
             .accounts
             .is_empty()
     );
+}
+
+/// Fresh listings log only sign-ins whose normalized answer is new or changed. Sharing the logger
+/// across clients with different row subsets repeats nothing; non-model records and credential
+/// metadata are not logged.
+#[tokio::test]
+async fn charge_basis_answers_log_per_sign_in_only_on_change_across_listing_subsets() {
+    let mut key = row("apikey:openai:key", None, "openai", "apikey");
+    key.account_id = Some("token-handle-secret-sentinel".into());
+    key.email = Some("private-email-sentinel".into());
+    let mut login = anthropic("oauth:anthropic:login", "account-a");
+    login.charge_basis = Some("subscription_included".into());
+    login.charge_basis_source = Some("plan".into());
+    login.charge_basis_until_ms = Some(123);
+    let mut gateway = row("gateway:company", None, "anthropic", "gateway");
+    gateway.categories = vec!["llm-gateway".into()];
+    gateway.charge_basis = Some("metered_api".into());
+    gateway.charge_basis_source = Some("override".into());
+    let mut deployment_key = row("opaque:deployment-key", None, "openai", "apikey");
+    deployment_key.categories.clear();
+    deployment_key.auth_method = None;
+    let first = listing(vec![key, login, gateway, deployment_key]);
+    let charge_basis_log = Arc::new(ChargeBasisLog::default());
+    let cache = ListingCache::with_charge_basis_log(Arc::clone(&charge_basis_log));
+
+    let (_, events) = broca_test_support::capture_logs(async {
+        cache.store((*first).clone());
+
+        // The separate model-tool vault client shares the logger but can receive a different
+        // subset of rows. Its unchanged key must not re-log, and rows absent from this listing must not be treated as removed.
+        charge_basis_log.observe(&listing(vec![first.credentials[0].clone()]));
+
+        let mut unchanged = (*first).clone();
+        unchanged.view = "different-view".into();
+        unchanged.credentials[0].account_id = Some("a-different-secret".into());
+        unchanged.credentials[0].record_version += 1;
+        cache.store(unchanged);
+
+        let mut changed = (*first).clone();
+        changed.credentials[0].charge_basis = Some("metered_api".into());
+        changed.credentials[0].charge_basis_source = Some("override".into());
+        changed.credentials[0].charge_basis_until_ms = Some(456);
+        cache.store(changed.clone());
+
+        charge_basis_log.observe(&listing(vec![first.credentials[1].clone()]));
+        cache.store(changed);
+    })
+    .await;
+
+    let lines: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            event.target == "accounts"
+                && event.level == tracing::Level::INFO
+                && event.message() == "vault charge basis answer"
+        })
+        .collect();
+    let answers: Vec<(&str, &str, &str, Option<&str>, &str)> = lines
+        .iter()
+        .map(|event| {
+            (
+                event.fields["credential_id"].as_str(),
+                event.fields["basis"].as_str(),
+                event.fields["source"].as_str(),
+                event.fields.get("until_ms").map(String::as_str),
+                event.message(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        answers,
+        [
+            (
+                "apikey:openai:key",
+                "unknown",
+                "unknown",
+                None,
+                "vault charge basis answer"
+            ),
+            (
+                "gateway:company",
+                "metered_api",
+                "override",
+                None,
+                "vault charge basis answer"
+            ),
+            (
+                "oauth:anthropic:login",
+                "subscription_included",
+                "plan",
+                Some("123"),
+                "vault charge basis answer"
+            ),
+            (
+                "apikey:openai:key",
+                "metered_api",
+                "override",
+                Some("456"),
+                "vault charge basis answer"
+            ),
+        ]
+    );
+    // The message plus the id, basis, source and, only when the vault gave one, the end time.
+    assert!(lines
+        .iter()
+        .all(|event| event.fields.len() == 4 + usize::from(event.fields.contains_key("until_ms"))));
+    let captured = format!("{events:?}");
+    assert!(!captured.contains("token-handle-secret-sentinel"));
+    assert!(!captured.contains("private-email-sentinel"));
+    assert!(!captured.contains("a-different-secret"));
 }
 
 /// A listed credential missing `provider_ids` or `auth_method` is never offered: it is not

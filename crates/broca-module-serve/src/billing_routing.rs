@@ -472,6 +472,37 @@ mod tests {
             .to_string()
     }
 
+    #[test]
+    fn a_vault_answer_on_the_sign_in_row_does_not_change_the_spending_decision() {
+        let mut row: broca_subc::vault::ScopedCredential =
+            serde_json::from_value(serde_json::json!({
+                "id": "apikey:openai:evidence-only",
+                "categories": ["llm-provider"],
+                "type": "apikey",
+                "serves": ["openai"],
+                "state": "active",
+                "record_version": 1,
+                "operations": ["read"],
+                "provider_ids": ["openai"],
+                "auth_method": "apikey"
+            }))
+            .unwrap();
+        let table = ChargeBasisTable::shipped_defaults();
+        let decision = |row: &broca_subc::vault::ScopedCredential| {
+            table.resolve_charge_basis("openai", row.auth_method.as_deref().unwrap())
+        };
+        let without_vault_answer = decision(&row);
+        assert_eq!(
+            without_vault_answer,
+            (ChargeBasis::MeteredApi, CHARGE_BASIS_MAPPING_VERSION)
+        );
+
+        row.charge_basis = Some("subscription_included".into());
+        row.charge_basis_source = Some("plan".into());
+        row.charge_basis_until_ms = Some(1_800_000_000_000);
+        assert_eq!(decision(&row), without_vault_answer);
+    }
+
     /// No override rows: the fact says "none" -- present, never absent -- at the shipped
     /// version, both through a config file and when no config file exists at all.
     #[test]

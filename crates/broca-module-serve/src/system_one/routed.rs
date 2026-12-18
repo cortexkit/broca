@@ -68,7 +68,10 @@ pub trait RoutingCredentials: Send + Sync {
     fn source(&self, credential_id: &str) -> Arc<dyn CredentialSource>;
 }
 
-pub struct VaultRoutingCredentials(pub Arc<broca_subc::VaultClient>);
+pub struct VaultRoutingCredentials(
+    pub Arc<broca_subc::VaultClient>,
+    pub Arc<crate::account_routing::ChargeBasisLog>,
+);
 
 pub(super) fn classifier_candidates(
     listing: &broca_subc::vault::ScopedList,
@@ -90,6 +93,7 @@ impl RoutingCredentials for VaultRoutingCredentials {
             .list_scoped()
             .await
             .map_err(|error| error.to_string())?;
+        self.1.observe(&listing);
         Ok(classifier_candidates(&listing, provider))
     }
 

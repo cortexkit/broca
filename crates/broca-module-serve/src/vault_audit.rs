@@ -151,6 +151,9 @@ mod tests {
             org_name: None,
             provider_ids: Vec::new(),
             auth_method: None,
+            charge_basis: None,
+            charge_basis_source: None,
+            charge_basis_until_ms: None,
         }
     }
 

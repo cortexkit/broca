@@ -1,0 +1,420 @@
+{
+  "no_copy": {
+    "result": {
+      "credentials": [
+        {
+          "auth_method": "apikey",
+          "categories": [],
+          "id": "apikey:fixture-provider:charge-basis-unknown",
+          "incarnation": "00000000000000000000000000000006",
+          "operations": [
+            "list"
+          ],
+          "plan_tier_observed_at_ms": null,
+          "provider": null,
+          "provider_ids": [],
+          "record_version": 1,
+          "serves": [],
+          "state": "active",
+          "type": "apikey"
+        },
+        {
+          "auth_method": "apikey",
+          "categories": [
+            "llm-provider",
+            "media-provider"
+          ],
+          "fusiform_provider_id": "openai",
+          "hosts": [
+            "api.openai.com"
+          ],
+          "id": "apikey:openai:charge-basis-future",
+          "incarnation": "00000000000000000000000000000005",
+          "operations": [
+            "list"
+          ],
+          "plan_tier": "future_plan",
+          "plan_tier_observed_at_ms": 25,
+          "plan_tier_source": "operator",
+          "provider": "openai",
+          "provider_ids": [],
+          "record_version": 1,
+          "serves": [
+            "openai"
+          ],
+          "state": "active",
+          "type": "apikey"
+        },
+        {
+          "auth_method": "apikey",
+          "categories": [
+            "llm-provider",
+            "media-provider"
+          ],
+          "fusiform_provider_id": "openai",
+          "hosts": [
+            "api.openai.com"
+          ],
+          "id": "apikey:openai:charge-basis-method",
+          "incarnation": "00000000000000000000000000000003",
+          "operations": [
+            "list"
+          ],
+          "plan_tier_observed_at_ms": null,
+          "provider": "openai",
+          "provider_ids": [],
+          "record_version": 1,
+          "serves": [
+            "openai"
+          ],
+          "state": "active",
+          "type": "apikey"
+        },
+        {
+          "auth_method": "apikey",
+          "categories": [
+            "llm-provider",
+            "media-provider"
+          ],
+          "fusiform_provider_id": "openai",
+          "hosts": [
+            "api.openai.com"
+          ],
+          "id": "apikey:openai:charge-basis-missing-plan",
+          "incarnation": "00000000000000000000000000000004",
+          "operations": [
+            "list"
+          ],
+          "plan_tier": "absent_plan",
+          "plan_tier_observed_at_ms": 25,
+          "plan_tier_source": "operator",
+          "provider": "openai",
+          "provider_ids": [],
+          "record_version": 1,
+          "serves": [
+            "openai"
+          ],
+          "state": "active",
+          "type": "apikey"
+        },
+        {
+          "auth_method": "apikey",
+          "categories": [
+            "llm-provider",
+            "media-provider"
+          ],
+          "charge_basis": "metered_api",
+          "charge_basis_source": "override",
+          "fusiform_provider_id": "openai",
+          "hosts": [
+            "api.openai.com"
+          ],
+          "id": "apikey:openai:charge-basis-override",
+          "incarnation": "00000000000000000000000000000001",
+          "operations": [
+            "list"
+          ],
+          "plan_tier": "plus",
+          "plan_tier_observed_at_ms": 25,
+          "plan_tier_source": "operator",
+          "provider": "openai",
+          "provider_ids": [],
+          "record_version": 1,
+          "serves": [
+            "openai"
+          ],
+          "state": "active",
+          "type": "apikey"
+        },
+        {
+          "auth_method": "apikey",
+          "categories": [
+            "llm-provider",
+            "media-provider"
+          ],
+          "fusiform_provider_id": "openai",
+          "hosts": [
+            "api.openai.com"
+          ],
+          "id": "apikey:openai:charge-basis-plan",
+          "incarnation": "00000000000000000000000000000002",
+          "operations": [
+            "read"
+          ],
+          "plan_tier": "plus",
+          "plan_tier_observed_at_ms": 25,
+          "plan_tier_source": "operator",
+          "provider": "openai",
+          "provider_ids": [],
+          "record_version": 1,
+          "serves": [
+            "openai"
+          ],
+          "state": "active",
+          "type": "apikey"
+        }
+      ],
+      "grant_tuples": [
+        {
+          "operation": "read",
+          "selector": "apikey:openai:charge-basis-plan",
+          "selector_kind": "exact"
+        },
+        {
+          "operation": "list",
+          "selector": "apikey:openai:charge-basis-future",
+          "selector_kind": "exact"
+        },
+        {
+          "operation": "list",
+          "selector": "apikey:openai:charge-basis-method",
+          "selector_kind": "exact"
+        },
+        {
+          "operation": "list",
+          "selector": "apikey:openai:charge-basis-override",
+          "selector_kind": "exact"
+        },
+        {
+          "operation": "list",
+          "selector": "apikey:openai:charge-basis-missing-plan",
+          "selector_kind": "exact"
+        },
+        {
+          "operation": "list",
+          "selector": "apikey:fixture-provider:charge-basis-unknown",
+          "selector_kind": "exact"
+        }
+      ],
+      "grants": 6,
+      "view": "ZSnKeFO9otC4nyI/vOOzIzXIH7iQVF/J9gW8YRvrTjU="
+    }
+  },
+  "saved_copy": {
+    "result": {
+      "credentials": [
+        {
+          "auth_method": "apikey",
+          "categories": [],
+          "id": "apikey:fixture-provider:charge-basis-unknown",
+          "incarnation": "00000000000000000000000000000006",
+          "operations": [
+            "list"
+          ],
+          "plan_tier_observed_at_ms": null,
+          "provider": null,
+          "provider_ids": [],
+          "record_version": 1,
+          "serves": [],
+          "state": "active",
+          "type": "apikey"
+        },
+        {
+          "auth_method": "apikey",
+          "categories": [
+            "llm-provider",
+            "media-provider"
+          ],
+          "charge_basis": "subscription_included",
+          "charge_basis_source": "method",
+          "fusiform_provider_id": "openai",
+          "hosts": [
+            "api.openai.com"
+          ],
+          "id": "apikey:openai:charge-basis-future",
+          "incarnation": "00000000000000000000000000000005",
+          "operations": [
+            "list"
+          ],
+          "plan_tier": "future_plan",
+          "plan_tier_observed_at_ms": 25,
+          "plan_tier_source": "operator",
+          "provider": "openai",
+          "provider_ids": [],
+          "record_version": 1,
+          "serves": [
+            "openai"
+          ],
+          "state": "active",
+          "type": "apikey"
+        },
+        {
+          "auth_method": "apikey",
+          "categories": [
+            "llm-provider",
+            "media-provider"
+          ],
+          "charge_basis": "subscription_included",
+          "charge_basis_source": "method",
+          "fusiform_provider_id": "openai",
+          "hosts": [
+            "api.openai.com"
+          ],
+          "id": "apikey:openai:charge-basis-method",
+          "incarnation": "00000000000000000000000000000003",
+          "operations": [
+            "list"
+          ],
+          "plan_tier_observed_at_ms": null,
+          "provider": "openai",
+          "provider_ids": [],
+          "record_version": 1,
+          "serves": [
+            "openai"
+          ],
+          "state": "active",
+          "type": "apikey"
+        },
+        {
+          "auth_method": "apikey",
+          "categories": [
+            "llm-provider",
+            "media-provider"
+          ],
+          "charge_basis": "subscription_included",
+          "charge_basis_source": "method",
+          "fusiform_provider_id": "openai",
+          "hosts": [
+            "api.openai.com"
+          ],
+          "id": "apikey:openai:charge-basis-missing-plan",
+          "incarnation": "00000000000000000000000000000004",
+          "operations": [
+            "list"
+          ],
+          "plan_tier": "absent_plan",
+          "plan_tier_observed_at_ms": 25,
+          "plan_tier_source": "operator",
+          "provider": "openai",
+          "provider_ids": [],
+          "record_version": 1,
+          "serves": [
+            "openai"
+          ],
+          "state": "active",
+          "type": "apikey"
+        },
+        {
+          "auth_method": "apikey",
+          "categories": [
+            "llm-provider",
+            "media-provider"
+          ],
+          "charge_basis": "metered_api",
+          "charge_basis_source": "override",
+          "fusiform_provider_id": "openai",
+          "hosts": [
+            "api.openai.com"
+          ],
+          "id": "apikey:openai:charge-basis-override",
+          "incarnation": "00000000000000000000000000000001",
+          "operations": [
+            "list"
+          ],
+          "plan_tier": "plus",
+          "plan_tier_observed_at_ms": 25,
+          "plan_tier_source": "operator",
+          "provider": "openai",
+          "provider_ids": [],
+          "record_version": 1,
+          "serves": [
+            "openai"
+          ],
+          "state": "active",
+          "type": "apikey"
+        },
+        {
+          "auth_method": "apikey",
+          "categories": [
+            "llm-provider",
+            "media-provider"
+          ],
+          "charge_basis": "subscription_included",
+          "charge_basis_source": "plan",
+          "fusiform_provider_id": "openai",
+          "hosts": [
+            "api.openai.com"
+          ],
+          "id": "apikey:openai:charge-basis-plan",
+          "incarnation": "00000000000000000000000000000002",
+          "operations": [
+            "read"
+          ],
+          "plan_tier": "plus",
+          "plan_tier_observed_at_ms": 25,
+          "plan_tier_source": "operator",
+          "provider": "openai",
+          "provider_ids": [],
+          "record_version": 1,
+          "serves": [
+            "openai"
+          ],
+          "state": "active",
+          "type": "apikey"
+        }
+      ],
+      "grant_tuples": [
+        {
+          "operation": "read",
+          "selector": "apikey:openai:charge-basis-plan",
+          "selector_kind": "exact"
+        },
+        {
+          "operation": "list",
+          "selector": "apikey:openai:charge-basis-future",
+          "selector_kind": "exact"
+        },
+        {
+          "operation": "list",
+          "selector": "apikey:openai:charge-basis-method",
+          "selector_kind": "exact"
+        },
+        {
+          "operation": "list",
+          "selector": "apikey:openai:charge-basis-override",
+          "selector_kind": "exact"
+        },
+        {
+          "operation": "list",
+          "selector": "apikey:openai:charge-basis-missing-plan",
+          "selector_kind": "exact"
+        },
+        {
+          "operation": "list",
+          "selector": "apikey:fixture-provider:charge-basis-unknown",
+          "selector_kind": "exact"
+        }
+      ],
+      "grants": 6,
+      "view": "y2f78dXlzMWbiuO+iMsOzVLlhLvLvFZgl97gi+/Jij4="
+    }
+  },
+  "watch_after_clear": {
+    "epoch": "00000000000000000000000000000000",
+    "keys": "gWYprQh+NPmmtg2ZrKBrOv9X/F9BYAiK+6rtaHR2xxA=",
+    "kind": "changed",
+    "seq": 4,
+    "view": "PSCpwhDprIV5f5hv1jvmgrPurf3Y3u1UALXLAc6+k0k="
+  },
+  "watch_after_copy": {
+    "epoch": "00000000000000000000000000000000",
+    "keys": "gWYprQh+NPmmtg2ZrKBrOv9X/F9BYAiK+6rtaHR2xxA=",
+    "kind": "changed",
+    "seq": 2,
+    "view": "y2f78dXlzMWbiuO+iMsOzVLlhLvLvFZgl97gi+/Jij4="
+  },
+  "watch_at_expiry": {
+    "epoch": "00000000000000000000000000000000",
+    "keys": "gWYprQh+NPmmtg2ZrKBrOv9X/F9BYAiK+6rtaHR2xxA=",
+    "kind": "changed",
+    "seq": 3,
+    "view": "B5gOlcm9JcbnVpufY8FYJ4jCozcA50JL5j28pXxitSM="
+  },
+  "watch_before_copy": {
+    "epoch": "00000000000000000000000000000000",
+    "keys": "gWYprQh+NPmmtg2ZrKBrOv9X/F9BYAiK+6rtaHR2xxA=",
+    "kind": "changed",
+    "seq": 1,
+    "view": "ZSnKeFO9otC4nyI/vOOzIzXIH7iQVF/J9gW8YRvrTjU="
+  }
+}

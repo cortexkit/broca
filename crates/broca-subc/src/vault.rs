@@ -633,6 +633,61 @@ pub struct ScopedCredential {
     /// non-LLM credential kinds; such a credential is reported unmapped and never routed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_method: Option<String>,
+    /// How the vault classifies this sign-in's spend, where that answer came from, and when it
+    /// stops applying. All three are absent when the vault has no answer. Decoding is lenient so
+    /// an unfamiliar answer leaves this row unknown instead of rejecting every credential in the
+    /// listing. These values are diagnostic only here and are never serialized into another reply.
+    #[serde(default, skip_serializing, deserialize_with = "lenient_word")]
+    pub charge_basis: Option<String>,
+    #[serde(default, skip_serializing, deserialize_with = "lenient_word")]
+    pub charge_basis_source: Option<String>,
+    #[serde(default, skip_serializing, deserialize_with = "lenient_u64")]
+    pub charge_basis_until_ms: Option<u64>,
+}
+
+impl ScopedCredential {
+    /// The vault's charge basis when the row carries a coherent, recognized answer. Unknown or
+    /// missing values are `None`; an operator override counts only for methods an operator can
+    /// configure directly. This describes the answer and does not itself make a spending choice.
+    pub fn vault_charge_basis(&self) -> Option<broca_core::ChargeBasis> {
+        let basis = match self.charge_basis.as_deref()? {
+            "metered_api" => broca_core::ChargeBasis::MeteredApi,
+            "subscription_included" => broca_core::ChargeBasis::SubscriptionIncluded,
+            _ => return None,
+        };
+        match self.charge_basis_source.as_deref()? {
+            "plan" | "method" => Some(basis),
+            "override" if matches!(self.auth_method.as_deref(), Some("apikey" | "gateway")) => {
+                Some(basis)
+            }
+            _ => None,
+        }
+    }
+
+    /// The recognized source of the vault's answer, or `None` when it is absent or unfamiliar.
+    pub fn vault_charge_basis_source(&self) -> Option<&'static str> {
+        match self.charge_basis_source.as_deref()? {
+            "override" => Some("override"),
+            "plan" => Some("plan"),
+            "method" => Some("method"),
+            _ => None,
+        }
+    }
+}
+
+/// A string field read as `None` when it holds anything but a string, so one malformed value
+/// can't fail the decode of the whole reply it sits in.
+fn lenient_word<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Option<String>, D::Error> {
+    Ok(match serde_json::Value::deserialize(decoder)? {
+        serde_json::Value::String(word) => Some(word),
+        _ => None,
+    })
+}
+
+/// A timestamp read as `None` when it is not a non-negative integer, for the same row-local
+/// tolerance as [`lenient_word`].
+fn lenient_u64<'de, D: serde::Deserializer<'de>>(decoder: D) -> Result<Option<u64>, D::Error> {
+    Ok(serde_json::Value::deserialize(decoder)?.as_u64())
 }
 
 /// One grant that produced the listing: a selector and the operation it allows.
@@ -2903,6 +2958,12 @@ mod tests {
             Some("chatgpt")
         );
         assert_eq!(row("github_app:plex-alfonso").auth_method, None);
+        assert!(list.credentials.iter().all(|row| {
+            row.charge_basis.is_none()
+                && row.charge_basis_source.is_none()
+                && row.charge_basis_until_ms.is_none()
+                && row.vault_charge_basis().is_none()
+        }));
     }
 
     /// A credential that needs re-authentication is listed with that state and kept. The
@@ -3072,6 +3133,11 @@ mod tests {
         // A GitHub App row's App id and slug (claustrum f7aaa05a). Unread: such a row serves no
         // model vendor, so account selection never offers it.
         github_app: Option<StrictGithubApp>,
+        // Charge-basis v1. Production normalizes unrecognized answers to unknown; this strict
+        // mirror only acknowledges the wire members so it can keep catching later additions.
+        charge_basis: Option<String>,
+        charge_basis_source: Option<String>,
+        charge_basis_until_ms: Option<u64>,
     }
 
     #[derive(Deserialize)]
@@ -3106,6 +3172,135 @@ mod tests {
     #[test]
     fn list_scoped_strict_mirror_matches_the_copied_fixture() {
         assert_strict_list_scoped(CLAUSTRUM_WIRE_CONTRACT, "copied fixture");
+    }
+
+    /// Charge-basis-v1 replies, copied unchanged: before and after an operator saves the
+    /// catalog's basis for a key.
+    const CHARGE_BASIS_SAMPLE: &str =
+        include_str!("../tests/fixtures/claustrum_charge_basis_v1_scoped.json");
+
+    fn charge_basis_reply(name: &str) -> serde_json::Value {
+        serde_json::from_str::<serde_json::Value>(CHARGE_BASIS_SAMPLE).unwrap()[name].clone()
+    }
+
+    #[test]
+    fn charge_basis_v1_samples_decode_each_rows_answer() {
+        use broca_core::ChargeBasis::{MeteredApi, SubscriptionIncluded};
+        for name in ["no_copy", "saved_copy"] {
+            serde_json::from_value::<StrictListScopedReply>(charge_basis_reply(name))
+                .unwrap_or_else(|error| panic!("{name}: strict mirror refused: {error}"));
+        }
+
+        let before = decode_list_scoped_reply(&charge_basis_reply("no_copy")).unwrap();
+        let answer = |list: &ScopedList, id: &str| {
+            let row = list.credentials.iter().find(|row| row.id == id).unwrap();
+            (
+                row.vault_charge_basis(),
+                row.vault_charge_basis_source(),
+                row.charge_basis_until_ms,
+            )
+        };
+        assert_eq!(
+            answer(&before, "apikey:openai:charge-basis-override"),
+            (Some(MeteredApi), Some("override"), None)
+        );
+        assert_eq!(
+            answer(&before, "apikey:openai:charge-basis-plan"),
+            (None, None, None)
+        );
+
+        let saved = decode_list_scoped_reply(&charge_basis_reply("saved_copy")).unwrap();
+        for id in [
+            "apikey:openai:charge-basis-future",
+            "apikey:openai:charge-basis-method",
+            "apikey:openai:charge-basis-missing-plan",
+        ] {
+            assert_eq!(
+                answer(&saved, id),
+                (Some(SubscriptionIncluded), Some("method"), None)
+            );
+        }
+        assert_eq!(
+            answer(&saved, "apikey:openai:charge-basis-override"),
+            (Some(MeteredApi), Some("override"), None)
+        );
+        assert_eq!(
+            answer(&saved, "apikey:openai:charge-basis-plan"),
+            (Some(SubscriptionIncluded), Some("plan"), None)
+        );
+        assert_eq!(
+            answer(&saved, "apikey:fixture-provider:charge-basis-unknown"),
+            (None, None, None)
+        );
+
+        // The copied sample predates the optional expiry. Add one to its real reply bytes so the
+        // third member is exercised without altering the upstream fixture.
+        let mut expiring = charge_basis_reply("saved_copy");
+        let row = expiring["result"]["credentials"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|row| row["id"] == "apikey:openai:charge-basis-plan")
+            .unwrap();
+        row["charge_basis_until_ms"] = json!(1_800_000_000_000_u64);
+        let expiring = decode_list_scoped_reply(&expiring).unwrap();
+        assert_eq!(
+            answer(&expiring, "apikey:openai:charge-basis-plan"),
+            (
+                Some(SubscriptionIncluded),
+                Some("plan"),
+                Some(1_800_000_000_000)
+            )
+        );
+    }
+
+    #[test]
+    fn unknown_charge_basis_values_leave_only_their_row_unknown() {
+        let mut reply = charge_basis_reply("saved_copy");
+        let rows = reply["result"]["credentials"].as_array_mut().unwrap();
+        let template = rows
+            .iter()
+            .find(|row| row["id"] == "apikey:openai:charge-basis-plan")
+            .unwrap()
+            .clone();
+        let variant = |id: &str, basis: serde_json::Value, source: serde_json::Value| {
+            let mut row = template.clone();
+            row["id"] = json!(id);
+            row["charge_basis"] = basis;
+            row["charge_basis_source"] = source;
+            row
+        };
+        rows.push(variant("x:unknown-basis", json!("free"), json!("plan")));
+        rows.push(variant(
+            "x:unknown-source",
+            json!("metered_api"),
+            json!("guess"),
+        ));
+        rows.push(variant("x:mistyped", json!(7), json!("plan")));
+        let mut bad_expiry = variant(
+            "x:unknown-expiry",
+            json!("subscription_included"),
+            json!("plan"),
+        );
+        bad_expiry["charge_basis_until_ms"] = json!("later");
+        rows.push(bad_expiry);
+
+        let list = decode_list_scoped_reply(&reply).expect("odd answers do not reject the listing");
+        let row = |id: &str| list.credentials.iter().find(|row| row.id == id).unwrap();
+        assert_eq!(row("x:unknown-basis").vault_charge_basis(), None);
+        assert_eq!(row("x:unknown-source").vault_charge_basis(), None);
+        assert_eq!(row("x:unknown-source").vault_charge_basis_source(), None);
+        assert_eq!(row("x:mistyped").charge_basis, None);
+        assert_eq!(row("x:unknown-expiry").charge_basis_until_ms, None);
+        assert_eq!(
+            row("x:unknown-expiry").vault_charge_basis(),
+            Some(broca_core::ChargeBasis::SubscriptionIncluded)
+        );
+        assert_eq!(
+            row("apikey:openai:charge-basis-plan").vault_charge_basis(),
+            Some(broca_core::ChargeBasis::SubscriptionIncluded),
+            "another row's answer is unchanged"
+        );
     }
 
     /// Against claustrum's tip. The checkout is named by `CK_CLAUSTRUM_CHECKOUT` when set (the
