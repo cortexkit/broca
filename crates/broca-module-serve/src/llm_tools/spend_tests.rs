@@ -289,8 +289,8 @@ const SITES: &[(&str, &str, usize, &str)] = &[
     (
         "private_content.rs",
         "to_vec(&super::spend::Spend::Nothing.mark(refusal))",
-        1,
-        "no spend",
+        2,
+        "no spend: private-content admission or card refresh stopped before dispatch",
     ),
     (
         "private_content.rs",

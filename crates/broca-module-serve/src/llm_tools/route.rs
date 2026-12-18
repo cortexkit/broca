@@ -28,8 +28,10 @@ impl super::Asks for NoPrivateContent {
         &self,
         _scope_ref: &str,
         _parent_scope_ref: Option<&str>,
-    ) -> Option<broca_subc::PrivateContent> {
-        None
+    ) -> Result<broca_subc::PrivateContent, broca_subc::PrivateContentError> {
+        Err(broca_subc::PrivateContentError::Unanswered(
+            "no Cerebellum behind this route".into(),
+        ))
     }
 
     async fn flow_providers(
@@ -1497,7 +1499,10 @@ impl LlmTools {
             self.count(ConsentOutcome::ConsentUnavailable);
             return refused(super::held::not_started("consent_unavailable").into_bytes());
         };
-        let sources = self.private_content.card_sources(scope).await;
+        let sources = match self.private_content.card_sources(scope).await {
+            Ok(sources) => sources,
+            Err(refusal) => return refused(refusal),
+        };
         let (dedup_key, card_guard) = match consent
             .lock_admission_card(agent, call.provider, &identity, now, bypass_settled_allow)
             .await

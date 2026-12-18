@@ -60,6 +60,12 @@ impl ImageResolver for Source {
 #[derive(Default)]
 pub(super) struct Provider(Mutex<Vec<Value>>);
 
+impl Provider {
+    pub(super) fn call_count(&self) -> usize {
+        self.0.lock().unwrap().len()
+    }
+}
+
 #[async_trait]
 impl ClassifierProvider for Provider {
     fn egress_host(&self) -> String {
@@ -95,8 +101,12 @@ impl BatchCatalog for Catalog {
 pub(crate) struct Marked;
 #[async_trait]
 impl Asks for Marked {
-    async fn marked(&self, _: &str, _: Option<&str>) -> Option<broca_subc::PrivateContent> {
-        Some(broca_subc::PrivateContent {
+    async fn marked(
+        &self,
+        _: &str,
+        _: Option<&str>,
+    ) -> Result<broca_subc::PrivateContent, broca_subc::PrivateContentError> {
+        Ok(broca_subc::PrivateContent {
             marked: true,
             sources: vec![broca_subc::SourceKind::PersonBrowser],
         })
@@ -113,6 +123,7 @@ impl Asks for Marked {
 
 pub(crate) struct Io {
     pub(crate) answer: Mutex<Option<ConsentRecord>>,
+    pub(crate) requests: AtomicUsize,
     live: Mutex<RunLiveness>,
     feed: Mutex<Vec<Value>>,
     refuse: AtomicBool,
@@ -123,6 +134,7 @@ impl Default for Io {
     fn default() -> Self {
         Self {
             answer: Mutex::new(None),
+            requests: AtomicUsize::new(0),
             live: Mutex::new(RunLiveness::Live),
             feed: Mutex::new(Vec::new()),
             refuse: AtomicBool::new(false),
@@ -134,6 +146,7 @@ impl Default for Io {
 #[async_trait]
 impl ConsentIo for Io {
     async fn request(&self, _: &SessionScope, _: &Value) -> Result<String, ConsentError> {
+        self.requests.fetch_add(1, Ordering::SeqCst);
         let gate = self.filing_gate.lock().unwrap().take();
         if let Some(gate) = gate {
             self.filing_entered.notify_one();

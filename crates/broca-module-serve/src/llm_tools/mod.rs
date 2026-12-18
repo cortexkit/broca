@@ -15,6 +15,8 @@ mod observed;
 pub mod permissions;
 mod private_content;
 mod route;
+#[cfg(test)]
+pub(crate) mod session_unverified_tests;
 pub(crate) mod spend;
 
 pub use private_content::{Asks, SubcAsks};

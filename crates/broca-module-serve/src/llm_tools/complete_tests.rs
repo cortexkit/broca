@@ -1182,8 +1182,8 @@ async fn route_replies_for_the_callers() {
             &self,
             _scope_ref: &str,
             _parent_scope_ref: Option<&str>,
-        ) -> Option<broca_subc::PrivateContent> {
-            Some(broca_subc::PrivateContent::unmarked())
+        ) -> Result<broca_subc::PrivateContent, broca_subc::PrivateContentError> {
+            Ok(broca_subc::PrivateContent::unmarked())
         }
 
         async fn flow_providers(

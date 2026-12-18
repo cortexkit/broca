@@ -11,8 +11,12 @@ struct Unmarked;
 
 #[async_trait]
 impl Asks for Unmarked {
-    async fn marked(&self, _: &str, _: Option<&str>) -> Option<broca_subc::PrivateContent> {
-        Some(broca_subc::PrivateContent::unmarked())
+    async fn marked(
+        &self,
+        _: &str,
+        _: Option<&str>,
+    ) -> Result<broca_subc::PrivateContent, broca_subc::PrivateContentError> {
+        Ok(broca_subc::PrivateContent::unmarked())
     }
 
     async fn flow_providers(

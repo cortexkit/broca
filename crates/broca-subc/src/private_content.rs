@@ -11,9 +11,8 @@
 //! surface. [`PrivateContentClient`] opens that route, asks once and closes it, so a caller can
 //! run the ask on the call's own task without keeping a route open between calls.
 //!
-//! A failure to answer is deliberately not an error the caller may treat as "not marked": every
-//! [`PrivateContentError`] leaves the caller in the same place as a "marked" answer, because
-//! broca must never send private content to a third party on a guess.
+//! An unanswered question never counts as "not marked". When Cerebellum cannot verify the
+//! session, the caller must stop and let its caller retry rather than ask for consent.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -75,8 +74,7 @@ impl PrivateContent {
     }
 }
 
-/// Why the question could not be answered. Every variant means the caller must treat the scope
-/// as marked and must not cache anything.
+/// Why the question could not be answered. None of these errors authorizes dispatch or caching.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrivateContentError {
     /// The route to cerebellum could not be opened (the daemon refused, there is no module
@@ -88,6 +86,9 @@ pub enum PrivateContentError {
         message: String,
         detail: Option<Value>,
     },
+    /// Cerebellum could not verify the exact session. Retry the model call instead of treating
+    /// the question as marked for consent purposes.
+    SessionUnverified { detail: Option<Value> },
     /// No reply within [`QUERY_TIMEOUT`], or the connection failed mid-question.
     Unanswered(String),
     /// A reply arrived but was not the published answer shape.
@@ -99,6 +100,7 @@ impl PrivateContentError {
     pub fn code(&self) -> Option<&str> {
         match self {
             Self::Refused { code, .. } => Some(code),
+            Self::SessionUnverified { .. } => Some("session_unverified"),
             _ => None,
         }
     }
@@ -121,6 +123,13 @@ impl std::fmt::Display for PrivateContentError {
                 }
                 None => write!(f, "private_content.query refused {code}: {message}"),
             },
+            Self::SessionUnverified { detail } => {
+                write!(f, "private_content.query refused session_unverified")?;
+                if let Some(detail) = detail {
+                    write!(f, " ({detail})")?;
+                }
+                Ok(())
+            }
             Self::Unanswered(message) => write!(f, "private_content.query unanswered: {message}"),
             Self::Protocol(message) => write!(f, "decode private_content.query: {message}"),
         }
@@ -230,7 +239,7 @@ impl PrivateContentClient {
         parent_scope_ref: Option<&str>,
     ) -> Result<PrivateContent, PrivateContentError> {
         // One attempt: broca waits up to ten seconds for the reply and does not retry a failed
-        // question, because every failure is answered in the safe direction anyway.
+        // question: the model call can stop without sending private content.
         let route = self
             .conn
             .route_open_management_within(
@@ -365,8 +374,12 @@ fn decode(
         // Refusal bodies can carry context and session data. Keep only diagnostic tokens,
         // since this error is printed in a warning rather than returned as private content.
         let detail = value.get("detail").map(diagnostic_tokens);
+        let code = outcome.as_str().unwrap_or("unknown_outcome");
+        if code == "session_unverified" {
+            return Err(PrivateContentError::SessionUnverified { detail });
+        }
         return Err(PrivateContentError::Refused {
-            code: outcome.as_str().unwrap_or("unknown_outcome").into(),
+            code: code.into(),
             message: "request refused".into(),
             detail,
         });
@@ -734,6 +747,38 @@ mod tests {
         let error = decode(Ok(Ok(br#"{"outcome":"invalid_request","context":"PRIVATE_CONTEXT","session":"PRIVATE_SESSION","detail":{"field":"scope_ref","message":"PRIVATE_DETAIL"}}"#.to_vec()))).unwrap_err();
         assert!(error.to_string().contains("scope_ref"));
         assert!(!error.to_string().contains("PRIVATE_"));
+    }
+
+    #[test]
+    fn cerebellum_session_unverified_is_not_an_ordinary_refusal() {
+        for (body, expected_detail) in [
+            (br#"{"outcome":"session_unverified","context":null,"session":null,"detail":{"retry":true}}"#.as_slice(), Some(json!({}))),
+            (br#"{"outcome":"session_unverified","context":"PRIVATE_CONTEXT","session":"PRIVATE_SESSION","detail":{"retry":false,"reason_code":"unknown_session","message":"PRIVATE_DETAIL"}}"#, Some(json!({"reason_code":"unknown_session"}))),
+            (br#"{"outcome":"session_unverified"}"#, None),
+        ] {
+            let error = decode(Ok(Ok(body.to_vec()))).unwrap_err();
+            assert_eq!(error.code(), Some("session_unverified"));
+            assert!(!error.to_string().contains("PRIVATE_"));
+            assert_eq!(
+                error,
+                PrivateContentError::SessionUnverified { detail: expected_detail }
+            );
+        }
+
+        let body = br#"{"outcome":"unavailable","detail":{"retry":true}}"#;
+        let error = decode(Ok(Ok(body.to_vec()))).unwrap_err();
+        assert!(
+            matches!(error, PrivateContentError::Refused { code, .. } if code == "unavailable")
+        );
+
+        let error = decode(Ok(Err(subc_protocol::ErrorBody::new(
+            "session_unverified",
+            "not a private-content outcome body",
+        ))))
+        .unwrap_err();
+        assert!(
+            matches!(error, PrivateContentError::Refused { code, .. } if code == "session_unverified")
+        );
     }
 
     #[test]

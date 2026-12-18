@@ -297,8 +297,10 @@ provider:
 - On the card you can deny the call, allow it for this run, or allow the provider for 24 hours.
   When the daemon identifies the project, you can also always allow it for that agent in that
   project.
-- If the Model Runner can't find out what the run read, it refuses the call unless a matching
-  approval is already in place. It shows no card in that case.
+- If Browser and Computer Use can't verify the session, the Model Runner stops the call
+  without sending anything to the provider or filing a card. The caller can retry with the
+  same call key. Other failures to find out what the run read leave the existing consent rules
+  in place: with no known source, the call needs an existing matching approval and shows no card.
 - A flow that has read private content can use the listed providers and the providers allowed
   by the flow version you approved. Flows get no approval cards.
 

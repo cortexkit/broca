@@ -11,6 +11,7 @@ use crate::{
         consent::Consent,
         held::HeldCalls,
         held_images_tests::{principal, stamp, Io, Marked, Source},
+        session_unverified_tests::{assert_retry, Check, Queries},
         ConsumerFormat, LlmTools, NoPrivateContent, TOOL_RESULT_V1,
     },
 };
@@ -233,6 +234,39 @@ async fn llm_extract_route_replies_and_samples() {
         ] {
             std::fs::write(dir.join(name), body).unwrap();
         }
+    }
+}
+
+#[tokio::test]
+async fn llm_extract_retries_an_unverified_run_without_a_card() {
+    let rig = Rig::new().await;
+    {
+        let mut rows = rig.rows.0.lock().unwrap();
+        let clairic = rows.get_mut(CLAIRIC).unwrap();
+        clairic.model_name = Some("Clairic".into());
+        clairic.provider_name = Some("Cloudflare Workers AI".into());
+    }
+    for check in [Check::Admission, Check::Refresh] {
+        let queries = Queries::new(&check);
+        let store = Arc::new(GrantsStore::open_in_memory().unwrap());
+        let stop = tokio_util::sync::CancellationToken::new();
+        stop.cancel();
+        let io = Arc::new(Io::default());
+        let tools = Arc::new(
+            LlmTools::new(
+                Arc::new(rig.service.fork_for_tools()),
+                LlmToolsConfig::default(),
+                queries.clone(),
+            )
+            .with_held(Arc::new(HeldCalls::new(store.clone(), "test".into())))
+            .with_consent(Arc::new(Consent::new(store, io.clone())), stop),
+        );
+        let result = call(&tools, "extract-retry", arguments("Private content", 0.02)).await;
+        queries.assert_finished();
+        assert!(rig.cloudflare.received().is_empty());
+        let refusal =
+            result.expect_err("an unverifiable session must not hold or start extraction");
+        assert_retry(&refusal, &tools, &io, &check);
     }
 }
 

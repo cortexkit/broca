@@ -1066,15 +1066,17 @@ impl broca_module_serve::llm_tools::Asks for ProgramMarks {
         &self,
         scope_ref: &str,
         parent_scope_ref: Option<&str>,
-    ) -> Option<broca_subc::PrivateContent> {
+    ) -> Result<broca_subc::PrivateContent, broca_subc::PrivateContentError> {
         assert_eq!(scope_ref, "program-scope");
         self.queries
             .lock()
             .unwrap()
             .push(parent_scope_ref.map(str::to_owned));
         match parent_scope_ref {
-            Some("head-scope") => self.parent_answer.clone(),
-            None => Some(broca_subc::PrivateContent::unmarked()),
+            Some("head-scope") => self.parent_answer.clone().ok_or_else(|| {
+                broca_subc::PrivateContentError::Unanswered("no answer for parent".into())
+            }),
+            None => Ok(broca_subc::PrivateContent::unmarked()),
             other => panic!("unexpected parent {other:?}"),
         }
     }

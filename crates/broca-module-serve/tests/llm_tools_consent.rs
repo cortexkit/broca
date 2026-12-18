@@ -984,8 +984,12 @@ impl ClassifierProvider for Provider {
 struct Marked;
 #[async_trait::async_trait]
 impl Asks for Marked {
-    async fn marked(&self, _: &str, _: Option<&str>) -> Option<broca_subc::PrivateContent> {
-        Some(broca_subc::PrivateContent {
+    async fn marked(
+        &self,
+        _: &str,
+        _: Option<&str>,
+    ) -> Result<broca_subc::PrivateContent, broca_subc::PrivateContentError> {
+        Ok(broca_subc::PrivateContent {
             marked: true,
             sources: vec![broca_subc::SourceKind::PersonBrowser],
         })
@@ -1874,8 +1878,16 @@ impl Answering {
 }
 #[async_trait::async_trait]
 impl Asks for Answering {
-    async fn marked(&self, _: &str, _: Option<&str>) -> Option<broca_subc::PrivateContent> {
-        self.0.lock().unwrap().clone()
+    async fn marked(
+        &self,
+        _: &str,
+        _: Option<&str>,
+    ) -> Result<broca_subc::PrivateContent, broca_subc::PrivateContentError> {
+        self.0
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| broca_subc::PrivateContentError::Unanswered("no answer".into()))
     }
     async fn flow_providers(
         &self,
@@ -2005,12 +2017,12 @@ async fn consent_health_counts_each_verdict_and_outcome_and_logs_each_grant_once
     };
     let health = || tools.consent_health();
     let zero = json!({
-        "verdicts": {"not_asked": 0, "unmarked": 0, "marked": 0, "unreachable": 0},
+        "verdicts": {"not_asked": 0, "unmarked": 0, "marked": 0, "unreachable": 0, "session_unverified": 0},
         "marked_outcomes": {
             "released_by_grant": 0, "card_filed": 0, "denied_by_standing_deny": 0,
             "refused_consent_required": 0, "refused_private_content_unknown": 0,
             "refused_private_content_unreachable": 0, "refused_by_flow_policy": 0,
-            "consent_unavailable": 0,
+            "consent_unavailable": 0, "refused_session_unverified": 0,
         },
     });
     assert_eq!(health(), zero);

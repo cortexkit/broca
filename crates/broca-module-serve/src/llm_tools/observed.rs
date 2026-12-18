@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Map, Value};
 
-/// What the private-content check concluded about a call's scope. A flow that Basal says has no
-/// approved version is refused before the question, so that call has no verdict.
+/// What the private-content check concluded at admission. A flow that Basal says has no approved
+/// version is refused before the question, so that call has no verdict.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Verdict {
     /// The provider is a local model or one the operator allows for private content (for a
@@ -28,14 +28,17 @@ pub(super) enum Verdict {
     Marked,
     /// Nothing answered, so the scope counts as marked with no source a card could name.
     Unreachable,
+    /// Cerebellum could not verify the session, so the caller must retry the call.
+    SessionUnverified,
 }
 
 impl Verdict {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::NotAsked,
         Self::Unmarked,
         Self::Marked,
         Self::Unreachable,
+        Self::SessionUnverified,
     ];
 
     fn name(self) -> &'static str {
@@ -44,13 +47,13 @@ impl Verdict {
             Self::Unmarked => "unmarked",
             Self::Marked => "marked",
             Self::Unreachable => "unreachable",
+            Self::SessionUnverified => "session_unverified",
         }
     }
 }
 
-/// How a call the check found marked (or could not check) ended at the consent step. Each such
-/// call lands in exactly one of these, so their sum equals the `marked` and `unreachable`
-/// verdicts together.
+/// How a marked call or a call that could not be checked ended at the consent step. The
+/// admission verdict is unchanged if a later refresh stops a marked call before filing a card.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Outcome {
     /// A live grant let the call reach its provider without a card.
@@ -66,6 +69,8 @@ pub(super) enum Outcome {
     RefusedPrivateContentUnknown,
     /// Nothing answered the private-content question and no grant applied.
     RefusedPrivateContentUnreachable,
+    /// The session could not be verified at admission or just before filing a card.
+    RefusedSessionUnverified,
     /// A marked flow asked for a provider outside its approved set. Flows never raise cards.
     RefusedByFlowPolicy,
     /// The consent step itself failed: grants storage, card text or card filing.
@@ -73,13 +78,14 @@ pub(super) enum Outcome {
 }
 
 impl Outcome {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::ReleasedByGrant,
         Self::CardFiled,
         Self::DeniedByStandingDeny,
         Self::RefusedConsentRequired,
         Self::RefusedPrivateContentUnknown,
         Self::RefusedPrivateContentUnreachable,
+        Self::RefusedSessionUnverified,
         Self::RefusedByFlowPolicy,
         Self::ConsentUnavailable,
     ];
@@ -92,6 +98,7 @@ impl Outcome {
             Self::RefusedConsentRequired => "refused_consent_required",
             Self::RefusedPrivateContentUnknown => "refused_private_content_unknown",
             Self::RefusedPrivateContentUnreachable => "refused_private_content_unreachable",
+            Self::RefusedSessionUnverified => "refused_session_unverified",
             Self::RefusedByFlowPolicy => "refused_by_flow_policy",
             Self::ConsentUnavailable => "consent_unavailable",
         }
@@ -152,8 +159,8 @@ mod tests {
     fn every_name_is_reported_at_zero_and_counts_land_under_their_own_name() {
         let counters = Counters::default();
         let health = counters.health();
-        assert_eq!(health["verdicts"].as_object().unwrap().len(), 4);
-        assert_eq!(health["marked_outcomes"].as_object().unwrap().len(), 8);
+        assert_eq!(health["verdicts"].as_object().unwrap().len(), 5);
+        assert_eq!(health["marked_outcomes"].as_object().unwrap().len(), 9);
         for verdict in Verdict::ALL {
             assert_eq!(health["verdicts"][verdict.name()], 0);
         }

@@ -7,8 +7,8 @@
 //! - *Marked?* Cerebellum says whether a scope read the person's Chrome, a desktop app or a site
 //!   where they are signed in. Only a "marked" answer is cached, keyed by the full scope
 //!   identity (owner, reference and epoch, plus the flow id or linked parent), together with the
-//!   source kinds a card would name. No answer, an error or a timeout counts as marked and is
-//!   not cached, so the next call asks again.
+//!   source kinds a card would name. If Cerebellum cannot verify the session, the call stops
+//!   for a retry without asking for consent. Other errors count as marked and are not cached.
 //! - *Which providers?* An unmarked run may call any provider. A marked run may call local
 //!   models and the providers on the operator's configured list. The route also checks live
 //!   grants before filing a consent card. A flow never raises
@@ -24,6 +24,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use broca_protocol::SendScope;
+use broca_subc::PrivateContentError;
 use cortexkit_role_classifier::errors::{ErrorClass, Refusal, RefusalDetail};
 use serde::Serialize;
 use subc_protocol::Principal;
@@ -117,12 +118,12 @@ impl MarkedScope {
 /// The questions this policy asks, abstracted so tests drive the decision without a daemon.
 #[async_trait::async_trait]
 pub trait Asks: Send + Sync {
-    /// Cerebellum's union of the scope and linked parent's marks, or `None` if unanswered.
+    /// Cerebellum's union of the scope and linked parent's marks, or why it could not answer.
     async fn marked(
         &self,
         scope_ref: &str,
         parent_scope_ref: Option<&str>,
-    ) -> Option<broca_subc::PrivateContent>;
+    ) -> Result<broca_subc::PrivateContent, PrivateContentError>;
 
     /// Basal's answer for the flow's approved version, or why there is none.
     async fn flow_providers(
@@ -155,21 +156,23 @@ impl Asks for SubcAsks {
         &self,
         scope_ref: &str,
         parent_scope_ref: Option<&str>,
-    ) -> Option<broca_subc::PrivateContent> {
-        match self
+    ) -> Result<broca_subc::PrivateContent, PrivateContentError> {
+        let answer = self
             .private_content
             .query(scope_ref, parent_scope_ref)
-            .await
-        {
-            Ok(answer) => Some(answer),
+            .await;
+        match &answer {
+            Err(error @ PrivateContentError::SessionUnverified { .. }) => {
+                tracing::warn!(target: "llm_tools", scope = scope_ref,
+                    "private_content.query could not verify the session ({error}); the call must be retried");
+            }
             Err(error) => {
-                // A question broca could not fully ask is answered in the only safe direction,
-                // so an operator can tell a refused question from an unmarked scope.
                 tracing::warn!(target: "llm_tools", scope = scope_ref,
                     "private_content.query did not answer ({error}); the scope counts as marked");
-                None
             }
+            Ok(_) => {}
         }
+        answer
     }
 
     async fn flow_providers(
@@ -302,15 +305,22 @@ impl PrivateContent {
         }
     }
 
-    /// Refresh immediately before a card is filed. A failed refresh keeps the recognized
-    /// cached sources; a successful marked refresh adds sources rather than losing old ones.
-    pub(super) async fn card_sources(&self, scope: &SendScope) -> Vec<broca_subc::SourceKind> {
+    /// Refresh immediately before a card is filed. A successful marked refresh adds sources
+    /// to the cache. An unverified session must stop the call even when sources are cached;
+    /// other failures keep the recognized cached sources.
+    pub(super) async fn card_sources(
+        &self,
+        scope: &SendScope,
+    ) -> Result<Vec<broca_subc::SourceKind>, Vec<u8>> {
         let Some(identity) = ScopeIdentity::of(scope) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
-        self.ask(&identity).await;
-        self.cached(&identity)
-            .map_or_else(Vec::new, |marked| marked.sources)
+        self.ask(&identity)
+            .await
+            .map_err(|_| self.retry_unverified_session())?;
+        Ok(self
+            .cached(&identity)
+            .map_or_else(Vec::new, |marked| marked.sources))
     }
 
     fn listed(&self, provider: &str) -> bool {
@@ -321,13 +331,7 @@ impl PrivateContent {
     }
 
     async fn admit_run(&self, identity: &ScopeIdentity, provider: &str) -> Result<(), Vec<u8>> {
-        // A cached "marked" still counts as marked until cerebellum answers again; a cached
-        // "unmarked" is never trusted, because a mark written between two calls must be seen.
-        let (marked, answered) = match self.cached(identity) {
-            Some(marked) => (marked, true),
-            None => self.ask(identity).await,
-        };
-        self.counters.verdict(verdict(&marked, answered));
+        let (marked, answered) = self.admission_mark(identity).await?;
         if !marked.marked {
             return Ok(());
         }
@@ -390,11 +394,7 @@ impl PrivateContent {
         }
         // A flow broca asked about is one cerebellum may have marked. An unmarked flow may call
         // any provider; Basal's list adds providers to the base set for a marked one.
-        let (marked, answered) = match self.cached(identity) {
-            Some(marked) => (marked, true),
-            None => self.ask(identity).await,
-        };
-        self.counters.verdict(verdict(&marked, answered));
+        let (marked, _) = self.admission_mark(identity).await?;
         if !marked.marked {
             return Ok(());
         }
@@ -405,11 +405,41 @@ impl PrivateContent {
         ))
     }
 
-    /// Ask cerebellum and cache a marked answer. An unmarked answer, an error and a timeout all
-    /// leave the cache alone, so a failed question is asked again on the next call. The flag
-    /// says whether anything answered: no answer is marked, with no source to name.
-    async fn ask(&self, identity: &ScopeIdentity) -> (MarkedScope, bool) {
-        let Some(answer) = self
+    async fn admission_mark(
+        &self,
+        identity: &ScopeIdentity,
+    ) -> Result<(MarkedScope, bool), Vec<u8>> {
+        // A cached mark still counts as marked. An unmarked reply is never cached, because a
+        // mark written between two calls must be seen.
+        let (marked, answered) = match self.cached(identity) {
+            Some(marked) => (marked, true),
+            None => self.ask(identity).await.map_err(|_| {
+                self.counters.verdict(Verdict::SessionUnverified);
+                self.retry_unverified_session()
+            })?,
+        };
+        self.counters.verdict(verdict(&marked, answered));
+        Ok((marked, answered))
+    }
+
+    fn retry_unverified_session(&self) -> Vec<u8> {
+        self.counters
+            .outcome(super::observed::Outcome::RefusedSessionUnverified);
+        let refusal = cortexkit_llm_tools::errors::refusal(
+            "provider_error",
+            "the private-content check could not verify the session; repeat the call with the same call_key later",
+        )
+        .expect("the contract classifies provider_error");
+        serde_json::to_vec(&super::spend::Spend::Nothing.mark(refusal)).expect("a refusal encodes")
+    }
+
+    /// Cache only marked answers. An unverified session must be retried, while other failures
+    /// are treated as marked with no known source.
+    async fn ask(
+        &self,
+        identity: &ScopeIdentity,
+    ) -> Result<(MarkedScope, bool), PrivateContentError> {
+        let answer = match self
             .asks
             // Cerebellum deliberately keys marks by ref alone across owners and epochs. The
             // daemon-attested full parent remains in our cache key, but its ref is the query API.
@@ -421,20 +451,24 @@ impl PrivateContent {
                     .map(|parent| parent.scope_ref.as_str()),
             )
             .await
-        else {
-            return (
-                MarkedScope {
-                    marked: true,
-                    sources: Vec::new(),
-                },
-                false,
-            );
+        {
+            Ok(answer) => answer,
+            Err(error @ PrivateContentError::SessionUnverified { .. }) => return Err(error),
+            Err(_) => {
+                return Ok((
+                    MarkedScope {
+                        marked: true,
+                        sources: Vec::new(),
+                    },
+                    false,
+                ));
+            }
         };
         let fresh = recognized(answer);
         if fresh.marked {
             self.remember(identity.clone(), fresh.clone());
         }
-        (fresh, true)
+        Ok((fresh, true))
     }
 
     /// Record a marked answer under the full scope identity. An unmarked answer never replaces
@@ -582,12 +616,16 @@ mod tests {
             &self,
             _scope_ref: &str,
             _parent_scope_ref: Option<&str>,
-        ) -> Option<broca_subc::PrivateContent> {
+        ) -> Result<broca_subc::PrivateContent, PrivateContentError> {
             self.marked_asks.fetch_add(1, Ordering::SeqCst);
             if self.marked_fails.load(Ordering::SeqCst) {
-                return None;
+                return Err(PrivateContentError::Unanswered("no answer".into()));
             }
-            self.marked.lock().unwrap().clone()
+            self.marked
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or_else(|| PrivateContentError::Unanswered("no answer".into()))
         }
 
         async fn flow_providers(
@@ -825,7 +863,7 @@ mod tests {
     async fn each_call_counts_the_verdict_it_was_admitted_or_refused_on() {
         let counts = |not_asked: u64, unmarked: u64, marked: u64, unreachable: u64| {
             serde_json::json!({"not_asked": not_asked, "unmarked": unmarked,
-                "marked": marked, "unreachable": unreachable})
+                "marked": marked, "unreachable": unreachable, "session_unverified": 0})
         };
         let stub = Stub::answering(broca_subc::PrivateContent::unmarked());
         let policy = policy(listed(), stub.clone());
@@ -863,7 +901,10 @@ mod tests {
         refused(approved.admit(&flow(1), "typesafe").await);
         assert_eq!(
             verdicts(&approved),
-            serde_json::json!({"not_asked": 1, "unmarked": 0, "marked": 1, "unreachable": 0})
+            serde_json::json!({
+                "not_asked": 1, "unmarked": 0, "marked": 1, "unreachable": 0,
+                "session_unverified": 0,
+            })
         );
 
         let stub = Stub::answering(broca_subc::PrivateContent::unmarked()).answering_flows(
@@ -875,7 +916,10 @@ mod tests {
         refused(unapproved.admit(&flow(1), "typesafe").await);
         assert_eq!(
             verdicts(&unapproved),
-            serde_json::json!({"not_asked": 0, "unmarked": 0, "marked": 0, "unreachable": 0})
+            serde_json::json!({
+                "not_asked": 0, "unmarked": 0, "marked": 0, "unreachable": 0,
+                "session_unverified": 0,
+            })
         );
     }
 
