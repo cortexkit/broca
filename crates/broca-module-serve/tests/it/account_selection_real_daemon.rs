@@ -4390,19 +4390,31 @@ async fn credit_insufficient_openrouter_status_matches_golden_through_real_serve
     assert_eq!(value["retries_used"], 0);
     // An unaffordable request says nothing about whether the key is valid.
     assert!(
-        rig.vault
-            .requests
-            .lock()
-            .unwrap()
-            .iter()
-            .all(|(method, _)| method.starts_with("credential.list")
-                || method.starts_with("credential.get")),
-        "a credential-scoped refusal is never reported to the vault"
+        vault_writes(&rig).is_empty(),
+        "a credential-scoped refusal is never reported to the vault: {:?}",
+        vault_writes(&rig)
     );
     assert_golden_file(
         &serde_json::to_vec(&status).unwrap(),
         "run_status.credit_insufficient_openrouter.json",
     );
+}
+
+/// The vault calls other than reads: credential list/get and the inventory watch
+/// (`auth.watch_scoped`), which the daemon opens to follow each sign-in's charge basis.
+fn vault_writes(rig: &Rig) -> Vec<String> {
+    rig.vault
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(method, _)| method.clone())
+        .filter(|method| {
+            !(method.starts_with("credential.list")
+                || method.starts_with("credential.get")
+                || method == "auth.watch_scoped")
+        })
+        .collect()
 }
 
 /// Send on the labelled Anthropic API key `apikey:anthropic:work`, pinned the way routing pins a
@@ -4450,14 +4462,9 @@ async fn pinned_anthropic_apikey_error_status(rig: &Rig, name: &str) -> (Value, 
     // Neither the out-of-credit 400 nor the rate-limit 429 says the key itself is invalid, so the
     // daemon must not report it to the vault: the only vault calls are credential list/get reads.
     assert!(
-        rig.vault
-            .requests
-            .lock()
-            .unwrap()
-            .iter()
-            .all(|(method, _)| method.starts_with("credential.list")
-                || method.starts_with("credential.get")),
-        "a credential-scoped refusal is never reported to the vault"
+        vault_writes(rig).is_empty(),
+        "a credential-scoped refusal is never reported to the vault: {:?}",
+        vault_writes(rig)
     );
     (
         serde_json::to_value(&status).unwrap(),

@@ -521,7 +521,7 @@ impl Vault {
             Served::All => vec!["typesafe", "cloudflare-workers-ai"],
         };
         ACCOUNTS.iter().map(|id| json!({"id":id,"categories":["llm-provider"],"type":"apikey","serves":providers,
-            "provider_ids":providers,"auth_method":"apikey","state":"active","record_version":1,"operations":["read"]})).collect()
+            "provider_ids":providers,"auth_method":"apikey","charge_basis":"metered_api","charge_basis_source":"method","state":"active","record_version":1,"operations":["read"]})).collect()
     }
 
     fn request(&self, request: &Value) -> Value {
@@ -560,7 +560,16 @@ impl ModuleHandler for Vault {
     }
 
     async fn handle(&self, _: RequestCtx, body: Vec<u8>) -> HandlerOutcome {
-        let result = self.request(&serde_json::from_slice(&body).unwrap());
+        let request: Value = serde_json::from_slice(&body).unwrap();
+        // A vault that predates the inventory watch: broca refreshes the listing on its timer.
+        if request["method"] == "auth.watch_scoped" {
+            return HandlerOutcome::ErrorWithDetail {
+                code: "unknown_method".into(),
+                message: "this vault does not serve auth.watch_scoped".into(),
+                detail: json!({"code": "unknown_method"}),
+            };
+        }
+        let result = self.request(&request);
         HandlerOutcome::Response(serde_json::to_vec(&json!({"result":result})).unwrap())
     }
 }

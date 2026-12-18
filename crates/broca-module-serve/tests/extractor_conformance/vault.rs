@@ -78,6 +78,8 @@ impl Vault {
                     "serves": ["cloudflare-workers-ai"],
                     "provider_ids": ["cloudflare-workers-ai"],
                     "auth_method": "apikey",
+                    "charge_basis": "metered_api",
+                    "charge_basis_source": "method",
                     "state": "active",
                     "record_version": 1,
                     "operations": ["read"],
@@ -141,7 +143,20 @@ impl ModuleHandler for Vault {
                 }
             }
         }
+        if request["method"] == "auth.watch_scoped" {
+            return older_vault_watch();
+        }
         let result = Self::request(&request);
         HandlerOutcome::Response(serde_json::to_vec(&json!({"result":result})).unwrap())
+    }
+}
+
+/// The answer of a vault that predates `auth.watch_scoped`: broca then refreshes the listing on
+/// its timer, which is all these tests need.
+fn older_vault_watch() -> HandlerOutcome {
+    HandlerOutcome::ErrorWithDetail {
+        code: "unknown_method".into(),
+        message: "this vault does not serve auth.watch_scoped".into(),
+        detail: json!({"code": "unknown_method"}),
     }
 }
