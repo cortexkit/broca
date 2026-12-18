@@ -16,7 +16,6 @@ pub const RETENTION_WRITER_ENABLED: bool = true;
 pub mod account_routing;
 pub mod agent_data;
 pub mod auth_routing;
-pub mod billing_routing;
 pub mod bus_events;
 pub mod bus_events_nats;
 pub mod cache_routing;
@@ -71,7 +70,6 @@ pub mod vault_config;
 pub mod wire;
 
 pub use auth_routing::{family_for_method, AuthMethod, CredentialId, MethodConfig};
-pub use billing_routing::{ChargeBasisTable, CHARGE_BASIS_MAPPING_VERSION};
 pub use cache_routing::{
     resolve_cache_policy, resolve_caller_cache_key, resolve_prompt_cache_key, CacheTtlTable,
 };

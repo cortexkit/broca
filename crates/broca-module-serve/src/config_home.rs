@@ -334,7 +334,6 @@ mod tests {
 mod config_loading {
     use super::*;
     use crate::auth_routing::{MethodConfig, METHODS_PATH_ENV};
-    use crate::billing_routing::ChargeBasisTable;
     use crate::cache_routing::{CacheTtlTable, CONFIG_PATH_ENV};
     use crate::vault_config::VaultHandles;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -464,24 +463,6 @@ mod config_loading {
             assert_eq!(
                 table,
                 CacheTtlTable::shipped_defaults(),
-                "explicit={explicit}"
-            );
-        }
-    }
-
-    #[test]
-    fn billing_missing_keeps_shipped_defaults_for_both_origins() {
-        let fixture = Fixture::new();
-        for explicit in [false, true] {
-            let table = ChargeBasisTable::load_resolved(fixture.resolve(
-                CONFIG_PATH_ENV,
-                "broca.jsonc",
-                explicit,
-            ))
-            .unwrap();
-            assert_eq!(
-                table,
-                ChargeBasisTable::shipped_defaults(),
                 "explicit={explicit}"
             );
         }

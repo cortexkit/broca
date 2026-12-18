@@ -545,28 +545,6 @@ For the `retention` form: the retention hint a `long` cache can send. Empty send
 - Default: empty
 - Takes effect: restart
 
-### `/billing`
-
-How usage records value each sign-in's access.
-
-### `/billing/charge_basis`
-
-How usage is valued, by provider id and then by login method (`apikey`, `oauth`,
-`antigravity`, `chatgpt` or `gateway`). Each value is one of:
-
-- `metered_api`: paid per token.
-- `subscription_included`: covered by a subscription.
-- `unknown`.
-
-The Model Runner ships a table for the common providers. Your entries replace its rows for the
-same provider and method. A pair in neither is `unknown`. The Model Runner records this valuation
-on the usage records it writes. A run's spending check doesn't read it: a model step skips the
-Spending Tracker's check only while the vault's current answer says the sign-in it uses is
-covered by a plan.
-
-- Default: no entries
-- Takes effect: restart
-
 ### `/context_management`
 
 How a session's prompt is kept inside the model's context window. A session's first run fixes

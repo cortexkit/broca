@@ -604,14 +604,11 @@ impl SystemOne {
             Ok(choice) => choice,
             Err(error) => return Ok(ToolRoute::Refused(error.tool_bytes(Spend::Nothing))),
         };
-        use broca_core::{ChargeBasis, ChargeBasisResolver};
-        let (basis, _) = self
-            .charge_basis
-            .resolve_charge_basis(choice.provider(), "apikey");
+        // Whether the chosen account's sign-in is billed per token is the vault's answer, checked
+        // for that account before anything is sent. Only the price is judged here.
         let problem = if let Some(refusal) = &choice.refusal {
             refusal["message"].as_str()
-        } else if basis != ChargeBasis::MeteredApi
-            || choice.frozen.input_rate_nanos.is_none_or(|rate| rate < 0)
+        } else if choice.frozen.input_rate_nanos.is_none_or(|rate| rate < 0)
             || choice
                 .frozen
                 .output_rate_nanos
@@ -632,8 +629,11 @@ impl SystemOne {
             .expect("refusal encodes");
             refusal["detail"]["routing_answer"] = json!(choice.select);
             choice.refusal = Some(refusal);
+        } else {
+            // Recorded as billed per token, the only basis a model tool sends with, so the frozen
+            // price keeps the bytes it always had for an accepted route.
+            choice.frozen.charge_basis = Some(broca_core::ChargeBasis::MeteredApi);
         }
-        choice.frozen.charge_basis = Some(basis);
         Ok(ToolRoute::Chosen(Box::new(choice)))
     }
 

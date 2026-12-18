@@ -57,6 +57,73 @@ fn listed(cache: &ListingCache, listing: ScopedList) {
     cache.store_listed(ticket, listing);
 }
 
+/// `saved_copy` with an end time on the plan row and the metered override row.
+fn ending_listing(plan_until_ms: u64, metered_until_ms: u64) -> ScopedList {
+    let mut listing = sample_listing("saved_copy");
+    for row in &mut listing.credentials {
+        if row.id == PLAN {
+            row.charge_basis_until_ms = Some(plan_until_ms);
+        } else if row.id == OVERRIDE {
+            row.charge_basis_until_ms = Some(metered_until_ms);
+        }
+    }
+    listing
+}
+
+/// A plan answer whose end time has passed is unknown, so the sign-in gets its spending check
+/// and model tools refuse it; one still running keeps its exemption. A metered answer stays
+/// metered past its end time. Read on the default clock, which keeps real time.
+#[tokio::test(start_paused = true)]
+async fn an_expired_plan_answer_is_unknown_and_an_unexpired_one_still_exempts() {
+    let expired = ListingCache::default();
+    listed(&expired, ending_listing(1_000, 1_000));
+    assert_eq!(expired.charge_basis(PLAN), None, "the plan ended in 1970");
+    assert_eq!(expired.charge_basis(OVERRIDE), Some(MeteredApi));
+    assert_eq!(
+        expired.charge_basis(METHOD),
+        Some(SubscriptionIncluded),
+        "a plan answer without an end time is unaffected"
+    );
+
+    let running = ListingCache::default();
+    listed(&running, ending_listing(u64::MAX, u64::MAX));
+    assert_eq!(running.charge_basis(PLAN), Some(SubscriptionIncluded));
+    assert_eq!(running.charge_basis(OVERRIDE), Some(MeteredApi));
+}
+
+/// The end time is compared with the clock the module hands over, not the wall clock: the
+/// same snapshot exempts before the end time and stops exempting at it.
+#[cfg(feature = "test-clock")]
+#[tokio::test(start_paused = true)]
+async fn a_plan_answer_ends_on_the_modules_clock() {
+    const UNTIL_MS: u64 = 1_800_000_000_000;
+    let root = broca_test_support::scratch_root().join(format!(
+        "listing-basis-clock-{}-{}",
+        std::process::id(),
+        line!()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    let set_now = |now_ms: u64| {
+        std::fs::write(
+            root.join("test-clock"),
+            serde_json::json!({ "now_ms": now_ms }).to_string(),
+        )
+        .unwrap();
+    };
+    set_now(UNTIL_MS - 1);
+    let clock = broca_core::Clock::for_state_root(&root).unwrap();
+    let cache = ListingCache::default();
+    cache.use_clock(clock.clone());
+    listed(&cache, ending_listing(UNTIL_MS, UNTIL_MS));
+    assert_eq!(cache.charge_basis(PLAN), Some(SubscriptionIncluded));
+
+    set_now(UNTIL_MS);
+    clock.refresh().unwrap();
+    assert_eq!(cache.charge_basis(PLAN), None, "ended at its end time");
+    assert_eq!(cache.charge_basis(OVERRIDE), Some(MeteredApi));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[tokio::test(start_paused = true)]
 async fn two_keys_of_one_provider_answer_their_own_basis_and_odd_rows_answer_unknown() {
     let cache = ListingCache::default();

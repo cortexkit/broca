@@ -182,10 +182,6 @@ struct Rig {
 }
 
 async fn start() -> Rig {
-    start_with_basis(crate::billing_routing::ChargeBasisTable::shipped_defaults()).await
-}
-
-async fn start_with_basis(table: crate::billing_routing::ChargeBasisTable) -> Rig {
     let (mut daemon, module) = tokio::io::duplex(1 << 20);
     let (reader, writer) = tokio::io::split(module);
     let handler = Arc::new(InstantSessions::default());
@@ -224,7 +220,7 @@ async fn start_with_basis(table: crate::billing_routing::ChargeBasisTable) -> Ri
             Config::default(),
             Arc::new(AtomicUsize::new(0)),
         )
-        .with_export(export.clone(), Arc::new(table))
+        .with_export(export.clone())
         .with_clock(Arc::new(|| 1792772000000)),
     ));
     let serve = tokio::spawn(serve_connection_with_services(
@@ -949,10 +945,7 @@ async fn startup_replays_committed_measurement_intents_before_serving() {
         Config::default(),
         Arc::new(AtomicUsize::new(0)),
     )
-    .with_export(
-        rig.export.clone(),
-        Arc::new(crate::billing_routing::ChargeBasisTable::shipped_defaults()),
-    );
+    .with_export(rig.export.clone());
     // An in-memory store cannot prove an owner is dead, so it keeps the claim. Dead-owner release is
     // covered by a_batch_a_dead_process_held_is_released_at_startup_and_resumed and the real
     // subprocess test owner_recovery_never_steals_a_live_process_claim.
@@ -972,12 +965,10 @@ async fn startup_replays_committed_measurement_intents_before_serving() {
     rig.finish().await;
 }
 
-/// The configured table still decides admission, but a classifier fact no longer records what it
-/// answers: the spending tracker values new usage. A table with no rows changes nothing a fact
-/// carries.
+/// A classifier fact records no charge basis: the spending tracker values new usage.
 #[tokio::test]
-async fn classifier_fact_records_no_charge_basis_whatever_its_configured_table() {
-    let mut rig = start_with_basis(crate::billing_routing::ChargeBasisTable::empty()).await;
+async fn classifier_fact_records_no_charge_basis() {
+    let mut rig = start().await;
     rig.bind(9, &[broca_subc::CLASSIFIER_ROLE_VERSIONS]).await;
     rig.provider.gate.add_permits(1);
     rig.request(9, 1, "classify.run", classify_params("basis"))
@@ -1051,10 +1042,7 @@ async fn a_clef_fact_names_the_provider_and_its_slashed_model_id_apart() {
             Config::default(),
             Arc::new(AtomicUsize::new(0)),
         )
-        .with_export(
-            export.clone(),
-            Arc::new(crate::billing_routing::ChargeBasisTable::shipped_defaults()),
-        ),
+        .with_export(export.clone()),
     ));
     let mut params = classify_params("clef");
     params["model"] = json!("cloudflare-workers-ai/@cf/cloudflare/clef");

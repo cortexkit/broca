@@ -86,10 +86,7 @@ async fn serving(source: Arc<dyn CredentialSource>, billing: Option<&Billing>) -
         Config::default(),
         Arc::new(AtomicUsize::new(0)),
     )
-    .with_export(
-        export.clone(),
-        Arc::new(crate::billing_routing::ChargeBasisTable::shipped_defaults()),
-    );
+    .with_export(export.clone());
     if let Some(billing) = billing {
         service = service.with_tool_billing(billing.lookup());
     }

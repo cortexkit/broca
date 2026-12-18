@@ -198,12 +198,9 @@ async fn runtime_override_preserves_auth_billing_and_cache_predicates() {
         auth.selection.as_ref().map(|s| s.credential_id.as_str()),
         Some("apikey:deepseek")
     );
-    assert_eq!(
-        broca_module_serve::ChargeBasisTable::shipped_defaults()
-            .resolve("deepseek", auth.method.unwrap())
-            .0,
-        broca_core::ChargeBasis::MeteredApi
-    );
+    // Billing follows the vault's answer for this exact sign-in, so the override must keep the
+    // selection's vault id and sign-in method unchanged.
+    assert_eq!(auth.method, Some(AuthMethod::ApiKey));
     let _catalog = install_test_catalog();
     let mut req = broca_core::RunRequest { route_decision_id: None, account_route: None,
     input_written_at_ms: None, directives: None, session_class: None, retention: None, retention_policy: None, title: None, on_restart: None, keep_warm: None, send_id: None, request_identity_digest: None,

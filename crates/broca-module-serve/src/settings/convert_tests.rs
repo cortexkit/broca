@@ -68,44 +68,38 @@ fn cache_rows_take_their_tagged_form() {
     .is_err());
 }
 
+/// Charge-basis rows no longer decide anything: spending checks and model tools read each
+/// sign-in's basis from the vault. A file that still holds them, in any spelling broca once
+/// accepted and even with rows it used to refuse, converts to one without them, a note per key,
+/// so it never stops Model Runner from starting.
 #[test]
-fn every_charge_basis_spelling_lands_under_provider_then_method() {
-    converts(
-        json!({
-            "billing": {
-                "version": 3,
-                "charge_basis": {
-                    "anthropic": {"oauth": "subscription_included"},
-                    "apikey:openai": "metered_api",
-                },
-                "charge_basis_mapping": {"google:antigravity": "subscription_included"},
+fn every_charge_basis_spelling_is_removed_with_a_note() {
+    let old = json!({
+        "billing": {
+            "version": 3,
+            "charge_basis": {
+                "anthropic": {"oauth": "subscription_included", "nosuch": "unknown"},
+                "apikey:openai": "metered_api",
             },
-            "charge_basis": {"openai:chatgpt": "subscription_included"},
-            "charge_basis_mapping_version": 2,
-        }),
-        json!({"billing": {"charge_basis": {
-            "anthropic": {"oauth": "subscription_included"},
-            "google": {"antigravity": "subscription_included"},
-            "openai": {"apikey": "metered_api", "chatgpt": "subscription_included"},
-        }}}),
-    );
-    // A root row replaces a billing row with the same key.
-    let converted = convert(&object(json!({
-        "billing": {"charge_basis": {"apikey:openai": "metered_api"}},
-        "charge_basis": {"apikey:openai": "unknown"},
-    })))
-    .unwrap();
-    assert_eq!(
-        converted.document["billing"],
-        json!({"charge_basis": {"openai": {"apikey": "unknown"}}})
-    );
-    for refused in [
-        json!({"charge_basis": {"openai:nosuch": "metered_api"}}),
-        json!({"billing": {"charge_basis": {"anthropic": {"nosuch": "unknown"}}}}),
-        json!({"billing": {"other": 1}}),
-    ] {
-        assert!(convert(&object(refused.clone())).is_err(), "{refused}");
+            "charge_basis_mapping": {"google:antigravity": "subscription_included"},
+            "other": 1,
+        },
+        "charge_basis": {"openai:nosuch": "metered_api"},
+        "charge_basis_mapping_version": 2,
+    });
+    let converted = convert(&object(old.clone())).unwrap();
+    assert_eq!(converted.document, Map::new(), "{old}");
+    for key in ["billing", "charge_basis", "charge_basis_mapping_version"] {
+        assert!(
+            converted
+                .notes
+                .iter()
+                .any(|note| note.starts_with(&format!("removed {key}:"))),
+            "{key}: {:?}",
+            converted.notes
+        );
     }
+    converts(old, json!({}));
 }
 
 #[test]

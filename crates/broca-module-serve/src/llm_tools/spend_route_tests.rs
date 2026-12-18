@@ -94,10 +94,9 @@ impl Rig {
         .with_tool_billing(
             crate::system_one::test_sign_in::Billing::metered(&["apikey:typesafe"]).lookup(),
         )
-        .with_export(
-            Arc::new(broca_store::SqliteStore::open_in_memory().unwrap()),
-            Arc::new(crate::ChargeBasisTable::shipped_defaults()),
-        );
+        .with_export(Arc::new(
+            broca_store::SqliteStore::open_in_memory().unwrap(),
+        ));
         let tools = Arc::new(LlmTools::new(
             Arc::new(system),
             crate::config::LlmToolsConfig {

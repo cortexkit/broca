@@ -312,10 +312,7 @@ async fn rig_with(account_id: Option<&str>, config: Config) -> Rig {
             config,
             Arc::new(AtomicUsize::new(0)),
         )
-        .with_export(
-            export.clone(),
-            Arc::new(crate::billing_routing::ChargeBasisTable::shipped_defaults()),
-        ),
+        .with_export(export.clone()),
     );
     Rig {
         service,

@@ -999,10 +999,7 @@ fn direct_tools_with_private_content(
     .with_clock(Arc::new(move || {
         clock.load(std::sync::atomic::Ordering::SeqCst)
     }))
-    .with_export(
-        export,
-        Arc::new(broca_module_serve::ChargeBasisTable::shipped_defaults()),
-    );
+    .with_export(export);
     Arc::new(broca_module_serve::llm_tools::LlmTools::new(
         Arc::new(system),
         broca_module_serve::config::LlmToolsConfig {

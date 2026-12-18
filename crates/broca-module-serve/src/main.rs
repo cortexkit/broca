@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use broca_module::LineageRegistry;
 use broca_module_serve::{
-    spawn_catalog_poll, CatalogPoller, ChargeBasisTable, ConsumerRoutes, ServeEnd, ServeIoError,
+    spawn_catalog_poll, CatalogPoller, ConsumerRoutes, ServeEnd, ServeIoError,
 };
 use broca_subc::{SubcConnection, SubcToolPlane};
 use subc_protocol::SUBC_MODULE_ID_ENV;
@@ -513,8 +513,6 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     executor_impl = executor_impl.with_anthropic_fallbacks(anthropic_fallbacks);
     executor_impl =
         executor_impl.with_max_same_account_wait(account_limit_pause.max_same_account_wait);
-    let charge_basis_table =
-        Arc::new(ChargeBasisTable::from_settings(&settings).map_err(ServeIoError)?);
     // One log of each sign-in's vault charge-basis answer, shared by the listing cache and
     // System One's own vault client so neither repeats a line the other already wrote.
     let charge_basis_log = Arc::new(broca_module_serve::account_routing::ChargeBasisLog::default());
@@ -529,13 +527,6 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
         scope_describer.clone(),
         listing_cache.clone(),
     )));
-    // Local override rows no longer stop startup; they are named here once. Usage facts no
-    // longer record them; spending checks and tool admission still resolve through them.
-    // Silent when there are none.
-    if let Some(warning) = charge_basis_table.override_warning() {
-        tracing::warn!(target: "billing", "{warning}");
-    }
-    charge_basis_table.publish_for_health();
     startup.finished("plan_consumer_and_executor");
     let mut vault_gauge = broca_module_serve::serve::VaultGauge::not_in_use();
     let mut classifier_router = None;
@@ -734,7 +725,7 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
             methods: broca_module_serve::MethodConfig::from_listing(Arc::clone(&listing_cache)),
             gauge: vault_gauge.clone(),
             cache: executor::VaultLkgCache::default(),
-            listing: listing_cache,
+            listing: Arc::clone(&listing_cache),
         });
         executor_impl = executor_impl.with_routing(routing);
         executor_impl.prime_account_listing();
@@ -755,6 +746,8 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
         broca_subc::SubcCompactionPlane::new(plan_conn.clone()),
     ));
     let executor = Arc::new(executor_impl.with_clock(retention.clock.clone()));
+    // The vault's plan end times are read on the same clock as the run's other deadlines.
+    listing_cache.use_clock(retention.clock.clone());
     // The session store. Its runtime opens here, without the deployment key, and serves plain sessions from the
     // start; each encrypted session is served once its key loads from the vault. Without a
     // configured id, `store_key` follows the scoped listing for new encrypted data.
@@ -927,7 +920,7 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
         };
         let service = service.with_image_resolver(cerebellum.clone());
         let service = service
-            .with_export(run_index.as_ref().unwrap().clone(), charge_basis_table)
+            .with_export(run_index.as_ref().unwrap().clone())
             .with_clairic(clairic);
         // Model tools may send only with a sign-in the vault lists as billed per token. Attached
         // after `with_clairic`, which this rebuilds, and before the tool forks are made, so

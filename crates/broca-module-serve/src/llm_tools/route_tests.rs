@@ -83,10 +83,7 @@ impl Rig {
         .with_tool_billing(
             crate::system_one::test_sign_in::Billing::metered(&["apikey:typesafe"]).lookup(),
         )
-        .with_export(
-            export.clone(),
-            Arc::new(crate::ChargeBasisTable::shipped_defaults()),
-        );
+        .with_export(export.clone());
         let (entered, publish_entered) = mpsc::unbounded_channel();
         let (publish_release, released) = std::sync::mpsc::channel();
         let released = Mutex::new(released);

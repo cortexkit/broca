@@ -52,13 +52,7 @@ impl Extractor {
             stored.frozen_row.clone()
         } else {
             let row = self.live_row(&request.model)?;
-            use broca_core::{ChargeBasis, ChargeBasisResolver};
-            let (basis, _) = self
-                .service
-                .charge_basis
-                .resolve_charge_basis(super::super::workers_ai::PROVIDER_ID, "apikey");
-            if basis != ChargeBasis::MeteredApi
-                || row.input_rate_nanos.is_none_or(|rate| rate < 0)
+            if row.input_rate_nanos.is_none_or(|rate| rate < 0)
                 || row.output_rate_nanos.is_some_and(|rate| rate > 0)
             {
                 return Err(cortexkit_llm_tools::errors::refusal(
@@ -69,8 +63,8 @@ impl Extractor {
             }
             serde_json::to_string(&row.input_rate_nanos).expect("the input rate encodes")
         };
-        // The sign-in Clairic would send with must be billed per token as well. A stored batch
-        // reaching here has no outcome yet, so it would send again.
+        // Whether the sign-in Clairic would send with is billed per token is the vault's answer.
+        // A stored batch reaching here has no outcome yet, so it would send again.
         self.tool_clairic()?;
         Ok(ToolAdmission { frozen_row })
     }

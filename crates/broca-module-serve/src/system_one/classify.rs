@@ -749,27 +749,18 @@ pub(super) fn admit_tool(
                 Refusal::model_unavailable(request.model.as_deref().unwrap_or_default())
             })?;
         service.check_images_request(&request, &service.model_entry(pin, &row))?;
-        use broca_core::ChargeBasisResolver;
+        // Recorded as billed per token, the only basis this admission accepts, so a later
+        // re-send of the stored batch (and an older broca reading it) finds the bytes it always
+        // wrote. Whether the sign-in really is billed per token is the vault's answer, checked
+        // below for the credential the call would send with.
         FrozenRow {
             input_rate_nanos: row.input_rate_nanos,
             output_rate_nanos: row.output_rate_nanos,
-            charge_basis: Some(
-                service
-                    .charge_basis
-                    .resolve_charge_basis(
-                        request
-                            .model
-                            .as_deref()
-                            .unwrap_or_default()
-                            .split('/')
-                            .next()
-                            .unwrap_or_default(),
-                        "apikey",
-                    )
-                    .0,
-            ),
+            charge_basis: Some(broca_core::ChargeBasis::MeteredApi),
         }
     };
+    // A stored batch keeps the basis it was admitted with; one recorded with any other basis
+    // is still refused.
     if frozen.charge_basis != Some(broca_core::ChargeBasis::MeteredApi)
         || frozen.input_rate_nanos.is_none_or(|rate| rate < 0)
         || frozen.output_rate_nanos.is_some_and(|rate| rate > 0)

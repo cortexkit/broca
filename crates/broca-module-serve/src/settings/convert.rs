@@ -6,11 +6,7 @@
 //! twice changes nothing. A value it can't map refuses by key, and the document is left as it
 //! was.
 
-use std::collections::BTreeMap;
-
 use serde_json::{json, Map, Value};
-
-use crate::auth_routing::AuthMethod;
 
 /// A converted document and what the conversion did to it.
 #[derive(Debug, Clone, PartialEq)]
@@ -56,6 +52,16 @@ const REMOVED: &[(&str, &str)] = &[
         "charge_basis_mapping_version",
         "the charge basis version is always the shipped one",
     ),
+    // Spending checks and model tools read each sign-in's charge basis from the vault, so
+    // these local rows have nothing left to decide. Both spellings broca once accepted go.
+    (
+        "billing",
+        "spending checks and model tools use the vault's answer for each sign-in",
+    ),
+    (
+        "charge_basis",
+        "spending checks and model tools use the vault's answer for each sign-in",
+    ),
     (
         "compaction_signals",
         "notice prices and cache-chain resets are always sent; nothing read the switch",
@@ -95,7 +101,6 @@ pub fn convert(document: &Map<String, Value>) -> Result<Converted, String> {
             }
         }
     }
-    charge_basis(&mut document, &mut notes)?;
     context_management(&mut document, &mut notes)?;
     anthropic_fallbacks(&mut document, &mut notes)?;
     Ok(Converted { document, notes })
@@ -229,119 +234,6 @@ fn cache_row(value: &Value, provider: &str) -> Result<Option<Value>, String> {
             "retention": retention.cloned().unwrap_or_else(|| json!("")),
         }))),
         _ => Err(shape()),
-    }
-}
-
-/// Every charge basis row, however it was spelled, as `billing.charge_basis.<provider>.<method>`.
-///
-/// Rows were accepted under `billing.charge_basis` (or its alias `charge_basis_mapping`) and
-/// at the root as `charge_basis`, each keyed by provider (holding a method map) or by
-/// `<method>:<provider>` or `<provider>:<method>`. They apply as broca applied them: in key
-/// order, the root's over `billing`'s for one key, and a later row over an earlier one for
-/// the same provider and method.
-fn charge_basis(document: &mut Map<String, Value>, notes: &mut Vec<String>) -> Result<(), String> {
-    let mut billing = match document.remove("billing") {
-        None => Map::new(),
-        Some(Value::Object(billing)) => billing,
-        Some(_) => return Err("billing must be an object".into()),
-    };
-    for alias in [
-        "version",
-        "charge_basis_mapping_version",
-        "charge_basis_version",
-    ] {
-        if billing.remove(alias).is_some() {
-            notes.push(format!(
-                "removed billing.{alias}: the charge basis version is always the shipped one"
-            ));
-        }
-    }
-    let mut keyed: BTreeMap<String, Value> = BTreeMap::new();
-    let mut respelled = false;
-    for key in ["charge_basis", "charge_basis_mapping"] {
-        if let Some(rows) = billing.remove(key) {
-            respelled |= key != "charge_basis";
-            keyed.extend(object_rows(rows, &format!("billing.{key}"))?);
-        }
-    }
-    if let Some(rows) = document.remove("charge_basis") {
-        respelled = true;
-        keyed.extend(object_rows(rows, "charge_basis")?);
-    }
-    if let Some(key) = billing.keys().next() {
-        return Err(format!("billing.{key} is not a billing setting"));
-    }
-    let mut rows: Map<String, Value> = Map::new();
-    for (key, value) in keyed {
-        let provider_rows = match value {
-            Value::Object(methods) => {
-                let mut provider_rows = Vec::new();
-                for (method, basis) in methods {
-                    let token = method_token(&method, &key)?;
-                    respelled |= token != method;
-                    provider_rows.push((key.clone(), token, basis));
-                }
-                provider_rows
-            }
-            basis => {
-                respelled = true;
-                let (provider, method) = split_pair(&key).ok_or_else(|| {
-                    format!(
-                        "charge-basis key '{key}' must be '<method>:<provider>' or \
-                         '<provider>:<method>'"
-                    )
-                })?;
-                vec![(provider, method, basis)]
-            }
-        };
-        for (provider, method, basis) in provider_rows {
-            rows.entry(provider)
-                .or_insert_with(|| Value::Object(Map::new()))
-                .as_object_mut()
-                .expect("a provider's rows are an object")
-                .insert(method, basis);
-        }
-    }
-    if !rows.is_empty() {
-        document.insert("billing".into(), json!({"charge_basis": rows}));
-        if respelled {
-            notes.push(
-                "rewrote the charge basis rows as billing.charge_basis.<provider>.<method>".into(),
-            );
-        }
-    } else if respelled {
-        notes.push("removed empty charge basis rows".into());
-    }
-    Ok(())
-}
-
-fn object_rows(value: Value, key: &str) -> Result<Map<String, Value>, String> {
-    match value {
-        Value::Object(rows) => Ok(rows),
-        _ => Err(format!("{key} must be an object")),
-    }
-}
-
-/// `method` as its canonical sign-in method token.
-fn method_token(method: &str, row: &str) -> Result<String, String> {
-    AuthMethod::from_token(method)
-        .map(|method| method.as_token().to_owned())
-        .ok_or_else(|| format!("unknown auth method '{method}' in charge-basis row '{row}'"))
-}
-
-/// `(provider, method)` from a `<method>:<provider>` or `<provider>:<method>` key.
-fn split_pair(key: &str) -> Option<(String, String)> {
-    let (first, second) = key.split_once(':')?;
-    if first.is_empty() || second.is_empty() {
-        return None;
-    }
-    match (
-        AuthMethod::from_token(first),
-        AuthMethod::from_token(second),
-    ) {
-        (Some(method), _) => Some((second.to_owned(), method.as_token().to_owned())),
-        (None, Some(method)) => Some((first.to_owned(), method.as_token().to_owned())),
-        (None, None) => None,
     }
 }
 

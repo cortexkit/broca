@@ -16,6 +16,8 @@
 //! - A snapshot answers for [`LISTING_MAX_AGE`] after its list call started, and not after an
 //!   invalidation, until a listing that started after it is consumed. Past that age the answer
 //!   is unknown, so an outage never stretches an old answer.
+//! - A plan-covered answer the vault gave an end time (`charge_basis_until_ms`) is unknown from
+//!   that time on, read on the module's clock.
 //!
 //! Unknown is `None`, and the caller treats it as it would a vault that never classified the row.
 //!
@@ -41,6 +43,10 @@ pub(crate) struct ListingBasis {
     state: Mutex<BasisState>,
     /// Wakes the listing refresher when the basis needs a listing that started after now.
     wanted: tokio::sync::Notify,
+    /// The module's clock, which the vault's plan end times (`charge_basis_until_ms`, epoch
+    /// milliseconds) are compared with. Until the module hands its clock over, the default
+    /// clock reads real time.
+    clock: Mutex<broca_core::Clock>,
 }
 
 #[derive(Default)]
@@ -59,7 +65,14 @@ struct Snapshot {
     order: u64,
     started: Instant,
     view: String,
-    rows: HashMap<String, Option<ChargeBasis>>,
+    rows: HashMap<String, Option<RowBasis>>,
+}
+
+/// One row's recognized basis and the time the vault says it stops applying, if any.
+#[derive(Clone, Copy)]
+struct RowBasis {
+    basis: ChargeBasis,
+    until_ms: Option<u64>,
 }
 
 impl BasisState {
@@ -122,17 +135,36 @@ impl ListingCache {
         self.store(listing)
     }
 
+    /// Compare the vault's plan end times with `clock`, the clock the rest of the module keeps
+    /// time by.
+    pub fn use_clock(&self, clock: broca_core::Clock) {
+        *self.basis.clock.lock().unwrap() = clock;
+    }
+
     /// The vault's charge basis for the credential with exactly this vault id: `Some` only for
     /// a metered or plan-covered row of a current snapshot. `None` for an unknown, missing,
-    /// duplicated or incoherent row, and for every row while the snapshot is invalidated or
-    /// older than [`LISTING_MAX_AGE`].
+    /// duplicated or incoherent row, for a plan-covered answer whose end time has passed, and
+    /// for every row while the snapshot is invalidated or older than [`LISTING_MAX_AGE`].
     pub fn charge_basis(&self, vault_id: &str) -> Option<ChargeBasis> {
-        let state = self.basis.state.lock().unwrap();
-        let snapshot = state.unsuperseded()?;
-        if snapshot.started.elapsed() >= LISTING_MAX_AGE {
-            return None;
+        let row = {
+            let state = self.basis.state.lock().unwrap();
+            let snapshot = state.unsuperseded()?;
+            if snapshot.started.elapsed() >= LISTING_MAX_AGE {
+                return None;
+            }
+            snapshot.rows.get(vault_id).copied().flatten()?
+        };
+        match (row.basis, row.until_ms) {
+            // A plan answer past its end time is no longer a confirmed plan-covered answer, so
+            // the sign-in is treated as unclassified and gets its spending check. A metered
+            // answer stays metered whatever its end time says: it never exempts anything.
+            (ChargeBasis::SubscriptionIncluded, Some(until_ms))
+                if self.basis.clock.lock().unwrap().now_ms() >= until_ms =>
+            {
+                None
+            }
+            (basis, _) => Some(basis),
         }
-        snapshot.rows.get(vault_id).copied().flatten()
     }
 
     /// The inventory may have changed: no listing started before now may answer for the basis,
@@ -190,12 +222,17 @@ impl ListingCache {
 
 /// Each row's basis by exact vault id. A duplicated id answers `None`: the vault named two rows
 /// the same, and neither can be told to be the one a credential read resolves.
-fn basis_rows(listing: &ScopedList) -> HashMap<String, Option<ChargeBasis>> {
+fn basis_rows(listing: &ScopedList) -> HashMap<String, Option<RowBasis>> {
     let mut rows = HashMap::with_capacity(listing.credentials.len());
     for row in &listing.credentials {
         rows.entry(row.id.clone())
             .and_modify(|basis| *basis = None)
-            .or_insert_with(|| row.vault_charge_basis());
+            .or_insert_with(|| {
+                row.vault_charge_basis().map(|basis| RowBasis {
+                    basis,
+                    until_ms: row.charge_basis_until_ms,
+                })
+            });
     }
     rows
 }

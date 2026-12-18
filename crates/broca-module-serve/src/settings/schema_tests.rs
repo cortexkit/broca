@@ -20,12 +20,11 @@ fn context() -> ValidationContext {
 
 /// The keys whose shape or meaning the schema changes: today's readers can't read their schema
 /// defaults, or read them as something else.
-const NEW_SHAPES: [&str; 6] = [
+const NEW_SHAPES: [&str; 5] = [
     "account_selection",
     "import",
     "max_same_account_wait",
     "cache",
-    "billing",
     "context_management",
 ];
 
@@ -117,7 +116,8 @@ fn the_new_shapes_default_to_what_broca_does_today() {
         ImportConfig::from_settings(&Settings::default()).unwrap(),
         ImportConfig { roots: None }
     );
-    assert_eq!(defaults["billing"], json!({"charge_basis": {}}));
+    // Spending follows the vault's answer for each sign-in, so no setting values usage.
+    assert!(defaults.get("billing").is_none(), "{defaults}");
 }
 
 #[test]
@@ -139,6 +139,7 @@ fn a_file_in_todays_unchanged_shapes_is_a_valid_user_layer() {
         json!({"max_same_account_wait": {"kind": "max"}}),
         json!({"max_same_account_wait": 61}),
         json!({"session_storage": {"encryption": "maybe"}}),
+        json!({"billing": {"charge_basis": {}}}),
     ] {
         assert!(
             schema()
@@ -157,7 +158,6 @@ fn every_new_shape_takes_each_of_its_forms() {
             "anthropic": {"kind": "markers", "primary": "1h", "ephemeral": "5m"},
             "openai": {"kind": "retention", "retention": "24h"},
         }},
-        "billing": {"charge_basis": {"anthropic": {"oauth": "subscription_included"}}},
         "context_management": {"projects": {"/synthetic": {"kind": "none"}}},
     });
     schema()
@@ -253,13 +253,6 @@ fn visible_settings_carry_their_level_section_order_and_plain_title() {
             "expert",
             "Providers",
             3,
-        ),
-        (
-            "/billing/charge_basis",
-            "How each sign-in's usage is valued",
-            "expert",
-            "Billing",
-            1,
         ),
     ] {
         let setting = path

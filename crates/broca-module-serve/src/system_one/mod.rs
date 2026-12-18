@@ -380,7 +380,6 @@ pub struct SystemOne {
     metrics: Arc<Mutex<Metrics>>,
     export: Option<Arc<broca_store::SqliteStore>>,
     fact_flush: Arc<Mutex<FactFlush>>,
-    charge_basis: Arc<crate::billing_routing::ChargeBasisTable>,
     /// How the vault bills each sign-in, consulted only by the model tools. Unset, no vault
     /// sign-in is eligible for a model tool.
     tool_billing: Option<credential::ChargeBasisLookup>,
@@ -487,7 +486,6 @@ impl SystemOne {
             metrics: Arc::default(),
             export: None,
             fact_flush: Arc::default(),
-            charge_basis: Arc::new(crate::billing_routing::ChargeBasisTable::shipped_defaults()),
             tool_billing: None,
             #[cfg(test)]
             fallback_release_gate: Mutex::new(None),
@@ -503,13 +501,8 @@ impl SystemOne {
     }
 
     /// Reuse the daemon-wide immutable export stream, without opening any session projection.
-    pub fn with_export(
-        mut self,
-        export: Arc<broca_store::SqliteStore>,
-        charge_basis: Arc<crate::billing_routing::ChargeBasisTable>,
-    ) -> Self {
+    pub fn with_export(mut self, export: Arc<broca_store::SqliteStore>) -> Self {
         self.export = Some(export);
-        self.charge_basis = charge_basis;
         self
     }
 
@@ -719,7 +712,6 @@ impl SystemOne {
         .with_clock(self.clock.clone());
         service.export = self.export.clone();
         service.fact_flush = self.fact_flush.clone();
-        service.charge_basis = self.charge_basis.clone();
         service.tool_billing = self.tool_billing.clone();
         service.image_resolver = self.image_resolver.clone();
         service.routing = self.routing.clone();

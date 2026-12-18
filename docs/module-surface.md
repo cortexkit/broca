@@ -978,7 +978,8 @@ For metered steps, broca estimates the reservation at the speed routing chose. F
 if routing lowers Ultrafast to Fast, broca requests Fast and reserves at Fast prices.
 A step counts as metered unless the vault's current listing says the sign-in it uses is
 covered by a plan. A missing, unknown, invalidated or older-than-60-second answer counts as
-metered. Prices still come from the catalog.
+metered, as does a plan answer whose `charge_basis_until_ms` has passed. Prices still come
+from the catalog.
 Resuming a run keeps the recorded speed. If its required prices are no longer available,
 broca stops before sending with `service_tier_unavailable`. A run already paused on the
 Spending Tracker's verdict stays paused if broca cannot rebuild its estimate.

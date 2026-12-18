@@ -1367,10 +1367,7 @@ fn role_service(
             Arc::new(AtomicUsize::new(0)),
         )
         .with_store_role(role)
-        .with_export(
-            Arc::clone(export),
-            Arc::new(crate::billing_routing::ChargeBasisTable::shipped_defaults()),
-        ),
+        .with_export(Arc::clone(export)),
     )
 }
 

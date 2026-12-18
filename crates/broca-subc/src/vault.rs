@@ -642,8 +642,9 @@ pub struct ScopedCredential {
     /// basis and source both or neither; neither means unknown, never plan-covered. Read
     /// leniently, so a malformed or unfamiliar value on one row leaves only that row unknown
     /// instead of refusing the whole listing. Never serialized: broca copies these into no reply,
-    /// audit row or record. Spending reads them only through [`Self::vault_charge_basis`]; the
-    /// per-sign-in evidence log also reads the source and end time.
+    /// audit row or record. Spending reads the pair through [`Self::vault_charge_basis`] and
+    /// treats a plan answer as unknown from its end time on; the per-sign-in evidence log also
+    /// reads the source and end time.
     #[serde(default, skip_serializing, deserialize_with = "lenient_word")]
     pub charge_basis: Option<String>,
     #[serde(default, skip_serializing, deserialize_with = "lenient_word")]

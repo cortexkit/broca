@@ -81,10 +81,7 @@ impl Rig {
             config,
             Arc::new(AtomicUsize::new(0)),
         )
-        .with_export(
-            export.clone(),
-            Arc::new(crate::billing_routing::ChargeBasisTable::shipped_defaults()),
-        )
+        .with_export(export.clone())
         .with_clairic(Arc::new(provider))
         // The extraction tool sends only with a sign-in billed per token.
         .with_tool_billing(billing.lookup());

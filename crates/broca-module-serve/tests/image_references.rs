@@ -216,10 +216,7 @@ fn rig() -> Rig {
         Config::default(),
         Arc::new(AtomicUsize::new(0)),
     )
-    .with_export(
-        export.clone(),
-        Arc::new(broca_module_serve::ChargeBasisTable::shipped_defaults()),
-    )
+    .with_export(export.clone())
     .with_routing(Routing {
         client: Arc::new(RoutingClient::new(
             Arc::new(ImageRouting),

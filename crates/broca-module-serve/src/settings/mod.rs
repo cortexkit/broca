@@ -195,7 +195,7 @@ impl Settings {
 
 /// The schema broca declares to the daemon's managed settings ([`gate`]). Several keys have a
 /// new shape or meaning in it (`max_same_account_wait`, `cache.provider_ttl`,
-/// `billing.charge_basis`, `context_management`, `import.roots`,
+/// `context_management`, `import.roots`,
 /// `account_selection.routing_module`); broca rewrites a file in the older shapes once at start
 /// (`rewrite`), so the daemon only ever reads these.
 const SCHEMA: &str = include_str!("schema.json");

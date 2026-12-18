@@ -351,53 +351,6 @@
         "user"
       ]
     },
-    "billing": {
-      "type": "object",
-      "title": "Usage valuation",
-      "description": "Choose how usage records describe each sign-in's access.",
-      "properties": {
-        "charge_basis": {
-          "type": "object",
-          "title": "How each sign-in's usage is valued",
-          "description": "Record whether each provider sign-in uses metered API access or a subscription. Your entries replace the built-in values for the same provider and sign-in method.",
-          "x-ck-level": "expert",
-          "x-ck-section": "Billing",
-          "x-ck-order": 1,
-          "patternProperties": {
-            "^[a-z0-9][a-z0-9._-]{0,63}$": {
-              "type": "object",
-              "title": "Provider",
-              "description": "The valuation entries for one provider.",
-              "patternProperties": {
-                "^[a-z][a-z0-9_-]{0,31}$": {
-                  "type": "string",
-                  "title": "Sign-in method",
-                  "description": "How usage through this sign-in method is valued.",
-                  "enum": [
-                    "metered_api",
-                    "subscription_included",
-                    "unknown"
-                  ],
-                  "x-ck-required": true
-                }
-              },
-              "unevaluatedProperties": false
-            }
-          },
-          "unevaluatedProperties": false,
-          "default": {},
-          "x-ck-apply": "module_restart",
-          "x-ck-layers": [
-            "user"
-          ]
-        }
-      },
-      "unevaluatedProperties": false,
-      "x-ck-apply": "module_restart",
-      "x-ck-layers": [
-        "user"
-      ]
-    },
     "context_management": {
       "type": "object",
       "title": "Context management (Magic Context or none), by project",

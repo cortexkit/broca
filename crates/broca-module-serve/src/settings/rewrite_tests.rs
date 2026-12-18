@@ -123,17 +123,15 @@ fn a_value_the_converter_refuses_writes_nothing() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// A top-level `charge_basis` row moves under `billing.charge_basis`, which the file doesn't
-/// have yet; the edits create the parents.
+/// A charge-basis row, which no setting reads any more, is removed and the rest of the file
+/// keeps its comments.
 #[test]
-fn a_moved_key_lands_under_parents_the_file_did_not_have() {
-    let old = "{\n  // billing rows\n  \"charge_basis\": {\"openai:chatgpt\": \"subscription_included\"}\n}\n";
-    let (text, _) = rewritten_text(old).unwrap().expect("the row moves");
-    assert_eq!(
-        parsed(&text),
-        json!({"billing": {"charge_basis": {"openai": {"chatgpt": "subscription_included"}}}})
-    );
-    assert!(text.contains("// billing rows"), "{text}");
+fn a_removed_charge_basis_row_leaves_the_rest_of_the_file() {
+    let old = "{\n  // billing rows\n  \"charge_basis\": {\"openai:chatgpt\": \"subscription_included\"},\n  // Keep the Head chats.\n  \"backup_classes\": [\"head\"]\n}\n";
+    let (text, notes) = rewritten_text(old).unwrap().expect("the row is removed");
+    assert_eq!(parsed(&text), json!({"backup_classes": ["head"]}));
+    assert!(text.contains("// Keep the Head chats."), "{text}");
+    assert_eq!(notes.len(), 1, "{notes:?}");
 }
 
 /// The file is copied from broca's folder to the daemon's path, rewritten, with its old bytes

@@ -45,7 +45,6 @@ const READERS: &[Reader] = &[
         crate::config::AnthropicFallbackConfig
     ),
     reader!(["backup_classes"], crate::session_class::BackupClasses),
-    reader!(["billing"], crate::billing_routing::ChargeBasisTable),
     reader!(["cache"], crate::CacheTtlTable),
     reader!(
         ["context_management"],

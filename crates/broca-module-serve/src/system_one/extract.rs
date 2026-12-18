@@ -101,7 +101,6 @@ impl SystemOne {
         service.metrics = self.metrics.clone();
         service.export = self.export.clone();
         service.fact_flush = self.fact_flush.clone();
-        service.charge_basis = self.charge_basis.clone();
         service.tool_billing = self.tool_billing.clone();
         service.image_resolver = self.image_resolver.clone();
         Extractor {
