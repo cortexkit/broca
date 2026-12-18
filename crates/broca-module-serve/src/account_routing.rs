@@ -3705,7 +3705,12 @@ pub struct ListingCache {
     refreshing: std::sync::atomic::AtomicBool,
     /// The credentials of the latest listing that lack account-selection metadata.
     unmapped: Arc<UnmappedCredentials>,
+    /// Shared with System One's own vault client, so each sign-in's charge-basis answer is
+    /// logged once on first sight and again only when it changes.
     charge_basis_log: Arc<ChargeBasisLog>,
+    /// The vault's charge basis per credential, from the newest listing no invalidation has
+    /// superseded. Kept apart from `latest`, which any completing listing replaces.
+    pub(crate) basis: crate::listing_basis::ListingBasis,
 }
 
 impl ListingCache {

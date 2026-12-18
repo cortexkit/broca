@@ -70,11 +70,19 @@ impl Rig {
             store.clone(),
             "spend-ordering",
             Arc::new(Catalog),
-            vec![ModelPin::jev(provider.clone())],
+            vec![ModelPin::jev(
+                crate::system_one::test_sign_in::SignedIn::new(
+                    provider.clone(),
+                    crate::system_one::test_sign_in::SignIn::row("apikey:typesafe"),
+                ),
+            )],
             Config::default(),
             Arc::default(),
         )
         .with_store_role(crate::system_one::LLM_CLASSIFY_STORE_ROLE)
+        .with_tool_billing(
+            crate::system_one::test_sign_in::Billing::metered(&["apikey:typesafe"]).lookup(),
+        )
         .with_export(
             export.clone(),
             Arc::new(crate::ChargeBasisTable::shipped_defaults()),

@@ -171,13 +171,7 @@ impl ClassifierProvider for WorkersAi {
         &self,
         credential: Arc<dyn CredentialSource>,
     ) -> Option<Arc<dyn ClassifierProvider>> {
-        Some(Arc::new(Self {
-            http: self.http.clone(),
-            base: self.base.clone(),
-            model_path: self.model_path,
-            credential,
-            attempt_timeout: self.attempt_timeout,
-        }))
+        Some(Arc::new(self.with_source(credential)))
     }
     fn egress_host(&self) -> String {
         self.base.host_str().unwrap_or_default().to_owned()
@@ -185,6 +179,10 @@ impl ClassifierProvider for WorkersAi {
 
     fn credential_id(&self) -> Option<String> {
         self.credential.credential_id()
+    }
+
+    fn credential(&self) -> Option<Arc<dyn CredentialSource>> {
+        Some(self.credential.clone())
     }
 
     async fn call(&self, body: String) -> ProviderReply {
@@ -212,6 +210,17 @@ pub(super) struct HttpResponse<'a> {
 }
 
 impl WorkersAi {
+    /// The same client for the same model, sending with `credential` instead.
+    pub(super) fn with_source(&self, credential: Arc<dyn CredentialSource>) -> Self {
+        Self {
+            http: self.http.clone(),
+            base: self.base.clone(),
+            model_path: self.model_path,
+            credential,
+            attempt_timeout: self.attempt_timeout,
+        }
+    }
+
     /// Each role reads its own wire reply. The HTTP request and its credential checks are shared.
     pub(super) async fn send<T>(
         &self,

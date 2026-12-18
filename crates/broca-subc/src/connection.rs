@@ -4936,12 +4936,14 @@ mod daemon_upgrade;
 mod late_open;
 mod probe;
 mod renamed;
+mod subscribe_terminal;
 pub(crate) mod yield_log;
 pub use catalog_history::catalog_entry_is_present;
 pub(crate) use catalog_watch::CatalogGeneration;
 use late_open::{retry_late_goodbye, OpenReply};
 use probe::{channel_zero_probe_blocker, request_liveness_probe};
 use renamed::{renamed_target, Renamed};
+pub use subscribe_terminal::SubscribeEvent;
 
 /// The far end of an in-process connection with no socket, for tests OUTSIDE this module that
 /// need the real request/terminal path (framing, pending waiters, reply deadlines) behind a

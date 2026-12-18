@@ -249,7 +249,7 @@ pub(super) async fn check<W: Writer, P: Provider, T>(
     ) else {
         return Ok(None);
     };
-    if !budget.metered(selection, catalog_provider(admission)) {
+    if !budget.needs_check(selection) {
         return Ok(None);
     }
     let tier = accelerated_tier(&admission.render_config);
@@ -257,12 +257,18 @@ pub(super) async fn check<W: Writer, P: Provider, T>(
         // Keep the existing reservation, but check whether the catalog still prices this mode.
         // Zero context checks the primary pair without rendering or estimating the step again.
         if let Some(tier) = tier {
-            accelerated_rates(budget, admission, 0).ok_or_else(|| unavailable(admission, tier))?;
+            if accelerated_rates(budget, admission, 0).is_none() && !budget.owner_removed().await {
+                return Err(unavailable(admission, tier));
+            }
         }
         return Ok(None);
     }
     let usage = step_usage(seams.provider, run_state(writer).last_step_usage, opts)?;
-    let estimate = estimate_usage(budget, admission, usage, tier)?;
+    let estimate = match estimate_usage(budget, admission, usage, tier) {
+        Ok(cost) => cost,
+        Err(_) if budget.owner_removed().await => return Ok(None),
+        Err(error) => return Err(error),
+    };
     Ok(budget
         .check(
             admission.send.scope.as_ref(),
@@ -279,6 +285,29 @@ pub(super) enum Wake<P> {
     Waiting,
     Ready(Option<Box<Move<P>>>),
     RoutingAdmitted,
+}
+
+// Price the original request when waking. A missing price must not strand the
+// pause if the service that refused it has since been uninstalled.
+async fn missing_wake_price<P>(budget: &RunBudget) -> Wake<P> {
+    if budget.owner_removed().await {
+        Wake::Ready(None)
+    } else {
+        Wake::Waiting
+    }
+}
+
+/// A later listing can say who pays now, not whether we checked the first attempt.
+pub(super) fn continuation_wall<P, T>(
+    mut wall: QuotaWall,
+    seams: &Seams<'_, P, T>,
+    step: u64,
+) -> Result<Value, LoopError> {
+    wall.step_checked = seams
+        .account_continue
+        .and_then(|accounts| accounts.spend_budget())
+        .map(|budget| budget.is_checked(step));
+    serde_json::to_value(wall).map_err(|error| LoopError::Parts(error.to_string()))
 }
 
 pub(super) async fn wake<W: Writer, P: Provider, T>(
@@ -344,7 +373,7 @@ pub(super) async fn wake<W: Writer, P: Provider, T>(
                 return Ok(Wake::Waiting);
             }
             let tier = accelerated_tier(&admission.render_config)
-                .filter(|_| budget.metered(selection, catalog_provider(admission)));
+                .filter(|_| budget.needs_check(selection));
             let held = budget
                 .held_request(step)
                 .filter(|held| tier.is_none() || held.reprice_usage.is_some());
@@ -352,7 +381,7 @@ pub(super) async fn wake<W: Writer, P: Provider, T>(
                 Some(mut held) => {
                     if let Some((tier, usage)) = tier.zip(held.reprice_usage) {
                         let Ok(cost) = estimate_usage(budget, admission, usage, Some(tier)) else {
-                            return Ok(Wake::Waiting);
+                            return Ok(missing_wake_price(budget).await);
                         };
                         held.request.est_cost_nanos = cost;
                     }
@@ -380,7 +409,7 @@ pub(super) async fn wake<W: Writer, P: Provider, T>(
                         return Ok(Wake::Waiting);
                     };
                     let Ok(cost) = estimate_usage(budget, admission, usage, tier) else {
-                        return Ok(Wake::Waiting);
+                        return Ok(missing_wake_price(budget).await);
                     };
                     Quote {
                         request: request(&evidence.request_id, selection, cost),
@@ -428,8 +457,9 @@ pub(super) async fn wake<W: Writer, P: Provider, T>(
             .await?
             {
                 Some(AtWall::Moved(moved)) => {
-                    // Legacy runs checked all accounts of a provider and method alike.
-                    if wall.step_checked != Some(false) {
+                    // A legacy pause has no evidence. Retrying under the same step id
+                    // recovers an existing grant without extending it a second time.
+                    if wall.step_checked == Some(true) {
                         budget.continuation_ready(step);
                     }
                     Wake::Ready(Some(moved))

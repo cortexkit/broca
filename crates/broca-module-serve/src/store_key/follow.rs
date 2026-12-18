@@ -4,13 +4,14 @@ use std::future::{pending, Future};
 use futures::stream::{self, StreamExt};
 use tokio::time::Instant;
 
-use crate::account_routing::{ListingCache, LISTING_MAX_AGE};
+use crate::account_routing::ListingCache;
 
 use super::*;
 
 impl KeyLoader {
     /// Shares the scoped listing with account routing and also refreshes it on idle machines,
-    /// where no admissions would trigger discovery of a new grant.
+    /// where no admissions would trigger discovery of a new grant. It is the one refresher the
+    /// charge basis wakes when the vault's watch reports a change (see `listing_basis`).
     pub async fn run_following<F, Fut>(
         self,
         registry: broca_module::LineageRegistry,
@@ -27,38 +28,46 @@ impl KeyLoader {
         let stopping = registry.stopping_signal();
         let refresh = async {
             let mut delay = self.backoff.first;
+            // A failed listing holds off the next attempt for its backoff, even when the
+            // charge basis asks for a listing sooner.
+            let mut not_before = Instant::now();
             loop {
                 let mut next = delay;
-                match listing.get() {
-                    Some((_, false)) => {
-                        delay = self.backoff.first;
-                        next = LISTING_MAX_AGE;
-                    }
-                    _ if listing.begin_refresh() => {
-                        let listed = tokio::select! {
-                            biased;
-                            _ = stopping.cancelled() => {
-                                listing.end_refresh();
-                                return;
-                            }
-                            listed = source.list() => listed,
-                        };
-                        if let Ok(listed) = listed {
-                            listing.store(listed);
-                            delay = self.backoff.first;
-                            next = LISTING_MAX_AGE;
-                        } else {
-                            // A malformed reply can contain credential data. Never echo it.
-                            delay = (delay * 2).min(self.backoff.max);
+                let due_in = listing.refresh_due_in();
+                let held_off = not_before.saturating_duration_since(Instant::now());
+                if !due_in.is_zero() {
+                    delay = self.backoff.first;
+                    next = due_in;
+                } else if !held_off.is_zero() {
+                    next = held_off;
+                } else if listing.begin_refresh() {
+                    let ticket = listing.list_ticket();
+                    let listed = tokio::select! {
+                        biased;
+                        _ = stopping.cancelled() => {
+                            listing.end_refresh();
+                            return;
                         }
-                        listing.end_refresh();
+                        listed = source.list() => listed,
+                    };
+                    if let Ok(listed) = listed {
+                        listing.store_listed(ticket, listed);
+                        delay = self.backoff.first;
+                        // Early enough that the next listing lands before this one stops
+                        // answering for the charge basis; at once when it was superseded.
+                        next = listing.refresh_due_in();
+                    } else {
+                        // A malformed reply can contain credential data. Never echo it.
+                        not_before = Instant::now() + next;
+                        delay = (delay * 2).min(self.backoff.max);
                     }
-                    _ => {}
+                    listing.end_refresh();
                 }
                 tokio::select! {
                     biased;
                     _ = stopping.cancelled() => return,
                     _ = tokio::time::sleep(next) => {}
+                    _ = listing.listing_wanted() => {}
                 }
             }
         };

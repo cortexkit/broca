@@ -3173,8 +3173,8 @@ where
                                 );
                                 let mut error = serde_json::to_value(&*error)
                                     .map_err(|error| LoopError::Parts(error.to_string()))?;
-                                error["continuation_wall"] = serde_json::to_value(&wall)
-                                    .map_err(|error| LoopError::Parts(error.to_string()))?;
+                                error["continuation_wall"] =
+                                    spend_limit::continuation_wall(wall, seams, step_id)?;
                                 return spend_limit::park(
                                     writer,
                                     seams,

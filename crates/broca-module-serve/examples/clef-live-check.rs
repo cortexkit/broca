@@ -351,7 +351,9 @@ async fn main() -> Result<(), String> {
             ProviderReply::Transport(message) | ProviderReply::Unconnected(message) => format!(
                 "{name} ({at}): no reply in {elapsed} ms ({message}), so broca would record provider_error"
             ),
-            ProviderReply::Credential(message) | ProviderReply::CredentialUnavailable(message) => {
+            ProviderReply::Credential(message)
+            | ProviderReply::CredentialUnavailable(message)
+            | ProviderReply::Unbillable(message) => {
                 format!("{name} ({at}): credential unusable ({message}); nothing sent")
             }
         };

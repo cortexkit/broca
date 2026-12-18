@@ -81,11 +81,19 @@ impl Rig {
             Arc::new(broca_store::SystemOneStore::open_in_memory().unwrap()),
             "refusal-spend",
             Arc::new(Catalog),
-            vec![ModelPin::jev(provider.clone())],
+            vec![ModelPin::jev(
+                crate::system_one::test_sign_in::SignedIn::new(
+                    provider.clone(),
+                    crate::system_one::test_sign_in::SignIn::row("apikey:typesafe"),
+                ),
+            )],
             Config::default(),
             Arc::default(),
         )
         .with_store_role(crate::system_one::LLM_CLASSIFY_STORE_ROLE)
+        .with_tool_billing(
+            crate::system_one::test_sign_in::Billing::metered(&["apikey:typesafe"]).lookup(),
+        )
         .with_export(
             Arc::new(broca_store::SqliteStore::open_in_memory().unwrap()),
             Arc::new(crate::ChargeBasisTable::shipped_defaults()),

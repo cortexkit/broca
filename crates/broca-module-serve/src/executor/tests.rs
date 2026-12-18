@@ -65,6 +65,9 @@ mod google_policy;
 mod saved_admission;
 #[path = "../scoped_account_routing_tests.rs"]
 mod scoped_account_routing;
+#[cfg(feature = "test-clock")]
+#[path = "../vault_spending_tests.rs"]
+mod vault_spending;
 mod signed_out {
     use super::*;
     include!("../signed_out_tests.rs");

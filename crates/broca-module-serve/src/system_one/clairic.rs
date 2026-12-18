@@ -59,6 +59,9 @@ fn transport_failure(reply: ProviderReply) -> Box<Failed> {
             (errors::PROVIDER_ERROR, message, false)
         }
         ProviderReply::Transport(message) => (errors::PROVIDER_ERROR, message, true),
+        // The extraction tool's credential gate refused the sign-in; the tool turns this into
+        // its refusal before anything is stored.
+        ProviderReply::Unbillable(message) => (super::classify::COST_UNPRICEABLE, message, false),
         _ => (
             errors::PROVIDER_ERROR,
             "Workers AI returned no HTTP response".into(),

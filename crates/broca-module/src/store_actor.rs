@@ -183,7 +183,7 @@ pub struct StoreActor<B: SessionBackend> {
     spend_boundary_fault: std::sync::atomic::AtomicBool,
     #[cfg(all(test, feature = "test-clock"))]
     spend_release_config_fault: Arc<std::sync::atomic::AtomicBool>,
-    spend_budget: Option<(RunId, Arc<broca_session_loop::spend_limit::RunBudget>)>,
+    spend_budget: Option<spend_limit_pause::TrackedBudget>,
     spend_release_scheduled: Option<RunId>,
     /// The session's retention deadline and the older retention seconds its sends are held to.
     /// A closing actor keeps the deadline with its head (see `keep_closing_head`).

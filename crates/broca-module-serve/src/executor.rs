@@ -2072,9 +2072,10 @@ impl broca_module_serve::vault_audit::VaultAuditor for VaultAuth {
         >,
     > {
         Box::pin(async move {
+            let ticket = self.listing.list_ticket();
             let listing = self.client.list_scoped().await;
             if let Ok(list) = &listing {
-                self.listing.store(list.clone());
+                self.listing.store_listed(ticket, list.clone());
             }
             let referenced = listing
                 .as_ref()

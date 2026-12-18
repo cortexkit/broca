@@ -23,8 +23,8 @@ struct SpendRender {
 
 #[async_trait]
 impl BudgetOwner for SpendRender {
-    fn metered(&self, _: &str, method: &str) -> bool {
-        method == "apikey"
+    fn needs_check(&self, selection: &AuthSelection) -> bool {
+        selection.auth_method.as_deref() == Some("apikey")
     }
 
     fn rates(&self, _: &str, _: &str) -> Option<broca_provider::spec::CostSchedule> {

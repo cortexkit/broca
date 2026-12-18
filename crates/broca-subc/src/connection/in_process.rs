@@ -27,6 +27,13 @@ impl SubcConnection {
             .unwrap()
             .insert(channel, epoch);
     }
+
+    /// Make `(channel, epoch)` a live route on this in-process connection, and its handle.
+    pub(crate) fn test_route(&self, channel: u16, epoch: u32) -> RouteHandle {
+        self.allow_test_route(channel, epoch);
+        let conn = self.shared.current.lock().unwrap().runtime.conn;
+        RouteHandle::new(channel, epoch, conn)
+    }
     /// A connection whose only live route is `(channel, epoch)`, plus the module end of it.
     pub(crate) fn in_process_for_test(
         channel: u16,
@@ -189,6 +196,16 @@ impl InProcessModuleEnd {
 
     pub(crate) fn goodbye(&self, request: &Frame) -> bool {
         self.terminal(request, FrameType::Goodbye, Vec::new())
+    }
+
+    /// Send one `STREAM_DATA` frame on a held request.
+    pub(crate) fn stream_data(&self, request: &Frame, body: Vec<u8>) -> bool {
+        self.terminal(request, FrameType::StreamData, body)
+    }
+
+    /// End a held request with `STREAM_END`.
+    pub(crate) fn stream_end(&self, request: &Frame) -> bool {
+        self.terminal(request, FrameType::StreamEnd, Vec::new())
     }
 
     pub(super) fn terminal(&self, request: &Frame, ty: FrameType, body: Vec<u8>) -> bool {

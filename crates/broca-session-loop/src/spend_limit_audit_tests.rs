@@ -47,7 +47,7 @@ impl Owner {
 
 #[async_trait::async_trait]
 impl BudgetOwner for Owner {
-    fn metered(&self, _: &str, _: &str) -> bool {
+    fn needs_check(&self, _: &AuthSelection) -> bool {
         true
     }
     fn rates(&self, _: &str, _: &str) -> Option<CostSchedule> {

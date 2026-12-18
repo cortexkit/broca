@@ -852,3 +852,66 @@ async fn a_scoped_refresh_loads_a_newly_granted_session_key_without_restart() {
         .unwrap()
         .unwrap();
 }
+
+/// Counts its listings; each answers `scoped_rows(true)`.
+struct CountedListing {
+    lists: AtomicUsize,
+}
+
+#[async_trait]
+impl DeploymentKeySource for CountedListing {
+    async fn read(&self, _id: &str) -> broca_subc::VaultGet {
+        broca_subc::VaultGet::replied(Err(broca_subc::VaultError::NotFound))
+    }
+
+    async fn list(&self) -> Result<broca_subc::vault::ScopedList, broca_subc::VaultError> {
+        self.lists.fetch_add(1, Ordering::SeqCst);
+        Ok(scoped_rows(true))
+    }
+}
+
+/// The vault's watch never lists by itself: an invalidation wakes this one refresher, a burst
+/// of them costs one listing, and the refresher does not wait out its timer for it.
+#[tokio::test]
+async fn charge_basis_invalidations_wake_the_one_refresher_and_coalesce() {
+    use crate::account_routing::ListingCache;
+    let rig = Rig::new("basis-wakes-refresher").await;
+    let listing = Arc::new(ListingCache::default());
+    let source = Arc::new(CountedListing {
+        lists: AtomicUsize::new(0),
+    });
+    let loading = tokio::spawn(rig.loader(Some(source.clone())).run_following(
+        rig.registry.clone(),
+        listing.clone(),
+        || async {},
+    ));
+    let lists = || source.lists.load(Ordering::SeqCst);
+    broca_test_support::wait_until("the first listing", || async {
+        (lists() == 1 && listing.get().is_some())
+            .then_some(())
+            .ok_or_else(|| format!("{} listings", lists()))
+    })
+    .await;
+    assert!(
+        !listing.refresh_due_in().is_zero(),
+        "the next one is on its timer"
+    );
+    listing.invalidate_charge_basis();
+    listing.invalidate_charge_basis();
+    listing.invalidate_charge_basis();
+    broca_test_support::wait_until("one listing for the burst", || async {
+        (lists() == 2 && !listing.refresh_due_in().is_zero())
+            .then_some(())
+            .ok_or_else(|| format!("{} listings", lists()))
+    })
+    .await;
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(lists(), 2, "the burst coalesced into one listing");
+    rig.registry.begin_stop();
+    tokio::time::timeout(broca_test_support::EVENT_HANG_GUARD, loading)
+        .await
+        .unwrap()
+        .unwrap();
+}

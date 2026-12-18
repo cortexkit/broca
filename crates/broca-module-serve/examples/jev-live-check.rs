@@ -280,7 +280,9 @@ async fn main() -> Result<(), String> {
                 "{name}: adapter-classified error {} in {elapsed} ms, which this client never returns",
                 error.code
             ),
-            ProviderReply::Credential(message) | ProviderReply::CredentialUnavailable(message) => {
+            ProviderReply::Credential(message)
+            | ProviderReply::CredentialUnavailable(message)
+            | ProviderReply::Unbillable(message) => {
                 format!("{name}: credential unavailable ({message}); nothing sent")
             }
         };

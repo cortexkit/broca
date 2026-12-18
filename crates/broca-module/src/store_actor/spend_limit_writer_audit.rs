@@ -57,6 +57,149 @@ fn assert_released(fixture: &Fixture) {
 }
 
 #[tokio::test]
+async fn spend_limit_cold_move_checks_first_paid_dispatch_after_covered_wall() {
+    check_covered_move("cold-covered-wall", true, false).await;
+    check_covered_move("legacy-covered-wall", true, true).await;
+    check_covered_move("warm-covered-wall", false, false).await;
+}
+
+async fn check_covered_move(name: &str, cold: bool, legacy: bool) {
+    let mut fixture = Fixture::new(name, Lane::Continuation, vec![held(), refused()]).await;
+    let owner = fixture.executor.budget.clone();
+    owner.plan_covered.store(true, Ordering::SeqCst);
+    fixture.start().await;
+    assert_eq!(fixture.count_sends(), 1);
+    assert!(owner.requests.lock().unwrap().is_empty());
+
+    let mut pause = fixture
+        .actor
+        .session
+        .open_log_records()
+        .await
+        .unwrap()
+        .into_iter()
+        .find_map(|(_, record)| match record {
+            Record::Pause(pause) => Some(pause),
+            _ => None,
+        })
+        .unwrap();
+    let mut error = pause.error.take().unwrap().parse();
+    assert_eq!(error["continuation_wall"]["step_checked"], false);
+    if legacy {
+        error["continuation_wall"]
+            .as_object_mut()
+            .unwrap()
+            .remove("step_checked");
+        pause.error = Some(error.into());
+        cut_at(
+            &mut fixture,
+            |record| matches!(record, Record::Pause(_)),
+            vec![Record::Pause(pause)],
+        )
+        .await;
+    }
+
+    // Neither account is covered now. Looking up the old account again cannot tell
+    // whether the runner actually checked the step before the quota wall.
+    owner.plan_covered.store(false, Ordering::SeqCst);
+    if cold {
+        fixture = fixture.reopen().await;
+        fixture.tick(START).await;
+    } else {
+        fixture.tick(START + 60_000).await;
+    }
+    assert_eq!(fixture.executor.walls.lock().unwrap().len(), 2);
+    assert_eq!(
+        fixture.count_sends(),
+        1,
+        "the first paid dispatch must wait for approval"
+    );
+    let requests = owner.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].request_id, RUN);
+    assert_eq!(requests[1].request_id, format!("{RUN}:step-1"));
+    assert_eq!(
+        requests[1].credential_id.as_deref(),
+        Some("credential-next-sign-in")
+    );
+    assert!(requests[1].est_cost_nanos > 0);
+}
+
+#[tokio::test]
+async fn spend_limit_cold_stop_finds_prior_hold_after_plan_change() {
+    let mut fixture =
+        Fixture::new("covered-after-restart", Lane::Api, vec![held(), refused()]).await;
+    fixture.start().await;
+    let owner = fixture.executor.budget.clone();
+    assert_eq!(fixture.count_sends(), 0);
+    assert_eq!(owner.requests.lock().unwrap().len(), 2);
+    owner.plan_covered.store(true, Ordering::SeqCst);
+    owner.release_lookups.lock().unwrap().push_back(held());
+    let mut fixture = fixture.reopen().await;
+    fixture.actor.end_paused().await;
+    fixture.actor.run_current_to_end().await;
+    assert_eq!(fixture.count_sends(), 0);
+    assert_released(&fixture);
+}
+
+/// A turn that started in this process on a covered sign-in took no hold and no check, so its
+/// end looks up no hold. The same turn ended by a restarted process can't know what happened
+/// before the restart, so it looks up the run's hold under its recorded sign-in.
+#[tokio::test]
+async fn spend_limit_covered_turn_looks_up_a_hold_only_after_a_restart() {
+    let mut fixture = Fixture::new("covered-warm-end", Lane::Api, vec![]).await;
+    let owner = fixture.executor.budget.clone();
+    owner.plan_covered.store(true, Ordering::SeqCst);
+    fixture.start().await;
+    assert_eq!(fixture.count_sends(), 1);
+    assert!(fixture
+        .actor
+        .session
+        .operations()
+        .run
+        .as_ref()
+        .unwrap()
+        .finished
+        .is_some());
+    assert!(
+        owner.requests.lock().unwrap().is_empty(),
+        "no lookup at a warm covered end"
+    );
+    assert!(owner.released.lock().unwrap().is_empty());
+
+    let mut fixture = Fixture::new("covered-cold-end", Lane::Api, vec![]).await;
+    let owner = fixture.executor.budget.clone();
+    owner.plan_covered.store(true, Ordering::SeqCst);
+    fixture.start().await;
+    cut_at(
+        &mut fixture,
+        |record| matches!(record, Record::RunEnd(_)),
+        vec![],
+    )
+    .await;
+    let mut fixture = fixture.reopen().await;
+    fixture.actor.run_current_to_end().await;
+    assert!(fixture
+        .actor
+        .session
+        .operations()
+        .run
+        .as_ref()
+        .unwrap()
+        .finished
+        .is_some());
+    let requests = owner.requests.lock().unwrap();
+    let [lookup] = requests.as_slice() else {
+        panic!("one hold lookup at a cold covered end: {requests:?}");
+    };
+    assert_eq!(
+        (lookup.request_id.as_str(), lookup.est_cost_nanos),
+        (RUN, 0)
+    );
+    assert_eq!(lookup.hold_id, None);
+}
+
+#[tokio::test]
 async fn spend_limit_audit_release_after_cold_natural_end() {
     let mut fixture = Fixture::new("cold-natural-end", Lane::Api, vec![unlimited()]).await;
     fixture.start().await;
@@ -351,6 +494,7 @@ async fn spend_limit_recheck_audit_unusable_continuation_evidence_waits_instead_
         ("missing", 1),
         ("different-seq", 2),
         ("missing-attempt", 3),
+        ("bad-step-check", 4),
     ] {
         let mut fixture = Fixture::new(name, Lane::Continuation, vec![held(), held()]).await;
         fixture.start().await;
@@ -371,6 +515,10 @@ async fn spend_limit_recheck_audit_unusable_continuation_evidence_waits_instead_
             1 => None,
             2 => {
                 error["continuation_wall"]["attempt_seq"] = json!(1_u64);
+                Some(error.into())
+            }
+            4 => {
+                error["continuation_wall"]["step_checked"] = json!("true");
                 Some(error.into())
             }
             _ => {

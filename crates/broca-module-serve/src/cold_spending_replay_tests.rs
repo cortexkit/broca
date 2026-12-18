@@ -147,9 +147,11 @@ struct ColdRuntime {
 
 impl ColdRuntime {
     async fn open(root: &std::path::Path, router: &Arc<ColdRouter>, provider_url: &str) -> Self {
-        use broca_module_serve::account_routing::{ListingCache, RoutingClient};
-        let listing = Arc::new(ListingCache::default());
-        listing.store(broca_subc::vault::ScopedList {
+        use broca_module_serve::account_routing::RoutingClient;
+        let budget =
+            budget_request_samples::AdmissionBudget::start_scoped(root, 1, vec![cold_scope()])
+                .await;
+        budget.listing.store(broca_subc::vault::ScopedList {
             credentials: vec![
                 serde_json::from_value(openai_alias_row(OPENAI_ALIAS, &["openai"])).unwrap(),
             ],
@@ -158,9 +160,6 @@ impl ColdRuntime {
             view: "fixture".into(),
         });
         let vault = CapturingVaultDaemon::start(root).await;
-        let budget =
-            budget_request_samples::AdmissionBudget::start_scoped(root, 1, vec![cold_scope()])
-                .await;
         let retention = Arc::new(
             broca_module::retention::RetentionService::new(
                 root,
@@ -178,7 +177,7 @@ impl ColdRuntime {
             root,
             &vault,
             Duration::from_secs(2),
-            listing,
+            budget.listing.clone(),
             supervised_broca_identity(),
         )
         .await

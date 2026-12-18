@@ -30,7 +30,13 @@ pub enum Question {
 
 #[async_trait::async_trait]
 pub trait BudgetOwner: Send + Sync {
-    fn metered(&self, provider: &str, method: &str) -> bool;
+    /// Only confirmed plan coverage exempts a sign-in. A provider or login method alone
+    /// cannot tell us whether the account selected for this step is covered.
+    fn needs_check(&self, selection: &AuthSelection) -> bool;
+    /// Only a complete roster without a spending service proves that no limit applies.
+    async fn removed(&self) -> bool {
+        false
+    }
     fn rates(&self, catalog_provider: &str, model: &str) -> Option<CostSchedule>;
     /// Rates for one applied accelerated mode, with the context prices already resolved.
     /// A metered step cannot dispatch at that speed without a complete price.
@@ -81,7 +87,7 @@ pub(crate) struct Quote {
     pub reprice_usage: Option<Usage>,
 }
 
-/// A metered sign-in the run used, for finding its hold after a restart.
+/// A recorded sign-in for looking up the run's hold after a restart.
 pub struct ReleaseAccount {
     pub scope: Option<SessionScope>,
     pub selection: AuthSelection,
@@ -132,8 +138,8 @@ impl RunBudget {
         self.state.lock().unwrap().hold_id.is_some()
     }
 
-    /// Ask for the run's metered sign-in only when neither its hold nor a checked sign-in is
-    /// still in memory. An error reading the run is retryable; `Ok(None)` means it never used one.
+    /// Read the run only when neither its hold nor a checked sign-in is still in memory.
+    /// An error reading the run is retryable; `Ok(None)` means no lookup is needed.
     pub async fn release<F, Read>(self: &Arc<Self>, run_id: &str, account: F)
     where
         F: Fn() -> Read + Send + Sync + 'static,
@@ -253,11 +259,16 @@ impl RunBudget {
         true
     }
 
-    pub fn metered(&self, selection: &AuthSelection, provider: &str) -> bool {
-        selection
-            .auth_method
-            .as_ref()
-            .is_some_and(|method| self.owner.metered(provider, method))
+    pub fn needs_check(&self, selection: &AuthSelection) -> bool {
+        self.owner.needs_check(selection)
+    }
+
+    /// An accelerated price can be missing on a plan route. If there is no spending
+    /// service at all, this estimate is not needed. Never assume that on a timeout.
+    pub(crate) async fn owner_removed(&self) -> bool {
+        tokio::time::timeout(CHECK_BOUND, self.owner.removed())
+            .await
+            .unwrap_or(false)
     }
 
     pub(crate) fn is_checked(&self, step: u64) -> bool {
@@ -568,7 +579,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl BudgetOwner for Owner {
-        fn metered(&self, _: &str, _: &str) -> bool {
+        fn needs_check(&self, _: &AuthSelection) -> bool {
             true
         }
         fn rates(&self, _: &str, _: &str) -> Option<CostSchedule> {

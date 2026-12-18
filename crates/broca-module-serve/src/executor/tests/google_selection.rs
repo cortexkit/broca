@@ -89,19 +89,25 @@ async fn saved_gemini_model_uses_the_api_key_on_first_and_later_turns() {
         asked: Default::default(),
         params: Default::default(),
     });
-    let live = executor_with_capturing_vault(&root, &daemon)
-        .await
-        .with_spend_budget(budget.client.clone())
-        .with_routing(Arc::new(RoutingClient::new(
-            routing.clone(),
-            Default::default(),
-        )))
-        .with_provider_overrides(
-            broca_module_serve::provider_overrides::ProviderOverrides::parse(
-                &json!({"providers":{"google":{"base_url":http.url}}}).to_string(),
-            )
-            .unwrap(),
-        );
+    let live = executor_with_vault_addressing(
+        &root,
+        &daemon,
+        Duration::from_secs(2),
+        budget.listing.clone(),
+        supervised_broca_identity(),
+    )
+    .await
+    .with_spend_budget(budget.client.clone())
+    .with_routing(Arc::new(RoutingClient::new(
+        routing.clone(),
+        Default::default(),
+    )))
+    .with_provider_overrides(
+        broca_module_serve::provider_overrides::ProviderOverrides::parse(
+            &json!({"providers":{"google":{"base_url":http.url}}}).to_string(),
+        )
+        .unwrap(),
+    );
     set_logins(&live, &["antigravity", "apikey"]);
     let mut rig = TierServeRig::start_with_executor(&root, live).await;
     rig.registry

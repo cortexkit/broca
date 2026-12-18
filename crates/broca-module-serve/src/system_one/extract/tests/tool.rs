@@ -468,3 +468,53 @@ async fn llm_extract_admits_only_valid_contract_vector_requests() {
         assert!(!conforms(&case), "{}", case.name);
     }
 }
+
+/// Clairic's sign-in must be billed per token, checked at admission and again at the send; a
+/// refusal sends and charges nothing, and a recorded result replays whatever it has become.
+#[tokio::test]
+async fn llm_extract_sends_only_with_a_sign_in_billed_per_token() {
+    use broca_core::ChargeBasis;
+    let rig = Rig::new().await;
+    let tools = tools(&rig);
+    const STATE: &str = "The invented total is 7.";
+    rig.script_ok(
+        STATE,
+        r#"{"total":{"type":"number","value":7}}"#,
+        r#", "usage":{"input_tokens":10,"output_tokens":5,"passes":1}"#,
+    );
+    let row = workers_ai_tests::VAULTED_ROW;
+    let charges = || rig.export.read_export_page(None, 100).unwrap().facts.len();
+    let answered = call(&tools, "metered", arguments(STATE, 0.02))
+        .await
+        .unwrap();
+    assert_eq!((rig.cloudflare.calls(STATE), charges()), (1, 1));
+
+    rig.billing.set(row, ChargeBasis::SubscriptionIncluded);
+    let body = call(&tools, "subscription", arguments(STATE, 0.02))
+        .await
+        .unwrap_err();
+    let refused = refusal(&body, "cost_unpriceable", RefusalSpend::NoSpend);
+    assert!(refused.message.contains(row), "{}", refused.message);
+    assert_eq!(
+        call(&tools, "metered", arguments(STATE, 0.02))
+            .await
+            .unwrap()
+            .get(),
+        answered.get(),
+        "a recorded result replays after the sign-in changes"
+    );
+    assert_eq!((rig.cloudflare.calls(STATE), charges()), (1, 1));
+
+    // Admitted (1) and checked before the send (2) as billed per token; the send's read (3)
+    // finds the plan changed.
+    rig.billing.set(row, ChargeBasis::MeteredApi);
+    let seen = rig.billing.lookups(row);
+    rig.billing
+        .change_after(row, seen + 2, Some(ChargeBasis::Unknown));
+    let body = call(&tools, "late", arguments(STATE, 0.02))
+        .await
+        .unwrap_err();
+    refusal(&body, "cost_unpriceable", RefusalSpend::NoSpend);
+    assert_eq!(rig.billing.lookups(row), seen + 3);
+    assert_eq!((rig.cloudflare.calls(STATE), charges()), (1, 1));
+}

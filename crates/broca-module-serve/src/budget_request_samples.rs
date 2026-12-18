@@ -80,6 +80,7 @@ mod spending {
         catalog: CatalogCache,
         requests: Mutex<Vec<VerdictRequest>>,
         deny: Mutex<Option<&'static str>>,
+        removed: bool,
         unlimited: bool,
         unavailable: bool,
     }
@@ -90,6 +91,7 @@ mod spending {
                 catalog: CatalogCache::empty(),
                 requests: Mutex::default(),
                 deny: Mutex::default(),
+                removed: false,
                 unlimited: false,
                 unavailable: false,
             };
@@ -111,8 +113,12 @@ mod spending {
 
     #[async_trait::async_trait]
     impl BudgetOwner for Owner {
-        fn metered(&self, provider: &str, method: &str) -> bool {
-            matches!(provider, VENDOR | "anthropic") && method == "apikey"
+        fn needs_check(&self, selection: &AuthSelection) -> bool {
+            selection.auth_method.as_deref() == Some("apikey")
+        }
+
+        async fn removed(&self) -> bool {
+            self.removed
         }
 
         fn rates(&self, provider: &str, model: &str) -> Option<CostSchedule> {
@@ -657,6 +663,30 @@ mod spending {
     }
 
     #[tokio::test]
+    async fn spend_limit_only_confirmed_removal_waives_a_missing_accelerated_price() {
+        for removed in [false, true] {
+            let owner = Arc::new(Owner {
+                unavailable: true,
+                removed,
+                ..Owner::new()
+            });
+            let mut facts = catalog_facts();
+            facts["rate.output.mode.ultrafast"] = Value::Null;
+            owner.install(facts);
+            let model = Model {
+                render: json!({"wire_mode":"ultrafast"}),
+                ..Model::default()
+            };
+            let mut run = Run::new(owner.clone()).await;
+            let admission = run.admission(VENDOR, None, "apikey", &model);
+            let accounts = run.accounts();
+            run.start(&model, &accounts, admission).await;
+            assert_eq!(model.sent.lock().unwrap().len(), usize::from(removed));
+            assert!(owner.requests().is_empty());
+        }
+    }
+
+    #[tokio::test]
     async fn spend_limit_dispatch_checks_applied_mode_price_before_asking_owner() {
         for unavailable in [false, true] {
             for priced in [false, true] {
@@ -1163,6 +1193,103 @@ mod spending {
             }
         }
     }
+
+    /// An account move under the vault's own answer for each key, through the real spending
+    /// client, its listing and the Tracker socket stand-in. This rig drives the session loop
+    /// directly, without the store actor, because only the decision is under test here: the
+    /// store actor's side of a move is covered by the `spend_limit_cold_move_*` tests in
+    /// `broca-module`. The rig's own `Owner` is never asked anything.
+    #[tokio::test]
+    async fn spend_limit_move_checks_the_adopted_key_against_the_vault() {
+        if !super::super::run_catalog_drift_child(
+            "budget_request_samples::spending::spend_limit_move_checks_the_adopted_key_against_the_vault",
+        ) {
+            return;
+        }
+        let catalog = broca_catalog::CatalogCache::empty();
+        catalog
+            .install_for_test(
+                serde_json::from_value(json!({
+                    "source": "test", "resolved_at_ms": 0, "catalog_version": 1,
+                    "models": {format!("{VENDOR}/{MODEL}"): catalog_facts()}
+                }))
+                .unwrap(),
+                broca_catalog::CatalogSource::Fusiform,
+            )
+            .unwrap();
+        let _catalog = super::super::install_catalog(Arc::new(catalog));
+        let row = |account: &str, covered: bool| {
+            json!({"id": format!("key-{account}"), "type": "apikey", "categories": ["llm-provider"],
+                "state": "active", "record_version": 1, "operations": ["read"],
+                "auth_method": "apikey", "provider_ids": [ALIAS], "serves": [VENDOR],
+                "charge_basis": if covered { "subscription_included" } else { "metered_api" },
+                "charge_basis_source": "override"})
+        };
+        // Covered then metered, and back: only the key that is metered when its step is
+        // dispatched is checked, and a prior exemption never counts as an extension.
+        for first_covered in [true, false] {
+            let root = fresh_vault_root("vault-move");
+            let budget = super::AdmissionBudget::start(&root, 1).await;
+            let ticket = budget.listing.list_ticket();
+            budget.listing.store_listed(
+                ticket,
+                serde_json::from_value(json!({"credentials": [
+                    row("first-account", first_covered), row("next-account", !first_covered),
+                ], "grants": 1, "grant_tuples": [], "view": "fixture"}))
+                .unwrap(),
+            );
+            let mut run = Run::new(Arc::new(Owner::new())).await;
+            let model = Model {
+                quota_wall: true,
+                render: json!({}),
+                ..Model::default()
+            };
+            let mut admission = run.admission(ALIAS, Some(VENDOR), "apikey", &model);
+            admission.auth_selection = Some(routed("first-account"));
+            let moved_sent = Arc::new(Mutex::new(Vec::new()));
+            let moved = Model {
+                render: json!({}),
+                sent: moved_sent.clone(),
+                ..Model::default()
+            };
+            let accounts = Continuation {
+                budget: Accounts(Arc::new(RunBudget::new(
+                    budget.client.clone(),
+                    run.identity.clone(),
+                ))),
+                offer: Mutex::new(Some(moved)),
+                adopted: Mutex::default(),
+            };
+            let finished = run.start(&model, &accounts, admission).await;
+            assert!(finished.paused.is_none(), "{first_covered}");
+            assert_eq!(*accounts.adopted.lock().unwrap(), [routed("next-account")]);
+            assert_eq!(*model.sent.lock().unwrap(), [StepId(1)], "{first_covered}");
+            assert_eq!(*moved_sent.lock().unwrap(), [StepId(1)], "{first_covered}");
+            let metered = if first_covered {
+                "key-next-account"
+            } else {
+                "key-first-account"
+            };
+            let verdicts = budget.verdicts();
+            let [opening, step] = verdicts.as_slice() else {
+                panic!("{first_covered}: one opening and one extension: {verdicts:?}");
+            };
+            assert_eq!(
+                (opening.request_id.as_str(), opening.est_cost_nanos),
+                (RUN, 0)
+            );
+            // Ten input tokens for the 40 rendered bytes at $1 and the run's 20 output tokens
+            // at $2 per million.
+            assert_extension(step, FIRST_EXTENSION, 50_000);
+            for request in [opening, step] {
+                assert_eq!(
+                    request.credential_id.as_deref(),
+                    Some(metered),
+                    "{first_covered}"
+                );
+            }
+        }
+    }
 }
 
 struct Exchange {
@@ -1180,7 +1307,52 @@ async fn budget_socket(
 
 async fn budget_socket_for_runs(
     root: &Path,
+    releases: usize,
+) -> (Arc<SubcConnection>, Exchanges, tokio::task::JoinHandle<()>) {
+    budget_socket_with_roster(root, releases, Some("running")).await
+}
+
+#[tokio::test]
+async fn spend_limit_only_an_empty_roster_proves_the_owner_was_removed() {
+    use broca_session_loop::spend_limit::BudgetOwner;
+
+    for state in [Some("stopped"), None] {
+        let root = fresh_vault_root("budget-roster");
+        let (connection, exchanges, owner) = budget_socket_with_roster(&root, 0, state).await;
+        let client = Client::new(
+            connection,
+            BindIdentity::new(&root, "broca", "budget"),
+            Arc::new(DaemonScopes(vec![])),
+            Arc::default(),
+        );
+        assert_eq!(client.removed().await, state.is_none());
+        drop(client);
+        broca_test_support::wait_for("roster socket closed", owner, || {
+            "the spending client still owns the connection".into()
+        })
+        .await
+        .unwrap();
+        assert!(exchanges.lock().unwrap().is_empty());
+    }
+}
+
+async fn budget_socket_with_roster(
+    root: &Path,
+    releases: usize,
+    state: Option<&'static str>,
+) -> (Arc<SubcConnection>, Exchanges, tokio::task::JoinHandle<()>) {
+    budget_socket_scripted(root, releases, state, Arc::default(), Arc::default()).await
+}
+
+/// [`budget_socket_with_roster`] whose owner refuses every step extension while `refuse_steps`
+/// is set, as a Spending Tracker does once the limit is already reached. The zero-estimate
+/// opening under the run id is still allowed with a hold, so a paused run has a hold to release.
+async fn budget_socket_scripted(
+    root: &Path,
     mut releases: usize,
+    state: Option<&'static str>,
+    refuse_steps: Arc<std::sync::atomic::AtomicBool>,
+    rosters: Arc<std::sync::atomic::AtomicUsize>,
 ) -> (Arc<SubcConnection>, Exchanges, tokio::task::JoinHandle<()>) {
     let path = root.join("budget-connection.json");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1226,6 +1398,7 @@ async fn budget_socket_for_runs(
                     let response = match control {
                         ClientControlRequest::CatalogList { module_id } => {
                             assert!(module_id.is_none());
+                            rosters.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                             let module = CatalogEntry::new(OWNER_MODULE, vec![], vec![])
                                 .with_capabilities(Some(CapabilityDeclarations {
                                     provides: vec!["budget/v1".into()],
@@ -1236,7 +1409,11 @@ async fn budget_socket_for_runs(
                                 "op": "catalog.list", "generation": 1,
                                 "modules": [module], "subc_ops": [],
                             });
-                            answer["modules"][0]["state"] = json!("running");
+                            if let Some(state) = state {
+                                answer["modules"][0]["state"] = json!(state);
+                            } else {
+                                answer["modules"] = json!([]);
+                            }
                             answer
                         }
                         ClientControlRequest::RouteOpen {
@@ -1272,7 +1449,8 @@ async fn budget_socket_for_runs(
                 }
                 (_, FrameType::Goodbye) => continue,
                 (routed, FrameType::Request) if routed == channel => {
-                    let (reply, released) = owner_reply(&frame.body);
+                    let refuse = refuse_steps.load(std::sync::atomic::Ordering::SeqCst);
+                    let (reply, released) = owner_reply(&frame.body, refuse);
                     seen.lock().unwrap().push(Exchange {
                         request: frame.body,
                         reply: reply.clone(),
@@ -1305,6 +1483,15 @@ async fn budget_socket_for_runs(
 
 pub(super) struct AdmissionBudget {
     pub client: Arc<Client>,
+    pub listing: Arc<broca_module_serve::account_routing::ListingCache>,
+    /// While set, the owner refuses step extensions (see [`budget_socket_scripted`]). Only the
+    /// vault spending tests, which need the test clock, read it.
+    #[cfg_attr(not(feature = "test-clock"), allow(dead_code))]
+    pub refuse_steps: Arc<std::sync::atomic::AtomicBool>,
+    /// How many times the spending client read the daemon's module roster to find the owner.
+    /// Only the vault spending tests, which need the test clock, read it.
+    #[cfg_attr(not(feature = "test-clock"), allow(dead_code))]
+    pub rosters: Arc<std::sync::atomic::AtomicUsize>,
     exchanges: Exchanges,
     owner: tokio::task::JoinHandle<()>,
 }
@@ -1321,15 +1508,38 @@ impl AdmissionBudget {
         runs: usize,
         scopes: Vec<subc_protocol::scope::ScopeStamp>,
     ) -> Self {
-        let (connection, exchanges, owner) = budget_socket_for_runs(root, runs).await;
+        Self::start_roster(root, runs, scopes, Some("running")).await
+    }
+
+    /// A spending client whose daemon lists no budget provider at all: no Spending Tracker is
+    /// installed. Don't [`Self::finish`] it; nothing is ever released to a missing owner.
+    #[cfg(feature = "test-clock")]
+    pub async fn without_owner(root: &Path) -> Self {
+        Self::start_roster(root, 0, vec![], None).await
+    }
+
+    async fn start_roster(
+        root: &Path,
+        runs: usize,
+        scopes: Vec<subc_protocol::scope::ScopeStamp>,
+        state: Option<&'static str>,
+    ) -> Self {
+        let refuse_steps = Arc::<std::sync::atomic::AtomicBool>::default();
+        let rosters = Arc::<std::sync::atomic::AtomicUsize>::default();
+        let (connection, exchanges, owner) =
+            budget_socket_scripted(root, runs, state, refuse_steps.clone(), rosters.clone()).await;
+        let listing = Arc::new(broca_module_serve::account_routing::ListingCache::default());
         let client = Arc::new(Client::new(
             connection,
             BindIdentity::new(root, "broca", "budget"),
             Arc::new(DaemonScopes(scopes)),
-            Arc::new(broca_module_serve::ChargeBasisTable::shipped_defaults()),
+            listing.clone(),
         ));
         Self {
             client,
+            listing,
+            refuse_steps,
+            rosters,
             exchanges,
             owner,
         }
@@ -1357,17 +1567,22 @@ impl AdmissionBudget {
     }
 }
 
-fn owner_reply(body: &[u8]) -> (Vec<u8>, bool) {
+fn owner_reply(body: &[u8], refuse_steps: bool) -> (Vec<u8>, bool) {
+    use broca_protocol::spend_budget::{Period, Scope, SpendLimit};
     let request: Value = serde_json::from_slice(body).unwrap();
     let params = request["params"].clone();
     let (answer, done) = match request["method"].as_str().unwrap() {
         "budget.verdict" => {
             let verdict: VerdictRequest = serde_json::from_value(params).unwrap();
             verdict.validate().unwrap();
-            (
-                json!({"result": Verdict::allow_with_hold(HOLD, NOW + 600_000)}),
-                false,
-            )
+            let answer = if refuse_steps && verdict.request_id.contains(":step-") {
+                Verdict::Refuse {
+                    limit: SpendLimit::new(Scope::Overall, Period::Day, 10, 10, NOW + 600_000),
+                }
+            } else {
+                Verdict::allow_with_hold(HOLD, NOW + 600_000)
+            };
+            (json!({"result": answer}), false)
         }
         "budget.release" => {
             let release: ReleaseRequest = serde_json::from_value(params).unwrap();
@@ -1538,7 +1753,7 @@ async fn capture_run() {
             connection.clone(),
             BindIdentity::new(&root, "broca", "budget"),
             Arc::new(DaemonScopes(vec![stamp.clone()])),
-            Arc::new(broca_module_serve::ChargeBasisTable::shipped_defaults()),
+            Arc::default(),
         ))
     };
     let mut request = RunRequest::from_submission(
@@ -1785,7 +2000,7 @@ async fn audit_attribution(
         connection,
         identity.clone(),
         Arc::new(scope_answer),
-        Arc::new(broca_module_serve::ChargeBasisTable::shipped_defaults()),
+        Arc::default(),
     );
     let log = broca_test_support::LogCapture::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);

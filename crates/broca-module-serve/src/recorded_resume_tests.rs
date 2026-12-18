@@ -182,6 +182,9 @@ struct OpenAiPlatformRouting {
     requests: Mutex<Vec<serde_json::Value>>,
     refuse: std::sync::atomic::AtomicBool,
     output_limit: Mutex<Option<u32>>,
+    /// Runs once, while routing answers the next admission: after the run's listing was read
+    /// for its candidates and before its first model call.
+    during_admission: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 #[async_trait::async_trait]
@@ -197,6 +200,9 @@ impl broca_module_serve::account_routing::RoutingTransport for OpenAiPlatformRou
             return Ok(Ok(br#"{"result":{}}"#.to_vec()));
         }
         let params = &request["params"];
+        if let Some(during) = self.during_admission.lock().unwrap().take() {
+            during();
+        }
         let account = if params["provider"] == "openai" {
             json!({"provider":"openai", "account_id":"acct-chatgpt",
                 "credential_id":"chatgpt:openai", "method":"chatgpt"})
@@ -320,9 +326,24 @@ fn chatgpt_row() -> serde_json::Value {
         "provider_ids":["openai"], "serves":["openai"], "account_id":"acct-chatgpt"})
 }
 
+/// Keep `rows` as the vault's latest listing, read by a list call that starts now. Only a listing
+/// stored with its ticket feeds the charge basis the spending check reads; `ListingCache::store`
+/// alone updates account routing's rows and leaves every sign-in's coverage unknown.
+fn list_rows(
+    listing: &broca_module_serve::account_routing::ListingCache,
+    rows: Vec<serde_json::Value>,
+    view: &str,
+) {
+    let ticket = listing.list_ticket();
+    listing.store_listed(ticket, serde_json::from_value(serde_json::json!({
+        "credentials":rows, "grants":1, "grant_tuples":[], "view":view,
+    })).unwrap());
+}
+
 struct AliasTierRig {
     serve: TierServeRig,
     vault: CapturingVaultDaemon,
+    listing: Arc<broca_module_serve::account_routing::ListingCache>,
     http: ResumeHttpFixture,
     routing: Arc<OpenAiPlatformRouting>,
     export: Arc<broca_store::SqliteStore>,
@@ -338,11 +359,8 @@ impl AliasTierRig {
         use serde_json::json;
 
         let chatgpt = rows.iter().any(|row| row["id"] == "chatgpt:openai");
-        let listing = Arc::new(ListingCache::default());
-        listing.store(broca_subc::vault::ScopedList {
-            credentials: rows.into_iter().map(|row| serde_json::from_value(row).unwrap()).collect(),
-            grants: 1, grant_tuples: vec![], view: "fixture".into(),
-        });
+        let listing = budget.map_or_else(|| Arc::new(ListingCache::default()), |budget| budget.listing.clone());
+        list_rows(&listing, rows, "fixture");
         let vault = CapturingVaultDaemon::start(root).await;
         if chatgpt {
             vault.record.lock().unwrap().credential_replies.insert(
@@ -359,7 +377,7 @@ impl AliasTierRig {
         }).await;
         let routing = Arc::new(OpenAiPlatformRouting::default());
         let mut executor = executor_with_vault_addressing(
-            root, &vault, Duration::from_secs(2), listing, supervised_broca_identity(),
+            root, &vault, Duration::from_secs(2), listing.clone(), supervised_broca_identity(),
         ).await.with_routing(Arc::new(RoutingClient::new(routing.clone(), Default::default())))
             .with_provider_overrides(broca_module_serve::provider_overrides::ProviderOverrides::parse(
                 &json!({"providers":{"openai":{"base_url":http.url}}}).to_string(),
@@ -373,7 +391,7 @@ impl AliasTierRig {
         };
         let serve = TierServeRig::start_in(root, None, executor, None, Some(billing)).await;
         serve.registry.set_plan_admitter(Arc::new(HeadSelectionAdmitter));
-        Self { serve, vault, http, routing, export }
+        Self { serve, vault, listing, http, routing, export }
     }
 
     async fn config(&self, run: &str) -> broca_core::RunConfig {
@@ -576,6 +594,93 @@ async fn priced_paid_alias_still_obeys_tier_and_routing_refusals() {
     rig.close(&root).await;
 }
 
+/// A saved key can change from plan-covered to metered without a model change.
+/// A second key on the same route must not supply the selected key's answer.
+#[tokio::test]
+async fn spend_limit_follows_the_selected_keys_current_vault_answer() {
+    if !run_catalog_drift_child("spend_limit_follows_the_selected_keys_current_vault_answer") {
+        return;
+    }
+    use serde_json::json;
+    let _catalog = install_queued_ultrafast_catalog();
+    let root = fresh_vault_root("key-coverage");
+    let budget = budget_request_samples::AdmissionBudget::start(&root, 1).await;
+    let rows = |covered: bool| {
+        let mut selected = openai_alias_row(OPENAI_ALIAS, &["openai"]);
+        let mut other = selected.clone();
+        other["id"] = json!("apikey:openai:fixture-a");
+        let basis = |included: bool| if included { "subscription_included" } else { "metered_api" };
+        selected["charge_basis"] = json!(basis(covered));
+        selected["charge_basis_source"] = json!("override");
+        other["charge_basis"] = json!(basis(!covered));
+        other["charge_basis_source"] = json!("override");
+        vec![other, selected]
+    };
+    let mut rig = AliasTierRig::start(&root, rows(true), Some(&budget)).await;
+    let plan = selection_plan(Some(json!({"provider":OPENAI_ALIAS, "model":"test-ultrafast"})));
+    let first = rig.serve.call("session.send", json!({"prompt":"first", "send_id":"first", "plan":plan})).await;
+    let run = tier_run(&first);
+    selection_completed(&mut rig.serve, &run).await;
+    let auth = rig.config(&run).await.auth_selection.unwrap();
+    assert_eq!(auth.resolved_credential_id.as_deref(), Some(OPENAI_ALIAS_KEY));
+    assert_eq!(rig.http.requests.lock().unwrap().len(), 1);
+    assert_eq!(budget.verdicts().len(), 0, "a covered API key needs no reservation");
+
+    // The resolved id takes precedence over a routing key. On old selections,
+    // only a recorded method proves that an unresolved key is a vault id.
+    use broca_session_loop::spend_limit::BudgetOwner as _;
+    let mut historical = auth;
+    historical.credential_id = "apikey:openai:fixture-a".into();
+    assert!(!budget.client.needs_check(&historical));
+    historical.credential_id = OPENAI_ALIAS_KEY.into();
+    historical.resolved_credential_id = Some("apikey:openai:fixture-a".into());
+    assert!(budget.client.needs_check(&historical));
+    historical.resolved_credential_id = None;
+    historical.auth_method = Some("apikey".into());
+    assert!(!budget.client.needs_check(&historical));
+    historical.auth_method = None;
+    assert!(budget.client.needs_check(&historical));
+
+    list_rows(&rig.listing, rows(false), "changed");
+    let later = rig.serve.call("session.send", json!({"prompt":"again", "send_id":"later"})).await;
+    let run = tier_run(&later);
+    selection_completed(&mut rig.serve, &run).await;
+    assert_eq!(rig.http.requests.lock().unwrap().len(), 2);
+    let asks = budget.verdicts();
+    assert_eq!(asks.len(), 2, "a paid follow-up opens once and extends once");
+    assert_eq!(asks[0].request_id, run);
+    assert_eq!(asks[1].request_id, format!("{run}:step-1"));
+    assert_eq!(asks[1].credential_id.as_deref(), Some(OPENAI_ALIAS_KEY));
+    assert!(asks[1].est_cost_nanos > 0);
+    budget.finish().await;
+    rig.close(&root).await;
+}
+
+#[tokio::test]
+async fn spend_limit_unknown_coverage_does_not_infer_a_plan_from_chatgpt() {
+    if !run_catalog_drift_child("spend_limit_unknown_coverage_does_not_infer_a_plan_from_chatgpt") {
+        return;
+    }
+    use serde_json::json;
+    let _catalog = install_queued_ultrafast_catalog();
+    let root = fresh_vault_root("unknown-coverage");
+    let budget = budget_request_samples::AdmissionBudget::start(&root, 1).await;
+    let mut rig = AliasTierRig::start(&root, vec![chatgpt_row()], Some(&budget)).await;
+    let reply = rig.serve.call("session.send", json!({"prompt":"check", "send_id":"unknown",
+        "model":{"provider":"openai", "model":"test-standard-only"}})).await;
+    let run = tier_run(&reply);
+    selection_completed(&mut rig.serve, &run).await;
+    assert_eq!(rig.http.requests.lock().unwrap().len(), 1);
+    let asks = budget.verdicts();
+    assert_eq!(asks.len(), 2, "a missing answer needs a spending check");
+    assert_eq!(asks[0].request_id, run);
+    assert_eq!(asks[1].request_id, format!("{run}:step-1"));
+    assert_eq!(asks[1].credential_id.as_deref(), Some("chatgpt:openai"));
+    assert!(asks[1].est_cost_nanos > 0);
+    budget.finish().await;
+    rig.close(&root).await;
+}
+
 #[tokio::test]
 async fn spend_limit_first_quote_matches_routed_request_body() {
     if !run_catalog_drift_child("spend_limit_first_quote_matches_routed_request_body") {
@@ -617,7 +722,10 @@ async fn paid_alias_followup_checks_its_applied_price_without_metering_chatgpt()
     let _catalog = install_queued_ultrafast_catalog();
     let root = fresh_vault_root("paid-alias-budget");
     let budget = budget_request_samples::AdmissionBudget::start(&root, 2).await;
-    let rows = vec![openai_alias_row(OPENAI_ALIAS, &["openai"]), chatgpt_row()];
+    let mut plan = chatgpt_row();
+    plan["charge_basis"] = json!("subscription_included");
+    plan["charge_basis_source"] = json!("plan");
+    let rows = vec![openai_alias_row(OPENAI_ALIAS, &["openai"]), plan];
     let mut rig = AliasTierRig::start(&root, rows, Some(&budget)).await;
     let plan = selection_plan(Some(json!({"provider":OPENAI_ALIAS, "model":"test-ultrafast", "service_tier":"fast"})));
     let first = rig.serve.call("session.send", json!({"prompt":"first", "send_id":"first",

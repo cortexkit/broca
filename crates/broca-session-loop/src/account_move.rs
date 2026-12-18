@@ -265,7 +265,8 @@ pub(crate) struct QuotaWall {
     /// `Some(true)`: it did. `Some(false)`: the first sign-in was exempt (plan-covered), so the
     /// step was never checked, and routing approving the account move does not count as a
     /// check; the step is checked on the new sign-in before it is sent. `None`: a pause written
-    /// before this field existed, treated as checked, as those builds did.
+    /// before this field existed, which can't tell an exemption from a check, so the step is
+    /// checked again under the same step id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_checked: Option<bool>,
     account: Option<String>,

@@ -190,6 +190,9 @@ pub enum ProviderReply {
     /// vault couldn't be reached or couldn't refresh), so nothing was sent. Nothing is known to
     /// be wrong with the credential, and a later attempt may read it.
     CredentialUnavailable(String),
+    /// A model tool's credential gate refused the sign-in the adapter was about to send with:
+    /// the vault does not currently list it as billed per token. Nothing was sent.
+    Unbillable(String),
 }
 
 /// Usage and attribution from a response whose answer could not be decoded.
@@ -208,6 +211,11 @@ pub trait ClassifierProvider: Send + Sync {
     /// The id of the credential this provider presents, for `auth_failed`'s detail. Never a
     /// token.
     fn credential_id(&self) -> Option<String>;
+    /// The credential source this adapter sends with, so a model tool can check and gate the
+    /// sign-in it reads. `None` for an adapter that reads none.
+    fn credential(&self) -> Option<Arc<dyn credential::CredentialSource>> {
+        None
+    }
     /// Build a per-run adapter without mutating a credential shared with other batches.
     fn with_credential(
         &self,
@@ -373,6 +381,9 @@ pub struct SystemOne {
     export: Option<Arc<broca_store::SqliteStore>>,
     fact_flush: Arc<Mutex<FactFlush>>,
     charge_basis: Arc<crate::billing_routing::ChargeBasisTable>,
+    /// How the vault bills each sign-in, consulted only by the model tools. Unset, no vault
+    /// sign-in is eligible for a model tool.
+    tool_billing: Option<credential::ChargeBasisLookup>,
     /// Tests only: when set, the next store release made from a hold's `Drop` (the fallback
     /// for a panicked or dropped call) waits until the sender side is dropped. A test holds
     /// it shut to prove that a call which ends normally never leaves its release to that
@@ -477,6 +488,7 @@ impl SystemOne {
             export: None,
             fact_flush: Arc::default(),
             charge_basis: Arc::new(crate::billing_routing::ChargeBasisTable::shipped_defaults()),
+            tool_billing: None,
             #[cfg(test)]
             fallback_release_gate: Mutex::new(None),
             #[cfg(test)]
@@ -499,6 +511,83 @@ impl SystemOne {
         self.export = Some(export);
         self.charge_basis = charge_basis;
         self
+    }
+
+    /// Tell the model tools how the vault bills each sign-in, by exact vault id.
+    /// `llm.classify/v1` and `llm.extract/v1` send only with a sign-in this answers as billed per
+    /// token: it is checked when a call is admitted and again for the credential each provider
+    /// attempt actually reads. Forks for the tools and the extractor inherit it. Without it,
+    /// every vault sign-in is refused to the tools; an adapter that presents no credential (a
+    /// stand-in on the mock provider path, where no vault is opened) is not affected.
+    pub fn with_tool_billing(mut self, billing: credential::ChargeBasisLookup) -> Self {
+        self.tool_billing = Some(billing);
+        self.rebind_extractor();
+        self
+    }
+
+    /// The adapter a model tool sends through in place of `provider`. An adapter that presents
+    /// no credential is returned as it is. Otherwise its sign-in must be one the vault bills per
+    /// token, and the adapter comes back bound to a credential that checks every secret it reads
+    /// again, so a change after this check still stops the send. The error says why the sign-in
+    /// is not eligible.
+    pub(crate) fn tool_provider(
+        &self,
+        provider: &Arc<dyn ClassifierProvider>,
+    ) -> Result<Arc<dyn ClassifierProvider>, String> {
+        match self.tool_credential(provider.credential_id(), provider.credential())? {
+            None => Ok(provider.clone()),
+            Some(source) => provider
+                .with_credential(source)
+                .ok_or_else(|| "the adapter cannot bind a checked credential".to_owned()),
+        }
+    }
+
+    /// The tool's checked credential for a source reporting `credential_id`, or `None` when it
+    /// presents no credential at all. See [`Self::tool_provider`].
+    pub(crate) fn tool_credential(
+        &self,
+        credential_id: Option<String>,
+        source: Option<Arc<dyn credential::CredentialSource>>,
+    ) -> Result<Option<Arc<dyn credential::CredentialSource>>, String> {
+        let Some(credential_id) = credential_id else {
+            return Ok(None);
+        };
+        let unchecked = || {
+            format!("the credential {credential_id} is not a vault sign-in whose billing can be checked")
+        };
+        let source = source.ok_or_else(unchecked)?;
+        let vault_id = source
+            .vault_id()
+            .map_err(|error| {
+                let (credential::CredentialError::Refused(reason)
+                | credential::CredentialError::Unavailable(reason)
+                | credential::CredentialError::Unbillable(reason)) = error;
+                format!("the sign-in for {credential_id} could not be resolved: {reason}")
+            })?
+            .ok_or_else(unchecked)?;
+        if !credential::billed_per_token(self.tool_billing.as_ref(), &vault_id) {
+            return Err(format!("the sign-in {vault_id} is not billed per token"));
+        }
+        Ok(Some(Arc::new(credential::ToolBilledCredential {
+            inner: source,
+            billing: self.tool_billing.clone(),
+        })))
+    }
+
+    /// Whether a routed account's sign-in, named by its vault id, is one a model tool may use.
+    pub(crate) fn tool_account_billed(&self, vault_id: &str) -> bool {
+        credential::billed_per_token(self.tool_billing.as_ref(), vault_id)
+    }
+
+    /// A routed account's source as a model tool sends with it, checked again on every read.
+    pub(crate) fn tool_account_source(
+        &self,
+        source: Arc<dyn credential::CredentialSource>,
+    ) -> Arc<dyn credential::CredentialSource> {
+        Arc::new(credential::ToolBilledCredential {
+            inner: source,
+            billing: self.tool_billing.clone(),
+        })
     }
 
     fn flush_facts(&self) -> Result<(), String> {
@@ -631,6 +720,7 @@ impl SystemOne {
         service.export = self.export.clone();
         service.fact_flush = self.fact_flush.clone();
         service.charge_basis = self.charge_basis.clone();
+        service.tool_billing = self.tool_billing.clone();
         service.image_resolver = self.image_resolver.clone();
         service.routing = self.routing.clone();
         self.fork_tool_extractor(&mut service);
@@ -1155,6 +1245,12 @@ mod workers_ai_tests;
 
 #[cfg(test)]
 mod openai_decisions_tests;
+
+#[cfg(test)]
+pub(crate) mod test_sign_in;
+
+#[cfg(test)]
+mod tool_billing_tests;
 
 #[cfg(test)]
 mod tool_admission_tests {

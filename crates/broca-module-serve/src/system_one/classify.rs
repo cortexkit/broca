@@ -458,7 +458,30 @@ pub(super) fn map_reply(
             errors::PROVIDER_ERROR,
             format!("credential read unavailable: {message}"),
         )),
+        // Only a model tool's gated credential answers this, and the tool turns it into a
+        // refusal before anything is stored.
+        ProviderReply::Unbillable(message) => Err(unbillable_error(&message)),
     }
+}
+
+/// The refusal code for a model tool call whose model or sign-in is not billed per token.
+pub(crate) const COST_UNPRICEABLE: &str = cortexkit_llm_tools::errors::COST_UNPRICEABLE;
+
+/// The item error a model tool's credential gate becomes: the sign-in the adapter was about to
+/// send with is not billed per token, so nothing was sent.
+pub(super) fn unbillable_error(message: &str) -> ItemError {
+    ItemError::for_code(
+        COST_UNPRICEABLE,
+        format!("the model tool requires a sign-in billed per token: {message}"),
+    )
+}
+
+/// The refusal for a model tool whose sign-in is not billed per token, before anything is sent.
+pub(crate) fn unbillable_refusal(reason: &str) -> Refusal {
+    Refusal::new(
+        COST_UNPRICEABLE,
+        format!("the model tool requires a sign-in billed per token: {reason}"),
+    )
 }
 
 /// What an attempt that failed may have cost, under the model tools' refusal-spend rule.
@@ -485,6 +508,7 @@ pub(super) fn reply_spend(reply: &ProviderReply) -> ItemSpend {
         }
         ProviderReply::Credential(_)
         | ProviderReply::CredentialUnavailable(_)
+        | ProviderReply::Unbillable(_)
         | ProviderReply::Unconnected(_) => return ItemSpend::Nothing,
         ProviderReply::Answered(_)
         | ProviderReply::AttributedAnswer { .. }
@@ -563,6 +587,8 @@ async fn call_provider(
             }
             ProviderReply::Credential(_) => Some("auth_failed".into()),
             ProviderReply::CredentialUnavailable(_) => Some("credential_unavailable".into()),
+            // Nothing reached the provider, so its health shows no error.
+            ProviderReply::Unbillable(_) => None,
         };
         if let Some(code) = code {
             service
@@ -753,6 +779,15 @@ pub(super) fn admit_tool(
             "the model requires a per-token input price and no positive output price",
         ));
     }
+    // A per-token price is not enough: the sign-in the call would send with must be billed per
+    // token too. A stored batch reaching here has no final outcome, so it would send again.
+    let model = request.model.as_deref().unwrap_or_default();
+    let pin = service
+        .pin(model)
+        .ok_or_else(|| Refusal::model_unavailable(model))?;
+    service
+        .tool_provider(&pin.provider)
+        .map_err(|reason| unbillable_refusal(&reason))?;
     Ok(ToolAdmission {
         frozen_row: serde_json::to_string(&frozen).expect("admitted pricing encodes"),
     })
@@ -1078,6 +1113,30 @@ async fn serve_claimed(
     }
 
     let questions = raw.questions.get();
+    // A model tool sends only with a sign-in billed per token. The check runs once the batch
+    // is held and only when an item still needs a provider call, so a stored outcome is never
+    // refused for a sign-in it no longer needs; the gated credential checks each attempt again.
+    let gated;
+    let pin = if is_tool && slots.iter().any(Option::is_none) {
+        match service.tool_provider(&pin.provider) {
+            Ok(provider) => {
+                gated = ModelPin {
+                    provider,
+                    ..pin.clone()
+                };
+                &gated
+            }
+            Err(reason) => {
+                if fresh {
+                    discard_fresh(service, &request.batch_id).await;
+                    hold.stored = false;
+                }
+                return Err(Spend::Nothing.mark(unbillable_refusal(&reason)));
+            }
+        }
+    } else {
+        pin
+    };
     let mut first_provider_call = true;
     // Outcomes found before the call's first provider call wait for it: if that call is
     // refused at admission, the refusal writes nothing (§14).
@@ -1147,6 +1206,22 @@ async fn serve_claimed(
         );
         *dispatched = true;
         let answer = call_provider(service, pin, body, &frozen).await;
+        if let Err(FailedAnswer { error, .. }) = &answer {
+            if is_tool && error.code == COST_UNPRICEABLE {
+                // The credential gate refused the sign-in before this attempt was sent. Nothing
+                // was spent only if no earlier item of this call reached the provider; otherwise
+                // the refusal is left unmarked and states its spend as unknown.
+                let refusal = Refusal::new(COST_UNPRICEABLE, error.message.clone());
+                if !first_provider_call {
+                    return Err(refusal);
+                }
+                if fresh {
+                    discard_fresh(service, &request.batch_id).await;
+                    hold.stored = false;
+                }
+                return Err(Spend::Nothing.mark(refusal));
+            }
+        }
         if first_provider_call {
             first_provider_call = false;
             if let Err(FailedAnswer { error, spend, .. }) = &answer {

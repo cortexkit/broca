@@ -844,7 +844,7 @@ struct NoVerdicts;
 
 #[async_trait::async_trait]
 impl broca_session_loop::spend_limit::BudgetOwner for NoVerdicts {
-    fn metered(&self, _: &str, _: &str) -> bool { false }
+    fn needs_check(&self, _: &broca_core::AuthSelection) -> bool { false }
     fn rates(&self, _: &str, _: &str) -> Option<broca_provider::spec::CostSchedule> { None }
     async fn verdict(&self, _: &broca_protocol::BindIdentity, _: Option<&broca_protocol::SessionScope>, _: broca_protocol::spend_budget::VerdictRequest,
         _: broca_session_loop::spend_limit::Question, _: tokio::time::Instant) -> broca_session_loop::spend_limit::BudgetReply {

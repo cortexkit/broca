@@ -53,6 +53,10 @@ pub enum CredentialError {
     /// It couldn't be read right now: the vault's listing hasn't loaded yet, or the vault
     /// couldn't be reached, was locked, or failed a refresh it may manage later.
     Unavailable(String),
+    /// A model tool may not send with it: its sign-in is not one the vault currently lists as
+    /// billed per token. Nothing is wrong with the credential itself, and other callers may
+    /// still use it.
+    Unbillable(String),
 }
 
 impl From<String> for CredentialError {
@@ -66,6 +70,7 @@ impl From<CredentialError> for super::ProviderReply {
         match error {
             CredentialError::Refused(message) => Self::Credential(message),
             CredentialError::Unavailable(message) => Self::CredentialUnavailable(message),
+            CredentialError::Unbillable(message) => Self::Unbillable(message),
         }
     }
 }
@@ -86,6 +91,68 @@ pub trait CredentialSource: Send + Sync {
             auth_selection: self.credential_id(),
             hosts: Default::default(),
         }))
+    }
+    /// The id of the vault row this source reads, resolved exactly as [`Self::secret`]
+    /// resolves it. `None` for a source that reads no vault.
+    fn vault_id(&self) -> Result<Option<String>, CredentialError> {
+        Ok(None)
+    }
+}
+
+/// How the vault bills each of its sign-ins, by exact vault id. `None` when the vault gives no
+/// current answer for that id.
+pub type ChargeBasisLookup = Arc<dyn Fn(&str) -> Option<broca_core::ChargeBasis> + Send + Sync>;
+
+/// Whether `billing` says the sign-in with vault id `vault_id` is billed per token. Without a
+/// lookup, or without a current answer for the id, it is not.
+pub(crate) fn billed_per_token(billing: Option<&ChargeBasisLookup>, vault_id: &str) -> bool {
+    billing.is_some_and(|billing| billing(vault_id) == Some(broca_core::ChargeBasis::MeteredApi))
+}
+
+/// The credential a model tool's adapter sends with. Each secret read checks the vault id the
+/// token was actually issued for, so a sign-in that stopped being billed per token after the
+/// call was admitted (during a consent wait, or between retries) is refused before anything
+/// is sent.
+pub(crate) struct ToolBilledCredential {
+    pub(crate) inner: Arc<dyn CredentialSource>,
+    pub(crate) billing: Option<ChargeBasisLookup>,
+}
+
+#[async_trait]
+impl CredentialSource for ToolBilledCredential {
+    fn credential_id(&self) -> Option<String> {
+        self.inner.credential_id()
+    }
+
+    async fn bearer(&self) -> Result<Option<String>, CredentialError> {
+        Ok(self.secret().await?.map(|secret| secret.token))
+    }
+
+    async fn secret(&self) -> Result<Option<ProviderSecret>, CredentialError> {
+        // A source that presents no credential at all sends no sign-in to bill.
+        let Some(secret) = self.inner.secret().await? else {
+            return Ok(None);
+        };
+        let Some(vault_id) = self.inner.vault_id()? else {
+            return Err(CredentialError::Unbillable(format!(
+                "the credential {} is not a vault sign-in whose billing can be checked",
+                self.inner.credential_id().unwrap_or_default()
+            )));
+        };
+        // The vault's resolved id names the row the token was issued for; the addressed id
+        // stands in only when the vault returned none.
+        let sent = secret.auth_selection.as_deref().unwrap_or(&vault_id);
+        if billed_per_token(self.billing.as_ref(), sent) {
+            Ok(Some(secret))
+        } else {
+            Err(CredentialError::Unbillable(format!(
+                "the sign-in {sent} is not billed per token"
+            )))
+        }
+    }
+
+    fn vault_id(&self) -> Result<Option<String>, CredentialError> {
+        self.inner.vault_id()
     }
 }
 
@@ -129,22 +196,7 @@ impl CredentialSource for VaultCredential {
     }
 
     async fn secret(&self) -> Result<Option<ProviderSecret>, CredentialError> {
-        let vault_id = match &self.addressing {
-            Some(addressing) => {
-                let key = crate::CredentialId::parse(&self.credential_id)
-                    .ok_or_else(|| format!("invalid credential key {}", self.credential_id))?;
-                addressing
-                    .vault_id_for(&key)
-                    .map_err(|error| match error {
-                        broca_core::RunError::CredentialsUnavailable => {
-                            CredentialError::Unavailable(error.to_string())
-                        }
-                        other => CredentialError::Refused(other.to_string()),
-                    })?
-                    .ok_or_else(|| format!("credential {} not found", self.credential_id))?
-            }
-            None => self.credential_id.clone(),
-        };
+        let vault_id = addressed_vault_id(&self.credential_id, self.addressing.as_ref())?;
         self.client
             .get_scoped(&vault_id, Some(VAULT_MIN_TTL_MS))
             .await
@@ -163,6 +215,33 @@ impl CredentialSource for VaultCredential {
             })
             .map_err(read_error)
     }
+
+    fn vault_id(&self) -> Result<Option<String>, CredentialError> {
+        addressed_vault_id(&self.credential_id, self.addressing.as_ref()).map(Some)
+    }
+}
+
+/// The vault row a credential reads. A fixed source names a broca key (for example
+/// `apikey:typesafe`) that `addressing` resolves through the listed rows; a source without
+/// addressing already names the vault id.
+pub(crate) fn addressed_vault_id(
+    credential_id: &str,
+    addressing: Option<&crate::VaultAddressing>,
+) -> Result<String, CredentialError> {
+    let Some(addressing) = addressing else {
+        return Ok(credential_id.to_owned());
+    };
+    let key = crate::CredentialId::parse(credential_id)
+        .ok_or_else(|| format!("invalid credential key {credential_id}"))?;
+    Ok(addressing
+        .vault_id_for(&key)
+        .map_err(|error| match error {
+            broca_core::RunError::CredentialsUnavailable => {
+                CredentialError::Unavailable(error.to_string())
+            }
+            other => CredentialError::Refused(other.to_string()),
+        })?
+        .ok_or_else(|| format!("credential {credential_id} not found"))?)
 }
 
 /// A failed vault read as System One answers it: a vault that couldn't answer now

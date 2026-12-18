@@ -159,8 +159,8 @@ struct Owner {
 
 #[async_trait::async_trait]
 impl BudgetOwner for Owner {
-    fn metered(&self, _: &str, method: &str) -> bool {
-        matches!(method, "apikey" | "gateway")
+    fn needs_check(&self, selection: &broca_core::AuthSelection) -> bool {
+        matches!(selection.auth_method.as_deref(), Some("apikey" | "gateway"))
     }
 
     fn rates(&self, provider: &str, model: &str) -> Option<broca_provider::spec::CostSchedule> {

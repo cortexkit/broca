@@ -102,10 +102,19 @@ impl SystemOne {
         service.export = self.export.clone();
         service.fact_flush = self.fact_flush.clone();
         service.charge_basis = self.charge_basis.clone();
+        service.tool_billing = self.tool_billing.clone();
         service.image_resolver = self.image_resolver.clone();
         Extractor {
             service: Arc::new(service),
             clairic,
+        }
+    }
+
+    /// Rebuild the extractor so it shares this service's current settings.
+    pub(super) fn rebind_extractor(&mut self) {
+        if let Some(extractor) = self.extractor.take() {
+            let role = extractor.service.role.clone();
+            self.extractor = Some(self.extractor_for(extractor.clairic.clone(), &role));
         }
     }
 
@@ -641,6 +650,9 @@ impl Extractor {
         let mut pending = Vec::new();
         let mut first_call = true;
         let mut stopped: Option<ItemError> = None;
+        // The client the items are sent with, chosen when the first item needs a call. The
+        // extraction tool's is checked for a sign-in billed per token first.
+        let mut sender: Option<Arc<WorkersAi>> = None;
         for (index, ((retained, body), estimate)) in
             kept.into_iter().zip(bodies).zip(estimates).enumerate()
         {
@@ -679,8 +691,34 @@ impl Extractor {
             }
 
             let body = body.expect("unanswered items have a prepared provider request");
+            let provider = match &sender {
+                Some(provider) => provider.clone(),
+                None if batch.tool => match self.tool_clairic() {
+                    Ok(provider) => sender.insert(provider).clone(),
+                    Err(refusal) => {
+                        if first_call && batch.fresh {
+                            self.discard_fresh(hold).await?;
+                        }
+                        return Err(refusal);
+                    }
+                },
+                None => sender.insert(self.clairic.clone()).clone(),
+            };
             batch.spend = Spend::Unknown;
-            let answer = clairic::call(&self.service, &self.clairic, CLAIRIC, &body).await;
+            let answer = clairic::call(&self.service, &provider, CLAIRIC, &body).await;
+            if let Err(failed) = &answer {
+                if batch.tool && failed.error.code == super::classify::COST_UNPRICEABLE {
+                    // The credential gate refused the sign-in before this attempt was sent.
+                    // Nothing was spent only if no earlier item of this call was sent.
+                    if first_call {
+                        batch.spend = Spend::Nothing;
+                        if batch.fresh {
+                            self.discard_fresh(hold).await?;
+                        }
+                    }
+                    return Err(tool::unbillable(&failed.error.message));
+                }
+            }
             if first_call {
                 first_call = false;
                 if let Err(failed) = &answer {

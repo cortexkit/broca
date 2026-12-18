@@ -394,6 +394,10 @@ impl ClassifierProvider for OpenAiDecisions {
         self.credential.credential_id()
     }
 
+    fn credential(&self) -> Option<Arc<dyn CredentialSource>> {
+        Some(self.credential.clone())
+    }
+
     async fn call(&self, body: String) -> ProviderReply {
         let request: Request = match serde_json::from_str(&body) {
             Ok(request) => request,

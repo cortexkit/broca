@@ -1,6 +1,7 @@
 use super::*;
 use crate::llm_tools::held_images_tests::{stamp, Io, Marked};
 use crate::llm_tools::{consent::Consent, held::HeldCalls, Asks, LlmTools};
+use crate::system_one::test_sign_in::{Billing, SignIn};
 use broca_protocol::{BindPrincipal, SendScope};
 use broca_store::grants::{GrantsStore, HeldState};
 use broca_subc::{ConsentRecord, ConsentState};
@@ -37,7 +38,7 @@ impl Asks for Unmarked {
 struct ToolPin {
     provider: Arc<StandIn>,
     used: Arc<Mutex<Vec<String>>>,
-    credential: String,
+    source: Arc<dyn CredentialSource>,
 }
 
 #[async_trait]
@@ -47,7 +48,11 @@ impl ClassifierProvider for ToolPin {
     }
 
     fn credential_id(&self) -> Option<String> {
-        Some(self.credential.clone())
+        self.source.credential_id()
+    }
+
+    fn credential(&self) -> Option<Arc<dyn CredentialSource>> {
+        Some(self.source.clone())
     }
 
     fn with_credential(
@@ -57,13 +62,35 @@ impl ClassifierProvider for ToolPin {
         Some(Arc::new(Self {
             provider: self.provider.clone(),
             used: self.used.clone(),
-            credential: source.credential_id().unwrap(),
+            source,
         }))
     }
 
     async fn call(&self, body: String) -> ProviderReply {
-        self.used.lock().unwrap().push(self.credential.clone());
+        // Read the secret first, as a production adapter does, so the tool's credential gate
+        // sees the sign-in this call would send with.
+        if let Err(error) = self.source.secret().await {
+            return error.into();
+        }
+        self.used
+            .lock()
+            .unwrap()
+            .push(self.source.credential_id().unwrap());
         self.provider.call(body).await
+    }
+}
+
+/// The routing accounts of [`Keys`], read as synthetic vault sign-ins.
+struct ToolKeys;
+
+#[async_trait]
+impl RoutingCredentials for ToolKeys {
+    async fn candidates(&self, provider: &str) -> Result<Candidates, String> {
+        Keys.candidates(provider).await
+    }
+
+    fn source(&self, credential_id: &str) -> Arc<dyn CredentialSource> {
+        SignIn::row(credential_id)
     }
 }
 
@@ -75,6 +102,7 @@ struct ToolRig {
     grants: Arc<GrantsStore>,
     io: Arc<Io>,
     consent: Arc<Consent>,
+    billing: Billing,
 }
 
 impl ToolRig {
@@ -86,8 +114,10 @@ impl ToolRig {
         let pin = Arc::new(ToolPin {
             provider: provider.clone(),
             used: credentials.clone(),
-            credential: "fixed-key".into(),
+            source: SignIn::row("fixed-key"),
         });
+        // Every sign-in the rig can send with is billed per token unless a test says otherwise.
+        let billing = Billing::metered(&["fixed-key", "apikey:a", "apikey:b"]);
         let clock = router.clone();
         let mut rows = catalog().0.clone();
         let jev = rows.get_mut(JEV).unwrap();
@@ -104,9 +134,10 @@ impl ToolRig {
         .with_clock(Arc::new(move || clock.now() as i64))
         .with_routing(Routing {
             client: Arc::new(RoutingClient::new(router.clone(), Default::default())),
-            credentials: Arc::new(Keys),
+            credentials: Arc::new(ToolKeys),
             module_id: "broca".into(),
-        });
+        })
+        .with_tool_billing(billing.lookup());
         let grants = Arc::new(GrantsStore::open_in_memory().unwrap());
         let held = Arc::new(HeldCalls::new(grants.clone(), "tool-process".into()));
         let io = Arc::new(Io::default());
@@ -137,6 +168,7 @@ impl ToolRig {
             grants,
             io,
             consent,
+            billing,
         }
     }
 
@@ -376,4 +408,116 @@ async fn classify_tool_rejects_a_nondecision_or_subscription_selection_without_s
         assert!(rig.router.bodies("route.account_for").is_empty());
         assert_eq!(rig.provider.calls("sample"), 0);
     }
+}
+
+fn refusal_of(bytes: &[u8]) -> Value {
+    serde_json::from_slice(bytes).unwrap()
+}
+
+/// What `route.account_observe` observed for this rig, by kind.
+fn observed(rig: &ToolRig, kind: &str) -> usize {
+    rig.router
+        .bodies("route.account_observe")
+        .iter()
+        .filter(|body| body["kind"] == kind)
+        .count()
+}
+
+/// Routing is offered only the sign-ins billed per token, and an account it admits outside
+/// them is released and refused before any send.
+#[tokio::test]
+async fn classify_tool_offers_routing_only_sign_ins_billed_per_token() {
+    let rig = ToolRig::new(Arc::new(Unmarked));
+    // The stand-in router admits `apikey:a` for the first decision whatever it was offered.
+    rig.billing
+        .set("apikey:a", broca_core::ChargeBasis::SubscriptionIncluded);
+    let bytes = rig.call(&flow(), "mismatch", None).await.unwrap_err();
+    let refused = refusal_of(&bytes);
+    assert_eq!(refused["code"], "routing_refused", "{refused}");
+    assert_eq!(refused["detail"]["no_spend"], true);
+    assert!(refused["message"].as_str().unwrap().contains("apikey:a"));
+    let accounts = rig.router.bodies("route.account_for");
+    assert_eq!(accounts.len(), 1);
+    assert_eq!(
+        accounts[0]["candidates"]["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|account| account["credential_id"].clone())
+            .collect::<Vec<_>>(),
+        [json!("apikey:b")]
+    );
+    assert_eq!(rig.provider.calls("sample"), 0);
+    assert!(rig.credentials.lock().unwrap().is_empty());
+    assert_eq!(observed(&rig, "attempt"), 0);
+    assert!(
+        !rig.router.pin_held.load(Ordering::SeqCst),
+        "admission kept"
+    );
+    assert_eq!(
+        rig.router.bodies("route.report")[0]["outcome"],
+        "launch_failed"
+    );
+    assert_eq!(
+        rig.call(&flow(), "mismatch", None).await.unwrap_err(),
+        bytes
+    );
+    assert_eq!(rig.router.bodies("route.account_for").len(), 1);
+}
+
+#[tokio::test]
+async fn classify_tool_without_a_metered_sign_in_asks_for_no_account() {
+    let rig = ToolRig::new(Arc::new(Unmarked));
+    rig.billing
+        .set("apikey:a", broca_core::ChargeBasis::SubscriptionIncluded);
+    rig.billing.forget("apikey:b");
+    let refused = refusal_of(&rig.call(&flow(), "unbilled", None).await.unwrap_err());
+    assert_eq!(refused["code"], "routing_refused", "{refused}");
+    assert_eq!(refused["detail"]["no_spend"], true);
+    assert!(rig.router.bodies("route.account_for").is_empty());
+    assert_eq!(
+        rig.router.bodies("route.report")[0]["outcome"],
+        "launch_failed"
+    );
+    assert_eq!(rig.provider.calls("sample"), 0);
+}
+
+/// A plan change after routing admitted the account is caught at the send itself: nothing is
+/// sent or observed as an attempt, and the admission is released.
+#[tokio::test]
+async fn classify_tool_plan_change_after_account_admission_sends_nothing() {
+    let rig = ToolRig::new(Arc::new(Unmarked));
+    // Offered (1) and admitted (2) as billed per token; the send's own read (3) is not.
+    rig.billing.change_after(
+        "apikey:a",
+        2,
+        Some(broca_core::ChargeBasis::SubscriptionIncluded),
+    );
+    let refused = refusal_of(&rig.call(&flow(), "late", None).await.unwrap_err());
+    assert_eq!(refused["code"], "routing_refused", "{refused}");
+    assert_eq!(refused["detail"]["no_spend"], true);
+    assert_eq!(rig.billing.lookups("apikey:a"), 3);
+    assert_eq!(rig.provider.calls("sample"), 0);
+    assert!(rig.credentials.lock().unwrap().is_empty());
+    assert_eq!(observed(&rig, "attempt"), 0);
+    assert_eq!(rig.router.bodies("route.account_for").len(), 1);
+    assert!(
+        !rig.router.pin_held.load(Ordering::SeqCst),
+        "admission kept"
+    );
+}
+
+#[tokio::test]
+async fn classify_tool_replays_a_routed_answer_after_coverage_changes() {
+    let rig = ToolRig::new(Arc::new(Unmarked));
+    let first = rig.call(&flow(), "covered", None).await.unwrap();
+    rig.billing
+        .set("apikey:a", broca_core::ChargeBasis::SubscriptionIncluded);
+    rig.billing.forget("apikey:b");
+    assert_eq!(
+        rig.call(&flow(), "covered", None).await.unwrap().get(),
+        first.get()
+    );
+    assert_eq!(rig.provider.calls("sample"), 1);
+    assert_eq!(rig.router.bodies("route.account_for").len(), 1);
 }

@@ -24,6 +24,7 @@ fn limit(spent: u64) -> SpendLimit {
 
 #[derive(Default)]
 struct Budget {
+    plan_covered: std::sync::atomic::AtomicBool,
     replies: Mutex<VecDeque<BudgetReply>>,
     requests: Mutex<Vec<VerdictRequest>>,
     released: Mutex<Vec<(String, String)>>,
@@ -36,8 +37,9 @@ struct Budget {
 
 #[async_trait::async_trait]
 impl BudgetOwner for Budget {
-    fn metered(&self, _: &str, method: &str) -> bool {
-        method == "apikey"
+    fn needs_check(&self, selection: &broca_records::record::AuthSelection) -> bool {
+        selection.auth_method.as_deref() == Some("apikey")
+            && !self.plan_covered.load(Ordering::SeqCst)
     }
     fn rates(&self, _: &str, _: &str) -> Option<broca_provider::spec::CostSchedule> {
         Some(broca_provider::spec::CostSchedule {

@@ -4,7 +4,8 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use broca_catalog::runtime::CatalogSnapshot;
-use broca_core::{ChargeBasis, ChargeBasisResolver};
+use broca_core::{AuthSelection, ChargeBasis};
+use broca_module_serve::account_routing::ListingCache;
 use broca_protocol::spend_budget::{self as wire, ReleaseReply, ReleaseRequest, VerdictRequest};
 use broca_protocol::{BindIdentity, SessionScope};
 use broca_provider::spec::CostSchedule;
@@ -20,7 +21,7 @@ pub(crate) struct Client {
     conn: Arc<SubcConnection>,
     identity: BindIdentity,
     scope: Arc<dyn ScopeDescriber>,
-    basis: Arc<broca_module_serve::ChargeBasisTable>,
+    listing: Arc<ListingCache>,
     route: tokio::sync::Mutex<Option<(String, RouteHandle)>>,
 }
 
@@ -34,13 +35,13 @@ impl Client {
         conn: Arc<SubcConnection>,
         identity: BindIdentity,
         scope: Arc<dyn ScopeDescriber>,
-        basis: Arc<broca_module_serve::ChargeBasisTable>,
+        listing: Arc<ListingCache>,
     ) -> Self {
         Self {
             conn,
             identity,
             scope,
-            basis,
+            listing,
             route: Default::default(),
         }
     }
@@ -238,8 +239,26 @@ pub(crate) fn accelerated_rates(
 
 #[async_trait::async_trait]
 impl BudgetOwner for Client {
-    fn metered(&self, provider: &str, method: &str) -> bool {
-        self.basis.resolve_charge_basis(provider, method).0 == ChargeBasis::MeteredApi
+    fn needs_check(&self, selection: &AuthSelection) -> bool {
+        // Without a frozen method the old routing key is not a vault id. Do not infer
+        // plan coverage from a coincidentally identical spelling in the listing.
+        let id = selection.resolved_credential_id.as_deref().or_else(|| {
+            selection
+                .auth_method
+                .as_ref()
+                .map(|_| selection.credential_id.as_str())
+        });
+        id.and_then(|id| self.listing.charge_basis(id)) != Some(ChargeBasis::SubscriptionIncluded)
+    }
+
+    async fn removed(&self) -> bool {
+        // A stopped owner still has limits. Only an unfiltered roster can prove absence.
+        if matches!(self.owner_module().await, Err(Unanswered::Removed)) {
+            outage(&OUTAGE, false, "no registered budget/v1 provider");
+            true
+        } else {
+            false
+        }
     }
 
     fn rates(&self, provider: &str, model: &str) -> Option<CostSchedule> {

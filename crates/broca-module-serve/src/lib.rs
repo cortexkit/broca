@@ -35,6 +35,8 @@ pub mod consumer_routes;
 pub mod context_management;
 pub mod held_runtime;
 pub mod keep_warm_quota;
+pub mod listing_basis;
+pub mod listing_watch;
 pub mod llm_tools;
 pub mod management_admission;
 pub mod manifest;

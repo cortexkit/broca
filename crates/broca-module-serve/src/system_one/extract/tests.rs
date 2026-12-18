@@ -45,6 +45,7 @@ struct Rig {
     cloudflare: Arc<Cloudflare>,
     export: Arc<SqliteStore>,
     scope: BatchScope,
+    billing: crate::system_one::test_sign_in::Billing,
 }
 
 impl Rig {
@@ -70,6 +71,8 @@ impl Rig {
             row(Some("extraction".into())),
         )]))));
         let export = Arc::new(SqliteStore::open_in_memory().unwrap());
+        let billing =
+            crate::system_one::test_sign_in::Billing::metered(&[workers_ai_tests::VAULTED_ROW]);
         let service = SystemOne::new(
             Arc::new(store),
             "extractor-test",
@@ -82,12 +85,15 @@ impl Rig {
             export.clone(),
             Arc::new(crate::billing_routing::ChargeBasisTable::shipped_defaults()),
         )
-        .with_clairic(Arc::new(provider));
+        .with_clairic(Arc::new(provider))
+        // The extraction tool sends only with a sign-in billed per token.
+        .with_tool_billing(billing.lookup());
         Self {
             service,
             rows,
             cloudflare,
             export,
+            billing,
             scope: BatchScope::Run {
                 agent_id: "agent".into(),
                 run_id: "run".into(),

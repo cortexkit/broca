@@ -515,11 +515,19 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
         executor_impl.with_max_same_account_wait(account_limit_pause.max_same_account_wait);
     let charge_basis_table =
         Arc::new(ChargeBasisTable::from_settings(&settings).map_err(ServeIoError)?);
+    // One log of each sign-in's vault charge-basis answer, shared by the listing cache and
+    // System One's own vault client so neither repeats a line the other already wrote.
+    let charge_basis_log = Arc::new(broca_module_serve::account_routing::ChargeBasisLog::default());
+    let listing_cache = Arc::new(
+        broca_module_serve::account_routing::ListingCache::with_charge_basis_log(Arc::clone(
+            &charge_basis_log,
+        )),
+    );
     executor_impl = executor_impl.with_spend_budget(Arc::new(spend_budget::Client::new(
         plan_conn.clone(),
         broca_protocol::BindIdentity::new(&state_root, "broca", "budget"),
         scope_describer.clone(),
-        charge_basis_table.clone(),
+        listing_cache.clone(),
     )));
     // Local override rows no longer stop startup; they are named here once. Usage facts no
     // longer record them; spending checks and tool admission still resolve through them.
@@ -538,6 +546,12 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     let mut store_key_source: Option<Arc<dyn broca_module_serve::store_key::DeploymentKeySource>> =
         None;
     let mut store_key_listing = None;
+    // The vault's scoped-inventory watch and the listing it keeps current, started once the
+    // registry can tell it when the module stops.
+    let mut scoped_watch: Option<(
+        Arc<dyn broca_module_serve::listing_watch::ScopedWatchSource>,
+        Arc<broca_module_serve::account_routing::ListingCache>,
+    )> = None;
     // System One's provider credentials. Without a vault (the mock provider path) their
     // requests carry none, as every run's do there.
     let mut system_one_credential: Arc<
@@ -557,13 +571,6 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
         // Every credential is read by grant, by credential id. The daemon deliberately never
         // opens the capability-handle file: the vault revokes this module's handles once no
         // placed build reads them, so a handle read here would fail for every run.
-        let charge_basis_log =
-            Arc::new(broca_module_serve::account_routing::ChargeBasisLog::default());
-        let listing_cache = Arc::new(
-            broca_module_serve::account_routing::ListingCache::with_charge_basis_log(Arc::clone(
-                &charge_basis_log,
-            )),
-        );
         store_key_listing = Some(Arc::clone(&listing_cache));
         let addressing = broca_module_serve::VaultAddressing::new(Arc::clone(&listing_cache));
         // A process-global identity for broca's vault calls, not a conversation identity.
@@ -693,6 +700,16 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
             &vault_bind,
             VAULT_READY_TIMEOUT,
         )));
+        // The inventory watch is held on a route of its own, so ending it closes only that route.
+        scoped_watch = Some((
+            Arc::new(broca_subc::VaultClient::new(
+                Arc::clone(&vault_conn),
+                &vault_module,
+                &vault_bind,
+                VAULT_READY_TIMEOUT,
+            )),
+            Arc::clone(&listing_cache),
+        ));
         let client = broca_subc::VaultClient::new(
             vault_conn,
             &vault_module,
@@ -909,11 +926,20 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
             service
         };
         let service = service.with_image_resolver(cerebellum.clone());
-        let service = Arc::new(
-            service
-                .with_export(run_index.as_ref().unwrap().clone(), charge_basis_table)
-                .with_clairic(clairic),
-        );
+        let service = service
+            .with_export(run_index.as_ref().unwrap().clone(), charge_basis_table)
+            .with_clairic(clairic);
+        // Model tools may send only with a sign-in the vault lists as billed per token. Attached
+        // after `with_clairic`, which this rebuilds, and before the tool forks are made, so
+        // every fork inherits it. Without a vault the tools present no credential to check.
+        let service = match &store_key_listing {
+            Some(listing) => {
+                let listing = Arc::clone(listing);
+                service.with_tool_billing(Arc::new(move |id: &str| listing.charge_basis(id)))
+            }
+            None => service,
+        };
+        let service = Arc::new(service);
         startup.finished("classifier_providers");
         // The previous process may still be closing its files, so the release waits a little
         // for a batch owner that holds its lock (see `release_abandoned_within`).
@@ -1067,6 +1093,14 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     registry.set_cache_declarer(Arc::new(
         broca_module_serve::cache_warm::ProviderCacheDeclarer,
     ));
+    // The vault's inventory watch wakes the listing refresher below when the inventory changes.
+    let _scoped_watch = scoped_watch.map(|(source, listing)| {
+        tokio::spawn(broca_module_serve::listing_watch::follow_scoped_watch(
+            source,
+            listing,
+            registry.stopping_signal(),
+        ))
+    });
     // Store recovery has one owner: plain sessions open now, encrypted candidates wait for
     // the deployment key. Neither pass waits for discovery of the session's log.
     let _store_key = {

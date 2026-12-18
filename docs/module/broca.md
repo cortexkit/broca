@@ -560,7 +560,9 @@ How usage is valued, by provider id and then by login method (`apikey`, `oauth`,
 
 The Model Runner ships a table for the common providers. Your entries replace its rows for the
 same provider and method. A pair in neither is `unknown`. The Model Runner records this valuation
-on the usage records it writes.
+on the usage records it writes. A run's spending check doesn't read it: a model step skips the
+Spending Tracker's check only while the vault's current answer says the sign-in it uses is
+covered by a plan.
 
 - Default: no entries
 - Takes effect: restart

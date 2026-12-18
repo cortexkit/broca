@@ -7,6 +7,12 @@ use broca_session_store::session::StoredRecords;
 
 const RECHECK_MS: u64 = 60_000;
 
+pub(super) struct TrackedBudget {
+    run_id: RunId,
+    budget: Arc<RunBudget>,
+    recovered: bool,
+}
+
 pub(super) struct Timer {
     run_id: RunId,
     pause_seq: Option<u64>,
@@ -16,6 +22,7 @@ pub(super) struct Timer {
 /// A read-only view taken at the terminal. Cleanup can keep reading this run after the actor
 /// drains a newer send or closes the write lease.
 struct FinishedSpend<B> {
+    recovered: bool,
     run: Run,
     parts: SharedParts,
     records: Option<StoredRecords<B>>,
@@ -23,7 +30,7 @@ struct FinishedSpend<B> {
 }
 
 impl<B: SessionBackend> FinishedSpend<B> {
-    async fn metered_sign_in(&self, budget: &RunBudget) -> Result<Option<ReleaseAccount>, String> {
+    async fn release_sign_in(&self, budget: &RunBudget) -> Result<Option<ReleaseAccount>, String> {
         let config = broca_session_loop::run::run_config_of_run(&self.run, &self.parts)
             .map_err(|error| format!("read the frozen run config: {error:?}"))?;
         let start = self.run.start.as_ref().ok_or("finished run has no start")?;
@@ -31,13 +38,15 @@ impl<B: SessionBackend> FinishedSpend<B> {
             .scope
             .clone()
             .and_then(|scope| serde_json::from_value(scope).ok());
-        let metered =
-            |selection: &AuthSelection| budget.metered(selection, config.billed_provider());
+        let metered = |selection: &AuthSelection| budget.needs_check(selection);
         let read_selection = |value: &serde_json::Value| {
             serde_json::from_value::<AuthSelection>(value.clone())
                 .map_err(|error| format!("read a frozen sign-in: {error}"))
         };
 
+        // A plan may have changed while we were down. If no sign-in still looks
+        // metered, the run id and a recorded sign-in can recover the old hold.
+        let mut fallback = None;
         for selection in [
             config.auth_selection.clone(),
             start
@@ -52,9 +61,12 @@ impl<B: SessionBackend> FinishedSpend<B> {
             if metered(&selection) {
                 return Ok(Some(ReleaseAccount { scope, selection }));
             }
+            if self.recovered && fallback.is_none() {
+                fallback = Some(selection);
+            }
         }
         if self.run.refrozen_auth.is_none() {
-            return Ok(None);
+            return Ok(fallback.map(|selection| ReleaseAccount { scope, selection }));
         }
 
         // The first and last accounts need not be the only accounts the run used. Walk its
@@ -79,7 +91,9 @@ impl<B: SessionBackend> FinishedSpend<B> {
                             return Ok(Some(ReleaseAccount { scope, selection }));
                         }
                     }
-                    Record::RunStart(start) if start.run_id == self.run.run_id => return Ok(None),
+                    Record::RunStart(start) if start.run_id == self.run.run_id => {
+                        return Ok(fallback.map(|selection| ReleaseAccount { scope, selection }));
+                    }
                     _ => {}
                 }
             }
@@ -90,15 +104,27 @@ impl<B: SessionBackend> FinishedSpend<B> {
 }
 
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
-    pub(super) fn budget_for(&mut self, run_id: &RunId) -> Option<Arc<RunBudget>> {
-        if let Some((_, budget)) = self.spend_budget.as_ref().filter(|(id, _)| id == run_id) {
-            return Some(budget.clone());
+    pub(super) fn budget_for(
+        &mut self,
+        run_id: &RunId,
+        mode: StoreRunMode,
+    ) -> Option<Arc<RunBudget>> {
+        if let Some(tracked) = self
+            .spend_budget
+            .as_ref()
+            .filter(|item| item.run_id == *run_id)
+        {
+            return Some(tracked.budget.clone());
         }
         let budget = Arc::new(RunBudget::new(
             self.executor.spend_budget()?,
             self.key.clone(),
         ));
-        self.spend_budget = Some((run_id.clone(), budget.clone()));
+        self.spend_budget = Some(TrackedBudget {
+            run_id: run_id.clone(),
+            budget: budget.clone(),
+            recovered: mode != StoreRunMode::Fresh,
+        });
         Some(budget)
     }
 
@@ -117,20 +143,25 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let budget = if self
             .spend_budget
             .as_ref()
-            .is_some_and(|(id, _)| id == run_id)
+            .is_some_and(|item| item.run_id == *run_id)
         {
-            self.spend_budget.take().map(|(_, budget)| budget)
+            self.spend_budget
+                .take()
+                .map(|item| (item.budget, item.recovered))
         } else if finished.is_some() {
             // Some ends (such as an expired restart pause) have no executor job.
             self.executor
                 .spend_budget()
-                .map(|owner| Arc::new(RunBudget::new(owner, self.key.clone())))
+                .map(|owner| (Arc::new(RunBudget::new(owner, self.key.clone())), true))
         } else {
             None
         };
-        let Some(budget) = budget else { return };
+        let Some((budget, recovered)) = budget else {
+            return;
+        };
         let source = finished.filter(|_| !budget.has_hold()).map(|run| {
             Arc::new(FinishedSpend {
+                recovered,
                 run: run.clone(),
                 parts: self.parts.clone(),
                 records: self
@@ -161,7 +192,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                             // The backend's read futures run on one thread, like the detached
                             // reader we use to build the media index.
                             tokio::task::spawn_blocking(move || {
-                                futures::executor::block_on(source.metered_sign_in(&budget))
+                                futures::executor::block_on(source.release_sign_in(&budget))
                             })
                             .await
                             .map_err(|error| {
@@ -178,12 +209,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// Live snapshots can show a card opening or closing after the pause. The stream and bus
     /// keep the evidence from the pause record so replay at the same cursor stays identical.
     pub(super) fn live_spend_limit(&self) -> Option<SpendLimitReached> {
-        let (id, budget) = self.spend_budget.as_ref()?;
+        let tracked = self.spend_budget.as_ref()?;
         let run = self.session.operations().run.as_ref()?;
-        (run.run_id == id.0
+        (run.run_id == tracked.run_id.0
             && run.finished.is_none()
             && run.paused == Some(PauseReason::SpendLimit))
-        .then(|| budget.latest())
+        .then(|| tracked.budget.latest())
         .flatten()
     }
 
@@ -229,7 +260,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             return;
         }
         self.spend_limit_timer = match self.spend_boundary().await {
-            Ok(Some((run_id, pause_seq, first))) if self.budget_for(&run_id).is_some() => {
+            Ok(Some((run_id, pause_seq, first)))
+                if self
+                    .budget_for(&run_id, StoreRunMode::RecheckSpendLimit)
+                    .is_some() =>
+            {
                 let now = (self.now_ms)();
                 let resets_at_ms = self.live_spend_limit().unwrap_or(first).limit.resets_at_ms;
                 Some(Timer {

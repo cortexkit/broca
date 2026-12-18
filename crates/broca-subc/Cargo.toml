@@ -44,6 +44,8 @@ async-trait.workspace = true
 futures.workspace = true
 base64 = "=0.22.1"
 sha2.workspace = true
+# The vault's `auth.watch_scoped` notice decoder and tracker, shared with every vault client.
+cortexkit-claustrum-client.workspace = true
 
 [dev-dependencies]
 broca-module = { path = "../broca-module" }

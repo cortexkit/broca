@@ -342,7 +342,9 @@ async fn main() -> Result<(), String> {
             ProviderReply::WorkersAiError { status, .. } => format!(
                 "{name}: HTTP {status} in {elapsed} ms read as a Workers AI error, which this client never returns"
             ),
-            ProviderReply::Credential(message) | ProviderReply::CredentialUnavailable(message) => {
+            ProviderReply::Credential(message)
+            | ProviderReply::CredentialUnavailable(message)
+            | ProviderReply::Unbillable(message) => {
                 format!("{name}: credential unavailable ({message}); nothing sent")
             }
         };

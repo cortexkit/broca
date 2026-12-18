@@ -69,7 +69,24 @@ impl Extractor {
             }
             serde_json::to_string(&row.input_rate_nanos).expect("the input rate encodes")
         };
+        // The sign-in Clairic would send with must be billed per token as well. A stored batch
+        // reaching here has no outcome yet, so it would send again.
+        self.tool_clairic()?;
         Ok(ToolAdmission { frozen_row })
+    }
+
+    /// The Clairic client the extraction tool sends with (see `SystemOne::tool_provider`). It is
+    /// refused unless its sign-in is billed per token; otherwise it is bound to a credential that
+    /// checks each secret it reads again.
+    pub(super) fn tool_clairic(&self) -> Result<Arc<WorkersAi>, Refusal> {
+        match self
+            .service
+            .tool_credential(self.clairic.credential_id(), self.clairic.credential())
+        {
+            Ok(None) => Ok(self.clairic.clone()),
+            Ok(Some(source)) => Ok(Arc::new(self.clairic.with_source(source))),
+            Err(reason) => Err(unbillable(&reason)),
+        }
     }
 
     fn tool_request(&self, params: &str) -> Result<ExtractRequest, Refusal> {
@@ -254,6 +271,15 @@ fn tool_outcome(
             "the extraction tool result could not be encoded",
         ))
     })
+}
+
+/// The extraction tool's refusal when Clairic's sign-in is not billed per token.
+pub(super) fn unbillable(reason: &str) -> Refusal {
+    cortexkit_llm_tools::errors::refusal(
+        COST_UNPRICEABLE,
+        format!("the model tool requires a sign-in billed per token: {reason}"),
+    )
+    .expect("the contract classifies cost_unpriceable")
 }
 
 fn item_refusal(error: &ItemError) -> Refusal {

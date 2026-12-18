@@ -365,7 +365,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             }
         }
         let job = StoreRunJob {
-            spend_budget: self.budget_for(&run_id),
+            spend_budget: self.budget_for(&run_id, mode),
             req,
             auth,
             control,

@@ -230,7 +230,14 @@ impl CredentialSource for Vaulted {
             hosts: loopback_hosts(),
         }))
     }
+
+    fn vault_id(&self) -> Result<Option<String>, crate::system_one::credential::CredentialError> {
+        Ok(Some(VAULTED_ROW.to_owned()))
+    }
 }
+
+/// The vault row [`Vaulted`] reads, as the vault resolves it.
+pub(super) const VAULTED_ROW: &str = "apikey:cloudflare-workers-ai:resolved";
 
 /// The stand-in Cloudflare server listens on the loopback, so the test credential's record
 /// lists it, as a real record lists the provider's own host.

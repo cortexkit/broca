@@ -9,8 +9,9 @@ use std::sync::Arc;
 
 /// List the vault's credentials now and keep the answer as the latest listing.
 pub async fn refresh_listing(vault: &VaultAuth) -> Option<Arc<ScopedList>> {
+    let ticket = vault.listing.list_ticket();
     match vault.client.list_scoped().await {
-        Ok(listing) => Some(vault.listing.store(listing)),
+        Ok(listing) => Some(vault.listing.store_listed(ticket, listing)),
         Err(error) => {
             tracing::warn!(
                 target: "accounts",

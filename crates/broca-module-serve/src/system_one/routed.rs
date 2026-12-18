@@ -145,6 +145,16 @@ impl Error {
 fn unavailable(message: impl Into<String>) -> Error {
     Error::Routing(Box::new(RoutingRefusal::unavailable(message)))
 }
+
+/// A routed model tool refused because the sign-in it would use is not billed per token, as
+/// the runner refusal [`reject_choice`] reports against the routing decision.
+fn tool_unbilled(reason: &str) -> Value {
+    serde_json::to_value(Refusal::new(
+        errors::ROUTING_REFUSED,
+        format!("the model tool requires a sign-in billed per token: {reason}"),
+    ))
+    .expect("refusal encodes")
+}
 fn contract_error(message: impl Into<String>) -> Error {
     let mut refusal = Refusal::new("internal_error", message);
     refusal.detail.class = cortexkit_role_classifier::errors::ErrorClass::Permanent;
@@ -667,6 +677,20 @@ async fn prepare_admission(
     .await
     .map_err(|_| unavailable("credential listing timed out"))?
     .map_err(unavailable)?;
+    let mut candidates = candidates;
+    if service.role == super::LLM_CLASSIFY_STORE_ROLE {
+        // A model tool offers routing only the sign-ins the vault bills per token, and asks for
+        // no account at all when none is.
+        candidates
+            .accounts
+            .retain(|candidate| service.tool_account_billed(&candidate.credential_id));
+        if candidates.accounts.is_empty() {
+            return Err(Error::Runner(Box::new(tool_unbilled(&format!(
+                "no {} sign-in is billed per token",
+                choice.select.runner.model.provider
+            )))));
+        }
+    }
     let auth = choice.select.runner.auth.as_ref();
     let credential = choice
         .account
@@ -2208,14 +2232,32 @@ async fn dispatch(
             service.routing_ready(request.model.as_deref()).await?;
         }
         let id = token()?;
-        let pending = prepare_admission(
+        let pending = match prepare_admission(
             service,
             &choice,
             &id,
             &request.batch_id,
             params.len() as u64,
         )
-        .await?;
+        .await
+        {
+            Ok(pending) => pending,
+            // Only a model tool with no sign-in billed per token is refused here as a runner;
+            // nothing was admitted, so the decision is reported and the call refused.
+            Err(Error::Runner(refusal)) => {
+                return reject_choice(
+                    service,
+                    request,
+                    &choice,
+                    previous_choice.as_ref(),
+                    journal,
+                    slots,
+                    *refusal,
+                )
+                .await;
+            }
+            Err(error) => return Err(error),
+        };
         journal.pending_admission = Some(pending.clone());
         save(service, &request.batch_id, journal).await?;
         let client = &service
@@ -2238,6 +2280,32 @@ async fn dispatch(
             )
         }) {
             Ok(account) => {
+                // A model tool sends only with a sign-in billed per token, whatever routing
+                // answered. The admitted account is released and the decision reported.
+                if is_tool && !service.tool_account_billed(&account.account.credential_id) {
+                    release_pending(
+                        service,
+                        &request.batch_id,
+                        journal,
+                        &pending,
+                        Some(&account.admission.id),
+                    )
+                    .await?;
+                    let refusal = tool_unbilled(&format!(
+                        "routing admitted the sign-in {}, which is not billed per token",
+                        account.account.credential_id
+                    ));
+                    return reject_choice(
+                        service,
+                        request,
+                        &choice,
+                        previous_choice.as_ref(),
+                        journal,
+                        slots,
+                        refusal,
+                    )
+                    .await;
+                }
                 if let Err(error) = check_admission(&pending, &account) {
                     release_pending(
                         service,
@@ -2287,9 +2355,15 @@ async fn dispatch(
             .pin(&choice.model)
             .ok_or_else(|| internal_refusal("frozen model has no adapter"))?
             .clone();
+        let source = routing.credentials.source(&account.account.credential_id);
+        let source = if is_tool {
+            service.tool_account_source(source)
+        } else {
+            source
+        };
         pin.provider = pin
             .provider
-            .with_credential(routing.credentials.source(&account.account.credential_id))
+            .with_credential(source)
             .ok_or_else(|| internal_refusal("the adapter cannot bind a routed credential"))?;
         journal.pending_admission = None;
         let run_index = journal.runs.len();
@@ -2819,6 +2893,16 @@ async fn provider_call(
         };
         // The observation and its reset deadline must use the same refusal receipt time.
         let received_at_ms = (service.clock)();
+        if let super::ProviderReply::Unbillable(reason) = &reply {
+            // A model tool's credential gate refused the sign-in before this attempt was sent,
+            // so there is no attempt to observe. On the first attempt the item was never
+            // dispatched at all; a later one follows an attempt that did reach the provider.
+            if attempt == 1 {
+                let run = &mut journal.runs[run_index];
+                run.dispatched = run.dispatched.saturating_sub(1);
+            }
+            return Err(Error::Runner(Box::new(tool_unbilled(reason))));
+        }
         let mapped = if let super::ProviderReply::Credential(message)
         | super::ProviderReply::CredentialUnavailable(message) = &reply
         {
