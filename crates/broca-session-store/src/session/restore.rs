@@ -342,6 +342,10 @@ fn named_parts(record: &Record) -> &[PartRef] {
         Record::RunStart(start) => &start.setup,
         Record::SetupStub(stub) => &stub.parts,
         Record::SessionRefresh(refresh) => &refresh.setup,
+        Record::SessionAdopted(adopted) => adopted
+            .opening
+            .as_ref()
+            .map_or(&[], |open| open.setup.as_slice()),
         _ => &[],
     }
 }
@@ -377,6 +381,9 @@ fn named_by_state(operations: &Operations) -> Vec<Named> {
             .as_ref()
             .map(|enrolled| Named::Enrollment(enrolled.overlay.clone())),
     );
+    if let Some(opened) = &operations.owner.opened_plan {
+        named.extend(opened.parts.iter().cloned().map(Named::Setup));
+    }
     named
 }
 

@@ -1305,6 +1305,39 @@ message! {
 }
 
 message! {
+    /// Durable receipt for an owner adopting the session, without a transcript ordinal of its own.
+    #[derive(Debug, Clone, PartialEq, Serialize)]
+    pub struct SessionAdopted {
+        1 req send_id: String,
+        2 req plan_identity: String,
+        /// The last committed message when the adoption was accepted, if there was one.
+        3 opt last_ordinal: u64,
+        /// Present only on the adoption that establishes the session's owner and initial plan.
+        4 opt opening: SessionOpening,
+        /// The policy the request carried, not the policy retained by an existing session.
+        5 opt retention_policy: serde_json::Value,
+        /// A successful adoption is durable session activity even when it opens no run.
+        6 opt at_ms: u64,
+        /// Identity of the decoded request plan for exact retries, even if the plan later changes.
+        7 opt request_plan_digest: String,
+    }
+}
+
+message! {
+    /// Scope and setup frozen when an adoption opens a previously unknown session.
+    #[derive(Debug, Clone, PartialEq, Serialize)]
+    pub struct SessionOpening {
+        /// The attested bind principal, in the same form as `RunStart::principal`.
+        1 req principal: serde_json::Value,
+        /// The plain scope stamped on the bind, in the same form as `RunStart::scope`.
+        2 req scope: serde_json::Value,
+        3 rep setup: PartRef,
+        /// The fetched manifest's members that are not in its setup parts.
+        4 req manifest: serde_json::Value,
+    }
+}
+
+message! {
     /// A session refresh was accepted: the new setup, and when it applies.
     #[derive(Debug, Clone, PartialEq, Serialize)]
     pub struct SessionRefresh {
@@ -2491,6 +2524,7 @@ impl Record {
             Record::Delivery(r) => r.written_at_ms,
             Record::Moved(r) => Some(r.source_activity_ms),
             Record::Fork(r) => Some(r.at_ms),
+            Record::SessionAdopted(r) => r.at_ms,
             _ => None,
         }
     }
@@ -2558,6 +2592,7 @@ records! {
         107 Fork,
         108 Retention,
         109 PlanNotes,
+        110 SessionAdopted boxed,
     }
 }
 

@@ -59,9 +59,10 @@ fn baseline_from_view(m: &Module, view: &Session<LocalBackend>) -> BaselineReply
         return BaselineReply::not_yet();
     };
     let mut baseline = facts.baseline;
-    baseline.cache = m
-        .registry
-        .cache_declaration(&facts.first_config)
+    baseline.cache = facts
+        .first_config
+        .as_ref()
+        .and_then(|config| m.registry.cache_declaration(config))
         .map(|d| d.to_wire());
     BaselineReply::ready(baseline)
 }

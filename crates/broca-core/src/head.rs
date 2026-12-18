@@ -67,7 +67,7 @@ pub fn head_senders(
 
 /// What `session.head` tells a caller it may send to the session: every delivery mode for the
 /// session's owner, and for a reserved module the plan names as a sender, the modes and the
-/// interrupt that plan grants it. `None` before the session's first run, and for any other
+/// interrupt that plan grants it. `None` before the session is admitted, and for any other
 /// caller. `ownership` is the session's owner summary and `senders` its plan's senders
 /// ([`head_senders`]), whichever storage keeps the session.
 pub fn head_sender(
@@ -78,7 +78,7 @@ pub fn head_sender(
     modes: &[cortexkit_role_llm_runner::delivery_order::Mode],
 ) -> Option<cortexkit_role_llm_runner::read::HeadSender> {
     use cortexkit_role_llm_runner::{delivery_order, read::HeadSender};
-    if ownership.episodes == 0 {
+    if ownership.episodes == 0 && ownership.scope.is_none() {
         return None;
     }
     if crate::scope_admission::decide_owner_access(ownership, principal, scope).is_ok() {

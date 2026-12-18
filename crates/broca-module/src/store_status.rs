@@ -1787,9 +1787,10 @@ impl StoreRead<'_> {
             ));
         }
         let mut baseline = facts.baseline;
-        baseline.cache = self
-            .registry
-            .cache_declaration(&facts.first_config)
+        baseline.cache = facts
+            .first_config
+            .as_ref()
+            .and_then(|config| self.registry.cache_declaration(config))
             .map(|declaration| declaration.to_wire());
         Ok(broca_wire::BaselineReply::ready(baseline))
     }

@@ -348,19 +348,19 @@ pub(crate) async fn identities<B: SessionBackend>(
 /// `baseline`, which reads the same facts from the session's log).
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct BaselineFacts {
-    /// The scope and principal the session's first run froze; only its owner reads the baseline.
+    /// The scope and principal that admitted the session; only its owner reads the baseline.
     pub first_run: (
         Option<broca_protocol::SessionScope>,
         Option<broca_protocol::BindPrincipal>,
     ),
-    /// The first run's frozen config, whose prompt-cache declaration the reply carries.
-    pub first_config: broca_records::record::RunConfig,
+    /// The first run's frozen config, whose prompt-cache declaration the reply carries after a run.
+    pub first_config: Option<broca_records::record::RunConfig>,
     /// The reply's baseline, without its cache declaration.
     pub baseline: broca_wire::BaselineWire,
 }
 
 /// The baseline facts of `session`, read from its owner and plan folds and the parts its first
-/// run named: `None` before the session's first run. It uses the first run's manifest (or its
+/// run or opening named: `None` before the session is admitted. It uses the initial manifest (or
 /// tools, without one), replaced by the latest prefix rebuild's manifest once there is one,
 /// together with the change counters, the pending and effective changes and the rungs this
 /// runner supports.
@@ -368,16 +368,38 @@ pub(crate) fn baseline<B: SessionBackend>(
     session: &Session<B>,
     parts: &dyn Parts,
 ) -> Result<Option<BaselineFacts>, String> {
-    let Some(first) = session.operations.owner.first_start.as_ref() else {
+    let owner = &session.operations.owner;
+    let first = owner.first_start.as_ref();
+    if first.is_none() && owner.opened_plan.is_none() {
         return Ok(None);
+    }
+    let first_run = if owner.opened_plan.is_some() {
+        (
+            decode(owner.scope.as_ref(), "the opened session's scope")?,
+            decode(
+                owner.first_principal.as_ref(),
+                "the opened session's principal",
+            )?,
+        )
+    } else {
+        (
+            decode(
+                first.and_then(|start| start.scope.as_ref()),
+                "the first run's scope",
+            )?,
+            decode(
+                first.and_then(|start| start.principal.as_ref()),
+                "the first run's principal",
+            )?,
+        )
     };
-    let first_run = (
-        decode(first.scope.as_ref(), "the first run's scope")?,
-        decode(first.principal.as_ref(), "the first run's principal")?,
-    );
-    let admission = broca_session_loop::run::admission_of_start(first, parts)
+    let admission = first
+        .map(|first| broca_session_loop::run::admission_of_start(first, parts))
+        .transpose()
         .map_err(|error| format!("the session's first run's start: {error:?}"))?;
-    let first_config = broca_session_loop::run::run_config_of_start(first, parts)
+    let first_config = first
+        .map(|first| broca_session_loop::run::run_config_of_start(first, parts))
+        .transpose()
         .map_err(|error| format!("the session's first run's config: {error:?}"))?;
     let default = broca_session_store::fold::operations::Plan::default();
     let plan = session.operations.plan.as_ref().unwrap_or(&default);
@@ -386,12 +408,19 @@ pub(crate) fn baseline<B: SessionBackend>(
             let prefix = stored(prefix, parts)?;
             crate::serve::planned_baseline(&prefix)
         }
-        None => match admission.manifest.as_deref() {
+        None if owner.opened_plan.is_some() => {
+            let opened = broca_session_loop::plan::first_manifest(&session.operations, parts)?;
+            crate::serve::planned_baseline(opened.as_deref().ok_or("the opening plan is missing")?)
+        }
+        None => match admission
+            .as_ref()
+            .and_then(|admission| admission.manifest.as_deref())
+        {
             Some(manifest) => crate::serve::planned_baseline(manifest),
             None => broca_wire::BaselineWire::plan_less(
                 admission
-                    .tools
                     .iter()
+                    .flat_map(|admission| admission.tools.iter())
                     .map(|tool| tool.name.clone())
                     .collect(),
                 crate::serve::supported_rungs(),
@@ -417,7 +446,8 @@ pub(crate) fn baseline<B: SessionBackend>(
                 composition_digest: effective.composition_digest.clone(),
                 absent_items: effective.absent_items.clone(),
             });
-    let mid_run_apply = first.declares_mid_run_apply()
+    let mid_run_apply = first
+        .is_some_and(broca_session_store::record::RunStart::declares_mid_run_apply)
         || session
             .operations
             .run

@@ -10,8 +10,9 @@ use broca_records::floor::{
     RECORD_FIELDS_FEATURE_V1 as V1, RECORD_FIELDS_FEATURE_V2 as V2, RECORD_FIELDS_FEATURE_V3 as V3,
     RECORD_FIELDS_FEATURE_V4 as V4, RECORD_FIELDS_FEATURE_V5 as V5, RECORD_FIELDS_FEATURE_V6 as V6,
     RECORD_FIELDS_FEATURE_V7 as V7, ROUTED_CONTEXT_WINDOW_FEATURE as V11,
-    ROUTING_ADMISSION_FEATURE as V13, STOPPED_STEP_USAGE_FEATURE as V9,
-    TOOL_REMOVALS_FEATURE as V12, TOOL_ROUTES_FEATURE, WRITTEN_RECORD_FIELDS_FEATURES,
+    ROUTING_ADMISSION_FEATURE as V13, SESSION_ADOPTED_FEATURE as V14,
+    STOPPED_STEP_USAGE_FEATURE as V9, TOOL_REMOVALS_FEATURE as V12, TOOL_ROUTES_FEATURE,
+    WRITTEN_RECORD_FIELDS_FEATURES,
 };
 use std::any::TypeId;
 use std::collections::BTreeSet;
@@ -175,6 +176,7 @@ const KINDS: &[FloorRow] = &[
     (107, "Fork", V1),
     (108, "Retention", V1),
     (109, "PlanNotes", V1),
+    (110, "SessionAdopted", V14),
 ];
 
 // The existing tool-routes floor covers the routed plan variant, not the record kinds or setup
@@ -252,6 +254,13 @@ fn check_floor(floor: &str) {
 fn mid_run_refresh_floor_is_reader_only() {
     check_floor(V5);
     assert!(!WRITTEN_RECORD_FIELDS_FEATURES.contains(&V5));
+}
+
+#[test]
+fn session_adopted_floor_is_not_raised_on_open() {
+    assert_eq!(V14, "record-fields/v14");
+    check_floor(V14);
+    assert!(!WRITTEN_RECORD_FIELDS_FEATURES.contains(&V14));
 }
 
 #[test]

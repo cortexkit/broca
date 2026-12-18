@@ -117,7 +117,7 @@ pub fn fill_head(
     activity_ms: Option<u64>,
 ) -> Result<(), String> {
     use cortexkit_role_llm_runner::session_retention::{Released, RetentionState};
-    if operations.owner.first_start.is_none() {
+    if operations.owner.first_start.is_none() && operations.owner.opened_plan.is_none() {
         return Ok(());
     }
     let Effective { policy, source } = of_session(operations, class)?;

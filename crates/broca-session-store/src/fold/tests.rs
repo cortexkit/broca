@@ -36,6 +36,7 @@ const DECLARED: &[(&str, &str, &str)] = &[
     ("Operations", "session_usage", "SessionUsage"),
     ("Operations", "plan", "Plan"),
     ("Operations", "enrolled", "Enrollment"),
+    ("Owner", "opened_plan", "ManifestRef"),
     ("Plan", "pending", "PendingChange"),
     ("Plan", "effective", "EffectiveChange"),
     ("Plan", "current", "ManifestRef"),

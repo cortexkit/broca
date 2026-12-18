@@ -97,6 +97,10 @@ pub const TOOL_REMOVALS_FEATURE: &str = "record-fields/v12";
 /// recheck the pause with the saved request.
 pub const ROUTING_ADMISSION_FEATURE: &str = "record-fields/v13";
 
+/// A session can have a frozen owner and plan before its first run. Older readers cannot
+/// tell who is allowed to send or which plan a send must use without a run start.
+pub const SESSION_ADOPTED_FEATURE: &str = "record-fields/v14";
+
 /// Feature names this build accepts from session logs, store cuts and session moves.
 pub const KNOWN_FEATURES: &[&str] = &[
     RECORD_FIELDS_FEATURE_V1,
@@ -112,6 +116,7 @@ pub const KNOWN_FEATURES: &[&str] = &[
     ROUTED_CONTEXT_WINDOW_FEATURE,
     TOOL_REMOVALS_FEATURE,
     ROUTING_ADMISSION_FEATURE,
+    SESSION_ADOPTED_FEATURE,
     SESSION_STORAGE_FEATURE,
     TOOL_ROUTES_FEATURE,
 ];

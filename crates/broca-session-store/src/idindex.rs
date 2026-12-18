@@ -72,6 +72,8 @@ crate::values! {
         7 PrefixFlushSendId,
         /// The generation of a refresh a run start applied, named by that application.
         8 AppliedGeneration,
+        /// The `send_id` of a `session.adopt`.
+        9 AdoptSendId,
     }
 }
 
@@ -86,6 +88,7 @@ impl IdKind {
             IdKind::RefreshPolicySendId => 6,
             IdKind::PrefixFlushSendId => 7,
             IdKind::AppliedGeneration => 8,
+            IdKind::AdoptSendId => 9,
         }
     }
 }
@@ -163,6 +166,7 @@ pub fn record_ids(record: &Record) -> Vec<(IdKind, String)> {
             push(IdKind::RefreshPolicySendId, Some(&policy.send_id));
         }
         Record::PrefixFlush(flush) => push(IdKind::PrefixFlushSendId, Some(&flush.send_id)),
+        Record::SessionAdopted(adopted) => push(IdKind::AdoptSendId, Some(&adopted.send_id)),
         Record::RefreshApplied(applied) => {
             push(
                 IdKind::AppliedGeneration,

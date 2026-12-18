@@ -71,7 +71,13 @@ pub struct OwnershipChecks {
 impl OwnershipChecks {
     pub(crate) fn project(ownership: SessionOwnershipV1) -> Self {
         let first = ownership.first_episode.as_ref();
-        let frozen = first.and_then(|first| first.plan.as_deref());
+        let opened = ownership
+            .latest_manifest
+            .as_ref()
+            .map(|plan| plan.frozen_plan());
+        let frozen = opened
+            .as_ref()
+            .or_else(|| first.and_then(|first| first.plan.as_deref()));
         let first_senders = frozen
             .map(|frozen| {
                 broca_core::admission::plan_senders(&frozen.plan)
@@ -363,7 +369,8 @@ fn ownership(
     first: Option<&FirstEpisodeV1>,
 ) -> Result<SessionOwnershipV1, String> {
     let Some(first) = first.filter(|first| {
-        !operations.owner.awaiting_import_admission()
+        operations.owner.opened_plan.is_none()
+            && !operations.owner.awaiting_import_admission()
             && operations
                 .owner
                 .first_start

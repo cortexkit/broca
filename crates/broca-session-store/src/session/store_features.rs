@@ -61,6 +61,10 @@ pub(super) fn record_has_routes(record: &Record) -> bool {
         Record::RunStart(start) => &start.setup,
         Record::SetupStub(stub) => &stub.parts,
         Record::SessionRefresh(refresh) => &refresh.setup,
+        Record::SessionAdopted(adopted) => match &adopted.opening {
+            Some(opening) => &opening.setup,
+            None => return false,
+        },
         Record::QueuedSend(queued) => {
             if queued.receipt.as_ref().is_some_and(receipt_has_routes) {
                 return true;

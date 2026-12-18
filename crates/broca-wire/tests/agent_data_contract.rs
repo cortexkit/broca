@@ -81,7 +81,7 @@ fn broca_describe_names_its_agent_owned_wal_store() {
             r#""stores":[{"name":"broca/session-wals","sync_class":"agent"}],"#,
             r#""external":false,"archive":true,"#,
             r#""formats":{"writes":{"broca-session":"broca/record-fields-v8"},"#,
-            r#""reads":["broca/record-fields-v1","broca/record-fields-v2","broca/record-fields-v3","broca/record-fields-v4","broca/record-fields-v5","broca/record-fields-v6","broca/record-fields-v7","broca/record-fields-v8","broca/record-fields-v9","broca/record-fields-v10","broca/record-fields-v11","broca/record-fields-v12","broca/record-fields-v13"]}}"#
+            r#""reads":["broca/record-fields-v1","broca/record-fields-v2","broca/record-fields-v3","broca/record-fields-v4","broca/record-fields-v5","broca/record-fields-v6","broca/record-fields-v7","broca/record-fields-v8","broca/record-fields-v9","broca/record-fields-v10","broca/record-fields-v11","broca/record-fields-v12","broca/record-fields-v13","broca/record-fields-v14"]}}"#
         )
     );
 }

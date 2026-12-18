@@ -38,16 +38,17 @@ impl<B: broca_session_store::backend::SessionBackend + Send + Sync + 'static> su
         send_id: Option<&str>,
     ) -> bool {
         cache.is_none()
-            || self
-                .session
-                .operations()
-                .owner
-                .first_start
-                .as_ref()
-                .is_none_or(|first| {
-                    first.run_id == run_id.0
-                        && send_id.is_some_and(|id| first.send_id.as_deref() == Some(id))
-                })
+            || (self.session.operations().owner.opened_plan.is_none()
+                && self
+                    .session
+                    .operations()
+                    .owner
+                    .first_start
+                    .as_ref()
+                    .is_none_or(|first| {
+                        first.run_id == run_id.0
+                            && send_id.is_some_and(|id| first.send_id.as_deref() == Some(id))
+                    }))
     }
 
     /// The cache policy a fresh run starts with. A planned session's comes from the plan the

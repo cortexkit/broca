@@ -3398,7 +3398,7 @@ impl ServeHandler for crate::LineageRegistry {
     async fn plan_state(&self, session: &LineageKey) -> PlanState {
         match self.optional_bind_checks(session).await {
             None => PlanState::Unknown,
-            Some(checks) if checks.owner.episodes == 0 || !checks.has_first_episode => {
+            Some(checks) if !checks.has_first_episode && checks.first_plan_identity.is_none() => {
                 PlanState::NotAdmitted
             }
             Some(checks) => PlanState::Admitted {

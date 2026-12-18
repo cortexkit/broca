@@ -2613,11 +2613,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// its start names; `None` for a session admitted without a plan, or with no run yet. Shared
     /// with every other holder of the same manifest.
     fn frozen_manifest(&self) -> Result<Option<Arc<broca_records::record::PlanManifest>>, String> {
-        let Some(first) = self.session.operations().owner.first_start.as_ref() else {
-            return Ok(None);
-        };
-        broca_session_loop::run::frozen_manifest(first, &self.parts)
-            .map_err(|error| format!("the session's first run start: {error:?}"))
+        broca_session_loop::plan::first_manifest(self.session.operations(), &self.parts)
     }
 
     /// What a later send's plan is checked against once the session takes a refresh, as defined
@@ -3045,8 +3041,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         start.prepared.tools_were_omitted = tools_were_omitted;
         start.prepared.send_disabled_tools =
             start.request.tools.as_ref().is_some_and(Vec::is_empty);
-        let first_run = self.session.operations().owner.needs_admission();
-        if !first_run {
+        let owner = &self.session.operations().owner;
+        let needs_admission = owner.needs_admission();
+        let first_run = needs_admission || owner.episodes == 0;
+        if !needs_admission {
             let (manifest, applies, rebuild_point, plan_notes, history_reconcile) = self
                 .run_plan(
                     &start.request.model,
@@ -3247,7 +3245,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         &self,
     ) -> Result<Option<broca_core::scope_admission::ScopeReservation>, String> {
         match &self.registry {
-            Some(registry) if self.session.operations().owner.episodes == 0 => {
+            Some(registry)
+                if self.session.operations().owner.episodes == 0
+                    && self.session.operations().owner.opened_plan.is_none() =>
+            {
                 registry.scope_reservation(&self.key).await
             }
             _ => Ok(None),

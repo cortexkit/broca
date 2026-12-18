@@ -39,6 +39,8 @@ pub enum FoldError {
     /// A second `CompactionEnrolled`, or one that follows no run start: a session enrolls once,
     /// in its enrolling run's start batch.
     Enrollment(&'static str),
+    /// An adoption's opening facts contradict the ledger.
+    SessionOpening(&'static str),
 }
 
 /// The ledger events that change a run's state but aren't folded yet.
@@ -1257,6 +1259,13 @@ state! {
 }
 
 impl ManifestRef {
+    fn of_opening(opening: &crate::record::SessionOpening) -> Self {
+        Self {
+            parts: opening.setup.clone(),
+            rest: Some(opening.manifest.clone()),
+        }
+    }
+
     /// The manifest `start` froze, as its setup parts from its plan on and the rest its choices
     /// keep; `None` for a run started without a plan.
     pub fn of_start(start: &crate::record::RunStart) -> Option<Self> {
@@ -1661,6 +1670,12 @@ state! {
             reset: "never",
             bound: Bound::Fixed,
         },
+        /// The plan applied when the owner opened this session without a run.
+        8 opt pub opened_plan: ManifestRef => {
+            owner: "admission",
+            reset: "never",
+            bound: Bound::Declared,
+        },
     }
 }
 
@@ -1674,7 +1689,45 @@ impl Owner {
 
     /// Whether the next send freezes the session's first applied manifest.
     pub fn needs_admission(&self) -> bool {
-        self.episodes == 0 || self.awaiting_import_admission()
+        (self.episodes == 0 && self.opened_plan.is_none()) || self.awaiting_import_admission()
+    }
+
+    fn fold_opening(&mut self, adopted: &crate::record::SessionAdopted) -> Result<(), FoldError> {
+        let Some(opening) = &adopted.opening else {
+            return Ok(());
+        };
+        if self.episodes != 0 || self.opened_plan.is_some() || adopted.last_ordinal.is_some() {
+            return Err(FoldError::SessionOpening(
+                "the session was already recorded",
+            ));
+        }
+        let principal: broca_protocol::BindPrincipal =
+            serde_json::from_value(opening.principal.clone())
+                .map_err(|_| FoldError::SessionOpening("invalid opening principal"))?;
+        let scope: broca_protocol::SessionScope = serde_json::from_value(opening.scope.clone())
+            .map_err(|_| FoldError::SessionOpening("invalid opening scope"))?;
+        if scope.flow_id.is_some()
+            || scope.run_id.is_some()
+            || !matches!(principal, broca_protocol::BindPrincipal::Reserved { .. })
+            || scope.owner != principal
+        {
+            return Err(FoldError::SessionOpening(
+                "the principal does not own a plain scope",
+            ));
+        }
+        let manifest = ManifestRef::of_opening(opening);
+        if !manifest.parts.iter().any(|part| part.kind.is_plan())
+            || manifest.plan_identity() != Some(&adopted.plan_identity)
+        {
+            return Err(FoldError::SessionOpening(
+                "the opening does not name its applied plan",
+            ));
+        }
+        self.first_principal = Some(opening.principal.clone());
+        self.principals.push(opening.principal.clone());
+        self.scope = Some(opening.scope.clone());
+        self.opened_plan = Some(manifest);
+        Ok(())
     }
 
     /// Folds one run start's principal and scope into the owner summary the admission rules
@@ -1684,7 +1737,9 @@ impl Owner {
         let principal = start.principal.as_ref();
         let scope = start.scope.as_ref();
         if self.episodes == 0 {
-            self.first_principal = principal.cloned();
+            if self.opened_plan.is_none() {
+                self.first_principal = principal.cloned();
+            }
             self.first_start = Some(start.clone());
         } else if self.awaiting_import_admission() && start.seeded != Some(true) {
             // Keep the import's owner and scope, but future plan/baseline reads must use the
@@ -2132,6 +2187,26 @@ impl Operations {
             _ => {}
         }
         match record {
+            Record::SessionAdopted(adopted) => {
+                if adopted.opening.is_some() && (self.plan.is_some() || !self.queue.is_empty()) {
+                    return Err(FoldError::SessionOpening(
+                        "the session was already recorded",
+                    ));
+                }
+                self.owner.fold_opening(adopted)?;
+                if let Some(opening) = &adopted.opening {
+                    let mut parts = opening.setup.clone();
+                    parts.sort();
+                    self.setup = Some(SetupInForce { parts, model: None });
+                    self.plan = Some(Plan {
+                        current: self.owner.opened_plan.clone(),
+                        ..Plan::default()
+                    });
+                }
+                if self.retention_policy.is_none() {
+                    self.retention_policy.clone_from(&adopted.retention_policy);
+                }
+            }
             Record::Moved(moved) => self.source_lineage.clone_from(&moved.source_lineage),
             // Admission writes at most one of each; were a second written, the first stands, as
             // it was the one in force when the second was.

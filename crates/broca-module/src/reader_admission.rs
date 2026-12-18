@@ -180,19 +180,10 @@ impl ReadPolicy {
     ) -> Result<Self, ServeError> {
         let effective = match latest {
             Some(manifest) => Some(manifest),
-            None => operations
-                .owner
-                .first_start
-                .as_ref()
-                .map(|start| {
-                    broca_session_loop::run::frozen_manifest(start, parts).map_err(|error| {
-                        tracing::warn!(session = %addr, run_id = %start.run_id, error = ?error, "could not read the first run's plan for read admission");
-                        ServeError::Transient("broca could not read this session's plan. Try again.".into())
-                    })
-                })
-                .transpose()
-                ?
-                .flatten(),
+            None => broca_session_loop::plan::first_manifest(operations, parts).map_err(|error| {
+                tracing::warn!(session = %addr, ?error, "could not read the initial plan for read admission");
+                ServeError::Transient("broca could not read this session's plan. Try again.".into())
+            })?,
         };
         Ok(Self::from_plans(
             ownership,
@@ -320,7 +311,8 @@ pub fn decide(
     let ownership = &policy.ownership;
     let current = broca_core::scope_admission::decide_sender_access(
         access.principal.as_ref(),
-        (ownership.episodes > 0).then_some(ownership.first_principal.as_ref()),
+        (ownership.episodes > 0 || ownership.scope.is_some())
+            .then_some(ownership.first_principal.as_ref()),
     );
     let invalid_plan = |error| {
         tracing::warn!(%session, send_id = ?access.send.as_ref().map(|(_, id)| id), ?error, "decode the stored read policy");

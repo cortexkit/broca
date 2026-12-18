@@ -82,6 +82,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let conversation = &self.session.conversation;
         operations.run.is_none()
             && operations.owner.episodes == 0
+            && operations.owner.opened_plan.is_none()
             && operations.queue.is_empty()
             && operations.view_accepted.is_none()
             && conversation.placed == 0

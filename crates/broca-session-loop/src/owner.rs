@@ -73,6 +73,9 @@ pub fn ownership_with_plan(
     parts: &dyn crate::parts::Parts,
 ) -> Result<SessionOwnershipV1, String> {
     let mut summary = ownership_with_first_episode(&operations.owner, parts)?;
+    if operations.owner.opened_plan.is_some() {
+        summary.latest_manifest = crate::plan::first_manifest(operations, parts)?;
+    }
     if crate::plan::refreshed(operations) {
         summary.session_change_recorded = true;
         summary.sender_admission = Some(broca_core::admission::SenderAdmissionV1 {

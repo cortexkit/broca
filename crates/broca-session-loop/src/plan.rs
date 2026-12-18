@@ -71,10 +71,16 @@ fn accepted(operations: &Operations) -> Option<&ManifestRef> {
     operations.plan.as_ref()?.accepted.as_ref()
 }
 
-fn first_manifest(
+/// The session's initial applied plan, whether established by adoption or a run start.
+pub fn first_manifest(
     operations: &Operations,
     parts: &dyn Parts,
 ) -> Result<Option<Arc<broca_records::record::PlanManifest>>, String> {
+    if let Some(opened) = &operations.owner.opened_plan {
+        return crate::run::stored_manifest(opened, parts)
+            .map(Some)
+            .map_err(|error| format!("the session's opening plan: {error:?}"));
+    }
     let Some(first) = operations.owner.first_start.as_ref() else {
         return Ok(None);
     };
