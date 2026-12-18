@@ -44,6 +44,12 @@
 //! never resent after possible delivery. `run_finished` also ends the run's lease in routing,
 //! so broca never sends `route.account_release`.
 
+#[path = "account_routing_model_retired.rs"]
+mod model_retired;
+pub use model_retired::{
+    admitted_target, fork_model_retired_body, model_retired_body, AdmittedTarget, MODEL_RETIRED,
+};
+
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1515,13 +1521,21 @@ fn check_account_tier(params: &Value, chosen: Option<&str>) -> Result<(), String
     Ok(())
 }
 
+/// The provider and model names `route.account_for` gives routing: the account route's when the
+/// run has one, else the run's own `provider` and `model`.
+fn admitted_names<'a>(
+    account_route: Option<&'a broca_protocol::request::AccountRoute>,
+    provider: &'a str,
+    model: &'a str,
+) -> (&'a str, &'a str) {
+    account_route.map_or((provider, model), |route| {
+        (route.provider.as_str(), route.model.as_str())
+    })
+}
+
 /// The `route.account_for` params, in routing's field names.
 pub fn account_for_params(request: &AccountForRequest<'_>) -> Value {
-    let (provider, model) = request
-        .account_route
-        .map_or((request.provider, request.model), |route| {
-            (route.provider.as_str(), route.model.as_str())
-        });
+    let (provider, model) = admitted_names(request.account_route, request.provider, request.model);
     let mut params = json!({
         "provider": provider,
         "model": model,
@@ -1998,7 +2012,10 @@ impl RoutingClient {
     /// stays pending until delivery; other observations are not retried here.
     pub async fn observe(&self, params: Value) {
         let deadline = tokio::time::Instant::now() + OBSERVE_BUDGET;
-        if params["kind"] == "transient_backoff" || params["kind"] == "credential_refused" {
+        if params["kind"] == "transient_backoff"
+            || params["kind"] == "credential_refused"
+            || params["kind"] == MODEL_RETIRED
+        {
             match tokio::time::timeout_at(deadline, self.transport.observe_backoff_supported())
                 .await
             {
@@ -2038,6 +2055,24 @@ impl RoutingClient {
                 failed => {
                     self.counters.bump("observe_failed");
                     tracing::warn!(target: "accounts", ?failed, "cannot discover routing's observe_credential_refused group; credential report dropped");
+                    return;
+                }
+            }
+        }
+        if params["kind"] == MODEL_RETIRED {
+            // Only a positive declaration lets the report out: a router that doesn't declare
+            // the group, or whose description can't be read in time, gets nothing.
+            match tokio::time::timeout_at(
+                deadline,
+                self.capability(cortexkit_role_routing::capabilities::OBSERVE_MODEL_RETIRED),
+            )
+            .await
+            {
+                Ok(crate::routing_capabilities::CapabilitySupport::Declared) => {}
+                Ok(crate::routing_capabilities::CapabilitySupport::NotDeclared) => return,
+                failed => {
+                    self.counters.bump("observe_failed");
+                    tracing::warn!(target: "accounts", ?failed, "cannot discover routing's observe_model_retired group; model retirement report dropped");
                     return;
                 }
             }
@@ -3047,6 +3082,8 @@ enum ReportEvent {
         account_id: String,
         credential_id: String,
     },
+    /// The model routing admitted the run for, and the names it admitted it under.
+    AdmittedTarget(AdmittedTarget),
     Attempt {
         wal_seq: u64,
         attempt: Box<ModelAttempt>,
@@ -3148,6 +3185,9 @@ impl RunReporter {
             // move's offer); unknown for a run resumed after a restart, which then names what the
             // attempt's own record holds, if that names an account.
             let mut routed: Option<ServedOn> = None;
+            // The model this run's admission was asked for, once the executor names it; an
+            // attempt's model retirement is reported only for that model.
+            let mut admitted_target: Option<AdmittedTarget> = None;
             let mut latest_headers: Option<BTreeMap<String, String>> = None;
             let mut last_failed_attempt_at_ms: Option<u64> = None;
             while let Some(event) = rx.recv().await {
@@ -3160,6 +3200,13 @@ impl RunReporter {
                             credential_id,
                             account: Some(account_id),
                         })
+                    }
+                    ReportEvent::AdmittedTarget(target) => {
+                        // Only this run's own admission was asked for its model: a run that
+                        // reuses an earlier run's admission names that run's id instead.
+                        if admission_id == self::admission_id(&run_id) {
+                            admitted_target = Some(target);
+                        }
                     }
                     ReportEvent::Started { wal_seq } => {
                         let Some(id) =
@@ -3296,6 +3343,11 @@ impl RunReporter {
                             ),
                         };
                         client.observe(body).await;
+                        if let Some(body) = admitted_target.as_ref().and_then(|target| {
+                            model_retired_body(&id, &admission_id, target, &attempt)
+                        }) {
+                            client.observe(body).await;
+                        }
                     }
                     ReportEvent::Moved {
                         wal_seq,
@@ -3440,6 +3492,13 @@ impl RunReporter {
             account_id,
             credential_id,
         });
+    }
+
+    /// The model routing admitted the run for, under the names it was admitted with: an
+    /// attempt to that model that the provider refused as retired is also reported as
+    /// `model_retired`. Sent before the run's first report; without it no retirement is reported.
+    pub fn admitted_target(&self, target: AdmittedTarget) {
+        let _ = self.tx.send(ReportEvent::AdmittedTarget(target));
     }
 
     /// An attempt's record, at `wal_seq`, sent on the credential `selection` names. The report

@@ -173,6 +173,12 @@ use http_error_body::{
 mod failure;
 #[cfg(test)]
 mod media_refusal_tests;
+mod opencode_gateway;
+#[cfg(test)]
+use opencode_gateway::opencode_go_refusal_log_fields;
+use opencode_gateway::{
+    log_opencode_go_refusal, opencode_go_usage_limit_window, opencode_payment_required,
+};
 mod render_job;
 use failure::{
     attempt_url, check_endpoint_url, read_error_text, redact_account_path, redact_endpoint_error,
@@ -458,6 +464,9 @@ struct PreparedHttpRequest {
     credential_id: Option<String>,
     account_ref: Option<String>,
     wire_model_id: Option<String>,
+    /// The model this request goes to, kept only when it is one whose retired-model refusal
+    /// the transport recognises (see `opencode_gateway::model_retired`). Read only on error.
+    retirement_target: Option<ModelHandle>,
     speed_requested: Option<String>,
     /// A fallback retry, sent at most once: never compressed (so never resent uncompressed), and
     /// any failure but a connection that never opened ends the step.
@@ -493,6 +502,7 @@ impl From<HttpRequest> for PreparedHttpRequest {
             credential_id: None,
             account_ref: None,
             wire_model_id: None,
+            retirement_target: None,
             speed_requested: None,
             send_once: false,
             credit: None,
@@ -1169,6 +1179,9 @@ impl<F: WireFamily + 'static> LiveProvider<F> {
                 .as_ref()
                 .or(opts.target_model.as_ref())
                 .map(|model| model.provider_module_id.clone()),
+            retirement_target: opencode_gateway::retirement_target(
+                routed_model.as_ref().or(opts.target_model.as_ref()),
+            ),
             subscription_auth: self.subscription_auth,
             media_renderer: self.media_renderer.read().unwrap().clone(),
             media_render_tags: self.media_render_tags.load(Ordering::Relaxed),
@@ -4136,6 +4149,13 @@ async fn drive_http_attempt(
             None => error,
         };
         let observed_at_ms = clock.now_ms();
+        trace.account_observation.model_retired = opencode_gateway::model_retired(
+            request.retirement_target.as_ref(),
+            request.wire_model_id.as_deref(),
+            code,
+            &text,
+            observed_at_ms,
+        );
         let (error, observed_window) = match request.family {
             Some(family) => {
                 let error = classify_chatgpt_upstream_key_rejection(family, code, &text, error);
@@ -5121,29 +5141,6 @@ fn classify_other_account_limit(
     }
 }
 
-const OPENCODE_GO_LIMIT_WINDOWS: [&str; 3] = ["5 hour", "weekly", "monthly"];
-
-/// OpenCode Go's documented-in-source 429 uses a typed body code, a named allowance window and
-/// a relative `Retry-After`. A bare rate-limit refusal does not have this complete signature.
-fn opencode_go_usage_limit_window(body: &str) -> Option<String> {
-    let body: Value = serde_json::from_str(body).ok()?;
-    if body.get("type").and_then(Value::as_str) != Some("error")
-        || body.pointer("/error/type").and_then(Value::as_str) != Some("GoUsageLimitError")
-        || body
-            .pointer("/metadata/workspace")
-            .and_then(Value::as_str)
-            .is_none_or(str::is_empty)
-    {
-        return None;
-    }
-    let limit_window = body
-        .pointer("/metadata/limitName")
-        .and_then(Value::as_str)?;
-    OPENCODE_GO_LIMIT_WINDOWS
-        .contains(&limit_window)
-        .then(|| limit_window.to_owned())
-}
-
 fn retry_after_deadline(now: SystemTime, retry_after_secs: Option<f64>) -> Option<u64> {
     let seconds = retry_after_secs.filter(|seconds| seconds.is_finite() && *seconds >= 0.0)?;
     let millis = (seconds * 1_000.0).ceil();
@@ -5153,102 +5150,6 @@ fn retry_after_deadline(now: SystemTime, retry_after_secs: Option<f64>) -> Optio
         u64::MAX
     };
     Some(system_time_millis(now).saturating_add(millis))
-}
-
-const OPENCODE_GO_ERROR_CODES: [&str; 12] = [
-    "AuthError",
-    "GoUsageLimitError",
-    "FreeUsageLimitError",
-    "BlackUsageLimitError",
-    "RateLimitError",
-    "ModelError",
-    "RegionError",
-    "DataPolicyError",
-    "CreditsError",
-    "MonthlyLimitError",
-    "UserLimitError",
-    "MissingSessionID",
-];
-
-fn opencode_go_body_error_code(body: &str) -> Option<&'static str> {
-    let body: Value = serde_json::from_str(body).ok()?;
-    let error = body.get("error")?.as_object()?;
-    let code = error
-        .get("code")
-        .and_then(Value::as_str)
-        .or_else(|| error.get("type").and_then(Value::as_str))?;
-    OPENCODE_GO_ERROR_CODES
-        .iter()
-        .copied()
-        .find(|candidate| *candidate == code)
-}
-
-fn is_opencode_go_request(headers: &[(String, String)]) -> bool {
-    headers
-        .iter()
-        .any(|(name, value)| name.eq_ignore_ascii_case("x-opencode-client") && value == "pi")
-        && headers
-            .iter()
-            .any(|(name, _)| name.eq_ignore_ascii_case("x-opencode-session"))
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct OpenCodeGoRefusalLogFields {
-    status: u16,
-    body_error_code: Option<&'static str>,
-    safe_headers: Vec<(String, String)>,
-}
-
-fn opencode_go_refusal_log_fields(
-    request_headers: &[(String, String)],
-    status: u16,
-    response_headers: &crate::wire::ResponseHeaders,
-    body: &str,
-) -> Option<OpenCodeGoRefusalLogFields> {
-    if !is_opencode_go_request(request_headers) {
-        return None;
-    }
-    const SAFE_HEADERS: [&str; 6] = [
-        "retry-after",
-        "content-type",
-        "x-request-id",
-        "request-id",
-        "server",
-        "cf-ray",
-    ];
-    let safe_headers = SAFE_HEADERS
-        .iter()
-        .filter_map(|name| {
-            response_headers
-                .get(name)
-                .map(|value| ((*name).to_owned(), value.to_owned()))
-        })
-        .collect();
-    Some(OpenCodeGoRefusalLogFields {
-        status,
-        body_error_code: opencode_go_body_error_code(body),
-        safe_headers,
-    })
-}
-
-fn log_opencode_go_refusal(
-    request_headers: &[(String, String)],
-    status: u16,
-    response_headers: &crate::wire::ResponseHeaders,
-    body: &str,
-) {
-    let Some(fields) =
-        opencode_go_refusal_log_fields(request_headers, status, response_headers, body)
-    else {
-        return;
-    };
-    tracing::warn!(
-        target: "provider",
-        http_status = fields.status,
-        body_error_code = fields.body_error_code.unwrap_or("unrecognized"),
-        response_headers = ?fields.safe_headers,
-        "OpenCode Go request refused"
-    );
 }
 
 /// Meta's Muse subscription quota refusal is an account wall, not a short rate limit: its HTTP
@@ -5521,50 +5422,6 @@ fn xai_spending_limit_reached(
     } else {
         None
     }
-}
-
-/// OpenCode's hosted gateways (Zen at `https://opencode.ai/zen/...` and Go at
-/// `https://opencode.ai/inference/go/...`) refuse a request from an account with no funds left
-/// with HTTP 402 Payment Required, for example
-/// `{"error":{"type":"server_error","message":"Upstream request failed: Insufficient account funds"}}`.
-/// The body's `error.type` is a generic `server_error` that also labels one-off upstream
-/// failures, so on its own it would let routing retry the same empty account. The status is the
-/// structured signal, so the decision keys on status 402 and the OpenCode endpoint, never on the
-/// message wording. Other hosts' 402s keep their own classification (OpenRouter's, for one, is a
-/// request its credit cannot pay for, not an empty balance).
-///
-/// Like the other `billing_exhausted` refusals it is permanent with no reset: the balance stays
-/// empty until someone tops it up, so re-sending within the run cannot succeed.
-fn opencode_payment_required(
-    request_url: &str,
-    status: u16,
-    error: ProviderError,
-) -> ProviderError {
-    if status != 402 || !is_opencode_gateway_url(request_url) {
-        return error;
-    }
-    ProviderError {
-        refusal: None,
-        class: ErrorClass::Permanent,
-        provider_code: Some(BILLING_EXHAUSTED.to_string()),
-        resets_at_ms: None,
-        resets_at_source: None,
-        limit_window: None,
-        account_ref: None,
-        credential_id: None,
-        affordable_max_tokens: None,
-        account_continue: None,
-        ..error
-    }
-}
-
-/// Whether a request URL points at OpenCode's Zen or Go gateway.
-fn is_opencode_gateway_url(request_url: &str) -> bool {
-    let Ok(url) = reqwest::Url::parse(request_url) else {
-        return false;
-    };
-    url.host_str() == Some("opencode.ai")
-        && (url.path().starts_with("/zen/") || url.path().starts_with("/inference/go/"))
 }
 
 /// Inception documents HTTP 402 as "billing inactive or quota exceeded"

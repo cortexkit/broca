@@ -917,6 +917,23 @@ and never includes `retry_at_ms`. It is sent only when the router declares
 `observe_credential_refused` and its prerequisite `observe_backoff`; resettable account limits
 and transient rate limits keep their existing reports.
 
+When OpenCode Go (`opencode-go`) refuses an attempt with HTTP 410 and the structured
+`error.type` `ModelDeprecated`, broca also sends `model_retired` after that attempt's own report
+and before `run_finished`. Only that exact status and code on a request for an `opencode-go`
+model counts. A body whose `error.code` or top-level `type` disagrees does not count, and neither
+does any other status, code, provider or message. The report is sent only when the attempt went
+to the model this run's own routing admission was asked for. A fallback model, a static pick, or
+an earlier run's reused admission sends nothing. The report names `admission_id`, the `provider`
+and `model` exactly as `route.account_for` named them (the account route's names when the run
+has one), `provider_code: "ModelDeprecated"`, `status: 410` and the refusal's receipt time
+`observed_at_ms`. Its stable event id is the attempt's with `:model_retired` appended. An optional
+display-only `replacement` is included only when the message is exactly `Model <wire id> has
+been deprecated. Use <model> instead.`, names the attempted wire model, and suggests a plain
+model id. A message in that wording naming another model sends no report. The message itself
+is never sent. The report goes out only when the router positively declares
+`observe_model_retired` and its prerequisite `observe_backoff`. An undeclared, unreadable or
+slow description sends nothing, and the attempt and end reports go out unchanged.
+
 An exactly identified subscription spending or credit wall is instead reported through
 `route.account_observe` as `account_limit_exhausted` with `limit_window: "credit"`.
 Broca includes reset timing only when the provider supplied it; no reset is invented for a

@@ -107,8 +107,22 @@ impl LiveLoopExecutor {
 
         // Keep all post-admission failures inside this boundary so even a render or vault
         // failure releases the fork's admission before returning to its manager.
-        let outcome = self.send_fork(&job).await;
+        let mut retired = None;
+        let outcome = self.send_fork(&job, &mut retired).await;
         if let (Some(routing), Some((account, credential))) = (routing, &admitted_account) {
+            // A provider's statement that the admitted model is retired is reported under the
+            // fork's own admission, before that admission is released.
+            let config = &job.base.config;
+            if let Some(body) = retired.and_then(|attempt| {
+                broca_module_serve::account_routing::fork_model_retired_body(
+                    &job.admission_id,
+                    &config.model,
+                    config.account_route.as_ref(),
+                    &attempt,
+                )
+            }) {
+                routing.observe(body).await;
+            }
             let released = routing
                 .finish_fork(&job.admission_id, &job.run_id, Some((account, credential)))
                 .await;
@@ -146,9 +160,12 @@ impl LiveLoopExecutor {
             .await
     }
 
+    /// Sends the fork's step. `retired` receives the first attempt the provider refused as a
+    /// retired model, if any.
     async fn send_fork(
         &self,
         job: &broca_module::executor::ForkCallJob,
+        retired: &mut Option<Box<broca_protocol::ModelAttempt>>,
     ) -> broca_module::executor::ForkCallOutcome {
         use broca_module::executor::{ForkCallOutcome, ForkCallRefusal};
         let config = &job.base.config;
@@ -237,7 +254,7 @@ impl LiveLoopExecutor {
                 "the frozen base no longer renders to its recorded digest".into(),
             ));
         }
-        fork_step(provider.as_ref(), job).await
+        fork_step_noting(provider.as_ref(), job, retired).await
     }
 }
 
@@ -316,9 +333,20 @@ fn fork_account_params(
     params
 }
 
+#[cfg(test)]
 async fn fork_step(
     provider: &dyn broca_core::Provider,
     job: &broca_module::executor::ForkCallJob,
+) -> broca_module::executor::ForkCallOutcome {
+    fork_step_noting(provider, job, &mut None).await
+}
+
+/// Runs the fork's one step. `retired` receives the first of its attempts that carries a
+/// provider's retired-model statement; the outcome is the same either way.
+async fn fork_step_noting(
+    provider: &dyn broca_core::Provider,
+    job: &broca_module::executor::ForkCallJob,
+    retired: &mut Option<Box<broca_protocol::ModelAttempt>>,
 ) -> broca_module::executor::ForkCallOutcome {
     use broca_module::executor::ForkCallOutcome;
     use broca_protocol::{FinishReason, NormalizedEvent, ProviderControl};
@@ -397,6 +425,11 @@ async fn fork_step(
                     &streamed,
                     usage,
                 );
+            }
+            NormalizedEvent::Control(ProviderControl::AttemptFinished { attempt })
+                if retired.is_none() && attempt.account_observation.model_retired.is_some() =>
+            {
+                *retired = Some(Box::new(attempt));
             }
             NormalizedEvent::Control(ProviderControl::Error { error, .. }) => {
                 return ForkCallOutcome::ModelFailed {

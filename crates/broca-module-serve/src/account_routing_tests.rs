@@ -12,6 +12,9 @@ use std::sync::atomic::AtomicUsize;
 #[path = "account_routing_transport_tests.rs"]
 mod transport_tests;
 
+#[path = "account_routing_model_retired_tests.rs"]
+mod model_retired_tests;
+
 #[test]
 fn routing_admission_golden_matches_the_live_parameter_builder() {
     use broca_session_store::record::Record;
@@ -2705,6 +2708,7 @@ fn attempt_with_headers_matches_routings_pinned_body() {
                 ("anthropic-ratelimit-unified-fallback-percentage", "0.12345"),
             ]),
             limit: None,
+            model_retired: None,
         },
     );
     assert_eq!(
@@ -2744,6 +2748,7 @@ fn account_limit_exhausted_uses_receipt_time_not_attempt_end() {
                 resets_at_source: Some("retry_after".into()),
                 limit_window: None,
             }),
+            model_retired: None,
         },
     );
     observed.ts_ms = 19_000;
@@ -2778,6 +2783,7 @@ fn account_limit_exhausted_matches_routings_pinned_body() {
             failure_received_at_ms: None,
             ratelimit_headers: BTreeMap::new(),
             limit: Some(limit.clone()),
+            model_retired: None,
         },
     );
     observed.ts_ms = (NOW + 1_000) as u64;
@@ -2861,6 +2867,7 @@ fn headers_pass_through_unknown_names_and_odd_values_verbatim() {
             failure_received_at_ms: None,
             ratelimit_headers: odd.clone(),
             limit: None,
+            model_retired: None,
         },
     );
     let body = attempt_body("e", "adm", &observed, None);
@@ -3502,6 +3509,7 @@ async fn an_attempt_is_reported_only_once_its_record_is_durable_and_in_order() {
             failure_received_at_ms: None,
             ratelimit_headers: headers(&[("anthropic-ratelimit-unified-5h-utilization", "0.25")]),
             limit: None,
+            model_retired: None,
         },
     );
     let second = attempt(Some(200), AttemptAccountObservation::default());

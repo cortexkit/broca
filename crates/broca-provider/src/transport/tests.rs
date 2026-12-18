@@ -80,6 +80,10 @@ mod request_invalid {
     include!("../transport_request_invalid_tests.rs");
 }
 
+mod model_retired {
+    include!("../transport_model_retired_tests.rs");
+}
+
 mod credential_hosts {
     include!("../transport_credential_hosts_tests.rs");
 }
@@ -120,6 +124,7 @@ async fn assert_offloaded_render_matches_direct<F>(
         cache_session: None,
         request_shapes: Some(request_shapes.clone()),
         cache_provider: None,
+        retirement_target: None,
         subscription_auth: false,
         media_renderer: None,
         media_render_tags: false,
@@ -174,6 +179,7 @@ fn measure_ordinary_request_capture_cost() {
             cache_session: None,
             request_shapes,
             cache_provider: None,
+            retirement_target: None,
             subscription_auth: false,
             media_renderer: None,
             media_render_tags: false,
@@ -344,6 +350,7 @@ async fn render_job_builds_tool_name_map_once() {
                 cache_session: None,
                 request_shapes: None,
                 cache_provider: None,
+                retirement_target: None,
                 subscription_auth: false,
                 media_renderer: None,
                 media_render_tags: false,
@@ -1029,6 +1036,7 @@ fn legacy_render_keeps_billing_only_metadata_absent() {
         cache_session: None,
         request_shapes: None,
         cache_provider: None,
+        retirement_target: None,
         subscription_auth: false,
         media_renderer: None,
         media_render_tags: false,

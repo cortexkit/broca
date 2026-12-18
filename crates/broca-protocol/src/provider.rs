@@ -482,6 +482,28 @@ pub struct AttemptAccountObservation {
     /// Present only when this attempt ended in an account-limit refusal: the reset and window
     /// fields the refusal recorded.
     pub limit: Option<AttemptAccountLimit>,
+    /// Present only when the provider refused this attempt saying, in its structured error, that
+    /// the model the attempt was sent to is retired.
+    pub model_retired: Option<AttemptModelRetired>,
+}
+
+/// A provider's structured statement that the model an attempt was sent to is retired, as the
+/// transport recognised it. Only exact, provider-specific refusals produce one; the message text
+/// itself is never kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttemptModelRetired {
+    /// The model the attempt was sent to, as the run names it, not the provider's wire id.
+    pub target: crate::request::ModelHandle,
+    /// The HTTP status the refusal arrived with.
+    pub status: u16,
+    /// The provider's structured error code, exactly as it was received.
+    pub provider_code: &'static str,
+    /// When this process received the refusal, in Unix milliseconds.
+    pub observed_at_ms: u64,
+    /// The model the provider suggested instead, for display only. Present only when the
+    /// provider's message matched its known wording exactly, named the attempted wire model, and
+    /// the suggestion is a well-formed model id.
+    pub replacement: Option<String>,
 }
 
 /// The prefix of Anthropic's subscription rate-limit response headers.

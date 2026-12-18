@@ -18,6 +18,9 @@ pub(super) struct RenderJob<F: WireFamily + 'static> {
     pub(super) cache_session: Option<Arc<cache_runtime::Session>>,
     pub(super) request_shapes: Option<broca_core::request_shape::RequestShapes>,
     pub(super) cache_provider: Option<String>,
+    /// The step's target model when its retired-model refusal is recognised; see
+    /// [`super::opencode_gateway::retirement_target`].
+    pub(super) retirement_target: Option<ModelHandle>,
     pub(super) subscription_auth: bool,
     pub(super) media_renderer: Option<Arc<broca_core::provider::MediaRequestRenderer>>,
     pub(super) media_render_tags: bool,
@@ -239,6 +242,7 @@ impl<F: WireFamily + 'static> RenderJob<F> {
             request.account_ref = context.account_ref.clone();
         }
         request.wire_model_id = Some(self.frozen.wire_model_id.clone());
+        request.retirement_target = self.retirement_target;
         request.cache_model = self
             .cache_provider
             .map(|provider| format!("{provider}/{}", self.frozen.wire_model_id));

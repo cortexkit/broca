@@ -74,6 +74,7 @@ pub mod quota;
 pub use broca_protocol::provider::NormalizedEvent;
 pub use google_rpc::GOOGLE_TOS_VIOLATION;
 pub use normalize::{AnthropicNormalizer, NormalizeError};
+pub use opencode_go::recognises_model_retirement;
 pub use request_invalid::safe_provider_subcode;
 pub use safe_provider_code::safe_provider_code;
 

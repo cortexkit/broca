@@ -4,6 +4,14 @@ pub(crate) const PI_CLIENT_VERSION: &str = "1.4.0";
 // Update the pinned Node runtime with the Pi version; this Rust process never launches Node.
 const PI_NODE_RUNTIME: &str = "node/v24.11.1";
 
+/// Whether broca recognises a provider's structured statement that a model is retired, for a
+/// model of provider module `provider_module_id`. Only OpenCode Go's is known. The transport
+/// looks for the statement, and an admission names its model for the report, only when this
+/// holds, so requests and runs on every other provider do no extra work.
+pub fn recognises_model_retirement(provider_module_id: &str) -> bool {
+    provider_module_id == "opencode-go"
+}
+
 /// Identity headers shared by OpenCode Go's Anthropic, Gemini, Chat, and Responses routes.
 pub(crate) fn request_headers(frozen: &FrozenRenderConfig) -> Vec<(String, String)> {
     let Some(session_id) = &frozen.opencode_go_session_id else {

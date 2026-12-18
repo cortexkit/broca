@@ -3739,6 +3739,19 @@ impl LiveLoopExecutor {
             served_provider,
             Some(writer.session_id()),
         );
+        if let Some(reporter) = &account_reporter {
+            if let Some(target) = broca_module_serve::account_routing::admitted_target(
+                &account_choice,
+                fresh_episode,
+                &req.model,
+                req.account_route.as_ref(),
+                last_config
+                    .as_ref()
+                    .map(|config| (&config.model, config.account_route.as_ref())),
+            ) {
+                reporter.admitted_target(target);
+            }
+        }
         control.routed_limits = routed_limits;
         req.context_management = Some(episode_context_management);
         let sent = Arc::new(std::sync::Mutex::new(SentCredentials::default()));

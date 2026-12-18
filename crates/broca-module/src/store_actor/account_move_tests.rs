@@ -88,6 +88,7 @@ impl Provider for Walls {
                     resets_at_source: None,
                     limit_window: Some("seven_day".into()),
                 }),
+                model_retired: None,
             }),
         };
         let error = serde_json::from_value(json!({

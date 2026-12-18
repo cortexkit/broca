@@ -174,6 +174,7 @@ fn attempt(ordinal: u32, account: &str, failed: Option<AttemptAccountLimit>) -> 
             failure_received_at_ms: None,
             ratelimit_headers: Default::default(),
             limit: failed,
+            model_retired: None,
         }),
     }
 }

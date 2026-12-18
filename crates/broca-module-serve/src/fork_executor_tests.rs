@@ -727,6 +727,81 @@ async fn fork_model_error_keeps_reported_step_usage() {
     assert_eq!(*reports.lock().unwrap(), vec![usage]);
 }
 
+/// A fork step refused as a retired model: two refused attempts, each carrying the provider's
+/// statement when `retired`, then the step's error.
+struct ForkRetiredProvider {
+    retired: bool,
+}
+
+#[async_trait]
+impl broca_core::Provider for ForkRetiredProvider {
+    fn render_config_blob(&self) -> serde_json::Value {
+        serde_json::Value::Null
+    }
+    fn renderer_version(&self) -> u32 {
+        1
+    }
+    async fn step(
+        &self,
+        _: broca_protocol::StepId,
+        _: &broca_protocol::CallOptions,
+    ) -> mpsc::Receiver<broca_protocol::NormalizedEvent> {
+        use broca_protocol::{NormalizedEvent, ProviderControl};
+        let (tx, rx) = mpsc::channel(3);
+        for ordinal in 0u32..2 {
+            let mut attempt: broca_protocol::ModelAttempt = serde_json::from_value(serde_json::json!({
+                "attempt": ordinal, "request_body_len": 10, "request_body_sha256": "aa",
+                "http_status": 410, "response_body_len": 0, "response_body_sha256": "bb",
+                "ts_ms": 1_000, "outcome": "http_error",
+            }))
+            .unwrap();
+            if self.retired {
+                attempt.account_observation.model_retired =
+                    Some(broca_protocol::AttemptModelRetired {
+                        target: broca_protocol::ModelHandle::new("opencode-go", "muse-spark"),
+                        status: 410,
+                        provider_code: "ModelDeprecated",
+                        observed_at_ms: 900 + u64::from(ordinal),
+                        replacement: None,
+                    });
+            }
+            tx.send(NormalizedEvent::Control(ProviderControl::AttemptFinished { attempt }))
+                .await
+                .unwrap();
+        }
+        tx.send(NormalizedEvent::Control(ProviderControl::Error {
+            error: serde_json::from_value(
+                serde_json::json!({"class":"permanent","message":"gone","status":410}),
+            )
+            .unwrap(),
+            retries_used: 0,
+        }))
+        .await
+        .unwrap();
+        rx
+    }
+}
+
+/// A fork step keeps the first attempt the provider refused as a retired model, for the fork's
+/// own report, and answers exactly as the same step without the statement does.
+#[tokio::test]
+async fn a_fork_step_keeps_its_first_retired_attempt_and_answers_unchanged() {
+    let root = broca_test_support::scratch_root();
+    let job = fork_job(&root, "http://unused.invalid");
+    let mut retired = None;
+    let outcome = fork_step_noting(&ForkRetiredProvider { retired: true }, &job, &mut retired).await;
+    let attempt = retired.expect("the refused attempt is kept");
+    assert_eq!(attempt.attempt, 0);
+    assert_eq!(
+        attempt.account_observation.model_retired.as_ref().map(|retired| retired.observed_at_ms),
+        Some(900)
+    );
+    assert_eq!(outcome, fork_step(&ForkRetiredProvider { retired: false }, &job).await);
+    let mut none = None;
+    fork_step_noting(&ForkRetiredProvider { retired: false }, &job, &mut none).await;
+    assert!(none.is_none());
+}
+
 fn fork_reply_message(blocks: Vec<broca_protocol::content::ContentBlock>) -> broca_protocol::content::AssistantMessage {
     broca_protocol::content::AssistantMessage {
         message_id: broca_protocol::MessageId("fork-reply".into()),

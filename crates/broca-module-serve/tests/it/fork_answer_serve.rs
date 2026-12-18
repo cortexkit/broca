@@ -1338,6 +1338,11 @@ async fn a_finished_answer_follows_the_base_and_a_cut_off_one_does_not() {
     rig.forks.answer(answered("one"));
     rig.ask(1, &fork, "one", "What did you say?").await.unwrap();
     let call = rig.forks.calls()[0].clone();
+    // The target identifies the actual model for routing reports. The rendered digest alone
+    // cannot tell us whether the fork preserved it when rebuilding its base.
+    let target = broca_protocol::ModelHandle::new("stub", "m");
+    assert_eq!(call.base.target_model.as_ref(), Some(&target));
+    assert_eq!(call.request.target_model.as_ref(), Some(&target));
     // The head's reply asked for no tool call, so it ends the base, as an assistant message
     // after the request, and the question follows it.
     assert_eq!(texts(&call.base), [SYSTEM, "hello", "head reply"]);
@@ -1361,6 +1366,8 @@ async fn a_finished_answer_follows_the_base_and_a_cut_off_one_does_not() {
     cut.forks.answer(answered("one"));
     cut.ask(1, &fork, "one", "What did you say?").await.unwrap();
     let call = cut.forks.calls()[0].clone();
+    assert_eq!(call.base.target_model.as_ref(), Some(&target));
+    assert_eq!(call.request.target_model.as_ref(), Some(&target));
     // An answer cut off at the output limit isn't the head's to carry on as it is.
     assert_eq!(texts(&call.base), [SYSTEM, "hello"]);
     assert_eq!(call.base_digest, rendered_digest(&call.base));
