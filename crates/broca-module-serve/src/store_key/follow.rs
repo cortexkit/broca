@@ -181,6 +181,10 @@ impl KeyLoader {
                     Left::Sessions(left) => recover_sessions(&registry, Some(&left)).await,
                     Left::Everything => recover_sessions(&registry, None).await,
                 };
+                // Recovery returns early once stopping begins; don't reopen sessions then.
+                if stopping.is_cancelled() {
+                    break;
+                }
                 self.reopen_refused(&registry).await;
                 on_keys_loaded().await;
             }
@@ -214,6 +218,11 @@ impl KeyLoader {
         for (session, error) in failed {
             if broca_module::store_open::is_key_unavailable(&error) {
                 self.slot.remember_refused(&session);
+            } else if matches!(error, broca_module::registry::OpenError::ModuleStopping) {
+                // Stopping can begin after the loader's last check. The session opens on demand
+                // after the next start, so this is not a failure to report.
+                tracing::info!(target: "session_storage", session = %session.session,
+                    "a session refused before its deployment key loaded waits for the next start: the module is stopping");
             } else {
                 tracing::warn!(target: "session_storage", session = %session.session,
                     "a session refused before its deployment key loaded could not be opened: {error}");
