@@ -505,7 +505,11 @@ struct Shared {
     /// signs it with (see `signed_floor`).
     signed_reasoning: Mutex<HashMap<String, String>>,
     model_id_marker_sessions: Mutex<BTreeSet<String>>,
-    model_holds: Mutex<HashMap<String, Arc<HoldGate>>>,
+    /// Each session's armed model holds, oldest first. A case may arm the next hold before it
+    /// releases the current one (to hold a queued turn's first step), so holds queue instead of
+    /// replacing each other: a request claims the oldest unclaimed hold, and a release releases
+    /// the oldest hold.
+    model_holds: Mutex<HashMap<String, std::collections::VecDeque<Arc<HoldGate>>>>,
     stream_holds: Mutex<HashMap<String, usize>>,
     raw_bodies: Mutex<HashMap<String, Vec<Vec<u8>>>>,
     #[cfg(feature = "test-clock")]
@@ -597,13 +601,14 @@ impl HoldGate {
 
 impl Shared {
     fn claim_model_hold(&self, session: &str) -> Option<Arc<HoldGate>> {
-        let gate = self.model_holds.lock().unwrap().get(session).cloned()?;
-        if gate.claim() {
-            Some(gate)
-        } else {
-            self.model_hold_event(session, "later request passed the already-claimed hold");
-            None
+        let holds = self.model_holds.lock().unwrap();
+        let queue = holds.get(session)?;
+        if let Some(gate) = queue.iter().find(|gate| gate.claim()) {
+            return Some(gate.clone());
         }
+        drop(holds);
+        self.model_hold_event(session, "later request passed the already-claimed hold");
+        None
     }
 
     async fn wait_model_hold(&self, session: &str, gate: &HoldGate, arrival: &'static str) -> bool {
@@ -3880,7 +3885,9 @@ impl LlmRunnerSubject for BrocaSubject {
             .model_holds
             .lock()
             .unwrap()
-            .insert(session.into(), Arc::default());
+            .entry(session.into())
+            .or_default()
+            .push_back(Arc::default());
         self.shared
             .stream_holds
             .lock()
@@ -3894,7 +3901,9 @@ impl LlmRunnerSubject for BrocaSubject {
             .model_holds
             .lock()
             .unwrap()
-            .insert(session.into(), Arc::default());
+            .entry(session.into())
+            .or_default()
+            .push_back(Arc::default());
         self.shared.model_hold_event(session, "armed model hold");
         Ok(())
     }
@@ -3906,7 +3915,7 @@ impl LlmRunnerSubject for BrocaSubject {
             .lock()
             .unwrap()
             .get(session)
-            .cloned()
+            .and_then(|queue| queue.front().cloned())
             .ok_or_else(|| HarnessError::new("no model hold installed"))?;
         tokio::time::timeout(
             Duration::from_secs(30),
@@ -3922,7 +3931,8 @@ impl LlmRunnerSubject for BrocaSubject {
             .model_holds
             .lock()
             .unwrap()
-            .remove(session)
+            .get_mut(session)
+            .and_then(|queue| queue.pop_front())
             .ok_or_else(|| HarnessError::new("no model hold installed"))?;
         self.shared
             .model_hold_event(session, "release requested by case");

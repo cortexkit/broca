@@ -179,13 +179,15 @@ pub(super) async fn observe(
 }
 
 fn replace_hold(subject: &BrocaSubject) -> Result<(), HarnessError> {
-    let replaced = subject
-        .shared
-        .model_holds
-        .lock()
-        .unwrap()
-        .insert(SESSION.into(), Arc::default())
-        .ok_or_else(|| HarnessError::new("no provider hold to replace"))?;
+    let replaced = {
+        let mut holds = subject.shared.model_holds.lock().unwrap();
+        let queue = holds.entry(SESSION.into()).or_default();
+        let replaced = queue
+            .pop_front()
+            .ok_or_else(|| HarnessError::new("no provider hold to replace"))?;
+        queue.push_back(Arc::default());
+        replaced
+    };
     HoldGate::set(&replaced.released, &replaced.released_wake);
     Ok(())
 }

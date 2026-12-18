@@ -1597,7 +1597,11 @@ async fn contract_op_refusal_vectors_bound_served_decode_refusals() {
             .map(|c| c.as_str().unwrap().to_owned())
             .collect::<std::collections::BTreeSet<_>>();
         // Codes added after the base table, each with its own vector file.
-        for additions in ["digest-mismatch.json", "participant-failed.json"] {
+        for additions in [
+            "digest-mismatch.json",
+            "participant-failed.json",
+            "carried-streams.json",
+        ] {
             for addition in vectors(additions)["op_additions"]
                 .as_array()
                 .unwrap()
