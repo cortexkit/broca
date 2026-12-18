@@ -81,13 +81,12 @@ pub(super) async fn serve_adopt<H: ServeHandler + 'static>(
             )
             .await;
         }
-        let checks = [
-            request
-                .check_output_refs(output_refs)
-                .map_err(str::to_owned),
-            cortexkit_role_llm_runner::attribution::check_plan(&request.plan, &[] as &[&str]),
-        ];
-        if let Some(field) = checks.into_iter().find_map(Result::err) {
+        if let Err(error) = broca_module::adopt::check_output_refs(&request, output_refs) {
+            return send_serve_error(writer, ver, channel, epoch, corr, &error).await;
+        }
+        if let Err(field) =
+            cortexkit_role_llm_runner::attribution::check_plan(&request.plan, &[] as &[&str])
+        {
             return send_invalid_params(
                 writer,
                 ver,

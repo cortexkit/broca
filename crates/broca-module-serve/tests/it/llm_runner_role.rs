@@ -2159,6 +2159,14 @@ fn keyed(send_id: &str, extra: serde_json::Value) -> serde_json::Value {
 async fn unsupported_output_refs_precedes_plan_overrides_and_never_writes() {
     use cortexkit_role_llm_runner::{capabilities as groups, describe::RoleDescribe, ops};
     let mut rig = Rig::start_with_scopes("unsupported-output-refs").await;
+    // The baseline and subsequent adoption must run as the same attested owner.
+    rig.bind_as(
+        7,
+        Some(subc_protocol::Principal::Reserved {
+            module_id: "prefrontal-core".into(),
+        }),
+    )
+    .await;
     let describe = call(&mut rig, ops::ROLE_DESCRIBE, serde_json::json!({})).await;
     let describe: RoleDescribe = serde_json::from_value(result(&describe)).unwrap();
     assert!(describe.declares(groups::OUTPUT_REFS));
@@ -2180,6 +2188,7 @@ async fn unsupported_output_refs_precedes_plan_overrides_and_never_writes() {
     assert_eq!(result(&baseline)["state"], "active", "baseline send");
     rig.wait_for_finished(1).await;
     rig.wait_idle().await;
+    let items_field = "plan.items[].output_refs";
     // The checks below compare against this head and this log, so nothing they claim to have
     // refused may have written.
     for flag in [true, false] {
@@ -2193,27 +2202,35 @@ async fn unsupported_output_refs_precedes_plan_overrides_and_never_writes() {
                 "model":{"provider":"fake","model":"fake"},
                 "tools":[],"plan":plan.clone()
             }),
+            items_field,
         )];
         if describe.declares(groups::SESSION_CHANGE) {
             requests.push((
                 ops::SESSION_REFRESH,
                 serde_json::json!({"plan":plan.clone(),"policy":"immediately","generation":1}),
+                items_field,
             ));
         }
         if describe.declares(groups::ADOPT) {
             requests.push((
                 ops::SESSION_ADOPT,
                 serde_json::json!({"plan":plan,"send_id":format!("unsupported-adopt-{flag}")}),
+                items_field,
+            ));
+            requests.push((
+                ops::SESSION_ADOPT,
+                serde_json::json!({
+                    "plan":{"tool_items":[{"output_refs":flag}]},
+                    "send_id":format!("unsupported-adopt-tools-{flag}")
+                }),
+                "plan.tool_items[].output_refs",
             ));
         }
-        for (method, params) in requests {
+        for (method, params, field) in requests {
             let reply = call(&mut rig, method, params).await;
             let error = refusal(&reply);
             assert_eq!(error["code"], "invalid_params", "{method}: {error}");
-            assert_eq!(
-                error["detail"]["field"], "plan.items[].output_refs",
-                "{method}: {error}"
-            );
+            assert_eq!(error["detail"]["field"], field, "{method}: {error}");
             assert_eq!(
                 rig.records().await,
                 recorded,

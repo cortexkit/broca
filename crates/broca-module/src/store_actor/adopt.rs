@@ -62,9 +62,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             }
             return Ok(adopt::reply(earlier));
         }
-        request
-            .check_output_refs(output_refs)
-            .map_err(|field| ServeError::PlanRefused(broca_fetch_plan::Refusal::invalid(field)))?;
+        adopt::check_output_refs(&request, output_refs)?;
         cortexkit_role_llm_runner::attribution::check_plan(&request.plan, &[] as &[&str])
             .map_err(|field| ServeError::PlanRefused(broca_fetch_plan::Refusal::invalid(field)))?;
         let frozen = self.frozen_manifest().map_err(ServeError::Transient)?;

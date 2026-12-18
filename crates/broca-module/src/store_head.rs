@@ -211,7 +211,8 @@ pub fn head_reply(facts: HeadFacts) -> broca_wire::HeadResponse {
         .flatten();
     let (first_ordinal, cut) = match model_cut {
         Some((first, cut)) => (Some(first), Some(cut)),
-        None => ((prompt_len > 0).then_some(1), None),
+        // A recorded session has an ordinal origin even before its first message.
+        None => ((updated_at.is_some() || prompt_len > 0).then_some(1), None),
     };
     broca_wire::HeadResponse {
         mode3,

@@ -86,6 +86,21 @@ pub(crate) fn plan_identity(request: &AdoptRequest) -> Result<String, AdoptError
         .map_err(|refusal| ServeError::PlanRefused(refusal).into())
 }
 
+/// Preserve the role's field names for typed item lists, and check the legacy `items`
+/// list that send and refresh also recognize before any plan is applied.
+pub fn check_output_refs(request: &AdoptRequest, advertised: bool) -> Result<(), ServeError> {
+    use broca_fetch_plan::OutputRefsSupport;
+    let plan = serde_json::Value::Object(request.plan.clone());
+    cortexkit_role_llm_runner::output_refs::check_plan(&plan, advertised)
+        .map_err(|field| ServeError::PlanRefused(broca_fetch_plan::Refusal::invalid(field)))?;
+    let support = if advertised {
+        OutputRefsSupport::Supported
+    } else {
+        OutputRefsSupport::Unsupported
+    };
+    broca_fetch_plan::plan::check_output_refs(&plan, support).map_err(ServeError::PlanRefused)
+}
+
 pub(crate) fn reply(receipt: &broca_session_store::record::SessionAdopted) -> AdoptReply {
     let reply = AdoptReply::new(&receipt.plan_identity);
     match receipt.last_ordinal {

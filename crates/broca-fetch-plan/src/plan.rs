@@ -179,7 +179,7 @@ pub enum OutputRefsSupport {
 /// Check every plan item's `output_refs` member before anything else in the plan. Without the
 /// group any member is refused, even `false`; with it, a present member must be a boolean (absent
 /// means false). Either refusal names `plan.items[].output_refs`.
-fn check_output_refs(plan: &Value, support: OutputRefsSupport) -> Result<(), Refusal> {
+pub fn check_output_refs(plan: &Value, support: OutputRefsSupport) -> Result<(), Refusal> {
     if support == OutputRefsSupport::Unsupported {
         return check_unsupported_output_refs(plan);
     }

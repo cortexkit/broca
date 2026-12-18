@@ -132,6 +132,12 @@ async fn adopt_open_uploads_survive_restart_and_reach_the_first_model_request() 
         &rig.request(7, json!({"method":"session.head","params":{}}))
             .await,
     );
+    let snapshot: cortexkit_role_llm_runner::read::HeadMeta =
+        serde_json::from_value(head.clone()).unwrap();
+    assert!(snapshot.snapshot_consistent(), "{head}");
+    assert_eq!(snapshot.first_ordinal, Some(1));
+    assert_eq!(snapshot.last_ordinal, None);
+    assert!(snapshot.updated_at.is_some());
     assert_eq!(head["retention_policy"], policy);
     assert_eq!(head["retention_state"]["source"], "starter");
 
