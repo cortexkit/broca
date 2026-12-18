@@ -44,6 +44,11 @@ struct SourceRow {
     source_mid: String,
     source_entry: u64,
     merged_into: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "broca_protocol::reply_method::deserialize_optional"
+    )]
+    reply_method: Option<broca_protocol::reply_method::ReplyMethod>,
     // Only the Oh My Pi reader can supply these journal facts, never a caller's source map.
     #[serde(skip_deserializing)]
     source_parts: Option<Vec<u32>>,
@@ -111,6 +116,20 @@ pub(super) fn read_source_map(
 }
 
 impl SourceMap {
+    pub(super) fn reply_methods(&self) -> HashMap<&str, &'static str> {
+        self.rows
+            .iter()
+            .filter_map(|row| {
+                // A folded row has no export id. Its method describes neither the merge
+                // target's assistant reply nor the generated tool-result entry.
+                Some((
+                    row.id.as_deref()?,
+                    broca_protocol::reply_method::name(row.reply_method?)?,
+                ))
+            })
+            .collect()
+    }
+
     pub(super) fn with_omp_source_facts(
         mut self,
         mut parts: HashMap<String, Vec<u32>>,

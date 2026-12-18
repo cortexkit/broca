@@ -168,7 +168,7 @@ pub trait Writer {
         false
     }
 
-    fn set_step_rich_ui(&mut self, _stamp: Option<&broca_protocol::RichUiStamp>) {}
+    fn set_step_plan_display(&mut self, _plan: Option<&broca_records::record::PlanManifest>) {}
 
     async fn riding_refresh(
         &self,

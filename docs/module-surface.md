@@ -2322,6 +2322,28 @@ changes only the word applies at the next run start like any refresh, and
 applying it does not by itself make that run a prefix rebuild: the run keeps the
 session's tool definitions and its prompt cache.
 
+### How the reply reached the person
+
+When `role.describe` declares `reply_method`, a plan may name `reply_method: "say"`
+for replies delivered through a message tool, or `reply_method: "text"` for
+answers delivered as final plain text. A runner without the declaration, or one
+given any other value (including `null`), refuses the member as `invalid_params`
+with `detail.field: "plan.reply_method"`. It changes the plan's identity but is
+never sent to the model.
+
+An assistant message keeps the method of the plan under which its step was sent.
+Display rows serve that stamp; `session.read` serves it beside `mid` only with
+`include_reply_method: true`, which requires the declaration. An imported
+assistant message keeps a stamp only if its own source row recorded one. No
+stamp is inferred from the current plan or another message.
+
+`run_started` serves the starting method, `session.head` serves the newest
+step's method as `last_run_reply_method`, and `session.plan_view` serves the
+applied plan's method, not a pending plan's. These members are omitted when
+unknown. A mid-run apply that changes the method sends a durable
+`reply_method_changed` control before the new step's message starts, with
+`reply_method: null` if it cleared the method.
+
 ## 15b. Plan-named readers
 
 Broca declares `app_readers` for sessions kept in the new storage. A plan's optional

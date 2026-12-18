@@ -464,6 +464,15 @@ pub fn parse_plan(plan: &Value, compaction: CompactionSupport) -> Result<Plan, R
 /// word's shape.
 pub const TURN_END_WORD_GROUPS: &[&str] = &[cortexkit_role_llm_runner::capabilities::TURN_END_WORD];
 
+const PLAN_DISPLAY_GROUPS: &[&str] = if broca_protocol::REPLY_METHOD_SERVED {
+    &[
+        cortexkit_role_llm_runner::capabilities::TURN_END_WORD,
+        cortexkit_role_llm_runner::capabilities::REPLY_METHOD,
+    ]
+} else {
+    TURN_END_WORD_GROUPS
+};
+
 /// [`parse_plan`] on a runner whose `output_refs` support is `output_refs`: with
 /// [`OutputRefsSupport::Supported`], a
 /// plan item may carry a boolean `output_refs` member.
@@ -472,7 +481,7 @@ pub fn parse_plan_with(
     compaction: CompactionSupport,
     output_refs: OutputRefsSupport,
 ) -> Result<Plan, Refusal> {
-    parse_new_plan(plan, compaction, output_refs, TURN_END_WORD_GROUPS)
+    parse_new_plan(plan, compaction, output_refs, PLAN_DISPLAY_GROUPS)
 }
 
 /// [`parse_plan_with`] for a runner declaring `declared` groups. A plan carrying
@@ -487,6 +496,8 @@ pub fn parse_new_plan(
 ) -> Result<Plan, Refusal> {
     if let Some(object) = plan.as_object() {
         cortexkit_role_llm_runner::turn_end_word::check_plan(object, declared)
+            .map_err(Refusal::invalid)?;
+        cortexkit_role_llm_runner::reply_method::check_plan(object, declared)
             .map_err(Refusal::invalid)?;
     }
     parse_plan_supporting_routes(
@@ -1187,6 +1198,39 @@ mod unsupported_output_refs_tests {
             );
         }
         parse_plan(&tool_plan(None), CompactionSupport::Supported).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod reply_method_tests {
+    use super::*;
+    use cortexkit_role_llm_runner::capabilities::REPLY_METHOD;
+    use serde_json::json;
+
+    #[test]
+    fn undeclared_reply_method_refuses_the_member_before_other_plan_checks() {
+        let refusal = parse_new_plan(
+            &json!({"reply_method":"say"}),
+            CompactionSupport::Supported,
+            OutputRefsSupport::Supported,
+            &[],
+        )
+        .unwrap_err();
+        assert_eq!(refusal.detail()["field"], "plan.reply_method");
+    }
+
+    #[test]
+    fn declared_reply_method_refuses_every_invalid_value_before_other_plan_checks() {
+        for value in [Value::Null, json!(1), json!({"say":null}), json!("future")] {
+            let refusal = parse_new_plan(
+                &json!({"reply_method":value}),
+                CompactionSupport::Supported,
+                OutputRefsSupport::Supported,
+                &[REPLY_METHOD],
+            )
+            .unwrap_err();
+            assert_eq!(refusal.detail()["field"], "plan.reply_method", "{value}");
+        }
     }
 }
 

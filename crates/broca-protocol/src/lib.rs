@@ -125,6 +125,11 @@ compile_error!("test-attachments is a non-shipping feature");
 /// `fork_callers`, exactly when it is set; without it the member stays uninterpreted.
 pub const FORK_ANSWER_SERVED: bool = true;
 
+/// Whether admission accepts `plan.reply_method` and discovery advertises that support.
+pub const REPLY_METHOD_SERVED: bool = false;
+
+pub mod reply_method;
+
 /// Whether admission accepts new plans with per-tool-item routing.
 pub const TOOL_ROUTES_SERVED: bool = true;
 

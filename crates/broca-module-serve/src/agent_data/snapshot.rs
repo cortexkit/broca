@@ -250,6 +250,7 @@ pub async fn store_snapshot(
                     operations: writer.operations(),
                     calls: &calls,
                     rich_ui: None,
+                    reply_method: None,
                     runner: None,
                 },
             )?;
@@ -414,6 +415,7 @@ mod tests {
                 operations: session.operations(),
                 calls: &Default::default(),
                 rich_ui: None,
+                reply_method: None,
                 runner: None,
             },
         )

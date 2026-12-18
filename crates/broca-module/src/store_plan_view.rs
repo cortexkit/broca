@@ -108,6 +108,7 @@ pub(crate) async fn build<B: SessionBackend>(
             .with_turn_end_word(word)
             .map_err(|member| damaged(format!("the frozen plan's {member} is invalid")))?;
     }
+    reply.reply_method = manifest.reply_method();
     // The contract's own check, so broca never serves a reply its readers refuse to decode.
     reply
         .check()

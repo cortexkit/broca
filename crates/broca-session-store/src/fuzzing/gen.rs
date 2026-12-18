@@ -721,6 +721,7 @@ mod records {
         no_display_facts,
         reasoning_summaries,
         rich_ui,
+        reply_method,
         notices,
         runner_tag_base,
         legacy_view_seq,

@@ -1299,6 +1299,7 @@ mod tests {
                 facts: crate::entries::Tags::default(),
                 calls: Default::default(),
                 rich_ui: None,
+                reply_method: None,
                 runner: None,
                 floor_mid: Default::default(),
             };

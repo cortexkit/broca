@@ -216,6 +216,7 @@ pub fn head_reply(facts: HeadFacts) -> broca_wire::HeadResponse {
     broca_wire::HeadResponse {
         mode3,
         last_run_rich_ui: rich_ui,
+        last_run_reply_method: None,
         last_run_error,
         model,
         service_tier,
@@ -301,28 +302,34 @@ pub(crate) async fn build_with_retry<B: SessionBackend>(
         .map(|latest| frozen_manifest(latest, parts))
         .transpose()?
         .flatten();
-    let newest_stamp =
-        if let Some(start) = latest_start.filter(|start| start.declares_mid_run_apply()) {
-            use broca_session_loop::Writer as _;
-            let applies = session
-                .mid_run_applies(&start.run_id, u64::MAX)
-                .await
-                .map_err(|error| {
-                    StoreHeadError::Setup(format!("read the latest plan apply: {error:?}"))
-                })?;
-            if let Some(applied) = applies.last() {
-                broca_session_loop::run::stored_manifest(applied.manifest(), parts)
-                    .map_err(|error| {
+    let applied_in_run = if let Some(start) =
+        latest_start.filter(|start| start.declares_mid_run_apply())
+    {
+        use broca_session_loop::Writer as _;
+        let applies = session
+            .mid_run_applies(&start.run_id, u64::MAX)
+            .await
+            .map_err(|error| {
+                StoreHeadError::Setup(format!("read the latest plan apply: {error:?}"))
+            })?;
+        if let Some(applied) = applies.last() {
+            Some(
+                broca_session_loop::run::stored_manifest(applied.manifest(), parts).map_err(
+                    |error| {
                         StoreHeadError::Setup(format!("read the latest applied plan: {error:?}"))
-                    })?
-                    .rich_ui
-                    .clone()
-            } else {
-                latest_manifest.and_then(|manifest| manifest.rich_ui.clone())
-            }
+                    },
+                )?,
+            )
         } else {
-            latest_manifest.and_then(|manifest| manifest.rich_ui.clone())
-        };
+            None
+        }
+    } else {
+        None
+    };
+    let newest_stamp = applied_in_run
+        .as_deref()
+        .or(latest_manifest.as_deref())
+        .and_then(|manifest| manifest.rich_ui.clone());
     let senders = broca_session_loop::plan::sender_manifest(operations, parts)
         .map_err(StoreHeadError::Setup)?
         .as_deref()
@@ -382,6 +389,12 @@ pub(crate) async fn build_with_retry<B: SessionBackend>(
             .and_then(|pause| pause.get("resume_not_before_ms"))
             .and_then(serde_json::Value::as_u64),
     });
+    reply.last_run_reply_method = last_run_reply_method(
+        &reply,
+        latest,
+        latest_manifest.as_deref(),
+        applied_in_run.as_deref(),
+    );
     let mut clock = crate::store_awaits::HeadClock::default();
     if let Some(last) = &mut reply.last_run_state {
         let finished = latest
@@ -449,6 +462,24 @@ pub(crate) async fn build_with_retry<B: SessionBackend>(
         clock,
         round,
     })
+}
+
+fn last_run_reply_method(
+    reply: &broca_wire::HeadResponse,
+    latest: Option<&broca_session_store::fold::operations::Run>,
+    start: Option<&broca_records::record::PlanManifest>,
+    latest_step_apply: Option<&broca_records::record::PlanManifest>,
+) -> Option<broca_protocol::reply_method::ReplyMethod> {
+    let state = reply.last_run_state.as_ref()?;
+    let run = latest?;
+    if run.run_id != state.run_id || (run.step_mid.is_none() && run.completed_steps == 0) {
+        return None;
+    }
+    // A pending refresh or one applied for another run cannot change this run's method.
+    // Select the manifest before reading the method: a later apply can clear it.
+    latest_step_apply
+        .or(start)
+        .and_then(|plan| plan.reply_method())
 }
 
 async fn model_cut<B: SessionBackend>(

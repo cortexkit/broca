@@ -130,6 +130,12 @@ pub struct HeadResponse {
     pub mode3: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_run_rich_ui: Option<cortexkit_role_llm_runner::rich_ui::RichUiStamp>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "broca_protocol::reply_method::deserialize_optional"
+    )]
+    pub last_run_reply_method: Option<broca_protocol::reply_method::ReplyMethod>,
     #[serde(skip)]
     pub lineage_id: Option<String>,
     /// The ordinal of the newest message; absent on an empty transcript.
@@ -201,6 +207,7 @@ impl Default for HeadResponse {
         Self {
             mode3: false,
             last_run_rich_ui: None,
+            last_run_reply_method: None,
             lineage_id: None,
             last_ordinal: None,
             first_ordinal: None,
@@ -968,6 +975,7 @@ mod pinned_reply_bytes {
                 service_tier: None,
                 mode3: false,
                 last_run_rich_ui: None,
+                last_run_reply_method: None,
                 last_run_spend_limit: None,
                 model: None,
                 fallback: None,
@@ -1010,6 +1018,7 @@ mod pinned_reply_bytes {
                 service_tier: None,
                 mode3: false,
                 last_run_rich_ui: None,
+                last_run_reply_method: None,
                 last_run_spend_limit: None,
                 model: None,
                 fallback: None,
@@ -1089,6 +1098,7 @@ mod pinned_reply_bytes {
             service_tier: None,
             mode3: false,
             last_run_rich_ui: None,
+            last_run_reply_method: None,
             last_run_spend_limit: None,
             model: None,
             fallback: None,
@@ -1802,6 +1812,7 @@ mod pinned_reply_bytes {
                 service_tier: None,
                 mode3: false,
                 last_run_rich_ui: None,
+                last_run_reply_method: None,
                 last_run_spend_limit: None,
                 model: None,
                 fallback: None,

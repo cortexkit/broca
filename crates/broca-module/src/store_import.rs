@@ -963,6 +963,14 @@ fn newest_of_seed(
 /// time, an earlier message's when the source has none; the step usage the source runner
 /// served; and a user message's notice by the source runner's rule.
 pub fn seed(history: HeadHistory, at: &SeedFacts<'_>) -> Result<Seed, ImportRefusal> {
+    seed_with_source_map(history, at, None)
+}
+
+pub(crate) fn seed_with_source_map(
+    history: HeadHistory,
+    at: &SeedFacts<'_>,
+    source: Option<&move_list::SourceMap>,
+) -> Result<Seed, ImportRefusal> {
     if history.messages.is_empty() {
         return Err(ImportRefusal::new(
             "import_empty",
@@ -999,6 +1007,9 @@ pub fn seed(history: HeadHistory, at: &SeedFacts<'_>) -> Result<Seed, ImportRefu
     let mut media = Vec::new();
     let mut ids = Vec::new();
     let mut high = floor;
+    let reply_methods = source
+        .map(move_list::SourceMap::reply_methods)
+        .unwrap_or_default();
     let mut time: Option<u64> = None;
     // The messages broca makes itself, by index, with the id each is stored under.
     let mut added: Vec<(usize, String)> = Vec::new();
@@ -1125,6 +1136,15 @@ pub fn seed(history: HeadHistory, at: &SeedFacts<'_>) -> Result<Seed, ImportRefu
             no_display_facts: None,
             reasoning_summaries: broca_session_loop::entries::reasoning_summaries(&message.message),
             rich_ui: None,
+            reply_method: if message.message.role == Role::Assistant {
+                message
+                    .mid
+                    .as_deref()
+                    .and_then(|id| reply_methods.get(id))
+                    .map(|&method| method.into())
+            } else {
+                None
+            },
             // An imported message's rides keep only their delivery mode and carrying call.
             notices: Vec::new(),
             runner_tag_base: None,

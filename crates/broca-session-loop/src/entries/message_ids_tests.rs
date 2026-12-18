@@ -106,6 +106,7 @@ fn message_ids_pair_only_the_assistant_with_its_final_entry_facts() {
         },
         view: None,
         rich_ui: None,
+        reply_method: None,
         runner: None,
     };
     let (records, messages) = with_facts_and_messages(batch, &at).unwrap();
@@ -167,6 +168,7 @@ fn message_ids_copy_rebased_facts_not_a_converted_steps_earlier_announcement() {
             },
             view: None,
             rich_ui: None,
+            reply_method: None,
             runner: None,
         },
     )
@@ -245,6 +247,7 @@ fn message_ids_copy_rebased_facts_not_a_converted_steps_earlier_announcement() {
             },
             view: None,
             rich_ui: None,
+            reply_method: None,
             runner: None,
         },
     )

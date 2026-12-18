@@ -89,7 +89,7 @@ mod client_fallback;
 mod live_step;
 mod mid_run;
 mod post_hooks;
-pub use mid_run::tests_mid_run_refresh;
+pub use mid_run::{defers_reply_method_start, tests_mid_run_refresh};
 use post_hooks::{post_assistant, post_tool};
 mod model_step;
 pub(crate) use dispatch::Known;
@@ -2143,6 +2143,7 @@ where
             && !replaying_apply
             && tests_mid_run_refresh(writer.operations(), step_id);
         // A live reentry still checks for a cancel or stop that came while routing ran.
+        let mut deferred_reply_method_start = false;
         let boundary = if entering.is_some() && !ending && !seams.is_accepting_drain() {
             Vec::new()
         } else {
@@ -2160,6 +2161,8 @@ where
                             return batch;
                         }
                         let (started_at_ms, account_ref) = client_fallback::started(&step_clock);
+                        deferred_reply_method_start =
+                            defers_reply_method_start(operations, step_id);
                         let start = Record::StepStart(StepStart {
                             run_id: run_id.clone(),
                             step_id,
@@ -2554,6 +2557,7 @@ where
                     },
                 )?;
                 changed_admission = Some(next);
+                deferred_reply_method_start = false;
             }
         }
         let admission = changed_admission.as_ref().unwrap_or(original_admission);
@@ -2617,6 +2621,9 @@ where
             }
             if let Some(error) = signed_floor::ready(&readiness, seams.provider, admission, &opts) {
                 break Err(StepFailure::Error(Box::new(error), 0, None));
+            }
+            if std::mem::take(&mut deferred_reply_method_start) {
+                mid_run::announce_request_ready(writer, &admission.run_id, step_id).await?;
             }
             if std::mem::take(&mut probe_for_reasoning) {
                 tracing::info!(

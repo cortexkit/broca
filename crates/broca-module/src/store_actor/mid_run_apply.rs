@@ -318,7 +318,12 @@ fn tools_and_system_only(current: &PlanManifest, next: &PlanManifest) -> Result<
             .filter_map(|item| item.get("facts").and_then(|facts| facts.get("model")))
             .cloned()
             .collect::<Vec<_>>();
-        for field in ["tool_items", "system_text_items", "composition_digest"] {
+        for field in [
+            "tool_items",
+            "system_text_items",
+            "composition_digest",
+            "reply_method",
+        ] {
             fields.remove(field);
         }
         if let Some(composition) = fields.get_mut("composition").and_then(Value::as_object_mut) {
@@ -328,7 +333,9 @@ fn tools_and_system_only(current: &PlanManifest, next: &PlanManifest) -> Result<
     };
     Ok(current.declarations == next.declarations
         && other_surfaces(current)? == other_surfaces(next)?
-        && (current.tools != next.tools || current.system_text != next.system_text))
+        && (current.tools != next.tools
+            || current.system_text != next.system_text
+            || current.reply_method() != next.reply_method()))
 }
 
 #[cfg(test)]

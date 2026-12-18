@@ -238,8 +238,8 @@ impl<W: Writer, S: PartStore> Writer for Durable<'_, W, S> {
         self.writer.admit_mid_run_apply()
     }
 
-    fn set_step_rich_ui(&mut self, stamp: Option<&broca_protocol::RichUiStamp>) {
-        self.writer.set_step_rich_ui(stamp);
+    fn set_step_plan_display(&mut self, plan: Option<&broca_records::record::PlanManifest>) {
+        self.writer.set_step_plan_display(plan);
     }
 
     async fn riding_refresh(

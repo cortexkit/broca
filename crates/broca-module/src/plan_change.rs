@@ -554,26 +554,34 @@ pub(crate) fn with_newer_stamp(
 }
 
 /// Whether `applying`, the pending change a run applies, differs from `current`, the manifest it
-/// replaces, only in the plan's `turn_end_word` (llm-runner §9.27) and the identity that covers
-/// it. The word is display data the model never sees, so applying such a change rewrites nothing
+/// replaces, only in the plan's `turn_end_word` or `reply_method` and the identity that covers
+/// them. The model never sees either member, so applying such a change rewrites nothing
 /// the model is sent: the run that applies it is no prefix rebuild and keeps the session's tool
 /// definitions as they are.
-pub(crate) fn changes_only_turn_end_word(
+pub(crate) fn changes_only_display_metadata(
     applying: Option<&PendingState>,
     current: Option<&PlanManifest>,
 ) -> bool {
+    use cortexkit_role_llm_runner::reply_method::PLAN_REPLY_METHOD;
     use cortexkit_role_llm_runner::turn_end_word::PLAN_TURN_END_WORD;
-    /// The manifest split into its word, its plan without the word, and every other field but
-    /// the plan's identity.
-    type Parts = (Option<serde_json::Value>, serde_json::Value, PlanManifest);
+    /// The display members, the rest of the plan, and the rest of the manifest without the identity.
+    type Parts = (
+        [Option<serde_json::Value>; 2],
+        serde_json::Value,
+        PlanManifest,
+    );
     fn split(manifest: &PlanManifest) -> Option<Parts> {
         let mut plan: serde_json::Value =
             serde_json::from_str(manifest.plan.as_json_text()).ok()?;
-        let word = plan.as_object_mut()?.remove(PLAN_TURN_END_WORD);
+        let fields = plan.as_object_mut()?;
+        let display = [
+            fields.remove(PLAN_TURN_END_WORD),
+            fields.remove(PLAN_REPLY_METHOD),
+        ];
         let mut rest = manifest.clone();
         rest.plan = broca_records::record::OpaqueJson::from_json_text("{}").ok()?;
         rest.plan_identity.clear();
-        Some((word, plan, rest))
+        Some((display, plan, rest))
     }
     let (Some(pending), Some(current)) = (applying, current) else {
         return false;
@@ -1366,7 +1374,7 @@ mod tests {
                 policy: "immediately".into(),
                 manifest: Arc::new(next),
             };
-            changes_only_turn_end_word(Some(&pending), Some(current))
+            changes_only_display_metadata(Some(&pending), Some(current))
         };
         let plain = manifest("plain", &["a"], "text");
         let sent = word(&plain, "sent", "sent");
@@ -1390,6 +1398,6 @@ mod tests {
             !only_word(tagged, &plain),
             "another plan member changed too"
         );
-        assert!(!changes_only_turn_end_word(None, Some(&plain)));
+        assert!(!changes_only_display_metadata(None, Some(&plain)));
     }
 }

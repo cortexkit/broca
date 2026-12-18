@@ -1,0 +1,9 @@
+{
+  "source": {"harness":"claude-code","session":"00000000-0000-0000-0000-000000000000"},
+  "rows": [
+    {"id":"msg_6d5b2ff0e599686256d3e440c45fc3951d2a86c98451fb7d7ccc71a2d65424bc","source_mid":"c0c320b63a498bd44b87d692b2b90fbff3f9b59a66fb062a5f8644f71e2b28c6","source_entry":1},
+    {"id":"msg_a6dbe7089a67ae5889f446b1b08f08a0588d88fa53537fafcbe5a8727d4460a7","source_mid":"ad403598f2e35c0a6ec9ef991fc374dda4f28be64495b7a75503fe0ad0e736b6","source_entry":2,"reply_method":"say"},
+    {"id":null,"source_mid":"b648348a4a9bccf6c1bfbb1108d5e81f331d40faa183e6f47268745d07f756a4","source_entry":3,"merged_into":"msg_a6dbe7089a67ae5889f446b1b08f08a0588d88fa53537fafcbe5a8727d4460a7"},
+    {"id":"msg_e5740cf3ee5d1da56be102526b874c6bba934415cc93c5dd2b08b24dc8113e96","source_mid":"eda831241ba04673ae838f81b67a9a001461f9b02221df9f1d7d3e728f59030b","source_entry":4}
+  ]
+}

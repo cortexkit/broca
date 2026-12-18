@@ -47,6 +47,7 @@ pub struct Placed<'w, W> {
     pub calls: OpenCalls,
     /// The Rich UI stamp the run's plan froze, which the run's assistant messages record.
     pub rich_ui: Option<RichUi>,
+    pub reply_method: Option<broca_protocol::reply_method::ReplyMethod>,
     /// The run's own part numbering, which each message's `runner_tag_base` records.
     pub runner: Option<RunnerTags>,
     /// The ordinal, history version and message id of the last entry whose id was looked up by
@@ -292,6 +293,7 @@ impl<W: Writer> Placed<'_, W> {
 pub struct RunFacts {
     facts: Tags,
     rich_ui: Option<RichUi>,
+    reply_method: Option<broca_protocol::reply_method::ReplyMethod>,
     runner: Option<RunnerTags>,
 }
 
@@ -314,6 +316,10 @@ impl RunFacts {
                 .as_ref()
                 .and_then(|manifest| manifest.rich_ui.as_ref())
                 .and_then(rich_ui),
+            reply_method: admission
+                .manifest
+                .as_ref()
+                .and_then(|plan| plan.reply_method()),
             runner,
         }
     }
@@ -325,6 +331,7 @@ impl RunFacts {
             facts: self.facts,
             calls: Default::default(),
             rich_ui: self.rich_ui,
+            reply_method: self.reply_method,
             runner: self.runner,
             floor_mid: Default::default(),
         }
@@ -462,6 +469,7 @@ impl<W: Writer> Writer for Placed<'_, W> {
         let mut first = 0;
         let calls = &self.calls;
         let rich_ui = self.rich_ui.as_ref();
+        let reply_method = self.reply_method;
         let runner = self.runner.as_ref();
         let records = self
             .inner
@@ -479,6 +487,7 @@ impl<W: Writer> Writer for Placed<'_, W> {
                         operations,
                         calls,
                         rich_ui,
+                        reply_method,
                         runner,
                     };
                     match with_facts_and_messages(batch, &placing) {
@@ -546,8 +555,11 @@ impl<W: Writer> Writer for Placed<'_, W> {
         self.inner.admit_mid_run_apply()
     }
 
-    fn set_step_rich_ui(&mut self, stamp: Option<&broca_protocol::RichUiStamp>) {
-        self.rich_ui = stamp.and_then(rich_ui);
+    fn set_step_plan_display(&mut self, plan: Option<&broca_records::record::PlanManifest>) {
+        self.rich_ui = plan
+            .and_then(|plan| plan.rich_ui.as_ref())
+            .and_then(rich_ui);
+        self.reply_method = plan.and_then(|plan| plan.reply_method());
     }
 
     async fn riding_refresh(
@@ -767,6 +779,8 @@ pub struct Placing<'a> {
     pub calls: &'a OpenCalls,
     /// The run's Rich UI stamp (`Placed::rich_ui`).
     pub rich_ui: Option<&'a RichUi>,
+    /// The method of the plan under which this step is sent.
+    pub reply_method: Option<broca_protocol::reply_method::ReplyMethod>,
     /// The run's own part numbering (`Placed::runner`).
     pub runner: Option<&'a RunnerTags>,
 }
@@ -1168,6 +1182,13 @@ pub fn with_facts_and_messages(
                     marks: facts.send.marks.map(Into::into),
                     reasoning_summaries: message.map(reasoning_summaries).unwrap_or_default(),
                     rich_ui: stamped.map(Into::into),
+                    reply_method: if matches!(record, Record::Assistant(_)) {
+                        at.reply_method
+                            .and_then(broca_protocol::reply_method::name)
+                            .map(Into::into)
+                    } else {
+                        None
+                    },
                     runner_tag_base: runner_high,
                     notice: facts.notice.filter(|_| entries).map(Into::into),
                     usage: facts.usage.filter(|_| entries),
@@ -2324,6 +2345,7 @@ mod lifetime_tag_high_tests {
                     no_display_facts: None,
                     reasoning_summaries: Vec::new(),
                     rich_ui: None,
+                    reply_method: None,
                     runner_tag_base: None,
                     legacy_view_seq: None,
                     notices: Vec::new(),
@@ -2500,6 +2522,7 @@ mod send_id_tests {
                         tags: Tags::default(),
                         view: None,
                         rich_ui: None,
+                        reply_method: None,
                         runner: None,
                     },
                 )

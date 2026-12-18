@@ -388,6 +388,21 @@ pub enum FrozenFetchOutcome {
 }
 
 impl PlanManifest {
+    /// Read the method from the verbatim plan rather than inferring it from any fetched tool.
+    pub fn reply_method(&self) -> Option<broca_protocol::reply_method::ReplyMethod> {
+        #[derive(Deserialize)]
+        struct Member {
+            #[serde(
+                default,
+                deserialize_with = "broca_protocol::reply_method::deserialize_optional"
+            )]
+            reply_method: Option<broca_protocol::reply_method::ReplyMethod>,
+        }
+        serde_json::from_str::<Member>(self.plan.as_json_text())
+            .ok()
+            .and_then(|member| member.reply_method)
+    }
+
     /// Even a route-bearing item with no marked tools is a plan an older build cannot admit.
     pub fn has_tool_routes(&self) -> bool {
         !self.route_providers.is_empty()

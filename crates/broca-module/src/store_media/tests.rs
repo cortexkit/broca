@@ -660,6 +660,7 @@ pub(crate) fn facts(ordinal: u64, mid: String) -> Record {
         no_display_facts: None,
         reasoning_summaries: Vec::new(),
         rich_ui: None,
+        reply_method: None,
         notices: Vec::new(),
         runner_tag_base: None,
         legacy_view_seq: None,

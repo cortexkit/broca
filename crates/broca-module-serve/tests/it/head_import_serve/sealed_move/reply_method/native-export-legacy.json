@@ -1,0 +1,8 @@
+{
+  "info":{"agent":"build","cost":0,"id":"ses_e79509fb60b04cdf8019ef83a9e7cf50","location":{"directory":"/synthetic/project"},"model":{"id":"claude-haiku-5-5","providerID":"anthropic"},"projectID":"global","time":{"created":1000000,"updated":1000000},"tokens":{"cache":{"read":0,"write":0},"input":0,"output":0,"reasoning":0}},
+  "messages":[
+    {"id":"msg_6d5b2ff0e599686256d3e440c45fc3951d2a86c98451fb7d7ccc71a2d65424bc","sessionID":"ses_e79509fb60b04cdf8019ef83a9e7cf50","text":"Please check.","time":{"created":2000},"type":"user"},
+    {"agent":"build","content":[{"text":"Checking.","type":"text"},{"executed":false,"id":"toolu_synthetic","name":"echo","state":{"content":[{"text":"hi","type":"text"}],"input":{"text":"hi"},"status":"completed"},"time":{"completed":2000,"created":2000,"ran":2000},"type":"tool"}],"cost":0,"finish":"tool-calls","id":"msg_a6dbe7089a67ae5889f446b1b08f08a0588d88fa53537fafcbe5a8727d4460a7","model":{"id":"claude-haiku-5-5","providerID":"anthropic"},"sessionID":"ses_e79509fb60b04cdf8019ef83a9e7cf50","time":{"completed":2000,"created":2000},"tokens":{"cache":{"read":0,"write":0},"input":0,"output":0,"reasoning":0},"type":"assistant"},
+    {"agent":"build","content":[{"text":"Done.","type":"text"}],"cost":0,"finish":"stop","id":"msg_e5740cf3ee5d1da56be102526b874c6bba934415cc93c5dd2b08b24dc8113e96","model":{"id":"claude-opus-5","providerID":"anthropic"},"sessionID":"ses_e79509fb60b04cdf8019ef83a9e7cf50","time":{"completed":2000,"created":2000},"tokens":{"cache":{"read":0,"write":0},"input":0,"output":0,"reasoning":0},"type":"assistant"}
+  ]
+}

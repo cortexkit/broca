@@ -49,6 +49,45 @@ pub fn tests_mid_run_refresh(
             })
 }
 
+/// Whether to hold the step's message-start announcement until the pending plan is decided.
+/// The loop and the replay projection use the same test at the written StepStart boundary.
+pub fn defers_reply_method_start(
+    operations: &broca_session_store::fold::operations::Operations,
+    step: u64,
+) -> bool {
+    tests_mid_run_refresh(operations, step)
+        && operations.plan.as_ref().is_some_and(|plan| {
+            plan.current
+                .as_ref()
+                .is_some_and(|manifest| manifest.reply_method().is_some())
+                || plan
+                    .pending
+                    .as_ref()
+                    .is_some_and(|pending| pending.manifest.reply_method().is_some())
+        })
+}
+
+pub(super) async fn announce_request_ready<W: Writer>(
+    writer: &mut W,
+    run_id: &str,
+    step: u64,
+) -> Result<(), SessionError> {
+    use broca_session_store::record::{Event, STEP_REQUEST_READY};
+    // Like an ordinary StepStart, this announcement does not add a sync. An actual apply
+    // provides the boundary instead and must be synced before it can change what we serve.
+    writer
+        .append(
+            &[Record::Event(Event {
+                name: STEP_REQUEST_READY.into(),
+                run_id: Some(run_id.into()),
+                body: Some(json!({"step_id":step})),
+            })],
+            false,
+        )
+        .await?;
+    Ok(())
+}
+
 pub(super) fn waits_for_view(
     operations: &broca_session_store::fold::operations::Operations,
 ) -> bool {
@@ -116,11 +155,7 @@ pub(super) async fn apply<W: Writer, P: Provider>(
     state.apply(&mut next, applied);
     state.replay = replay;
     next.mid_run = state;
-    writer.set_step_rich_ui(
-        next.manifest
-            .as_ref()
-            .and_then(|manifest| manifest.rich_ui.as_ref()),
-    );
+    writer.set_step_plan_display(next.manifest.as_deref());
     Ok(Some(next))
 }
 

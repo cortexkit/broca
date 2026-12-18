@@ -8,8 +8,9 @@ use broca_wire::head_import::InstallViewReply;
 
 use super::StoreActor;
 use crate::store_import::{
-    delete_sources, newest_of_entry, page_moves, payload_digest, read_source, reply_of, seed,
-    ImportCommand, ImportRefusal, InstallViewCommand, SeedFacts, StoreCommand, StoreOutcome,
+    delete_sources, newest_of_entry, page_moves, payload_digest, read_source, reply_of,
+    seed_with_source_map, ImportCommand, ImportRefusal, InstallViewCommand, SeedFacts,
+    StoreCommand, StoreOutcome,
 };
 use crate::store_import_stage::ImportStaging;
 
@@ -415,7 +416,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .await
             .map_err(|error| (refused(error), false))?;
         let prefix = staged.message_id_prefix();
-        let mut seed = seed(
+        let mut seed = seed_with_source_map(
             history,
             &SeedFacts {
                 params: facts.params,
@@ -425,6 +426,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 prefix: &prefix,
                 first_seq: staged.next_seq(),
             },
+            facts.move_setup.as_ref().map(|(source, _)| *source),
         )
         .map_err(|refusal| (refusal, false))?;
         let move_list = if let Some(move_setup) = facts.move_setup {

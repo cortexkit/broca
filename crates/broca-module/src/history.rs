@@ -233,6 +233,9 @@ pub fn project(entry: &SessionReadMessage, limits: Option<&Limits>) -> DisplayRo
     row.notice = entry.notice;
     row.keep = entry.keep;
     row.model_fallback.clone_from(&entry.model_fallback);
+    if entry.message.role == Role::Assistant {
+        row.reply_method = entry.reply_method;
+    }
     if let Some(origin) = &entry.message.origin {
         row = row.with_model(format!("{}/{}", origin.provider_module_id, origin.model_id));
     }
@@ -382,6 +385,7 @@ pub async fn read<H: ServeHandler + ?Sized>(
         let mut read = SessionReadRequest::new(session.clone(), Some(from), Some(stop - from));
         read.history_version = Some(head.history_version);
         read.include_rich_ui = request.form() == HistoryForm::Display;
+        read.include_reply_method = request.form() == HistoryForm::Display;
         // Raw history also reports positive sender evidence, but no other opt-in envelope facts.
         read.include_display_facts = true;
         read.max_bytes = Some(broca_wire::READ_MAXIMUM_MAX_BYTES);

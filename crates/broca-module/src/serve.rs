@@ -40,6 +40,7 @@ pub struct SessionReadRequest {
     /// Also return the tool list frozen on the latest episode's `RunStarted`.
     pub include_tools: bool,
     pub include_rich_ui: bool,
+    pub include_reply_method: bool,
     pub include_display_facts: bool,
     /// Continue after a mid only while the history snapshot is unchanged.
     pub after_mid: Option<String>,
@@ -65,6 +66,7 @@ impl SessionReadRequest {
             limit,
             include_tools: false,
             include_rich_ui: false,
+            include_reply_method: false,
             include_display_facts: false,
             after_mid: None,
             history_version: None,
@@ -672,6 +674,7 @@ pub fn session_read_response(
                 client_message_id: None,
                 tool_times: Vec::new(),
                 rich_ui: None,
+                reply_method: None,
                 model_fallback: None,
                 written_at: message.written_at,
                 delivered_as: message

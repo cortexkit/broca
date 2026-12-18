@@ -43,6 +43,7 @@ use std::sync::{Arc, Mutex};
 
 use broca_core::Cursor;
 use broca_diagnostics::{spawn_blocking, JobKind};
+use broca_protocol::caller::ControlUnit;
 use broca_session_store::backend::SessionBackend;
 use broca_session_store::keys::CursorKey;
 use broca_session_store::record::Record;
@@ -144,6 +145,17 @@ impl LiveProjection {
             if unit.visible {
                 let event = Arc::new((cursor, unit.unit, unit.event));
                 match record {
+                    Record::RefreshApplied(apply)
+                        if matches!(
+                            event.2,
+                            Some(cortexkit_role_llm_runner::live::LiveEvent::ReplyMethodChanged(_))
+                        ) =>
+                    {
+                        self.step.apply_reply_method(
+                            apply.at_step.expect("a method change has a step"),
+                            Arc::clone(&event),
+                        );
+                    }
                     Record::RefreshApplied(apply)
                         if matches!(
                             event.2,
@@ -436,20 +448,36 @@ fn publish(
                 return Err(error);
             }
         };
-        for event in events {
-            let changes_stamp = matches!(
+        let releases_step = plan_display_boundary(record)
+            && events
+                .iter()
+                .any(|event| matches!(event.1, Some(ControlUnit::StepStarted { .. })));
+        let changes_stamp = events.iter().any(|event| {
+            matches!(
                 event.2,
-                Some(cortexkit_role_llm_runner::live::LiveEvent::RichUiChanged(_))
-            );
+                Some(
+                    cortexkit_role_llm_runner::live::LiveEvent::RichUiChanged(_)
+                        | cortexkit_role_llm_runner::live::LiveEvent::ReplyMethodChanged(_)
+                )
+            )
+        });
+        for event in events {
             ring.send(LiveItem::Unit(event));
-            if changes_stamp {
-                projection.last_stamp_position = ring.position();
-            }
+        }
+        if changes_stamp || releases_step {
+            // A plan boundary can also release the step's message start. Drain the controls
+            // it published before the plain display lane sends the step's words.
+            projection.last_stamp_position = ring.position();
         }
         projection.answer_attaches(attaches);
         display.ordered_published(seq, std::slice::from_ref(record));
     }
     Ok(())
+}
+
+fn plan_display_boundary(record: &Record) -> bool {
+    matches!(record, Record::RefreshApplied(apply) if apply.at_step.is_some())
+        || matches!(record, Record::Event(event) if event.name == broca_session_store::record::STEP_REQUEST_READY)
 }
 
 /// The subscriptions of one store session, held by its actor.
@@ -1750,11 +1778,12 @@ impl LiveTail {
                     Live::Seeded(projection) => break projection.last_stamp_position,
                     Live::Unseeded => break publisher.ring.position(),
                     Live::Seeding { waiting, .. } => {
-                        // The attach already covers the seed's history. Only applies in the
-                        // unpublished tail could still be missing from the control stream.
-                        if !waiting.iter().any(|(_, records)| records.iter().any(|record| {
-                            matches!(record, Record::RefreshApplied(apply) if apply.at_step.is_some())
-                        })) {
+                        // The attach already covers the seed's history. Only plan boundaries
+                        // in the unpublished tail could be missing from the control stream.
+                        if !waiting
+                            .iter()
+                            .any(|(_, records)| records.iter().any(plan_display_boundary))
+                        {
                             break 0;
                         }
                     }

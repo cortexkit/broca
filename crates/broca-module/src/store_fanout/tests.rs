@@ -96,6 +96,7 @@ async fn before_step_two() -> (Vec<Record>, Record) {
 }
 
 mod ordered_lane;
+mod reply_method;
 mod rich_ui_control;
 
 #[tokio::test]

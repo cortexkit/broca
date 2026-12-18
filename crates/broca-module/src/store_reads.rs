@@ -230,6 +230,7 @@ pub struct PageRequest {
     pub include_display_facts: bool,
     pub include_tools: bool,
     pub include_rich_ui: bool,
+    pub include_reply_method: bool,
 }
 
 impl PageRequest {
@@ -243,6 +244,7 @@ impl PageRequest {
             include_display_facts: req.include_display_facts,
             include_tools: req.include_tools,
             include_rich_ui: req.include_rich_ui,
+            include_reply_method: req.include_reply_method,
         }
     }
 }

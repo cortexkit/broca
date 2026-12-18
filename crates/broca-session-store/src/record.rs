@@ -469,6 +469,18 @@ message! {
         /// predates kept notices refuse the record rather than serve the notice unkept, which
         /// would let a compaction provider drop it.
         26 opt [must] kept_notice: bool,
+        /// Display metadata frozen with the assistant message. Imported messages may carry their
+        /// own source stamp. A reader that predates reply methods can omit it safely.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        27 opt reply_method: Interned<str>,
+    }
+}
+
+impl EntryFacts {
+    pub fn reply_method(&self) -> Option<broca_protocol::reply_method::ReplyMethod> {
+        self.reply_method
+            .as_deref()
+            .and_then(broca_protocol::reply_method::from_name)
     }
 }
 
@@ -2278,6 +2290,11 @@ message! {
         2 req at: CancelPoint,
     }
 }
+
+/// A pending plan could have changed the step's reply method, but no apply supplied its
+/// display boundary. `body.step_id` identifies the step about to send its request. Older
+/// folds ignore this event; it changes no provider, conversation or plan state.
+pub const STEP_REQUEST_READY: &str = "step_request_ready";
 
 message! {
     /// A ledger event whose fields no fold reads individually yet: pauses and resumes, policy waits,

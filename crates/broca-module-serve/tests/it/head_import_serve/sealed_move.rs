@@ -7,6 +7,7 @@ use tokio::io::AsyncWriteExt as _;
 const PAGE: &str = OP_HARNESS_MOVE_LIST_PAGE;
 
 mod imported_display;
+mod reply_method;
 
 fn write_json(path: &Path, value: &Value) -> String {
     let bytes = serde_json::to_vec(value).unwrap();

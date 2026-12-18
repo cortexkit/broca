@@ -184,6 +184,8 @@ pub struct StoreControl {
     assistant_mid: Option<String>,
     /// Whether the current step's start announced its message, so its end finishes it.
     step_started: bool,
+    /// A step with a pending plan waits to announce its message until the reply method is known.
+    deferred_step_start: Option<u64>,
     /// The id of the open batch's tool-results message, while its assistant message is held.
     results_mid: Option<String>,
     started_tools: HashSet<ToolCallId>,
@@ -324,6 +326,7 @@ impl StoreControl {
             assistant_calls: Vec::new(),
             assistant_mid: None,
             step_started: false,
+            deferred_step_start: None,
             results_mid: None,
             started_tools: HashSet::new(),
             calls: HashMap::new(),
@@ -436,6 +439,39 @@ impl StoreControl {
         Ok(())
     }
 
+    fn mid_run_reply_method_change(&self, generation: u64, units: &mut Units<'_>) {
+        let Some(plan) = &self.operations.plan else {
+            return;
+        };
+        let Some(pending) = plan
+            .pending
+            .as_ref()
+            .filter(|plan| plan.generation == generation)
+        else {
+            return;
+        };
+        let previous = plan
+            .current
+            .as_ref()
+            .and_then(|manifest| manifest.reply_method());
+        let method = pending.manifest.reply_method();
+        if previous != method {
+            let event = cortexkit_role_llm_runner::live::ReplyMethodChanged::new(method);
+            units.push_visible(None, Some(LiveEvent::ReplyMethodChanged(event)), true);
+        }
+    }
+
+    fn announce_step_start(&mut self, step_id: u64, units: &mut Units<'_>) {
+        self.deferred_step_start = None;
+        self.step_started = true;
+        units.push(
+            ControlUnit::StepStarted {
+                step_id: StepId(step_id),
+            },
+            message_lifecycle_event(self.assistant_mid.clone(), false),
+        );
+    }
+
     /// Projects the record at `seq`. `next` is the record after it, which a budget firing looks
     /// at to tell whether it placed a reminder.
     pub fn project(
@@ -532,10 +568,11 @@ impl StoreControl {
             Record::RunStart(start) => {
                 self.reset_run();
                 self.held.run_started();
-                let rich_ui = start
+                let manifest = start
                     .run_choices
                     .as_ref()
-                    .and_then(|choices| choices.get("manifest"))
+                    .and_then(|choices| choices.get("manifest"));
+                let rich_ui = manifest
                     .and_then(|manifest| manifest.get("rich_ui"))
                     .and_then(|rich_ui| serde_json::from_value(rich_ui.clone()).ok());
                 let (unit, event) = run_started_unit(
@@ -545,6 +582,9 @@ impl StoreControl {
                         .clone()
                         .map(broca_protocol::SubmissionId),
                     rich_ui,
+                    manifest.and_then(
+                        broca_session_store::fold::operations::ManifestRef::reply_method_in,
+                    ),
                 );
                 units.push(unit, event);
             }
@@ -552,20 +592,44 @@ impl StoreControl {
                 self.step_message = None;
                 self.assistant_calls.clear();
                 self.assistant_mid.clone_from(&start.mid);
-                self.step_started = true;
+                self.step_started = false;
                 self.started_tools.clear();
                 self.calls.clear();
                 self.carriers.clear();
                 self.held.step_started();
-                units.push(
-                    ControlUnit::StepStarted {
-                        step_id: StepId(start.step_id),
-                    },
-                    message_lifecycle_event(start.mid.clone(), false),
-                );
+                if broca_session_loop::run::defers_reply_method_start(
+                    &self.operations,
+                    start.step_id,
+                ) {
+                    self.deferred_step_start = Some(start.step_id);
+                } else {
+                    self.announce_step_start(start.step_id, units);
+                }
             }
             Record::RefreshApplied(applied) if applied.at_step.is_some_and(|step| step > 1) => {
+                self.mid_run_reply_method_change(applied.generation, units);
+                if let Some(step) = self
+                    .deferred_step_start
+                    .filter(|step| Some(*step) == applied.at_step)
+                {
+                    self.announce_step_start(step, units);
+                }
                 self.mid_run_rich_ui_change(applied.generation, units)?;
+            }
+            Record::Event(event)
+                if event.name == broca_session_store::record::STEP_REQUEST_READY =>
+            {
+                if let Some(step) = self.deferred_step_start.filter(|step| {
+                    event
+                        .body
+                        .as_ref()
+                        .and_then(|body| body["step_id"].as_u64())
+                        == Some(*step)
+                        && event.run_id.as_deref()
+                            == self.operations.run.as_ref().map(|run| run.run_id.as_str())
+                }) {
+                    self.announce_step_start(step, units);
+                }
             }
             Record::Assistant(assistant) => {
                 self.step_message = Some(Arc::new(AssistantMessage {
@@ -710,6 +774,7 @@ impl StoreControl {
                             retraction.submission_id.clone(),
                         )),
                         None,
+                        None,
                     );
                     units.push(unit, event);
                     units.plain(ControlUnit::Error {
@@ -803,6 +868,7 @@ impl StoreControl {
     fn reset_run(&mut self) {
         self.end_turn();
         self.step_started = false;
+        self.deferred_step_start = None;
         self.indeterminate.reset_episode();
         self.has_completed_step = false;
         self.final_step_finish_reason = None;

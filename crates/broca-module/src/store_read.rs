@@ -188,6 +188,7 @@ pub struct StorePage {
     pub summaries: crate::serve::RecordedSummaries,
     /// The Rich UI stamp each assistant message's entry facts recorded, by one-based ordinal.
     pub stamps: BTreeMap<u64, broca_protocol::RichUiStamp>,
+    pub reply_methods: BTreeMap<u64, broca_protocol::reply_method::ReplyMethod>,
     /// For each message a run numbered under its computed part-number rules, by zero-based
     /// ordinal: that run's id and the number before the message's first part
     /// (`EntryFacts::runner_tag_base`).
@@ -243,6 +244,7 @@ async fn read_page_with_facts<B: SessionBackend>(
     let mut withheld = std::collections::BTreeSet::new();
     let mut summaries = crate::serve::RecordedSummaries::new();
     let mut stamps = BTreeMap::new();
+    let mut reply_methods = BTreeMap::new();
     let mut numbering = BTreeMap::new();
     let clean_imports = source.clean_imports();
     let mut clean_replies = std::collections::BTreeSet::new();
@@ -297,6 +299,12 @@ async fn read_page_with_facts<B: SessionBackend>(
                     stamps.insert(entry.ordinal, stamp);
                 }
             }
+            if let Some(method) = facts
+                .reply_method()
+                .filter(|_| entry.message.role == Role::Assistant)
+            {
+                reply_methods.insert(entry.ordinal, method);
+            }
             summaries.insert(
                 entry.ordinal - 1,
                 facts
@@ -337,6 +345,7 @@ async fn read_page_with_facts<B: SessionBackend>(
         withheld,
         summaries,
         stamps,
+        reply_methods,
         numbering,
         clean_replies,
     })
@@ -726,6 +735,7 @@ async fn page_from<B: SessionBackend>(
         withheld,
         summaries,
         stamps,
+        reply_methods,
         numbering,
         clean_replies,
     } = read_page_with_facts(source, from_ordinal, request.limit)
@@ -789,6 +799,11 @@ async fn page_from<B: SessionBackend>(
     }
     if request.include_rich_ui {
         crate::serve::apply_rich_ui(&mut response, &stamps);
+    }
+    if request.include_reply_method {
+        for entry in &mut response.messages {
+            entry.reply_method = reply_methods.get(&entry.ordinal).copied();
+        }
     }
     if request.include_display_facts {
         if let Some(session) = source.folded() {

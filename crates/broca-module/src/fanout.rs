@@ -134,6 +134,7 @@ pub(crate) struct StepReplay<T> {
     current: Option<Vec<T>>,
     /// The stamp change still applies to another attempt of this same logical step.
     stamp: Option<(u64, T)>,
+    reply_method: Option<(u64, T)>,
 }
 
 impl<T> Default for StepReplay<T> {
@@ -141,6 +142,7 @@ impl<T> Default for StepReplay<T> {
         Self {
             current: None,
             stamp: None,
+            reply_method: None,
         }
     }
 }
@@ -151,11 +153,20 @@ impl<T: Clone> StepReplay<T> {
         match record {
             S::StepStart(start) => {
                 self.stamp.take_if(|(step, _)| *step != start.step_id);
-                self.current = Some(self.stamp.iter().map(|(_, value)| value.clone()).collect());
+                self.reply_method
+                    .take_if(|(step, _)| *step != start.step_id);
+                self.current = Some(
+                    self.reply_method
+                        .iter()
+                        .chain(&self.stamp)
+                        .map(|(_, value)| value.clone())
+                        .collect(),
+                );
             }
             S::RunStart(_) | S::RunEnd(_) => {
                 self.current = None;
                 self.stamp = None;
+                self.reply_method = None;
             }
             S::BatchEnd(_) | S::Pause(_) => {
                 self.current = None;
@@ -173,6 +184,11 @@ impl<T: Clone> StepReplay<T> {
     pub(crate) fn apply_stamp(&mut self, step: u64, value: T) {
         self.stamp = Some((step, value.clone()));
         // A log can start from a checkpoint that already folded the StepStart.
+        self.current.get_or_insert_with(Vec::new).push(value);
+    }
+
+    pub(crate) fn apply_reply_method(&mut self, step: u64, value: T) {
+        self.reply_method = Some((step, value.clone()));
         self.current.get_or_insert_with(Vec::new).push(value);
     }
 

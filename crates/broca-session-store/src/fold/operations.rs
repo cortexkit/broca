@@ -1266,6 +1266,19 @@ impl ManifestRef {
         }
     }
 
+    /// The display method kept beside the setup parts for projections that cannot open them.
+    pub fn reply_method(&self) -> Option<broca_protocol::reply_method::ReplyMethod> {
+        Self::reply_method_in(self.rest.as_ref()?)
+    }
+
+    pub fn reply_method_in(
+        rest: &serde_json::Value,
+    ) -> Option<broca_protocol::reply_method::ReplyMethod> {
+        rest.get("reply_method")?
+            .as_str()
+            .and_then(broca_protocol::reply_method::from_name)
+    }
+
     /// The manifest `start` froze, as its setup parts from its plan on and the rest its choices
     /// keep; `None` for a run started without a plan.
     pub fn of_start(start: &crate::record::RunStart) -> Option<Self> {

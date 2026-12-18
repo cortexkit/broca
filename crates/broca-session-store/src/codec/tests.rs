@@ -115,6 +115,48 @@ fn optional_zero_and_absent_stay_distinct() {
     assert_eq!(Sample::decode(&value.encode()).unwrap().measured, None);
 }
 
+message! {
+    @fixture
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct EntryFactsWithoutReplyMethod {
+        1 req ordinal: u64,
+        3 req tag_base: u64,
+        7 req native: bool,
+        8 req render_tags: bool,
+        9 req clean_reply: bool,
+        10 req mid: String,
+    }
+}
+
+#[test]
+fn reply_method_can_be_skipped_by_an_older_entry_facts_reader() {
+    let before = EntryFactsWithoutReplyMethod {
+        ordinal: 2,
+        tag_base: 0,
+        native: true,
+        render_tags: false,
+        clean_reply: false,
+        mid: "m1".into(),
+    };
+    let old_bytes = before.encode();
+    let mut entry = crate::record::EntryFacts::decode(&old_bytes).unwrap();
+    assert_eq!(entry.reply_method(), None);
+    assert_eq!(entry.encode(), old_bytes);
+    entry.reply_method = Some("say".into());
+    let stamped = entry.encode();
+    assert_ne!(stamped, old_bytes);
+    assert_eq!(
+        EntryFactsWithoutReplyMethod::decode(&stamped).unwrap(),
+        before
+    );
+    assert_eq!(
+        crate::record::EntryFacts::decode(&stamped)
+            .unwrap()
+            .reply_method(),
+        Some(broca_protocol::reply_method::ReplyMethod::Say)
+    );
+}
+
 #[test]
 fn required_defaults_are_omitted_and_read_back() {
     let value = Inner {

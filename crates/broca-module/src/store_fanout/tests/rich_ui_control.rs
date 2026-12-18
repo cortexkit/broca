@@ -41,7 +41,7 @@ async fn before_apply(rich_ui: Option<Value>) -> Session<&'static MemoryBackend>
     target
 }
 
-fn apply(step: Option<u64>) -> Record {
+pub(super) fn apply(step: Option<u64>) -> Record {
     Record::RefreshApplied(RefreshApplied {
         generation: 1,
         applied_by: "fold".into(),
@@ -54,7 +54,7 @@ fn apply(step: Option<u64>) -> Record {
     })
 }
 
-fn subscribe(
+pub(super) fn subscribe(
     fanout: &mut StoreFanout<&'static MemoryBackend>,
     session: &Session<&'static MemoryBackend>,
     from: AttachFrom,
@@ -97,7 +97,7 @@ async fn stamp_before_words(mut subscriber: mpsc::Receiver<Delivery>) -> Vec<Cur
     .expect("the subscription reaches the step's words")
 }
 
-fn words(fanout: &StoreFanout<&'static MemoryBackend>) {
+pub(super) fn words(fanout: &StoreFanout<&'static MemoryBackend>) {
     let mid = fanout
         .publisher
         .lock()

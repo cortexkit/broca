@@ -11,6 +11,9 @@ mod mid_run_samples;
 #[path = "session_change/on_next_view.rs"]
 mod on_next_view;
 #[cfg(feature = "test-clock")]
+#[path = "session_change/reply_method.rs"]
+mod reply_method;
+#[cfg(feature = "test-clock")]
 #[path = "session_change/run_references.rs"]
 mod run_references;
 #[cfg(feature = "test-clock")]

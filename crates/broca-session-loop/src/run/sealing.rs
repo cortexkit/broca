@@ -112,6 +112,7 @@ where
             .as_ref()
             .and_then(|manifest| manifest.rich_ui.as_ref())
             .and_then(crate::entries::rich_ui),
+        reply_method: None,
         facts: Tags::for_session(
             admission.compaction_plan_version.is_some(),
             admission.manifest.as_deref(),

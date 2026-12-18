@@ -165,6 +165,7 @@ fn facts(ordinal: u64, mid: String) -> Record {
         no_display_facts: None,
         reasoning_summaries: Vec::new(),
         rich_ui: None,
+        reply_method: None,
         runner_tag_base: None,
         legacy_view_seq: None,
         ordinal,

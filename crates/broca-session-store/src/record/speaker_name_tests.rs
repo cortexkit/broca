@@ -58,6 +58,7 @@ fn entry_facts(marks: serde_json::Value) -> EntryFacts {
         no_display_facts: None,
         reasoning_summaries: Vec::new(),
         rich_ui: None,
+        reply_method: None,
         runner_tag_base: None,
         legacy_view_seq: None,
         notices: vec![RideNotice {

@@ -97,6 +97,7 @@ async fn fixture(
                 operations: &session.operations,
                 calls: &Default::default(),
                 rich_ui: None,
+                reply_method: None,
                 runner: None,
             },
         )

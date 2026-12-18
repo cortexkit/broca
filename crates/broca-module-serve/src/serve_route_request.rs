@@ -1549,6 +1549,18 @@ where
                         .await
                 }
             };
+            if params.include_reply_method && !broca_protocol::REPLY_METHOD_SERVED {
+                return send_invalid_params(
+                    writer,
+                    ver,
+                    channel,
+                    epoch,
+                    corr,
+                    Some("include_reply_method".into()),
+                    "this runner does not declare reply_method",
+                )
+                .await;
+            }
             let media = params.media.unwrap_or_default();
             // Tool media references ride only on a media_refs read.
             if params.tool_media.is_some()
@@ -1599,6 +1611,7 @@ where
                 limit: params.limit,
                 include_tools: params.include_tools,
                 include_rich_ui: params.include_rich_ui,
+                include_reply_method: params.include_reply_method,
                 include_display_facts: params.include_display_facts,
                 after_mid: params.after_mid,
                 history_version: params.history_version,

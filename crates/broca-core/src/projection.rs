@@ -376,15 +376,17 @@ pub fn boundary_unit(mid: String) -> ControlUnit {
     ControlUnit::MessageBoundary { mid }
 }
 
-/// A run's start, as a unit and its lifecycle event, which names the run's rich UI.
+/// A run's start, as a unit and its lifecycle event with the plan's display metadata.
 pub fn run_started_unit(
     run_id: &RunId,
     submission_id: Option<broca_protocol::SubmissionId>,
     rich_ui: Option<broca_protocol::RichUiStamp>,
+    reply_method: Option<broca_protocol::reply_method::ReplyMethod>,
 ) -> (ControlUnit, cortexkit_role_llm_runner::live::LiveEvent) {
     use cortexkit_role_llm_runner::live::{self, LiveEvent};
     let mut started = live::RunStarted::new(run_id.0.clone());
     started.rich_ui = rich_ui;
+    started.reply_method = reply_method;
     (
         ControlUnit::RunStarted {
             run_id: run_id.clone(),

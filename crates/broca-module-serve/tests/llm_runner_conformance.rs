@@ -376,6 +376,8 @@ mod output_refs;
 mod quick_session_direct;
 #[path = "llm_runner_conformance/reader_identity.rs"]
 mod reader_identity;
+#[path = "llm_runner_conformance/reply_method.rs"]
+mod reply_method;
 /// Retention deletion scenarios on the same real-daemon rig. They move the daemon's clock
 /// through its `test-clock` control file, which only a `test-clock` build reads.
 #[cfg(feature = "test-clock")]
@@ -3321,9 +3323,10 @@ impl BrocaSubject {
                 .send_fields_with_plan(session, first, &Map::new())
                 .unwrap();
         }
-        // These conformance fixtures need an initial plan. The turn_end_word cases insert the
-        // member into that plan or refresh it, while plan_view_no_plan removes the whole plan.
-        if (session_change_kit_session(session) || plan_view_session(session))
+        // These fixtures need an initial plan to edit, refresh, or omit in a refusal case.
+        if (session_change_kit_session(session)
+            || plan_view_session(session)
+            || reply_method::session(session))
             && !self.shared.plan_sessions.lock().unwrap().contains(session)
         {
             return self
@@ -4288,6 +4291,7 @@ impl LlmRunnerSubject for BrocaSubject {
                 "composition":composition,
             });
             if plan_view_session(session)
+                || reply_method::session(session)
                 || fork_answer::NEW_STORAGE_PLAN_MEMBERS
                     .iter()
                     .any(|member| members.contains_key(*member))
@@ -6718,6 +6722,8 @@ async fn ck_broca_passes_the_llm_runner_conformance_suite() {
     check_0811_cases(&report.cases).unwrap();
     check_0814_undeclared_cases(&report.cases).unwrap();
     check_message_marks_cases(&report.cases).unwrap();
+    reply_method::check_cases(&report.cases)
+        .unwrap_or_else(|error| panic!("{error}\n{}", report.render()));
     let attachment_gaps = attachment_contract_gaps(&report);
     assert!(
         attachment_gaps.is_empty(),
