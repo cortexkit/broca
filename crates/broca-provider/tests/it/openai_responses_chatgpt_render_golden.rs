@@ -203,3 +203,56 @@ fn codex_profile_plain_body_fixture() {
         broca_protocol::canonical_json_bytes(&expected)
     );
 }
+
+#[test]
+fn codex_0179_and_resumed_0177_render_their_pinned_request_bytes() {
+    use broca_provider::wire::{AuthHandle, FrozenRenderConfig};
+
+    let opts = serde_json::from_value(json!({"prompt":[
+        {"role":"system","content":[{"type":"text","text":"Be concise."}]},
+        {"role":"user","content":[{"type":"text","text":"Hello"}]}
+    ]}))
+    .unwrap();
+    let mut old_identity: serde_json::Value = serde_json::from_str(include_str!(
+        "../fixtures/chatgpt_codex_0_163_identity.json"
+    ))
+    .unwrap();
+    old_identity["user_agent"] =
+        json!("codex_cli_rs/0.177.4 (Mac OS 26.0.1; arm64) Apple_Terminal/455");
+    old_identity["reasoning_summary"] = json!("auto");
+    let mut old_body: serde_json::Value =
+        serde_json::from_str(include_str!("../fixtures/chatgpt_codex_0_163_plain.json")).unwrap();
+    old_body["reasoning"]["summary"] = json!("auto");
+    old_body["max_output_tokens"] = json!(32_000);
+    let new_identity: serde_json::Value = serde_json::from_str(include_str!(
+        "../fixtures/chatgpt_codex_0_179_identity.json"
+    ))
+    .unwrap();
+    let new_body: serde_json::Value =
+        serde_json::from_str(include_str!("../fixtures/chatgpt_codex_0_179_plain.json")).unwrap();
+
+    for (identity, expected, version) in [
+        (old_identity, old_body, "0.177.4"),
+        (new_identity, new_body, "0.179.0"),
+    ] {
+        let mut recorded =
+            serde_json::to_value(openai_responses_chatgpt_frozen_config("gpt-5.3-codex")).unwrap();
+        recorded["renderer_version"] = json!(9);
+        recorded["prompt_cache_key"] = json!("caller-cache-key");
+        recorded["chatgpt_wire"] = identity;
+        let frozen: FrozenRenderConfig = serde_json::from_value(recorded).unwrap();
+        let bytes = OpenAiResponsesChatgpt.render(&frozen, &opts);
+        let expected = broca_protocol::canonical_json_bytes(&expected);
+        assert_eq!(
+            std::str::from_utf8(&bytes).unwrap(),
+            std::str::from_utf8(&expected).unwrap(),
+            "Codex {version}"
+        );
+        let request = OpenAiResponsesChatgpt.endpoint(&frozen, &AuthHandle::None, bytes);
+        assert!(request.headers.iter().any(|(name, value)| {
+            name == "user-agent"
+                && value
+                    == &format!("codex_cli_rs/{version} (Mac OS 26.0.1; arm64) Apple_Terminal/455")
+        }));
+    }
+}

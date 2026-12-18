@@ -5,7 +5,9 @@
 //! Responses sockets. The pump answers pings even between model steps and runs; it never
 //! decodes model output. Text records go through the same Responses normalizer as HTTPS.
 
+use super::http_error_body::chatgpt_strong_session_refusal;
 use super::*;
+use crate::chatgpt_error::{STRONG_SESSION_GUIDANCE, STRONG_SESSION_REQUIRED};
 use futures::SinkExt;
 use std::borrow::Cow;
 use std::collections::{hash_map::RandomState, HashSet};
@@ -638,6 +640,22 @@ impl Session {
                     warn_upgrade_refusal(status, response.headers(), "account_limit");
                     return Err(UpgradeFailure::AccountLimit(status, Box::new(error)));
                 }
+                if status == 403 {
+                    let body = response.body().as_deref().unwrap_or_default();
+                    let text = String::from_utf8_lossy(
+                        &body[..body.len().min(UPGRADE_BODY_CLASSIFY_LIMIT)],
+                    );
+                    let encoded_error = response
+                        .headers()
+                        .get("x-error-json")
+                        .and_then(|value| value.to_str().ok());
+                    if let Some(error) =
+                        chatgpt_strong_session_refusal(status, &text, encoded_error, true)
+                    {
+                        warn_upgrade_refusal(status, response.headers(), "sign_in_again");
+                        return Err(UpgradeFailure::Refused(status, Box::new(error)));
+                    }
+                }
                 if let Some(error) = upgrade_refusal_with_retry_time(
                     status,
                     response.headers(),
@@ -1115,8 +1133,13 @@ pub(super) async fn drive(
             session.fail();
         }
         // Backends can echo authorization headers in error bodies or parser diagnostics.
-        // Only typed ceiling evidence has a message built entirely from safe metadata.
-        if failure.output_ceiling.is_none() {
+        // A strong-session refusal uses fixed sign-in guidance rather than the backend's text.
+        if failure.error.class == ErrorClass::Auth
+            && matches!(failure.error.status, None | Some(403))
+            && failure.error.provider_code.as_deref() == Some(STRONG_SESSION_REQUIRED)
+        {
+            failure.error.message = STRONG_SESSION_GUIDANCE.to_owned();
+        } else if failure.output_ceiling.is_none() {
             failure.error.message = match trace
                 .wrapped_error_frame
                 .as_deref()
@@ -1579,8 +1602,11 @@ pub(super) fn wrapped_error(raw: &[u8], trace: &mut AttemptTrace) -> Option<Atte
     let headers = response_headers(&headers);
     let text = String::from_utf8_lossy(raw);
     let family = crate::spec::WireFamilyId::OpenAiResponsesChatgpt;
-    trace.wrapped_error_frame = Some(Box::new(WrappedErrorFrame::read(status, &value)));
-    let error = classify_http_error(status, &text, retry, None);
+    let error = chatgpt_strong_session_refusal(status, &text, headers.get("x-error-json"), true)
+        .unwrap_or_else(|| {
+            trace.wrapped_error_frame = Some(Box::new(WrappedErrorFrame::read(status, &value)));
+            classify_http_error(status, &text, retry, None)
+        });
     let error = classify_chatgpt_upstream_key_rejection(family, status, &text, error);
     let observed_at_ms = now_millis();
     let mut error = classify_account_limit_exhausted(

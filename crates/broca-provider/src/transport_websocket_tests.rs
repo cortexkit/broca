@@ -463,6 +463,51 @@ async fn codex_profile_https_orders_wire_without_changing_canonical_digest() {
 }
 
 #[tokio::test]
+async fn codex_0179_sends_the_golden_body_over_https_and_websocket() {
+    let opts = serde_json::from_value(serde_json::json!({"prompt":[
+        {"role":"system","content":[{"type":"text","text":"Be concise."}]},
+        {"role":"user","content":[{"type":"text","text":"Hello"}]}
+    ]}))
+    .unwrap();
+    let golden: Value = serde_json::from_str(include_str!(
+        "../tests/fixtures/chatgpt_codex_0_179_plain.json"
+    ))
+    .unwrap();
+    for force_https in [true, false] {
+        let mock = Mock::start(vec![text_events()], false, force_https).await;
+        let mut provider = codex_provider(&mock);
+        let frozen = Arc::make_mut(&mut provider.frozen);
+        frozen.wire_model_id = "gpt-5.3-codex".into();
+        frozen.chatgpt_wire = Some(serde_json::from_str(include_str!(
+            "../tests/fixtures/chatgpt_codex_0_179_identity.json"
+        )).unwrap());
+
+        let events = step(&provider, 1, &opts).await;
+        assert_eq!(attempts(&events)[0].outcome, AttemptOutcome::Complete);
+        let seen = mock.observed.lock().unwrap();
+        let mut expected = golden.clone();
+        let bodies = if force_https {
+            &seen.http_bodies
+        } else {
+            expected["type"] = "response.create".into();
+            &seen.requests
+        };
+        assert_eq!(bodies.len(), 1);
+        let mut actual: Value = serde_json::from_slice(&bodies[0]).unwrap();
+        if !force_https {
+            assert!(bodies[0].starts_with(b"{\"type\":\"response.create\",\"model\":"));
+            let started = actual["client_metadata"]
+                .as_object_mut()
+                .unwrap()
+                .remove("x-codex-ws-stream-request-start-ms")
+                .expect("the frame includes its send time");
+            assert!(started.as_str().unwrap().parse::<u64>().is_ok());
+        }
+        assert_eq!(actual, expected);
+    }
+}
+
+#[tokio::test]
 async fn codex_https_routing_hint_without_a_tier() {
     assert_eq!(https_routing_hints(None).await, ["model=m"]);
 }
@@ -2929,6 +2974,56 @@ async fn websocket_upgrade_403_falls_back_to_https_without_a_credential_reread()
     assert!(seen.requests.is_empty());
     assert_eq!(seen.http_bodies.len(), 2);
     assert!(seen.headers[0]["authorization"] == "Bearer mock-token");
+}
+
+#[tokio::test]
+async fn websocket_strong_session_upgrade_403_does_not_fall_back() {
+    let mock = Mock::start(vec![], false, false).await;
+    *mock.upgrade_refusal.lock().unwrap() = Some(upgrade_refusal(
+        403,
+        r#"{"error":{"code":"daybreak_red_strong_session_required","message":"PRIVATE-UPGRADE-BODY Bearer mock-token"}}"#,
+    ));
+    let refresh = rejected_token_refresher();
+    let provider = codex_provider(&mock)
+        .with_account_refs(Some("account".into()), Some("account".into()))
+        .with_credential_refresher(refresh.clone());
+    let events = step(&provider, 1, &opts()).await;
+    let seen = mock.observed.lock().unwrap();
+    assert!(seen.http_bodies.is_empty(), "the user must sign in again");
+    assert_eq!(seen.handshakes, 1);
+    assert_eq!(refresh.rereads.load(Ordering::SeqCst), 0);
+    let error = terminal_error(&events);
+    assert_eq!(error.class, ErrorClass::Auth);
+    assert_eq!(error.status, Some(403));
+    assert_eq!(error.provider_code.as_deref(), Some("daybreak_red_strong_session_required"));
+    assert!(error.message.contains("passkey or SSO"));
+    assert!(!error.message.contains("mock-token"));
+}
+
+#[tokio::test]
+async fn chatgpt_strong_session_stream_error_is_terminal_over_sse_and_websocket() {
+    for (force_https, status) in [(true, None), (false, None), (false, Some(403))] {
+        let mut frame = serde_json::json!({"type":"error","error":{
+            "code":"daybreak_red_strong_session_required", "message":"Sign in again with your workspace SSO."
+        }});
+        if let Some(status) = status {
+            frame["status"] = status.into();
+        }
+        let mock = Mock::start(vec![vec![frame]], false, force_https).await;
+        let provider = codex_provider(&mock);
+        let events = step(&provider, 1, &opts()).await;
+        let error = terminal_error(&events);
+        assert_eq!(error.class, ErrorClass::Auth, "force_https={force_https}, status={status:?}");
+        assert_eq!(error.status, status);
+        assert_eq!(error.provider_code.as_deref(), Some("daybreak_red_strong_session_required"));
+        if force_https {
+            assert_eq!(error.message, "Sign in again with your workspace SSO.");
+        } else {
+            assert!(error.message.contains("passkey or SSO"), "{error:?}");
+            assert!(!error.message.contains("workspace SSO"));
+        }
+        assert_eq!(attempts(&events).len(), 1, "sign-in errors are not retried");
+    }
 }
 
 #[tokio::test]

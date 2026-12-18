@@ -167,8 +167,8 @@ use stopped_stream::{observe_response_finish, StreamUsage};
 mod http_error_body;
 pub use http_error_body::OAUTH_NOT_ALLOWED_FOR_ORGANIZATION;
 use http_error_body::{
-    extract_provider_code, http_error_message, normalize_oauth_policy_code, parse_http_error_body,
-    truncate_error_body,
+    classify_http_error_in_family, extract_provider_code, http_error_message,
+    normalize_oauth_policy_code, parse_http_error_body, truncate_error_body,
 };
 mod failure;
 #[cfg(test)]
@@ -1808,7 +1808,7 @@ async fn send_warm_legacy(
                 retry_after_secs,
                 None,
                 Some(family),
-                None,
+                (family == crate::spec::WireFamilyId::OpenAiResponsesChatgpt).then_some(&headers),
             );
             let error = classify_account_limit_exhausted_with_auth(
                 classification,
@@ -2018,7 +2018,7 @@ async fn send_warm_journaled(
                 retry_after_secs,
                 None,
                 Some(family),
-                None,
+                (family == crate::spec::WireFamilyId::OpenAiResponsesChatgpt).then_some(&headers),
             );
             let error = classify_account_limit_exhausted_with_auth(
                 classification,
@@ -4142,7 +4142,7 @@ async fn drive_http_attempt(
                 .as_ref()
                 .map(|(family, tier)| (*family, tier)),
             request.family,
-            headers.get("x-amzn-errortype"),
+            Some(&headers),
         );
         let error = match request.family.filter(|_| request.negotiated_media) {
             Some(family) => crate::media_refusal::classify(family, code, &text, error),
@@ -4833,35 +4833,6 @@ pub fn classify_http_error(
     )>,
 ) -> ProviderError {
     classify_http_error_in_family(status, body, retry_after_secs, service_tier, None, None)
-}
-
-fn classify_http_error_in_family(
-    status: u16,
-    body: &str,
-    retry_after_secs: Option<f64>,
-    service_tier: Option<(
-        crate::spec::WireFamilyId,
-        &crate::service_tier::ServiceTierRequest,
-    )>,
-    family: Option<crate::spec::WireFamilyId>,
-    header_code: Option<&str>,
-) -> ProviderError {
-    let family = family.or(service_tier.map(|(family, _)| family));
-    let error = if family.is_none() && service_tier.is_none() && header_code.is_none() {
-        http_error(status, body, retry_after_secs)
-    } else {
-        http_error_in_family(status, body, retry_after_secs, family, header_code)
-    };
-    // A suspended login is not a tier eligibility issue. Changing tiers cannot restore access.
-    if error.provider_code.as_deref() == Some(GOOGLE_TOS_VIOLATION) {
-        return error;
-    }
-    match service_tier {
-        Some((family, tier)) => {
-            crate::service_tier::classify_tier_refusal(family, Some(tier), status, body, error)
-        }
-        None => error,
-    }
 }
 
 /// A 401 from the ChatGPT/Codex backend that names an OpenAI API KEY is not a verdict on the

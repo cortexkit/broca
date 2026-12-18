@@ -27,6 +27,8 @@ pub(crate) fn routing_hint(model: &str, service_tier: Option<&str>) -> Option<St
 pub enum ChatgptWireProfile {
     #[serde(rename = "codex-0.163.0")]
     Codex0163,
+    #[serde(rename = "codex-0.179.0")]
+    Codex0179,
 }
 
 /// Identity captured at admission, never rediscovered while rendering or resuming.
@@ -159,6 +161,10 @@ impl ChatgptWire {
             "x-codex-window-id":self.window_id, "turn_id":self.turn_id,
             "x-codex-turn-metadata":self.turn_metadata()
         });
+        // The metadata must not change when a run frozen before Codex added this member resumes.
+        if self.profile == ChatgptWireProfile::Codex0179 {
+            body["client_metadata"]["originator"] = json!(self.originator);
+        }
     }
 
     pub(crate) fn headers(&self, cache_key: Option<&str>) -> Vec<(String, String)> {

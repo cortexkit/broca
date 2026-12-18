@@ -3504,7 +3504,7 @@ fn chatgpt_http_refusals_keep_their_recorded_errors() {
             retry,
             None,
             Some(family),
-            headers.get("x-amzn-errortype"),
+            Some(&headers),
         );
         let error = classify_chatgpt_upstream_key_rejection(family, status, body, error);
         classify_account_limit_exhausted(family, status, &headers, body, now, error)
@@ -3771,7 +3771,7 @@ fn run_chatgpt_chain(
         retry,
         None,
         Some(family),
-        headers.get("x-amzn-errortype"),
+        Some(&headers),
     );
     let error = classify_chatgpt_upstream_key_rejection(family, status, body, error);
     classify_account_limit_exhausted(family, status, &headers, body, now, error)
@@ -4359,6 +4359,72 @@ fn object_error_body_remains_unchanged() {
         Some("invalid_request_error")
     );
     assert_eq!(error.status, Some(400));
+}
+
+#[test]
+fn chatgpt_strong_session_403_requires_signing_in_again() {
+    let error = super::classify_http_error_in_family(
+        403,
+        r#"{"error":{"code":"daybreak_red_strong_session_required","message":"Sign in again with your workspace SSO."}}"#,
+        None,
+        None,
+        Some(WireFamilyId::OpenAiResponsesChatgpt),
+        None,
+    );
+    assert_eq!(error.class, ErrorClass::Auth);
+    assert_eq!(error.status, Some(403));
+    assert_eq!(
+        error.provider_code.as_deref(),
+        Some("daybreak_red_strong_session_required")
+    );
+    assert_eq!(error.message, "Sign in again with your workspace SSO.");
+}
+
+#[test]
+fn chatgpt_strong_session_403_reads_exact_codes_before_status_defaults() {
+    use base64::Engine as _;
+    let code = "daybreak_red_strong_session_required";
+    let encoded = base64::engine::general_purpose::STANDARD
+        .encode(r#"{"error":{"code":"daybreak_red_strong_session_required"}}"#);
+    let headers = crate::wire::ResponseHeaders::new([("x-error-json", encoded.as_str())]);
+    let chatgpt = Some(WireFamilyId::OpenAiResponsesChatgpt);
+    let auth = super::classify_http_error_in_family(403, "", None, None, chatgpt, Some(&headers));
+    assert_eq!(auth.class, ErrorClass::Auth);
+    assert_eq!(auth.provider_code.as_deref(), Some(code));
+    assert!(auth.message.contains("passkey or SSO"));
+
+    let detail =
+        r#"{"detail":{"code":"daybreak_red_strong_session_required","message":"Use a passkey."}}"#;
+    let auth = super::classify_http_error_in_family(403, detail, None, None, chatgpt, None);
+    assert_eq!(auth.class, ErrorClass::Auth);
+    assert_eq!(auth.message, "Use a passkey.");
+
+    for (status, body, family, headers) in [
+        (
+            403,
+            r#"{"error":{"code":"access_program_not_enabled"}}"#,
+            chatgpt,
+            Some(&headers),
+        ),
+        (
+            403,
+            r#"{"error":{"type":"daybreak_red_strong_session_required"}}"#,
+            chatgpt,
+            None,
+        ),
+        (403, detail, Some(WireFamilyId::OpenAiResponses), None),
+        (503, detail, chatgpt, None),
+    ] {
+        let error = super::classify_http_error_in_family(status, body, None, None, family, headers);
+        assert_eq!(
+            error.class,
+            if status == 403 {
+                ErrorClass::Permanent
+            } else {
+                ErrorClass::Transient
+            }
+        );
+    }
 }
 
 #[test]

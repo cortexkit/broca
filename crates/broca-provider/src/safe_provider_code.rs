@@ -33,6 +33,7 @@ pub fn safe_provider_code(code: &str) -> bool {
             | "websocket_auth_rejected"
             | "request_invalid"
             | "previous_response_not_found"
+            | crate::chatgpt_error::STRONG_SESSION_REQUIRED
             | crate::GOOGLE_TOS_VIOLATION
     )
 }
@@ -66,6 +67,7 @@ mod tests {
             "websocket_auth_rejected",
             "request_invalid",
             "previous_response_not_found",
+            "daybreak_red_strong_session_required",
         ] {
             assert!(safe_provider_code(code), "known safe code rejected: {code}");
         }

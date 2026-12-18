@@ -1566,6 +1566,7 @@ impl OpenAiResponsesNormalizer {
                     v,
                     event_type == "response.failed",
                     self.private_error_diagnostics,
+                    self.reasoning_format == EncryptedReasoningFormat::OpenAiResponsesChatgpt,
                 );
                 // Codex shares the event decoder; only the OpenAI API has a captured refusal.
                 let error = if self.media_refusals
@@ -2580,7 +2581,12 @@ fn message_item_output_text_parts(item: &Value) -> Vec<(u64, &str)> {
         .collect()
 }
 
-fn response_stream_error(event: &Value, nested: bool, private_diagnostics: bool) -> ProviderError {
+fn response_stream_error(
+    event: &Value,
+    nested: bool,
+    private_diagnostics: bool,
+    chatgpt: bool,
+) -> ProviderError {
     let error = if nested {
         event.pointer("/response/error").unwrap_or(&Value::Null)
     } else {
@@ -2595,6 +2601,12 @@ fn response_stream_error(event: &Value, nested: bool, private_diagnostics: bool)
         .unwrap_or("unknown");
     let code = error.get("code").and_then(Value::as_str);
     let error_type = error.get("type").and_then(Value::as_str);
+    if chatgpt && code == Some(crate::chatgpt_error::STRONG_SESSION_REQUIRED) {
+        let message = (!private_diagnostics)
+            .then(|| error.get("message").and_then(Value::as_str))
+            .flatten();
+        return crate::chatgpt_error::strong_session_error(None, message);
+    }
     // An exhausted prepaid balance is about the credential, not this request: relabel it so the
     // run's terminal names the credential and routing stops using it.
     let billing_exhausted = crate::normalize::openai_billing_exhausted(code, error_type);
@@ -2812,6 +2824,7 @@ mod tests {
         for (code, class) in [
             ("usage_limit_reached", ErrorClass::Permanent),
             ("usage_not_included", ErrorClass::Permanent),
+            ("daybreak_red_strong_session_required", ErrorClass::Auth),
             ("rate_limit_exceeded", ErrorClass::Transient),
             ("slow_down", ErrorClass::Transient),
             ("server_is_overloaded", ErrorClass::Transient),
@@ -2822,14 +2835,14 @@ mod tests {
                 serde_json::json!({"type":"error","code":code}),
             ] {
                 let nested = event["type"] == "response.failed";
-                let error = response_stream_error(&event, nested, false);
+                let error = response_stream_error(&event, nested, false, true);
                 assert_eq!(error.class, class, "{event}");
                 assert_eq!(error.provider_code.as_deref(), Some(code), "{event}");
                 assert_eq!(error.status, None);
             }
         }
         let typed = serde_json::json!({"type":"response.failed","response":{"error":{"type":"usage_not_included"}}});
-        let error = response_stream_error(&typed, true, false);
+        let error = response_stream_error(&typed, true, false, true);
         assert_eq!(error.class, ErrorClass::Transient);
         assert_eq!(error.provider_code, None);
     }
@@ -2845,7 +2858,7 @@ mod tests {
             serde_json::json!({"type":"error","error":{"code":"usage_limit_reached","resets_at":resets_at}}),
         ] {
             let nested = event["type"] == "response.failed";
-            let error = response_stream_error(&event, nested, false);
+            let error = response_stream_error(&event, nested, false, true);
             assert_eq!(error.class, ErrorClass::Transient, "{event}");
             assert!(error.is_account_limit_exhausted(), "{event}");
             assert_eq!(error.resets_at_ms, Some(resets_at * 1_000), "{event}");
@@ -2854,7 +2867,7 @@ mod tests {
         }
         let before = crate::transport::now_millis();
         let relative = serde_json::json!({"type":"response.failed","response":{"error":{"code":"usage_limit_reached","resets_in_seconds":600}}});
-        let error = response_stream_error(&relative, true, false);
+        let error = response_stream_error(&relative, true, false, true);
         let after = crate::transport::now_millis();
         assert!(error.is_account_limit_exhausted());
         let resets_at_ms = error.resets_at_ms.expect("reset from the relative delay");
@@ -2872,7 +2885,7 @@ mod tests {
             serde_json::json!({"type":"error","code":"content_filter"}),
         ] {
             let nested = event["type"] == "response.failed";
-            let error = response_stream_error(&event, nested, false);
+            let error = response_stream_error(&event, nested, false, false);
             assert_eq!(error.class, ErrorClass::Permanent, "{event}");
             assert_eq!(
                 error.provider_code.as_deref(),
@@ -2887,7 +2900,7 @@ mod tests {
             serde_json::json!({"type":"error","code":"internal_error"}),
         ] {
             let nested = event["type"] == "response.failed";
-            let error = response_stream_error(&event, nested, false);
+            let error = response_stream_error(&event, nested, false, false);
             assert_eq!(error.class, ErrorClass::Transient, "{event}");
             assert_eq!(
                 error.provider_code.as_deref(),

@@ -18,6 +18,7 @@ pub mod cache_markers;
 pub mod cache_warm;
 #[cfg(any(feature = "live", test))]
 mod chatgpt_continuation;
+mod chatgpt_error;
 pub mod chatgpt_wire;
 pub mod claude_code_persona;
 mod codex_retry_after;

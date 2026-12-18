@@ -1,6 +1,93 @@
+use base64::Engine as _;
+use broca_protocol::error::ProviderError;
 use serde_json::Value;
 
+use crate::chatgpt_error::{strong_session_error, STRONG_SESSION_REQUIRED};
+use crate::service_tier::ServiceTierRequest;
 use crate::spec::WireFamilyId;
+use crate::wire::ResponseHeaders;
+
+pub(super) fn classify_http_error_in_family(
+    status: u16,
+    body: &str,
+    retry_after_secs: Option<f64>,
+    service_tier: Option<(WireFamilyId, &ServiceTierRequest)>,
+    family: Option<WireFamilyId>,
+    headers: Option<&ResponseHeaders>,
+) -> ProviderError {
+    let family = family.or(service_tier.map(|(family, _)| family));
+    // This 403 is about the session's sign-in strength, not entitlement to a tier.
+    if matches!(family, None | Some(WireFamilyId::OpenAiResponsesChatgpt)) {
+        if let Some(error) = chatgpt_strong_session_refusal(
+            status,
+            body,
+            headers.and_then(|headers| headers.get("x-error-json")),
+            false,
+        ) {
+            return error;
+        }
+    }
+    let header_code = headers.and_then(|headers| headers.get("x-amzn-errortype"));
+    let error = if family.is_none() && header_code.is_none() {
+        super::http_error(status, body, retry_after_secs)
+    } else {
+        super::http_error_in_family(status, body, retry_after_secs, family, header_code)
+    };
+    // A suspended login is not a tier eligibility issue. Changing tiers cannot restore access.
+    if error.provider_code.as_deref() == Some(crate::GOOGLE_TOS_VIOLATION) {
+        return error;
+    }
+    match service_tier {
+        Some((family, tier)) => {
+            crate::service_tier::classify_tier_refusal(family, Some(tier), status, body, error)
+        }
+        None => error,
+    }
+}
+
+/// Codex checks the structured body before the authorization service's encoded error header.
+/// A 403 without this exact code says nothing about whether signing in again will help.
+pub(super) fn chatgpt_strong_session_refusal(
+    status: u16,
+    body: &str,
+    encoded_error: Option<&str>,
+    private_diagnostics: bool,
+) -> Option<ProviderError> {
+    if status != 403 {
+        return None;
+    }
+    let body = serde_json::from_str::<Value>(body).ok();
+    let body_code = body.as_ref().and_then(|body| {
+        ["/detail/code", "/error/code"]
+            .into_iter()
+            .find_map(|path| body.pointer(path)?.as_str())
+    });
+    let strong_session = match body_code {
+        Some(code) => code == STRONG_SESSION_REQUIRED,
+        None => {
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(encoded_error?)
+                .ok()?;
+            let error: Value = serde_json::from_slice(&decoded).ok()?;
+            error.pointer("/error/code").and_then(Value::as_str) == Some(STRONG_SESSION_REQUIRED)
+        }
+    };
+    if !strong_session {
+        return None;
+    }
+    let message = if private_diagnostics {
+        None
+    } else {
+        body.as_ref()
+            .and_then(|body| {
+                ["/error/message", "/detail/message"]
+                    .into_iter()
+                    .find_map(|path| body.pointer(path)?.as_str())
+            })
+            .map(truncate_error_body)
+    };
+    Some(strong_session_error(Some(status), message))
+}
 
 /// Anthropic refuses OAuth by organization policy; a fresh token will not restore access.
 pub const OAUTH_NOT_ALLOWED_FOR_ORGANIZATION: &str = "oauth_not_allowed_for_organization";
