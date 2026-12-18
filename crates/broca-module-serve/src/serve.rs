@@ -60,11 +60,11 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::manifest::{
-    OP_BASELINE, OP_CANCEL, OP_FLUSH_PREFIX, OP_HEAD, OP_IMPORT, OP_INSTALL_VIEW, OP_MEMORY_REPORT,
-    OP_READ, OP_REFRESH, OP_REFRESH_POLICY, OP_RELEASE, OP_REQUEST_DUMP, OP_RESTORE_FROM_BACKUP,
-    OP_RETRACT, OP_ROLE_DESCRIBE, OP_RUN_ADMISSION, OP_RUN_EVENT_GET, OP_RUN_RESULT,
-    OP_RUN_TOOL_CALLS, OP_SEND, OP_SEND_STATUS, OP_SESSION_DELETE, OP_SESSION_SEND_STATUS,
-    OP_STATUS, OP_SUBSCRIBE, OP_TAG_MAP, OP_VAULT_AUDIT, OP_WARM,
+    OP_ADOPT, OP_BASELINE, OP_CANCEL, OP_FLUSH_PREFIX, OP_HEAD, OP_IMPORT, OP_INSTALL_VIEW,
+    OP_MEMORY_REPORT, OP_READ, OP_REFRESH, OP_REFRESH_POLICY, OP_RELEASE, OP_REQUEST_DUMP,
+    OP_RESTORE_FROM_BACKUP, OP_RETRACT, OP_ROLE_DESCRIBE, OP_RUN_ADMISSION, OP_RUN_EVENT_GET,
+    OP_RUN_RESULT, OP_RUN_TOOL_CALLS, OP_SEND, OP_SEND_STATUS, OP_SESSION_DELETE,
+    OP_SESSION_SEND_STATUS, OP_STATUS, OP_SUBSCRIBE, OP_TAG_MAP, OP_VAULT_AUDIT, OP_WARM,
 };
 use crate::wire::{
     CancelParams, FromWireExt, ImportParams, ImportResult, RetractParams, RouteRequest, SendParams,
@@ -503,6 +503,8 @@ mod live_upgrade;
 pub use live_upgrade::serve_supervised;
 #[path = "serve_route_request.rs"]
 mod route_request;
+#[path = "serve_adopt.rs"]
+mod serve_adopt;
 use route_request::execute_route_request_inner;
 
 #[path = "serve_accepting_drain.rs"]
@@ -2727,7 +2729,7 @@ where
         }
         let write = matches!(
             method,
-            OP_SEND | OP_WARM | OP_IMPORT | OP_INSTALL_VIEW | OP_CANCEL | OP_RETRACT | OP_REFRESH | OP_REFRESH_POLICY | OP_FLUSH_PREFIX | OP_RELEASE
+            OP_SEND | OP_WARM | OP_IMPORT | OP_INSTALL_VIEW | OP_CANCEL | OP_RETRACT | OP_ADOPT | OP_REFRESH | OP_REFRESH_POLICY | OP_FLUSH_PREFIX | OP_RELEASE
         );
         let write = write || matches!(method, "session.upload_begin" | "session.upload_append" | "session.upload_commit");
         let session_read = matches!(method, OP_READ | OP_HEAD | OP_RUN_RESULT | OP_RUN_TOOL_CALLS | OP_RUN_EVENT_GET | OP_STATUS | OP_RUN_ADMISSION | OP_SUBSCRIBE | OP_BASELINE | OP_TAG_MAP | OP_REQUEST_DUMP | broca_wire::plan_view::OP_SESSION_PLAN_VIEW | "session.upload_status" | cortexkit_role_llm_runner::ops::SESSION_HISTORY | cortexkit_role_llm_runner::ops::SESSION_OUTPUT_REFS | cortexkit_role_llm_runner::ops::SESSION_OUTPUT_REF_READ)
@@ -2830,6 +2832,10 @@ async fn authorize_route_request<H: ServeHandler>(
         handler
             .authorize_run_result(session, bind.principal.as_ref())
             .await
+    } else if method == OP_ADOPT {
+        // Adoption checks both the principal and the scope, not the general session grant.
+        // Its writer repeats that check against the session it actually found.
+        Ok(())
     } else if method == OP_RETRACT {
         handler
             .authorize_session_retract(

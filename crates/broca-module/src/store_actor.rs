@@ -2197,6 +2197,21 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 let _ = reply.send(self.retract(submission_id).await);
                 false
             }
+            LineageCmd::SessionAdopt {
+                request,
+                principal,
+                scope,
+                opening,
+                output_refs,
+                reply,
+            } => {
+                let result =
+                    Box::pin(self.adopt_session(*request, principal, *scope, opening, output_refs))
+                        .await;
+                self.close_when_idle |= self.created_and_untouched();
+                let _ = reply.send(result);
+                false
+            }
             LineageCmd::SessionRefresh {
                 generation,
                 policy,
@@ -4672,6 +4687,7 @@ fn reopen(command: LineageCmd) {
         LineageCmd::Retract { reply, .. } => {
             let _ = reply.send(RetractOutcome::Reopen);
         }
+        LineageCmd::SessionAdopt { reply, .. } => drop(reply),
         LineageCmd::SessionRefresh { reply, .. } => {
             let _ = reply.send(crate::actor::SessionRefreshOutcome::Reopen);
         }
@@ -4777,6 +4793,7 @@ fn refuse(command: LineageCmd) {
         | LineageCmd::Cancel { .. }
         | LineageCmd::CancelFrom { .. }
         | LineageCmd::Retract { .. }
+        | LineageCmd::SessionAdopt { .. }
         | LineageCmd::SessionRefresh { .. }
         | LineageCmd::SessionRefreshPolicy { .. }
         | LineageCmd::SessionFlushPrefix { .. }
@@ -4788,6 +4805,7 @@ mod account_limit_pause;
 mod admission;
 mod apply_view;
 pub(crate) use apply_view::SealedSummaryCache;
+mod adopt;
 mod builders;
 mod cache_policy;
 mod collect;

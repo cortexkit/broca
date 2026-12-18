@@ -16,6 +16,7 @@ static ALLOCATOR: broca_test_support::alloc::CountingAlloc =
     broca_test_support::alloc::CountingAlloc;
 
 pub mod actor;
+pub mod adopt;
 pub mod cache;
 pub mod claude_code_identity;
 mod closed_view_load;

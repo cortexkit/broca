@@ -1558,7 +1558,7 @@ A queued send meets the admission refusals when its run starts; its terminal err
 same code. Admission freezes the mode into the render config's `persistent_reasoning` member at
 the persistent renderer version (OpenAI Responses 8, ChatGPT Responses 11), with no effort and no
 catalog default effort; a ChatGPT run freezes the texts the models endpoint served
-(`{base}/models?client_version=0.177.3`, read with the run's own headers and checked against
+(`{base}/models?client_version=0.179.0`, read with the run's own headers and checked against
 the credential's hosts, never without a credential, cached 5 minutes per resolved credential
 id and URL, at most 64 answers, least recently used dropped first) and its budget start. A
 resumed run whose request names a mode its recorded config lacks is refused

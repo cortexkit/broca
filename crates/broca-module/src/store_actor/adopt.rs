@@ -1,0 +1,134 @@
+use super::*;
+use crate::adopt::{self, transient as adopt_transient, AdoptError};
+use crate::serve::ServeError;
+use broca_session_store::{
+    idindex::IdKind,
+    record::{SessionAdopted, SessionOpening},
+};
+use cortexkit_role_llm_runner::adopt::{AdoptReply, AdoptRequest};
+
+impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
+    pub(super) async fn adopt_session(
+        &mut self,
+        request: AdoptRequest,
+        principal: Option<broca_protocol::BindPrincipal>,
+        scope: broca_protocol::SendScope,
+        opening: Option<Arc<broca_records::record::PlanManifest>>,
+        output_refs: bool,
+    ) -> Result<AdoptReply, AdoptError> {
+        let recorded = !self.empty();
+        let mut ownership = self.ownership().map_err(ServeError::Transient)?;
+        if !recorded {
+            ownership.reservation = self
+                .scope_reservation()
+                .await
+                .map_err(ServeError::Transient)?;
+        }
+        let scope_for_open =
+            adopt::scope_for_open(&ownership, principal.as_ref(), &scope, recorded)?;
+        if request.send_id.is_empty() {
+            return Err(ServeError::InvalidParams {
+                field: "send_id".into(),
+                message: "an adoption requires a non-empty send_id".into(),
+            }
+            .into());
+        }
+        let identity = adopt::plan_identity(&request)?;
+        let request_plan_digest = adopt::request_plan_digest(&request);
+        let policy = request.retention_policy.as_ref().map(adopt::policy_value);
+        let found = self
+            .session
+            .find_id(IdKind::AdoptSendId, &request.send_id)
+            .await
+            .map_err(|error| adopt_transient(&self.key, "read its adoption receipt", error))?;
+        if let Some((_, Record::SessionAdopted(earlier))) = found.first() {
+            let differing = if earlier
+                .request_plan_digest
+                .as_ref()
+                .map_or(earlier.plan_identity != identity, |digest| {
+                    digest != &request_plan_digest
+                }) {
+                Some("plan")
+            } else if earlier.retention_policy != policy {
+                Some("retention_policy")
+            } else {
+                None
+            };
+            if let Some(differing) = differing {
+                return Err(ServeError::SendIdReuse {
+                    differing: differing.into(),
+                }
+                .into());
+            }
+            return Ok(adopt::reply(earlier));
+        }
+        request
+            .check_output_refs(output_refs)
+            .map_err(|field| ServeError::PlanRefused(broca_fetch_plan::Refusal::invalid(field)))?;
+        cortexkit_role_llm_runner::attribution::check_plan(&request.plan, &[] as &[&str])
+            .map_err(|field| ServeError::PlanRefused(broca_fetch_plan::Refusal::invalid(field)))?;
+        let frozen = self.frozen_manifest().map_err(ServeError::Transient)?;
+        let opening = match (scope_for_open, opening) {
+            (Some(scope), Some(manifest)) => Some((scope, manifest)),
+            (Some(_), None) => {
+                return Err(ServeError::Transient(
+                    "the session changed while its plan was checked; retry the adoption".into(),
+                )
+                .into())
+            }
+            (None, _) => {
+                broca_fetch_plan::check_later_plan(
+                    frozen.as_ref().map(|plan| plan.plan_identity.as_str()),
+                    &identity,
+                )
+                .map_err(ServeError::PlanRefused)?;
+                None
+            }
+        };
+        self.admit_policy(principal.as_ref(), request.retention_policy.as_ref())
+            .map_err(|outcome| match outcome {
+                SendOutcome::ScopeRefused(refusal) => ServeError::ScopeRefused(refusal),
+                SendOutcome::RetentionRefused(refusal) => ServeError::RetentionRefused(refusal),
+                other => adopt_transient(&self.key, "admit its retention policy", other),
+            })?;
+        let opening = if let Some((scope, manifest)) = opening {
+            let mut setup = Vec::new();
+            let manifest =
+                broca_session_loop::run::manifest_parts(&manifest, &mut self.parts, &mut setup)
+                    .map_err(|error| adopt_transient(&self.key, "prepare its plan", error))?
+                    .ok_or_else(|| {
+                        adopt_transient(&self.key, "prepare its plan", "missing manifest facts")
+                    })?;
+            Some(SessionOpening {
+                principal: serde_json::to_value(
+                    principal.expect("adopt requires an attested principal"),
+                )
+                .expect("a principal encodes"),
+                scope: serde_json::to_value(scope).expect("a scope encodes"),
+                setup,
+                manifest,
+            })
+        } else {
+            None
+        };
+        let at_ms = self
+            .retention_clock
+            .as_ref()
+            .map_or_else(|| (self.now_ms)(), |clock| clock.now_ms());
+        let ordinal = crate::store_read::transcript_len(&self.session);
+        let receipt = Box::new(SessionAdopted {
+            send_id: request.send_id,
+            plan_identity: identity,
+            last_ordinal: (ordinal != 0).then_some(ordinal),
+            opening,
+            retention_policy: policy,
+            at_ms: Some(at_ms),
+            request_plan_digest: Some(request_plan_digest),
+        });
+        let reply = adopt::reply(&receipt);
+        self.append_own(Record::SessionAdopted(receipt))
+            .await
+            .map_err(|error| adopt_transient(&self.key, "commit its adoption", error))?;
+        Ok(reply)
+    }
+}

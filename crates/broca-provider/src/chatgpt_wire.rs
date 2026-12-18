@@ -51,7 +51,7 @@ pub struct ChatgptWire {
 
 impl ChatgptWire {
     /// Client version advertised at admission, independent of the persisted rendering profile.
-    pub const VERSION: &str = "0.177.4";
+    pub const VERSION: &str = "0.179.0";
     pub const ORIGINATOR: &str = "codex_cli_rs";
 
     pub fn instruction_id(&self, text: &str) -> String {

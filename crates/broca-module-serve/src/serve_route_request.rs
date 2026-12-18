@@ -1728,6 +1728,12 @@ where
                 Err(e) => send_serve_error(writer, ver, channel, epoch, corr, &e).await,
             }
         }
+        OP_ADOPT => {
+            Box::pin(super::serve_adopt::serve_adopt(
+                writer, ver, channel, epoch, corr, session, bind, &**handler, req.params,
+            ))
+            .await
+        }
         OP_REFRESH => {
             let advertised = handler
                 .plan_admitter()

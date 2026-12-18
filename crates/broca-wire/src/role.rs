@@ -583,6 +583,11 @@ pub fn broca_role_describe_with_writers(
         capabilities.push(cortexkit_role_llm_runner::capabilities::RETENTION.into());
     }
     let mut ops = ops;
+    ops.push(cortexkit_role_llm_runner::ops::SESSION_ADOPT.into());
+    capabilities.extend([
+        cortexkit_role_llm_runner::capabilities::ADOPT.into(),
+        cortexkit_role_llm_runner::capabilities::ADOPT_OPEN.into(),
+    ]);
     // The operation is bound to the destination on the compaction-runner route.
     ops.push(crate::head_import::OP_HARNESS_MOVE_LIST_PAGE.into());
     // Storage policies and `session.release` (llm-runner `session_retention`) delete sessions,
@@ -1528,12 +1533,7 @@ mod pinned_reply_bytes {
                 checked.declares(cortexkit_role_llm_runner::capabilities::CALL_YIELD),
                 broca_core::delivery_order::RIDES_V2_WRITER_ENABLED
             );
-            for group in [
-                "adopt_open",
-                "stop_all",
-                "history_intake",
-                "restart_survival",
-            ] {
+            for group in ["stop_all", "history_intake", "restart_survival"] {
                 assert!(!checked.declares(group), "{group}");
             }
         }
@@ -1680,7 +1680,7 @@ mod pinned_reply_bytes {
         assert_golden(
             broca_role_describe("0.0.0-reader-golden"),
             "role_describe_reader.json",
-            "c33a556a356203b1303cbcd35c36a0d62297690d0c316b34e9c7e9e9b26ac470",
+            "350e7602d48c66fa881c3c32230cdcc9339911dd2437c80016db190905f7b88e",
         );
     }
 
@@ -1884,7 +1884,7 @@ mod pinned_reply_bytes {
     const SEND_REPLY_PENDING_SHA256: &str =
         "64757351eb175035f70b80cb349f0ecc17f83549bd912d17a739a5351f628772";
     const ROLE_DESCRIBE_SHA256: &str =
-        "e2d55d4213afeeb91c268ed7b3ad716ea914788d91b5aeb8ab61d9c514f35d31";
+        "c596d8b3f8c93f97aee77432fdd88a7ae595c6e11a57e9a7befc4f64bf4f2407";
     const RUN_TOOL_CALLS_PAGE_SHA256: &str =
         "6978763bd48c30edffbf61a4b4a0966d7efdfc146b94023f4a36cca4bda0881d";
     const DELIVERED_STEP_SHA256: &str =

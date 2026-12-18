@@ -48,7 +48,7 @@ pub fn fresh(
     let bind = serde_json::to_string(session).map_err(|error| error.to_string())?;
     let thread_id = ChatgptWire::scoped_id("chatgpt-thread", &bind);
     Ok(ChatgptWire {
-        profile: ChatgptWireProfile::Codex0163,
+        profile: ChatgptWireProfile::Codex0179,
         user_agent,
         originator: ChatgptWire::ORIGINATOR.into(),
         session_id: session.session.as_str().to_string(),
@@ -171,10 +171,10 @@ mod tests {
         assert_eq!(first.window_id, next.window_id);
         assert_ne!(first.thread_id, first.session_id);
         assert_ne!(first.turn_id, next.turn_id);
-        assert!(first.user_agent.starts_with("codex_cli_rs/0.177.4 ("));
+        assert!(first.user_agent.starts_with("codex_cli_rs/0.179.0 ("));
         let os = os_info::get();
         let real_host_prefix = format!(
-            "codex_cli_rs/0.177.4 ({} {}; {}) ",
+            "codex_cli_rs/0.179.0 ({} {}; {}) ",
             os.os_type(),
             os.version(),
             os.architecture().unwrap_or("unknown")
@@ -185,7 +185,7 @@ mod tests {
         assert_eq!(first.turn_id, "run-1");
         assert_eq!(first.turn_started_at_unix_ms, 123);
         assert_eq!(first.window_id, format!("{}:0", first.thread_id));
-        assert_eq!(first.profile, ChatgptWireProfile::Codex0163);
+        assert_eq!(first.profile, ChatgptWireProfile::Codex0179);
         // A new run asks for a reasoning summary; a run recorded before the field existed keeps
         // asking for none when it resumes, so its request bytes don't change.
         assert_eq!(first.reasoning_summary.as_deref(), Some("auto"));
@@ -239,6 +239,29 @@ mod tests {
                 .installation_id,
             next.installation_id
         );
+    }
+
+    #[test]
+    fn new_chatgpt_admission_renders_the_frozen_originator_in_client_metadata() {
+        let session = BindIdentity::new("/tmp/project", "h", "s");
+        let mut frozen = openai_responses_chatgpt_frozen_config("gpt-5.3-codex");
+        frozen.chatgpt_wire = for_episode(Some(WireFamilyId::OpenAiResponsesChatgpt), None, || {
+            fresh("seed", &session, "run-1", 123)
+        })
+        .unwrap();
+        let opts = broca_protocol::CallOptions::new(Vec::new());
+        let bytes = OpenAiResponsesChatgpt.render(&frozen, &opts);
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["client_metadata"]["originator"], "codex_cli_rs");
+
+        let recorded = serde_json::to_value(&frozen).unwrap();
+        let mut resumed: broca_provider::wire::FrozenRenderConfig =
+            serde_json::from_value(recorded.clone()).unwrap();
+        resumed.chatgpt_wire = for_episode(None, Some(&recorded), || {
+            panic!("host discovery must not run on resume")
+        })
+        .unwrap();
+        assert_eq!(OpenAiResponsesChatgpt.render(&resumed, &opts), bytes);
     }
 
     #[test]

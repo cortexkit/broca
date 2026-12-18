@@ -59,6 +59,17 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         &self,
         request: &SubmissionRequest,
     ) -> Result<Option<serde_json::Value>, SendOutcome> {
+        self.admit_policy(
+            request.principal.as_ref(),
+            request.retention_policy.as_ref(),
+        )
+    }
+
+    pub(super) fn admit_policy(
+        &self,
+        principal: Option<&broca_protocol::BindPrincipal>,
+        sent: Option<&cortexkit_role_llm_runner::session_retention::RetentionPolicy>,
+    ) -> Result<Option<serde_json::Value>, SendOutcome> {
         let operations = self.session.operations();
         if let Some(released_at_ms) = operations.released_at_ms {
             let delete_after_ms =
@@ -67,7 +78,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 delete_after_ms,
             }));
         }
-        let Some(sent) = request.retention_policy.as_ref() else {
+        let Some(sent) = sent else {
             return Ok(None);
         };
         let encoded = || {
@@ -75,7 +86,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 .map_err(SendOutcome::Error)?;
             serde_json::to_value(sent).map_err(|e| SendOutcome::Error(e.to_string()))
         };
-        if operations.owner.first_start.is_none() {
+        if operations.owner.first_start.is_none() && operations.owner.opened_plan.is_none() {
             // The session may already sit in a root this send didn't choose: two sends creating
             // it at once each mark the root they want, and the open takes whichever mark is
             // there. Its backup is then fixed by where it was created, so a send freezing the
@@ -110,13 +121,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .transpose()
             .map_err(|error| SendOutcome::Error(error.to_string()))?;
         match first {
-            Some(first) if request.principal.as_ref() == Some(&first) => {}
+            Some(first) if principal == Some(&first) => {}
             Some(first) => {
                 return Err(SendOutcome::ScopeRefused(
                     broca_core::ScopeRefusal::OwnerMismatch(Box::new(
                         broca_core::OwnerMismatch::FirstPrincipal {
                             first,
-                            presented_principal: request.principal.clone(),
+                            presented_principal: principal.cloned(),
                         },
                     )),
                 ));

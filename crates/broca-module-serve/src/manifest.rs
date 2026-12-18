@@ -62,6 +62,7 @@ pub const OP_HEAD: &str = broca_wire::OP_SESSION_HEAD;
 pub const OP_RUN_RESULT: &str = broca_wire::OP_RUN_RESULT;
 pub const OP_RUN_TOOL_CALLS: &str = broca_wire::OP_RUN_TOOL_CALLS;
 pub const OP_BASELINE: &str = broca_wire::OP_SESSION_BASELINE;
+pub const OP_ADOPT: &str = cortexkit_role_llm_runner::ops::SESSION_ADOPT;
 pub const OP_REFRESH: &str = cortexkit_role_llm_runner::ops::SESSION_REFRESH;
 pub const OP_REFRESH_POLICY: &str = cortexkit_role_llm_runner::ops::SESSION_REFRESH_POLICY;
 pub const OP_FLUSH_PREFIX: &str = cortexkit_role_llm_runner::ops::SESSION_FLUSH_PREFIX;
@@ -401,6 +402,11 @@ pub(crate) fn management_operations() -> Vec<ManagementOperation> {
                 "Read what the session froze at admission. Answered only to the session's owner."
                     .to_string(),
             ),
+        },
+        ManagementOperation {
+            name: OP_ADOPT.to_string(),
+            kind: ManagementOperationKind::Mutate,
+            description: Some("Confirm the owner's applied plan, or open a session under its plain scope without sending a message.".into()),
         },
         ManagementOperation {
             name: OP_REFRESH.to_string(),

@@ -22,6 +22,7 @@ use cortexkit_role_tool_provider::catalog::CatalogRequest;
 use serde_json::{json, Value};
 use subc_protocol::FrameType;
 
+mod adopt_open;
 mod adopt_open_reader;
 
 /// A plan-less session keeps its bytes: the reply to its first send (with the plan-less

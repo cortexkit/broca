@@ -20,6 +20,7 @@
 pub mod admission_refusal;
 
 use async_trait::async_trait;
+use broca_protocol::SendScope;
 use serde::{Deserialize, Serialize};
 
 use crate::fanout::{Delivery, FromCursor};
@@ -2525,6 +2526,27 @@ pub trait ServeHandler: Send + Sync {
     }
 
     /// Where `session` stands with respect to fetch plans. The default cannot tell.
+    async fn adopt_open_scope(
+        &self,
+        _session: &LineageKey,
+        _principal: Option<&broca_protocol::BindPrincipal>,
+        _scope: &SendScope,
+    ) -> Result<Option<broca_protocol::SessionScope>, crate::adopt::AdoptError> {
+        Err(crate::adopt::AdoptError::NoOwner)
+    }
+
+    async fn session_adopt(
+        &self,
+        _session: &LineageKey,
+        _principal: Option<broca_protocol::BindPrincipal>,
+        _scope: SendScope,
+        _request: cortexkit_role_llm_runner::adopt::AdoptRequest,
+        _opening: Option<std::sync::Arc<broca_records::record::PlanManifest>>,
+        _output_refs: bool,
+    ) -> Result<cortexkit_role_llm_runner::adopt::AdoptReply, crate::adopt::AdoptError> {
+        Err(crate::adopt::AdoptError::NoOwner)
+    }
+
     async fn plan_state(&self, _session: &LineageKey) -> PlanState {
         PlanState::Unknown
     }
@@ -3396,6 +3418,28 @@ impl ServeHandler for crate::LineageRegistry {
                 .map_err(|error| self.read_error_after_retention(session, error));
         }
         Err(ServeError::UnknownSend)
+    }
+
+    async fn adopt_open_scope(
+        &self,
+        session: &LineageKey,
+        principal: Option<&broca_protocol::BindPrincipal>,
+        scope: &SendScope,
+    ) -> Result<Option<broca_protocol::SessionScope>, crate::adopt::AdoptError> {
+        crate::LineageRegistry::adopt_open_scope(self, session, principal, scope).await
+    }
+
+    async fn session_adopt(
+        &self,
+        session: &LineageKey,
+        principal: Option<broca_protocol::BindPrincipal>,
+        scope: SendScope,
+        request: cortexkit_role_llm_runner::adopt::AdoptRequest,
+        opening: Option<std::sync::Arc<broca_records::record::PlanManifest>>,
+        output_refs: bool,
+    ) -> Result<cortexkit_role_llm_runner::adopt::AdoptReply, crate::adopt::AdoptError> {
+        self.route_adopt(session, principal, scope, request, opening, output_refs)
+            .await
     }
 
     async fn plan_state(&self, session: &LineageKey) -> PlanState {

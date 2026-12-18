@@ -3987,6 +3987,8 @@ impl LlmRunnerSubject for BrocaSubject {
             Capability::TurnDirectives,
             Capability::HoldToolCalls,
             Capability::Plans,
+            Capability::Adopt,
+            Capability::AdoptOpen,
             Capability::RenderedModelInput,
             Capability::DeliveryOrder,
             Capability::SenderSuccession,
@@ -4125,16 +4127,17 @@ impl LlmRunnerSubject for BrocaSubject {
     }
 
     fn owner_stamp(&self) -> RouteStamp {
-        // The kit checks owner_stamp before opening a route for notice_yield, so scoping
-        // only in session_route is too late. The progress callback tracks the active case.
-        // Other cases keep their existing fixture stamps.
+        // Opening without a message needs a plain-scope owner. Notice-yield cases also read
+        // this stamp before opening a route, so the active case selects it here.
         if self
             .shared
             .case_evidence
             .lock()
             .unwrap()
             .active_name()
-            .is_some_and(|name| name.starts_with("notice_yield_"))
+            .is_some_and(|name| {
+                name.starts_with("notice_yield_") || name.starts_with("adopt_open_")
+            })
         {
             return scope_fixture_stamps(PLAIN_SCOPE_REF).1;
         }
@@ -4151,6 +4154,34 @@ impl LlmRunnerSubject for BrocaSubject {
             principal: format!("reserved:{STRANGER_MODULE}"),
             scope: None,
         }
+    }
+
+    fn host_plan(&self, session: &str, alternate: bool) -> Option<Map<String, Value>> {
+        let members = if alternate {
+            Map::from_iter([("turn_end_word".into(), json!("END_TURN"))])
+        } else {
+            Map::new()
+        };
+        self.send_fields_with_plan(session, true, &members)?
+            .get("plan")?
+            .as_object()
+            .cloned()
+    }
+
+    fn supports_adopt_host_sessions(&self) -> bool {
+        false
+    }
+
+    async fn start_host_session(
+        &self,
+        _handle: &Live,
+        _session: &str,
+        _plan: &Map<String, Value>,
+        _prompt: Option<&str>,
+    ) -> Result<(), HarnessError> {
+        Err(HarnessError::new(
+            "kit calls start_host_session unconditionally; Model Runner has no host start",
+        ))
     }
 
     async fn session_route(
@@ -5877,26 +5908,6 @@ fn message_marks_cases_require_exact_outcomes_and_reject_missing_cases() {
     }
 }
 
-fn check_0814_undeclared_cases(
-    cases: &[cortexkit_role_llm_runner_conformance::CaseReport],
-) -> Result<(), String> {
-    for line in include_str!("golden/llm_runner_0814.undeclared_applicability.txt").lines() {
-        let (name, reason) = line.strip_prefix("N/A ").unwrap().split_once(": ").unwrap();
-        let case = cases
-            .iter()
-            .find(|case| case.case == name)
-            .ok_or_else(|| format!("the suite has no case {name}"))?;
-        if case.outcome
-            != (CaseOutcome::Inapplicable {
-                reason: reason.into(),
-            })
-        {
-            return Err(format!("{name}: {:?}", case.outcome));
-        }
-    }
-    Ok(())
-}
-
 /// Exact native verdicts for the adapter's explicitly reviewed cases, in pin-file order.
 fn expected_native_case_pins() -> Vec<(&'static str, CaseOutcome)> {
     // Later contract versions append their own pin file. The Passed send-id pin depends on the
@@ -6095,7 +6106,7 @@ fn runner_contract_cases_pin_exact_native_outcomes() {
             }
         })
         .collect();
-    assert_eq!(cases.len(), 150);
+    assert_eq!(cases.len(), 164);
     check_native_case_pins(&cases, false).unwrap();
     for index in 0..cases.len() {
         for outcome in [
@@ -6219,46 +6230,6 @@ fn native_pin_check_rejects_an_unpinned_failure() {
         check_native_case_pins(&cases, false).unwrap_err(),
         "unlisted_case: unexpected failure: not a pinned failure"
     );
-}
-
-#[test]
-fn account_route_undeclared_groups_report_exact_reasons_never_skips() {
-    use cortexkit_role_llm_runner_conformance::{CaseReport, CASES};
-    let cases: Vec<_> = include_str!("golden/llm_runner_0814.undeclared_applicability.txt")
-        .lines()
-        .map(|line| {
-            let (name, reason) = line.strip_prefix("N/A ").unwrap().split_once(": ").unwrap();
-            let spec = CASES
-                .iter()
-                .find(|case| case.name == name)
-                .expect("pinned case exists");
-            CaseReport {
-                case: spec.name,
-                requires: spec.requires.to_vec(),
-                outcome: CaseOutcome::Inapplicable {
-                    reason: reason.into(),
-                },
-            }
-        })
-        .collect();
-    assert_eq!(cases.len(), 4);
-    check_0814_undeclared_cases(&cases).unwrap();
-    for index in 0..cases.len() {
-        for outcome in [
-            CaseOutcome::Passed,
-            CaseOutcome::Skipped { missing: vec![] },
-            CaseOutcome::Inapplicable {
-                reason: "fixture unavailable".into(),
-            },
-        ] {
-            let mut changed = cases.clone();
-            changed[index].outcome = outcome;
-            assert!(check_0814_undeclared_cases(&changed).is_err());
-        }
-        let mut missing = cases.clone();
-        missing.remove(index);
-        assert!(check_0814_undeclared_cases(&missing).is_err());
-    }
 }
 
 fn check_0811_cases_for_writer(
@@ -6759,7 +6730,6 @@ async fn ck_broca_passes_the_llm_runner_conformance_suite() {
         report.render()
     );
     check_0811_cases(&report.cases).unwrap();
-    check_0814_undeclared_cases(&report.cases).unwrap();
     check_message_marks_cases(&report.cases).unwrap();
     reply_method::check_cases(&report.cases)
         .unwrap_or_else(|error| panic!("{error}\n{}", report.render()));

@@ -1,4 +1,0 @@
-N/A adopt_open_opens_unknown_session: missing groups: adopt_open
-N/A adopt_open_repeat_replays: missing groups: adopt_open
-N/A adopt_open_existing_session_unchanged: missing groups: adopt_open
-N/A adopt_open_non_owner_refused: missing groups: adopt_open

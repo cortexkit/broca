@@ -1,0 +1,116 @@
+//! Authorization checks for `session.adopt`, shared by serve preflight and the writer.
+
+use broca_core::scope_admission::{check_scope_reservation, decide_scope, OwnerMismatch};
+use broca_core::{ScopeRefusal, SessionOwnershipV1};
+use broca_protocol::{BindPrincipal, SendScope, SessionScope};
+use cortexkit_role_llm_runner::adopt::{AdoptReply, AdoptRequest};
+
+use crate::serve::ServeError;
+
+#[derive(Debug)]
+pub enum AdoptError {
+    Serve(ServeError),
+    /// There is no owner principal from the route bind to record or confirm.
+    NoOwner,
+}
+
+impl From<ServeError> for AdoptError {
+    fn from(error: ServeError) -> Self {
+        Self::Serve(error)
+    }
+}
+
+pub(crate) fn scope_for_open(
+    ownership: &SessionOwnershipV1,
+    principal: Option<&BindPrincipal>,
+    scope: &SendScope,
+    recorded: bool,
+) -> Result<Option<SessionScope>, AdoptError> {
+    if !matches!(principal, Some(BindPrincipal::Reserved { .. })) {
+        return Err(AdoptError::NoOwner);
+    }
+    if let SendScope::Stamped(bind) = scope {
+        if bind.scope.run_id.is_none()
+            && bind.scope.flow_id.is_none()
+            && principal != Some(&bind.scope.owner)
+        {
+            return Err(
+                ServeError::ScopeRefused(ScopeRefusal::OwnerMismatch(Box::new(
+                    OwnerMismatch::NotTheOwner {
+                        stamped: bind.scope.clone(),
+                        presented_principal: principal.cloned(),
+                    },
+                )))
+                .into(),
+            );
+        }
+    }
+    if recorded {
+        if ownership.scope.is_none()
+            && !matches!(
+                ownership.first_principal,
+                Some(BindPrincipal::Reserved { .. })
+            )
+            && ownership.episodes > 0
+        {
+            return Err(AdoptError::NoOwner);
+        }
+        // A module allowed to send on an automation's behalf does not own its session and
+        // cannot adopt it.
+        if let Some(mismatch) = crate::serve::owner_mismatch(
+            ownership.scope.as_ref(),
+            ownership.first_principal.as_ref(),
+            principal,
+            scope,
+        ) {
+            return Err(
+                ServeError::ScopeRefused(ScopeRefusal::OwnerMismatch(Box::new(mismatch))).into(),
+            );
+        }
+        decide_scope(ownership, principal, scope).map_err(ServeError::ScopeRefused)?;
+        return Ok(None);
+    }
+    check_scope_reservation(ownership, principal, scope).map_err(ServeError::ScopeRefused)?;
+    if !matches!(scope, SendScope::Stamped(bind) if bind.scope.flow_id.is_none() && bind.scope.run_id.is_none())
+    {
+        return Ok(None);
+    }
+    Ok(decide_scope(ownership, principal, scope)
+        .map_err(ServeError::ScopeRefused)?
+        .scope()
+        .cloned())
+}
+
+pub(crate) fn plan_identity(request: &AdoptRequest) -> Result<String, AdoptError> {
+    broca_fetch_plan::plan_identity(&serde_json::Value::Object(request.plan.clone()))
+        .map_err(|refusal| ServeError::PlanRefused(refusal).into())
+}
+
+pub(crate) fn reply(receipt: &broca_session_store::record::SessionAdopted) -> AdoptReply {
+    let reply = AdoptReply::new(&receipt.plan_identity);
+    match receipt.last_ordinal {
+        Some(ordinal) => reply.with_last_ordinal(ordinal),
+        None => reply,
+    }
+}
+
+pub(crate) fn request_plan_digest(request: &AdoptRequest) -> String {
+    let mut plan = serde_json::Value::Object(request.plan.clone());
+    plan.sort_all_objects();
+    broca_fetch_plan::plan::sha256_hex(&serde_json::to_vec(&plan).expect("a request plan encodes"))
+}
+
+pub(crate) fn policy_value(
+    policy: &cortexkit_role_llm_runner::session_retention::RetentionPolicy,
+) -> serde_json::Value {
+    serde_json::to_value(policy).expect("a retention policy encodes")
+}
+
+pub(crate) fn transient(
+    key: &broca_protocol::BindIdentity,
+    operation: &str,
+    error: impl std::fmt::Debug,
+) -> ServeError {
+    tracing::warn!(session = %key.session, operation, ?error, "could not adopt the session");
+    ServeError::Transient(format!("broca could not {operation}. Try again."))
+}

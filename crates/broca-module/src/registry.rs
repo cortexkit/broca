@@ -443,6 +443,7 @@ pub trait SessionInventoryReadiness: Send + Sync {
     async fn wait(&self) -> Result<(), broca_store::session_address::SessionAddressError>;
 }
 
+mod adopt;
 mod idle_warm;
 pub(crate) mod media_head;
 mod parked;

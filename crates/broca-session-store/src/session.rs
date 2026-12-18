@@ -1078,6 +1078,13 @@ impl<B: SessionBackend> Session<B> {
             return Err(SessionError::ChangeOpen);
         }
         self.fence_routing_admission_records(records).await?;
+        if records
+            .iter()
+            .any(|record| matches!(record, Record::SessionAdopted(_)))
+        {
+            self.require_record_feature(broca_records::floor::SESSION_ADOPTED_FEATURE)
+                .await?;
+        }
         self.fence_tool_removal_records(records).await?;
         if records.iter().any(store_features::record_has_routes) {
             self.require_record_feature(broca_records::floor::TOOL_ROUTES_FEATURE)

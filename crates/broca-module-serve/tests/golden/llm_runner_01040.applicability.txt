@@ -3,3 +3,17 @@ PASS session_retention_release_expect_revision_changed
 PASS session_retention_release_expect_run_active
 PASS session_retention_release_expect_repeat
 N/A session_retention_release_expect_undeclared: runner declares release_expect
+N/A adopt_binds_owner_without_a_run: the adapter cannot start a host session with a person's outside turn
+N/A adopt_exact_repeat_replays_reply: the adapter cannot start a host session with a person's outside turn
+N/A adopt_send_id_reuse_names_plan: the adapter cannot start a host session with a person's outside turn
+N/A adopt_plan_drift_refused: the adapter cannot start a host session with a person's outside turn
+N/A adopt_during_active_run: the adapter cannot start a host session with a person's outside turn
+N/A adopt_other_owner_refused: the adapter cannot start a host session with a person's outside turn
+N/A adopt_same_owner_readopts: the adapter cannot start a host session with a person's outside turn
+N/A adopt_then_owner_sends: the adapter cannot start a host session with a person's outside turn
+N/A adopt_host_turn_is_a_run: the adapter cannot start a host turn: kit calls start_host_session unconditionally; Model Runner has no host start
+FAIL session_retention_adopt_policy: kit calls start_host_session unconditionally; Model Runner has no host start
+PASS adopt_open_opens_unknown_session
+PASS adopt_open_repeat_replays
+PASS adopt_open_existing_session_unchanged
+PASS adopt_open_non_owner_refused

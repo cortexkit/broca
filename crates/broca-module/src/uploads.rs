@@ -16,7 +16,7 @@ pub(crate) async fn upload(
 ) -> Result<serde_json::Value, ServeError> {
     let checks = registry.upload_ownership(session).await?;
     let ownership = checks.owner;
-    if ownership.episodes == 0 {
+    if ownership.episodes == 0 && checks.first_plan_identity.is_none() {
         return Err(ServeError::Upload(UploadError::new(
             "unknown_session",
             &session.session,

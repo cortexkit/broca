@@ -626,7 +626,7 @@ pub const ASYNC_MESSAGE_TOOL: &str = "functions.send_user_message_async";
 
 /// The Codex release whose models-endpoint request Model Runner makes: the endpoint serves a
 /// model's persistent texts only to clients at or after the version the model names.
-pub const CHATGPT_MODELS_CLIENT_VERSION: &str = "0.177.4";
+pub const CHATGPT_MODELS_CLIENT_VERSION: &str = crate::chatgpt_wire::ChatgptWire::VERSION;
 
 /// How long one sign-in's models-endpoint answer is reused: Codex's models cache lifetime.
 pub const CHATGPT_MODELS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(300);

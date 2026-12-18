@@ -171,6 +171,16 @@ pub enum LineageCmd {
     /// by the serve layer with the same admission code as a first send. Applies at the run
     /// start selected by its policy, or at an eligible later step for `notes_until_rebuild`
     /// on a session declaring `mid_run_apply`.
+    SessionAdopt {
+        request: Box<cortexkit_role_llm_runner::adopt::AdoptRequest>,
+        principal: Option<broca_protocol::BindPrincipal>,
+        scope: Box<broca_protocol::SendScope>,
+        opening: Option<Arc<broca_records::record::PlanManifest>>,
+        output_refs: bool,
+        reply: oneshot::Sender<
+            Result<cortexkit_role_llm_runner::adopt::AdoptReply, crate::adopt::AdoptError>,
+        >,
+    },
     SessionRefresh {
         generation: u64,
         policy: String,
