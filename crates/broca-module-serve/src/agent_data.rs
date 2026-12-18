@@ -769,13 +769,14 @@ impl MoveDriver for Driver {
                 if let Some(cut) = &observation.moving_cut {
                     return json!({"state":"busy","reason_code":"moving","reason":format!("session is frozen by cut {cut}")});
                 }
-                if let Some(tombstone) = &observation.tombstone {
-                    use broca_records::move_fence::Tombstone;
-                    let reason = match tombstone {
-                        Tombstone::Moved(moved) => format!("session moved to {}", moved.holder),
-                        Tombstone::Archived(archived) => format!("agent is archived in {}", archived.archive),
-                    };
-                    return json!({"state":"unknown","reason":reason});
+                // A session that moved away from here (or was archived) can't change here: its
+                // record refuses every open, so no run, send or approval can touch it. So it is
+                // idle. `unknown` would count as busy and hold a move of the chat back to this
+                // computer forever, although import and activate accept that move and activate
+                // removes the record. A source that no longer holds the session refuses prepare
+                // as `unknown_ref` instead.
+                if observation.tombstone.is_some() {
+                    return json!({"state":"idle"});
                 }
                 if let Some(reason) = &observation.busy_reason {
                     if reason == contract::busy::reason_codes::RUN_ACTIVE {

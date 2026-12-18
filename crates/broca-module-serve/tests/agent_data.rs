@@ -1435,6 +1435,33 @@ async fn source_tombstone_case(op: contract::Op) {
     assert!(contract::errors::may_refuse(op, &error.code));
     assert_eq!(rig.stored(&session), before);
 }
+/// A session that moved away from here is idle to `busy`: nothing here can change it, and a move
+/// of the chat back to this computer must pass the receiver's busy check. A later prepare here
+/// still refuses it as an unknown ref.
+#[tokio::test]
+async fn busy_is_idle_for_a_session_that_moved_away() {
+    let rig = Rig::new("busy-moved-away", Arc::new(FakeDoor::default())).await;
+    let session = rig.session("moved-away");
+    rig.seed(&session, true).await;
+    let back = rig.params(BACK, std::slice::from_ref(&session));
+    let mut wire = Wire::new(&rig, entorhinal(), true).await;
+    wire.call("prepare", back.clone()).await.unwrap();
+    wire.call("export", back.clone()).await.unwrap();
+    wire.call(
+        "release",
+        json!({"cutId":BACK,"refs":back["refs"],"holder":"other-mac"}),
+    )
+    .await
+    .unwrap();
+    let before = rig.stored(&session);
+    assert_eq!(
+        wire.call("busy", json!({"refs":back["refs"]}))
+            .await
+            .unwrap(),
+        json!({"refs":[{"state":"idle"}]})
+    );
+    assert_eq!(rig.stored(&session), before);
+}
 #[tokio::test]
 async fn prepare_tombstone_is_terminal_unknown_ref() {
     source_tombstone_case(contract::Op::Prepare).await;

@@ -473,6 +473,13 @@ async fn two_real_daemons_move_and_move_back_through_the_attested_door() {
             to.call("prepare", back.clone()).await.unwrap();
             to.call("export", back.clone()).await.unwrap();
             seal_door(&shared, BACK, reference);
+            // The computer the chat left must not hold its return as busy.
+            assert_eq!(
+                from.call("busy", json!({"refs":back["refs"]}))
+                    .await
+                    .unwrap(),
+                json!({"refs":[{"state":"idle"}]})
+            );
             assert_eq!(
                 from.call("diverged", back.clone()).await.unwrap(),
                 json!({"refs":[{"state":"at_cut"}]})
