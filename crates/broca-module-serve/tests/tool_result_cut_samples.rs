@@ -5,13 +5,12 @@ mod delivery_rig;
 use broca_core::DispatchResult;
 use broca_protocol::{BindIdentity, SessionScope, ToolCallId};
 use broca_session_store::record::Record;
+use cortexkit_role_llm_runner::tool_result_limit::{cut_note, ResultCut};
 use delivery_rig::{result, Rig, Step};
 use serde_json::{json, value::RawValue, Value};
-use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 const CALL: &str = "cut-fixture";
-const NOTE: &str = "[The runner cut this result: 1 more lines (65537 bytes) were left out.]";
 const COMPACTION: &str = "sample-compaction";
 const CONTEXT_LIMIT: u64 = 200_000;
 
@@ -141,8 +140,8 @@ struct Samples {
     compaction_entries: Vec<u8>,
 }
 
-async fn exercise(cut: bool) -> Samples {
-    let mut rig = Rig::start(if cut { "tool-cut-on" } else { "tool-cut-off" }).await;
+async fn exercise() -> Samples {
+    let mut rig = Rig::start("tool-cut-on").await;
     let _diagnostics = rig.failure_diagnostics();
     let compaction = Arc::new(SampleCompaction);
     rig.set_compaction_plane(compaction.clone());
@@ -154,12 +153,9 @@ async fn exercise(cut: bool) -> Samples {
             "x".repeat(65_537)
         )),
     ]);
-    let mapped = broca_subc::content_v1::map_content_v1_result_with_cut(
-        &ToolCallId(CALL.into()),
-        &provider_reply,
-        cut,
-    )
-    .unwrap();
+    let mapped =
+        broca_subc::content_v1::map_content_v1_result(&ToolCallId(CALL.into()), &provider_reply)
+            .unwrap();
     rig.script
         .tool_results
         .lock()
@@ -199,27 +195,15 @@ async fn exercise(cut: bool) -> Samples {
         .find(|block| block["type"] == "tool_result" && block["tool_call_id"] == CALL)
         .expect("session.read includes the raw tool result");
     assert!(raw.get("provider_error_code").is_none());
-    if cut {
-        let text = format!("{kept}{NOTE}");
-        assert!(tool["content"].as_str().unwrap().ends_with(&text));
-        assert_eq!(
-            part["cut"],
-            json!({"lines_omitted":1,"bytes_omitted":65_537})
-        );
-        assert_eq!(raw["cut"], part["cut"]);
-        assert_eq!(raw["output"], json!({"kind":"text","text":text}));
-        assert!(!stored.is_error);
-    } else {
-        assert!(tool["content"]
-            .as_str()
-            .unwrap()
-            .contains("tool_result_too_large"));
-        assert!(part.get("cut").is_none());
-        assert!(raw.get("cut").is_none());
-        assert_eq!(raw["output"]["kind"], "error");
-        assert_eq!(raw["output"]["code"], "tool_result_too_large");
-        assert!(stored.is_error);
-    }
+    let text = format!("{kept}{}", cut_note(&ResultCut::new(1, 65_537)));
+    assert!(tool["content"].as_str().unwrap().ends_with(&text));
+    assert_eq!(
+        part["cut"],
+        json!({"lines_omitted":1,"bytes_omitted":65_537})
+    );
+    assert_eq!(raw["cut"], part["cut"]);
+    assert_eq!(raw["output"], json!({"kind":"text","text":text}));
+    assert!(!stored.is_error);
     rig.bind_compaction(8, COMPACTION).await;
     let entries = rig
         .request(
@@ -274,26 +258,18 @@ async fn exercise(cut: bool) -> Samples {
 }
 
 #[tokio::test]
-async fn tool_result_cut_and_legacy_discard_are_resent_unchanged_after_restart() {
-    let off = exercise(false).await;
-    let on = exercise(true).await;
+async fn tool_result_cut_is_resent_unchanged_after_restart() {
+    let on = exercise().await;
     if let Some(dir) = std::env::var_os("BROCA_TOOL_RESULT_CUT_SAMPLES") {
         let dir = std::path::PathBuf::from(dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let mut sums = String::new();
-        let off_display = serde_json::to_vec_pretty(&off.display).unwrap();
         let on_display = serde_json::to_vec_pretty(&on.display).unwrap();
         for (name, bytes) in [
-            ("cut-off.display.json", off_display),
-            ("cut-off.entries.json", off.read),
-            ("cut-off.session-entries.json", off.compaction_entries),
             ("cut-on.display.json", on_display),
             ("cut-on.entries.json", on.read),
             ("cut-on.session-entries.json", on.compaction_entries),
         ] {
-            std::fs::write(dir.join(name), &bytes).unwrap();
-            sums.push_str(&format!("{:x}  {name}\n", Sha256::digest(&bytes)));
+            std::fs::write(dir.join(name), bytes).unwrap();
         }
-        std::fs::write(dir.join("SHA256SUMS"), sums).unwrap();
     }
 }

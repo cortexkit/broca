@@ -10,19 +10,6 @@ Flushes the drive's own write cache on every sync (`F_FULLFSYNC` on macOS), not 
 
 Sends ChatGPT requests over HTTPS instead of the WebSocket broca normally keeps open. broca reads it on every request, so a change takes effect at once.
 
-
-## `tool_results.cut`
-
-Default: `false`. With the switch off, Model Runner keeps the earlier 65,536-byte
-discard rule. Turn it on only after the tool providers this runner serves have
-confirmed that they keep their model-visible replies within 51,200 bytes and
-2,000 lines. With the switch on, the runner keeps the start of an oversized
-provider result and adds a note with the omitted lines and bytes. Display history
-also returns those counts as `cut` on the tool result.
-
-Managed settings apply the switch to results received after the change, including
-answers to calls already in flight. Changing it does not rewrite stored results.
-
 ## `account_selection.routing_module`
 
 The routing module broca asks which account a run uses. When it's empty, broca uses the one module that serves the routing role.

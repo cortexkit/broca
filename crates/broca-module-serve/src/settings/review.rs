@@ -60,7 +60,6 @@ const READERS: &[Reader] = &[
     reader!(["providers"], crate::provider_overrides::ProviderOverrides),
     reader!(["session_storage"], crate::config::SessionStorageConfig),
     reader!(["storage_sync"], crate::config::StorageSyncConfig),
-    reader!(["tool_results"], super::ToolResultsConfig),
 ];
 
 /// Keys the schema alone checks. Only the coverage test reads this list.

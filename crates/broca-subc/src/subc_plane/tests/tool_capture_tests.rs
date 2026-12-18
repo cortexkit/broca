@@ -279,10 +279,7 @@ async fn missing_capture_handle_marks_an_explicit_capture_request_store_failed()
     assert_eq!(parts(&result)[0], ToolOutputPart::Text { text: "[media not shown: kind=image mime=image/png bytes=69 sha256=b1ff9c8ea3a7 reason=store_failed]".into() });
 }
 
-/// Capture a reply's media straight from its mapping, past intake. Intake discards a reply this
-/// large before capture (over 64 KiB counted on a legacy route, over 3 MiB serialized on a
-/// `tool-result/v1` one), so capture's own limits are only reachable this way, and they still
-/// guard every other path into it.
+/// Capture media straight from its mapping to test capture limits independently of intake.
 async fn capture_past_intake(ctx: &BatchCtx, raw: serde_json::Value) -> ToolResult {
     let (result, captures) = map_call_tool_result(&ToolCallId("capture-call".into()), &raw);
     tool_capture::capture(ctx, result, captures).await
@@ -329,11 +326,10 @@ async fn over_store_maximum_is_a_marker_and_publishes_nothing() {
     assert!(held(&ctx, &held_media).is_empty());
 }
 
-/// A reply on a route that doesn't read `tool-result/v1` counts its whole JSON body, media data
-/// included, toward the 64 KiB limit (the tool-provider contract's legacy rule). Over it, the
-/// whole output is discarded at intake, before any media is captured.
+/// A legacy reply counts its whole JSON body, including media data, and is cut as text before
+/// media capture can restore anything from the original body.
 #[tokio::test]
-async fn an_oversized_legacy_reply_is_discarded_before_capture() {
+async fn an_oversized_legacy_reply_is_cut_before_capture() {
     let (ctx, held_media) = capture_ctx("legacy-too-large");
     let mut bytes = png();
     bytes.resize(70_000, 0);
@@ -342,10 +338,15 @@ async fn an_oversized_legacy_reply_is_discarded_before_capture() {
         json!({"content":[media_block("image", "image/png", &bytes)]}),
     )
     .await;
-    assert!(result.is_error);
-    let ToolOutput::Error { code, .. } = &result.output else {
-        panic!("an oversized legacy reply must be a size error: {result:?}")
+    assert!(!result.is_error);
+    let ToolOutput::Text { text } = &result.output else {
+        panic!("an oversized legacy reply must be cut as text: {result:?}")
     };
-    assert_eq!(code.as_deref(), Some("tool_result_too_large"));
+    let cut = result.cut.expect("the body exceeded the byte limit");
+    assert_eq!(cut.lines_omitted, 0);
+    let note = cortexkit_role_llm_runner::tool_result_limit::cut_note(&cut);
+    let kept = text.strip_suffix(&note).unwrap();
+    assert_eq!(kept.len(), 51_200);
+    assert!(kept.starts_with(r#"{"content":[{"data":""#));
     assert!(held(&ctx, &held_media).is_empty());
 }

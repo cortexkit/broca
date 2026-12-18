@@ -418,14 +418,6 @@ pub fn late_entry_tool_result(
     tool_call_id: &broca_protocol::ToolCallId,
     entry: &cortexkit_role_tool_provider::late_results::LateEntry,
 ) -> Option<broca_protocol::ToolResult> {
-    late_entry_tool_result_with_cut(tool_call_id, entry, false)
-}
-
-pub fn late_entry_tool_result_with_cut(
-    tool_call_id: &broca_protocol::ToolCallId,
-    entry: &cortexkit_role_tool_provider::late_results::LateEntry,
-    cut_enabled: bool,
-) -> Option<broca_protocol::ToolResult> {
     use cortexkit_role_tool_provider::late_results::EntryKind;
     let error = |message: String| broca_protocol::ToolResult {
         tool_call_id: tool_call_id.clone(),
@@ -447,16 +439,12 @@ pub fn late_entry_tool_result_with_cut(
                 match serde_json::from_value::<cortexkit_role_tool_provider::result::ToolResult>(
                     body.clone(),
                 ) {
-                    Ok(reply) => crate::content_v1::map_content_v1_result_with_cut(
-                        tool_call_id,
-                        &reply,
-                        cut_enabled,
-                    )
-                    .unwrap_or_else(|problem| {
-                        unknown(&format!(
-                            "its provider settled the call with an unreadable result: {problem}"
-                        ))
-                    }),
+                    Ok(reply) => crate::content_v1::map_content_v1_result(tool_call_id, &reply)
+                        .unwrap_or_else(|problem| {
+                            unknown(&format!(
+                                "its provider settled the call with an unreadable result: {problem}"
+                            ))
+                        }),
                     Err(problem) => unknown(&format!(
                         "its provider settled the call with an unreadable result: {problem}"
                     )),
@@ -855,24 +843,19 @@ mod tests {
         )
     }
 
-    /// The model-facing text of every terminal a late entry can write, pinned byte for byte:
-    /// the result body through the `content/v1` mapper, the reduced outcome, and the two
-    /// terminal kinds. Progress and unknown kinds settle nothing.
     #[test]
-    fn oversized_late_payload_is_discarded_without_counting_its_envelope() {
+    fn late_payload_is_cut_only_above_the_byte_limit() {
         let id = broca_protocol::ToolCallId("late".into());
-        for bytes in [65_536, 65_537] {
+        for (bytes, cut) in [
+            (51_200, None),
+            (51_201, Some(broca_protocol::content::ResultCut::new(0, 1))),
+        ] {
             let mut entry = settled("result");
             entry.result =
                 Some(serde_json::json!({"content":[{"type":"text","text":"x".repeat(bytes)}]}));
             let stored = late_entry_tool_result(&id, &entry).unwrap();
-            assert_eq!(stored.is_error, bytes > 65_536);
-            if bytes > 65_536 {
-                assert!(
-                    matches!(stored.output, broca_protocol::ToolOutput::Error { code: Some(code), detail: Some(detail), .. }
-                    if code == "tool_result_too_large" && serde_json::from_str::<serde_json::Value>(&detail).unwrap()["bytes"] == 65_537)
-                );
-            }
+            assert!(!stored.is_error);
+            assert_eq!(stored.cut, cut);
         }
     }
 
@@ -885,15 +868,18 @@ mod tests {
             json!({"content":[{"type":"text","text":format!("{kept}q\n")}],
             "structuredContent":{"long":"ignored".repeat(20_000)}}),
         );
-        let cut = late_entry_tool_result_with_cut(&id, &entry, true).unwrap();
-        assert_eq!(cut.cut, Some(broca_protocol::content::ResultCut::new(1, 2)));
+        let cut = late_entry_tool_result(&id, &entry).unwrap();
+        let expected = broca_protocol::content::ResultCut::new(1, 2);
+        assert_eq!(cut.cut, Some(expected));
         assert_eq!(
             cut.output.model_text().strip_prefix(&kept),
-            Some("[The runner cut this result: 1 more lines (2 bytes) were left out.]")
+            Some(cortexkit_role_llm_runner::tool_result_limit::cut_note(&expected).as_str())
         );
-        assert!(late_entry_tool_result(&id, &entry).unwrap().cut.is_none());
     }
 
+    /// The model-facing text of every terminal a late entry can write, pinned byte for byte:
+    /// the result body through the `content/v1` mapper, the reduced outcome, and the two
+    /// terminal kinds. Progress and unknown kinds settle nothing.
     #[test]
     fn a_late_entry_becomes_its_held_calls_result_with_pinned_text() {
         let id = broca_protocol::ToolCallId("tc_1".into());

@@ -2376,13 +2376,6 @@ impl BrocaSubject {
         }
         let broca_config = config_home.join("cortexkit/broca.jsonc");
         let mut settings = json!({});
-        if root
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(tool_result_cut::cut_session)
-        {
-            settings["tool_results"] = json!({"cut":true});
-        }
         if let Some(classes) = &self.backup_classes {
             settings["backup_classes"] = json!(classes);
         }
@@ -4136,7 +4129,9 @@ impl LlmRunnerSubject for BrocaSubject {
             .unwrap()
             .active_name()
             .is_some_and(|name| {
-                name.starts_with("notice_yield_") || name.starts_with("adopt_open_")
+                name.starts_with("notice_yield_")
+                    || name.starts_with("adopt_open_")
+                    || name == "session_retention_adopt_policy"
             })
         {
             return scope_fixture_stamps(PLAIN_SCOPE_REF).1;
@@ -4191,9 +4186,7 @@ impl LlmRunnerSubject for BrocaSubject {
         stamp: &RouteStamp,
     ) -> Result<BrocaRoute, HarnessError> {
         let stamp = message_marks_route_stamp(session, stamp);
-        let private_live = if tool_outcomes::needs_private_runner(session)
-            || tool_result_cut::cut_session(session)
-        {
+        let private_live = if tool_outcomes::needs_private_runner(session) {
             Some(tool_outcomes::start_private_runner(self, handle, session).await?)
         } else {
             routed_accounts::session_live(self, handle, session).await?
@@ -4978,28 +4971,6 @@ impl LlmRunnerSubject for BrocaSubject {
         // cap. It has no capless scripted route to select; dropping that cap would fake the
         // runner-enforced path instead of exercising it.
         Ok(false)
-    }
-
-    fn oversized_tool_result(
-        &self,
-        message: &Value,
-        tool_call_id: &str,
-    ) -> Option<cortexkit_role_llm_runner_conformance::ToolResultLimitObservation> {
-        let block = message["content"]
-            .as_array()?
-            .iter()
-            .find(|block| block["tool_call_id"].as_str() == Some(tool_call_id))?;
-        let output = &block["output"];
-        let detail: Value = serde_json::from_str(output["detail"].as_str()?).ok()?;
-        Some(
-            cortexkit_role_llm_runner_conformance::ToolResultLimitObservation::new(
-                output["code"].as_str()?,
-                detail["bytes"].as_u64()?,
-                detail["limit"].as_u64()?,
-                output["message"].as_str()?,
-                block["is_error"].as_bool()?,
-            ),
-        )
     }
 
     fn cut_tool_result(
@@ -8813,6 +8784,32 @@ async fn conformance_creation_seed_refuses_to_fabricate_a_host_fact() {
         .seed_host_created_at("synthetic-session", "m0", 600)
         .await
         .unwrap());
+}
+
+#[tokio::test]
+async fn retention_adopt_case_uses_the_plain_scope_owner() {
+    let root = broca_test_support::scratch_root().join("subject-retention-adopt-owner");
+    let subject = BrocaSubject::new(&root).await;
+    assert!(subject.owner_stamp().scope.is_none());
+    const CASE: &str = "session_retention_adopt_policy";
+    let cases = cortexkit_role_llm_runner_conformance::CASES;
+    let index = cases.iter().position(|spec| spec.name == CASE).unwrap();
+    subject.shared.case_evidence.lock().unwrap().progress(
+        &cortexkit_role_llm_runner_conformance::SuiteProgress::CaseStarted {
+            case: CASE,
+            index,
+            total: cases.len(),
+        },
+    );
+    let owner = subject.owner_stamp();
+    let scope = owner.scope.expect("adopt_open needs a scoped route");
+    assert_eq!(scope.owner, owner.principal);
+    assert_eq!(
+        expected_native_case_pins()
+            .into_iter()
+            .find(|(name, _)| *name == CASE),
+        Some((CASE, CaseOutcome::Passed))
+    );
 }
 
 #[tokio::test]

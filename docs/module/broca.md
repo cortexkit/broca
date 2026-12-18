@@ -381,16 +381,6 @@ Use it when the WebSocket connection has trouble.
 - Default: off
 - Takes effect: at once
 
-### `/tool_results/cut`
-
-Keeps the start of an oversized tool result and adds a note with what was left out.
-Turn it on only after the tool providers this runner serves keep their model-visible
-results within 51,200 bytes and 2,000 lines. With it off, the runner still discards
-results over 65,536 bytes under the earlier rule. The switch does not rewrite stored results.
-
-- Default: off
-- Takes effect: at once, for results that arrive after the change
-
 ### `/backup_classes`
 
 The identifiers for the kinds of chats kept for backup, which Backup and Restore backs up. Once

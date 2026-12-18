@@ -19,18 +19,6 @@ pub mod rewrite;
 
 use crate::config_home::ConfigHome;
 
-#[derive(Debug, Default, PartialEq, serde::Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct ToolResultsConfig {
-    pub cut: bool,
-}
-
-impl ToolResultsConfig {
-    pub fn from_settings(settings: &Settings) -> Result<Self, String> {
-        settings.section("tool_results")
-    }
-}
-
 /// The settings document and where it came from.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
@@ -220,6 +208,33 @@ mod schema_tests;
 #[cfg(test)]
 mod tests {
     use super::Settings;
+
+    #[test]
+    fn retired_tool_result_cut_setting_does_not_refuse_startup() {
+        assert!(super::schema_document()["properties"]
+            .get("tool_results")
+            .is_none());
+        for cut in [false, true] {
+            let file =
+                format!(r#"{{"tool_results": {{"cut": {cut}}}, "chatgpt_force_https": true}}"#);
+            let settings =
+                Settings::parse(&file).expect("a file with the retired switch is still accepted");
+            assert_eq!(settings.keys().collect::<Vec<_>>(), ["chatgpt_force_https"]);
+            assert_eq!(
+                settings.notes,
+                ["removed tool_results: oversized tool results are always cut"]
+            );
+
+            let (rewritten, notes) = super::rewrite::rewritten_text(&file)
+                .expect("the file can be rewritten before daemon validation")
+                .expect("the rewrite removes the retired switch");
+            assert_eq!(notes, settings.notes);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&rewritten).unwrap(),
+                serde_json::json!({"chatgpt_force_https": true})
+            );
+        }
+    }
 
     #[test]
     fn a_section_keeps_its_default_unless_the_document_sets_it() {

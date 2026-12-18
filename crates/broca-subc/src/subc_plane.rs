@@ -864,7 +864,6 @@ pub struct SubcToolPlane {
     batch_routes: Mutex<BatchRouteMap>,
     approved_args: Mutex<HashMap<BatchRouteKey, HashMap<ToolCallId, ApprovedArgs>>>,
     provider_held: Option<ProviderHeldSupport>,
-    tool_result_cut: crate::content_v1::ToolResultCutPolicy,
     /// The frozen tool manifest of each batch in progress. It is the only source of a
     /// provider's declarations: what its result format and `late_results` capability were when
     /// the session was admitted, and of its preset, reply deadlines and schema pins.
@@ -1536,7 +1535,6 @@ impl SubcToolPlane {
             batch_routes: Mutex::new(HashMap::new()),
             approved_args: Mutex::new(HashMap::new()),
             provider_held: None,
-            tool_result_cut: Default::default(),
             batch_manifests: Mutex::new(HashMap::new()),
             registered_keys: Mutex::new(HashMap::new()),
             inline_keys: Mutex::new(HashMap::new()),
@@ -1553,14 +1551,6 @@ impl SubcToolPlane {
             describer: Mutex::new(None),
             resend_turns: Mutex::new(HashMap::new()),
         }
-    }
-
-    pub fn with_tool_result_cut_policy(
-        mut self,
-        policy: crate::content_v1::ToolResultCutPolicy,
-    ) -> Self {
-        self.tool_result_cut = policy;
-        self
     }
 
     /// Install what reads a scope's current state. `scope.describe` is answered only on a
@@ -2148,7 +2138,6 @@ impl SubcToolPlane {
         key: Option<broca_core::tool_plane::DispatchKey<'_>>,
         permit: tokio::sync::OwnedSemaphorePermit,
     ) -> DispatchResult {
-        let cut_enabled = self.tool_result_cut.enabled();
         let scope = ctx.scope.as_ref();
         // Taken whatever the outcome, so a yield accepted for a call that then failed is forgotten.
         let person_yield = key.is_some_and(|key| self.conn.took_steer_yield(key.call_key));
@@ -2159,16 +2148,15 @@ impl SubcToolPlane {
                 let content_v1 = self.frozen_tool_is_content_v1(ctx, default, &call.tool_name);
                 let late_results = self.frozen_contract(ctx, default).late_results;
                 let negotiated = sent_on.reads_tool_result && content_v1;
-                let has_held = raw.get("held").is_some() && (negotiated || !cut_enabled);
+                // Refuse an unnegotiated held reply before cutting or normalizing it, so
+                // interim content cannot reach the model as a final answer.
+                let has_held = raw.get("held").is_some();
                 let decoded = negotiated.then(|| {
                     serde_json::from_value::<cortexkit_role_tool_provider::result::ToolResult>(
                         raw.clone(),
                     )
                     .map_err(|error| error.to_string())
-                    .and_then(|mut reply| {
-                        if reply.held().is_some() && !cut_enabled {
-                            crate::content_v1::legacy_enforce(&mut reply);
-                        }
+                    .and_then(|reply| {
                         if reply.held().is_some() {
                             cortexkit_role_tool_provider::result::validate(&reply)
                                 .map_err(|error| error.to_string())?;
@@ -2210,17 +2198,14 @@ impl SubcToolPlane {
                             .cloned()
                             .expect("a held reply was decoded");
                         interim.held = None;
-                        let result = crate::content_v1::map_content_v1_result_with_cut(
-                            &call.tool_call_id,
-                            &interim,
-                            cut_enabled,
-                        )
-                        .unwrap_or_else(|error| {
-                            broca_core::tool_results::live_outcome_unknown_result(
-                                &call.tool_call_id,
-                                &format!("malformed handed-back tool reply: {error:?}"),
-                            )
-                        });
+                        let result =
+                            crate::content_v1::map_content_v1_result(&call.tool_call_id, &interim)
+                                .unwrap_or_else(|error| {
+                                    broca_core::tool_results::live_outcome_unknown_result(
+                                        &call.tool_call_id,
+                                        &format!("malformed handed-back tool reply: {error:?}"),
+                                    )
+                                });
                         self.fence
                             .lock()
                             .unwrap()
@@ -2339,12 +2324,8 @@ impl SubcToolPlane {
                         .as_ref()
                         .map_err(Clone::clone)
                         .and_then(|reply| {
-                            crate::content_v1::map_content_v1_intake(
-                                &call.tool_call_id,
-                                reply,
-                                cut_enabled,
-                            )
-                            .map_err(|error| error.to_string())
+                            crate::content_v1::map_content_v1_intake(&call.tool_call_id, reply)
+                                .map_err(|error| error.to_string())
                         })
                         .unwrap_or_else(|reason| {
                             (
@@ -2362,13 +2343,9 @@ impl SubcToolPlane {
                             tool_capture::content_v1_captures(&mut result, input)
                         });
                     (result, captures)
-                } else if let Some(bounded) = if cut_enabled {
+                } else if let Some(bounded) =
                     crate::content_v1::cut_legacy_result(&call.tool_call_id, &raw)
-                } else {
-                    crate::content_v1::legacy_size_error(&raw).map(|error| {
-                        crate::content_v1::size_error_result(&call.tool_call_id, error)
-                    })
-                } {
+                {
                     (bounded, Vec::new())
                 } else if ctx.media_capture.is_some() {
                     map_call_tool_result(&call.tool_call_id, &raw)
@@ -2440,13 +2417,12 @@ impl SubcToolPlane {
                 }
                 let provider_refusal = local == crate::connection::ToolRouteRefusal::Other
                     && msg.code() != subc_protocol::error_codes::MODULE_RELOADING;
-                if let Some(result) = (!cut_enabled || provider_refusal)
+                if let Some(result) = provider_refusal
                     .then(|| {
                         crate::content_v1::bounded_refusal(
                             &call.tool_call_id,
                             msg.code(),
                             msg.message(),
-                            cut_enabled,
                         )
                     })
                     .flatten()

@@ -12,7 +12,7 @@ N/A adopt_other_owner_refused: the adapter cannot start a host session with a pe
 N/A adopt_same_owner_readopts: the adapter cannot start a host session with a person's outside turn
 N/A adopt_then_owner_sends: the adapter cannot start a host session with a person's outside turn
 N/A adopt_host_turn_is_a_run: the adapter cannot start a host turn: kit calls start_host_session unconditionally; Model Runner has no host start
-FAIL session_retention_adopt_policy: kit calls start_host_session unconditionally; Model Runner has no host start
+PASS session_retention_adopt_policy
 PASS adopt_open_opens_unknown_session
 PASS adopt_open_repeat_replays
 PASS adopt_open_existing_session_unchanged

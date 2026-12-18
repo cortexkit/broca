@@ -64,6 +64,7 @@ const REMOVED: &[(&str, &str)] = &[
         "classifier_routing",
         "decision requests without a model always use routing",
     ),
+    ("tool_results", "oversized tool results are always cut"),
 ];
 
 /// `document` in the schema's shapes.

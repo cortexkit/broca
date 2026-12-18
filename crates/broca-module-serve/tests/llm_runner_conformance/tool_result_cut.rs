@@ -1,4 +1,4 @@
-//! Only the cut cases run with the switch on; unrelated cases keep the shipping default.
+//! Observe the stored output under the runner's intake cut policy.
 
 use super::{Capability, CaseOutcome, Value};
 use cortexkit_role_llm_runner_conformance::ToolResultCutObservation;
@@ -58,8 +58,6 @@ pub(super) fn pins() -> impl Iterator<Item = (&'static str, CaseOutcome)> {
             (
                 "tool_result_too_large_is_error",
                 CaseOutcome::Inapplicable {
-                    // The conformance suite selects one policy. The store-actor cut sample test
-                    // covers the default discard and confirms it stays recorded after restart.
                     reason: format!(
                         "the subject declares every one of {}, so none is left to refuse",
                         Capability::ToolResultCut.name()

@@ -367,13 +367,12 @@ impl Served {
 #[tokio::test(start_paused = true)]
 async fn resume_acknowledges_an_applied_pending_view_after_the_old_ack_was_cut() {
     let _policy = crate::transport_config::MANAGED_TEST_LOCK.lock().await;
-    let effective = json!({"chatgpt_force_https":true,"tool_results":{"cut":true}});
+    let effective = json!({"chatgpt_force_https":true});
     let old = std::sync::Arc::new(super::Gate {
         calls: super::Calls::new(subc_protocol::PROTOCOL_VERSION),
         schema: crate::settings::schema(),
         user_file: Some("/config/broca.jsonc".into()),
         startup_at: std::sync::Mutex::new(None),
-        tool_result_cut: Default::default(),
         applied: std::sync::Mutex::new(Some(super::Applied {
             effective: json!({"chatgpt_force_https":false}),
             generation: 6,
@@ -396,8 +395,7 @@ async fn resume_acknowledges_an_applied_pending_view_after_the_old_ack_was_cut()
         result = &mut applied => panic!("old view did not wait for its acknowledgement: {result:?}"),
     };
     assert_eq!(ack["attempt"], 8);
-    let active_policy = old.tool_result_cut_policy();
-    assert!(active_policy.enabled());
+    assert!(crate::transport_config::default_policy()());
     old.detach_for_upgrade();
 
     let replacement = old.resumed(subc_protocol::PROTOCOL_VERSION);
@@ -426,7 +424,7 @@ async fn resume_acknowledges_an_applied_pending_view_after_the_old_ack_was_cut()
     };
     let (started, ()) = tokio::join!(started, check);
     started.unwrap();
-    assert!(replacement.tool_result_cut_policy().enabled());
+    assert!(crate::transport_config::default_policy()());
 }
 
 #[tokio::test(start_paused = true)]
@@ -498,14 +496,11 @@ async fn the_gate_makes_broca_ready_then_applies_only_in_place_changes() {
     ready.await.unwrap().unwrap();
     assert_eq!(*served.gate.startup_at.lock().unwrap(), None);
 
-    // Only live fields change, so the provider transport and tool intake see them in place.
-    let tool_results = served.gate.tool_result_cut_policy();
-    assert!(!tool_results.enabled());
+    // The provider transport sees its live field change in place.
     let mut live = started.clone();
     live["chatgpt_force_https"] = json!(true);
-    live["tool_results"] = json!({"cut":true});
     let push = serde_json::to_vec(&json!({"op": "config.changed", "generation": 3,
-        "fields": ["/chatgpt_force_https", "/tool_results/cut"]}))
+        "fields": ["/chatgpt_force_https"]}))
     .unwrap();
     let changed = tokio::spawn({
         let gate = served.gate.clone();
@@ -525,7 +520,6 @@ async fn the_gate_makes_broca_ready_then_applies_only_in_place_changes() {
     served.answer(corr, json!({"op": "config.applied"}));
     changed.await.unwrap().unwrap();
     assert!(crate::transport_config::default_policy()());
-    assert!(tool_results.enabled());
 
     // A field read at start changes: nothing is applied or acknowledged.
     let mut restart = live.clone();
@@ -847,7 +841,6 @@ fn an_older_view_never_overwrites_a_newer_one_taken_after_its_freshness_check() 
     let _policy = crate::transport_config::MANAGED_TEST_LOCK.blocking_lock();
     let started = json!({"storage_sync": {"full_flush": true}});
     let gate = std::sync::Arc::new(super::Gate {
-        tool_result_cut: Default::default(),
         calls: super::Calls::new(subc_protocol::PROTOCOL_VERSION),
         schema: crate::settings::schema(),
         user_file: None,

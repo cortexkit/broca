@@ -24,7 +24,6 @@ KIT_SKIP = re.compile(r'\s*SKIP ([a-z_]+) \(requires ([^;\n]+); missing ([^)\n]+
 KIT_SKIP_EXPECTATIONS = {
     'session_retention_honoured': ('session_retention, queue, transcript_reads, run_ops', 'session_retention'),
     'session_retention_days_and_archive': ('session_retention, queue, transcript_reads, run_ops, advance_retention_clock', 'session_retention'),
-    'session_retention_adopt_policy': ('session_retention, adopt, transcript_reads', 'session_retention, adopt'),
     'session_retention_queued_never_deleted': ('session_retention, queue, transcript_reads, run_ops, advance_retention_clock', 'session_retention'),
     'session_retention_required': ('session_retention, queue, transcript_reads, run_ops', 'session_retention'),
     'session_retention_legacy_required': ('session_retention, retention, queue, transcript_reads, run_ops', 'session_retention'),

@@ -16,7 +16,6 @@ KIT_CASE = ('broca-module-serve::llm_runner_conformance', 'ck_broca_passes_the_l
 # sets after attachments becomes declared.
 KIT_SKIPS = '''SKIP session_retention_honoured (requires session_retention, queue, transcript_reads, run_ops; missing session_retention)
 SKIP session_retention_days_and_archive (requires session_retention, queue, transcript_reads, run_ops, advance_retention_clock; missing session_retention)
-SKIP session_retention_adopt_policy (requires session_retention, adopt, transcript_reads; missing session_retention, adopt)
 SKIP session_retention_queued_never_deleted (requires session_retention, queue, transcript_reads, run_ops, advance_retention_clock; missing session_retention)
 SKIP session_retention_required (requires session_retention, queue, transcript_reads, run_ops; missing session_retention)
 SKIP session_retention_legacy_required (requires session_retention, retention, queue, transcript_reads, run_ops; missing session_retention)
@@ -244,7 +243,7 @@ class CoverageGuards(unittest.TestCase):
 
     def test_reviewed_optional_kit_cases_match_the_independent_transcript(self):
         lines = [line for line in KIT_SKIPS.splitlines() if not line.startswith('SKIP attachments_')]
-        self.assertEqual(len(lines), 45)
+        self.assertEqual(len(lines), 44)
         self.assertEqual({line.split()[1] for line in lines}, set(self.helper.KIT_SKIP_EXPECTATIONS))
         for line in lines:
             with self.subTest(case=line.split()[1]):
@@ -263,7 +262,7 @@ class CoverageGuards(unittest.TestCase):
                     self.audit_kit_skip(line)
 
     def test_session_retention_media_skips_keep_the_reduced_missing_sets(self):
-        for line in [KIT_SKIPS.splitlines()[11], KIT_SKIPS.splitlines()[16]]:
+        for line in [KIT_SKIPS.splitlines()[10], KIT_SKIPS.splitlines()[15]]:
             with self.subTest(case=line.split()[1]):
                 self.assertEqual(self.audit_kit_skip(line)['portable_executed'], 1)
 
@@ -299,6 +298,7 @@ class CoverageGuards(unittest.TestCase):
             'SKIP fixture: absent',
             'SKIP session_unknown (requires queue; missing queue)',
             KIT_SKIPS.splitlines()[0].replace('session_retention_honoured', 'session_retention_new_case'),
+            'SKIP session_retention_adopt_policy (requires session_retention, adopt, transcript_reads; missing session_retention, adopt)',
             'SKIP step_events_new_case (requires step_events, queue, transcript_reads; missing step_events)',
             'SKIP user_commands_new_case (requires user_commands, queue; missing user_commands)',
             'SKIP retention_honoured (requires retention, queue, transcript_reads, run_ops; missing retention)',
@@ -321,9 +321,9 @@ class CoverageGuards(unittest.TestCase):
                  line.replace('session_retention, queue,', 'session_retention, queue, queue,'),
                  line.replace('run_ops;', 'run_ops, retention;'),
                  line + ' unrelated output',
-                 KIT_SKIPS.splitlines()[5].replace('missing session_retention', 'missing session_retention, retention'),
-                 KIT_SKIPS.splitlines()[11].replace('missing session_retention', 'missing session_retention, attachments'),
-                 KIT_SKIPS.splitlines()[16].replace('missing session_retention, kill_at:ReleasePending',
+                  KIT_SKIPS.splitlines()[4].replace('missing session_retention', 'missing session_retention, retention'),
+                  KIT_SKIPS.splitlines()[10].replace('missing session_retention', 'missing session_retention, attachments'),
+                  KIT_SKIPS.splitlines()[15].replace('missing session_retention, kill_at:ReleasePending',
                                                    'missing session_retention, attachments, kill_at:ReleasePending')]
         for invalid in lines:
             with self.subTest(line=invalid):

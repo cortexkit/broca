@@ -8,27 +8,8 @@ use broca_protocol::{ToolCallId, ToolOutput, ToolResult};
 use cortexkit_role_llm_runner::tool_result_limit::{self, ResultCut};
 use cortexkit_role_tool_provider::result::{self, ContentPart};
 use serde_json::Value;
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
-};
 
 pub(crate) use broca_protocol::content::dropped_media_notice;
-
-/// Shared by the settings gate, the tool plane and the late-result mapper. Each answer
-/// samples it at intake, not when its call is sent or its stored output rendered.
-#[derive(Clone, Debug, Default)]
-pub struct ToolResultCutPolicy(Arc<AtomicBool>);
-
-impl ToolResultCutPolicy {
-    pub fn enabled(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
-    }
-
-    pub fn set(&self, enabled: bool) {
-        self.0.store(enabled, Ordering::Relaxed);
-    }
-}
 
 pub(crate) fn json_dump_text_bytes<'a>(
     tool_name: &str,
@@ -135,21 +116,13 @@ impl std::fmt::Display for MapError {
 
 impl std::error::Error for MapError {}
 
-/// Validate a negotiated final reply, then use the legacy storage normalization. A transport
-/// change must not change stored text or rendered prompts, including errors and media notices.
+/// Validate and cut a negotiated final reply at intake. Replies within the limits use the
+/// legacy storage normalization, preserving their stored text and rendered prompts.
 pub fn map_content_v1_result(
     id: &ToolCallId,
     reply: &result::ToolResult,
 ) -> Result<ToolResult, MapError> {
-    map_content_v1_result_with_cut(id, reply, false)
-}
-
-pub fn map_content_v1_result_with_cut(
-    id: &ToolCallId,
-    reply: &result::ToolResult,
-    cut_enabled: bool,
-) -> Result<ToolResult, MapError> {
-    map_content_v1_intake(id, reply, cut_enabled).map(|(result, _)| result)
+    map_content_v1_intake(id, reply).map(|(result, _)| result)
 }
 
 /// Alongside the stored result, return the normalized input for optional media capture.
@@ -157,19 +130,9 @@ pub fn map_content_v1_result_with_cut(
 pub(crate) fn map_content_v1_intake(
     id: &ToolCallId,
     reply: &result::ToolResult,
-    cut_enabled: bool,
 ) -> Result<(ToolResult, Option<Value>), MapError> {
     if reply.held().is_some() {
         return Err(MapError::ProviderHeld);
-    }
-    if !cut_enabled {
-        let bytes = result::model_visible_bytes(reply);
-        if bytes > tool_result_limit::LEGACY_DISCARD_BYTES {
-            return Ok((
-                size_error_result(id, tool_result_limit::SizeError::new(bytes)),
-                None,
-            ));
-        }
     }
     result::validate(reply).map_err(MapError::Invalid)?;
     for part in &reply.content {
@@ -177,25 +140,22 @@ pub(crate) fn map_content_v1_intake(
             STANDARD.decode(&image.data).map_err(MapError::ImageData)?;
         }
     }
-    if cut_enabled {
-        let mut reply = reply.clone();
-        if let Some(cut) = tool_result_limit::cut(&mut reply) {
-            let provider_error_code = reply.error_code.clone();
-            // Unknown parts count as canonical JSON and stay whole when they fit. Make them
-            // text only after measuring and cutting, so media capture won't mistake their data
-            // for a known attachment type.
-            for part in &mut reply.content {
-                if let ContentPart::Unknown(value) = part {
-                    *part = ContentPart::text(
-                        serde_jcs::to_string(value).expect("a JSON value has a canonical form"),
-                    );
-                }
+    let mut bounded = reply.clone();
+    if let Some(cut) = tool_result_limit::cut(&mut bounded) {
+        // Unknown parts count as canonical JSON and stay whole when they fit. Make them
+        // text only after measuring and cutting, so media capture won't mistake their data
+        // for a known attachment type.
+        for part in &mut bounded.content {
+            if let ContentPart::Unknown(value) = part {
+                *part = ContentPart::text(
+                    serde_jcs::to_string(value).expect("a JSON value has a canonical form"),
+                );
             }
-            let raw = serde_json::to_value(&reply).expect("tool results serialize as JSON");
-            let mut mapped = result_from_cut(id, &reply, cut);
-            mapped.provider_error_code = provider_error_code;
-            return Ok((mapped, Some(raw)));
         }
+        let raw = serde_json::to_value(&bounded).expect("tool results serialize as JSON");
+        let mut mapped = result_from_cut(id, &bounded, cut);
+        mapped.provider_error_code = bounded.error_code;
+        return Ok((mapped, Some(raw)));
     }
     let raw = serde_json::to_value(reply).expect("tool results serialize as JSON");
     Ok((
@@ -249,85 +209,16 @@ fn result_from_cut(id: &ToolCallId, reply: &result::ToolResult, cut: ResultCut) 
     }
 }
 
-pub(crate) fn bounded_refusal(
-    id: &ToolCallId,
-    code: &str,
-    message: &str,
-    cut_enabled: bool,
-) -> Option<ToolResult> {
-    let (output, cut, provider_error_code) = if cut_enabled {
-        let mut message = message.to_owned();
-        let cut = tool_result_limit::cut_refusal(&mut message)?;
-        (
-            ToolOutput::error(message),
-            Some(cut),
-            (!code.is_empty()).then(|| code.to_owned()),
-        )
-    } else {
-        (oversized_refusal(code, message)?, None, None)
-    };
+pub(crate) fn bounded_refusal(id: &ToolCallId, code: &str, message: &str) -> Option<ToolResult> {
+    let mut message = message.to_owned();
+    let cut = tool_result_limit::cut_refusal(&mut message)?;
     Some(ToolResult {
         tool_call_id: id.clone(),
-        output,
+        output: ToolOutput::error(message),
         is_error: true,
-        cut,
-        provider_error_code,
+        cut: Some(cut),
+        provider_error_code: (!code.is_empty()).then(|| code.to_owned()),
     })
-}
-
-/// The earlier discard rule's checks, which llm-runner deprecates in favour of cutting an
-/// oversized result. Model Runner keeps this rule until it switches to the cut (§11.3.1 allows
-/// that), so the deprecated helpers are used only here.
-#[allow(deprecated)]
-pub(crate) fn legacy_enforce(reply: &mut result::ToolResult) -> bool {
-    cortexkit_role_llm_runner::tool_result_limit::enforce(reply)
-}
-
-/// The size error for a legacy body over the earlier discard limit; see [`legacy_enforce`].
-#[allow(deprecated)]
-pub(crate) fn legacy_size_error(
-    body: &serde_json::Value,
-) -> Option<cortexkit_role_llm_runner::tool_result_limit::SizeError> {
-    cortexkit_role_llm_runner::tool_result_limit::legacy_size_error(body)
-}
-
-/// Refusal accounting preserves the refusal code and never implies execution. It applies the
-/// earlier discard rule; see [`legacy_enforce`].
-#[allow(deprecated)]
-pub(crate) fn oversized_refusal(code: &str, message: &str) -> Option<broca_protocol::ToolOutput> {
-    let error = cortexkit_role_llm_runner::tool_result_limit::refusal_size_error(message)?;
-    let mut output = broca_protocol::ToolOutput::error("The provider refused the tool call, but its refusal message exceeded 64 KiB and was discarded. Do not repeat the call just to see that message.");
-    if let broca_protocol::ToolOutput::Error {
-        code: stored_code,
-        detail,
-        ..
-    } = &mut output
-    {
-        *stored_code = (!code.is_empty()).then(|| code.to_owned());
-        *detail = Some(serde_json::to_string(&error).expect("size metadata serializes"));
-    }
-    Some(output)
-}
-
-/// Discard the entire completed output at intake, before any stored result or media capture.
-pub(crate) fn size_error_result(
-    id: &ToolCallId,
-    error: cortexkit_role_llm_runner::tool_result_limit::SizeError,
-) -> ToolResult {
-    let mut output = broca_protocol::ToolOutput::error(
-        cortexkit_role_llm_runner::tool_result_limit::OUTPUT_DISCARDED,
-    );
-    if let broca_protocol::ToolOutput::Error { code, detail, .. } = &mut output {
-        *code = Some(error.reason.clone());
-        *detail = Some(serde_json::to_string(&error).expect("size metadata serializes"));
-    }
-    ToolResult {
-        tool_call_id: id.clone(),
-        output,
-        cut: None,
-        provider_error_code: None,
-        is_error: true,
-    }
 }
 
 #[cfg(test)]
@@ -357,14 +248,13 @@ pub(crate) mod tests {
     fn cut_content_v1_keeps_the_prefix_and_appends_the_exact_note() {
         let kept = "ab\r\n".repeat(2_000);
         let reply = result::ToolResult::new(vec![ContentPart::text(format!("{kept}ab\r\n"))]);
-        let stored =
-            map_content_v1_result_with_cut(&ToolCallId("cut".into()), &reply, true).unwrap();
+        let stored = map_content_v1_result(&ToolCallId("cut".into()), &reply).unwrap();
         let ToolOutput::Text { text } = &stored.output else {
             panic!("a cut successful reply must remain text");
         };
         assert_eq!(
             text.strip_prefix(&kept),
-            Some("[The runner cut this result: 1 more lines (4 bytes) were left out.]"),
+            Some(tool_result_limit::cut_note(&ResultCut::new(1, 4)).as_str()),
             "keep exactly the first 2,000 complete CRLF lines, then the cut note"
         );
     }
@@ -385,7 +275,7 @@ pub(crate) mod tests {
         }))
         .unwrap();
         let (stored, capture_input) =
-            map_content_v1_intake(&ToolCallId("cut".into()), &reply, true).unwrap();
+            map_content_v1_intake(&ToolCallId("cut".into()), &reply).unwrap();
         assert!(stored.is_error);
         assert_eq!(stored.provider_error_code.as_deref(), Some("script_failed"));
         assert_eq!(stored.cut, Some(ResultCut::new(2, 12)));
@@ -398,7 +288,7 @@ pub(crate) mod tests {
         assert_eq!(raw["content"][2]["type"], "image");
         assert_eq!(
             raw["content"][3]["text"],
-            "[The runner cut this result: 2 more lines (12 bytes) were left out.]"
+            tool_result_limit::cut_note(&ResultCut::new(2, 12))
         );
         assert_eq!(raw["content"].as_array().unwrap().len(), 4);
         assert!(stored
@@ -412,18 +302,16 @@ pub(crate) mod tests {
         let id = ToolCallId("cut".into());
         let kept = "r".repeat(51_200);
         let body = format!("{kept}r");
-        assert!(bounded_refusal(&id, "provider_refused", &body, false).is_none());
-        let stored = bounded_refusal(&id, "provider_refused", &body, true).unwrap();
+        assert!(bounded_refusal(&id, "provider_refused", &kept).is_none());
+        let stored = bounded_refusal(&id, "provider_refused", &body).unwrap();
         assert!(stored.is_error);
         assert_eq!(
             stored.provider_error_code.as_deref(),
             Some("provider_refused")
         );
         assert_eq!(stored.cut, Some(ResultCut::new(0, 1)));
-        assert_eq!(
-            stored.output.model_text().strip_prefix(&kept),
-            Some("\n[The runner cut this result: 0 more lines (1 bytes) were left out.]")
-        );
+        let note = tool_result_limit::cut_note(&ResultCut::new(0, 1));
+        assert_eq!(stored.output.model_text(), format!("{kept}\n{note}"));
     }
 
     #[test]
@@ -431,14 +319,12 @@ pub(crate) mod tests {
         let id = ToolCallId("cut".into());
         let raw = json!({"content":[{"type":"text","text":"ok"}],
             "structuredContent":{"long":"x".repeat(51_200)}});
-        assert!(map_content_v1_result_with_cut(
-            &id,
-            &serde_json::from_value(raw.clone()).unwrap(),
-            true
-        )
-        .unwrap()
-        .cut
-        .is_none());
+        assert!(
+            map_content_v1_result(&id, &serde_json::from_value(raw.clone()).unwrap())
+                .unwrap()
+                .cut
+                .is_none()
+        );
         let stored = cut_legacy_result(&id, &raw).unwrap();
         assert_eq!(stored.cut.unwrap().lines_omitted, 0);
         assert!(stored.output.model_text().starts_with(
@@ -971,63 +857,30 @@ pub(crate) mod tests {
 
 #[cfg(test)]
 mod size_limit_tests {
-    #[test]
-    fn oversized_refusal_retains_its_code_without_claiming_execution() {
-        use broca_protocol::ToolOutput;
-        assert!(super::oversized_refusal("permission_denied", &"x".repeat(65_536)).is_none());
-        let ToolOutput::Error {
-            code,
-            message,
-            detail,
-            ..
-        } = super::oversized_refusal("permission_denied", &"x".repeat(65_537)).unwrap()
-        else {
-            panic!("expected refusal")
-        };
-        assert_eq!(code.as_deref(), Some("permission_denied"));
-        assert!(!message.contains("tool ran"));
-        assert!(message.contains("refused") && message.contains("discarded"));
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(detail.as_deref().unwrap()).unwrap()["bytes"],
-            65_537
-        );
-    }
-
     use super::*;
     use broca_protocol::ToolOutput;
     use serde_json::json;
 
     #[test]
-    fn negotiated_limit_is_inclusive_and_discards_the_entire_completed_result() {
+    fn negotiated_byte_limit_is_inclusive_and_keeps_successful_output() {
         let id = ToolCallId("call".into());
-        for (bytes, oversized) in [(65_536, false), (65_537, true)] {
-            let reply = result::ToolResult::new(vec![ContentPart::text("x".repeat(bytes))]);
+        let kept = "x".repeat(51_200);
+        for (text, cut) in [
+            (&kept[..], None),
+            (&format!("{kept}x"), Some(ResultCut::new(0, 1))),
+        ] {
+            let reply = result::ToolResult::new(vec![ContentPart::text(text)]);
             let stored = map_content_v1_result(&id, &reply).unwrap();
-            assert_eq!(stored.is_error, oversized);
-            if oversized {
-                let ToolOutput::Error {
-                    message,
-                    code,
-                    detail,
-                    ..
-                } = stored.output
-                else {
-                    panic!("oversized success must become an error")
-                };
-                assert_eq!(code.as_deref(), Some("tool_result_too_large"));
-                assert_eq!(
-                    serde_json::from_str::<serde_json::Value>(detail.as_deref().unwrap()).unwrap(),
-                    json!({"reason":"tool_result_too_large","bytes":65_537,"limit":65_536})
-                );
-                assert!(
-                    message.contains("tool ran")
-                        && message.contains("discarded")
-                        && message.contains("not be repeated")
-                );
-                assert!(!message.contains(&"x".repeat(100)));
-            } else {
-                assert!(matches!(stored.output, ToolOutput::Text { text } if text.len() == bytes));
-            }
+            assert!(!stored.is_error);
+            assert_eq!(stored.cut, cut);
+            let ToolOutput::Text { text } = &stored.output else {
+                panic!("successful output must remain text");
+            };
+            let rest = text.strip_prefix(&kept).unwrap();
+            assert_eq!(
+                rest,
+                cut.map_or_else(String::new, |cut| tool_result_limit::cut_note(&cut))
+            );
         }
     }
 

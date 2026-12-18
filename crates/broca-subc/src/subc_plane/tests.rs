@@ -2549,7 +2549,7 @@ async fn module_reloading_mid_dispatch_is_one_transparent_retry() {
 }
 
 #[tokio::test]
-async fn oversized_reloading_refusal_keeps_its_code_and_discards_its_message() {
+async fn oversized_reloading_refusal_remains_an_undelivered_call() {
     let refusal = |message: &str| {
         Err(ConnError::Rejected(crate::connection::decode_error_body(
             &serde_json::to_vec(&serde_json::json!({"code":"module_reloading", "message":message}))
@@ -2574,27 +2574,30 @@ async fn oversized_reloading_refusal_keeps_its_code_and_discards_its_message() {
     let DispatchResult::Completed(result) = plane.dispatch(&ctx, &tool_call).await else {
         panic!("a final refusal must complete the call");
     };
+    assert!(result.is_error);
+    assert!(result.cut.is_none());
+    assert!(result.provider_error_code.is_none());
     let ToolOutput::Error {
         code,
         message,
         detail,
+        nothing_sent,
         ..
     } = result.output
     else {
         panic!("an oversized refusal must remain an error");
     };
     assert_eq!(code.as_deref(), Some("module_reloading"));
-    assert!(
-        message.contains("refused") && message.contains("discarded"),
-        "{message}"
+    assert_eq!(nothing_sent, Some(true));
+    assert_eq!(
+        message,
+        broca_protocol::content::TOOL_PLANE_UNAVAILABLE_MESSAGE
     );
     assert!(
         !message.contains("tool ran"),
         "a refusal must not claim execution"
     );
-    let detail: serde_json::Value = serde_json::from_str(detail.as_deref().unwrap()).unwrap();
-    assert_eq!(detail["bytes"], 65_537);
-    assert_eq!(detail["limit"], 65_536);
+    assert!(detail.is_none_or(|detail| detail.len() <= 1_024));
     assert_eq!(
         conn.dispatched_ids.lock().unwrap().len(),
         2,

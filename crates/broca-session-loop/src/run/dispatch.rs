@@ -848,40 +848,25 @@ fn tool_routes_answer_suffix_preserves_structured_error_and_existing_parts() {
 }
 
 #[test]
-// With cutting off, a refusal message over 65,536 bytes is discarded.
-#[allow(deprecated)]
 fn tool_routes_an_oversized_target_refusal_keeps_where_it_ran() {
-    let detail = serde_json::to_string(
-        &cortexkit_role_llm_runner::tool_result_limit::refusal_size_error(&"x".repeat(65_537))
-            .unwrap(),
-    )
-    .unwrap();
-    let message = "The provider refused the tool call, but its refusal message exceeded 64 KiB and was discarded. Do not repeat the call just to see that message.";
+    let mut message = "x".repeat(51_201);
+    let cut = cortexkit_role_llm_runner::tool_result_limit::cut_refusal(&mut message).unwrap();
     let mut answer = ToolResult {
         tool_call_id: ToolCallId("read".into()),
-        cut: None,
-        provider_error_code: None,
+        cut: Some(cut),
+        provider_error_code: Some("permission_denied".into()),
         is_error: true,
-        output: ToolOutput::Error {
-            message: message.into(),
-            module: None,
-            code: Some("permission_denied".into()),
-            detail: Some(detail.clone()),
-            nothing_sent: None,
-            retry: None,
-        },
+        output: ToolOutput::error(message.clone()),
     };
     assert!(target_answered(&answer));
     append_route_part(&mut answer, &ToolRoute::new("machine", "laptop"));
     assert_eq!(
         answer.output,
-        ToolOutput::Error {
-            message: format!("{message}\n\nRan on laptop."),
-            module: None,
-            code: Some("permission_denied".into()),
-            detail: Some(detail),
-            nothing_sent: None,
-            retry: None,
-        }
+        ToolOutput::error(format!("{message}\n\nRan on laptop."))
+    );
+    assert_eq!(answer.cut, Some(cut));
+    assert_eq!(
+        answer.provider_error_code.as_deref(),
+        Some("permission_denied")
     );
 }

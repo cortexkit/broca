@@ -730,9 +730,16 @@ mod tests {
             panic!("an oversized refusal replied after send");
         };
         assert!(result.is_error);
+        assert_eq!(
+            result.provider_error_code.as_deref(),
+            Some("permission_denied")
+        );
+        let expected = broca_protocol::content::ResultCut::new(0, 14_337);
+        assert_eq!(result.cut, Some(expected));
+        let note = cortexkit_role_llm_runner::tool_result_limit::cut_note(&expected);
         assert!(
-            matches!(result.output, ToolOutput::Error { code: Some(code), detail: Some(detail), nothing_sent: None, .. }
-            if code == "permission_denied" && serde_json::from_str::<Value>(&detail).unwrap()["bytes"] == 65_537)
+            matches!(result.output, ToolOutput::Error { message, nothing_sent: None, .. }
+            if message == format!("{}\n{note}", "x".repeat(51_200)))
         );
         assert_eq!(conn.attempts.load(Ordering::SeqCst), 1);
     }

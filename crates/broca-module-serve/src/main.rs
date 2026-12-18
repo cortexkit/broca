@@ -353,9 +353,7 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
             None
         }
     };
-    let cut_policy = gated.registration.gate.tool_result_cut_policy();
-    let plane = SubcToolPlane::new(tool_conn, consumer_routes.tool_module.clone())
-        .with_tool_result_cut_policy(cut_policy.clone());
+    let plane = SubcToolPlane::new(tool_conn, consumer_routes.tool_module.clone());
     startup.finished("tool_consumer_and_capabilities");
 
     // The coordinator: a registry over the session store, the file leases and the run index.
@@ -409,7 +407,6 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
         held_routes.clone(),
         held_routes.clone(),
         held_resumer.clone(),
-        cut_policy,
     )
     .map_err(|e| ServeIoError(format!("open late-results store: {e}")))?;
     held_runtime.install_held_release(held_routes);
@@ -1550,11 +1547,7 @@ async fn start_gated(
         // A daemon without the gate: the moved file is read as broca read the old one.
         broca_module_serve::transport_config::use_file(&user_file).map_err(ServeIoError)?;
         let settings = Settings::read(&user_file).map_err(ServeIoError)?;
-        let cut = broca_module_serve::settings::ToolResultsConfig::from_settings(&settings)
-            .map_err(ServeIoError)?
-            .cut;
         let gate = gate::Gate::ungated(ack.negotiated_ver);
-        gate.tool_result_cut_policy().set(cut);
         (settings, gate)
     };
     gate.record_startup(startup.started);
