@@ -2155,11 +2155,11 @@ impl SubcToolPlane {
                     .map_err(|error| error.to_string())
                     .and_then(|mut reply| {
                         if reply.held().is_some() {
-                            cortexkit_role_llm_runner::tool_result_limit::enforce(&mut reply);
+                            crate::content_v1::legacy_enforce(&mut reply);
                         }
                         if reply.held().is_some()
                             || cortexkit_role_tool_provider::result::model_visible_bytes(&reply)
-                                <= cortexkit_role_tool_provider::result::MAX_MODEL_VISIBLE_BYTES
+                                <= cortexkit_role_llm_runner::tool_result_limit::LEGACY_DISCARD_BYTES
                         {
                             cortexkit_role_tool_provider::result::validate(&reply)
                                 .map_err(|error| error.to_string())?;
@@ -2340,7 +2340,7 @@ impl SubcToolPlane {
                         && decoded.as_ref().is_some_and(|reply| {
                             reply.as_ref().is_ok_and(|reply| {
                                 cortexkit_role_tool_provider::result::model_visible_bytes(reply)
-                                    <= cortexkit_role_tool_provider::result::MAX_MODEL_VISIBLE_BYTES
+                                    <= cortexkit_role_llm_runner::tool_result_limit::LEGACY_DISCARD_BYTES
                             })
                         }) {
                         tool_capture::content_v1_captures(&mut result, &raw)
@@ -2348,9 +2348,7 @@ impl SubcToolPlane {
                         Vec::new()
                     };
                     (result, captures)
-                } else if let Some(error) =
-                    cortexkit_role_llm_runner::tool_result_limit::legacy_size_error(&raw)
-                {
+                } else if let Some(error) = crate::content_v1::legacy_size_error(&raw) {
                     (
                         crate::content_v1::size_error_result(&call.tool_call_id, error),
                         Vec::new(),

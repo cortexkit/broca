@@ -124,7 +124,10 @@ pub fn map_content_v1_result(
         return Err(MapError::ProviderHeld);
     }
     let bytes = result::model_visible_bytes(reply);
-    if bytes > result::MAX_MODEL_VISIBLE_BYTES {
+    // The shared model-visible limit is 51,200 bytes, but this mapper still applies the
+    // earlier rule and discards only a result over 65,536 bytes (llm-runner §11.3.1 lets a
+    // runner keep it until it switches to cutting oversized results).
+    if bytes > cortexkit_role_llm_runner::tool_result_limit::LEGACY_DISCARD_BYTES {
         return Ok(size_error_result(
             id,
             cortexkit_role_llm_runner::tool_result_limit::SizeError::new(bytes),
@@ -140,7 +143,25 @@ pub fn map_content_v1_result(
     Ok(crate::subc_plane::map_legacy_call_tool_result(id, &raw))
 }
 
-/// Refusal accounting preserves the refusal code and never implies execution.
+/// The earlier discard rule's checks, which llm-runner deprecates in favour of cutting an
+/// oversized result. Model Runner keeps this rule until it switches to the cut (§11.3.1 allows
+/// that), so the deprecated helpers are used only here.
+#[allow(deprecated)]
+pub(crate) fn legacy_enforce(reply: &mut result::ToolResult) -> bool {
+    cortexkit_role_llm_runner::tool_result_limit::enforce(reply)
+}
+
+/// The size error for a legacy body over the earlier discard limit; see [`legacy_enforce`].
+#[allow(deprecated)]
+pub(crate) fn legacy_size_error(
+    body: &serde_json::Value,
+) -> Option<cortexkit_role_llm_runner::tool_result_limit::SizeError> {
+    cortexkit_role_llm_runner::tool_result_limit::legacy_size_error(body)
+}
+
+/// Refusal accounting preserves the refusal code and never implies execution. It applies the
+/// earlier discard rule; see [`legacy_enforce`].
+#[allow(deprecated)]
 pub(crate) fn oversized_refusal(code: &str, message: &str) -> Option<broca_protocol::ToolOutput> {
     let error = cortexkit_role_llm_runner::tool_result_limit::refusal_size_error(message)?;
     let mut output = broca_protocol::ToolOutput::error("The provider refused the tool call, but its refusal message exceeded 64 KiB and was discarded. Do not repeat the call just to see that message.");

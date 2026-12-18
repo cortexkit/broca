@@ -846,6 +846,8 @@ fn tool_routes_answer_suffix_preserves_structured_error_and_existing_parts() {
 }
 
 #[test]
+// Builds the earlier discard rule's refusal detail, which the runner still applies.
+#[allow(deprecated)]
 fn tool_routes_an_oversized_target_refusal_keeps_where_it_ran() {
     let detail = serde_json::to_string(
         &cortexkit_role_llm_runner::tool_result_limit::refusal_size_error(&"x".repeat(65_537))
