@@ -627,6 +627,7 @@ async fn panicked_management_request_logs_the_wire_refusal_code() {
     reply_on_panic(
         writer,
         (1, 1, 1, 1),
+        RequestTerminal::new(),
         log_served_request(OP_HEAD, &session, None, "reply", panicking_handler()),
     )
     .with_subscriber(subscriber)
@@ -3506,21 +3507,26 @@ async fn the_send_path_wal_probe_does_not_block_the_runtime_worker() {
 async fn a_request_that_panics_after_replying_sends_one_terminal() {
     let (writer, mut written) = broca_diagnostics::channel::<Frame>(EGRESS_BUFFER, Arc::default());
     let task_writer = writer.clone();
-    let result = reply_on_panic(writer, (PROTOCOL_VERSION, 7, 1, 3), async move {
-        send_json_response(
-            &task_writer,
-            PROTOCOL_VERSION,
-            7,
-            1,
-            3,
-            &serde_json::json!({"ok": true}),
-        )
-        .await?;
-        if true {
-            panic!("a bug after the reply");
-        }
-        Ok(())
-    })
+    let result = reply_on_panic(
+        writer,
+        (PROTOCOL_VERSION, 7, 1, 3),
+        RequestTerminal::new(),
+        async move {
+            send_json_response(
+                &task_writer,
+                PROTOCOL_VERSION,
+                7,
+                1,
+                3,
+                &serde_json::json!({"ok": true}),
+            )
+            .await?;
+            if true {
+                panic!("a bug after the reply");
+            }
+            Ok(())
+        },
+    )
     .await;
     assert!(result.is_ok());
     let reply = next_written(&mut written).await;
@@ -4126,4 +4132,224 @@ async fn unbound_and_stale_module_frames_are_counted_without_replies() {
         written.try_recv().is_err(),
         "a dropped request got an extra reply"
     );
+}
+
+/// The next frame the module writes to the daemon, bounded so a missing frame fails the test
+/// instead of hanging it.
+async fn next_daemon_frame(daemon: &mut tokio::io::DuplexStream) -> Frame {
+    tokio::time::timeout(std::time::Duration::from_secs(5), read_frame(daemon))
+        .await
+        .expect("the module wrote nothing within 5s")
+        .unwrap()
+        .expect("the module closed the connection")
+}
+
+fn cancel_frame(epoch: u32, corr: u64) -> Frame {
+    Frame::build(FrameType::Cancel, control_flags(), 7, epoch, corr, vec![]).unwrap()
+}
+
+fn error_code(frame: &Frame) -> String {
+    serde_json::from_slice::<ErrorBody>(&frame.body)
+        .unwrap()
+        .code
+}
+
+/// A CANCEL for a live subscription is answered with exactly one `ERROR` `cancelled` for its
+/// corr, and no stream frame follows it: the daemon holds the subscription's credit until a
+/// terminal arrives.
+#[tokio::test]
+async fn a_cancelled_subscription_is_answered_cancelled_and_streams_nothing_after() {
+    let registry = Arc::new(test_registry(LineageRegistry::new(Arc::new(
+        RefusingOpener,
+    ))));
+    let mut ingress = BindIngress::new(registry);
+    ingress.bind(1, "published", false).await;
+    next_written(&mut ingress.written).await;
+    let sink = ingress.subscribe(1, 10).await;
+
+    ingress.frame(cancel_frame(1, 10)).await;
+    let answer = next_written(&mut ingress.written).await;
+    assert_eq!(
+        (answer.header.ty, answer.header.epoch, answer.header.corr),
+        (FrameType::Error, 1, 10)
+    );
+    assert_eq!(error_code(&answer), "cancelled");
+    // The forwarder drops its delivery receiver only when it ends, after its last frame.
+    tokio::time::timeout(std::time::Duration::from_secs(5), sink.closed())
+        .await
+        .expect("the cancelled stream must end");
+    assert!(
+        sink.send(Delivery::Display(Arc::new(
+            broca_protocol::display::DisplayEvent::DisplayReset,
+        )))
+        .await
+        .is_err(),
+        "the cancelled stream still takes deliveries"
+    );
+    // A second CANCEL for the answered corr is owed nothing.
+    ingress.frame(cancel_frame(1, 10)).await;
+    assert!(
+        ingress.written.try_recv().is_err(),
+        "a frame followed the cancelled answer"
+    );
+}
+
+/// A CANCEL for a request still parked behind its session's earlier request is answered
+/// `cancelled` at once, and the cancelled request gives up its place: the session's later
+/// requests still get their turn.
+#[tokio::test]
+async fn a_cancelled_request_parked_behind_its_session_is_answered_cancelled() {
+    let (mut daemon, module) = tokio::io::duplex(64 * 1024);
+    let (reader, writer) = tokio::io::split(module);
+    let handler = Arc::new(GatedStatusHandler {
+        gate_auth: false,
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+    });
+    let serve = tokio::spawn(serve_connection(
+        reader,
+        writer,
+        "broca",
+        handler.clone(),
+        Arc::new(test_registry(LineageRegistry::new(Arc::new(
+            RefusingOpener,
+        )))),
+        VaultGauge::not_in_use(),
+    ));
+    bind_test_route(&mut daemon, "parked").await;
+    // The first status holds the session's dispatch turn until the test releases it.
+    test_request(&mut daemon, OP_STATUS, 3).await;
+    handler.entered.notified().await;
+    test_request(&mut daemon, OP_STATUS, 4).await;
+    write_frame(&mut daemon, &cancel_frame(1, 4)).await.unwrap();
+
+    let cancelled = next_daemon_frame(&mut daemon).await;
+    assert_eq!(
+        (cancelled.header.ty, cancelled.header.corr),
+        (FrameType::Error, 4)
+    );
+    assert_eq!(error_code(&cancelled), "cancelled");
+
+    handler.release.notify_one();
+    let first = next_daemon_frame(&mut daemon).await;
+    assert_eq!((first.header.ty, first.header.corr), (FrameType::Error, 3));
+    assert_eq!(error_code(&first), "transient");
+
+    test_request(&mut daemon, OP_ROLE_DESCRIBE, 5).await;
+    let next = next_daemon_frame(&mut daemon).await;
+    assert_eq!(
+        (next.header.ty, next.header.corr),
+        (FrameType::Response, 5),
+        "the cancelled request kept the session's next request waiting"
+    );
+    write_frame(
+        &mut daemon,
+        &Frame::build(FrameType::Goodbye, control_flags(), 0, 0, 6, vec![]).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(serve.await.unwrap().unwrap(), ServeEnd::Goodbye);
+}
+
+/// A CANCEL that arrives after the request's RESPONSE is owed nothing: the response was the
+/// request's terminal.
+#[tokio::test]
+async fn a_cancel_after_the_response_sends_nothing() {
+    let (mut daemon, module) = tokio::io::duplex(64 * 1024);
+    let (reader, writer) = tokio::io::split(module);
+    let handler = Arc::new(GatedStatusHandler {
+        gate_auth: false,
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+    });
+    let serve = tokio::spawn(serve_connection(
+        reader,
+        writer,
+        "broca",
+        handler,
+        Arc::new(test_registry(LineageRegistry::new(Arc::new(
+            RefusingOpener,
+        )))),
+        VaultGauge::not_in_use(),
+    ));
+    bind_test_route(&mut daemon, "answered").await;
+    test_request(&mut daemon, OP_ROLE_DESCRIBE, 3).await;
+    let response = next_daemon_frame(&mut daemon).await;
+    assert_eq!(
+        (response.header.ty, response.header.corr),
+        (FrameType::Response, 3)
+    );
+    write_frame(&mut daemon, &cancel_frame(1, 3)).await.unwrap();
+    // The frame loop handles frames in order, so an answer to the CANCEL would precede this
+    // PONG.
+    write_frame(
+        &mut daemon,
+        &Frame::build(FrameType::Ping, control_flags(), 0, 0, 9, vec![]).unwrap(),
+    )
+    .await
+    .unwrap();
+    let pong = next_daemon_frame(&mut daemon).await;
+    assert_eq!((pong.header.ty, pong.header.corr), (FrameType::Pong, 9));
+    write_frame(
+        &mut daemon,
+        &Frame::build(FrameType::Goodbye, control_flags(), 0, 0, 10, vec![]).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(serve.await.unwrap().unwrap(), ServeEnd::Goodbye);
+}
+
+/// A write that may already be changing durable state is not stopped by a CANCEL: it
+/// finishes and answers normally, once, and never with `cancelled`.
+#[tokio::test]
+async fn a_cancelled_write_that_started_finishes_and_answers_normally() {
+    let (mut daemon, module) = tokio::io::duplex(64 * 1024);
+    let (reader, writer) = tokio::io::split(module);
+    let handler = Arc::new(GatedStatusHandler {
+        gate_auth: true,
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+    });
+    let serve = tokio::spawn(serve_connection(
+        reader,
+        writer,
+        "broca",
+        handler.clone(),
+        Arc::new(test_registry(LineageRegistry::new(Arc::new(
+            RefusingOpener,
+        )))),
+        VaultGauge::not_in_use(),
+    ));
+    bind_test_route(&mut daemon, "writing").await;
+    // The write's authorization holds it after it took its turn.
+    test_request(&mut daemon, OP_WARM, 3).await;
+    handler.entered.notified().await;
+    write_frame(&mut daemon, &cancel_frame(1, 3)).await.unwrap();
+    write_frame(
+        &mut daemon,
+        &Frame::build(FrameType::Ping, control_flags(), 0, 0, 9, vec![]).unwrap(),
+    )
+    .await
+    .unwrap();
+    let pong = next_daemon_frame(&mut daemon).await;
+    assert_eq!(
+        (pong.header.ty, pong.header.corr),
+        (FrameType::Pong, 9),
+        "a started write was answered before it finished"
+    );
+    handler.release.notify_one();
+    let answer = next_daemon_frame(&mut daemon).await;
+    assert_eq!(answer.header.corr, 3);
+    if answer.header.ty == FrameType::Error {
+        assert_ne!(error_code(&answer), "cancelled");
+    } else {
+        assert_eq!(answer.header.ty, FrameType::Response);
+    }
+    write_frame(
+        &mut daemon,
+        &Frame::build(FrameType::Goodbye, control_flags(), 0, 0, 10, vec![]).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(serve.await.unwrap().unwrap(), ServeEnd::Goodbye);
 }

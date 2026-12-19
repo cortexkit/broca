@@ -55,7 +55,7 @@ use subc_protocol::{
 };
 use subc_transport::{read_frame, write_frame, FrameIoError};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufWriter};
-use tokio::sync::{mpsc, watch, Semaphore};
+use tokio::sync::{mpsc, Semaphore};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -172,11 +172,7 @@ async fn log_served_request<F: std::future::Future>(
         REQUEST_OUTCOME.scope(std::cell::RefCell::new(None), async {
             let (output, actor_opened) =
                 broca_module::registry::with_request_actor_opened(catch_panic(future)).await;
-            if output.is_err()
-                && !TERMINAL_SENT
-                    .try_with(|sent| sent.load(Ordering::SeqCst))
-                    .unwrap_or(false)
-            {
+            if output.is_err() && !terminal_handed_off() {
                 // reply_on_panic sends the wire code "transient" when no reply was claimed.
                 record_request_outcome("transient");
             }
@@ -511,8 +507,10 @@ use route_request::execute_route_request_inner;
 mod accepting_drain;
 #[path = "serve/block_order.rs"]
 mod block_order;
+mod dispatch_lane;
 #[path = "serve_hello.rs"]
 mod hello;
+mod request_terminal;
 #[path = "serve_run_ids.rs"]
 mod run_ids;
 mod send_plan;
@@ -525,8 +523,15 @@ mod project_identity_tests;
 mod serve_refresh;
 #[path = "serve_tag_read.rs"]
 mod serve_tag_read;
+use dispatch_lane::{
+    dispatch_lane_is_idle, dispatch_lane_sweep_target, DispatchLane, DispatchTicket,
+};
 use hello::{expect_hello_ack, send_hello};
 pub use hello::{hello_manifest, register_unready, GatedRegistration};
+use request_terminal::{
+    claim_terminal, commit_request, terminal_handed_off, PeerCancel, RequestTerminal,
+    REQUEST_TERMINAL,
+};
 
 /// What a `route.bind` said about its caller beyond the session identity. Both values are
 /// recorded on the `RunStarted` of every send or import made over the route, and neither keys
@@ -661,6 +666,11 @@ struct Routes {
     agent_data_cancel: std::collections::HashMap<u16, CancellationToken>,
     dispatch_lanes: std::collections::HashMap<BrocaBindIdentity, Arc<DispatchLane>>,
     next_dispatch_lane_sweep: usize,
+    /// The route requests a CANCEL can still reach, by `(channel, epoch, corr)`. The request's
+    /// own tasks hold the bookkeeping; an entry whose request has finished no longer upgrades
+    /// and is swept like an idle dispatch lane.
+    in_flight: std::collections::HashMap<(u16, u32, u64), std::sync::Weak<RequestTerminal>>,
+    next_in_flight_sweep: usize,
     /// Whether the daemon advertises `scopes/v1` (from `server.describe`, or from this
     /// connection's HELLO_ACK when serve was started without a describe answer). Decides
     /// whether an unstamped bind means "no scope on this route" or "this daemon cannot stamp".
@@ -682,6 +692,8 @@ impl Routes {
             agent_data_cancel: std::collections::HashMap::new(),
             dispatch_lanes: std::collections::HashMap::new(),
             next_dispatch_lane_sweep: DISPATCH_LANE_SWEEP_MIN,
+            in_flight: std::collections::HashMap::new(),
+            next_in_flight_sweep: DISPATCH_LANE_SWEEP_MIN,
             daemon_scopes,
         }
     }
@@ -692,6 +704,20 @@ impl Routes {
             .entry(session.clone())
             .or_insert_with(|| Arc::new(DispatchLane::new()))
             .reserve()
+    }
+
+    /// Start the terminal bookkeeping of a route request that just arrived, so a CANCEL for it
+    /// can find it.
+    fn track_request(&mut self, channel: u16, epoch: u32, corr: u64) -> Arc<RequestTerminal> {
+        if self.in_flight.len() >= self.next_in_flight_sweep {
+            self.in_flight
+                .retain(|_, request| request.strong_count() > 0);
+            self.next_in_flight_sweep = dispatch_lane_sweep_target(self.in_flight.len());
+        }
+        let terminal = RequestTerminal::new();
+        self.in_flight
+            .insert((channel, epoch, corr), Arc::downgrade(&terminal));
+        terminal
     }
 
     fn route_closed(&mut self, channel: u16, epoch: u32) {
@@ -723,6 +749,12 @@ impl Routes {
         if let Some(cancel) = self.agent_data_cancel.remove(&channel) {
             cancel.cancel();
         }
+        // The route's GOODBYE ends its requests without a terminal, so a late CANCEL for one
+        // of them is owed nothing.
+        self.in_flight
+            .retain(|(request_channel, request_epoch, _), _| {
+                (*request_channel, *request_epoch) != (channel, epoch)
+            });
         if let Some(session) = departed_session {
             self.evict_dispatch_lane_if_idle(&session);
         }
@@ -750,72 +782,6 @@ impl Routes {
         // The next scan waits for the map to grow to at least twice the retained set (or the
         // small initial floor), amortizing this O(n) backstop across O(n) lane insertions.
         self.next_dispatch_lane_sweep = dispatch_lane_sweep_target(self.dispatch_lanes.len());
-    }
-}
-
-fn dispatch_lane_is_idle(lane: &Arc<DispatchLane>) -> bool {
-    // `Routes` is mutated only by the serve-loop task, so no reservation can race this check.
-    // Every outstanding DispatchTicket or DispatchTurn owns an Arc clone; a strong count of one
-    // therefore proves the map is the sole owner and eviction cannot split same-session FIFO.
-    // A ticket's own Arc also keeps the watch sender alive while `wait` is parked, preserving its
-    // "lane lives as long as its tickets" expectation even when unrelated idle lanes are swept.
-    Arc::strong_count(lane) == 1
-}
-
-fn dispatch_lane_sweep_target(retained: usize) -> usize {
-    retained.saturating_mul(2).max(DISPATCH_LANE_SWEEP_MIN)
-}
-
-struct DispatchLane {
-    next_ticket: AtomicU64,
-    turn: watch::Sender<u64>,
-}
-
-impl DispatchLane {
-    fn new() -> Self {
-        let (turn, _) = watch::channel(0);
-        Self {
-            next_ticket: AtomicU64::new(0),
-            turn,
-        }
-    }
-
-    fn reserve(self: &Arc<Self>) -> DispatchTicket {
-        DispatchTicket {
-            ticket: self.next_ticket.fetch_add(1, Ordering::Relaxed),
-            lane: self.clone(),
-        }
-    }
-}
-
-struct DispatchTicket {
-    ticket: u64,
-    lane: Arc<DispatchLane>,
-}
-
-impl DispatchTicket {
-    async fn wait(self) -> DispatchTurn {
-        let mut turn = self.lane.turn.subscribe();
-        while *turn.borrow_and_update() != self.ticket {
-            turn.changed()
-                .await
-                .expect("the dispatch lane lives as long as its tickets");
-        }
-        DispatchTurn {
-            ticket: self.ticket,
-            lane: self.lane,
-        }
-    }
-}
-
-struct DispatchTurn {
-    ticket: u64,
-    lane: Arc<DispatchLane>,
-}
-
-impl Drop for DispatchTurn {
-    fn drop(&mut self) {
-        self.lane.turn.send_replace(self.ticket + 1);
     }
 }
 
@@ -1196,6 +1162,8 @@ where
             let Some((_, session, bind)) = routes.by_channel.get(&channel).cloned() else {
                 unreachable!("route binding disappeared after the channel/epoch guard")
             };
+            // Every request below that runs in a task holds this, so a CANCEL can reach it.
+            let terminal = routes.track_request(channel, epoch, corr);
             if bind.management
                 && request_operation(&frame.body) == crate::findings_watch::OP_EVENTS_GET
             {
@@ -1236,6 +1204,7 @@ where
                 request_tasks.spawn(reply_on_panic(
                     writer.clone(),
                     (ver, channel, epoch, corr),
+                    terminal,
                     async move {
                         let _permit = slots
                             .acquire_owned()
@@ -1280,7 +1249,12 @@ where
                     .clone();
                 let read_only = crate::agent_data::request_is_read_only(&frame.body);
                 let reply_cancel = cancel.clone();
-                request_tasks.spawn(reply_on_panic(writer.clone(), (ver, channel, epoch, corr), async move {
+                // A read stops on CANCEL; a mutation finishes and answers normally, since
+                // stopping it part way could strand a partially applied move.
+                if !read_only {
+                    terminal.commit();
+                }
+                request_tasks.spawn(reply_on_panic(writer.clone(), (ver, channel, epoch, corr), terminal, async move {
                     tokio::select! {
                         biased;
                         _ = cancel.cancelled(), if read_only => Ok(()),
@@ -1327,6 +1301,9 @@ where
                 return Ok(true);
             }
             if matches!(bind.role, RouteRole::Classifier | RouteRole::Extractor) {
+                // A System One call is not tracked: a CANCEL finds no request in flight, and
+                // the call answers normally when it finishes.
+                drop(terminal);
                 system_one_route::spawn_request(
                     frame.body,
                     bind.clone(),
@@ -1341,9 +1318,13 @@ where
             if bind.role == RouteRole::CompactionRunner {
                 let handler = handler.clone();
                 let writer = writer.clone();
+                // A compaction runner call may change durable state, so a CANCEL leaves it to
+                // finish and answer normally.
+                terminal.commit();
                 request_tasks.spawn(reply_on_panic(
                     writer.clone(),
                     (ver, channel, epoch, corr),
+                    terminal,
                     async move {
                         let operation = request_operation(&frame.body);
                         let caller = caller_module(&bind).map(str::to_owned);
@@ -1403,9 +1384,13 @@ where
                 let in_flight =
                     (bind.role == RouteRole::ToolProvider).then(|| routes.drain.sessionless_call());
                 let writer = writer.clone();
+                // Tool calls and permission answers may change durable state, so a CANCEL
+                // leaves them to finish and answer normally.
+                terminal.commit();
                 request_tasks.spawn(reply_on_panic(
                     writer.clone(),
                     (ver, channel, epoch, corr),
+                    terminal,
                     async move {
                         let _in_flight = in_flight;
                         let operation = request_operation(&frame.body);
@@ -1542,6 +1527,7 @@ where
             if req.method == OP_VAULT_AUDIT {
                 spawn_vault_audit_request(
                     req,
+                    terminal,
                     writer,
                     conn_cancel,
                     request_slots,
@@ -1576,6 +1562,7 @@ where
                 request_tasks.spawn(reply_on_panic(
                     writer.clone(),
                     (ver, channel, epoch, corr),
+                    terminal,
                     async move {
                         let _permit = slots
                             .acquire_owned()
@@ -1600,6 +1587,7 @@ where
             } else if req.method == OP_MEMORY_REPORT && bind.management {
                 spawn_memory_report_request(
                     req,
+                    terminal,
                     writer,
                     conn_cancel,
                     request_slots,
@@ -1626,6 +1614,7 @@ where
                 spawn_route_request(
                     prepared,
                     dispatch_ticket,
+                    terminal,
                     writer,
                     handler,
                     serves,
@@ -1640,6 +1629,27 @@ where
                     bind,
                 )
                 .await?;
+            }
+            Ok(true)
+        }
+        FrameType::Cancel if frame.header.channel != 0 => {
+            // The daemon holds the request's credit until a terminal frame arrives, so every
+            // CANCEL for a request still in flight is answered: here with `cancelled`, by the
+            // subscribe forward task when it owns the terminal, or by the request's own answer
+            // when it is a write left to finish. An answered or unknown corr is owed nothing.
+            let header = frame.header;
+            let request = routes
+                .in_flight
+                .remove(&(header.channel, header.epoch, header.corr))
+                .and_then(|request| request.upgrade());
+            if let Some(request) = request {
+                if request.cancel_by_peer() == PeerCancel::AnswerNow {
+                    send_cancelled(
+                        writer,
+                        (header.ver, header.channel, header.epoch, header.corr),
+                    )
+                    .await?;
+                }
             }
             Ok(true)
         }
@@ -2144,19 +2154,6 @@ async fn catch_panic<F: std::future::Future>(task: F) -> Result<F::Output, ()> {
     .await
 }
 
-tokio::task_local! {
-    /// Whether the route request running in this task has claimed its terminal: started to
-    /// write its Response or Error, or handed a subscription stream's terminal to the forward
-    /// task. Set only by [`mark_terminal_sent`]; read by [`reply_on_panic`].
-    static TERMINAL_SENT: Arc<std::sync::atomic::AtomicBool>;
-}
-
-/// Record that the current route request has claimed its terminal. Outside a request task
-/// (frame-loop control replies, health, binds) there is nothing to record.
-fn mark_terminal_sent() {
-    let _ = TERMINAL_SENT.try_with(|sent| sent.store(true, Ordering::SeqCst));
-}
-
 /// The fixed refusal message used when a route request task or a bind's adoption check panics.
 /// A panic payload can carry arbitrary internal state, so it is never reported.
 const REQUEST_PANICKED_MESSAGE: &str = "the request failed inside broca before it was answered";
@@ -2165,22 +2162,35 @@ const REQUEST_PANICKED_MESSAGE: &str = "the request failed inside broca before i
 /// task panics. Without the answer the caller waits out its whole timeout and cannot tell a
 /// crash from a slow reply. The panic stays confined to this request: the connection and every
 /// other request on it keep running.
+///
+/// `terminal` is the request's bookkeeping, shared with the frame loop: when a CANCEL answers
+/// the request first, the task's remaining work is dropped here.
 async fn reply_on_panic<F>(
     writer: EgressSender<Frame>,
     (ver, channel, epoch, corr): (u8, u16, u32, u64),
+    terminal: Arc<RequestTerminal>,
     task: F,
 ) -> Result<(), ServeIoError>
 where
     F: std::future::Future<Output = Result<(), ServeIoError>>,
 {
-    let terminal_sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let task = TERMINAL_SENT.scope(Arc::clone(&terminal_sent), task);
+    let stopped = terminal.stopped.clone();
+    let task = REQUEST_TERMINAL.scope(Arc::clone(&terminal), async move {
+        tokio::select! {
+            biased;
+            // The frame loop already answered `cancelled`; nothing the task does from here on
+            // could reach the daemon.
+            () = stopped.cancelled() => Ok(()),
+            result = task => result,
+        }
+    });
     match catch_panic(task).await {
         Ok(result) => result,
-        // A request answers once. Once its terminal has been claimed (written, or delegated to
-        // a stream's forward task), a second answer could become an orphan the daemon forwards
-        // anyway, possibly onto a newer request that reuses the correlation on this channel.
-        Err(_) if terminal_sent.load(Ordering::SeqCst) => {
+        // A request answers once. Once its terminal has been claimed (written, answered by a
+        // CANCEL, or delegated to a stream's forward task), a second answer could become an
+        // orphan the daemon forwards anyway, possibly onto a newer request that reuses the
+        // correlation on this channel.
+        Err(_) if terminal.handed_off() || !terminal.claim() => {
             tracing::error!(
                 target: "wire.ingress",
                 channel, epoch, corr,
@@ -2453,6 +2463,7 @@ fn subscribe_from(params: &serde_json::Value) -> Result<SubscribeAsk, (Option<St
 #[allow(clippy::too_many_arguments)]
 async fn spawn_memory_report_request<H: ServeHandler + 'static>(
     req: RouteRequest,
+    terminal: Arc<RequestTerminal>,
     writer: &EgressSender<Frame>,
     conn_cancel: &CancellationToken,
     request_slots: &Arc<Semaphore>,
@@ -2468,6 +2479,7 @@ async fn spawn_memory_report_request<H: ServeHandler + 'static>(
     request_tasks.spawn(reply_on_panic(
         writer.clone(),
         (ver, channel, epoch, corr),
+        terminal,
         async move {
             log_served_request(
                 OP_MEMORY_REPORT,
@@ -2543,6 +2555,7 @@ async fn spawn_memory_report_request<H: ServeHandler + 'static>(
 #[allow(clippy::too_many_arguments)]
 async fn spawn_vault_audit_request<H: ServeHandler + 'static>(
     req: RouteRequest,
+    terminal: Arc<RequestTerminal>,
     writer: &EgressSender<Frame>,
     conn_cancel: &CancellationToken,
     request_slots: &Arc<Semaphore>,
@@ -2559,7 +2572,7 @@ async fn spawn_vault_audit_request<H: ServeHandler + 'static>(
     let request_slots = request_slots.clone();
     let writer = writer.clone();
     let conn_cancel = conn_cancel.clone();
-    request_tasks.spawn(reply_on_panic(writer.clone(), (ver, channel, epoch, corr), async move {
+    request_tasks.spawn(reply_on_panic(writer.clone(), (ver, channel, epoch, corr), terminal, async move {
         log_served_request(OP_VAULT_AUDIT, &session, caller_module(&bind), "reply", async {
         let _permit = request_slots
             .acquire_owned()
@@ -2621,10 +2634,35 @@ fn is_fork_operation(method: &str) -> bool {
     )
 }
 
+/// The operations that only read a session: their migration check is a read check, and a
+/// CANCEL may stop them at any point.
+fn is_session_read(method: &str) -> bool {
+    matches!(
+        method,
+        OP_READ
+            | OP_HEAD
+            | OP_RUN_RESULT
+            | OP_RUN_TOOL_CALLS
+            | OP_RUN_EVENT_GET
+            | OP_STATUS
+            | OP_RUN_ADMISSION
+            | OP_SUBSCRIBE
+            | OP_BASELINE
+            | OP_TAG_MAP
+            | OP_REQUEST_DUMP
+            | broca_wire::plan_view::OP_SESSION_PLAN_VIEW
+            | "session.upload_status"
+            | cortexkit_role_llm_runner::ops::SESSION_HISTORY
+            | cortexkit_role_llm_runner::ops::SESSION_OUTPUT_REFS
+            | cortexkit_role_llm_runner::ops::SESSION_OUTPUT_REF_READ
+    ) || method == cortexkit_role_llm_runner::ops::SESSION_MEDIA_READ
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn spawn_route_request<H>(
     prepared: PreparedRouteRequest,
     dispatch_ticket: DispatchTicket,
+    terminal: Arc<RequestTerminal>,
     writer: &EgressSender<Frame>,
     handler: &Arc<H>,
     serves: &Arc<crate::serves::Source>,
@@ -2653,7 +2691,7 @@ where
     let fork_operation =
         matches!(&prepared, PreparedRouteRequest::Request(req) if is_fork_operation(&req.method));
 
-    request_tasks.spawn(reply_on_panic(writer.clone(), (ver, channel, epoch, corr), async move {
+    request_tasks.spawn(reply_on_panic(writer.clone(), (ver, channel, epoch, corr), terminal, async move {
         let method = match &prepared {
             PreparedRouteRequest::Request(req) => req.method.as_str(),
             PreparedRouteRequest::Subscribe { .. } => OP_SUBSCRIBE,
@@ -2688,6 +2726,12 @@ where
             PreparedRouteRequest::Request(req) => &req.params,
             PreparedRouteRequest::Subscribe { params, .. } => params,
         };
+        // Until here the request only waited for its turn and a permit, so a CANCEL stops it
+        // with nothing applied. A read may be stopped at any point. Any other operation may
+        // change durable state from here on, so it finishes and answers normally.
+        if !(describe || is_session_read(method)) && !commit_request() {
+            return Ok(());
+        }
         // Only the operator's own connection reads a session's tag map or its request bodies, or
         // deletes a session, refused before anything reads the session. The refused request is
         // counted, as every management operation's is.
@@ -2721,8 +2765,7 @@ where
             OP_SEND | OP_WARM | OP_IMPORT | OP_INSTALL_VIEW | OP_CANCEL | OP_RETRACT | OP_ADOPT | OP_REFRESH | OP_REFRESH_POLICY | OP_FLUSH_PREFIX | OP_RELEASE
         );
         let write = write || matches!(method, "session.upload_begin" | "session.upload_append" | "session.upload_commit");
-        let session_read = matches!(method, OP_READ | OP_HEAD | OP_RUN_RESULT | OP_RUN_TOOL_CALLS | OP_RUN_EVENT_GET | OP_STATUS | OP_RUN_ADMISSION | OP_SUBSCRIBE | OP_BASELINE | OP_TAG_MAP | OP_REQUEST_DUMP | broca_wire::plan_view::OP_SESSION_PLAN_VIEW | "session.upload_status" | cortexkit_role_llm_runner::ops::SESSION_HISTORY | cortexkit_role_llm_runner::ops::SESSION_OUTPUT_REFS | cortexkit_role_llm_runner::ops::SESSION_OUTPUT_REF_READ)
-            || method == cortexkit_role_llm_runner::ops::SESSION_MEDIA_READ;
+        let session_read = is_session_read(method);
         if write || session_read {
             let migration = {
                 let _timing = Phase::Migration.start();
@@ -2949,9 +2992,16 @@ where
     if cancel.is_cancelled() {
         return Ok(());
     }
-    // From here the forward task owns this request's terminal (its StreamEnd or stream Error),
-    // so the request task must not answer it again.
-    mark_terminal_sent();
+    // From here the forward task owns this request's terminal (its StreamEnd, its stream Error,
+    // or the `cancelled` answer to a CANCEL), so the request task must not answer it again.
+    // A direct caller outside a request task gets bookkeeping no CANCEL can reach.
+    let terminal = REQUEST_TERMINAL
+        .try_with(Arc::clone)
+        .unwrap_or_else(|_| RequestTerminal::new());
+    if !terminal.begin_streaming(cancel.clone()) {
+        // A CANCEL already answered the request.
+        return Ok(());
+    }
 
     // Forward task: Delivery → StreamData (control=Interactive, display=Background lane
     // labels) until the stream ends, then StreamEnd. A session subscription is
@@ -2959,11 +3009,12 @@ where
     // parks on `deliveries.recv()` between runs. It ends on: a `Detached` delivery (the
     // control stream gapped — the client resubscribes); the sink closing (the coordinator
     // tore the subscriber down); a failed egress send (client gone); or `cancel` (this
-    // route's GOODBYE, or the connection teardown). `cancel` is what prevents a parked task
+    // route's GOODBYE, the connection teardown, or the daemon's CANCEL, which `terminal`
+    // records). `cancel` is what prevents a parked task
     // from holding the egress open forever and hanging the connection on teardown.
     use tracing::instrument::WithSubscriber;
     tokio::spawn(
-        async move {
+        REQUEST_TERMINAL.scope(Arc::clone(&terminal), async move {
             log_served_request(
             OP_SUBSCRIBE,
             &session,
@@ -2976,6 +3027,8 @@ where
                 let mut first_delivery = true;
                 loop {
                     let delivery = tokio::select! {
+                        // Once stopped, no further delivery goes out, even one already queued.
+                        biased;
                         _ = cancel.cancelled() => { record_request_outcome("cancelled"); break },
                         d = deliveries.recv() => match d {
                             Some(d) => d,
@@ -3064,6 +3117,7 @@ where
                     // opened before the first send, and use it for both replay and live lanes.
                     if message_identity.is_none() && delivery_has_mid(&delivery) {
                         match tokio::select! {
+                            biased;
                             _ = cancel.cancelled() => break,
                             identity = handler.message_identity(&session) => identity,
                         } {
@@ -3149,6 +3203,9 @@ where
                         }
                     };
                     tokio::select! {
+                        // A stream stopped while this unit was being prepared sends no more
+                        // stream frames: after a CANCEL its answer must be the last frame.
+                        biased;
                         _ = cancel.cancelled() => break,
                         res = writer.send(frame) => {
                             if res.is_err() {
@@ -3161,7 +3218,11 @@ where
                         .expect("subscription sequence exhausted");
                 }
                 // Terminal: emit StreamEnd (LAST flag) to release the held credit + close the
-                // stream. Best-effort — on egress close this just no-ops.
+                // stream. Best-effort — on egress close this just no-ops. A CANCEL that
+                // claimed the terminal first is answered below instead.
+                if !claim_terminal() {
+                    return;
+                }
                 if let Ok(end) = Frame::build_with_version(
                     ver,
                     FrameType::StreamEnd,
@@ -3182,8 +3243,13 @@ where
                 }
             },
         )
-        .await
-        }
+        .await;
+            // A CANCEL claimed this stream's terminal: answer it now, after the last stream
+            // frame this task sent, so nothing for the corr follows the answer.
+            if terminal.take_owed_cancel() {
+                let _ = send_cancelled(&writer, (ver, channel, epoch, corr)).await;
+            }
+        })
         .with_current_subscriber(),
     );
     Ok(())
@@ -4650,17 +4716,53 @@ async fn send_error_bytes(
 }
 
 async fn send(writer: &EgressSender<Frame>, frame: Frame) -> Result<(), ServeIoError> {
-    let _phase = stall::enter(Phase::EgressSend).await;
     // Every Response and Error a request writes passes here, so this is where the request's
-    // terminal is recorded. It is recorded before the frame is handed off: once ownership
+    // terminal is claimed. It is claimed before the frame is handed off: once ownership
     // leaves this task the frame may reach the daemon.
-    if matches!(frame.header.ty, FrameType::Response | FrameType::Error) {
-        mark_terminal_sent();
+    if matches!(frame.header.ty, FrameType::Response | FrameType::Error) && !claim_terminal() {
+        // A CANCEL already answered this request `cancelled`. A second terminal for the same
+        // corr could land on a newer request that reuses it.
+        return Ok(());
     }
+    push(writer, frame).await
+}
+
+/// Hand `frame` to the egress writer without claiming a terminal.
+async fn push(writer: &EgressSender<Frame>, frame: Frame) -> Result<(), ServeIoError> {
+    let _phase = stall::enter(Phase::EgressSend).await;
     writer.send(frame).await.map_err(|_| {
         record_request_outcome("egress_closed");
         ServeIoError("egress channel closed".into())
     })
+}
+
+/// The code of the `ERROR` that answers a CANCELled request, as the SubC Rust SDK's serve loop
+/// answers a request cancelled before its handler starts.
+const CANCELLED: &str = "cancelled";
+
+/// Answer a request the daemon CANCELled. The caller has already claimed the request's
+/// terminal through [`RequestTerminal::cancel_by_peer`], so this writes without claiming.
+async fn send_cancelled(
+    writer: &EgressSender<Frame>,
+    (ver, channel, epoch, corr): (u8, u16, u32, u64),
+) -> Result<(), ServeIoError> {
+    record_request_outcome(CANCELLED);
+    let body = serde_json::to_vec(&ErrorBody::new(
+        CANCELLED,
+        "the request was cancelled before it was answered",
+    ))
+    .map_err(|e| ServeIoError(e.to_string()))?;
+    let frame = Frame::build_with_version(
+        ver,
+        FrameType::Error,
+        Flags::new(false, Priority::Interactive, false),
+        channel,
+        epoch,
+        corr,
+        body,
+    )
+    .map_err(|e| ServeIoError(e.to_string()))?;
+    push(writer, frame).await
 }
 
 // Codes are deliberately a closed diagnostic vocabulary, never hashes or copies of
