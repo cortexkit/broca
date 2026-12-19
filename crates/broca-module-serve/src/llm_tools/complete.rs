@@ -148,8 +148,11 @@ pub struct ConsentCall<'a> {
     pub batch_id: String,
     pub batch_scope: &'a BatchScope,
     pub provider: &'a str,
-    /// The route as `<provider>/<model>`.
+    /// The route as `<provider>/<model>[:<variant>]`, as the held row records it.
     pub model: String,
+    /// The route's Model Catalog row, `<provider>/<model>` without the variant: the catalog
+    /// keys rows by model, so this is where the consent card's display names are read.
+    pub catalog_model: String,
     /// The arguments as the caller sent them.
     pub request: &'a str,
     pub args_digest: &'a str,
@@ -467,6 +470,7 @@ impl Complete {
                 batch_scope: &call.scope,
                 provider: &frozen.model.provider,
                 model: route_key(&frozen.model),
+                catalog_model: catalog_key(&frozen.model),
                 request: &call.identity,
                 args_digest: &call.digest,
                 frozen_row: serde_json::to_string(&frozen).expect("a frozen route encodes"),
@@ -1059,8 +1063,14 @@ fn freeze(
 fn route_key(model: &complete::Model) -> String {
     match &model.variant {
         Some(variant) => format!("{}/{}:{variant}", model.provider, model.model),
-        None => format!("{}/{}", model.provider, model.model),
+        None => catalog_key(model),
     }
+}
+
+/// The Model Catalog id of the route's model, `<provider>/<model>`. A variant selects how the
+/// model is run, not another catalog row, so it is left out.
+fn catalog_key(model: &complete::Model) -> String {
+    format!("{}/{}", model.provider, model.model)
 }
 
 /// The session attempt `attempt` of call `key` runs in. `admitted_at` is the record's first

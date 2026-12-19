@@ -1062,6 +1062,7 @@ impl LlmTools {
                     batch_scope: admission.scope.clone(),
                     provider,
                     model,
+                    catalog_model: model,
                     request: admission.params.clone(),
                     args_digest: admission.args_digest.clone(),
                     frozen_row,
@@ -1316,6 +1317,7 @@ impl super::complete::Consent for CompletionConsent<'_> {
             batch_scope: call.batch_scope.clone(),
             provider: call.provider,
             model: &call.model,
+            catalog_model: &call.catalog_model,
             request: call.request.to_owned(),
             args_digest: call.args_digest.to_owned(),
             frozen_row: call.frozen_row,
@@ -1393,8 +1395,11 @@ struct HoldCall<'a> {
     batch_id: String,
     batch_scope: BatchScope,
     provider: &'a str,
-    /// The catalog model the card names.
+    /// The model the held row records: a classifier's catalog id, or a completion's route
+    /// `<provider>/<model>[:<variant>]`.
     model: &'a str,
+    /// The Model Catalog row, `<provider>/<model>`, whose display names the card shows.
+    catalog_model: &'a str,
     /// The arguments an approval runs the call with.
     request: String,
     args_digest: String,
@@ -1490,7 +1495,7 @@ impl LlmTools {
             self.count(ConsentOutcome::RefusedConsentRequired);
             return refused(refusal);
         };
-        let display_row = self.system.tool_model_row(call.model);
+        let display_row = self.system.tool_model_row(call.catalog_model);
         let Some((provider_label, model_label)) = display_row
             .as_ref()
             .and_then(crate::system_one::consent_model_labels)

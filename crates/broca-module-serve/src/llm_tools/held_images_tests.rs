@@ -128,6 +128,8 @@ impl Asks for Marked {
 pub(crate) struct Io {
     pub(crate) answer: Mutex<Option<ConsentRecord>>,
     pub(crate) requests: AtomicUsize,
+    /// Every consent card body filed, in order.
+    pub(crate) cards: Mutex<Vec<Value>>,
     live: Mutex<RunLiveness>,
     feed: Mutex<Vec<Value>>,
     refuse: AtomicBool,
@@ -139,6 +141,7 @@ impl Default for Io {
         Self {
             answer: Mutex::new(None),
             requests: AtomicUsize::new(0),
+            cards: Mutex::new(Vec::new()),
             live: Mutex::new(RunLiveness::Live),
             feed: Mutex::new(Vec::new()),
             refuse: AtomicBool::new(false),
@@ -149,8 +152,9 @@ impl Default for Io {
 }
 #[async_trait]
 impl ConsentIo for Io {
-    async fn request(&self, _: &SessionScope, _: &Value) -> Result<String, ConsentError> {
+    async fn request(&self, _: &SessionScope, card: &Value) -> Result<String, ConsentError> {
         self.requests.fetch_add(1, Ordering::SeqCst);
+        self.cards.lock().unwrap().push(card.clone());
         let gate = self.filing_gate.lock().unwrap().take();
         if let Some(gate) = gate {
             self.filing_entered.notify_one();
