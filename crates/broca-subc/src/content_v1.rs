@@ -181,8 +181,21 @@ pub(crate) fn cut_legacy_result(id: &ToolCallId, raw: &Value) -> Option<ToolResu
 
 fn result_from_cut(id: &ToolCallId, reply: &result::ToolResult, cut: ResultCut) -> ToolResult {
     let mut text = String::new();
-    for part in &reply.content {
+    let note_at = reply.content.len().saturating_sub(1);
+    for (at, part) in reply.content.iter().enumerate() {
         match part {
+            // The cut always appends its note as the last part, starting with a `\n` when the
+            // last kept text part doesn't end a line. This result joins every part into one
+            // text, with image notices and unknown parts as text too, so whether the note needs
+            // that `\n` depends on the joined text: it always starts its own line, and never
+            // after a blank one.
+            ContentPart::Text { text: note } if at == note_at => {
+                let note = note.strip_prefix('\n').unwrap_or(note);
+                if !text.is_empty() && !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str(note);
+            }
             ContentPart::Text { text: part } => text.push_str(part),
             ContentPart::Image(image) => {
                 if !text.is_empty() && !text.ends_with('\n') {
@@ -295,6 +308,97 @@ pub(crate) mod tests {
             .output
             .model_text()
             .ends_with(raw["content"][3]["text"].as_str().unwrap()));
+    }
+
+    /// The note as llm-runner 0.10.43 words it, written out so the singular counts are checked
+    /// as text rather than through the helper that builds them.
+    const ONE_BYTE_NOTE: &str =
+        "[The runner cut this result: 0 more lines (1 byte) were left out.]";
+    const ONE_LINE_ONE_BYTE_NOTE: &str =
+        "[The runner cut this result: 1 more line (1 byte) was left out.]";
+
+    fn cut_text(raw: serde_json::Value) -> (String, Option<ResultCut>) {
+        let stored = map(raw).unwrap();
+        (stored.output.model_text(), stored.cut)
+    }
+
+    #[test]
+    fn cut_note_starts_its_own_line_after_kept_text_without_a_line_end() {
+        // One line one byte over the byte limit: all 51,200 bytes that fit are kept, and the
+        // `\n` before the note takes nothing from them, as the note itself doesn't.
+        let (text, cut) = cut_text(json!({"content":[{"type":"text","text":"x".repeat(51_201)}]}));
+        assert_eq!(cut, Some(ResultCut::new(0, 1)));
+        assert_eq!(text, format!("{}\n{ONE_BYTE_NOTE}", "x".repeat(51_200)));
+    }
+
+    #[test]
+    fn cut_note_after_kept_text_that_ends_a_line_adds_no_newline() {
+        let (text, cut) = cut_text(
+            json!({"content":[{"type":"text","text":format!("{}z", "a\n".repeat(2_000))}]}),
+        );
+        assert_eq!(cut, Some(ResultCut::new(1, 1)));
+        assert_eq!(
+            text,
+            format!("{}{ONE_LINE_ONE_BYTE_NOTE}", "a\n".repeat(2_000))
+        );
+    }
+
+    #[test]
+    fn cut_note_starts_its_own_line_after_a_kept_unknown_part() {
+        // The cut decides the note's `\n` from text parts alone, but this result shows a kept
+        // unknown part as text, so the note still needs its own line after it.
+        let (text, cut) = cut_text(json!({"content":[
+            {"type":"text","text":"line\n".repeat(1_999)},
+            {"type":"future","value":1},
+            {"type":"text","text":"z"}
+        ]}));
+        assert_eq!(cut, Some(ResultCut::new(1, 1)));
+        assert_eq!(
+            text,
+            format!(
+                "{}{{\"type\":\"future\",\"value\":1}}\n{ONE_LINE_ONE_BYTE_NOTE}",
+                "line\n".repeat(1_999)
+            )
+        );
+    }
+
+    #[test]
+    fn cut_note_after_a_dropped_image_notice_has_no_blank_line() {
+        let (text, cut) = cut_text(json!({"content":[
+            {"type":"text","text":"x".repeat(51_201)},
+            {"type":"image","mimeType":"image/png","data":"AA==","width":1,"height":1}
+        ]}));
+        assert_eq!(cut, Some(ResultCut::new(0, 1)));
+        assert_eq!(
+            text,
+            format!(
+                "{}\n{}\n{ONE_BYTE_NOTE}",
+                "x".repeat(51_200),
+                dropped_media_notice("image/png")
+            )
+        );
+    }
+
+    /// A result cut before the note moved to its own line keeps the inline note it was stored
+    /// with: reading it back and sending it to the model reproduces the stored bytes.
+    #[test]
+    fn cut_result_stored_with_an_inline_note_replays_byte_for_byte() {
+        let old_text = format!(
+            "{}[The runner cut this result: 0 more lines (1 bytes) were left out.]",
+            "x".repeat(51_200)
+        );
+        let old_stored = format!(
+            r#"{{"tool_call_id":"call_01","output":{{"kind":"text","text":"{old_text}"}},"is_error":false,"cut":{{"lines_omitted":0,"bytes_omitted":1}}}}"#
+        );
+        let result: ToolResult = serde_json::from_str(&old_stored).unwrap();
+        assert_eq!(serde_json::to_string(&result).unwrap(), old_stored);
+        assert_eq!(result.output.model_text(), old_text);
+        let rendered: serde_json::Value =
+            serde_json::from_slice(&render_model_request(result)).unwrap();
+        assert_eq!(
+            rendered["messages"][0]["content"][0]["content"],
+            json!(old_text)
+        );
     }
 
     #[test]
@@ -879,7 +983,10 @@ mod size_limit_tests {
             let rest = text.strip_prefix(&kept).unwrap();
             assert_eq!(
                 rest,
-                cut.map_or_else(String::new, |cut| tool_result_limit::cut_note(&cut))
+                cut.map_or_else(String::new, |cut| format!(
+                    "\n{}",
+                    tool_result_limit::cut_note(&cut)
+                ))
             );
         }
     }

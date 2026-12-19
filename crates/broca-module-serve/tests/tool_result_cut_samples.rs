@@ -140,18 +140,49 @@ struct Samples {
     compaction_entries: Vec<u8>,
 }
 
-async fn exercise() -> Samples {
-    let mut rig = Rig::start("tool-cut-on").await;
+/// One recorded cut: the provider's text and the text Model Runner stores for it.
+struct CutCase {
+    /// The rig's tag and the prefix of the sample files.
+    name: &'static str,
+    provider_text: String,
+    stored_text: String,
+    cut: Value,
+}
+
+/// 2,000 empty lines, then one 65,537-byte line: the kept text already ends a line, so the note
+/// follows it directly.
+fn note_after_a_line_end() -> CutCase {
+    let kept = "\n".repeat(2_000);
+    CutCase {
+        name: "cut-on",
+        provider_text: format!("{kept}{}", "x".repeat(65_537)),
+        stored_text: format!("{kept}{}", cut_note(&ResultCut::new(1, 65_537))),
+        cut: json!({"lines_omitted":1,"bytes_omitted":65_537}),
+    }
+}
+
+/// One line one byte over the byte limit: the kept text doesn't end a line, so a `\n` puts the
+/// note on its own line, and the note counts a single byte.
+fn note_on_its_own_line() -> CutCase {
+    let kept = "x".repeat(51_200);
+    CutCase {
+        name: "cut-line",
+        provider_text: format!("{kept}x"),
+        stored_text: format!(
+            "{kept}\n[The runner cut this result: 0 more lines (1 byte) were left out.]"
+        ),
+        cut: json!({"lines_omitted":0,"bytes_omitted":1}),
+    }
+}
+
+async fn exercise(case: &CutCase) -> Samples {
+    let mut rig = Rig::start(&format!("tool-{}", case.name)).await;
     let _diagnostics = rig.failure_diagnostics();
     let compaction = Arc::new(SampleCompaction);
     rig.set_compaction_plane(compaction.clone());
     rig.registry().set_plan_admitter(compaction.clone());
-    let kept = "\n".repeat(2_000);
     let provider_reply = cortexkit_role_tool_provider::result::ToolResult::new(vec![
-        cortexkit_role_tool_provider::result::ContentPart::text(format!(
-            "{kept}{}",
-            "x".repeat(65_537)
-        )),
+        cortexkit_role_tool_provider::result::ContentPart::text(case.provider_text.clone()),
     ]);
     let mapped =
         broca_subc::content_v1::map_content_v1_result(&ToolCallId(CALL.into()), &provider_reply)
@@ -195,12 +226,9 @@ async fn exercise() -> Samples {
         .find(|block| block["type"] == "tool_result" && block["tool_call_id"] == CALL)
         .expect("session.read includes the raw tool result");
     assert!(raw.get("provider_error_code").is_none());
-    let text = format!("{kept}{}", cut_note(&ResultCut::new(1, 65_537)));
-    assert!(tool["content"].as_str().unwrap().ends_with(&text));
-    assert_eq!(
-        part["cut"],
-        json!({"lines_omitted":1,"bytes_omitted":65_537})
-    );
+    let text = &case.stored_text;
+    assert!(tool["content"].as_str().unwrap().ends_with(text.as_str()));
+    assert_eq!(part["cut"], case.cut);
     assert_eq!(raw["cut"], part["cut"]);
     assert_eq!(raw["output"], json!({"kind":"text","text":text}));
     assert!(!stored.is_error);
@@ -259,17 +287,18 @@ async fn exercise() -> Samples {
 
 #[tokio::test]
 async fn tool_result_cut_is_resent_unchanged_after_restart() {
-    let on = exercise().await;
-    if let Some(dir) = std::env::var_os("BROCA_TOOL_RESULT_CUT_SAMPLES") {
-        let dir = std::path::PathBuf::from(dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let on_display = serde_json::to_vec_pretty(&on.display).unwrap();
-        for (name, bytes) in [
-            ("cut-on.display.json", on_display),
-            ("cut-on.entries.json", on.read),
-            ("cut-on.session-entries.json", on.compaction_entries),
+    let dir = std::env::var_os("BROCA_TOOL_RESULT_CUT_SAMPLES").map(std::path::PathBuf::from);
+    for case in [note_after_a_line_end(), note_on_its_own_line()] {
+        let samples = exercise(&case).await;
+        let Some(dir) = &dir else { continue };
+        std::fs::create_dir_all(dir).unwrap();
+        let display = serde_json::to_vec_pretty(&samples.display).unwrap();
+        for (suffix, bytes) in [
+            ("display.json", display),
+            ("entries.json", samples.read),
+            ("session-entries.json", samples.compaction_entries),
         ] {
-            std::fs::write(dir.join(name), bytes).unwrap();
+            std::fs::write(dir.join(format!("{}.{suffix}", case.name)), bytes).unwrap();
         }
     }
 }

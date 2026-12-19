@@ -138,6 +138,25 @@ fn every_content_block_round_trips() {
 }
 
 #[test]
+fn a_result_stored_with_an_inline_cut_note_reads_back_byte_for_byte() {
+    // Before llm-runner 0.10.43 the cut note followed the kept text on the same line. A result
+    // stored that way keeps its text: nothing re-renders the note from the cut counts.
+    let text = format!(
+        "{}[The runner cut this result: 0 more lines (1 bytes) were left out.]",
+        "x".repeat(51_200)
+    );
+    let mut result: ToolResult = serde_json::from_value(serde_json::json!({
+        "tool_call_id":"call", "output":{"kind":"text","text":text}, "is_error":false
+    }))
+    .unwrap();
+    result.cut = Some(broca_protocol::content::ResultCut::new(0, 1));
+    let stored = result.encode();
+    let back = ToolResult::decode(&stored).unwrap();
+    assert_eq!(back.output.model_text(), text);
+    assert_eq!(back.encode(), stored);
+}
+
+#[test]
 fn tool_result_cut_metadata_is_optional_and_does_not_change_legacy_bytes() {
     let mut result: ToolResult = serde_json::from_value(serde_json::json!({
         "tool_call_id":"call", "output":{"kind":"error","message":"kept text"}, "is_error":true

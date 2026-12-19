@@ -344,7 +344,10 @@ async fn an_oversized_legacy_reply_is_cut_before_capture() {
     };
     let cut = result.cut.expect("the body exceeded the byte limit");
     assert_eq!(cut.lines_omitted, 0);
-    let note = cortexkit_role_llm_runner::tool_result_limit::cut_note(&cut);
+    let note = format!(
+        "\n{}",
+        cortexkit_role_llm_runner::tool_result_limit::cut_note(&cut)
+    );
     let kept = text.strip_suffix(&note).unwrap();
     assert_eq!(kept.len(), 51_200);
     assert!(kept.starts_with(r#"{"content":[{"data":""#));
