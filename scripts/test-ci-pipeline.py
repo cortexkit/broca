@@ -1296,7 +1296,10 @@ class ArtifactWait(unittest.TestCase):
                 'dial tcp 140.82.114.5:443: connectex: A connection attempt failed because the '
                 'connected party did not properly respond after a period of time',
                 'Get "https://api.github.com/x": read tcp 10.1.0.4:5000->140.82.114.5:443: i/o timeout',
-                'Get "https://api.github.com/x": net/http: TLS handshake timeout'):
+                'Get "https://api.github.com/x": net/http: TLS handshake timeout',
+                # GitHub closed the connection before replying: an Ubuntu shard failed on it
+                # after two handshake timeouts on 19 Dec 2026.
+                'Get "https://api.github.com/repos/x/actions/runs/1/artifacts?per_page=100&page=1": EOF'):
             with patch.object(self.module.subprocess, 'run', return_value=failed(stderr)):
                 with self.assertRaises(self.module.TransientQueryError, msg=stderr):
                     self.module.api('repos/x/actions/runs/1/artifacts')

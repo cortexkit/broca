@@ -19,10 +19,11 @@ class TransientQueryError(RuntimeError):
 # gh's messages for GitHub not answering this query: a server error, a reply body cut short ("unexpected end
 # of JSON input"), a request that never got a response (Go's network errors, such as
 # `dial tcp ...: connectex: A connection attempt failed`, `i/o timeout`, a reset or refused
-# connection, a TLS handshake timeout, or an unresolved host), or a rate limit (see RATE_LIMITED).
+# connection, a TLS handshake timeout, a connection closed before the reply (`: EOF`), or an
+# unresolved host), or a rate limit (see RATE_LIMITED).
 TRANSIENT = re.compile(
     r"HTTP 5\d\d|unexpected end of JSON input|dial tcp|i/o timeout|connection reset|"
-    r"connection refused|TLS handshake timeout|no such host|rate limit|HTTP 429"
+    r"connection refused|TLS handshake timeout|: EOF$|no such host|rate limit|HTTP 429"
 )
 
 # Every shard of every concurrent run polls with the repository's one Actions token, which
