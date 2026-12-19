@@ -378,6 +378,9 @@ struct Vault {
     account_ids: Mutex<std::collections::HashMap<String, String>>,
     /// Once set, the listing has dropped `oauth:anthropic:work` and carries a new digest.
     relisted: std::sync::atomic::AtomicBool,
+    /// Once set, the first `not_found` read sets `relisted`, so every listing before that read
+    /// (broca's own timed refreshes included) still carries the old view.
+    relist_on_not_found: std::sync::atomic::AtomicBool,
     /// Optional rows configured before broca can cache the vault's first listing.
     anthropic_apikey_listed: bool,
     openai_apikey_listed: bool,
@@ -606,6 +609,13 @@ impl subc_client_rs::ModuleHandler for VaultModule {
                         None => json!({ "error": { "class": "permanent", "code": "not_found" } }),
                     }
                 } else if self.not_found.lock().unwrap().contains(id) {
+                    if self
+                        .relist_on_not_found
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        self.relisted
+                            .store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
                     json!({ "error": { "class": "permanent", "code": "not_found" } })
                 } else if self.needs_reauth.lock().unwrap().contains(id) {
                     json!({ "error": { "class": "auth", "code": "needs_reauth" } })
@@ -1356,6 +1366,7 @@ impl Rig {
                 "acct-a".to_owned(),
             )])),
             relisted: Default::default(),
+            relist_on_not_found: Default::default(),
             anthropic_apikey_listed: Default::default(),
             openai_apikey_listed: Default::default(),
             openrouter_listed: Default::default(),
@@ -3057,8 +3068,11 @@ async fn routing_decides_reports_and_never_blocks_admission_through_the_real_dae
         .unwrap()
         .insert("oauth:anthropic:spare".into());
     let lists_before = rig.vault.list_calls();
+    // The vault changes its listing when it refuses the read, not before: broca also lists on
+    // its own timer, and a timed listing between here and the first ask would otherwise hand
+    // the first ask the new view too.
     rig.vault
-        .relisted
+        .relist_on_not_found
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let client = rig.client("relisted").await;
     let refused = session_client::send(&client, spec("send-relisted", None))
