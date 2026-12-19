@@ -46,7 +46,7 @@
     },
     "backup_classes": {
       "type": "array",
-      "title": "Chats kept in backups (Alfonso chats, workers, sidekicks...)",
+      "title": "Chats kept in backups (Fonso chats, workers, sidekicks...)",
       "description": "Choose which kinds of chats are included in backups. Existing chats keep their current backup choice.",
       "default": [
         "head"

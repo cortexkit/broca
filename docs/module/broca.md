@@ -1,7 +1,8 @@
 # Model Runner
 
-The Model Runner runs your agents' conversations with AI models. Its module id is `broca`, and
-its program is `ck-broca`. It sends each prompt to the model, runs the tools the model asks for,
+The Model Runner connects your Fonsos to AI models. A Fonso is an AI partner you work with
+over time in Alfonso. The module id is `broca`, and its program is `ck-broca`.
+It sends each prompt to the model, runs the tools the model asks for,
 and feeds the results back until the turn is done. It keeps a log of each session, so after a
 crash or a restart it can rebuild the run from that log.
 
@@ -31,13 +32,13 @@ crash or a restart it can rebuild the run from that log.
 
 Other modules work through it:
 
-- **Agent Coordination** runs its agents, workers and sidekicks on it.
+- **Agent Coordination** runs Fonsos, workers and sidekicks on it.
 - **Context and Memory Manager** compacts long sessions, as each session's compaction provider.
 - **Chat Views** reads and follows chats for the desktop and phone apps, and sends your
   messages into them.
 - **Automations** runs flows and one-off model calls through it.
 - **Spending Tracker** reads the usage records it writes.
-- **Agents and Projects** moves agents and their sessions between computers.
+- **Fonsos and Projects** moves Fonsos and their sessions between computers.
 - **Backup and Restore** backs up the sessions kept for backup.
 
 The Model Runner reads logins from the **Credential Vault** and model facts from the
@@ -48,8 +49,7 @@ content, and files approval cards through **Approvals**.
 ## How to use it
 
 You don't start the Model Runner yourself. The CortexKit daemon starts and supervises it, and
-connects it to the other modules. You use it through the apps and through the modules that run
-agents.
+connects it to the other modules. You use it when you chat with a Fonso in Alfonso.
 
 **Check that it's running:**
 
@@ -57,10 +57,10 @@ agents.
 ck health broca --verbose
 ```
 
-**Change a setting:** open the desktop app's Settings screen and pick Model Runner, or edit the
+**Change a setting:** open Settings in Alfonso Desktop and pick Model Runner, or edit the
 settings file. See [Settings](#settings).
 
-**Keep sessions for backup:** by default, the Model Runner keeps each agent's main session
+**Keep sessions for backup:** by default, the Model Runner keeps each Fonso's main session
 (session class `head`) for backup, unless it is short-lived. It also keeps imported sessions
 for backup. To keep other session classes, add them to [`/backup_classes`](#/backup_classes).
 
@@ -295,8 +295,8 @@ provider:
   call for a limited time. The card names the provider, the model and where the private content
   came from. A caller that can't wait is refused.
 - On the card you can deny the call, allow it for this run, or allow the provider for 24 hours.
-  When the daemon identifies the project, you can also always allow it for that agent in that
-  project.
+  When the daemon identifies the project, you can also choose **Always allow for this Fonso
+  in this project**.
 - If Browser and Computer Use can't verify the session, the Model Runner stops the call
   without sending anything to the provider or filing a card. The caller can retry with the
   same call key. Other failures to find out what the run read leave the existing consent rules

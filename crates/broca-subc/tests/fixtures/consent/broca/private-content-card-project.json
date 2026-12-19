@@ -1,11 +1,11 @@
 {
   "kind": "consent",
-  "title": "Send what the agent read to TypeSafe?",
-  "prompt": "The agent has read content from your Chrome.\n\nA program it is running now wants to make a model call with TypeSafe (Jev 1.13). The call may include some of that content.\n\nThis approval covers only TypeSafe. Another provider needs its own approval.",
+  "title": "Send what this Fonso read to TypeSafe?",
+  "prompt": "This Fonso read content from your Chrome.\n\nA program it is running now wants to make a model call with TypeSafe (Jev 1.13). The call may include some of that content.\n\nThis approval covers only TypeSafe. Another provider needs its own approval.",
   "options": [
     {"id": "allow_run", "label": "Allow for this program run", "effect": "grant"},
     {"id": "allow_24h", "label": "Allow for 24 hours", "effect": "grant"},
-    {"id": "allow_always", "label": "Always allow for the agent in this project", "effect": "grant"},
+    {"id": "allow_always", "label": "Always allow for this Fonso in this project", "effect": "grant"},
     {"id": "deny", "label": "Deny", "effect": "decline"}
   ],
   "default": "deny",

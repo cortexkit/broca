@@ -2,13 +2,13 @@ use super::*;
 
 const ARCHIVE: &str = "11112222333344445555666677778888";
 
-// Published read-refused-archive.json and send-refused-archive.json are byte-identical.
+// The read and send refusals have the same body.
 const READER_SAMPLE: &[u8] = br#"{
   "code": "session_held_elsewhere",
   "detail": {
     "archive": "11112222333344445555666677778888"
   },
-  "message": "The agent is archived in 11112222333344445555666677778888."
+  "message": "This Fonso is archived in 11112222333344445555666677778888."
 }"#;
 
 async fn exported(rig: &Rig, mover: &mut Wire, session: &BindIdentity) -> Value {
@@ -149,7 +149,7 @@ async fn archive_refuses_local_reads_and_sends_with_the_archive_id() {
         );
         assert_eq!(
             body["message"],
-            format!("The agent is archived in {ARCHIVE}.")
+            format!("This Fonso is archived in {ARCHIVE}.")
         );
         assert_eq!(body["detail"], json!({"archive":ARCHIVE}));
         let bytes = serde_json::to_vec_pretty(&body).unwrap();

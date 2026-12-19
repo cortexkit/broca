@@ -17,7 +17,7 @@ pub fn private_content_card(
 }
 
 /// Offer a project-wide grant only for a project id carried by the daemon's scope stamp.
-/// Cingulate supplies the agent and project names from the filing route's stamped subject.
+/// Approvals supplies the Fonso and project names from the filing route's stamped subject.
 pub fn private_content_card_for_project(
     provider: &str,
     model: &str,
@@ -58,19 +58,19 @@ pub fn private_content_card_for_project(
         json!({"id": "allow_24h", "label": "Allow for 24 hours", "effect": "grant"}),
     ];
     if project_id.is_some() {
-        options.push(json!({"id": "allow_always", "label": "Always allow for the agent in this project", "effect": "grant"}));
+        options.push(json!({"id": "allow_always", "label": "Always allow for this Fonso in this project", "effect": "grant"}));
     }
     options.push(json!({"id": "deny", "label": "Deny", "effect": "decline"}));
     Ok(json!({
         "kind": "consent",
-        "title": format!("Send what the agent read to {provider}?"),
-        "prompt": format!("The agent has read content from {source}.\n\nA program it is running now wants to make a model call with {provider} ({model}). The call may include some of that content.\n\nThis approval covers only {provider}. Another provider needs its own approval."),
+        "title": format!("Send what this Fonso read to {provider}?"),
+        "prompt": format!("This Fonso read content from {source}.\n\nA program it is running now wants to make a model call with {provider} ({model}). The call may include some of that content.\n\nThis approval covers only {provider}. Another provider needs its own approval."),
         "options": options,
         "default": "deny", "on_expiry": "deny", "urgency": "normal",
         "material_damage": false, "late_execution": "execute",
         "target": {"kind": "provider", "label": provider},
         // Cingulate treats `scope` as opaque content; it names only what the approval covers.
-        // The asking agent comes from the daemon's stamp, never from this body.
+        // The requesting Fonso comes from the daemon's stamp, never from this body.
         "scope": {"provider": provider},
         "dedup_key": dedup_key, "requester_ref": dedup_key,
     }))
@@ -119,8 +119,8 @@ mod tests {
         let key = "a".repeat(64);
         let card =
             private_content_card("TypeSafe", "Jev", &[SourceKind::PersonBrowser], &key).unwrap();
-        assert_eq!(card["title"], "Send what the agent read to TypeSafe?");
-        assert_eq!(card["prompt"], "The agent has read content from your Chrome.\n\nA program it is running now wants to make a model call with TypeSafe (Jev). The call may include some of that content.\n\nThis approval covers only TypeSafe. Another provider needs its own approval.");
+        assert_eq!(card["title"], "Send what this Fonso read to TypeSafe?");
+        assert_eq!(card["prompt"], "This Fonso read content from your Chrome.\n\nA program it is running now wants to make a model call with TypeSafe (Jev). The call may include some of that content.\n\nThis approval covers only TypeSafe. Another provider needs its own approval.");
         assert_eq!(
             card["options"],
             json!([
@@ -161,7 +161,7 @@ mod tests {
                 Some(source) => assert!(card.unwrap()["prompt"]
                     .as_str()
                     .unwrap()
-                    .starts_with(&format!("The agent has read content from {source}."))),
+                    .starts_with(&format!("This Fonso read content from {source}."))),
             }
         }
         assert!(private_content_card("", "Jev", &[SourceKind::DesktopApp], &key).is_err());

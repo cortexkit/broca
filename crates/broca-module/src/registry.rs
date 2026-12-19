@@ -141,7 +141,7 @@ impl std::fmt::Display for OpenError {
                 write!(f, "session_moved {{holder: {holder}}}")
             }
             Self::SessionMoved { holder: None } => f.write_str("session_moved"),
-            Self::SessionArchived { archive } => write!(f, "The agent is archived in {archive}."),
+            Self::SessionArchived { archive } => write!(f, "This Fonso is archived in {archive}."),
             OpenError::Expired { expired_at_ms } => write!(f, "lineage expired at {expired_at_ms}"),
             OpenError::RetentionInvalid(_) => write!(f, "invalid retention"),
             OpenError::SessionClassInvalid(message) => f.write_str(message),

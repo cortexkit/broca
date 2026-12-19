@@ -482,7 +482,6 @@ version = "0.4.264"
 dependencies = [
  "async-trait",
  "base64",
- "broca-diagnostics",
  "broca-owner-only",
  "broca-protocol",
  "broca-records",

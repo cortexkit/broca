@@ -296,7 +296,7 @@ that supplies a separate endpoint can still serve the model. Discovery does not 
 operator URL overrides; admission checks the URL it actually selects.
 Other describe calls advertise the `serves` capability but do not return the lists.
 
-This is a clean cut: deploy this build with routing 0.8.0 and the corresponding Agent Runner
+This is a clean cut: deploy this build with routing 0.8.0 and the corresponding Thalamus build
 in one restart window. An older routing reader requires the deleted runner `pairs` declaration.
 
 ## 2. Two consumer roles
@@ -2194,7 +2194,7 @@ view may omit an older fact, as may cache eviction; absence means no claim.
 session's attested owner can send `speaks_for: {agent_id, name?}`, where `name` is a
 display-only 1–64 printable ASCII byte string and never an identity. Any admitted sender can
 send `notice: true` for its own automatic message. The owner may combine both marks on one
-send, an agent's automatic message. Invalid marks refuse before opening
+send for a Fonso's automatic message. Invalid marks refuse before opening
 a writer. Flow- and run-stamped routes are senders, never owners. Marks are durable
 metadata beside the entry: opted-in reads, raw history and display rows expose them;
 default message bodies, content digests and `history_version` do not change. A send delivered
@@ -2923,10 +2923,10 @@ placed by its policy instead. Changing configuration never moves an existing ses
 root holding a session's head is authoritative afterwards, and a head found in two roots is
 refused `session_in_two_classes`.
 
-Engram captures only `session-store-durable/`. An agent head is backed up only when it is
+Engram captures only `session-store-durable/`. A Fonso's main chat is backed up only when it is
 created with `session_class: "head"` (or another label listed in `backup_classes`). A file
-import (`session.import` with a file source, which brings an OpenCode 1, OpenCode 2 or Pi agent
-head onto broca) carries no label and is placed durable: ephemeral if it carries a retention
+import (`session.import` with a file source, which brings a Fonso's main chat from OpenCode 1,
+OpenCode 2 or Pi into broca) carries no label. It uses ephemeral storage if it carries a retention
 policy, else `session-store-durable/`, whatever `backup_classes` lists. Its optional
 `retention` (seconds, with a send's limits; a larger value is `invalid_params`) is that policy:
 the seeded run records it, and the session is deleted once that long passes after its last

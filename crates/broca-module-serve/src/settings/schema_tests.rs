@@ -186,7 +186,7 @@ fn visible_settings_carry_their_level_section_order_and_plain_title() {
         ),
         (
             "/backup_classes",
-            "Chats kept in backups (Alfonso chats, workers, sidekicks...)",
+            "Chats kept in backups (Fonso chats, workers, sidekicks...)",
             "advanced",
             "Storage",
             2,

@@ -607,7 +607,7 @@ async fn check_version<B: SessionBackend>(
         Residence::Moved(_) => return Err(refused("the session moved to another computer")),
         Residence::Archived(archived) => {
             return Err(refused(format!(
-                "the agent is archived in {}",
+                "this Fonso is archived in {}",
                 archived.archive
             )))
         }

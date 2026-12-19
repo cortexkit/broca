@@ -495,7 +495,7 @@ async fn target_cingulate_admission(project: bool) {
             content["options"][2],
             json!({
                 "id": "allow_always",
-                "label": "Always allow for the agent in this project",
+                "label": "Always allow for this Fonso in this project",
                 "effect": "grant"
             })
         );

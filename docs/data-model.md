@@ -35,7 +35,7 @@ paths rather than begin an empty history (`crates/broca-module-serve/src/state_r
   grants.db                 SQLite: consent grants and held tool calls
   late-results.db           SQLite: late-result intake registrations
   media-uploads/            uploads waiting to be attached to a send
-  agent-data/               state of agent moves to other computers (cuts and their fences)
+  agent-data/               state of Fonso moves to other computers (cuts and their fences)
   leases/                   per-session writer leases
   catalog/fusiform-lkg.json last-known-good model catalog
   import-sources/           where session.import reads other harnesses' logs by default
@@ -124,7 +124,7 @@ opens it (`CREATE TABLE IF NOT EXISTS`).
 
 | Tables | What they hold |
 |---|---|
-| `agent_data_session_ref`, `agent_data_session_ref_v2`, `agent_data_session_ref_v2_rule`, `agent_data_census*` | The session-ref index: which stored session each agent-data ref names, so an agent move finds sessions without reading every head, and the census that fills it from the session store. No session content. |
+| `agent_data_session_ref`, `agent_data_session_ref_v2`, `agent_data_session_ref_v2_rule`, `agent_data_census*` | The session-ref index maps each agent-data ref to a stored session, so moving a Fonso does not require reading every head. The census fills the index from the session store. No session content. |
 | `session_scope_reservation` | One row per address a scoped bind reserved, with its owner and scope ref. |
 | `bus_event_outbox`, `send_state_outbox` | Bus publications waiting to be sent, recorded once the records they describe are durable. |
 | `route_fact_outbox` | The `run_finished` report each run routing admitted owes routing, stored with the run's end. Settled when the run's own report reaches routing; otherwise published as a `route_fact.v1` event after two minutes. |

@@ -1749,7 +1749,7 @@ impl std::fmt::Display for ServeError {
                 write!(f, "this session moved to another computer and is held there")
             }
             ServeError::SessionArchived { archive } => {
-                write!(f, "The agent is archived in {archive}.")
+                write!(f, "This Fonso is archived in {archive}.")
             }
             ServeError::Expired { expired_at_ms } => write!(f, "lineage expired at {expired_at_ms}"),
             ServeError::RetentionInvalid(_) => write!(f, "invalid retention"),

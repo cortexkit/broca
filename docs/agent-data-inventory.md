@@ -47,7 +47,7 @@ expiry can still start a fresh lineage.
 
 The archive form of `agent_data.release` names an archive id instead of another Mac.
 An archive tombstone hides the retained copy and refuses both reads and writes with
-`session_held_elsewhere`. The message says that the agent is archived, and `detail.archive`
+`session_held_elsewhere`. The message says that the Fonso is archived, and `detail.archive`
 names the archive id. A restore uses a new cut id for `diverged`, `import`, and `activate`,
 even on the original Mac. A restore from an archive file also names the archive's cut as
 `sourceCutId` on `import`, `activate` and `abort` (agent-data 0.4.2). broca accepts it and

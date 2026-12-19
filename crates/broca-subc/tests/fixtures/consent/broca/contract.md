@@ -69,7 +69,7 @@ Extra options need a defined generic-consent contract before broca supports them
 goldens for `llm_classify`, not approval-plan cards or upstream-served replies.
 They offer `allow_run` and `allow_24h` (effect `grant`) and `deny` (effect
 `decline`). Only the project fixture adds `allow_always`, also a grant, labeled
-"Always allow for the agent in this project". Every option has only `id`,
+"Always allow for this Fonso in this project". Every option has only `id`,
 `label` and `effect`; none carries danger-group metadata.
 Cingulate supplies the named subject from the filing route's daemon stamp;
 the card body carries no agent or project id. Both fixtures keep `scope` equal

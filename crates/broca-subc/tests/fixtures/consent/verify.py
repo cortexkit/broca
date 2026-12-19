@@ -135,7 +135,7 @@ class ConsentFixtures(unittest.TestCase):
                 self.assertEqual(option["effect"],
                                  "decline" if option["id"] == "deny" else "grant")
         self.assertEqual(cards[1]["options"][2]["label"],
-                         "Always allow for the agent in this project")
+                         "Always allow for this Fonso in this project")
         cards[1]["options"].pop(2)
         self.assertEqual(cards[0], cards[1], "only the project-wide option may differ")
 
