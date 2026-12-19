@@ -142,11 +142,15 @@ impl ConsentClient {
         }
     }
 
+    /// Open a consent route under `scope`: its frozen epoch, or, when `describer` reports the
+    /// scope live at a later epoch its owner re-synced it at, that epoch
+    /// ([`crate::subc_plane::followed_scope_selector`]).
     pub async fn open(
         conn: Arc<SubcConnection>,
         identity: &BindIdentity,
         scope: &SessionScope,
         retry: RouteOpenRetry,
+        describer: Option<&dyn crate::ScopeDescriber>,
     ) -> Result<Self, ConsentError> {
         if !conn
             .server_capabilities()
@@ -160,13 +164,20 @@ impl ConsentClient {
                 detail: None,
             });
         }
-        let selector = crate::subc_plane::frozen_scope_selector(scope).map_err(|message| {
-            ConsentError::Refused {
-                code: "scope_unverifiable".into(),
-                message,
-                detail: None,
-            }
-        })?;
+        let selector = crate::subc_plane::followed_scope_selector(
+            describer,
+            scope,
+            None,
+            identity,
+            CONSENT_MODULE,
+        )
+        .await
+        .map_err(|message| ConsentError::Refused {
+            code: "scope_unverifiable".into(),
+            message,
+            detail: None,
+        })?
+        .selector;
         let route = conn
             .route_open_management_scoped_within(CONSENT_MODULE, identity, selector, retry)
             .await?;

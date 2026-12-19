@@ -63,6 +63,7 @@ mod held_release;
 pub use held_release::release_held_call;
 mod run_transport;
 mod scope_reading;
+pub(crate) use scope_reading::followed_scope_selector;
 use scope_reading::{describe_either_owner, followable_later_epoch, read_describe, EPOCH_MOVED};
 mod scoped_management;
 pub use scoped_management::{ScopedManagementRoute, ScopedRouteOpenError};
@@ -2911,14 +2912,49 @@ impl SubcToolPlane {
         scope: &SessionScope,
         live: &ScopeStamp,
     ) -> bool {
+        self.held_stamp_at_run_epoch(bind, scope)
+            .is_some_and(|held| !same_agent(&held, live))
+    }
+
+    /// The stamp of a route this plane holds for `bind`'s session under `scope`, stamped at
+    /// the run's own epoch, if it holds one.
+    fn held_stamp_at_run_epoch(
+        &self,
+        bind: &BindIdentity,
+        scope: &SessionScope,
+    ) -> Option<ScopeStamp> {
         let routes = self.routes.lock().unwrap();
         let session = Self::session_key(bind);
         let key = scope_key(Some(scope));
-        let names_another = session_scope_routes(&routes, &session, &key)
+        let held = session_scope_routes(&routes, &session, &key)
             .filter_map(|(_, route)| route.stamp.as_ref())
             .find(|held| held.scope_epoch == scope.scope_epoch)
-            .is_some_and(|held| !same_agent(held, live));
-        names_another
+            .cloned();
+        held
+    }
+
+    /// The selector a scoped catalog read opens under: [`Self::scoped_selector`]'s checks,
+    /// then the run's frozen epoch, or a later live epoch its owner re-synced the scope at
+    /// ([`followed_scope_selector`]), compared against a route this plane holds at the run's
+    /// epoch when it holds one.
+    async fn followed_selector(
+        &self,
+        bind: &BindIdentity,
+        scope: &SessionScope,
+        module: &str,
+    ) -> Result<ScopeSelector, RouteEnsureError> {
+        self.scoped_selector(scope).await?;
+        let describer = self.describer.lock().unwrap().clone();
+        let held = self.held_stamp_at_run_epoch(bind, scope);
+        followed_scope_selector(describer.as_deref(), scope, held.as_ref(), bind, module)
+            .await
+            .map(|followed| followed.selector)
+            .map_err(|detail| {
+                RouteEnsureError::Plane(ToolPlaneError::ScopeRefused {
+                    code: SCOPE_UNVERIFIABLE.into(),
+                    detail,
+                })
+            })
     }
 
     /// Confirm the same frozen scope on both sides of a scoped route open. Management and tool

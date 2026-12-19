@@ -119,6 +119,9 @@ pub async fn release_held_call(
                 }
                 Ok(_) => {}
             }
+            // Always the frozen epoch, even when the owner has re-synced the scope at a later
+            // one: this yield is about a call already dispatched and held under that epoch,
+            // and a message about a composed call is never sent under another epoch.
             let Ok(selector) = frozen_scope_selector(scope) else {
                 release.log_skipped("invalid_frozen_scope");
                 return HeldReleaseDelivery::Undelivered;

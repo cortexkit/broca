@@ -37,6 +37,8 @@ mod role_route;
 mod role_route_diagnostics;
 mod route_close;
 pub mod scope_describe;
+#[cfg(test)]
+mod scope_follow_test_support;
 pub mod session_door;
 pub mod subc_plane;
 pub mod tcp_connect;

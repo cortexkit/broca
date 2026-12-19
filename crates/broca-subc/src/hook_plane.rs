@@ -40,6 +40,14 @@ impl SubcHookPlane {
         }
     }
 
+    /// Ask the daemon about the run's scope before each scoped route open, so a run whose
+    /// owner re-synced its scope at a later epoch (as after the session moved to another
+    /// computer) opens its routes there instead of being refused the ended epoch.
+    pub fn with_scope_describer(mut self, describer: Arc<dyn crate::ScopeDescriber>) -> Self {
+        self.route = self.route.with_scope_describer(describer);
+        self
+    }
+
     /// Admission entry point. Returns the declaration JSON without reserializing or pruning
     /// its members, so admission can validate and freeze it. The deadline is admission's
     /// shared absolute deadline, not a new window for each route-open attempt.
@@ -272,4 +280,101 @@ async fn a_scoped_pre_tool_hook_waits_to_discover_scopes_on_the_replacement() {
     }
     assert!(run.await.is_ok());
     daemon_upgrade::abandon();
+}
+
+/// A run left before its session moved to another computer still holds its scope's old epoch,
+/// while the owner has re-synced the scope at a later one. Its step-transform route follows the
+/// owner there; a rebound agent or an ended scope is still asked for, and refused at, the
+/// run's own epoch.
+#[cfg(test)]
+mod scope_follow_tests {
+    use super::*;
+    use crate::scope_describe::DescribedScope;
+    use crate::scope_follow_test_support::{
+        ended, live, scope, selector, serve, Answer, ScriptedDescriber,
+    };
+    use serde_json::json;
+
+    /// One `transform.hook` from Magic Context for a run holding epoch 1, with `scope.describe`
+    /// answering `described` in order. Returns whether the hook was answered, and the scope
+    /// every `route.open` asked for.
+    async fn hook(
+        described: Vec<DescribedScope>,
+        opens: Vec<Answer>,
+        requests: Vec<Answer>,
+    ) -> (bool, Vec<Value>) {
+        let (conn, _, daemon) = SubcConnection::in_process_for_test(7, 1);
+        let conn = Arc::new(conn);
+        let plane = SubcHookPlane {
+            route: RoleRoute::without_discovery(conn.clone(), "step-transform-provider", "2"),
+        }
+        .with_scope_describer(ScriptedDescriber::new(described));
+        let (asked, task) = serve(conn, daemon, &[], opens, requests, br#"{"answer":"pass"}"#);
+        let call = serde_json::from_value(
+            json!({"hook":"pre_tool", "step_id":"step-1", "phase":"mutate",
+            "tool":"read", "tool_call_id":"call-1", "input":{}, "params":{}}),
+        )
+        .unwrap();
+        let answered = plane
+            .hook_with_deadline(
+                "magic-context",
+                &BindIdentity::new("/project", "broca", "moved"),
+                Some(&scope(1)),
+                call,
+                Instant::now() + Duration::from_secs(5),
+            )
+            .await
+            .is_ok();
+        task.abort();
+        let asked = asked.lock().unwrap().clone();
+        (answered, asked)
+    }
+
+    #[tokio::test]
+    async fn the_step_transform_route_opens_under_the_later_live_epoch() {
+        let (answered, asked) = hook(
+            vec![live(2, "agent-a")],
+            vec![Answer::Accept],
+            vec![Answer::Accept],
+        )
+        .await;
+        assert!(answered);
+        assert_eq!(asked, vec![selector(2)]);
+    }
+
+    /// The route held at the run's epoch was stamped for one agent. When it is reopened and
+    /// the later epoch names that agent, the route follows; when it names another, the run's
+    /// own epoch is asked for and refused as ended.
+    #[tokio::test]
+    async fn a_reopen_follows_only_for_the_agent_its_held_stamp_names() {
+        let (answered, asked) = hook(
+            vec![live(1, "agent-a"), live(2, "agent-a")],
+            vec![Answer::Accept, Answer::Accept],
+            vec![Answer::Refuse("transient"), Answer::Accept],
+        )
+        .await;
+        assert!(answered, "the same agent follows");
+        assert_eq!(asked, vec![selector(1), selector(2)]);
+
+        let (answered, asked) = hook(
+            vec![live(1, "agent-a"), live(2, "agent-b")],
+            vec![Answer::Accept, Answer::Refuse("scope_ended")],
+            vec![Answer::Refuse("transient")],
+        )
+        .await;
+        assert!(!answered, "another agent is refused");
+        assert_eq!(asked, vec![selector(1), selector(1)]);
+    }
+
+    #[tokio::test]
+    async fn an_ended_scope_is_still_asked_for_at_the_runs_epoch_and_refused() {
+        let (answered, asked) = hook(
+            vec![ended(1)],
+            vec![Answer::Refuse("scope_ended")],
+            Vec::new(),
+        )
+        .await;
+        assert!(!answered);
+        assert_eq!(asked, vec![selector(1)]);
+    }
 }

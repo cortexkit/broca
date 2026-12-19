@@ -49,6 +49,7 @@ pub struct SubcPlanFetcher {
     catalog_snapshot: Mutex<Option<CatalogSnapshot>>,
     compaction_provider: Option<String>,
     hook_providers: std::collections::HashSet<String>,
+    describer: Option<Arc<dyn crate::ScopeDescriber>>,
 }
 
 impl SubcPlanFetcher {
@@ -70,7 +71,19 @@ impl SubcPlanFetcher {
             catalog_snapshot: Mutex::new(None),
             compaction_provider: None,
             hook_providers: Default::default(),
+            describer: None,
         }
+    }
+
+    /// Ask the daemon about the session's scope before each scoped route open, so a session
+    /// whose owner re-synced its scope at a later epoch (as after it moved to another
+    /// computer) fetches its plan there instead of being refused the ended epoch. Hook and
+    /// compaction admission routes follow it the same way.
+    pub fn with_scope_describer(mut self, describer: Arc<dyn crate::ScopeDescriber>) -> Self {
+        self.hooks = self.hooks.with_scope_describer(describer.clone());
+        self.compaction = self.compaction.with_scope_describer(describer.clone());
+        self.describer = Some(describer);
+        self
     }
 
     /// Use the same bind as compaction even while fetching catalogs before admission.
@@ -138,9 +151,10 @@ impl SubcPlanFetcher {
     }
 
     /// Prefer the carrier's selector for catalog composition, otherwise use the session's
-    /// frozen scope. Refuse a daemon without scoped routes rather than silently fetching
-    /// an unscoped catalog.
-    async fn selector(&self) -> Result<Option<ScopeSelector>, FetchError> {
+    /// frozen scope, or a later live epoch its owner re-synced it at
+    /// ([`crate::subc_plane::followed_scope_selector`]). Refuse a daemon without scoped routes
+    /// rather than silently fetching an unscoped catalog.
+    async fn selector(&self, provider: &str) -> Result<Option<ScopeSelector>, FetchError> {
         if let Some(selector) = &self.direct_carrier_scope {
             if self.scope.is_some() {
                 return Err(FetchError::Refused {
@@ -175,14 +189,20 @@ impl SubcPlanFetcher {
             }
             Err(error) => return Err(FetchError::Lost(error.to_string())),
         }
-        let selector = crate::subc_plane::frozen_scope_selector(scope).map_err(|detail| {
-            FetchError::Refused {
-                code: "scope_unverifiable".into(),
-                detail: Some(Value::String(detail)),
-                retryable: false,
-            }
+        let followed = crate::subc_plane::followed_scope_selector(
+            self.describer.as_deref(),
+            scope,
+            None,
+            &self.identity,
+            provider,
+        )
+        .await
+        .map_err(|detail| FetchError::Refused {
+            code: "scope_unverifiable".into(),
+            detail: Some(Value::String(detail)),
+            retryable: false,
         })?;
-        Ok(Some(selector))
+        Ok(Some(followed.selector))
     }
 
     async fn call(&self, provider: &str, op: &str, arguments: Value) -> Result<Value, FetchError> {
@@ -214,7 +234,7 @@ impl SubcPlanFetcher {
         op: &str,
         arguments: Value,
     ) -> Result<Value, FetchError> {
-        let selector = self.selector().await?;
+        let selector = self.selector(provider).await?;
         let catalog = self.catalog_snapshot().await?;
         let policy = crate::connection::ToolProviderRoutePolicy::for_provider(
             &catalog,
@@ -331,11 +351,22 @@ fn invalid_answer(message: &str) -> FetchError {
 /// routes) for every admission.
 pub struct SubcPlanAdmitter {
     conn: Arc<SubcConnection>,
+    describer: Option<Arc<dyn crate::ScopeDescriber>>,
 }
 
 impl SubcPlanAdmitter {
     pub fn new(conn: Arc<SubcConnection>) -> Self {
-        Self { conn }
+        Self {
+            conn,
+            describer: None,
+        }
+    }
+
+    /// Every admission's fetcher follows a re-synced scope; see
+    /// [`SubcPlanFetcher::with_scope_describer`].
+    pub fn with_scope_describer(mut self, describer: Arc<dyn crate::ScopeDescriber>) -> Self {
+        self.describer = Some(describer);
+        self
     }
 }
 
@@ -351,7 +382,7 @@ impl broca_fetch_plan::PlanAdmitter for SubcPlanAdmitter {
         session: &BindIdentity,
         scope: Option<&SessionScope>,
     ) -> Result<broca_fetch_plan::Admitted, broca_fetch_plan::Refusal> {
-        let fetcher = SubcPlanFetcher::new(self.conn.clone(), session.clone(), scope.cloned())
+        let mut fetcher = SubcPlanFetcher::new(self.conn.clone(), session.clone(), scope.cloned())
             .with_compaction_provider(
                 plan.compaction_item
                     .as_ref()
@@ -362,6 +393,9 @@ impl broca_fetch_plan::PlanAdmitter for SubcPlanAdmitter {
                     .iter()
                     .map(|step| step.item.provider.clone()),
             );
+        if let Some(describer) = &self.describer {
+            fetcher = fetcher.with_scope_describer(describer.clone());
+        }
         let admitted = broca_fetch_plan::admit(
             plan,
             &fetcher,
@@ -711,7 +745,7 @@ mod carrier_catalog_tests {
             None,
         )
         .with_direct_carrier_scope(private_selector());
-        let selector = fetcher.selector();
+        let selector = fetcher.selector("provider");
         tokio::pin!(selector);
         let describe = tokio::select! {
             request = daemon.next_request() => request,
@@ -812,7 +846,7 @@ mod preset_tests {
             run_id: None,
         };
         let fetcher = SubcPlanFetcher::new(conn.clone(), identity.clone(), Some(scope.clone()));
-        let (selector, ()) = tokio::join!(fetcher.selector(), async {
+        let (selector, ()) = tokio::join!(fetcher.selector("provider"), async {
             let request = module.next_request().await;
             let reply = subc_control::ClientControlResponse::ServerDescribe {
                 protocol_ver: 1,
@@ -839,6 +873,7 @@ mod preset_tests {
             &identity,
             &scope,
             crate::RouteOpenRetry::default_patience(),
+            None,
         )
         .await;
         assert!(
@@ -1158,5 +1193,57 @@ mod default_text_tests {
                 "checking a capability must not forward a provider request"
             );
         }
+    }
+}
+
+/// A session whose owner re-synced its scope at a later epoch (as after it moved to another
+/// computer) fetches its plan's catalogs there; an ended scope is still asked for, and refused
+/// at, the session's own epoch.
+#[cfg(test)]
+mod scope_follow_tests {
+    use super::*;
+    use crate::scope_describe::DescribedScope;
+    use crate::scope_follow_test_support::{
+        ended, live, scope, selector, serve, Answer, ScriptedDescriber,
+    };
+
+    async fn catalog(described: DescribedScope, open: Answer) -> (bool, Vec<Value>) {
+        let (conn, _, daemon) = SubcConnection::in_process_for_test(7, 1);
+        let conn = Arc::new(conn);
+        let fetcher = SubcPlanFetcher::new(
+            conn.clone(),
+            BindIdentity::new("/project", "broca", "moved"),
+            Some(scope(1)),
+        )
+        .with_scope_describer(ScriptedDescriber::new(vec![described]));
+        let (asked, task) = serve(
+            conn,
+            daemon,
+            &["tools"],
+            vec![open],
+            vec![Answer::Accept],
+            br#"{"tools":[]}"#,
+        );
+        let fetched = fetcher
+            .call("tools", CATALOG_OP, serde_json::json!({}))
+            .await
+            .is_ok();
+        task.abort();
+        let asked = asked.lock().unwrap().clone();
+        (fetched, asked)
+    }
+
+    #[tokio::test]
+    async fn a_catalog_fetch_opens_under_the_later_live_epoch() {
+        let (fetched, asked) = catalog(live(2, "none"), Answer::Accept).await;
+        assert!(fetched);
+        assert_eq!(asked, vec![selector(2)]);
+    }
+
+    #[tokio::test]
+    async fn an_ended_scope_is_still_fetched_at_the_sessions_epoch_and_refused() {
+        let (fetched, asked) = catalog(ended(1), Answer::Refuse("scope_ended")).await;
+        assert!(!fetched);
+        assert_eq!(asked, vec![selector(1)]);
     }
 }

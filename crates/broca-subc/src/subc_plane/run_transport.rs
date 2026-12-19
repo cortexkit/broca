@@ -401,7 +401,7 @@ impl SubcToolPlane {
         // so a scoped session's catalog is read only where the scope is attested.
         let selector = match scope {
             Some(scope) => Some(
-                self.scoped_selector(scope)
+                self.followed_selector(bind, scope, provider)
                     .await
                     .map_err(RouteEnsureError::into_plane)?,
             ),

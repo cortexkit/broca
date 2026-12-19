@@ -138,3 +138,66 @@ fn follows_frozen_identity(frozen: &SessionScope, live: &ScopeStamp) -> bool {
         && live.attributes.flow_id == frozen.flow_id
         && (!agent_compared || live.attributes.agent_id == frozen.agent_id)
 }
+
+/// The selector a scoped open other than the tool plane's confirmed opens
+/// ([`SubcToolPlane::open_confirmed_scope`]) uses, with what `scope.describe` said about the
+/// run's scope. It is the run's frozen epoch unless `describer` reports the scope live at a
+/// later epoch the run may follow ([`followable_later_epoch`]); then it is that live epoch, and
+/// one INFO line says so. `held` is a stamp the caller keeps for this scope at the run's epoch,
+/// if any: a later epoch naming another agent than it ([`same_agent`]) is not followed. Every
+/// other answer, a describe that fails, and no describer at all leave the frozen selector, so
+/// the daemon judges the frozen epoch exactly as it did before. The run's recorded scope is
+/// never changed.
+pub(crate) async fn followed_scope_selector(
+    describer: Option<&dyn ScopeDescriber>,
+    scope: &SessionScope,
+    held: Option<&ScopeStamp>,
+    session: &BindIdentity,
+    module: &str,
+) -> Result<FollowedSelector, String> {
+    let frozen = FollowedSelector {
+        selector: frozen_scope_selector(scope)?,
+        stamp_at_run_epoch: None,
+    };
+    let Some(describer) = describer else {
+        return Ok(frozen);
+    };
+    let owner = owner_principal(scope)?;
+    let Ok(answer) = describe_either_owner(describer, &owner, &scope.scope_ref).await else {
+        return Ok(frozen);
+    };
+    if let Some(live) = followable_later_epoch(scope, &owner, &answer) {
+        if held
+            .is_some_and(|held| held.scope_epoch == scope.scope_epoch && !same_agent(held, &live))
+        {
+            return Ok(frozen);
+        }
+        let mut followed = scope.clone();
+        followed.scope_epoch = live.scope_epoch;
+        tracing::info!(target: "broca.tool_routes",
+            session = %broca_core::session_addr(session), module = module,
+            held_epoch = scope.scope_epoch, live_epoch = live.scope_epoch,
+            "scoped route followed its scope to a later epoch");
+        return Ok(FollowedSelector {
+            selector: frozen_scope_selector(&followed)?,
+            stamp_at_run_epoch: None,
+        });
+    }
+    let stamp_at_run_epoch = match read_describe(scope.scope_epoch, &answer) {
+        ScopeReading::Live(stamp) => Some(*stamp),
+        _ => None,
+    };
+    Ok(FollowedSelector {
+        stamp_at_run_epoch,
+        ..frozen
+    })
+}
+
+/// What [`followed_scope_selector`] chose.
+pub(crate) struct FollowedSelector {
+    /// The selector to open the route under.
+    pub(crate) selector: ScopeSelector,
+    /// The stamp the daemon described for the run's own epoch, when it described the scope
+    /// live there; a caller may keep it to compare a later epoch's agent with.
+    pub(crate) stamp_at_run_epoch: Option<ScopeStamp>,
+}

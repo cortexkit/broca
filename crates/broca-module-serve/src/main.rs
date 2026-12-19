@@ -492,7 +492,10 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
             .with_runner_module(module_id.clone());
     let mut executor_impl = executor_impl
     .with_provider_held_lifecycle(held_runtime.slots.clone())
-    .with_hook_plane(Arc::new(broca_subc::SubcHookPlane::new(plan_conn.clone())))
+    .with_hook_plane(Arc::new(
+        broca_subc::SubcHookPlane::new(plan_conn.clone())
+            .with_scope_describer(scope_describer.clone()),
+    ))
     .with_provider_overrides(provider_overrides)
     .with_claude_code_install_id(
         match broca_module_serve::claude_code_identity::load_or_create_install_id(&state_root) {
@@ -743,7 +746,8 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
             .map_err(|error| ServeIoError(format!("retention clock: {error}")))?,
     );
     executor_impl = executor_impl.with_compaction_plane(Arc::new(
-        broca_subc::SubcCompactionPlane::new(plan_conn.clone()),
+        broca_subc::SubcCompactionPlane::new(plan_conn.clone())
+            .with_scope_describer(scope_describer.clone()),
     ));
     let executor = Arc::new(executor_impl.with_clock(retention.clock.clone()));
     // The vault's plan end times are read on the same clock as the run's other deadlines.
@@ -1080,7 +1084,9 @@ async fn serve_main(startup_at: Instant) -> Result<(), Box<dyn std::error::Error
     .spawn();
     // Fetch-plan admission uses a consumer connection of its own, keeping its short-lived fetch
     // routes apart from the long-lived routes the model's tool calls are dispatched on.
-    registry.set_plan_admitter(Arc::new(broca_subc::SubcPlanAdmitter::new(plan_conn)));
+    registry.set_plan_admitter(Arc::new(
+        broca_subc::SubcPlanAdmitter::new(plan_conn).with_scope_describer(scope_describer.clone()),
+    ));
     // What each session's frozen config declares about its prompt cache, for `session.warm`,
     // the admission reply and `session.baseline`.
     registry.set_cache_declarer(Arc::new(

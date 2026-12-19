@@ -8,16 +8,28 @@ use broca_fetch_plan::FetchError;
 use broca_protocol::{BindIdentity, SessionScope};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::Value;
-use subc_protocol::scope::ScopeSelector;
+use subc_protocol::scope::{ScopeSelector, ScopeStamp};
 use tokio::sync::{Mutex as AsyncMutex, MutexGuard};
 use tokio::time::{timeout_at, Instant};
 
 use crate::connection::{ConnError, RouteHandle, RouteOpenRetry, SubcConnection};
+use crate::scope_describe::ScopeDescriber;
 
 // The serialized selector includes its owner, ref and frozen epoch. Keeping it in the key
 // prevents a route opened for one scope from serving another, even for the same bind identity.
+// A slot's route may be open under a later epoch its scope was followed to; it still serves
+// only calls for the same frozen scope.
 type RouteKey = (BindIdentity, String, Option<String>);
-type RouteSlot = Arc<AsyncMutex<Option<RouteHandle>>>;
+type RouteSlot = Arc<AsyncMutex<SlotState>>;
+
+/// One cached route and the stamp `scope.describe` gave the run's scope at the run's own epoch
+/// when the route was opened, kept to compare the agent of a later epoch the route would
+/// follow on a reopen.
+#[derive(Default)]
+struct SlotState {
+    route: Option<RouteHandle>,
+    stamp_at_run_epoch: Option<ScopeStamp>,
+}
 
 fn route_key(bind: &BindIdentity, provider: &str, selector: Option<&ScopeSelector>) -> RouteKey {
     (
@@ -37,6 +49,10 @@ pub(crate) struct RoleRoute {
     version: &'static str,
     check_describe: Option<DescribeCheck>,
     routes: Mutex<HashMap<RouteKey, RouteSlot>>,
+    /// Asks the daemon about a scope before a scoped open, so a run whose owner re-synced
+    /// its scope at a later epoch opens there ([`followed_scope_selector`]). Without one,
+    /// every scoped open uses the run's frozen epoch.
+    describer: Option<Arc<dyn ScopeDescriber>>,
 }
 
 impl RoleRoute {
@@ -52,7 +68,14 @@ impl RoleRoute {
             version,
             check_describe: Some(check_describe),
             routes: Mutex::new(HashMap::new()),
+            describer: None,
         }
+    }
+
+    /// Describe the run's scope before each scoped open; see [`Self::describer`].
+    pub(crate) fn with_scope_describer(mut self, describer: Arc<dyn ScopeDescriber>) -> Self {
+        self.describer = Some(describer);
+        self
     }
 
     /// Protocols whose role contract has no discovery op open their bound route
@@ -68,6 +91,7 @@ impl RoleRoute {
             version,
             check_describe: None,
             routes: Mutex::new(HashMap::new()),
+            describer: None,
         }
     }
 
@@ -84,7 +108,7 @@ impl RoleRoute {
                 .collect()
         };
         for slot in slots {
-            if let Some(route) = slot.lock().await.take() {
+            if let Some(route) = slot.lock().await.route.take() {
                 let _ = self.conn.route_close(&route).await;
             }
         }
@@ -108,7 +132,7 @@ impl RoleRoute {
                 .lock()
                 .unwrap()
                 .entry(route_key(bind, provider, selector.as_ref()))
-                .or_insert_with(|| Arc::new(AsyncMutex::new(None)))
+                .or_insert_with(|| Arc::new(AsyncMutex::new(SlotState::default())))
                 .clone();
             let mut guard = slot.lock().await;
             let mut retried = false;
@@ -124,6 +148,7 @@ impl RoleRoute {
                     .attempt(
                         provider,
                         bind,
+                        scope,
                         selector.clone(),
                         &body,
                         deadline,
@@ -155,20 +180,22 @@ impl RoleRoute {
         .unwrap_or_else(|_| Err(expired()))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn attempt<A: DeserializeOwned>(
         &self,
         provider: &str,
         bind: &BindIdentity,
+        scope: Option<&SessionScope>,
         selector: Option<ScopeSelector>,
         body: &[u8],
         deadline: Instant,
-        guard: &mut MutexGuard<'_, Option<RouteHandle>>,
+        guard: &mut MutexGuard<'_, SlotState>,
     ) -> Result<A, FetchError> {
         // Only a decoded answer returns the handle to the cache. Errors and cancelled futures
         // close their lease, so subsequent calls rediscover instead of reusing a poisoned route.
         let mut lease = RouteLease {
             conn: self.conn.clone(),
-            route: guard.take(),
+            route: guard.route.take(),
         };
         if lease
             .route
@@ -179,7 +206,14 @@ impl RoleRoute {
         if lease.route.is_none() {
             if let Some(check_describe) = self.check_describe {
                 let (opened, describe) = self
-                    .open_and_describe(provider, bind, selector, deadline)
+                    .open_and_describe(
+                        provider,
+                        bind,
+                        scope,
+                        selector,
+                        &mut guard.stamp_at_run_epoch,
+                        deadline,
+                    )
                     .await?;
                 lease = opened;
                 let describe = describe.map_err(refused)?;
@@ -189,13 +223,22 @@ impl RoleRoute {
                     retryable: false,
                 })?;
             } else {
-                lease = self.open(provider, bind, selector, deadline).await?;
+                lease = self
+                    .open(
+                        provider,
+                        bind,
+                        scope,
+                        selector,
+                        &mut guard.stamp_at_run_epoch,
+                        deadline,
+                    )
+                    .await?;
             }
         }
         let answer = self
             .request(lease.route.as_ref().unwrap(), body.to_vec(), deadline)
             .await?;
-        **guard = lease.route.take();
+        guard.route = lease.route.take();
         Ok(answer)
     }
 
@@ -222,7 +265,7 @@ impl RoleRoute {
                     return Err(expired());
                 }
                 let (mut lease, describe) = self
-                    .open_and_describe(provider, bind, selector.clone(), deadline)
+                    .open_and_describe(provider, bind, scope, selector.clone(), &mut None, deadline)
                     .await?;
                 if let Err(refusal) = &describe {
                     if upgrade
@@ -249,10 +292,21 @@ impl RoleRoute {
         &self,
         provider: &str,
         bind: &BindIdentity,
+        scope: Option<&SessionScope>,
         selector: Option<ScopeSelector>,
+        stamp_at_run_epoch: &mut Option<ScopeStamp>,
         deadline: Instant,
     ) -> Result<(RouteLease, Result<Value, subc_protocol::ErrorBody>), FetchError> {
-        let lease = self.open(provider, bind, selector, deadline).await?;
+        let lease = self
+            .open(
+                provider,
+                bind,
+                scope,
+                selector,
+                stamp_at_run_epoch,
+                deadline,
+            )
+            .await?;
         let describe = match self
             .exchange(
                 lease.route.as_ref().expect("opened route"),
@@ -268,14 +322,39 @@ impl RoleRoute {
         Ok((lease, describe))
     }
 
+    /// Open a route to `provider`. `selector` is the run's frozen scope selector (or none); a
+    /// scoped open asks the describer first and may follow the scope to a later live epoch
+    /// ([`followed_scope_selector`]). `stamp_at_run_epoch` is the stamp kept for this route's
+    /// slot: it is compared with a later epoch's agent, and replaced when the describe reads the
+    /// scope live at the run's own epoch.
     async fn open(
         &self,
         provider: &str,
         bind: &BindIdentity,
+        scope: Option<&SessionScope>,
         selector: Option<ScopeSelector>,
+        stamp_at_run_epoch: &mut Option<ScopeStamp>,
         deadline: Instant,
     ) -> Result<RouteLease, FetchError> {
         let scoped = selector.is_some();
+        let selector = match (scope, selector, &self.describer) {
+            (Some(scope), Some(_), Some(describer)) => {
+                let followed = crate::subc_plane::followed_scope_selector(
+                    Some(&**describer),
+                    scope,
+                    stamp_at_run_epoch.as_ref(),
+                    bind,
+                    provider,
+                )
+                .await
+                .map_err(scope_unverifiable)?;
+                if let Some(stamp) = followed.stamp_at_run_epoch {
+                    *stamp_at_run_epoch = Some(stamp);
+                }
+                Some(followed.selector)
+            }
+            (_, selector, _) => selector,
+        };
         let route = self
             .conn
             .route_open_role_within(
@@ -327,11 +406,7 @@ impl RoleRoute {
         }
         crate::subc_plane::frozen_scope_selector(scope)
             .map(Some)
-            .map_err(|detail| FetchError::Refused {
-                code: "scope_unverifiable".into(),
-                detail: Some(Value::String(detail)),
-                retryable: false,
-            })
+            .map_err(scope_unverifiable)
     }
 
     async fn request<A: DeserializeOwned>(
@@ -392,6 +467,14 @@ impl Drop for RouteLease {
                 let _ = conn.route_close(&route).await;
             });
         }
+    }
+}
+
+fn scope_unverifiable(detail: String) -> FetchError {
+    FetchError::Refused {
+        code: "scope_unverifiable".into(),
+        detail: Some(Value::String(detail)),
+        retryable: false,
     }
 }
 

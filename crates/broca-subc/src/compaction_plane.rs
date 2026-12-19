@@ -114,6 +114,15 @@ impl SubcCompactionPlane {
         }
     }
 
+    /// Ask the daemon about the run's scope before each scoped route open, so a run whose
+    /// owner re-synced its scope at a later epoch (as after the session moved to another
+    /// computer) opens its routes there instead of being refused the ended epoch.
+    pub fn with_scope_describer(mut self, describer: Arc<dyn crate::ScopeDescriber>) -> Self {
+        self.route = self.route.with_scope_describer(describer.clone());
+        self.v2_route = self.v2_route.with_scope_describer(describer);
+        self
+    }
+
     /// Setup configuration and composition pass through unchanged. Setup's `harness` and
     /// `session` must equal the caller's own bind identity, which is also the identity the
     /// compaction route is opened with (compaction routes do not present the tool-module
