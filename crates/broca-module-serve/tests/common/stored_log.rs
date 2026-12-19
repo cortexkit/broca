@@ -192,7 +192,14 @@ pub fn stored_files(state_root: &Path) -> std::collections::BTreeMap<std::path::
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            let meta = entry.metadata().unwrap();
+            let meta = match entry.metadata() {
+                Ok(meta) => meta,
+                // A temporary file the store renames into place (a head's next version, for
+                // one) can be listed and then be gone before it is read. The file it became is
+                // read under its own name.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => panic!("read {}: {error}", path.display()),
+            };
             if meta.is_dir() {
                 walk(&path, out);
             } else if !path.ends_with("recovery-candidates/complete") {
