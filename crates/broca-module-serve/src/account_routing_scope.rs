@@ -10,6 +10,10 @@ pub(super) struct ScopedRouting {
     scope: SessionScope,
     lifecycle: Option<tokio_util::sync::CancellationToken>,
     bound: Arc<Mutex<Option<broca_subc::subc_plane::ScopedManagementRoute>>>,
+    /// The scope refusal code (`scope_ended`, `scope_not_live`, `scope_parent_ended`) when a
+    /// routing route could not open because the run's scope ended. A scope that ended at the
+    /// run's epoch never comes back there, so it is kept for the transport's life.
+    ended_scope: Arc<Mutex<Option<String>>>,
 }
 
 impl ScopedRouting {
@@ -30,7 +34,14 @@ impl ScopedRouting {
             scope: scope.clone(),
             lifecycle,
             bound: Arc::new(Mutex::new(None)),
+            ended_scope: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// The refusal code recorded when a routing route could not open because the run's scope
+    /// ended or is no longer live; `None` otherwise.
+    pub(super) fn ended_scope(&self) -> Option<String> {
+        self.ended_scope.lock().unwrap().clone()
     }
 
     pub(super) fn consumer(&self) -> Result<&SubcConnection, ConnError> {
@@ -67,7 +78,13 @@ impl ScopedRouting {
                 self.lifecycle.as_ref(),
                 retry,
             )
-            .await?;
+            .await
+            .map_err(|error| {
+                if let Some(code) = error.ended_scope_reason() {
+                    *self.ended_scope.lock().unwrap() = Some(code.to_owned());
+                }
+                ConnError::from(error)
+            })?;
         let handle = route.handle;
         let mut bound = self.bound.lock().unwrap();
         if bound

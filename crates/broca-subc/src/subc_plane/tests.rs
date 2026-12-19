@@ -4618,6 +4618,125 @@ mod scope_carrier {
         ));
     }
 
+    /// One scoped open through the shared path, recording the selectors it asked for.
+    async fn open_scoped(
+        plane: &SubcToolPlane,
+        bind: &BindIdentity,
+        scope: &SessionScope,
+    ) -> (Result<ScopeStamp, String>, Vec<ScopeSelector>) {
+        let opened = Mutex::new(Vec::new());
+        let result = plane
+            .open_confirmed_scope(
+                bind,
+                "aft",
+                scope,
+                &CancellationToken::new(),
+                None,
+                &ToolOpenGuard::default(),
+                |selector, _hold| {
+                    opened.lock().unwrap().push(selector);
+                    std::future::ready(Ok(RouteHandle::synthetic(7)))
+                },
+            )
+            .await
+            .map(|(_, stamp)| stamp)
+            .map_err(|error| match error.into_plane() {
+                ToolPlaneError::ScopeRefused { code, .. } => code,
+                other => format!("not a scope refusal: {other}"),
+            });
+        (result, opened.into_inner().unwrap())
+    }
+
+    fn run_scope(epoch: u64) -> SessionScope {
+        SessionScope {
+            run_id: Some("run-1".into()),
+            agent_id: Some("agent-a".into()),
+            sender: Some(broca_protocol::BindPrincipal::Reserved {
+                module_id: "basal".into(),
+            }),
+            ..scope("head", epoch)
+        }
+    }
+
+    /// After a move, the scope's owner re-syncs it at a later epoch (same owner and ref) and
+    /// no route was ever stamped at the epoch the run holds. A route open follows the live
+    /// epoch: it asks for that epoch and records its stamp, instead of refusing the run's
+    /// scope as ended.
+    #[tokio::test]
+    async fn a_route_open_follows_its_scope_to_a_later_live_epoch() {
+        let (_conn, plane, describer) = rig(Vec::new());
+        let bind = BindIdentity::new("/tmp/scope-carrier", "test", "moved");
+        describer.script("head", vec![live("head", 2, "agent-a")]);
+        let (stamp, opened) = open_scoped(&plane, &bind, &scope("head", 1)).await;
+        assert_eq!(stamp.expect("the route opens").scope_epoch, 2);
+        assert_eq!(opened, vec![selector("head", 2)]);
+
+        // An agent-run scope whose frozen run and agent the later stamp keeps follows too.
+        describer.script("head", vec![live("head", 2, "run-1-agent-a")]);
+        let (stamp, opened) = open_scoped(&plane, &bind, &run_scope(1)).await;
+        assert_eq!(stamp.expect("the route opens").scope_epoch, 2);
+        assert_eq!(opened, vec![selector("head", 2)]);
+    }
+
+    /// The tool path end to end: a batch of a run holding epoch 1 opens its route under the
+    /// live epoch 2.
+    #[tokio::test]
+    async fn a_tool_batch_opens_its_route_under_the_later_live_epoch() {
+        let (conn, plane, describer) = rig(Vec::new());
+        describer.epochs.lock().unwrap().insert("head".into(), 2);
+        let scoped = ctx("r-b1", "s", "r", Some(scope("head", 1)));
+        plane
+            .batch_started(&scoped, &[call("read")], &manifest())
+            .await
+            .expect("the batch opens its route under the live epoch");
+        assert_eq!(
+            conn.opened_scopes(),
+            vec![("s".to_owned(), Some(selector("head", 2)))]
+        );
+    }
+
+    /// A later epoch is followed only for the same agent: against a stamp the plane holds at
+    /// the run's epoch, or for an agent-run scope against its frozen agent. An ended scope, a
+    /// lower epoch and a later epoch whose parent ended keep refusing as before. Nothing opens.
+    #[tokio::test]
+    async fn a_route_open_refuses_a_later_epoch_it_may_not_follow() {
+        let (_conn, plane, describer) = rig(Vec::new());
+        let bind = BindIdentity::new("/tmp/scope-carrier", "test", "moved");
+        let held = scope("head", 1);
+        cache_route_state(
+            &mut plane.routes.lock().unwrap(),
+            SubcToolPlane::route_key(&bind, Some(&held), "aft"),
+            RouteHandle::synthetic(3),
+            Arc::new(Semaphore::new(1)),
+            Some(stamp("head", 1, "agent-a")),
+        );
+        describer.script("head", vec![live("head", 2, "agent-b")]);
+        let (refused, opened) = open_scoped(&plane, &bind, &held).await;
+        assert_eq!(refused, Err(SCOPE_ENDED.to_owned()), "another agent");
+        assert!(opened.is_empty());
+        // The same agent as the held stamp does follow.
+        describer.script("head", vec![live("head", 2, "agent-a")]);
+        let (stamp, _) = open_scoped(&plane, &bind, &held).await;
+        assert_eq!(stamp.expect("same agent").scope_epoch, 2);
+
+        let fresh = BindIdentity::new("/tmp/scope-carrier", "test", "fresh");
+        for (answer, scope, why) in [
+            (
+                live("head", 2, "run-1-agent-b"),
+                run_scope(1),
+                "another frozen agent",
+            ),
+            (ended(1), scope("head", 1), "ended"),
+            (live("head", 2, "none"), scope("head", 3), "a lower epoch"),
+            (parent_ended("head", 2), scope("head", 1), "parent ended"),
+        ] {
+            describer.script("head", vec![answer]);
+            let (refused, opened) = open_scoped(&plane, &fresh, &scope).await;
+            assert_eq!(refused, Err(SCOPE_ENDED.to_owned()), "{why}");
+            assert!(opened.is_empty(), "{why}: nothing opens");
+        }
+    }
+
     /// A delegation narrowing leaves the scope live under the same epoch and agent, so the
     /// call not yet sent is re-sent on a fresh route under the current stamp.
     #[tokio::test]

@@ -1,0 +1,140 @@
+//! Reading one `scope.describe` answer for a scope a run holds: under the owner or its
+//! renamed twin, as current state, and whether a route open may follow it to a later epoch.
+
+use super::*;
+
+/// `scope.describe` for `scope_ref` under `owner`, or under the owner's other id when `owner`
+/// is a renamed module ([`broca_protocol::RENAMED_MODULES`]) and the scope isn't live under the
+/// id the session froze. A renamed owner re-syncs its scopes under its new id, so the scope's
+/// twin (same `ref` and `scope_epoch`) is live there while the old id's record is not live, or
+/// ended by the handover, or no longer a configured module at all; a route open finds the twin
+/// the same way (`SubcConnection::route_open_wire_target`). A live twin's answer is used. A
+/// twin that isn't live either replaces a "not live" answer only when it says more (ended), or
+/// when the frozen owner isn't configured any more; otherwise the frozen owner's answer stands.
+pub(super) async fn describe_either_owner(
+    describer: &dyn ScopeDescriber,
+    owner: &Principal,
+    scope_ref: &str,
+) -> Result<DescribedScope, String> {
+    let answer = describer.describe(owner, scope_ref).await?;
+    if answer.status == ScopeStatus::Live {
+        return Ok(answer);
+    }
+    let Principal::Reserved { module_id } = owner else {
+        return Ok(answer);
+    };
+    let Some(other) = broca_protocol::other_module_name(module_id) else {
+        return Ok(answer);
+    };
+    let twin = Principal::Reserved {
+        module_id: other.to_owned(),
+    };
+    match describer.describe(&twin, scope_ref).await {
+        Ok(twin_answer) if twin_answer.status == ScopeStatus::Live => Ok(twin_answer),
+        Ok(twin_answer)
+            if answer.status == ScopeStatus::NotLive
+                && (twin_answer.status != ScopeStatus::NotLive || !answer.owner_configured) =>
+        {
+            Ok(twin_answer)
+        }
+        _ => Ok(answer),
+    }
+}
+
+/// Read one `scope.describe` answer for a scope a route was opened under at `opened_epoch`.
+pub(super) fn read_describe(opened_epoch: u64, answer: &DescribedScope) -> ScopeReading {
+    match answer.status {
+        ScopeStatus::Ended => ScopeReading::Gone {
+            reason: SCOPE_ENDED,
+            diagnostic: "scope ended",
+        },
+        ScopeStatus::NotLive if answer.owner_synced => ScopeReading::Gone {
+            reason: SCOPE_NOT_LIVE_REASON,
+            diagnostic: "scope is not live after owner sync",
+        },
+        ScopeStatus::NotLive if !answer.owner_configured => ScopeReading::Unverifiable(
+            "the scope's owner is not a configured module, so it will never sync".into(),
+        ),
+        ScopeStatus::NotLive => ScopeReading::NotSynced,
+        ScopeStatus::Live => {
+            let Some(stamp) = &answer.stamp else {
+                return ScopeReading::Unverifiable(
+                    "a live scope was described with no stamp".into(),
+                );
+            };
+            let epoch_moved = stamp.scope_epoch != opened_epoch
+                || answer
+                    .scope_epoch
+                    .is_some_and(|epoch| epoch != opened_epoch);
+            if epoch_moved {
+                ScopeReading::Gone {
+                    reason: SCOPE_ENDED,
+                    diagnostic: EPOCH_MOVED,
+                }
+            } else if stamp.parent_state == Some(ParentState::Ended) {
+                ScopeReading::Gone {
+                    reason: SCOPE_PARENT_ENDED,
+                    diagnostic: "scope parent ended",
+                }
+            } else {
+                ScopeReading::Live(Box::new(stamp.clone()))
+            }
+        }
+    }
+}
+
+/// The diagnostic for a scope described live at another epoch than the one the run holds.
+pub(super) const EPOCH_MOVED: &str = "scope epoch moved";
+
+/// The live stamp, when `answer` describes the run's scope live at a LATER epoch than the run
+/// holds and a route opened for the run may follow it there: the same owner (or its renamed
+/// twin, which [`describe_either_owner`] may have answered for) and the same ref, the daemon's
+/// epoch and the stamp's agreeing, the parent link not ended, and an agent-run or flow scope's
+/// frozen identity unchanged ([`follows_frozen_identity`]). The daemon never stamps an ended
+/// epoch again, so a later live epoch of the same owner and ref is the owner re-syncing the
+/// scope, for example after the session moved to another computer. A lower or equal epoch,
+/// an ended or not-live scope, and a parent-ended stamp are never followed.
+pub(super) fn followable_later_epoch(
+    scope: &SessionScope,
+    owner: &Principal,
+    answer: &DescribedScope,
+) -> Option<ScopeStamp> {
+    if answer.status != ScopeStatus::Live {
+        return None;
+    }
+    let stamp = answer.stamp.as_ref()?;
+    let twin = match owner {
+        Principal::Reserved { module_id } => broca_protocol::other_module_name(module_id),
+        _ => None,
+    };
+    let same_owner = stamp.owner == *owner
+        || matches!((&stamp.owner, twin),
+            (Principal::Reserved { module_id }, Some(twin)) if module_id == twin);
+    let later = stamp.scope_epoch > scope.scope_epoch
+        && answer
+            .scope_epoch
+            .is_none_or(|epoch| epoch == stamp.scope_epoch);
+    (same_owner
+        && stamp.scope_ref == scope.scope_ref
+        && later
+        && stamp.parent_state != Some(ParentState::Ended)
+        && follows_frozen_identity(scope, stamp))
+    .then(|| stamp.clone())
+}
+
+/// Whether a later epoch's stamp keeps the identity an agent-run or flow scope froze: the same
+/// run, flow and agent. With no stamp held at the run's epoch to compare agents with
+/// [`same_agent`], this is the only agent check a followed epoch gets. A plain (head, worker)
+/// scope needs none here: its ref is bound to one session, so the same ref at a later epoch is
+/// that same session's scope re-synced by its owner. A flow scope frozen before flows froze
+/// their agent (`agent_id_frozen` false) recorded no agent, so admission does not compare one
+/// and neither does this.
+fn follows_frozen_identity(frozen: &SessionScope, live: &ScopeStamp) -> bool {
+    if frozen.run_id.is_none() && frozen.flow_id.is_none() {
+        return true;
+    }
+    let agent_compared = frozen.run_id.is_some() || frozen.agent_id_frozen;
+    live.attributes.run_id == frozen.run_id
+        && live.attributes.flow_id == frozen.flow_id
+        && (!agent_compared || live.attributes.agent_id == frozen.agent_id)
+}

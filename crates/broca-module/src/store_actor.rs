@@ -99,6 +99,29 @@ fn warn_refusal(
     tracing::warn!(target: "broca.store_actor", ?session, ?run_id, ?error, "{operation}");
 }
 
+/// One INFO line when a send's admission records a scope at another epoch than the one its
+/// route was stamped with, for the same owner and ref: a send of a plan-named sender runs
+/// under the session's frozen scope, which may be an epoch its owner has since re-synced past.
+/// Quiet when the epochs match, which is the ordinary case.
+fn log_admitted_epoch(
+    session: &BindIdentity,
+    stamped: Option<&broca_protocol::SessionScope>,
+    admitted: Option<&broca_protocol::SessionScope>,
+) {
+    let (Some(stamped), Some(admitted)) = (stamped, admitted) else {
+        return;
+    };
+    if stamped.owner == admitted.owner
+        && stamped.scope_ref == admitted.scope_ref
+        && stamped.scope_epoch != admitted.scope_epoch
+    {
+        tracing::info!(target: "broca.store_actor",
+            session = %broca_core::session_addr(session),
+            stamped_epoch = stamped.scope_epoch, admitted_epoch = admitted.scope_epoch,
+            "send admitted under another epoch of its stamped scope");
+    }
+}
+
 enum ActorSetupStore<B> {
     Fixed(SetupParts<B>),
     Configured {
@@ -1489,6 +1512,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 // frozen principal, as an internal send. The sender is recorded on its
                 // `DeliveryOrdered` record alone.
                 let mut request = request;
+                // The scope the send's route was stamped with, kept before a plan-named sender's
+                // send continues as an internal send, to compare with the scope admission records.
+                let stamped_scope = match &request.scope {
+                    broca_protocol::SendScope::Stamped(bind) => Some(bind.scope.clone()),
+                    _ => None,
+                };
                 let mut order = order.map(|order| *order);
                 let mut ordered_by = None;
                 if order.is_none() {
@@ -1617,6 +1646,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         return false;
                     }
                 };
+                log_admitted_epoch(&self.key, stamped_scope.as_ref(), scope.as_ref());
                 // The session's tools come next. The session's creating send froze them, so a
                 // later send naming tools is refused before any retry, queue or steer path
                 // could ignore them. A send retrying one the session recorded under the same

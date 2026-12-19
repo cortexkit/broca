@@ -349,6 +349,13 @@ pub trait RoutingTransport: Send + Sync {
         Ok(false)
     }
     async fn request(&self, body: Vec<u8>) -> RoutingReply;
+    /// The refusal code (`scope_ended`, `scope_not_live`, `scope_parent_ended`) when this
+    /// transport's routing route could not open because the run's scope ended or is no longer
+    /// live. A request that failed for that reason never reached routing, so it says nothing
+    /// about whether routing is reachable. `None` for a transport with no scope.
+    fn ended_scope(&self) -> Option<String> {
+        None
+    }
     /// [`Self::request`], sent only to a routing module known to declare every capability in
     /// `names`; `None` when it doesn't, and then nothing was sent. A transport that can reach
     /// another registration of routing between the check and the send checks again against the
@@ -712,6 +719,10 @@ impl RoutingTransport for SubcRoutingTransport {
             .map(|(_, reply)| reply)
     }
 
+    fn ended_scope(&self) -> Option<String> {
+        self.scoped.as_ref().and_then(ScopedRouting::ended_scope)
+    }
+
     /// A stale route is reopened once, as for any request, and the reopened route may reach a
     /// re-registered routing module that declares other capabilities. Its description is read
     /// again (a closed route drops the cached one) before the request is sent there.
@@ -834,6 +845,10 @@ pub enum AccountForOutcome {
     NoDecisionWithinBudget,
     /// No usable answer: a failed route or a reply broca cannot read.
     Unreachable(String),
+    /// The routing route could not open because the run's scope ended or is no longer live
+    /// (`code`: `scope_ended`, `scope_not_live` or `scope_parent_ended`). Routing was never
+    /// asked, so this is not routing being unreachable.
+    ScopeEnded { code: String },
 }
 
 impl AccountForOutcome {
@@ -873,6 +888,7 @@ impl AccountForOutcome {
             AccountForOutcome::Refused(refusal) => &refusal.routing_code,
             AccountForOutcome::NoDecisionWithinBudget => "no_decision_within_budget",
             AccountForOutcome::Unreachable(_) => "unreachable",
+            AccountForOutcome::ScopeEnded { .. } => "scope_ended",
         }
     }
 }
@@ -1837,6 +1853,15 @@ impl RoutingClient {
         self.account_for_inner(params, deadline, false).await
     }
 
+    /// The outcome of a routing request that got no reply: the run's scope ended, when that is
+    /// why the routing route could not open, or routing unreachable.
+    fn no_reply(&self, cause: String) -> AccountForOutcome {
+        match self.transport.ended_scope() {
+            Some(code) => AccountForOutcome::ScopeEnded { code },
+            None => AccountForOutcome::Unreachable(cause),
+        }
+    }
+
     /// The second value is the sent params, only for an ordinary admission that routing refused
     /// at a spending limit. They are moved, never copied or encoded again, and only then; a fork's
     /// pinned admission never keeps them.
@@ -1855,7 +1880,7 @@ impl RoutingClient {
         {
             match tokio::time::timeout_at(deadline, self.transport.service_tier_supported()).await {
                 Ok(Ok(supported)) => supported,
-                Ok(Err(error)) => return (AccountForOutcome::Unreachable(error), None),
+                Ok(Err(error)) => return (self.no_reply(error), None),
                 Err(_) => return (AccountForOutcome::NoDecisionWithinBudget, None),
             }
         } else {
@@ -1942,7 +1967,7 @@ impl RoutingClient {
         let mut outcome =
             match tokio::time::timeout_at(deadline, self.transport.request(body)).await {
                 Err(_) => AccountForOutcome::NoDecisionWithinBudget,
-                Ok(Err(cause)) => AccountForOutcome::Unreachable(cause),
+                Ok(Err(cause)) => self.no_reply(cause),
                 Ok(Ok(reply)) => match approval_check {
                     None => classify_account_for_reply(reply),
                     Some(check) => checked_account_for_reply(reply, check),
@@ -2560,6 +2585,10 @@ pub enum ChoiceRefusal {
     Refused(AccountSelectionRefusal),
     /// Routing gave no usable answer; answered as `routing_unavailable`, class transient.
     Unavailable(RoutingUnavailable),
+    /// The routing route could not open because the run's scope ended or is no longer live
+    /// (`code` names which). Routing was never asked, so the session's previous account is not
+    /// reused: answered as `transient`, since a send under the scope's live epoch can be admitted.
+    ScopeEnded { code: String },
 }
 
 impl From<ChoiceRefusal> for broca_core::RunError {
@@ -2571,6 +2600,10 @@ impl From<ChoiceRefusal> for broca_core::RunError {
             ChoiceRefusal::Unavailable(unavailable) => {
                 broca_core::RunError::RoutingUnavailable(unavailable)
             }
+            ChoiceRefusal::ScopeEnded { code } => broca_core::RunError::Transient(format!(
+                "the routing route could not open because the session's scope ended ({code}); \
+                 no account was chosen and nothing was written"
+            )),
         }
     }
 }
@@ -2841,6 +2874,19 @@ where
                 inputs.run_id
             );
             Err(ChoiceRefusal::Unavailable(RoutingUnavailable::unreachable()))
+        }
+        AccountForOutcome::ScopeEnded { code } => {
+            // Routing was never asked: the session's scope ended, so reusing the previous
+            // account would bypass routing for a run its scope no longer admits.
+            tracing::warn!(
+                target: "accounts",
+                session = %broca_core::session_addr(inputs.session),
+                scope_refusal = %code,
+                "routing could not be asked for run {} because the session's scope ended; the \
+                 send is refused as transient without reusing the previous account",
+                inputs.run_id
+            );
+            Err(ChoiceRefusal::ScopeEnded { code })
         }
         AccountForOutcome::NoDecisionWithinBudget => {
             client.counters.bump("no_decision_within_budget");

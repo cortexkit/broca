@@ -465,3 +465,54 @@ async fn the_unreachable_warning_names_why_the_previous_account_was_not_reused()
         Some("pool")
     );
 }
+
+/// The scoped routing route could not open because the run's scope ended: routing was never
+/// asked, so the session's previous account (one the fixture would otherwise reuse) is not
+/// used, and the send is refused as transient, naming the ended scope.
+#[tokio::test]
+async fn a_routing_route_refused_for_an_ended_scope_does_not_reuse_the_previous_account() {
+    let routing = Arc::new(FakeRouting {
+        reply: Mutex::new(Some(Err(
+            "route.open to routing module 'striatum': scope refused: scope_ended".into(),
+        ))),
+        ended_scope: Some("scope_ended".into()),
+        ..FakeRouting::default()
+    });
+    let client = client(&routing);
+    let send = Send::default();
+    let static_credential = static_credential(&send);
+    let listing = cache(Some("active"));
+    let run = Previous::default().fold();
+    let reuse = AccountReuse {
+        previous: &run,
+        caller_method: None,
+        clock: None,
+        listing: &listing,
+    };
+    let snapshot = listing.get().unwrap().0;
+    let session = session();
+    let (choice, events) = broca_test_support::capture_logs(choose_account_with_reuse(
+        &client,
+        inputs(&send, &static_credential, &session),
+        async { Some(snapshot) },
+        tokio::time::Instant::now() + ADMISSION_BUDGET,
+        Some(reuse),
+    ))
+    .await;
+    let refusal = match choice {
+        Err(refusal @ ChoiceRefusal::ScopeEnded { .. }) => refusal,
+        other => panic!("expected the ended scope's refusal, got {other:?}"),
+    };
+    assert!(
+        !events.iter().any(|event| event
+            .message()
+            .contains("reusing the session's previous account")),
+        "the previous credential {PREVIOUS} was not used"
+    );
+    let error = broca_core::RunError::from(refusal);
+    assert_eq!(error.admission_error_class(), ErrorClass::Transient);
+    assert!(
+        matches!(&error, broca_core::RunError::Transient(reason) if reason.contains("scope_ended")),
+        "{error:?}"
+    );
+}

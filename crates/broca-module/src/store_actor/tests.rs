@@ -2753,6 +2753,77 @@ async fn an_ordered_reopen_keeps_its_epoch_across_a_stop_before_its_run() {
     assert_eq!(scope["scope_epoch"], 2, "{scope}");
 }
 
+/// A session whose history froze its owner's scope at epoch 1, reopened from its stored files
+/// as a session moved in from another computer is, then sent to by its owner over a route
+/// stamped with the same owner and ref at epoch 2 (the owner re-synced the scope there): the
+/// run records epoch 2, the epoch the send was stamped with.
+#[tokio::test]
+async fn a_reopened_session_records_the_later_epoch_its_owner_sends_under() {
+    let core = broca_protocol::BindPrincipal::Reserved {
+        module_id: "prefrontal".into(),
+    };
+    let scoped = |text: &str, epoch: u64| {
+        let mut request = untooled(text);
+        request.principal = Some(core.clone());
+        request.scope = broca_protocol::SendScope::Stamped(broca_protocol::BindScope {
+            scope: broca_protocol::SessionScope {
+                owner: core.clone(),
+                agent_id_frozen: false,
+                scope_ref: "head-1".into(),
+                scope_epoch: epoch,
+                flow_id: None,
+                sender: None,
+                agent_id: None,
+                run_id: None,
+            },
+            owner_authorized: true,
+            kind: broca_protocol::ScopeKind::Head,
+            parent: None,
+            parent_state: None,
+        });
+        request
+    };
+    let parts = SharedParts::new(Box::new(MemoryParts::default()));
+    let (commands, served, backend) = actor_with(
+        executor(vec![text_step("a1", "hello")], None),
+        parts.clone(),
+    )
+    .await;
+    let outcome = send_exactly(
+        &commands,
+        "r1",
+        scoped("first", 1),
+        SendKey::Minted,
+        broca_protocol::Delivery::Queue,
+        None,
+    )
+    .await;
+    assert!(matches!(outcome, SendOutcome::Active { .. }), "{outcome:?}");
+    idle(&commands).await;
+    drop(commands);
+    let _ = served.await;
+
+    let again = Arc::new(executor(vec![text_step("a2", "again")], None));
+    let (commands, served) = reopen(backend, again, &parts).await;
+    let outcome = send_exactly(
+        &commands,
+        "r2",
+        scoped("after the move", 2),
+        SendKey::Minted,
+        broca_protocol::Delivery::Queue,
+        None,
+    )
+    .await;
+    assert!(matches!(outcome, SendOutcome::Active { .. }), "{outcome:?}");
+    idle(&commands).await;
+    drop(commands);
+    let session = served.await.unwrap();
+    let run = session.operations().run.as_ref().unwrap();
+    assert_eq!(run.run_id, "r2");
+    let scope = serde_json::to_value(&run.start.as_ref().unwrap().scope).unwrap();
+    assert_eq!(scope["scope_epoch"], 2, "{scope}");
+}
+
 /// A later send's plan must be the one the session froze: the same plan runs as an ordinary
 /// send, another is refused naming both, and nothing is written for the refusal.
 #[tokio::test]

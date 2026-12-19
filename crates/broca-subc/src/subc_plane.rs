@@ -62,8 +62,10 @@ mod daemon_upgrade;
 mod held_release;
 pub use held_release::release_held_call;
 mod run_transport;
+mod scope_reading;
+use scope_reading::{describe_either_owner, followable_later_epoch, read_describe, EPOCH_MOVED};
 mod scoped_management;
-pub use scoped_management::ScopedManagementRoute;
+pub use scoped_management::{ScopedManagementRoute, ScopedRouteOpenError};
 mod tool_routes;
 
 #[cfg(all(feature = "test-route-close", not(debug_assertions)))]
@@ -144,86 +146,6 @@ enum ScopeReading {
     Unverifiable(String),
 }
 
-/// `scope.describe` for `scope_ref` under `owner`, or under the owner's other id when `owner`
-/// is a renamed module ([`broca_protocol::RENAMED_MODULES`]) and the scope isn't live under the
-/// id the session froze. A renamed owner re-syncs its scopes under its new id, so the scope's
-/// twin (same `ref` and `scope_epoch`) is live there while the old id's record is not live, or
-/// ended by the handover, or no longer a configured module at all; a route open finds the twin
-/// the same way (`SubcConnection::route_open_wire_target`). A live twin's answer is used. A
-/// twin that isn't live either replaces a "not live" answer only when it says more (ended), or
-/// when the frozen owner isn't configured any more; otherwise the frozen owner's answer stands.
-async fn describe_either_owner(
-    describer: &dyn ScopeDescriber,
-    owner: &Principal,
-    scope_ref: &str,
-) -> Result<DescribedScope, String> {
-    let answer = describer.describe(owner, scope_ref).await?;
-    if answer.status == ScopeStatus::Live {
-        return Ok(answer);
-    }
-    let Principal::Reserved { module_id } = owner else {
-        return Ok(answer);
-    };
-    let Some(other) = broca_protocol::other_module_name(module_id) else {
-        return Ok(answer);
-    };
-    let twin = Principal::Reserved {
-        module_id: other.to_owned(),
-    };
-    match describer.describe(&twin, scope_ref).await {
-        Ok(twin_answer) if twin_answer.status == ScopeStatus::Live => Ok(twin_answer),
-        Ok(twin_answer)
-            if answer.status == ScopeStatus::NotLive
-                && (twin_answer.status != ScopeStatus::NotLive || !answer.owner_configured) =>
-        {
-            Ok(twin_answer)
-        }
-        _ => Ok(answer),
-    }
-}
-
-/// Read one `scope.describe` answer for a scope a route was opened under at `opened_epoch`.
-fn read_describe(opened_epoch: u64, answer: &DescribedScope) -> ScopeReading {
-    match answer.status {
-        ScopeStatus::Ended => ScopeReading::Gone {
-            reason: SCOPE_ENDED,
-            diagnostic: "scope ended",
-        },
-        ScopeStatus::NotLive if answer.owner_synced => ScopeReading::Gone {
-            reason: SCOPE_NOT_LIVE_REASON,
-            diagnostic: "scope is not live after owner sync",
-        },
-        ScopeStatus::NotLive if !answer.owner_configured => ScopeReading::Unverifiable(
-            "the scope's owner is not a configured module, so it will never sync".into(),
-        ),
-        ScopeStatus::NotLive => ScopeReading::NotSynced,
-        ScopeStatus::Live => {
-            let Some(stamp) = &answer.stamp else {
-                return ScopeReading::Unverifiable(
-                    "a live scope was described with no stamp".into(),
-                );
-            };
-            let epoch_moved = stamp.scope_epoch != opened_epoch
-                || answer
-                    .scope_epoch
-                    .is_some_and(|epoch| epoch != opened_epoch);
-            if epoch_moved {
-                ScopeReading::Gone {
-                    reason: SCOPE_ENDED,
-                    diagnostic: "scope epoch moved",
-                }
-            } else if stamp.parent_state == Some(ParentState::Ended) {
-                ScopeReading::Gone {
-                    reason: SCOPE_PARENT_ENDED,
-                    diagnostic: "scope parent ended",
-                }
-            } else {
-                ScopeReading::Live(Box::new(stamp.clone()))
-            }
-        }
-    }
-}
-
 /// Whether a call composed under a route stamped `original` may be sent on a route stamped
 /// `current`: the same `scope_epoch` and the same agent. Anything else the stamp carries (a
 /// narrowed delegation, a parent link now confirmed) is for the provider to judge afresh.
@@ -231,11 +153,11 @@ fn may_resend_under(original: &ScopeStamp, current: &ScopeStamp) -> bool {
     original.scope_epoch == current.scope_epoch && same_agent(original, current)
 }
 
-/// Whether two stamps name the same agent. THE ONE PLACE broca reads a stamp's agent, and only
-/// to compare two values for equality, to notice that a scope was rebound to another agent
-/// under a route a call was composed for. Broca never logs, records, forwards or acts on the
-/// value, and never reads the delegation flag. `scope_stamp_source.rs` holds the workspace to
-/// this, allowing exactly this function.
+/// Whether two stamps name the same agent. With `follows_frozen_identity` (in
+/// `scope_reading`), the only places
+/// broca reads a stamp's agent, and only to compare values for equality, to notice that a
+/// scope was rebound to another agent under a route a call was composed for. Broca never logs,
+/// records, forwards or acts on the value, and never reads the delegation flag.
 fn same_agent(a: &ScopeStamp, b: &ScopeStamp) -> bool {
     a.attributes.agent_id == b.attributes.agent_id
 }
@@ -1870,31 +1792,55 @@ impl SubcToolPlane {
         until: Option<Instant>,
         hold: bool,
     ) -> ScopeReading {
+        self.read_scope_or_later(scope, cancel, until, hold)
+            .await
+            .unwrap_or(ScopeReading::Gone {
+                reason: SCOPE_ENDED,
+                diagnostic: EPOCH_MOVED,
+            })
+    }
+
+    /// [`Self::read_scope`], except that a scope the daemon describes live at a later epoch
+    /// that the run may follow ([`followable_later_epoch`]) comes back as `Err` with the live
+    /// stamp, where `read_scope` reads it as ended. Only a route open follows it: a call
+    /// already composed under one stamp is never re-sent under another epoch.
+    async fn read_scope_or_later(
+        &self,
+        scope: &SessionScope,
+        cancel: &CancellationToken,
+        until: Option<Instant>,
+        hold: bool,
+    ) -> Result<ScopeReading, Box<ScopeStamp>> {
         let Some(describer) = self.describer.lock().unwrap().clone() else {
-            return ScopeReading::Unverifiable(
+            return Ok(ScopeReading::Unverifiable(
                 "broca has no module connection to ask the daemon about the scope".into(),
-            );
+            ));
         };
         let owner = match owner_principal(scope) {
             Ok(owner) => owner,
-            Err(detail) => return ScopeReading::Unverifiable(detail),
+            Err(detail) => return Ok(ScopeReading::Unverifiable(detail)),
         };
         let hold_end = Instant::now() + self.scope_sync_hold;
         let deadline = until.map_or(hold_end, |until| until.min(hold_end));
         let mut attempt = 0u32;
         loop {
             let reading = match describe_either_owner(&*describer, &owner, &scope.scope_ref).await {
-                Ok(answer) => read_describe(scope.scope_epoch, &answer),
+                Ok(answer) => {
+                    if let Some(live) = followable_later_epoch(scope, &owner, &answer) {
+                        return Err(Box::new(live));
+                    }
+                    read_describe(scope.scope_epoch, &answer)
+                }
                 Err(error) => ScopeReading::Unverifiable(format!("scope.describe failed: {error}")),
             };
             if !matches!(reading, ScopeReading::NotSynced) {
-                return reading;
+                return Ok(reading);
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if !hold || remaining.is_zero() {
-                return ScopeReading::Unverifiable(
+                return Ok(ScopeReading::Unverifiable(
                     "the scope's owner has not synced since the daemon started".into(),
-                );
+                ));
             }
             attempt += 1;
             let wait = ROUTE_OPEN_RETRY_INTERVAL
@@ -1903,7 +1849,7 @@ impl SubcToolPlane {
                 .min(remaining);
             tokio::select! {
                 _ = cancel.cancelled() => {
-                    return ScopeReading::Unverifiable("the wait ended during the hold".into());
+                    return Ok(ScopeReading::Unverifiable("the wait ended during the hold".into()));
                 }
                 _ = sleep(wait) => {}
             }
@@ -2908,6 +2854,8 @@ impl SubcToolPlane {
             });
         };
         self.open_confirmed_scope(
+            bind,
+            module_id,
             scope,
             cancel,
             retry_deadline,
@@ -2952,10 +2900,34 @@ impl SubcToolPlane {
         .map(|(handle, stamp)| (handle, Some(stamp)))
     }
 
+    /// Whether a route this plane holds for `bind`'s session under `scope`, stamped at the
+    /// run's epoch, names another agent than `live`, the stamp of a later epoch the run would
+    /// follow. A plane holding no such stamp (none was opened at that epoch since this broca
+    /// started, as after a move to another computer) leaves the agent check to
+    /// [`follows_frozen_identity`].
+    fn held_stamp_names_another_agent(
+        &self,
+        bind: &BindIdentity,
+        scope: &SessionScope,
+        live: &ScopeStamp,
+    ) -> bool {
+        let routes = self.routes.lock().unwrap();
+        let session = Self::session_key(bind);
+        let key = scope_key(Some(scope));
+        let names_another = session_scope_routes(&routes, &session, &key)
+            .filter_map(|(_, route)| route.stamp.as_ref())
+            .find(|held| held.scope_epoch == scope.scope_epoch)
+            .is_some_and(|held| !same_agent(held, live));
+        names_another
+    }
+
     /// Confirm the same frozen scope on both sides of a scoped route open. Management and tool
     /// routes use the same checks; the caller supplies the target-specific retry policy.
+    #[allow(clippy::too_many_arguments)]
     async fn open_confirmed_scope<F, Fut>(
         &self,
+        bind: &BindIdentity,
+        module_id: &str,
         scope: &SessionScope,
         cancel: &CancellationToken,
         retry_deadline: Option<Instant>,
@@ -3003,7 +2975,27 @@ impl SubcToolPlane {
         // pair that disagrees means the route may have been bound under either, so it is
         // closed and opened again.
         for _ in 0..MAX_STAMP_BRACKET_ATTEMPTS {
-            let before = match self.read_scope(scope, cancel, guard.deadline, true).await {
+            // A scope its owner re-synced at a later epoch (same owner and ref) is followed: the
+            // route opens under the live epoch instead of being refused as ended. The run's
+            // recorded scope is left alone; the owner's next send reopens the session there.
+            let (before, open_scope) = match self
+                .read_scope_or_later(scope, cancel, guard.deadline, true)
+                .await
+            {
+                Ok(reading) => (reading, std::borrow::Cow::Borrowed(scope)),
+                Err(live) if self.held_stamp_names_another_agent(bind, scope, &live) => {
+                    return Err(refused(
+                        SCOPE_ENDED,
+                        format!("scope.describe: {EPOCH_MOVED}"),
+                    ))
+                }
+                Err(live) => {
+                    let mut followed = scope.clone();
+                    followed.scope_epoch = live.scope_epoch;
+                    (ScopeReading::Live(live), std::borrow::Cow::Owned(followed))
+                }
+            };
+            let before = match before {
                 ScopeReading::Live(stamp) => stamp,
                 ScopeReading::Gone { reason, diagnostic } => {
                     return Err(refused(reason, format!("scope.describe: {diagnostic}")))
@@ -3025,7 +3017,13 @@ impl SubcToolPlane {
                     ))
                 }
             };
-            let handle = open(selector.clone(), hold)
+            let open_selector = if open_scope.scope_epoch == scope.scope_epoch {
+                selector.clone()
+            } else {
+                frozen_scope_selector(&open_scope)
+                    .map_err(|detail| refused(SCOPE_UNVERIFIABLE, detail))?
+            };
+            let handle = open(open_selector, hold)
                 .await
                 .map_err(|error| match error {
                     RouteOpenError::Conn(ConnError::Rejected(message)) => {
@@ -3034,8 +3032,17 @@ impl SubcToolPlane {
                     RouteOpenError::Conn(error) => RouteEnsureError::Connection(error),
                     RouteOpenError::Cancelled => cancelled(),
                 })?;
-            match self.read_scope(scope, cancel, guard.deadline, true).await {
+            match self
+                .read_scope(&open_scope, cancel, guard.deadline, true)
+                .await
+            {
                 ScopeReading::Live(after) if may_resend_under(&before, &after) => {
+                    if open_scope.scope_epoch != scope.scope_epoch {
+                        tracing::info!(target: "broca.tool_routes",
+                            session = %broca_core::session_addr(bind), module = module_id,
+                            held_epoch = scope.scope_epoch, live_epoch = open_scope.scope_epoch,
+                            "scoped route followed its scope to a later epoch");
+                    }
                     return Ok((handle, *after));
                 }
                 // The run was cancelled or stopped while the describe held: the route opened

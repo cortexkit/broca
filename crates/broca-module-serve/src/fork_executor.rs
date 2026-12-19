@@ -81,6 +81,13 @@ impl LiveLoopExecutor {
                 AccountForOutcome::SelectionDisabled { .. } => {
                     Some(ForkCallRefusal::AccountBlocked { routing_code: "account_selection_disabled".into() })
                 }
+                AccountForOutcome::ScopeEnded { .. } => {
+                    // The routing route never opened, so routing admitted nothing to release.
+                    Some(ForkCallRefusal::AccountHeld {
+                        routing_code: None,
+                        mismatch: None,
+                    })
+                }
                 AccountForOutcome::Unreachable(_) | AccountForOutcome::NoDecisionWithinBudget => {
                     // Routing may have committed the admission before the reply was lost.
                     // The manager keeps it owed so it can release by admission id on reopen.

@@ -14,6 +14,35 @@ impl ScopedManagementRoute {
     }
 }
 
+/// Why a scoped management route did not open: a connection failure, or a refusal to do with
+/// the run's scope ([`ToolPlaneError::ScopeRefused`]), kept typed so a caller can tell a scope
+/// that ended from a module it could not reach.
+#[derive(Debug)]
+pub enum ScopedRouteOpenError {
+    Connection(ConnError),
+    Plane(ToolPlaneError),
+}
+
+impl ScopedRouteOpenError {
+    /// The scope refusal code, when the open was refused because the run's scope ended or is no
+    /// longer live (see [`ToolPlaneError::ended_scope_reason`]).
+    pub fn ended_scope_reason(&self) -> Option<&str> {
+        match self {
+            Self::Plane(error) => error.ended_scope_reason(),
+            Self::Connection(_) => None,
+        }
+    }
+}
+
+impl From<ScopedRouteOpenError> for ConnError {
+    fn from(error: ScopedRouteOpenError) -> Self {
+        match error {
+            ScopedRouteOpenError::Connection(error) => error,
+            ScopedRouteOpenError::Plane(error) => ConnError::Protocol(error.to_string()),
+        }
+    }
+}
+
 impl Drop for ScopedManagementRoute {
     fn drop(&mut self) {
         if let Some(closer) = self.close_on_drop.take() {
@@ -54,9 +83,15 @@ impl SubcToolPlane {
         module: &str,
         lifecycle: Option<&CancellationToken>,
         retry: RouteOpenRetry,
-    ) -> Result<ScopedManagementRoute, ConnError> {
-        let closed = || ConnError::Transport("session closed during route open".into());
-        let conn = self.session_consumer()?;
+    ) -> Result<ScopedManagementRoute, ScopedRouteOpenError> {
+        let closed = || {
+            ScopedRouteOpenError::Connection(ConnError::Transport(
+                "session closed during route open".into(),
+            ))
+        };
+        let conn = self
+            .session_consumer()
+            .map_err(ScopedRouteOpenError::Connection)?;
         let mut key = Self::route_key(bind, Some(scope), module);
         key.management = true;
         if let Some(lifecycle) = lifecycle {
@@ -72,25 +107,37 @@ impl SubcToolPlane {
         let detached = CancellationToken::new();
         let cancel = lifecycle.unwrap_or(&detached);
         let (handle, stamp) = self
-            .open_confirmed_scope(scope, cancel, None, &guard, |selector, hold| async move {
-                retry_route_open_with_scope_hold(
-                    retry,
-                    Some(hold),
-                    Some(cancel),
-                    || Some(conn.module_gate(&GateTarget::management_surface(module))),
-                    || conn.route_open_management_scoped_single_attempt(module, bind, &selector),
-                )
-                .await
-            })
+            .open_confirmed_scope(
+                bind,
+                module,
+                scope,
+                cancel,
+                None,
+                &guard,
+                |selector, hold| async move {
+                    retry_route_open_with_scope_hold(
+                        retry,
+                        Some(hold),
+                        Some(cancel),
+                        || Some(conn.module_gate(&GateTarget::management_surface(module))),
+                        || {
+                            conn.route_open_management_scoped_single_attempt(
+                                module, bind, &selector,
+                            )
+                        },
+                    )
+                    .await
+                },
+            )
             .await
             .map_err(|error| match error {
-                RouteEnsureError::Connection(error) => error,
+                RouteEnsureError::Connection(error) => ScopedRouteOpenError::Connection(error),
                 RouteEnsureError::Plane(error) => {
                     if let ToolPlaneError::ScopeRefused { code, detail } = &error {
                         tracing::warn!(target: "accounts", module, scope_refusal = %code,
                             %detail, "scoped routing route did not open");
                     }
-                    ConnError::Protocol(error.to_string())
+                    ScopedRouteOpenError::Plane(error)
                 }
             })?;
         let Some(lifecycle) = lifecycle else {

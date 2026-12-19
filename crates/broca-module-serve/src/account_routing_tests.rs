@@ -133,6 +133,9 @@ struct FakeRouting {
     credential_refused: bool,
     /// The optional groups routing's description declares; `None` when it can't be read.
     declared: Option<Vec<&'static str>>,
+    /// What [`RoutingTransport::ended_scope`] answers: the run's scope ended before the routing
+    /// route could open.
+    ended_scope: Option<String>,
 }
 
 impl FakeRouting {
@@ -230,6 +233,9 @@ impl RoutingTransport for FakeRouting {
             .unwrap()
             .clone()
             .unwrap_or_else(|| Ok(Ok(br#"{"result":{}}"#.to_vec())))
+    }
+    fn ended_scope(&self) -> Option<String> {
+        self.ended_scope.clone()
     }
 }
 
