@@ -257,7 +257,27 @@ fn cortexkit_doctor_conformance() {
     for result in &results {
         println!("{}: {:?}", result.name, result.outcome);
     }
-    assert_eq!(results.len(), 11);
+    // Pin the rule names, not only their count: a renamed rule (fix.no_terminal became
+    // fix.no_presence_prompt when the helper stopped accepting a typed confirmation) must show up
+    // here as a deliberate change rather than pass silently under the same total.
+    let mut names: Vec<&str> = results.iter().map(|result| result.name).collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [
+            "check.full",
+            "check.read_only",
+            "cli.help",
+            "fix.full_recheck",
+            "fix.module_running",
+            "fix.no_change_on_refusal",
+            "fix.no_presence_prompt",
+            "fix.stale_digest",
+            "manifest.digest",
+            "manifest.valid",
+            "output.valid",
+        ]
+    );
     for result in results {
         match result.name {
             // This module deliberately has no finding whose approved plan requires a stop.
