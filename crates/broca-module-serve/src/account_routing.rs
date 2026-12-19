@@ -2267,9 +2267,80 @@ fn same_chosen_account(method: AuthMethod, left: &str, right: &str) -> bool {
             && broca_records::account_identity::same_account(left, right))
 }
 
+/// Why a fresh run did not reuse its session's previous account when routing gave no answer.
+/// The `routing_unavailable` warning carries it as the fixed word in its `reuse_declined` field
+/// ([`ReuseDecline::as_str`]), so the log says which condition kept the run off the previous
+/// account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReuseDecline {
+    /// No preceding run was offered: the session has none in this log, it has no recorded
+    /// start, or the run being admitted is not a fresh one.
+    NoPreviousRun,
+    /// The previous run used a different provider.
+    OtherProvider,
+    /// The previous run's accounts came from a different routing provider (account route).
+    OtherRoutingProvider,
+    /// The send names a pool, which may exclude the previous account.
+    Pool,
+    /// The send carries a routing decision, which may exclude the previous account.
+    DecisionId,
+    /// The previous run recorded no readable credential selection.
+    NoAuthSelection,
+    /// The previous run's account was not chosen by routing nor reused during an outage
+    /// (a pinned, static, disabled or login-required decision, or none at all).
+    NotRouted,
+    /// The previous selection's auth method can't be read.
+    UnknownMethod,
+    /// Broca holds no vault listing to check the previous credential against.
+    NoListing,
+    /// The vault listing no longer has the previous credential.
+    CredentialNotListed,
+    /// The previous credential is listed but not active and readable (for example it needs a
+    /// fresh login).
+    CredentialUnusable,
+    /// The caller pinned a different auth method.
+    MethodPin,
+    /// The caller named a different credential.
+    CredentialPin,
+    /// The caller named an account the previous credential is not.
+    AccountPin,
+    /// The previous run ended on that account's usage limit, which has not reset yet, or on
+    /// the provider refusing that credential.
+    AccountWall,
+}
+
+impl ReuseDecline {
+    fn as_str(self) -> &'static str {
+        match self {
+            ReuseDecline::NoPreviousRun => "no_previous_run",
+            ReuseDecline::OtherProvider => "other_provider",
+            ReuseDecline::OtherRoutingProvider => "other_routing_provider",
+            ReuseDecline::Pool => "pool",
+            ReuseDecline::DecisionId => "decision_id",
+            ReuseDecline::NoAuthSelection => "no_auth_selection",
+            ReuseDecline::NotRouted => "not_routed",
+            ReuseDecline::UnknownMethod => "unknown_method",
+            ReuseDecline::NoListing => "no_listing",
+            ReuseDecline::CredentialNotListed => "credential_not_listed",
+            ReuseDecline::CredentialUnusable => "credential_unusable",
+            ReuseDecline::MethodPin => "method_pin",
+            ReuseDecline::CredentialPin => "credential_pin",
+            ReuseDecline::AccountPin => "account_pin",
+            ReuseDecline::AccountWall => "account_wall",
+        }
+    }
+}
+
 impl AccountReuse<'_> {
-    fn selection(&self, inputs: &ChoiceInputs<'_>) -> Option<(AuthSelection, AuthMethod)> {
-        let start = self.previous.start.as_ref()?;
+    fn selection(
+        &self,
+        inputs: &ChoiceInputs<'_>,
+    ) -> Result<(AuthSelection, AuthMethod), ReuseDecline> {
+        let start = self
+            .previous
+            .start
+            .as_ref()
+            .ok_or(ReuseDecline::NoPreviousRun)?;
         let provider = inputs.static_credential.provider.as_str();
         let previous_provider = start.model.provider_module_id.as_str();
         let previous_routing_provider = start
@@ -2283,35 +2354,57 @@ impl AccountReuse<'_> {
             .map_or(provider, |route| route.provider.as_str());
         // A pool or decision can restrict which account is allowed. The previous run alone
         // is not evidence that these constraints are met.
-        if previous_provider != provider
-            || previous_routing_provider != routing_provider
-            || inputs.pool.is_some()
-            || inputs.decision_id.is_some()
-        {
-            return None;
+        if previous_provider != provider {
+            return Err(ReuseDecline::OtherProvider);
         }
-        let selection = AuthSelection::deserialize(start.auth_selection.as_ref()?).ok()?;
-        let path = selection.account_decision.as_ref()?.path.as_str();
-        if !matches!(path, ACCOUNT_DECISION_ROUTED | ACCOUNT_DECISION_UNREACHABLE) {
-            return None;
+        if previous_routing_provider != routing_provider {
+            return Err(ReuseDecline::OtherRoutingProvider);
+        }
+        if inputs.pool.is_some() {
+            return Err(ReuseDecline::Pool);
+        }
+        if inputs.decision_id.is_some() {
+            return Err(ReuseDecline::DecisionId);
+        }
+        let selection = start
+            .auth_selection
+            .as_ref()
+            .and_then(|selection| AuthSelection::deserialize(selection).ok())
+            .ok_or(ReuseDecline::NoAuthSelection)?;
+        let path = selection
+            .account_decision
+            .as_ref()
+            .map(|decision| decision.path.as_str());
+        if !matches!(
+            path,
+            Some(ACCOUNT_DECISION_ROUTED | ACCOUNT_DECISION_UNREACHABLE)
+        ) {
+            return Err(ReuseDecline::NotRouted);
         }
         let method = match selection.auth_method.as_deref() {
-            Some(method) => AuthMethod::from_token(method)?,
+            Some(method) => AuthMethod::from_token(method),
             // Older unreachable records froze a static Broca key, not an opaque vault id.
-            None => CredentialId::parse(&selection.credential_id)?.method,
-        };
+            None => CredentialId::parse(&selection.credential_id).map(|id| id.method),
+        }
+        .ok_or(ReuseDecline::UnknownMethod)?;
         let vault_id = selection
             .resolved_credential_id
             .as_deref()
             .unwrap_or(&selection.credential_id);
         // A refresh may have finished while routing was silent. Use the rows broca now holds
         // without waiting for any work at the vault.
-        let (listing, _) = self.listing.get()?;
-        let row = listing.credentials.iter().find(|row| {
-            row.id == vault_id
-                && row.state == "active"
-                && row.operations.iter().any(|op| op == "read")
-        })?;
+        let (listing, _) = self.listing.get().ok_or(ReuseDecline::NoListing)?;
+        let mut listed = listing
+            .credentials
+            .iter()
+            .filter(|row| row.id == vault_id)
+            .peekable();
+        if listed.peek().is_none() {
+            return Err(ReuseDecline::CredentialNotListed);
+        }
+        let row = listed
+            .find(|row| row.state == "active" && row.operations.iter().any(|op| op == "read"))
+            .ok_or(ReuseDecline::CredentialUnusable)?;
         // A subscription pin is offered by its exact vault id. Do not replace it with a
         // different credential, even if they authenticate the same account.
         let matches_account_pin = || {
@@ -2322,14 +2415,19 @@ impl AccountReuse<'_> {
                     .zip(row.account_id.as_deref())
                     .is_some_and(|(previous, listed)| same_chosen_account(method, previous, listed))
         };
-        if self.caller_method.is_some_and(|pin| pin != method)
-            || inputs.credential_id.is_some_and(|pin| pin != vault_id)
-            || (inputs.caller_named_account && !matches_account_pin())
-            || self.on_account_wall(&selection, method)
-        {
-            return None;
+        if self.caller_method.is_some_and(|pin| pin != method) {
+            return Err(ReuseDecline::MethodPin);
         }
-        Some((selection, method))
+        if inputs.credential_id.is_some_and(|pin| pin != vault_id) {
+            return Err(ReuseDecline::CredentialPin);
+        }
+        if inputs.caller_named_account && !matches_account_pin() {
+            return Err(ReuseDecline::AccountPin);
+        }
+        if self.on_account_wall(&selection, method) {
+            return Err(ReuseDecline::AccountWall);
+        }
+        Ok((selection, method))
     }
 
     fn on_account_wall(&self, selection: &AuthSelection, method: AuthMethod) -> bool {
@@ -2652,8 +2750,11 @@ where
     if inputs.hold_cap.evidence_unknown {
         HOLD_CAP_UNKNOWN.fetch_add(1, Ordering::Relaxed);
     }
-    let reuse = |reason: &str| {
-        let (mut selection, method) = reuse.as_ref()?.selection(&inputs)?;
+    let reuse = |reason: &str| -> Result<AccountChoice, ReuseDecline> {
+        let (mut selection, method) = reuse
+            .as_ref()
+            .ok_or(ReuseDecline::NoPreviousRun)?
+            .selection(&inputs)?;
         tracing::info!(
             target: "accounts",
             session = %broca_core::session_addr(inputs.session),
@@ -2663,7 +2764,7 @@ where
             "routing gave no account; reusing the session's previous account"
         );
         selection.account_decision = Some(decision(ACCOUNT_DECISION_UNREACHABLE, None, None));
-        Some(AccountChoice::Reused(Box::new(selection), method))
+        Ok(AccountChoice::Reused(Box::new(selection), method))
     };
     let (outcome, refused_params) = client.account_for_keeping_refused(params, deadline).await;
     if let Some(params) = refused_params {
@@ -2727,12 +2828,14 @@ where
         }
         AccountForOutcome::Unreachable(cause) => {
             client.counters.bump("unreachable");
-            if let Some(reused) = reuse(&cause) {
-                return Ok(reused);
-            }
+            let declined = match reuse(&cause) {
+                Ok(reused) => return Ok(reused),
+                Err(declined) => declined,
+            };
             record_diagnostic_refusal(provider, "routing_unavailable");
             tracing::warn!(
                 target: "accounts",
+                reuse_declined = declined.as_str(),
                 "routing gave no account for run {} ({cause}); the send is refused \
                  routing_unavailable",
                 inputs.run_id
@@ -2741,9 +2844,10 @@ where
         }
         AccountForOutcome::NoDecisionWithinBudget => {
             client.counters.bump("no_decision_within_budget");
-            if let Some(reused) = reuse("no_decision_within_budget") {
-                return Ok(reused);
-            }
+            let declined = match reuse("no_decision_within_budget") {
+                Ok(reused) => return Ok(reused),
+                Err(declined) => declined,
+            };
             record_diagnostic_refusal(provider, "routing_unavailable");
             let budget_ms = ADMISSION_BUDGET.as_millis() as u64;
             tracing::warn!(
@@ -2752,6 +2856,7 @@ where
                 send_id = inputs.send_id.unwrap_or("<none>"),
                 provider = %provider,
                 auth_method = method.as_token(),
+                reuse_declined = declined.as_str(),
                 "routing did not provide an account decision within the {budget_ms} ms admission budget; run {} is refused routing_unavailable",
                 inputs.run_id
             );

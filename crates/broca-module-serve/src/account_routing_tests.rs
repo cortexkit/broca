@@ -15,6 +15,9 @@ mod transport_tests;
 #[path = "account_routing_model_retired_tests.rs"]
 mod model_retired_tests;
 
+#[path = "account_reuse_decline_tests.rs"]
+mod reuse_decline_tests;
+
 #[test]
 fn routing_admission_golden_matches_the_live_parameter_builder() {
     use broca_session_store::record::Record;

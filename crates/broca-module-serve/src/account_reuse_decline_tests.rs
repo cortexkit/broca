@@ -1,0 +1,467 @@
+//! Why a fresh run did not reuse its session's previous account when routing gave no answer:
+//! each condition [`AccountReuse::selection`] checks has its own reason, and the
+//! `routing_unavailable` warning names it.
+
+use super::*;
+use broca_protocol::caller::RunFinishReason;
+use broca_session_store::fold::operations::Operations;
+use broca_session_store::record::{Record, RunEnd, RunStart};
+
+const PREVIOUS: &str = "opaque-previous-credential";
+const PREVIOUS_ACCOUNT: &str = "acct-previous";
+
+/// The selection a routed anthropic subscription run froze.
+fn routed_selection() -> Value {
+    json!({
+        "credential_id": PREVIOUS,
+        "resolved_credential_id": PREVIOUS,
+        "account_ref": PREVIOUS_ACCOUNT,
+        "auth_method": "oauth",
+        "account_decision": {"path": "routed", "admission_id": "adm-previous", "decision_id": "acd-previous"},
+    })
+}
+
+/// A previous run that started with `selection` on `provider`, and ended with `error` (none
+/// for a run that completed).
+struct Previous {
+    provider: &'static str,
+    selection: Option<Value>,
+    run_choices: Option<Value>,
+    error: Option<Value>,
+}
+
+impl Default for Previous {
+    fn default() -> Self {
+        Self {
+            provider: "anthropic",
+            selection: Some(routed_selection()),
+            run_choices: None,
+            error: None,
+        }
+    }
+}
+
+impl Previous {
+    fn fold(&self) -> Run {
+        let start = RunStart {
+            run_id: "previous".into(),
+            model: broca_protocol::request::ModelHandle::new(self.provider, "fixture-model"),
+            setup: Vec::new(),
+            renderer_version: 1,
+            submission_id: None,
+            send_id: None,
+            request_identity_digest: None,
+            ts_ms: None,
+            written_at_ms: None,
+            session_class: None,
+            retention_secs: None,
+            title: None,
+            context_limit: None,
+            service_tier: None,
+            route_decision_id: None,
+            compaction_plan_version: None,
+            auth_selection: self.selection.clone(),
+            run_choices: self.run_choices.clone(),
+            origin: None,
+            principal: None,
+            scope: None,
+            hooks: None,
+            keep_warm: None,
+            on_restart: None,
+            seeded: None,
+            refusal_schedule: None,
+            imported_ids: None,
+            render_identity: None,
+            message_marks: None,
+            named_speaker: None,
+            kept_notice: None,
+        };
+        let end = RunEnd {
+            run_id: start.run_id.clone(),
+            reason: if self.error.is_some() {
+                RunFinishReason::Error
+            } else {
+                RunFinishReason::Completed
+            },
+            usage: None,
+            ts_ms: None,
+            retries_used: 0,
+            interrupt_reason: None,
+            error: self
+                .error
+                .as_ref()
+                .map(broca_protocol::json::Json::from_value),
+        };
+        let mut operations = Operations::default();
+        operations
+            .apply(&Record::RunStart(Box::new(start)))
+            .unwrap();
+        operations.apply(&Record::RunEnd(end)).unwrap();
+        operations.run.expect("the fold keeps the previous run")
+    }
+}
+
+/// The vault listing broca holds, with the previous credential in `state`, or without it.
+fn cache(previous_state: Option<&str>) -> ListingCache {
+    let mut rows = vec![anthropic("oauth:anthropic:other", "acct-other")];
+    if let Some(state) = previous_state {
+        let mut previous = anthropic(PREVIOUS, PREVIOUS_ACCOUNT);
+        previous.state = state.into();
+        rows.push(previous);
+    }
+    let cache = ListingCache::default();
+    cache.store(ScopedList {
+        credentials: rows,
+        grants: 1,
+        grant_tuples: Vec::new(),
+        view: "vault-view-1".into(),
+    });
+    cache
+}
+
+/// What the fresh send asks for; the default is a worker's plain send with no auth hints.
+#[derive(Default)]
+struct Send {
+    pool: Option<&'static str>,
+    decision_id: Option<&'static str>,
+    credential_id: Option<&'static str>,
+    account_route: Option<broca_protocol::request::AccountRoute>,
+    /// The caller's pinned method and the account it named.
+    pin: Option<(AuthMethod, &'static str)>,
+}
+
+fn inputs<'a>(
+    send: &'a Send,
+    static_credential: &'a CredentialId,
+    session: &'a BindIdentity,
+) -> ChoiceInputs<'a> {
+    ChoiceInputs {
+        catalog_serves: &|_: &str| true,
+        account_route: send.account_route.as_ref(),
+        pool: send.pool,
+        credential_id: send.credential_id,
+        service_tier: None,
+        decision_id: send.decision_id,
+        hold_cap: Default::default(),
+        conversation_key: None,
+        inherited_conversation_key: None,
+        static_credential,
+        caller_named_account: send.pin.is_some(),
+        model: "claude-opus-5-5",
+        session,
+        send_id: Some("fixture-send"),
+        run_id: "fresh-run",
+        initial_input_bytes: 0,
+        head_turn: false,
+        warm_credential: None,
+    }
+}
+
+fn static_credential(send: &Send) -> CredentialId {
+    match send.pin {
+        Some((method, account)) => {
+            CredentialId::parse(&format!("{}:anthropic:{account}", method.as_token())).unwrap()
+        }
+        None => CredentialId::parse("oauth:anthropic").unwrap(),
+    }
+}
+
+/// What [`AccountReuse::selection`] answers for a fresh send after `previous`, checked against
+/// `listing` (none: broca holds no listing).
+fn decide(
+    previous: &Previous,
+    listing: Option<&ListingCache>,
+    send: &Send,
+) -> Result<(AuthSelection, AuthMethod), ReuseDecline> {
+    let run = previous.fold();
+    let empty = ListingCache::default();
+    let reuse = AccountReuse {
+        previous: &run,
+        caller_method: send.pin.map(|(method, _)| method),
+        clock: None,
+        listing: listing.unwrap_or(&empty),
+    };
+    let static_credential = static_credential(send);
+    let session = session();
+    reuse.selection(&inputs(send, &static_credential, &session))
+}
+
+fn declined(previous: Previous, listing: Option<&ListingCache>, send: Send) -> &'static str {
+    match decide(&previous, listing, &send) {
+        Ok((selection, _)) => panic!("expected a decline, reused {}", selection.credential_id),
+        Err(declined) => declined.as_str(),
+    }
+}
+
+/// The fixture the decline cases vary: a completed routed run on a still-listed credential is
+/// reused, so each case below declines for the one thing it changes.
+#[test]
+fn a_completed_routed_run_on_a_listed_credential_is_reused() {
+    let listing = cache(Some("active"));
+    let (selection, method) =
+        decide(&Previous::default(), Some(&listing), &Send::default()).unwrap();
+    assert_eq!(selection.credential_id, PREVIOUS);
+    assert_eq!(method, AuthMethod::Oauth);
+    // A caller naming the previous account by its exact credential keeps it too.
+    let pinned = Send {
+        pin: Some((AuthMethod::Oauth, PREVIOUS_ACCOUNT)),
+        ..Send::default()
+    };
+    let previous = Previous {
+        selection: Some(json!({
+            "credential_id": format!("oauth:anthropic:{PREVIOUS_ACCOUNT}"),
+            "account_ref": PREVIOUS_ACCOUNT,
+            "auth_method": "oauth",
+            "account_decision": {"path": "unreachable"},
+        })),
+        ..Previous::default()
+    };
+    let listing = ListingCache::default();
+    listing.store(ScopedList {
+        credentials: vec![anthropic(
+            &format!("oauth:anthropic:{PREVIOUS_ACCOUNT}"),
+            PREVIOUS_ACCOUNT,
+        )],
+        grants: 1,
+        grant_tuples: Vec::new(),
+        view: "vault-view-1".into(),
+    });
+    assert!(decide(&previous, Some(&listing), &pinned).is_ok());
+}
+
+#[test]
+fn each_send_constraint_declines_with_its_own_reason() {
+    let listing = cache(Some("active"));
+    let cases: [(Send, &str); 5] = [
+        (
+            Send {
+                pool: Some("team"),
+                ..Send::default()
+            },
+            "pool",
+        ),
+        (
+            Send {
+                decision_id: Some("acd-caller"),
+                ..Send::default()
+            },
+            "decision_id",
+        ),
+        (
+            Send {
+                credential_id: Some("oauth:anthropic:other"),
+                ..Send::default()
+            },
+            "credential_pin",
+        ),
+        (
+            Send {
+                pin: Some((AuthMethod::ApiKey, "work")),
+                ..Send::default()
+            },
+            "method_pin",
+        ),
+        (
+            Send {
+                pin: Some((AuthMethod::Oauth, "acct-other")),
+                ..Send::default()
+            },
+            "account_pin",
+        ),
+    ];
+    for (send, reason) in cases {
+        assert_eq!(declined(Previous::default(), Some(&listing), send), reason);
+    }
+}
+
+#[test]
+fn a_different_provider_or_routing_provider_declines() {
+    let listing = cache(Some("active"));
+    let other = Previous {
+        provider: "openai",
+        ..Previous::default()
+    };
+    assert_eq!(
+        declined(other, Some(&listing), Send::default()),
+        "other_provider"
+    );
+    let routed_elsewhere = Previous {
+        run_choices: Some(json!({"config": {"account_route": {"provider": "anthropic-platform"}}})),
+        ..Previous::default()
+    };
+    assert_eq!(
+        declined(routed_elsewhere, Some(&listing), Send::default()),
+        "other_routing_provider"
+    );
+}
+
+#[test]
+fn a_previous_selection_routing_did_not_make_declines() {
+    let listing = cache(Some("active"));
+    let missing = Previous {
+        selection: None,
+        ..Previous::default()
+    };
+    assert_eq!(
+        declined(missing, Some(&listing), Send::default()),
+        "no_auth_selection"
+    );
+    for decision in [
+        json!({"path": "pinned"}),
+        json!({"path": "disabled"}),
+        Value::Null,
+    ] {
+        let mut selection = routed_selection();
+        selection["account_decision"] = decision.clone();
+        if decision.is_null() {
+            selection
+                .as_object_mut()
+                .unwrap()
+                .remove("account_decision");
+        }
+        let previous = Previous {
+            selection: Some(selection),
+            ..Previous::default()
+        };
+        assert_eq!(
+            declined(previous, Some(&listing), Send::default()),
+            "not_routed",
+            "{decision}"
+        );
+    }
+    let mut selection = routed_selection();
+    selection["auth_method"] = json!("carrier-pigeon");
+    let unknown = Previous {
+        selection: Some(selection),
+        ..Previous::default()
+    };
+    assert_eq!(
+        declined(unknown, Some(&listing), Send::default()),
+        "unknown_method"
+    );
+}
+
+#[test]
+fn a_previous_credential_broca_cannot_use_now_declines() {
+    assert_eq!(
+        declined(Previous::default(), None, Send::default()),
+        "no_listing"
+    );
+    let listing = cache(None);
+    assert_eq!(
+        declined(Previous::default(), Some(&listing), Send::default()),
+        "credential_not_listed"
+    );
+    let listing = cache(Some("needs_reauth"));
+    assert_eq!(
+        declined(Previous::default(), Some(&listing), Send::default()),
+        "credential_unusable"
+    );
+}
+
+#[test]
+fn a_previous_run_ending_on_an_account_wall_declines() {
+    let listing = cache(Some("active"));
+    for error in [
+        json!({"class": "transient", "message": "quota reached",
+            "provider_code": "account_limit_exhausted", "resets_at_ms": u64::MAX,
+            "account_ref": PREVIOUS_ACCOUNT, "credential_id": PREVIOUS}),
+        json!({"class": "permanent", "message": "the provider refused the credential",
+            "provider_code": "credential_refused", "credential_id": PREVIOUS}),
+    ] {
+        let previous = Previous {
+            error: Some(error.clone()),
+            ..Previous::default()
+        };
+        assert_eq!(
+            declined(previous, Some(&listing), Send::default()),
+            "account_wall",
+            "{error}"
+        );
+    }
+}
+
+/// Run `choose_account_with_reuse` for a worker-shaped send after a routed run, with routing
+/// silent past the admission budget or unreachable, and return the refusal warning's fields.
+async fn refusal_warning(
+    routing: Arc<FakeRouting>,
+    previous: Option<&Previous>,
+    send: Send,
+) -> BTreeMap<String, String> {
+    let client = client(&routing);
+    let static_credential = static_credential(&send);
+    let listing = cache(Some("active"));
+    let run = previous.map(Previous::fold);
+    let reuse = run.as_ref().map(|run| AccountReuse {
+        previous: run,
+        caller_method: send.pin.map(|(method, _)| method),
+        clock: None,
+        listing: &listing,
+    });
+    let snapshot = listing.get().unwrap().0;
+    let session = session();
+    let (choice, events) = broca_test_support::capture_logs(choose_account_with_reuse(
+        &client,
+        inputs(&send, &static_credential, &session),
+        async { Some(snapshot) },
+        tokio::time::Instant::now() + ADMISSION_BUDGET,
+        reuse,
+    ))
+    .await;
+    assert!(
+        matches!(choice, Err(ChoiceRefusal::Unavailable(_))),
+        "{choice:?}"
+    );
+    events
+        .into_iter()
+        .find(|event| {
+            event.level == tracing::Level::WARN
+                && event.message().contains("refused routing_unavailable")
+        })
+        .expect("the refusal is logged")
+        .fields
+}
+
+// Paused clock: routing's silence costs the admission budget in virtual time only.
+#[tokio::test(start_paused = true)]
+async fn the_no_decision_warning_names_why_the_previous_account_was_not_reused() {
+    let fields = refusal_warning(
+        FakeRouting::hung(),
+        Some(&Previous::default()),
+        Send {
+            decision_id: Some("acd-caller"),
+            ..Send::default()
+        },
+    )
+    .await;
+    assert_eq!(
+        fields.get("reuse_declined").map(String::as_str),
+        Some("decision_id")
+    );
+    assert_eq!(
+        fields.get("send_id").map(String::as_str),
+        Some("fixture-send")
+    );
+    let fields = refusal_warning(FakeRouting::hung(), None, Send::default()).await;
+    assert_eq!(
+        fields.get("reuse_declined").map(String::as_str),
+        Some("no_previous_run")
+    );
+}
+
+#[tokio::test]
+async fn the_unreachable_warning_names_why_the_previous_account_was_not_reused() {
+    let fields = refusal_warning(
+        FakeRouting::answering(Err("route.open refused: target_unavailable".into())),
+        Some(&Previous::default()),
+        Send {
+            pool: Some("team"),
+            ..Send::default()
+        },
+    )
+    .await;
+    assert_eq!(
+        fields.get("reuse_declined").map(String::as_str),
+        Some("pool")
+    );
+}
