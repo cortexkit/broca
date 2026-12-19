@@ -41,13 +41,19 @@ use std::path::PathBuf;
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use subc_protocol::manifest::{
-    CapabilityDeclarations, Concurrency, IdentityScope, ManagementOperation, ManagementOperationKind,
-    ModuleManifest, ProviderRole,
+    CapabilityDeclarations, Concurrency, IdentityScope, ManagementOperation,
+    ManagementOperationKind, ModuleManifest, ProviderRole,
 };
-use subc_protocol::{ErrorBody, Flags, Frame, FrameType, ModuleHelloBody, Priority, PROTOCOL_VERSION};
+use subc_protocol::{
+    ErrorBody, Flags, Frame, FrameType, ModuleHelloBody, Priority, PROTOCOL_VERSION,
+};
 use subc_transport::{authenticate_client, read_frame, write_frame};
 
-const SURFACED_OPS: [&str; 3] = ["private_content.query", "flow.private_content_providers", "image.resolve"];
+const SURFACED_OPS: [&str; 3] = [
+    "private_content.query",
+    "flow.private_content_providers",
+    "image.resolve",
+];
 
 mod tool_result;
 
@@ -62,7 +68,10 @@ fn main() {
     if let Err(error) = runtime.block_on(serve()) {
         eprintln!("fake-surface: {error}");
         let args: Vec<String> = std::env::args().collect();
-        if args.iter().any(|arg| arg.starts_with("--SURFACE_REQUESTS=")) {
+        if args
+            .iter()
+            .any(|arg| arg.starts_with("--SURFACE_REQUESTS="))
+        {
             let _ = append(
                 &PathBuf::from(stand_in_value("SURFACE_REQUESTS")),
                 &format!("failed: {error}\n"),
@@ -236,7 +245,11 @@ async fn serve() -> Result<(), String> {
     }
     append(
         &requests,
-        &format!("hello-ack {:?} {}\n", ack.header.ty, String::from_utf8_lossy(&ack.body)),
+        &format!(
+            "hello-ack {:?} {}\n",
+            ack.header.ty,
+            String::from_utf8_lossy(&ack.body)
+        ),
     )?;
     if let Some(path) = consumer_nonce_path {
         publish_consumer_nonce(&path, &nonce).await?;
@@ -246,30 +259,42 @@ async fn serve() -> Result<(), String> {
         let scopes = tokio::time::timeout(std::time::Duration::from_secs(60), async {
             loop {
                 match std::fs::read(&path) {
-                    Ok(bytes) => break serde_json::from_slice::<serde_json::Value>(&bytes)
-                        .map_err(|error| format!("decode scope set: {error}")),
+                    Ok(bytes) => {
+                        break serde_json::from_slice::<serde_json::Value>(&bytes)
+                            .map_err(|error| format!("decode scope set: {error}"))
+                    }
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
                     }
                     Err(error) => break Err(format!("read scope set: {error}")),
                 }
             }
-        }).await.map_err(|_| "the owner did not publish its scope set".to_owned())??;
+        })
+        .await
+        .map_err(|_| "the owner did not publish its scope set".to_owned())??;
         // Keep optional registration fields intact; the daemon, not the stand-in's pinned
         // protocol decoder, validates the owner's project and workdir attribution.
         let body = serde_json::to_vec(&serde_json::json!({
             "op": "scope.sync", "generation": 1, "scopes": scopes
-        })).map_err(|error| error.to_string())?;
+        }))
+        .map_err(|error| error.to_string())?;
         write(&mut stream, control(FrameType::Request, 2, body)).await?;
-        let reply = read_frame(&mut stream).await
+        let reply = read_frame(&mut stream)
+            .await
             .map_err(|error| format!("read scope.sync reply: {error}"))?
             .ok_or("the daemon closed before scope.sync replied")?;
         let body_json: serde_json::Value = serde_json::from_slice(&reply.body)
             .map_err(|error| format!("decode scope.sync reply: {error}"))?;
-        append(&requests, &format!("{}\n", serde_json::json!({
-            "kind": if reply.header.ty == FrameType::Response { "scope_sync_response" } else { "error" },
-            "corr": reply.header.corr, "body_json": body_json
-        })))?;
+        append(
+            &requests,
+            &format!(
+                "{}\n",
+                serde_json::json!({
+                    "kind": if reply.header.ty == FrameType::Response { "scope_sync_response" } else { "error" },
+                    "corr": reply.header.corr, "body_json": body_json
+                })
+            ),
+        )?;
         if reply.header.ty != FrameType::Response || reply.header.corr != 2 {
             return Err(format!("scope.sync was not accepted: {body_json}"));
         }
@@ -287,13 +312,20 @@ async fn serve() -> Result<(), String> {
         }
         if frame.header.channel == 0 && is_route_bind(&frame) {
             // A consumer opened a route to this surface: accept it and serve its channel.
-            append(&requests, &format!("route.bind {}\n", String::from_utf8_lossy(&frame.body)))?;
+            append(
+                &requests,
+                &format!("route.bind {}\n", String::from_utf8_lossy(&frame.body)),
+            )?;
             if tool_result::enabled() {
                 tool_routes.bind(&frame)?;
             }
-            let accepted = serde_json::to_vec(&serde_json::json!({"op":"route.bind"}))
-                .unwrap_or_default();
-            write(&mut stream, reply_frame(&frame, FrameType::Response, accepted, false)).await?;
+            let accepted =
+                serde_json::to_vec(&serde_json::json!({"op":"route.bind"})).unwrap_or_default();
+            write(
+                &mut stream,
+                reply_frame(&frame, FrameType::Response, accepted, false),
+            )
+            .await?;
             continue;
         }
         if frame.header.channel == 0 && frame.header.ty == FrameType::Request {
@@ -310,20 +342,25 @@ async fn serve() -> Result<(), String> {
                 "the stand-in surface serves no module control operation",
             );
             let body = serde_json::to_vec(&refused).unwrap_or_default();
-            write(&mut stream, reply_frame(&frame, FrameType::Error, body, false)).await?;
+            write(
+                &mut stream,
+                reply_frame(&frame, FrameType::Error, body, false),
+            )
+            .await?;
             continue;
         }
         let request: serde_json::Value =
             serde_json::from_slice(&frame.body).unwrap_or(serde_json::Value::Null);
         let method = request["method"].as_str().unwrap_or_default().to_owned();
-        append(
-            &requests,
-            &format!("{} {}\n", method, request["params"]),
-        )?;
+        append(&requests, &format!("{} {}\n", method, request["params"]))?;
         if tool_result::enabled() {
             append(&requests, &format!("tool-result-request {request}\n"))?;
             let body = tool_routes.answer(&frame, &request)?;
-            write(&mut stream, reply_frame(&frame, FrameType::Response, body, false)).await?;
+            write(
+                &mut stream,
+                reply_frame(&frame, FrameType::Response, body, false),
+            )
+            .await?;
             continue;
         }
         // Leave the image request unanswered to exercise the caller's source timeout.
@@ -352,8 +389,7 @@ async fn publish_consumer_nonce(path: &std::path::Path, nonce: &str) -> Result<(
     file.write_all(nonce.as_bytes())
         .map_err(|error| format!("write the consumer nonce: {error}"))?;
     drop(file);
-    std::fs::rename(temporary, path)
-        .map_err(|error| format!("publish the consumer nonce: {error}"))
+    std::fs::rename(temporary, path).map_err(|error| format!("publish the consumer nonce: {error}"))
 }
 
 async fn hold_nonce_publication(path: &std::path::Path) -> Result<(), String> {
@@ -398,7 +434,10 @@ fn reply_frame(request: &Frame, ty: FrameType, body: Vec<u8>, binary: bool) -> F
     .expect("a reply fits the wire limit")
 }
 
-async fn write(stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin), frame: Frame) -> Result<(), String> {
+async fn write(
+    stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
+    frame: Frame,
+) -> Result<(), String> {
     write_frame(stream, &frame)
         .await
         .map_err(|error| format!("write a frame: {error}"))
@@ -423,6 +462,18 @@ fn manifest(module_id: &str) -> ModuleManifest {
             description: None,
         }];
     }
+    if module_id == "claustrum" {
+        // A vault stand-in: its fixtures answer the credential listing and reads. It predates
+        // the inventory watch, so broca keeps its listing fresh on the timer.
+        operations = ["credential.list_scoped", "credential.get_scoped"]
+            .into_iter()
+            .map(|name| ManagementOperation {
+                name: name.to_owned(),
+                kind: ManagementOperationKind::Query,
+                description: None,
+            })
+            .collect();
+    }
     if module_id == "cingulate" {
         operations.push(ManagementOperation {
             name: "consent.request".into(),
@@ -430,34 +481,41 @@ fn manifest(module_id: &str) -> ModuleManifest {
             description: None,
         });
     }
-    ModuleManifest::builder(module_id, env!("CARGO_PKG_VERSION")).provides(vec![
-        ProviderRole::ManagementSurface {
+    ModuleManifest::builder(module_id, env!("CARGO_PKG_VERSION"))
+        .provides(vec![ProviderRole::ManagementSurface {
             operations,
             config_schema: serde_json::json!({}),
             observability: Vec::new(),
             identity_scope: Vec::<IdentityScope>::new(),
             concurrency: Concurrency::Serial,
-        },
-    ])
-    .capabilities((module_id == "cingulate").then(|| CapabilityDeclarations {
-        // Consent routes carry the run's scope. Advertise agent-run-scopes/v1, matching
-        // real Cingulate; this stand-in does not implement call-modes/v1.
-        provides: vec![
-            "consent-no-expiry/v1".into(),
-            subc_protocol::scope::AGENT_RUN_SCOPES_CAPABILITY.into(),
-        ],
-        requires: Vec::new(),
-        must_never_reach: Vec::new(),
-    }))
-    .build()
+        }])
+        .capabilities((module_id == "cingulate").then(|| CapabilityDeclarations {
+            // Consent routes carry the run's scope. Advertise agent-run-scopes/v1, matching
+            // real Cingulate; this stand-in does not implement call-modes/v1.
+            provides: vec![
+                "consent-no-expiry/v1".into(),
+                subc_protocol::scope::AGENT_RUN_SCOPES_CAPABILITY.into(),
+            ],
+            requires: Vec::new(),
+            must_never_reach: Vec::new(),
+        }))
+        .build()
 }
 
-fn answer(fixtures: &PathBuf, method: &str, params: &serde_json::Value) -> Result<Surfaced, Vec<u8>> {
+fn answer(
+    fixtures: &PathBuf,
+    method: &str,
+    params: &serde_json::Value,
+) -> Result<Surfaced, Vec<u8>> {
     if method == "flow.private_content_providers"
         && (params["flow_id"].as_str().is_none()
-            || params.as_object().is_none_or(|params| params.keys().any(|key| key != "flow_id")))
+            || params
+                .as_object()
+                .is_none_or(|params| params.keys().any(|key| key != "flow_id")))
     {
-        return Err(br#"{"code":"invalid_params","message":"params must contain only flow_id"}"#.to_vec());
+        return Err(
+            br#"{"code":"invalid_params","message":"params must contain only flow_id"}"#.to_vec(),
+        );
     }
     if matches!(method, "private_content.query" | "image.resolve") {
         if let Err((field, reason_code)) = check_scope_params(method, params) {
@@ -475,7 +533,8 @@ fn answer(fixtures: &PathBuf, method: &str, params: &serde_json::Value) -> Resul
     };
     let text = std::fs::read_to_string(fixtures).unwrap_or_default();
     // The file holds one fixture or an array of them.
-    let document: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+    let document: serde_json::Value =
+        serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
     let fixtures: Vec<serde_json::Value> = match document {
         serde_json::Value::Array(items) => items,
         serde_json::Value::Null => text
@@ -489,7 +548,10 @@ fn answer(fixtures: &PathBuf, method: &str, params: &serde_json::Value) -> Resul
         if fixture["match"]["method"].as_str() != Some(method) {
             continue;
         }
-        if fixture["match"].get("params").is_some_and(|expected| expected != params) {
+        if fixture["match"]
+            .get("params")
+            .is_some_and(|expected| expected != params)
+        {
             continue;
         }
         // A fixture may name the scope it answers for. A request for another scope falls
@@ -506,14 +568,19 @@ fn answer(fixtures: &PathBuf, method: &str, params: &serde_json::Value) -> Resul
         {
             continue;
         }
-        if fixture["match"].get("parent_scope").is_some_and(|parent| match parent {
-            serde_json::Value::Null => params.get("parent_scope").is_some(),
-            parent => params.get("parent_scope") != Some(parent),
-        }) {
+        if fixture["match"]
+            .get("parent_scope")
+            .is_some_and(|parent| match parent {
+                serde_json::Value::Null => params.get("parent_scope").is_some(),
+                parent => params.get("parent_scope") != Some(parent),
+            })
+        {
             continue;
         }
-        if fixture["match"]["handle"].as_str()
-            .is_some_and(|handle| params["handle"].as_str() != Some(handle)) {
+        if fixture["match"]["handle"]
+            .as_str()
+            .is_some_and(|handle| params["handle"].as_str() != Some(handle))
+        {
             continue;
         }
         let raw = fixture["stdout"].as_str().unwrap_or_default();
@@ -524,9 +591,9 @@ fn answer(fixtures: &PathBuf, method: &str, params: &serde_json::Value) -> Resul
         // frame carries the binary flag. Every `image.resolve` fixture is a success; an
         // unmatched handle gets the JSON refusal from the default below.
         if method == "image.resolve" {
-            let body = STANDARD.decode(raw).map_err(|error| {
-                refused("internal_error", format!("bad fixture: {error}"))
-            })?;
+            let body = STANDARD
+                .decode(raw)
+                .map_err(|error| refused("internal_error", format!("bad fixture: {error}")))?;
             return Ok(Surfaced { body, binary: true });
         }
         if method == "private_content.query" {
@@ -546,7 +613,8 @@ fn answer(fixtures: &PathBuf, method: &str, params: &serde_json::Value) -> Resul
     // recognized source. This lets a test model Cerebellum continuing to find private content.
     if method == "private_content.query" {
         let marked = ["person_browser", "desktop_app", "signed_in_site"]
-            .iter().any(|source| text.contains(source));
+            .iter()
+            .any(|source| text.contains(source));
         return Ok(Surfaced::plain(
             serde_json::to_vec(&serde_json::json!({
                 "private_content": marked, "sources": []
@@ -555,7 +623,9 @@ fn answer(fixtures: &PathBuf, method: &str, params: &serde_json::Value) -> Resul
         ));
     }
     if method == "image.resolve" {
-        return Ok(Surfaced::plain(br#"{"outcome":"image_unavailable"}"#.to_vec()));
+        return Ok(Surfaced::plain(
+            br#"{"outcome":"image_unavailable"}"#.to_vec(),
+        ));
     }
     Err(refused(
         "unknown_method",
@@ -620,7 +690,10 @@ struct Surfaced {
 
 impl Surfaced {
     fn plain(body: Vec<u8>) -> Self {
-        Self { body, binary: false }
+        Self {
+            body,
+            binary: false,
+        }
     }
 }
 fn append(path: &PathBuf, line: &str) -> Result<(), String> {
@@ -641,12 +714,16 @@ mod tests {
             .unwrap()
             .as_nanos();
         let root = std::env::temp_dir().join(format!(
-            "fake-surface-{label}-{}-{nonce}", std::process::id()
+            "fake-surface-{label}-{}-{nonce}",
+            std::process::id()
         ));
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
-            std::fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&root)
+                .unwrap();
         }
         #[cfg(not(unix))]
         std::fs::create_dir(&root).unwrap();
@@ -656,9 +733,12 @@ mod tests {
     #[test]
     fn cingulate_accepts_agent_run_scopes_like_the_real_provider() {
         let manifest = super::manifest("cingulate");
-        assert!(manifest.capabilities.unwrap().provides.iter().any(|capability| {
-            capability == subc_protocol::scope::AGENT_RUN_SCOPES_CAPABILITY
-        }));
+        assert!(manifest
+            .capabilities
+            .unwrap()
+            .provides
+            .iter()
+            .any(|capability| { capability == subc_protocol::scope::AGENT_RUN_SCOPES_CAPABILITY }));
     }
 
     #[test]
@@ -696,29 +776,103 @@ mod tests {
         let good = scope("prefrontal", "0123456789abcdef0123456789abcdef", 1);
         for (params, field, reason) in [
             // The superseded bare-ref shapes: no fallback reads them.
-            (serde_json::json!({"scope_ref": "run"}), "scope_ref", "unknown_field"),
-            (serde_json::json!({"scope_ref": "run", "parent_scope_ref": "head"}), "parent_scope_ref", "unknown_field"),
-            (serde_json::json!({"scope": good, "scope_ref": "run"}), "scope_ref", "unknown_field"),
-            (serde_json::json!({"parent_scope": good}), "scope", "missing_field"),
+            (
+                serde_json::json!({"scope_ref": "run"}),
+                "scope_ref",
+                "unknown_field",
+            ),
+            (
+                serde_json::json!({"scope_ref": "run", "parent_scope_ref": "head"}),
+                "parent_scope_ref",
+                "unknown_field",
+            ),
+            (
+                serde_json::json!({"scope": good, "scope_ref": "run"}),
+                "scope_ref",
+                "unknown_field",
+            ),
+            (
+                serde_json::json!({"parent_scope": good}),
+                "scope",
+                "missing_field",
+            ),
             (serde_json::json!({}), "scope", "missing_field"),
             (serde_json::json!(null), "params", "invalid_type"),
-            (serde_json::json!({"scope": "run"}), "scope", "invalid_scope"),
-            (serde_json::json!({"scope": good, "parent_scope": null}), "parent_scope", "invalid_scope"),
-            (serde_json::json!({"scope": {"owner": "reserved:prefrontal", "ref": "run", "scope_epoch": 1}}), "scope", "invalid_scope"),
-            (serde_json::json!({"scope": {"owner": {"kind": "operator"}, "ref": "run", "scope_epoch": 1}}), "scope", "invalid_scope"),
-            (serde_json::json!({"scope": {"owner": {"kind": "reserved", "module_id": "prefrontal", "extra": 1}, "ref": "run", "scope_epoch": 1}}), "scope", "invalid_scope"),
-            (serde_json::json!({"scope": {"owner": {"kind": "reserved", "module_id": "prefrontal"}, "ref": "run"}}), "scope", "invalid_scope"),
-            (serde_json::json!({"scope": {"owner": {"kind": "reserved", "module_id": "prefrontal"}, "ref": "run", "scope_epoch": "1"}}), "scope", "invalid_scope"),
-            (serde_json::json!({"scope": {"owner": {"kind": "reserved", "module_id": "prefrontal"}, "ref": "run", "scope_epoch": 1, "kind": "head"}}), "scope", "invalid_scope"),
-            (serde_json::json!({"scope": good, "parent_scope": {"ref": "head", "scope_epoch": 1}}), "parent_scope", "invalid_scope"),
+            (
+                serde_json::json!({"scope": "run"}),
+                "scope",
+                "invalid_scope",
+            ),
+            (
+                serde_json::json!({"scope": good, "parent_scope": null}),
+                "parent_scope",
+                "invalid_scope",
+            ),
+            (
+                serde_json::json!({"scope": {"owner": "reserved:prefrontal", "ref": "run", "scope_epoch": 1}}),
+                "scope",
+                "invalid_scope",
+            ),
+            (
+                serde_json::json!({"scope": {"owner": {"kind": "operator"}, "ref": "run", "scope_epoch": 1}}),
+                "scope",
+                "invalid_scope",
+            ),
+            (
+                serde_json::json!({"scope": {"owner": {"kind": "reserved", "module_id": "prefrontal", "extra": 1}, "ref": "run", "scope_epoch": 1}}),
+                "scope",
+                "invalid_scope",
+            ),
+            (
+                serde_json::json!({"scope": {"owner": {"kind": "reserved", "module_id": "prefrontal"}, "ref": "run"}}),
+                "scope",
+                "invalid_scope",
+            ),
+            (
+                serde_json::json!({"scope": {"owner": {"kind": "reserved", "module_id": "prefrontal"}, "ref": "run", "scope_epoch": "1"}}),
+                "scope",
+                "invalid_scope",
+            ),
+            (
+                serde_json::json!({"scope": {"owner": {"kind": "reserved", "module_id": "prefrontal"}, "ref": "run", "scope_epoch": 1, "kind": "head"}}),
+                "scope",
+                "invalid_scope",
+            ),
+            (
+                serde_json::json!({"scope": good, "parent_scope": {"ref": "head", "scope_epoch": 1}}),
+                "parent_scope",
+                "invalid_scope",
+            ),
             // Valid principals that never own a session, and an empty module id.
-            (serde_json::json!({"scope": {"owner": {"kind": "direct"}, "ref": "run", "scope_epoch": 0}}), "scope", "invalid_scope"),
-            (serde_json::json!({"scope": {"owner": {"kind": "unverified"}, "ref": "run", "scope_epoch": 1}}), "scope", "invalid_scope"),
-            (serde_json::json!({"scope": {"owner": {"kind": "reserved", "module_id": ""}, "ref": "run", "scope_epoch": 1}}), "scope", "invalid_scope"),
-            (serde_json::json!({"scope": good, "parent_scope": {"owner": {"kind": "direct"}, "ref": "head", "scope_epoch": 1}}), "parent_scope", "invalid_scope"),
-            (serde_json::json!({"scope": good, "parent_scope": {"owner": {"kind": "unverified"}, "ref": "head", "scope_epoch": 1}}), "parent_scope", "invalid_scope"),
+            (
+                serde_json::json!({"scope": {"owner": {"kind": "direct"}, "ref": "run", "scope_epoch": 0}}),
+                "scope",
+                "invalid_scope",
+            ),
+            (
+                serde_json::json!({"scope": {"owner": {"kind": "unverified"}, "ref": "run", "scope_epoch": 1}}),
+                "scope",
+                "invalid_scope",
+            ),
+            (
+                serde_json::json!({"scope": {"owner": {"kind": "reserved", "module_id": ""}, "ref": "run", "scope_epoch": 1}}),
+                "scope",
+                "invalid_scope",
+            ),
+            (
+                serde_json::json!({"scope": good, "parent_scope": {"owner": {"kind": "direct"}, "ref": "head", "scope_epoch": 1}}),
+                "parent_scope",
+                "invalid_scope",
+            ),
+            (
+                serde_json::json!({"scope": good, "parent_scope": {"owner": {"kind": "unverified"}, "ref": "head", "scope_epoch": 1}}),
+                "parent_scope",
+                "invalid_scope",
+            ),
         ] {
-            let body = answer(&PathBuf::new(), "private_content.query", &params).unwrap().body;
+            let body = answer(&PathBuf::new(), "private_content.query", &params)
+                .unwrap()
+                .body;
             assert_eq!(body, invalid(field, reason), "{params}");
             // `image.resolve` reads the same scope shapes, after its handle.
             let mut image = params.clone();
@@ -730,8 +884,16 @@ mod tests {
             assert_eq!(refused.body, invalid(field, reason), "{image}");
         }
         for (params, field, reason) in [
-            (serde_json::json!({"scope": good}), "handle", "missing_field"),
-            (serde_json::json!({"handle": 1, "scope": good}), "handle", "invalid_type"),
+            (
+                serde_json::json!({"scope": good}),
+                "handle",
+                "missing_field",
+            ),
+            (
+                serde_json::json!({"handle": 1, "scope": good}),
+                "handle",
+                "invalid_type",
+            ),
         ] {
             let refused = answer(&PathBuf::new(), "image.resolve", &params).unwrap();
             assert_eq!(refused.body, invalid(field, reason), "{params}");
@@ -744,8 +906,13 @@ mod tests {
             // Epoch 0 is a present epoch for a linked parent as well.
             serde_json::json!({"scope": scope("prefrontal", "run", 0), "parent_scope": scope("prefrontal", "head", 0)}),
         ] {
-            let body = answer(&PathBuf::new(), "private_content.query", &params).unwrap().body;
-            assert_eq!(body, br#"{"private_content":false,"sources":[]}"#, "{params}");
+            let body = answer(&PathBuf::new(), "private_content.query", &params)
+                .unwrap()
+                .body;
+            assert_eq!(
+                body, br#"{"private_content":false,"sources":[]}"#,
+                "{params}"
+            );
         }
     }
 
@@ -759,7 +926,11 @@ mod tests {
         std::fs::write(&fixture, serde_json::json!([{
             "match": {"method": "private_content.query", "scope": head, "parent_scope": null}, "stdout": marked
         }]).to_string()).unwrap();
-        let query = |params: serde_json::Value| answer(&fixture, "private_content.query", &params).unwrap().body;
+        let query = |params: serde_json::Value| {
+            answer(&fixture, "private_content.query", &params)
+                .unwrap()
+                .body
+        };
         assert_eq!(query(serde_json::json!({"scope": head})), marked.as_bytes());
         // A flow sharing the head's ref and epoch is another scope, and so is the head named
         // with a parent or at another epoch: each falls through to the default answer.
@@ -784,10 +955,15 @@ mod tests {
         body.extend_from_slice(head);
         body.extend_from_slice(image);
         let stdout = STANDARD.encode(&body);
-        std::fs::write(&path, serde_json::json!([{
-            "match":{"method":"image.resolve","scope":scope("owner", "run", 1),
-                "parent_scope":scope("owner", "head", 1),"handle":"ih123"},"stdout":stdout
-        }]).to_string()).unwrap();
+        std::fs::write(
+            &path,
+            serde_json::json!([{
+                "match":{"method":"image.resolve","scope":scope("owner", "run", 1),
+                    "parent_scope":scope("owner", "head", 1),"handle":"ih123"},"stdout":stdout
+            }])
+            .to_string(),
+        )
+        .unwrap();
         let request = |handle: &str, run: serde_json::Value, parent: Option<serde_json::Value>| {
             let mut params = serde_json::json!({"handle": handle, "scope": run});
             if let Some(parent) = parent {
@@ -795,17 +971,50 @@ mod tests {
             }
             params
         };
-        let answered = answer(&path, "image.resolve", &request("ih123", scope("owner", "run", 1), Some(scope("owner", "head", 1)))).unwrap();
+        let answered = answer(
+            &path,
+            "image.resolve",
+            &request(
+                "ih123",
+                scope("owner", "run", 1),
+                Some(scope("owner", "head", 1)),
+            ),
+        )
+        .unwrap();
         assert!(answered.binary);
         assert_eq!(answered.body, body);
         // Another handle, or any part of either identity differing, releases no image bytes.
         for params in [
-            request("foreign", scope("owner", "run", 1), Some(scope("owner", "head", 1))),
-            request("ih123", scope("owner", "foreign", 1), Some(scope("owner", "head", 1))),
-            request("ih123", scope("other", "run", 1), Some(scope("owner", "head", 1))),
-            request("ih123", scope("owner", "run", 2), Some(scope("owner", "head", 1))),
-            request("ih123", scope("owner", "run", 1), Some(scope("other", "head", 1))),
-            request("ih123", scope("owner", "run", 1), Some(scope("owner", "head", 2))),
+            request(
+                "foreign",
+                scope("owner", "run", 1),
+                Some(scope("owner", "head", 1)),
+            ),
+            request(
+                "ih123",
+                scope("owner", "foreign", 1),
+                Some(scope("owner", "head", 1)),
+            ),
+            request(
+                "ih123",
+                scope("other", "run", 1),
+                Some(scope("owner", "head", 1)),
+            ),
+            request(
+                "ih123",
+                scope("owner", "run", 2),
+                Some(scope("owner", "head", 1)),
+            ),
+            request(
+                "ih123",
+                scope("owner", "run", 1),
+                Some(scope("other", "head", 1)),
+            ),
+            request(
+                "ih123",
+                scope("owner", "run", 1),
+                Some(scope("owner", "head", 2)),
+            ),
             request("ih123", scope("owner", "run", 1), None),
         ] {
             let refused = answer(&path, "image.resolve", &params).unwrap();
@@ -869,10 +1078,22 @@ mod tests {
             std::fs::write(&fixture, serde_json::json!([{
                 "match": {"method": "private_content.query", "scope_ref": "test-session"}, "stdout": body
             }]).to_string()).unwrap();
-            let bytes = answer(&fixture, "private_content.query", &serde_json::json!({"scope": scope("owner", "test-session", 1)})).unwrap().body;
+            let bytes = answer(
+                &fixture,
+                "private_content.query",
+                &serde_json::json!({"scope": scope("owner", "test-session", 1)}),
+            )
+            .unwrap()
+            .body;
             assert_eq!(bytes, body.as_bytes());
             if body.contains("signed_in_site") {
-                let fallback = answer(&fixture, "private_content.query", &serde_json::json!({"scope": scope("owner", "other-scope", 1)})).unwrap().body;
+                let fallback = answer(
+                    &fixture,
+                    "private_content.query",
+                    &serde_json::json!({"scope": scope("owner", "other-scope", 1)}),
+                )
+                .unwrap()
+                .body;
                 assert_eq!(fallback, br#"{"private_content":true,"sources":[]}"#);
             }
         }
@@ -885,9 +1106,13 @@ mod tests {
             serde_json::json!({"flow_id": "flow", "owner": {"kind": "reserved", "module_id": "broca"}}),
             serde_json::json!({"flow_id": "flow", "future_field": true}),
         ] {
-            let bytes = answer(&PathBuf::new(), "flow.private_content_providers", &params).unwrap_err();
+            let bytes =
+                answer(&PathBuf::new(), "flow.private_content_providers", &params).unwrap_err();
             let error: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(error, serde_json::json!({"code": "invalid_params", "message": "params must contain only flow_id"}));
+            assert_eq!(
+                error,
+                serde_json::json!({"code": "invalid_params", "message": "params must contain only flow_id"})
+            );
         }
     }
 
@@ -896,15 +1121,37 @@ mod tests {
         let root = fixture_root("basal-fixtures");
         let fixture = root.join("fixtures.json");
         for (body, refused) in [
-            (r#"{"result":{"flow_id":"flow","version":7,"code_hash":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","providers":["typesafe","openai"]}}"#, false),
-            (r#"{"result":{"flow_id":"flow","version":7,"code_hash":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","providers":[]}}"#, false),
-            (r#"{"code":"storage_unavailable","message":"storage is unavailable"}"#, true),
+            (
+                r#"{"result":{"flow_id":"flow","version":7,"code_hash":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","providers":["typesafe","openai"]}}"#,
+                false,
+            ),
+            (
+                r#"{"result":{"flow_id":"flow","version":7,"code_hash":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","providers":[]}}"#,
+                false,
+            ),
+            (
+                r#"{"code":"storage_unavailable","message":"storage is unavailable"}"#,
+                true,
+            ),
         ] {
-            std::fs::write(&fixture, serde_json::json!([{
-                "match": {"method": "flow.private_content_providers"}, "stdout": body
-            }]).to_string()).unwrap();
-            let response = answer(&fixture, "flow.private_content_providers", &serde_json::json!({"flow_id": "flow"}));
-            let bytes = if refused { response.unwrap_err() } else { response.unwrap().body };
+            std::fs::write(
+                &fixture,
+                serde_json::json!([{
+                    "match": {"method": "flow.private_content_providers"}, "stdout": body
+                }])
+                .to_string(),
+            )
+            .unwrap();
+            let response = answer(
+                &fixture,
+                "flow.private_content_providers",
+                &serde_json::json!({"flow_id": "flow"}),
+            );
+            let bytes = if refused {
+                response.unwrap_err()
+            } else {
+                response.unwrap().body
+            };
             assert_eq!(bytes, body.as_bytes());
         }
         std::fs::remove_dir_all(root).unwrap();

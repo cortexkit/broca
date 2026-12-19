@@ -297,6 +297,13 @@ async fn target_cingulate_admission(project: bool) {
     std::fs::write(&owner_fixtures, "[]").unwrap();
     std::fs::write(&owner_handoff, format!("#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do case \"$1\" in --subc) export SUBC_CONNECTION=\"$2\"; shift 2;; *) shift;; esac; done\nexec '{}' --module-id owner --SURFACE_FIXTURES={} --SURFACE_REQUESTS={} --SURFACE_NONCE_PATH={} --SURFACE_SCOPES={}\n", surface.display(), hex_path(&owner_fixtures), hex_path(&root.join("owner.events")), hex_path(&root.join("owner.nonce")), hex_path(&scopes))).unwrap();
     std::fs::set_permissions(&owner_handoff, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // A model tool sends only with a sign-in the vault bills per token, so the rig lists the
+    // TypeSafe key as metered. Other vault reads are refused, and nothing here sends.
+    let vault_fixtures = root.join("vault.fixtures.json");
+    std::fs::write(&vault_fixtures, json!([{"match":{"method":"credential.list_scoped"},"stdout":json!({"result":{"credentials":[{"id":"typesafe-key","categories":["llm-provider"],"type":"apikey","serves":["typesafe"],"provider_ids":["typesafe"],"auth_method":"apikey","charge_basis":"metered_api","charge_basis_source":"method","state":"active","record_version":1,"operations":["read"]}],"grants":1,"grant_tuples":[],"view":"cingulate-fixture"}}).to_string()}]).to_string()).unwrap();
+    let vault_handoff = root.join("vault.sh");
+    std::fs::write(&vault_handoff, format!("#!/bin/sh\nwhile [ \"$#\" -gt 0 ]; do case \"$1\" in --subc) export SUBC_CONNECTION=\"$2\"; shift 2;; *) shift;; esac; done\nexec '{}' --module-id claustrum --SURFACE_FIXTURES={} --SURFACE_REQUESTS={}\n", surface.display(), hex_path(&vault_fixtures), hex_path(&root.join("vault.requests")))).unwrap();
+    std::fs::set_permissions(&vault_handoff, std::fs::Permissions::from_mode(0o755)).unwrap();
     let args: Vec<String> =
         serde_json::from_str(&std::env::var("CINGULATE_ARGS_JSON").unwrap_or_else(|_| "[]".into()))
             .expect("CINGULATE_ARGS_JSON is a JSON argv array");
@@ -306,6 +313,7 @@ async fn target_cingulate_admission(project: bool) {
     let modules = json!({
         "owner":{"program":owner_handoff,"args":[],"reserved":true,"enabled":true},
         "cerebellum":{"program":handoff,"args":[],"reserved":true,"enabled":true},
+        "claustrum":{"program":vault_handoff,"args":[],"reserved":true,"enabled":true},
         "cingulate":{"program":broca_test_support::ckdev_binary(&cingulate, broca_test_support::scratch_root()),"args":args,"env":extra_env,"reserved":true,"enabled":true},
         "broca":{"program":broca_test_support::ckdev_binary(Path::new(env!("CARGO_BIN_EXE_ck-broca")), broca_test_support::scratch_root()),"args":[],"reserved":true,"enabled":true,"env":{"BROCA_STATE_ROOT":state,"BROCA_CONFIG_PATH":root.join("config/cortexkit/broca.jsonc")}}
     });
