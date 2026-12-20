@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Deploy committed local bytes first; publishing and CI follow in a detached worker.
+# Put the commit on origin before placement; after live acceptance, CI and tagging run detached.
 # Usage: scripts/deploy.sh --marker STRING --control STRING [--live-approved] [--no-publish]
 #                          [--features LIST]
 # --no-publish deploys to this machine only: nothing is pushed to GitHub, so no CI run, master
@@ -63,6 +63,14 @@ fi
 [ "$(git rev-parse HEAD)" = "$sha" ] && [ -z "$(git status --porcelain)" ] || {
   echo "deploy: HEAD/worktree changed during staging; refusing placement" >&2; exit 1;
 }
+if [ "$publish" -eq 1 ]; then
+  # The development record writer checks that origin contains the placed binary's commit.
+  if ! bash scripts/tag-when-green.sh --ensure-origin "$sha" "$version" 2>&1 | tee "$logdir/origin.log"; then
+    echo "deploy: could not put the deploy commit on origin; nothing placed or restarted. See $logdir/origin.log" >&2
+    exit 1
+  fi
+  placement_args+=(--dev-origin-repo "$ROOT")
+fi
 staged="$HOME/.local/share/cortexkit/staging/ck-broca.$(git rev-parse --short=8 "$sha")"
 dest="$HOME/.local/share/cortexkit/bin/ck-broca"
 report="$logdir/placement.json"
@@ -81,7 +89,7 @@ rollback_command() {
           printf '%q ' --remove-session
         fi
       done
-      printf '%q ' --dest "$dest" --restart --live-approved
+      printf '%q ' --dest "$dest" --restart --live-approved --dev-origin-repo "$ROOT"
       printf '\n'
       return
     fi
@@ -138,7 +146,7 @@ acceptance() {
 # stage-release builds both ck-broca and this client from the same committed HEAD.
 direct_verdict="PASS"
 if [ ! -x "${CARGO_TARGET_DIR:-./target}/release/broca-session" ] || ! acceptance; then
-  echo "deploy: LIVE ACCEPTANCE FAILED (including unavailable providers/client); not publishing." >&2
+  echo "deploy: LIVE ACCEPTANCE FAILED (including unavailable providers/client); not publishing the release tag." >&2
   rollback_command >&2
   exit 1
 fi
@@ -151,7 +159,7 @@ fi
 if ! python3 scripts/acceptance-worker-turn.py --placement-report "$report" \
     >"$logdir/acceptance-worker.log" 2>&1; then
   cat "$logdir/acceptance-worker.log" >&2
-  echo "deploy: WORKER ADMISSION ACCEPTANCE FAILED; not publishing." >&2
+  echo "deploy: WORKER ADMISSION ACCEPTANCE FAILED; not publishing the release tag." >&2
   rollback_command >&2
   exit 1
 fi
@@ -159,7 +167,7 @@ cat "$logdir/acceptance-worker.log"
 if ! python3 scripts/lib/acceptance_scoped.py --placement-report "$report" \
     >"$logdir/acceptance-scoped.log" 2>&1; then
   cat "$logdir/acceptance-scoped.log" >&2
-  echo "deploy: SCOPED DISPATCH ACCEPTANCE FAILED; not publishing." >&2
+  echo "deploy: SCOPED DISPATCH ACCEPTANCE FAILED; not publishing the release tag." >&2
   rollback_command >&2
   exit 1
 fi

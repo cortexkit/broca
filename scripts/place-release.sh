@@ -23,6 +23,10 @@
 # It never bypasses an unreadable gate or the new-pid/placed-inode wait.
 # --report FILE writes the rollback path, restart pid and pre-restart live session-log names as
 # JSON.
+# --dev-origin-repo CHECKOUT requests a development record for the verified placement before
+# --restart, not for plain placement or --restart-only (which has no staged artifact to verify).
+# --dev-origin-writer PATH overrides the writer from the sibling subconscious checkout.
+# The report's dev_origin_record is written, refused (including unavailable writer), or skipped.
 # The client defaults to broca-session with the staged module's suffix. Rollback
 # commands use --session-staged, or --remove-session to restore
 # an installation that had no placed client.
@@ -79,10 +83,13 @@ RESTART_ONLY=0
 STAGED_PROVIDED=0
 LIVE_APPROVED=0
 REPORT=""
+DEV_ORIGIN_REPO=""
+DEV_ORIGIN_WRITER=""
+DEV_ORIGIN_RECORD=skipped
 
 while [ $# -gt 0 ]; do
   case "$1" in
-    --staged|--session-staged|--dest|--report)
+    --staged|--session-staged|--dest|--report|--dev-origin-repo|--dev-origin-writer)
       if [ "$#" -lt 2 ] || [ -z "${2:-}" ]; then
         echo "place-release: usage error: $1 requires an argument" >&2
         exit 2
@@ -99,6 +106,8 @@ while [ $# -gt 0 ]; do
     --restart-only) RESTART_ONLY=1; shift ;;
     --live-approved) LIVE_APPROVED=1; shift ;;
     --report) REPORT="$2"; shift 2 ;;
+    --dev-origin-repo) DEV_ORIGIN_REPO="$2"; shift 2 ;;
+    --dev-origin-writer) DEV_ORIGIN_WRITER="$2"; shift 2 ;;
     *) echo "place-release: unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -129,6 +138,11 @@ fi
 [ -f "$DEST" ] || { echo "place-release: destination not found: $DEST" >&2; exit 2; }
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DEV_ORIGIN_WRITER="${DEV_ORIGIN_WRITER:-$REPO_ROOT/../subconscious/scripts/fleet/write-dev-origin-record.sh}"
+case "$DEV_ORIGIN_WRITER" in
+  /*) ;;
+  *) DEV_ORIGIN_WRITER="$PWD/$DEV_ORIGIN_WRITER" ;;
+esac
 source "$REPO_ROOT/scripts/lib/exit-guard.sh"
 source "$REPO_ROOT/scripts/signing-posture.sh"
 source "$REPO_ROOT/scripts/feature-floor.sh"
@@ -188,6 +202,29 @@ gate_reason() {
   fi
 }
 
+write_dev_origin_record() {
+  local output reason status
+  if [ ! -f "$DEV_ORIGIN_WRITER" ] || [ ! -x "$DEV_ORIGIN_WRITER" ]; then
+    reason="writer not found or not executable: $DEV_ORIGIN_WRITER"
+  elif output="$("$DEV_ORIGIN_WRITER" broca --repo "$DEV_ORIGIN_REPO" --staged "$DEST" --write 2>&1)"; then
+    DEV_ORIGIN_RECORD=written
+    [ -z "$output" ] || printf '%s\n' "$output"
+    return 0
+  else
+    status=$?
+    [ -z "$output" ] || printf '%s\n' "$output"
+    reason="$(awk '/^REFUSED:/ { print; exit }' <<< "$output")"
+    if [ -z "$reason" ]; then
+      reason="writer exited $status"
+      [ -z "$output" ] || reason="$reason: ${output##*$'\n'}"
+    fi
+  fi
+  DEV_ORIGIN_RECORD=refused
+  reason="${reason//$'\n'/ }"
+  reason="${reason//$'\r'/ }"
+  printf 'place-release: WARNING -- Model Runner will start without a development record and will not be marked first-party: %s\n' "$reason" >&2
+}
+
 # The report names the runs live before the restart (from the gate's own lines) and, once the new
 # process runs, what became of each (scripts/lib/seal_readback.py): resumed, sealed interrupted,
 # finished, paused, or cancelled, which a drain must never do. The restarted daemon resumes runs
@@ -197,10 +234,10 @@ write_report() {
   [ -n "$REPORT" ] || return 0
   python3 - "$REPORT" "${BACKUP:-}" "${1:-}" "$GATE_LOG" "$REPO_ROOT/scripts" "$ACTIVE_RUNS_FILE" \
     "${CLIENT_BACKUPS[0]}" "$DRAIN_STARTED_MS" "${PLACE_RELEASE_GATE_CMD:-}" "$(dirname "$DEST")/broca-session" \
-    "${PLACE_RELEASE_RESUME_WAIT_SECONDS:-90}" <<'PY'
+    "${PLACE_RELEASE_RESUME_WAIT_SECONDS:-90}" "$DEV_ORIGIN_RECORD" <<'PY'
 import json, pathlib, subprocess, sys, time
 (path, backup, pid, gate, scripts, active_runs_file, session_backup, drain_started_ms, gate_cmd,
- broca_session, resume_wait) = sys.argv[1:]
+ broca_session, resume_wait, dev_origin_record) = sys.argv[1:]
 restart_ready_at_ms = time.time_ns() // 1_000_000 if pid else None
 drain_started_ms = int(drain_started_ms) if drain_started_ms else None
 sys.path.insert(0, scripts)
@@ -306,6 +343,7 @@ for run in statuses[CANCELLED]:
     )
 report = {"backup": backup, "pid": pid or None,
           "client_backups": {"broca-session": session_backup},
+          "dev_origin_record": dev_origin_record,
           "sessions_at_restart": sessions,
           "active_runs_at_restart": active_runs,
           "restart_ready_at_ms": restart_ready_at_ms,
@@ -929,6 +967,13 @@ if [ "$RESTART" -eq 0 ]; then
   echo "   Then verify:  scripts/verify-deploy.sh --staged '$STAGED' --sha $AFTER_SHA --marker <new> --control <known>"
   BROCA_EXIT_GUARD_FINISHED=1
   exit 0
+fi
+
+if [ -n "$DEV_ORIGIN_REPO" ]; then
+  # The SubC daemon checks the record against the installed binary when it spawns the module.
+  write_dev_origin_record
+  # Keep the writer's outcome even if the second live-run gate refuses the restart.
+  write_report
 fi
 
 # THE SECOND CHECK. The first gate ran before the copy, the signing and the rollback snapshot, so

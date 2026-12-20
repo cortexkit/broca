@@ -273,7 +273,7 @@ class DeployScopedTests(unittest.TestCase):
     def test_scoped_leg_runs_after_both_turns_with_recorded_restart_boundary(self):
         result = self.fixture.deploy()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.fixture.assert_gated_steps(["place", "verify", "accept", "worker-accept", "scoped-accept", "publish"])
+        self.fixture.assert_gated_steps(["ensure-origin", "place", "verify", "accept", "worker-accept", "scoped-accept", "publish"])
         records = dict(self.fixture.records())
         args = records["scoped-accept"]
         self.assertEqual(args[0], "--placement-report")
@@ -284,14 +284,14 @@ class DeployScopedTests(unittest.TestCase):
     def test_scoped_leg_failure_blocks_publication_and_reports_rollback(self):
         result = self.fixture.deploy(FAIL_STEP="scoped-accept")
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.fixture.assert_gated_steps(["place", "verify", "accept", "worker-accept", "scoped-accept"])
+        self.fixture.assert_gated_steps(["ensure-origin", "place", "verify", "accept", "worker-accept", "scoped-accept"])
         self.assertIn("SCOPED DISPATCH ACCEPTANCE FAILED; not publishing", result.stdout + result.stderr)
         self.assertIn("Rollback:", result.stdout + result.stderr)
 
     def test_direct_refusal_warns_and_runs_both_other_checks_without_claiming_pass(self):
         result = self.fixture.deploy(ACCEPT_STATUS="3")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.fixture.assert_gated_steps(["place", "verify", "accept", "worker-accept", "scoped-accept", "publish"])
+        self.fixture.assert_gated_steps(["ensure-origin", "place", "verify", "accept", "worker-accept", "scoped-accept", "publish"])
         self.assertIn("WARNING -- direct tool acceptance: TOOL REFUSED (project_required), exit 3",
                       result.stdout + result.stderr)
         self.assertIn("acceptance direct: TOOL REFUSED (project_required); worker: PASS; scoped: PASS", result.stdout)
@@ -300,7 +300,7 @@ class DeployScopedTests(unittest.TestCase):
     def test_direct_real_failure_still_stops_other_checks_and_publication(self):
         result = self.fixture.deploy(ACCEPT_STATUS="1")
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.fixture.assert_gated_steps(["place", "verify", "accept"])
+        self.fixture.assert_gated_steps(["ensure-origin", "place", "verify", "accept"])
         self.assertIn("LIVE ACCEPTANCE FAILED", result.stdout + result.stderr)
 
 

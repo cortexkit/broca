@@ -91,6 +91,8 @@ class DeployFixture(Fixture):
         stub.write_text(r'''
 import json, os, pathlib, subprocess, sys, time
 name, *args = sys.argv[1:]
+if name == "publish" and args[:1] == ["--ensure-origin"]:
+    name = "ensure-origin"
 home = pathlib.Path(os.environ["HOME"])
 if name == "status":
     with (home / "status-requests").open("a") as log:
@@ -118,6 +120,7 @@ if name == "place" and "--report" in args:
     run = json.loads(os.environ["RESUME_RUN"])
     pathlib.Path(args[args.index("--report")+1]).write_text(json.dumps({
         "backup": str(backup), "pid": "4321", "sessions_at_restart": [run["session"]],
+        "dev_origin_record": "written" if "--dev-origin-repo" in args else "skipped",
         "active_runs_at_restart": [run],
         "client_backups": {client: str(home / (client + ".rollback")) for client in ("broca-session",)},
         "restart_ready_at_ms": time.time_ns() // 1_000_000 - 70_000,
@@ -188,18 +191,24 @@ class DeployTests(DeployFixture):
         self.assertIn("STAGING FAILED", result.stderr)
         self.assertEqual(self.steps(), ["stage"])
 
+    def test_origin_push_failure_stops_before_placement(self):
+        result = self.deploy(FAIL_STEP="ensure-origin")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("could not put the deploy commit on origin; nothing placed or restarted", result.stderr)
+        self.assert_gated_steps(["ensure-origin"])
+
     def test_failed_placement_stops_before_verification_and_acceptance(self):
         result = self.deploy(FAIL_STEP="place")
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("PLACEMENT/RESTART FAILED", result.stderr)
-        self.assert_gated_steps(["place"])
+        self.assert_gated_steps(["ensure-origin", "place"])
         self.assertIn("Rollback:", result.stderr)
 
     def test_failed_acceptance_prints_executable_rollback_command(self):
         result = self.deploy(FAIL_STEP="accept")
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("LIVE ACCEPTANCE FAILED", result.stderr)
-        self.assert_gated_steps(["place", "verify", "accept"])
+        self.assert_gated_steps(["ensure-origin", "place", "verify", "accept"])
         command = next(line.removeprefix("Rollback: ") for line in result.stderr.splitlines()
                        if line.startswith("Rollback: "))
         (self.events).unlink()
@@ -209,26 +218,27 @@ class DeployTests(DeployFixture):
         self.assertEqual(self.records()[0][1], ["--staged", str(self.home / "rollback copy"),
                          "--session-staged", str(self.home / "broca-session.rollback"),
                          "--dest", str(self.home / ".local/share/cortexkit/bin/ck-broca"),
-                         "--restart", "--live-approved"])
+                          "--restart", "--live-approved", "--dev-origin-repo", str(self.root)])
 
     def test_verify_failure_prints_rollback_and_never_accepts(self):
         result = self.deploy(FAIL_STEP="verify")
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("LIVE VERIFICATION FAILED", result.stderr)
         self.assertIn("Rollback:", result.stderr)
-        self.assert_gated_steps(["place", "verify"])
+        self.assert_gated_steps(["ensure-origin", "place", "verify"])
 
     def test_missing_built_session_is_a_loud_acceptance_failure(self):
         result = self.deploy(MISSING_CLIENT="1")
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("LIVE ACCEPTANCE FAILED", result.stderr)
         self.assertIn("Rollback:", result.stderr)
-        self.assert_gated_steps(["place", "verify"])
+        self.assert_gated_steps(["ensure-origin", "place", "verify"])
 
     def test_acceptance_waits_out_a_module_still_starting(self):
         result = self.deploy(WARMING_ACCEPTS="2", BROCA_DEPLOY_WARMING_RETRY_SECS="0")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assert_gated_steps(["place", "verify", "accept", "accept", "accept", "worker-accept", "scoped-accept", "publish"])
+        self.assert_gated_steps(["ensure-origin", "place", "verify", "accept", "accept", "accept",
+                                 "worker-accept", "scoped-accept", "publish"])
         self.assertIn("still starting (module_warming)", result.stdout)
 
     def test_acceptance_failure_other_than_warming_is_not_retried(self):
@@ -248,7 +258,7 @@ class DeployTests(DeployFixture):
     def test_failed_worker_admission_never_publishes(self):
         result = self.deploy(FAIL_STEP="worker-accept")
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
-        self.assert_gated_steps(["place", "verify", "accept", "worker-accept"])
+        self.assert_gated_steps(["ensure-origin", "place", "verify", "accept", "worker-accept"])
         self.assertIn("WORKER ADMISSION ACCEPTANCE FAILED", result.stderr)
         self.assertIn("Rollback:", result.stderr)
 
@@ -256,8 +266,11 @@ class DeployTests(DeployFixture):
         result = self.deploy("--live-approved")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         records = dict(self.records())
-        self.assert_gated_steps(["place", "verify", "accept", "worker-accept", "scoped-accept", "publish"])
+        self.assert_gated_steps(["ensure-origin", "place", "verify", "accept", "worker-accept", "scoped-accept", "publish"])
         self.assertEqual(records["stage"], ["--marker", "new marker", "--control", "known control"])
+        self.assertEqual(records["ensure-origin"], ["--ensure-origin", self.sha, "0.0.2"])
+        repo_arg = records["place"].index("--dev-origin-repo")
+        self.assertEqual(records["place"][repo_arg + 1], str(self.root))
         self.assertIn("--restart", records["place"])
         self.assertIn("--live-approved", records["place"])
         self.assertIn(hashlib.sha256(b"signed release").hexdigest(), records["verify"])
@@ -278,6 +291,7 @@ class DeployTests(DeployFixture):
         result = self.deploy("--live-approved", "--no-publish")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assert_gated_steps(["place", "verify", "accept", "worker-accept", "scoped-accept"])
+        self.assertNotIn("--dev-origin-repo", dict(self.records())["place"])
         self.assertNotIn("publish", self.steps())
         self.assertIn(f"scripts/tag-when-green.sh {self.sha} 0.0.2", result.stdout)
         self.assertNotIn("CI log", result.stdout)
@@ -293,6 +307,7 @@ class DeployTests(DeployFixture):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         [(_, stage)] = [record for record in self.records() if record[0] == "stage"]
         self.assertEqual(stage[stage.index("--features") + 1], "heap-profile")
+        self.assertNotIn("ensure-origin", self.steps())
         self.assertNotIn("publish", self.steps())
         self.assertNotIn("tag-when-green", result.stdout)
         self.assertIn("never published", result.stdout)
@@ -343,6 +358,28 @@ raise SystemExit(int(os.environ.get("CI_EXIT", "0")))
         self.assertEqual(self.git("rev-parse", "HEAD"), self.sha)
         self.assertEqual(self.git("symbolic-ref", "--short", "HEAD"), "master")
         self.assertEqual(self.git("status", "--porcelain"), self.initial_status)
+
+    def test_ensure_origin_pushes_exact_sha_without_starting_publication(self):
+        result = self.run_script("tag-when-green.sh", "--ensure-origin", self.sha, "0.0.2")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        ref = f"refs/heads/train/deploy-{self.sha}"
+        self.assertEqual(self.remote(ref), f"{self.sha}\t{ref}")
+        self.assertEqual(self.remote("refs/heads/master"), f"{self.base}\trefs/heads/master")
+        self.assertEqual(self.remote("refs/tags/v0.0.2"), "")
+        self.assertFalse(self.events.exists(), "CI watcher must not run while ensuring origin")
+        self.assert_checkout_untouched()
+
+        result = self.publish()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("already a branch head on origin; watching its CI run", result.stdout)
+        self.assertEqual(self.records()[0]["sha"], self.sha)
+
+    def test_ensure_origin_respects_an_existing_origin_branch_head(self):
+        self.git("push", "-q", "origin", f"{self.sha}:refs/heads/train/train-0002")
+        result = self.run_script("tag-when-green.sh", "--ensure-origin", self.sha, "0.0.2")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.remote(f"refs/heads/train/deploy-{self.sha}"), "")
+        self.assertFalse(self.events.exists(), "CI watcher must not run while ensuring origin")
 
     def test_red_ci_never_advances_master_or_publishes_tag(self):
         result = self.publish(CI_EXIT="1")

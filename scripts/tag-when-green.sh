@@ -1,24 +1,29 @@
 #!/usr/bin/env bash
 # Publish immutable deployed bytes without rebasing or modifying the checked-out branch.
 # Usage: scripts/tag-when-green.sh <sha> <version> (detaches and prints its log path)
+#        scripts/tag-when-green.sh --ensure-origin <sha> <version> (branch only, no CI watch)
 set -euo pipefail
 umask 077
 if [ "${1:-}" = --watch ]; then
   [ "$#" -eq 4 ] || { echo "tag-when-green: invalid worker invocation" >&2; exit 2; }
   ROOT="$2"; shift 2
-  worker=1
+  mode=watch
 else
   ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-  worker=0
+  mode=detach
+  if [ "${1:-}" = --ensure-origin ]; then
+    mode=ensure-origin
+    shift
+  fi
 fi
 cd "$ROOT"
-[ "$#" -eq 2 ] || { echo "usage: scripts/tag-when-green.sh <sha> <version>" >&2; exit 2; }
+[ "$#" -eq 2 ] || { echo "usage: scripts/tag-when-green.sh [--ensure-origin] <sha> <version>" >&2; exit 2; }
 sha="$(git rev-parse --verify "$1^{commit}")"
 version="$2"
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "tag-when-green: invalid version '$version'" >&2; exit 2; }
 committed_version="$(git show "$sha:Cargo.toml" | awk -F'"' '/^version = "/ {print $2; exit}')"
 [ "$version" = "$committed_version" ] || { echo "tag-when-green: version does not match $sha" >&2; exit 2; }
-if [ "$worker" -eq 0 ]; then
+if [ "$mode" = detach ]; then
   logs="$HOME/.local/state/cortexkit/broca/deploys"
   mkdir -p "$logs"
   log="${TAG_WHEN_GREEN_LOG:-$(mktemp "$logs/ci-${sha:0:8}.XXXXXX")}"
@@ -59,11 +64,16 @@ ref="refs/heads/train/deploy-$sha"
 # whole CI again on the same bytes; on 1 Dec 2026 repeat runs like that helped use up the
 # repository's API budget and turned three runs red.
 if git ls-remote --heads origin | awk -v sha="$sha" '$1 == sha { found = 1 } END { exit !found }'; then
-  echo "tag-when-green: $sha is already a branch head on origin; watching its CI run"
+  if [ "$mode" = watch ]; then
+    echo "tag-when-green: $sha is already a branch head on origin; watching its CI run"
+  else
+    echo "tag-when-green: $sha is already a branch head on origin"
+  fi
 else
   echo "tag-when-green: pushing $sha to $ref"
   git push origin "$sha:$ref"
 fi
+if [ "$mode" = ensure-origin ]; then exit 0; fi
 # The ref is immutable: an existing CI run for this exact SHA is also valid on retry.
 bash "$ROOT/scripts/watch-ci.sh" "$sha"
 # The Windows native release suites run in their own workflow, not in ci.yml, and a published

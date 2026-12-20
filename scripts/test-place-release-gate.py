@@ -705,7 +705,8 @@ class PlacementGateTests(GateBase):
         stub_binary(self.staged, features=[], signed="adhoc,runtime")
         restarted = self.tmp / "restarted"
         ck = self.fake_bin / "ck"
-        ck.write_text(FAKE_CK_HEALTH + (f'touch "{restarted}"\n' if new_pid else 'exit 0\n'))
+        ck.write_text(FAKE_CK_HEALTH + '[ "$1 $2 $3" = "module restart broca" ] || exit 0\n'
+                      + (f'touch "{restarted}"\n' if new_pid else 'exit 0\n'))
         ck.chmod(0o755)
         (self.fake_bin / "ps").write_text(f'''#!/usr/bin/env python3
 from pathlib import Path
@@ -720,8 +721,113 @@ if Path({str(restarted)!r}).exists() and not {right_inode!r}: inode = 1
 print("COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME")
 print(f"ck-broca 4243 user txt REG 1 1 {{inode}} {self.dest}")
 ''')
-        return dict(PLACE_RELEASE_CK=str(ck), BROCA_TEST_BIN=str(self.dest),
+        return dict(PLACE_RELEASE_CK=str(ck), BROCA_TEST_BIN=str(self.dest), HOME=str(self.tmp / "home"),
                     PLACE_RELEASE_WAIT_SECONDS="0", PLACE_RELEASE_POLL_SECONDS="0")
+
+    def dev_origin_fixture(self, *, refuse=False):
+        env = self.restart_fixture()
+        self.origin_repo = self.tmp / "owner checkout"
+        self.origin_repo.mkdir()
+        self.origin_writer = self.fake_bin / "origin writer"
+        self.origin_call = self.tmp / "origin-call.json"
+        self.origin_report = self.tmp / "placement.json"
+        restarted = self.tmp / "restarted"
+        self.origin_writer.write_text(f'''#!/usr/bin/env python3
+import hashlib, json, os, sys
+from pathlib import Path
+args = sys.argv[1:]
+program = Path(args[args.index("--staged") + 1])
+with open(os.environ["DEV_ORIGIN_CALL"], "x") as log:
+    json.dump({{"args": args, "sha": hashlib.sha256(program.read_bytes()).hexdigest(),
+               "restarted": Path({str(restarted)!r}).exists()}}, log)
+if {refuse!r}:
+    print("REFUSED: program commit is not on origin", file=sys.stderr)
+    sys.exit(2)
+print("fake writer: development record written")
+''')
+        self.origin_writer.chmod(0o755)
+        return dict(env, DEV_ORIGIN_CALL=str(self.origin_call))
+
+    def place_with_dev_origin(self, env: dict[str, str], *args: str, with_repo=True):
+        repo_args = ("--dev-origin-repo", str(self.origin_repo)) if with_repo else ()
+        return self.place(*args, *repo_args, "--dev-origin-writer", str(self.origin_writer),
+                          "--report", str(self.origin_report), **env)
+
+    def test_dev_origin_writer_sees_placed_bytes_before_second_gate_and_restart(self):
+        env = self.dev_origin_fixture()
+        env["PLACE_RELEASE_GATE_CMD"] = 'if [ -f "$DEV_ORIGIN_CALL" ]; then echo with-record; fi'
+        result = self.place_with_dev_origin(env, "--restart")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        call = json.loads(self.origin_call.read_text())
+        self.assertEqual(call["args"], ["broca", "--repo", str(self.origin_repo),
+                                        "--staged", str(self.dest), "--write"])
+        self.assertEqual(call["sha"], hashlib.sha256(self.staged.read_bytes()).hexdigest())
+        self.assertFalse(call["restarted"])
+        self.assertIn("fake writer: development record written", result.stdout)
+        report = json.loads(self.origin_report.read_text())
+        self.assertEqual(report["live_run_snapshot"], "with-record\n")
+        self.assertEqual(report["pid"], "4243")
+        self.assertEqual(report["dev_origin_record"], "written")
+
+    def test_dev_origin_refusal_reports_reason_and_still_restarts(self):
+        result = self.place_with_dev_origin(self.dev_origin_fixture(refuse=True), "--restart")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(self.origin_call.exists())
+        self.assertIn("REFUSED: program commit is not on origin", result.stdout)
+        warnings = [line for line in result.stderr.splitlines() if "WARNING" in line]
+        warning, = warnings
+        self.assertIn("without a development record", warning)
+        self.assertIn("first-party", warning)
+        self.assertIn("program commit is not on origin", warning)
+        report = json.loads(self.origin_report.read_text())
+        self.assertEqual(report["pid"], "4243")
+        self.assertEqual(report["dev_origin_record"], "refused")
+
+    def test_dev_origin_without_repo_skips_writer(self):
+        result = self.place_with_dev_origin(self.dev_origin_fixture(), "--restart", with_repo=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(self.origin_call.exists())
+        report = json.loads(self.origin_report.read_text())
+        self.assertEqual(report["pid"], "4243")
+        self.assertEqual(report["dev_origin_record"], "skipped")
+
+    def test_dev_origin_without_restart_skips_writer(self):
+        result = self.place_with_dev_origin(self.dev_origin_fixture())
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.dest.read_bytes(), self.staged.read_bytes())
+        self.assertFalse(self.origin_call.exists())
+        report = json.loads(self.origin_report.read_text())
+        self.assertIsNone(report["pid"])
+        self.assertEqual(report["dev_origin_record"], "skipped")
+
+    def test_dev_origin_missing_writer_warns_and_still_restarts(self):
+        env = self.dev_origin_fixture()
+        self.origin_writer.unlink()
+        result = self.place_with_dev_origin(env, "--restart")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn(f"writer not found or not executable: {self.origin_writer}", result.stderr)
+        report = json.loads(self.origin_report.read_text())
+        self.assertEqual(report["pid"], "4243")
+        self.assertEqual(report["dev_origin_record"], "refused")
+
+    def test_dev_origin_restart_only_skips_writer_without_verified_placement(self):
+        result = self.place_with_dev_origin(self.dev_origin_fixture(), "--restart-only")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.dest.read_bytes(), self.deployed_bytes)
+        self.assertFalse(self.origin_call.exists())
+        report = json.loads(self.origin_report.read_text())
+        self.assertEqual(report["pid"], "4243")
+        self.assertEqual(report["dev_origin_record"], "skipped")
+
+    def test_dev_origin_outcome_survives_second_gate_refusal(self):
+        env = self.dev_origin_fixture()
+        env["PLACE_RELEASE_GATE_CMD"] = '[ ! -f "$DEV_ORIGIN_CALL" ]'
+        result = self.place_with_dev_origin(env, "--restart")
+        self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
+        self.assertFalse((self.tmp / "restarted").exists())
+        report = json.loads(self.origin_report.read_text())
+        self.assertIsNone(report["pid"])
+        self.assertEqual(report["dev_origin_record"], "written")
 
     def fact_writer(self) -> str:
         """Python source a fake `ck` runs to write export facts the way a run's end writes them."""

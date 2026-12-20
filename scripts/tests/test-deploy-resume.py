@@ -23,7 +23,8 @@ class DeployResumeTests(fixture.DeployFixture):
         }))
 
     def placement_report(self):
-        path = dict(self.records())["place"][-1]
+        args = dict(self.records())["place"]
+        path = args[args.index("--report") + 1]
         return json.loads(Path(path).read_text())
 
     def assert_status_request(self):
@@ -101,7 +102,9 @@ class DeployResumeTests(fixture.DeployFixture):
         result = self.deploy(FAIL_STEP="verify", RUN_STATUS_REPLY='{"result": {"state": "interrupted"}}')
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("LIVE VERIFICATION FAILED", result.stderr)
-        self.assertEqual(self.placement_report()["sessions_failed_after_resume"], [self.address])
+        report = self.placement_report()
+        self.assertEqual(report["sessions_failed_after_resume"], [self.address])
+        self.assertEqual(report["dev_origin_record"], "written")
 
 
 class ResumeSettleTests(unittest.TestCase):
