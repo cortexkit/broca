@@ -3269,6 +3269,11 @@ async fn new_source_with_plane(
             ),
             "{result:?}"
         );
+        assert!(
+            writer.records.is_empty(),
+            "the refused resume wrote records"
+        );
+        assert!(sent_requests(&provider).is_empty());
         return Source {
             outcome: Outcome {
                 records: Vec::new(),
@@ -13441,6 +13446,8 @@ async fn a_repeated_id_beside_a_held_call_waits_for_the_held_result() {
     assert_eq!(end, RunFinishReason::Completed);
 }
 
+#[path = "differential/saved_held_results.rs"]
+mod saved_held_results;
 #[path = "differential/tool_routes_holds.rs"]
 mod tool_routes_holds;
 

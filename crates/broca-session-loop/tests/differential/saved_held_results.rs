@@ -1,0 +1,312 @@
+use super::*;
+use broca_protocol::content::ResultCut;
+use broca_session_store::fold::operations::Resolution;
+use broca_session_store::record::{CallOutcome, HarnessFrozen, HarnessHeldResult, HarnessThawed};
+
+const SAVED: &str = "saved result for c2";
+
+async fn parked_batch() -> (Scenario, Source) {
+    let tools = vec![tool("hold", ExecutionMode::Parallel)];
+    let scenario = Scenario {
+        input: vec![user("hold both")],
+        manifest: Some(hooked_manifest_with(&tools, &["hold"])),
+        tools,
+        stop_when: Vec::new(),
+        steps: vec![
+            answer(
+                "a1",
+                vec![
+                    call("c1", "hold", json!({"job": 1})),
+                    call("c2", "hold", json!({"job": 2})),
+                ],
+                FinishReason::ToolCalls,
+            ),
+            text_step("a2", "done"),
+        ],
+    };
+    let source = new_source(&scenario, None, scenario.steps[..1].to_vec()).await;
+    assert_eq!(
+        resolution_of(&source.records),
+        Resolution::ProviderHeld(vec![ToolCallId("c1".into()), ToolCallId("c2".into())]),
+    );
+    (scenario, source)
+}
+
+fn uncaptured_media() -> broca_protocol::MediaRef {
+    broca_protocol::MediaRef {
+        kind: broca_protocol::MediaKind::Image,
+        mime: "image/png".into(),
+        byte_size: 10,
+        sha256: "ab".repeat(32),
+        width: Some(1),
+        height: Some(1),
+    }
+}
+
+fn saved_payload() -> ToolResult {
+    ToolResult {
+        tool_call_id: ToolCallId("c2".into()),
+        output: ToolOutput::Parts {
+            parts: vec![
+                ToolOutputPart::Text { text: SAVED.into() },
+                // A reference alone is not evidence this call produced the bytes.
+                ToolOutputPart::Media {
+                    media: uncaptured_media(),
+                },
+            ],
+        },
+        is_error: false,
+        cut: Some(ResultCut::new(1, 4)),
+        provider_error_code: None,
+    }
+}
+
+async fn reopen(start: &Start) -> Session<&MemoryBackend> {
+    Session::load(
+        start.snapshot.as_ref().expect("a durable cut"),
+        SessionAddr("0123456789abcdef".into()),
+        &SessionTriple {
+            project_root: "/project".into(),
+            harness: "differential".into(),
+            session: "s1".into(),
+        },
+        &DeploymentKey::new(1, &[7; 32]),
+    )
+    .await
+    .expect("the committed log reopens")
+}
+
+async fn seed(source: &Source, thawed: bool) -> Start {
+    let mut start = source.cut(source.records.len());
+    let mut session = reopen(&start).await;
+    let run = session.operations.run.as_ref().unwrap();
+    let held = run.open_batch.as_ref().unwrap().held_reply(1).unwrap();
+    let mut records = vec![
+        Record::HarnessFrozen(HarnessFrozen {
+            move_id: "move".into(),
+            request_key: "freeze".into(),
+        }),
+        Record::HarnessHeldResult(Arc::new(HarnessHeldResult {
+            run_id: run.run_id.clone(),
+            batch_id: held.batch_id.clone(),
+            tool_call_id: held.tool_call_id.clone(),
+            module: held.module.clone(),
+            call_key: held.call_key.clone(),
+            event_id: "late-event".into(),
+            result: saved_payload(),
+        })),
+    ];
+    if thawed {
+        records.push(Record::HarnessThawed(HarnessThawed {
+            move_id: "move".into(),
+            request_key: "thaw".into(),
+        }));
+    }
+    session.append(&records, true).await.unwrap();
+    drop(session);
+    start.records.extend(records);
+    start
+}
+
+fn result_of<'a>(records: &'a [Record], id: &str) -> &'a ToolResult {
+    let mut replies = records.iter().filter_map(|record| match record {
+        Record::ToolReply(reply) if reply.result.tool_call_id.0 == id => Some(&reply.result),
+        _ => None,
+    });
+    let result = replies.next().expect("one ordinary reply");
+    assert!(replies.next().is_none());
+    assert_eq!(
+        records
+            .iter()
+            .filter(|record| matches!(record, Record::ToolOutcome(outcome) if outcome.tool_call_id.0 == id))
+            .count(),
+        1,
+        "one ordinary outcome for {id}",
+    );
+    result
+}
+
+fn assert_no_dispatch(log: &[String]) {
+    assert!(
+        !log.iter().any(|entry| entry.starts_with("dispatch")),
+        "a held call was sent again: {log:?}"
+    );
+}
+
+#[tokio::test]
+async fn thawed_saved_held_result_settles_without_waiting_and_reopens_once() {
+    let (scenario, source) = parked_batch().await;
+    let plane = scenario.plane();
+    let start = seed(&source, true).await;
+    let partial = Box::pin(new_source_with_plane(
+        &scenario,
+        Some(start),
+        vec![],
+        &plane,
+    ))
+    .await;
+    assert_eq!(
+        resolution_of(&partial.records),
+        Resolution::ProviderHeld(vec![ToolCallId("c1".into())]),
+    );
+    let log = plane.log();
+    assert_no_dispatch(&log);
+    assert!(log.iter().any(|entry| entry == "held_wait c1"), "{log:?}");
+    assert!(!log.iter().any(|entry| entry == "held_wait c2"), "{log:?}");
+    assert_eq!(
+        log.iter()
+            .filter(|entry| *entry == "terminal_synced c2")
+            .count(),
+        1
+    );
+    assert_eq!(
+        outcome_of(&partial.records, "c2"),
+        Some(CallOutcome::Completed)
+    );
+    let saved = result_of(&partial.records, "c2");
+    assert_eq!(saved.cut, saved_payload().cut);
+    let rendered = saved.output.model_text();
+    assert_eq!(rendered.matches(SAVED).count(), 1);
+    assert_eq!(rendered.matches("[checked by the harness hook]").count(), 1);
+    let provenance = broca_protocol::content::media_not_shown_marker(
+        &uncaptured_media(),
+        broca_protocol::MediaMarkerReason::Provenance,
+    );
+    assert!(rendered.contains(&provenance), "{rendered}");
+
+    // Crash just after the ordinary outcome, before the next pause record.
+    let barrier = partial
+        .batch_ends
+        .iter()
+        .copied()
+        .find(|&end| outcome_of(&partial.records[..end], "c2").is_some())
+        .expect("the saved call settled in its own append");
+    let cut = partial.cut(barrier);
+    let reopened = reopen(&cut).await;
+    let batch = reopened
+        .operations
+        .run
+        .as_ref()
+        .unwrap()
+        .open_batch
+        .as_ref()
+        .unwrap();
+    assert!(batch.saved_held_result(1).is_none());
+    drop(reopened);
+
+    let plane = scenario.plane();
+    plane.held.deposit(&ToolCallId("c1".into()));
+    let resumed = Box::pin(new_source_with_plane(
+        &scenario,
+        Some(cut),
+        scenario.steps[1..].to_vec(),
+        &plane,
+    ))
+    .await;
+    assert_eq!(run_end_of(&resumed).reason, RunFinishReason::Completed);
+    assert_eq!(result_of(&resumed.records, "c2"), saved);
+    let log = plane.log();
+    assert_no_dispatch(&log);
+    assert!(!log
+        .iter()
+        .any(|entry| matches!(entry.as_str(), "held_wait c2" | "terminal_synced c2")));
+    let [request] = resumed.outcome.requests.as_slice() else {
+        panic!("expected one request after the batch closed");
+    };
+    let prompt = serde_json::to_string(&request.prompt).unwrap();
+    assert!(prompt.find("late result for c1").unwrap() < prompt.find(SAVED).unwrap());
+
+    // Ordinary held waits still take their own provider deposits and produce the same results.
+    let control = scenario.plane();
+    control.held.deposit(&ToolCallId("c1".into()));
+    control.held.deposits.lock().unwrap().push(saved_payload());
+    let ordinary = Box::pin(new_source_with_plane(
+        &scenario,
+        Some(source.cut(source.records.len())),
+        scenario.steps[1..].to_vec(),
+        &control,
+    ))
+    .await;
+    assert_eq!(run_end_of(&ordinary).reason, RunFinishReason::Completed);
+    let log = control.log();
+    for id in ["c1", "c2"] {
+        assert!(log
+            .iter()
+            .any(|entry| entry.strip_prefix("held_wait ") == Some(id)));
+        assert_eq!(
+            result_of(&ordinary.records, id),
+            result_of(&resumed.records, id)
+        );
+    }
+    assert_no_dispatch(&log);
+}
+
+#[tokio::test]
+async fn cancellation_closes_a_saved_held_result_without_delivering_it() {
+    let (scenario, source) = parked_batch().await;
+    let start = seed(&source, true).await;
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let plane = scenario.plane();
+    let closed = TEST_CANCEL
+        .scope(
+            cancel,
+            Box::pin(new_source_with_plane(
+                &scenario,
+                Some(start),
+                vec![],
+                &plane,
+            )),
+        )
+        .await;
+    assert_eq!(run_end_of(&closed).reason, RunFinishReason::Cancelled);
+    assert!(closed.outcome.requests.is_empty());
+    let log = plane.log();
+    assert_no_dispatch(&log);
+    assert!(
+        !log.iter().any(|entry| entry.starts_with("held_wait")),
+        "{log:?}"
+    );
+    assert_eq!(
+        log.iter()
+            .filter(|entry| *entry == "terminal_synced c2")
+            .count(),
+        1
+    );
+
+    let cut = closed.cut(closed.records.len());
+    let reopened = new_source(&scenario, Some(cut), vec![]).await;
+    assert_eq!(run_end_of(&reopened).reason, RunFinishReason::Cancelled);
+    assert!(reopened.outcome.requests.is_empty());
+    assert!(reopened.outcome.calls.is_empty());
+    assert_eq!(
+        outcome_of(&reopened.records, "c2"),
+        Some(CallOutcome::Interrupted)
+    );
+    let result = result_of(&reopened.records, "c2");
+    assert!(result.is_error);
+    assert!(!result.output.model_text().contains(SAVED));
+}
+
+#[tokio::test]
+async fn frozen_saved_held_result_refuses_resume_before_touching_the_batch() {
+    let (scenario, source) = parked_batch().await;
+    let start = seed(&source, false).await;
+    let plane = scenario.plane();
+    EXPECT_UNSUPPORTED
+        .scope(
+            true,
+            Box::pin(new_source_with_plane(
+                &scenario,
+                Some(start),
+                vec![],
+                &plane,
+            )),
+        )
+        .await;
+    assert!(
+        plane.log().is_empty(),
+        "the frozen run touched its tools: {:?}",
+        plane.log()
+    );
+}

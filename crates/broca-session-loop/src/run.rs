@@ -541,6 +541,19 @@ where
     P: Provider,
     T: ToolPlane,
 {
+    // The actor schedules resumes after thaw. Refuse an early wake before touching the run.
+    let operations = writer.operations();
+    if operations.harness_freeze.is_some()
+        && operations
+            .run
+            .as_ref()
+            .and_then(|run| run.open_batch.as_ref())
+            .is_some_and(|batch| {
+                (0..batch.calls.len()).any(|position| batch.saved_held_result(position).is_some())
+            })
+    {
+        return Err(dispatch::FROZEN_HELD_RESUME);
+    }
     let timing = RestartTiming::from_run(&seams.bind, writer.operations().run.as_ref());
     let mut transport = crate::transport::Guard::for_run(writer, seams.provider, &seams.bind);
     if let Some(run) = writer.operations().run.as_ref() {
@@ -1081,8 +1094,8 @@ where
     let finished = match resolution {
         Resolution::Idle(reason) => finish_idle(writer, seams, &admission, reason).await,
         Resolution::Interrupted(_) => close_interrupted(writer, seams, &admission, None).await,
-        // A held call's late result arrived: the run goes on from its open batch, waiting on
-        // each held call again rather than sending it.
+        // A held call's late result arrived: the run goes on from its open batch, taking saved
+        // results or waiting on the provider rather than sending any held call again.
         Resolution::Resume
         | Resolution::ProviderHeld(_)
         | Resolution::Paused(
