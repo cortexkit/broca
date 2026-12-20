@@ -2041,16 +2041,20 @@ async fn meta_muse_oauth_uses_responses_bearer_and_subscription_billing() {
         "the run's start freezes the key, so a resume renders the same scope"
     );
 
-    // The run's spend fact is written when the run ends, which the client may report first.
+    // The run's segment fact is written when the run ends, which the client may report first,
+    // and the attempt's fact is written earlier, when its request ends. Wait for the segment, so
+    // a read between the two writes doesn't find only the attempt.
     let state_root = daemon.broca_state_root();
-    let facts = broca_test_support::wait_until("the Meta run's spend fact", || async {
+    let facts = broca_test_support::wait_until("the Meta run's segment fact", || async {
         let facts: Vec<serde_json::Value> = super::stored_log::stored_spend_facts(&state_root)
             .into_iter()
             .filter(|fact| fact["run_id"] == admission.run_id.as_str())
             .collect();
-        (!facts.is_empty())
+        facts
+            .iter()
+            .any(|fact| fact["kind"] != "model_attempt")
             .then_some(facts)
-            .ok_or_else(|| "no spend fact yet".to_owned())
+            .ok_or_else(|| "no segment fact yet".to_owned())
     })
     .await;
     // One segment for the turn, and one `model_attempt` fact for its one provider request,
