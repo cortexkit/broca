@@ -64,7 +64,7 @@ impl SavedHeldWake {
         if actor.run.is_some() {
             self.in_flight = Some(pending);
         } else {
-            self.retry_if_unchanged(actor, pending);
+            self.rearm_after_attempt(actor, pending);
         }
     }
 
@@ -74,30 +74,33 @@ impl SavedHeldWake {
         end: Result<StoreRunEnd, tokio::task::JoinError>,
     ) {
         let attempted = self.in_flight.take();
-        let failed = attempted.is_some() && end.as_ref().map_or(true, |end| end.result.is_err());
         actor.finish_run(end).await;
         if let Some(pending) = attempted {
-            if failed {
-                self.retry_if_unchanged(actor, pending);
-            } else {
-                self.clear_retry();
-            }
+            self.rearm_after_attempt(actor, pending);
         }
     }
 
-    fn retry_if_unchanged<B: SessionBackend + Send + Sync + 'static>(
+    fn rearm_after_attempt<B: SessionBackend + Send + Sync + 'static>(
         &mut self,
         actor: &StoreActor<B>,
         pending: usize,
     ) {
-        if actor.ready_saved_held_count() == Some(pending) {
-            // Like local account-limit admission checks, back off from 30 seconds to ten minutes.
-            self.failed_attempts = self.failed_attempts.saturating_add(1);
-            let seconds = (30 << (self.failed_attempts - 1).min(5)).min(600);
-            self.retry_at = Some(Instant::now() + std::time::Duration::from_secs(seconds));
-        } else {
+        let Some(remaining) = actor.ready_saved_held_count() else {
             self.clear_retry();
+            return;
+        };
+        if remaining < pending {
+            // A synced terminal removed a saved answer. Take the next answer on the same
+            // readiness signal; each immediate retry must shrink the remaining work.
+            self.clear_retry();
+            self.attempted = 0;
+            return;
         }
+        // A refusal or a park without a terminal gets the same bounded backoff as local
+        // account-limit admission checks (30 seconds to ten minutes).
+        self.failed_attempts = self.failed_attempts.saturating_add(1);
+        let seconds = (30 << (self.failed_attempts - 1).min(5)).min(600);
+        self.retry_at = Some(Instant::now() + std::time::Duration::from_secs(seconds));
     }
 
     fn clear_retry(&mut self) {

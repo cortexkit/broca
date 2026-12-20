@@ -1,5 +1,5 @@
 use super::*;
-use crate::actor::{CancelOutcome, LineageCmd};
+use crate::actor::{CancelOutcome, LineageCmd, SendPlan};
 use crate::held_slots::{HeldReleaseTransport, HeldReleases, HeldWithdrawal};
 use broca_core::tool_plane::{
     HeldRelease, HeldReleaseDelivery, HeldReleaseGuard, LateResultRegistration,
@@ -46,7 +46,7 @@ async fn saved_record(side: &Side, at: usize, result: ToolResult) -> Record {
         tool_call_id: held.tool_call_id.clone(),
         module: held.module.clone(),
         call_key: held.call_key.clone(),
-        event_id: "synthetic-event".into(),
+        event_id: format!("synthetic-event-{at}"),
         result,
     }))
 }
@@ -714,7 +714,10 @@ async fn saved_held_sibling_settles_without_releasing_it_or_hiding_the_unsaved_s
 const HOOK: &str = " [post tool hook]";
 
 #[derive(Default)]
-struct PostTool(AtomicUsize);
+struct PostTool {
+    calls: AtomicUsize,
+    fail_at: Option<usize>,
+}
 
 #[async_trait]
 impl broca_core::hooks::HookPlane for PostTool {
@@ -729,7 +732,12 @@ impl broca_core::hooks::HookPlane for PostTool {
             call.subject,
             cortexkit_role_step_transform_provider::hook::Subject::PostTool { .. }
         ));
-        self.0.fetch_add(1, Ordering::SeqCst);
+        let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        assert_ne!(
+            self.fail_at,
+            Some(call),
+            "injected saved-result task failure"
+        );
         Ok(broca_core::hooks::HookAnswer::Ops {
             ops: vec![
                 serde_json::from_value(json!({"op":"append","block":0,"text":HOOK})).unwrap(),
@@ -738,12 +746,9 @@ impl broca_core::hooks::HookPlane for PostTool {
     }
 }
 
-#[tokio::test]
-async fn saved_held_fidelity_matches_ordinary_result_cut_media_order_and_hooks() {
-    use broca_protocol::content::{ResultCut, ToolOutputPart};
+fn hooked_reads_plan() -> SendPlan {
     use broca_records::record::{FrozenDeclaration, OpaqueJson};
 
-    let source = Side::new(true, Cipher::None, vec![release::two_reads("m1")]).await;
     let mut plan = release::plan();
     let manifest = Arc::make_mut(plan.manifest.as_mut().unwrap());
     let mut body: Value = serde_json::from_str(manifest.plan.as_json_text()).unwrap();
@@ -755,12 +760,107 @@ async fn saved_held_fidelity_matches_ordinary_result_cut_media_order_and_hooks()
         answer: OpaqueJson::from_json_text(json!({"subscriptions": subscriptions}).to_string())
             .unwrap(),
     });
+    plan
+}
+
+#[tokio::test]
+async fn saved_held_partial_progress_retries_the_remaining_answer_on_the_same_actor() {
+    let source = Side::new(true, Cipher::None, vec![release::two_reads("m1")]).await;
     assert!(source
         .executor
         .hooks
         .set(Arc::new(PostTool::default()))
         .is_ok());
-    let started = release::send(&source, "r1", release::person("start"), Some(plan), false).await;
+    let started = release::send(
+        &source,
+        "r1",
+        release::person("start"),
+        Some(hooked_reads_plan()),
+        false,
+    )
+    .await;
+    assert!(matches!(started, SendOutcome::Active { .. }), "{started:?}");
+    source.idle().await;
+
+    let side = source.restarted().await;
+    seed(
+        &side,
+        &[
+            freeze(),
+            saved_record(&source, 0, answer("c1")).await,
+            saved_record(&source, 1, answer("c2")).await,
+            thaw(),
+        ],
+    )
+    .await;
+    let hooks = Arc::new(PostTool {
+        fail_at: Some(2),
+        ..Default::default()
+    });
+    assert!(side.executor.hooks.set(hooks.clone()).is_ok());
+    let actor = side.registry.actor_for(&side.key).await.unwrap();
+    assert_eq!(attempts(&side), 0);
+    side.registry.enable_restart_resumes();
+    broca_test_support::wait_until(
+        "remaining saved answer continues without a provider wake",
+        || async {
+            match side.executor.provider.inner.calls().len() {
+                1 => Ok(()),
+                calls => Err(format!(
+                    "{} resume attempts; {calls} model requests",
+                    attempts(&side)
+                )),
+            }
+        },
+    )
+    .await;
+    side.idle().await;
+    assert_eq!(
+        side.registry.actor_for(&side.key).await.unwrap().gen,
+        actor.gen
+    );
+    assert_eq!(attempts(&side), 2);
+    assert_eq!(hooks.calls.load(Ordering::SeqCst), 3);
+    assert_eq!(side.executor.tools.0.load(Ordering::SeqCst), 2);
+
+    let (end, calls) = super::super::cancel::terminal(&side).await;
+    assert_eq!(end, "completed");
+    assert_eq!(calls.len(), 2);
+    assert!(calls.iter().all(|call| call["outcome"] == "completed"));
+    let transitions: Vec<_> = records(&side)
+        .await
+        .iter()
+        .filter_map(|record| match record {
+            Record::Resumed(_) => Some("resume"),
+            Record::ToolOutcome(_) => Some("terminal"),
+            _ => None,
+        })
+        .collect();
+    // The first terminal synced before the second hook fault. Only the unfinished call
+    // was taken by the replacement task; neither call was dispatched again.
+    assert_eq!(transitions, ["resume", "terminal", "resume", "terminal"]);
+    assert!(side.registry.stop_and_seal().await);
+    assert!(source.registry.stop_and_seal().await);
+}
+
+#[tokio::test]
+async fn saved_held_fidelity_matches_ordinary_result_cut_media_order_and_hooks() {
+    use broca_protocol::content::{ResultCut, ToolOutputPart};
+
+    let source = Side::new(true, Cipher::None, vec![release::two_reads("m1")]).await;
+    assert!(source
+        .executor
+        .hooks
+        .set(Arc::new(PostTool::default()))
+        .is_ok());
+    let started = release::send(
+        &source,
+        "r1",
+        release::person("start"),
+        Some(hooked_reads_plan()),
+        false,
+    )
+    .await;
     assert!(matches!(started, SendOutcome::Active { .. }), "{started:?}");
     source.idle().await;
 
@@ -807,7 +907,7 @@ async fn saved_held_fidelity_matches_ordinary_result_cut_media_order_and_hooks()
                 .await
                 .iter()
                 .all(|record| !matches!(record, Record::ToolReply(_) | Record::ToolOutcome(_))));
-            assert_eq!(hooks.0.load(Ordering::SeqCst), 0);
+            assert_eq!(hooks.calls.load(Ordering::SeqCst), 0);
             thaw_parked(&side, &actor).await;
         } else {
             deposits.push(side.executor.slots.deposit(
@@ -845,7 +945,7 @@ async fn saved_held_fidelity_matches_ordinary_result_cut_media_order_and_hooks()
             .unwrap();
         }
         side.idle().await;
-        assert_eq!(hooks.0.load(Ordering::SeqCst), 2);
+        assert_eq!(hooks.calls.load(Ordering::SeqCst), 2);
         assert_eq!(side.executor.tools.0.load(Ordering::SeqCst), 2);
         let requests = side.executor.provider.inner.calls();
         assert_eq!(requests.len(), 1);
