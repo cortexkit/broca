@@ -2234,8 +2234,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 false
             }
             #[cfg(test)]
-            LineageCmd::ThawHarnessForTest { thaw, reply } => {
-                let _ = reply.send(self.thaw_harness_for_test(thaw).await);
+            LineageCmd::HarnessTransitionForTest { record, reply } => {
+                let _ = reply.send(self.harness_transition_for_test(*record).await);
                 false
             }
             LineageCmd::Cancel { run_id, at, reply } => {
@@ -4724,7 +4724,7 @@ fn reopen(command: LineageCmd) {
         LineageCmd::ResumeHeld { reply } => drop(reply),
         LineageCmd::AcceptHeldResult { reply, .. } => drop(reply),
         #[cfg(test)]
-        LineageCmd::ThawHarnessForTest { reply, .. } => {
+        LineageCmd::HarnessTransitionForTest { reply, .. } => {
             let _ = reply.send(Err(CLOSING.into()));
         }
         LineageCmd::Send { reply, .. } => {
@@ -4814,8 +4814,8 @@ fn refuse(command: LineageCmd) {
             let _ = reply.send(Err(unserved("a late tool result")));
         }
         #[cfg(test)]
-        LineageCmd::ThawHarnessForTest { reply, .. } => {
-            let _ = reply.send(Err(unserved("a synthetic thaw")));
+        LineageCmd::HarnessTransitionForTest { reply, .. } => {
+            let _ = reply.send(Err(unserved("a synthetic harness transition")));
         }
         LineageCmd::Import { reply, .. } => {
             let _ = reply.send(crate::actor::ImportOutcome::Error(

@@ -111,8 +111,8 @@ pub enum LineageCmd {
         reply: oneshot::Sender<Result<crate::held_slots::HeldIntakeDecision, String>>,
     },
     #[cfg(test)]
-    ThawHarnessForTest {
-        thaw: broca_session_store::record::HarnessThawed,
+    HarnessTransitionForTest {
+        record: Box<broca_session_store::record::Record>,
         reply: oneshot::Sender<Result<(), String>>,
     },
     /// Start a run now (idle) or durably queue it (active). The submission payload stays

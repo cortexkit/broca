@@ -1,4 +1,5 @@
 use super::*;
+use crate::actor::LineageCmd;
 use broca_session_store::backend::{LocalBackend, SessionAddr};
 use broca_session_store::record::{HarnessFrozen, HarnessThawed, Record};
 
@@ -16,6 +17,19 @@ pub(super) fn thaw() -> Record {
         move_id: "move-one".into(),
         request_key: "abort-one".into(),
     })
+}
+
+pub(super) async fn thaw_parked(side: &Side, actor: &crate::registry::ActorHandle) {
+    let (reply, result) = tokio::sync::oneshot::channel();
+    assert!(actor
+        .send(LineageCmd::HarnessTransitionForTest {
+            record: Box::new(thaw()),
+            reply
+        })
+        .await
+        .is_ok());
+    result.await.unwrap().unwrap();
+    assert_eq!(side.registry.slot_state(&side.key), Some("open"));
 }
 
 /// Append at the crash boundary, before the replacement actor takes the writer lease.

@@ -121,7 +121,14 @@ struct HoldingTools(
     std::sync::atomic::AtomicBool,
     std::sync::atomic::AtomicBool,
     std::sync::Mutex<Vec<(ToolCallId, String)>>,
+    std::sync::Mutex<Option<LiveHeld>>,
 );
+
+#[derive(Clone)]
+struct LiveHeld {
+    slots: Arc<HeldSlots>,
+    sibling: RunCut,
+}
 
 #[async_trait]
 impl ToolPlane for HoldingTools {
@@ -144,7 +151,7 @@ impl ToolPlane for HoldingTools {
     }
     async fn dispatch_keyed(
         &self,
-        _: &BatchCtx,
+        ctx: &BatchCtx,
         call: &broca_protocol::ToolCall,
         key: DispatchKey<'_>,
     ) -> DispatchResult {
@@ -158,17 +165,31 @@ impl ToolPlane for HoldingTools {
             .lock()
             .unwrap()
             .push((call.tool_call_id.clone(), key.call_key.to_owned()));
-        key.held_recorder
-            .unwrap()
-            .sync_held(&ProviderHeldReply {
+        let live = self.4.lock().unwrap().clone();
+        if let Some(live) = live.as_ref().filter(|_| call.tool_call_id.0 == "c2") {
+            live.sibling.pause().await;
+            return DispatchResult::Completed(ToolResult {
                 tool_call_id: call.tool_call_id.clone(),
-                call_key: key.call_key.into(),
-                module: "tools".into(),
-                reason: "running".into(),
-                detail_digest: None,
-            })
-            .await
-            .unwrap();
+                output: ToolOutput::Text {
+                    text: "ordinary sibling".into(),
+                },
+                cut: None,
+                provider_error_code: None,
+                is_error: false,
+            });
+        }
+        let reply = ProviderHeldReply {
+            tool_call_id: call.tool_call_id.clone(),
+            call_key: key.call_key.into(),
+            module: "tools".into(),
+            reason: "running".into(),
+            detail_digest: None,
+        };
+        key.held_recorder.unwrap().sync_held(&reply).await.unwrap();
+        if let Some(live) = live {
+            use broca_core::tool_plane::ProviderHeldLifecycle;
+            return live.slots.wait(ctx, call, &reply).await;
+        }
         std::future::pending().await
     }
 
@@ -203,9 +224,31 @@ struct HeldExecutor {
     refuse_restart: std::sync::atomic::AtomicBool,
     saved_resume_attempts: AtomicUsize,
     saved_resume_refusal: std::sync::Mutex<Option<RunError>>,
+    before_resume: std::sync::Mutex<Option<RunCut>>,
+    after_held_pause: std::sync::Mutex<Option<RunCut>>,
     hooks: std::sync::OnceLock<Arc<dyn broca_core::hooks::HookPlane>>,
     signed_out: std::sync::atomic::AtomicBool,
     sign_in_fixture: std::sync::atomic::AtomicBool,
+}
+
+#[derive(Clone, Default)]
+struct RunCut {
+    reached: Arc<Notify>,
+    proceed: Arc<Notify>,
+}
+
+impl RunCut {
+    async fn pause(&self) {
+        self.reached.notify_one();
+        self.proceed.notified().await;
+    }
+
+    async fn wait(&self, name: &str) {
+        broca_test_support::wait_for(name, self.reached.notified(), || {
+            "the run task did not reach its cut".into()
+        })
+        .await;
+    }
 }
 
 impl HeldExecutor {
@@ -284,6 +327,12 @@ impl RunExecutor for HeldExecutor {
                 ))),
             };
         }
+        if mode == StoreRunMode::Resume {
+            let cut = self.before_resume.lock().unwrap().take();
+            if let Some(cut) = cut {
+                cut.pause().await;
+            }
+        }
         control.admitted_context_limit = control.admitted_context_limit.or(req.context_limit);
         control.pause_for_auth_at_start = self.sign_in_error();
         if self.sign_in_fixture.load(Ordering::SeqCst) {
@@ -350,6 +399,12 @@ impl RunExecutor for HeldExecutor {
                 _ => broca_session_loop::run::resume(&mut writer, parts.as_ref(), &seams).await,
             }
             .map_err(StoreRunError::Loop)?;
+            if finished.paused == Some(broca_protocol::PauseReason::ToolHeld) {
+                let cut = self.after_held_pause.lock().unwrap().take();
+                if let Some(cut) = cut {
+                    cut.pause().await;
+                }
+            }
             let pause_as = *self.pause_as.lock().unwrap();
             if let Some(reason) = pause_as {
                 if finished.paused == Some(broca_protocol::PauseReason::AuthRequired) {
@@ -423,6 +478,8 @@ impl Side {
             refuse_restart: false.into(),
             saved_resume_attempts: AtomicUsize::new(0),
             saved_resume_refusal: Default::default(),
+            before_resume: Default::default(),
+            after_held_pause: Default::default(),
             hooks: Default::default(),
             signed_out: false.into(),
             sign_in_fixture: false.into(),
@@ -458,10 +515,13 @@ impl Side {
         Self::at(dir, key, store, cipher, steps, Arc::default(), None).await
     }
     async fn send(&self) {
+        self.send_to(&self.key).await;
+    }
+    async fn send_to(&self, key: &BindIdentity) {
         assert!(matches!(
             self.registry
                 .route_submission_with_order(
-                    &self.key,
+                    key,
                     RunId("r1".into()),
                     request("hello"),
                     RunKind::FreshOrResume,
@@ -1336,6 +1396,8 @@ async fn held_record_boundary_cuts_rejoin_without_redispatch(cipher: Cipher) {
             refuse_restart: false.into(),
             saved_resume_attempts: Default::default(),
             saved_resume_refusal: Default::default(),
+            before_resume: Default::default(),
+            after_held_pause: Default::default(),
             hooks: Default::default(),
             signed_out: false.into(),
             sign_in_fixture: false.into(),
