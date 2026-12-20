@@ -1107,7 +1107,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 None => tokio::select! {
                     biased;
                     _ = seal.cancelled() => return Exit::Stop,
-                    _ = saved_wake.readiness_changed(), if wait_for_saved_readiness => continue,
+                    _ = saved_wake.wait(self.registry.as_ref()), if wait_for_saved_readiness => continue,
                     _ = async { if !spend_due { expiry::wait(spend_deadline, &clock).await; } } => Event::SpendLimit,
                     _ = clock_changes.changed() => continue,
                     _ = async {
@@ -1155,7 +1155,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                         active.writer_gone = true;
                     }
                 }
-                Event::Done(end) => self.finish_run(end).await,
+                Event::Done(end) => saved_wake.finish_run(self, end).await,
                 Event::MediaBuilt(built) => self.media_built(built).await,
                 Event::Warmed(result) => self.finish_warm(result).await,
                 Event::KeptWarm(record) => self.record_kept_warm(*record).await,

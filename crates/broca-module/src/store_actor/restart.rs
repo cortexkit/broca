@@ -166,7 +166,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             || self
                 .registry
                 .as_ref()
-                .is_some_and(|registry| registry.stopping_signal().is_cancelled())
+                .is_some_and(crate::registry::RegistryHandle::is_stopping)
     }
 
     pub(super) fn restart_recovery(&self) -> RestartRecovery {

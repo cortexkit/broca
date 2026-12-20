@@ -247,6 +247,75 @@ async fn saved_held_retryable_and_unclassified_admission_wait_for_another_readin
 }
 
 #[tokio::test]
+async fn saved_held_retries_after_boot_readiness_without_a_second_signal() {
+    use std::time::Duration;
+
+    let source = parked().await;
+    let side = source.restarted().await;
+    seed(
+        &side,
+        &[
+            freeze(),
+            saved_record(&source, 0, answer("c1")).await,
+            thaw(),
+        ],
+    )
+    .await;
+    let actor = side.registry.actor_for(&side.key).await.unwrap();
+    assert_parked(&side).await;
+    *side.executor.saved_resume_refusal.lock().unwrap() =
+        Some(RunError::Transient("dependency waiting".into()));
+
+    // Keep paused time from auto-advancing while the actor and disk operations are pending.
+    let (release, hold) = std::sync::mpsc::channel::<()>();
+    let mut clock_guard = tokio::task::spawn_blocking(move || {
+        hold.recv_timeout(broca_test_support::EVENT_HANG_GUARD)
+    });
+    let stage = std::cell::Cell::new("first admission to be refused");
+    tokio::time::pause();
+    tokio::select! {
+        biased;
+        result = &mut clock_guard => panic!("waiting for {} ({} attempts) exceeded the hang guard: {result:?}", stage.get(), attempts(&side)),
+        () = async {
+            side.registry.enable_restart_resumes();
+            while attempts(&side) == 0
+                || !matches!(side.registry.route_status(&side.key).await, Ok(LineageStatus::Idle))
+            {
+                tokio::task::yield_now().await;
+            }
+            stage.set("the first parked read");
+            assert_parked(&side).await;
+            assert_eq!(attempts(&side), 1);
+
+            stage.set("the parked read before the deadline");
+            tokio::time::advance(Duration::from_secs(29)).await;
+            assert_parked(&side).await;
+            assert_eq!(attempts(&side), 1, "the retry must not start early");
+            tokio::time::advance(Duration::from_secs(1)).await;
+        } => {}
+    }
+    tokio::time::resume();
+    release.send(()).unwrap();
+    clock_guard.await.unwrap().unwrap();
+    // Observe admission without sending a command that might itself wake the actor.
+    broca_test_support::wait_until("the actor's automatic retry", || async {
+        match attempts(&side) {
+            2 => Ok(()),
+            actual => Err(format!("{actual} saved admissions")),
+        }
+    })
+    .await;
+    assert_completed(&side).await;
+    assert_eq!(attempts(&side), 2);
+    assert_eq!(
+        side.registry.actor_for(&side.key).await.unwrap().gen,
+        actor.gen
+    );
+    assert!(side.registry.stop_and_seal().await);
+    assert!(source.registry.stop_and_seal().await);
+}
+
+#[tokio::test]
 async fn saved_held_permanent_admission_refusal_uses_normal_failure_end() {
     let source = parked().await;
     let side = source.restarted().await;

@@ -2,6 +2,8 @@
 
 use super::*;
 use broca_session_store::fold::operations::{Resolution, Run};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 pub(super) fn has_saved_held_result(run: &Run) -> bool {
     run.open_batch.as_ref().is_some_and(|batch| {
@@ -12,6 +14,10 @@ pub(super) fn has_saved_held_result(run: &Run) -> bool {
 pub(super) struct SavedHeldWake {
     readiness: Option<tokio::sync::watch::Receiver<u64>>,
     attempted: u64,
+    in_flight: Option<usize>,
+    retry_at: Option<Instant>,
+    failed_attempts: u8,
+    shutdown: Option<(CancellationToken, CancellationToken)>,
 }
 
 impl SavedHeldWake {
@@ -19,34 +25,102 @@ impl SavedHeldWake {
         Self {
             readiness: registry.map(crate::registry::RegistryHandle::restart_resume_changes),
             attempted: 0,
+            in_flight: None,
+            retry_at: None,
+            failed_attempts: 0,
+            shutdown: None,
         }
     }
 
-    /// Read the durable freeze state on each turn. The turn after a thaw can take the saved
-    /// answer without an external wake. An admission refusal spends only this readiness signal.
+    /// Thaw, fresh readiness or an expired retry delay can take the saved answer without a
+    /// provider wake. Before the first readiness signal, leave admission parked.
     pub(super) async fn resume_if_ready<B: SessionBackend + Send + Sync + 'static>(
         &mut self,
         actor: &mut StoreActor<B>,
     ) {
         if actor.harness_frozen() {
             self.attempted = 0;
-        } else if actor.saved_held_ready() {
-            let generation = self
-                .readiness
-                .as_mut()
-                .map_or(1, |changes| *changes.borrow_and_update());
-            if self.attempted != generation {
-                self.attempted = generation;
-                actor.resume_saved_held().await;
+            self.clear_retry();
+            return;
+        }
+        if actor.run.is_some() {
+            return;
+        }
+        let Some(pending) = actor.ready_saved_held_count() else {
+            self.clear_retry();
+            return;
+        };
+        let generation = self
+            .readiness
+            .as_mut()
+            .map_or(1, |changes| *changes.borrow_and_update());
+        let retry_due = self.retry_at.is_some_and(|at| Instant::now() >= at);
+        if generation == 0 || (self.attempted == generation && !retry_due) {
+            return;
+        }
+        self.attempted = generation;
+        self.retry_at = None;
+        actor.resume_saved_held().await;
+        if actor.run.is_some() {
+            self.in_flight = Some(pending);
+        } else {
+            self.retry_if_unchanged(actor, pending);
+        }
+    }
+
+    pub(super) async fn finish_run<B: SessionBackend + Send + Sync + 'static>(
+        &mut self,
+        actor: &mut StoreActor<B>,
+        end: Result<StoreRunEnd, tokio::task::JoinError>,
+    ) {
+        let attempted = self.in_flight.take();
+        let failed = attempted.is_some() && end.as_ref().map_or(true, |end| end.result.is_err());
+        actor.finish_run(end).await;
+        if let Some(pending) = attempted {
+            if failed {
+                self.retry_if_unchanged(actor, pending);
+            } else {
+                self.clear_retry();
             }
         }
     }
 
-    pub(super) async fn readiness_changed(&mut self) {
-        if let Some(changes) = &mut self.readiness {
-            let _ = changes.changed().await;
+    fn retry_if_unchanged<B: SessionBackend + Send + Sync + 'static>(
+        &mut self,
+        actor: &StoreActor<B>,
+        pending: usize,
+    ) {
+        if actor.ready_saved_held_count() == Some(pending) {
+            // Like local account-limit admission checks, back off from 30 seconds to ten minutes.
+            self.failed_attempts = self.failed_attempts.saturating_add(1);
+            let seconds = (30 << (self.failed_attempts - 1).min(5)).min(600);
+            self.retry_at = Some(Instant::now() + std::time::Duration::from_secs(seconds));
         } else {
-            std::future::pending().await
+            self.clear_retry();
+        }
+    }
+
+    fn clear_retry(&mut self) {
+        self.retry_at = None;
+        self.failed_attempts = 0;
+    }
+
+    pub(super) async fn wait(&mut self, registry: Option<&crate::registry::RegistryHandle>) {
+        if let Some(registry) = registry {
+            self.shutdown.get_or_insert_with(|| {
+                (
+                    registry.stopping_signal(),
+                    registry.accepting_drain_signal(),
+                )
+            });
+        }
+        let shutdown = self.shutdown.as_ref();
+        tokio::select! {
+            _ = async { self.readiness.as_mut().unwrap().changed().await }, if self.readiness.is_some() => {},
+            _ = async { tokio::time::sleep_until(self.retry_at.unwrap()).await }, if self.retry_at.is_some() => {},
+            _ = async { shutdown.unwrap().0.cancelled().await }, if shutdown.is_some() => {},
+            _ = async { shutdown.unwrap().1.cancelled().await }, if shutdown.is_some() => {},
+            else => std::future::pending().await,
         }
     }
 }
@@ -84,16 +158,23 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// A saved result is its own wake once thawed. Neither a feed deposit nor a pending hold on
     /// a sibling should decide whether we try this continuation.
     pub(super) fn saved_held_ready(&self) -> bool {
-        self.run.is_none()
-            && !self.harness_frozen()
-            && !self.session.poisoned()
-            && self.unfinished_run().is_some_and(|run| {
-                run.cancel.is_none()
-                    && has_saved_held_result(run)
-                    && matches!(run.resolution(), Resolution::ProviderHeld(_))
-            })
+        self.ready_saved_held_count().is_some()
+    }
+
+    fn ready_saved_held_count(&self) -> Option<usize> {
+        if self.run.is_some() || self.harness_frozen() || self.session.poisoned() {
+            return None;
+        }
+        let run = self.unfinished_run().filter(|run| run.cancel.is_none())?;
+        let batch = run.open_batch.as_ref()?;
+        let pending = (0..batch.calls.len())
+            .filter(|&position| batch.saved_held_result(position).is_some())
+            .count();
+        (pending != 0
+            && matches!(run.resolution(), Resolution::ProviderHeld(_))
             && !self.restart_stopping()
-            && !self.is_accepting_drain()
+            && !self.is_accepting_drain())
+        .then_some(pending)
     }
 
     async fn resume_saved_held(&mut self) {
