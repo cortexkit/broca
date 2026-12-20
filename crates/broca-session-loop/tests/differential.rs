@@ -12805,6 +12805,8 @@ mod overflow_ride;
 
 #[path = "differential/client_fallback.rs"]
 mod client_fallback;
+#[path = "differential/ordered_hooks.rs"]
+mod ordered_hooks;
 /// The probe placement of rides after a tool turn's results, run on the new loop alone.
 #[path = "differential/ride_placement.rs"]
 mod ride_placement;

@@ -2,6 +2,13 @@
 //! step boundaries and batch closes, and ending one whose records can't be found.
 
 use super::*;
+use broca_records::record::Hooks;
+use serde::Deserialize;
+
+enum UnreadableSend {
+    MissingRecords,
+    InvalidInputHooks,
+}
 
 /// A queued send with a delivery order, as a boundary delivers it.
 pub(super) struct OrderedSend {
@@ -83,8 +90,8 @@ impl OrderedSendsRead {
 
 /// The queue's sends that carry a delivery order, read from their records (or from what `read`
 /// kept of them): the order, the input, who sent each send, and when it was accepted. A send
-/// whose order or request record can't be found is taken out of the queue (see
-/// [`end_unreadable_sends`]) rather than failing every boundary of every run after it.
+/// whose order or request record can't be found, or whose saved input edits can't be read, is
+/// taken out of the queue (see [`end_unreadable_sends`]) rather than blocking later boundaries.
 pub(super) async fn ordered_sends<W: Writer>(
     writer: &mut W,
     read: &mut OrderedSendsRead,
@@ -113,13 +120,13 @@ pub(super) async fn ordered_sends<W: Writer>(
         }
         let records = writer.send_records(&id).await?;
         match ordered_send(&id, &records, read.tier)? {
-            Some(send) => {
+            Ok(send) => {
                 let send = Arc::new(send);
                 read.entries
                     .insert(id.clone(), (pending, Arc::clone(&send)));
                 sends.insert(id, send);
             }
-            None => unreadable.push(id),
+            Err(reason) => unreadable.push((id, reason)),
         }
     }
     if !unreadable.is_empty() {
@@ -128,14 +135,11 @@ pub(super) async fn ordered_sends<W: Writer>(
     Ok(sends)
 }
 
-/// Takes `unreadable`, ordered sends whose order or request record can't be found, out of the
-/// queue: no boundary can deliver them, and reading them again would fail at every boundary.
-/// Each is retracted as a send whose run failed for it, so its sender's status shows it finished
-/// with the reason (a retraction without one would say the sender withdrew it), durable before
-/// the run goes on.
+/// Retracts each unreadable send before the run goes on, with a durable failure so the sender's
+/// status distinguishes the refusal from a withdrawal.
 async fn end_unreadable_sends<W: Writer>(
     writer: &mut W,
-    unreadable: &[String],
+    unreadable: &[(String, UnreadableSend)],
 ) -> Result<(), LoopError> {
     let run_id = writer
         .operations()
@@ -144,8 +148,13 @@ async fn end_unreadable_sends<W: Writer>(
         .map(|run| run.run_id.clone())
         .unwrap_or_default();
     let mut records = Vec::with_capacity(unreadable.len());
-    for id in unreadable {
-        let message = format!("queued send {id} is missing its order or its request");
+    for (id, reason) in unreadable {
+        // Serde errors can include the stored input or invalid field values.
+        let reason = match reason {
+            UnreadableSend::MissingRecords => "is missing its order or its request",
+            UnreadableSend::InvalidInputHooks => "has invalid recorded input hooks",
+        };
+        let message = format!("queued send {id} {reason}");
         tracing::warn!(
             target: "session.send",
             submission_id = %id,
@@ -187,13 +196,13 @@ async fn end_unreadable_sends<W: Writer>(
     Ok(())
 }
 
-/// The ordered send `id` as its records `records` give it, or `None` when they hold no order or
-/// no request.
+/// Decodes the ordered send. The inner error refuses only this send, for missing records or
+/// unreadable hook edits; the outer error is a run-loop failure.
 fn ordered_send(
     id: &str,
     records: &[Record],
     run_tier: &str,
-) -> Result<Option<OrderedSend>, LoopError> {
+) -> Result<Result<OrderedSend, UnreadableSend>, LoopError> {
     let id = id.to_owned();
     let order = records.iter().find_map(|record| match record {
         Record::DeliveryOrdered(ordered) => Some(ordered.order.clone()),
@@ -204,10 +213,28 @@ fn ordered_send(
         _ => None,
     });
     let (Some(order), Some(queued)) = (order, queued) else {
-        return Ok(None);
+        return Ok(Err(UnreadableSend::MissingRecords));
     };
     let order: DeliveryOrder =
         serde_json::from_value(order).map_err(|e| LoopError::Parts(e.to_string()))?;
+    let receipt_value = queued
+        .receipt
+        .as_ref()
+        .map(broca_protocol::json::Json::parse);
+    let receipt = |name: &str| receipt_value.as_ref().and_then(|receipt| receipt.get(name));
+    // Hooks retains a present JSON null. Only an absent final allows the original input.
+    let final_input = receipt("hooks")
+        .map(Hooks::deserialize)
+        .transpose()
+        .and_then(|hooks| {
+            hooks
+                .and_then(|hooks| hooks.final_value)
+                .map(serde_json::from_value::<Vec<Message>>)
+                .transpose()
+        });
+    let Ok(final_input) = final_input else {
+        return Ok(Err(UnreadableSend::InvalidInputHooks));
+    };
     let principal = |value: Option<&Value>| -> Result<_, LoopError> {
         value
             .map(|value| serde_json::from_value::<broca_protocol::BindPrincipal>(value.clone()))
@@ -218,11 +245,6 @@ fn ordered_send(
         Record::DeliveryOrdered(ordered) => ordered.sent_by.as_ref(),
         _ => None,
     }))?;
-    let receipt_value = queued
-        .receipt
-        .as_ref()
-        .map(broca_protocol::json::Json::parse);
-    let receipt = |name: &str| receipt_value.as_ref().and_then(|receipt| receipt.get(name));
     let queued_by = principal(receipt("sent_by"))?;
     let queued_as = principal(receipt("principal"))?;
     // A ride names the module its queued record says sent it; the notice names the one its
@@ -245,13 +267,7 @@ fn ordered_send(
         sender: notice_sender,
         template: order.template.as_ref().map(|template| template.id.clone()),
     };
-    let hooked = queued
-        .receipt
-        .as_ref()
-        .map(broca_protocol::json::Json::parse)
-        .and_then(|receipt| receipt.get("hooks")?.get("final_value").cloned())
-        .and_then(|value| serde_json::from_value::<Vec<Message>>(value).ok());
-    let input = hooked
+    let input = final_input
         .unwrap_or_else(|| queued.input.clone())
         .into_iter()
         .filter(|message| message.role != Role::System)
@@ -260,7 +276,7 @@ fn ordered_send(
     let media = broca_session_store::session::stored_media(&Record::QueuedSend(queued.clone()))
         .into_iter()
         .collect();
-    Ok(Some(OrderedSend {
+    Ok(Ok(OrderedSend {
         order,
         tier_matches: crate::queue::service_tier_level(queued)
             .map_err(LoopError::Parts)?

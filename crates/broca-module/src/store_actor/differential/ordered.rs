@@ -887,6 +887,72 @@ async fn ordered_steers_join_the_running_run_alike(cipher: Cipher) {
     }
 }
 
+#[tokio::test]
+async fn scoped_ordered_steer_delivers_the_saved_pre_user_edit_once() {
+    let hook = Arc::new(super::controls::Noter::default());
+    let pair = Pair::with_planes(
+        reading(),
+        true,
+        store::Planes {
+            hooks: Some(hook.clone()),
+            ..Default::default()
+        },
+        Cipher::None,
+    )
+    .await;
+    let started = pair
+        .send(
+            "r1",
+            scoped("first"),
+            None,
+            Some(super::controls::noting_plan("pass")),
+            None,
+        )
+        .await;
+    assert!(matches!(started, SendOutcome::Active { .. }), "{started:?}");
+    assert_eq!(hook.calls(), 1);
+    in_first_step(&pair).await;
+
+    let queued = pair
+        .send(
+            "q1",
+            scoped("also check b"),
+            Some(json!({"modes": ["steer", "idle_start"]})),
+            None,
+            None,
+        )
+        .await;
+    assert!(matches!(queued, SendOutcome::Pending { .. }), "{queued:?}");
+    assert_eq!(
+        hook.calls(),
+        2,
+        "the queued send runs its hook on admission"
+    );
+
+    pair.release();
+    broca_test_support::wait_until("the first model call", || async {
+        let calls = pair.store.provider.inner.calls().len();
+        (calls == 1)
+            .then_some(())
+            .ok_or_else(|| format!("sent {calls} calls"))
+    })
+    .await;
+    pair.release();
+    pair.idle().await;
+    let sent = prompts(pair.store.provider.inner.calls());
+    assert_eq!(sent.len(), 2, "the steer joins the active run: {sent:?}");
+    assert!(!sent[0].iter().any(|text| text.contains("also check b")));
+    assert!(
+        sent[1].iter().any(|text| text == "[noted] also check b"),
+        "{sent:?}"
+    );
+    assert!(
+        !sent[1].iter().any(|text| text == "also check b"),
+        "{sent:?}"
+    );
+    assert_eq!(hook.calls(), 2, "delivery must not run the hook again");
+}
+
 /// How far ahead of now a test sets an ordered send's expiry: far enough that both sessions admit
 /// the send before it passes, near enough to wait out.
 const EXPIRY_MS: u64 = 1_000;
