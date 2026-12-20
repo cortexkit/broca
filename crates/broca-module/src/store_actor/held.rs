@@ -1,11 +1,58 @@
 //! Provider-held continuations rejoin their original batch; they never dispatch it again.
 
 use super::*;
-use broca_session_store::fold::operations::Resolution;
+use broca_session_store::fold::operations::{Resolution, Run};
+
+pub(super) fn has_saved_held_result(run: &Run) -> bool {
+    run.open_batch.as_ref().is_some_and(|batch| {
+        (0..batch.calls.len()).any(|position| batch.saved_held_result(position).is_some())
+    })
+}
+
+pub(super) struct SavedHeldWake {
+    readiness: Option<tokio::sync::watch::Receiver<u64>>,
+    attempted: u64,
+}
+
+impl SavedHeldWake {
+    pub(super) fn new(registry: Option<&crate::registry::RegistryHandle>) -> Self {
+        Self {
+            readiness: registry.map(crate::registry::RegistryHandle::restart_resume_changes),
+            attempted: 0,
+        }
+    }
+
+    /// Read the durable freeze state on each turn. The turn after a thaw can take the saved
+    /// answer without an external wake. An admission refusal spends only this readiness signal.
+    pub(super) async fn resume_if_ready<B: SessionBackend + Send + Sync + 'static>(
+        &mut self,
+        actor: &mut StoreActor<B>,
+    ) {
+        if actor.harness_frozen() {
+            self.attempted = 0;
+        } else if actor.saved_held_ready() {
+            let generation = self
+                .readiness
+                .as_mut()
+                .map_or(1, |changes| *changes.borrow_and_update());
+            if self.attempted != generation {
+                self.attempted = generation;
+                actor.resume_saved_held().await;
+            }
+        }
+    }
+
+    pub(super) async fn readiness_changed(&mut self) {
+        if let Some(changes) = &mut self.readiness {
+            let _ = changes.changed().await;
+        } else {
+            std::future::pending().await
+        }
+    }
+}
 
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
-    /// An open held batch stays parked until a late result wakes it. A crash may have lost
-    /// the pause after the held record, so make that boundary durable before serving commands.
+    /// Make the held pause durable before serving commands or attempting saved-result admission.
     pub(super) async fn park_held(&mut self) -> bool {
         let frozen = self.harness_frozen();
         let Some(run) = self.session.operations().run.as_ref() else {
@@ -32,6 +79,33 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
         self.rearm_held_release().await;
         true
+    }
+
+    /// A saved result is its own wake once thawed. Neither a feed deposit nor a pending hold on
+    /// a sibling should decide whether we try this continuation.
+    pub(super) fn saved_held_ready(&self) -> bool {
+        self.run.is_none()
+            && !self.harness_frozen()
+            && !self.session.poisoned()
+            && self.unfinished_run().is_some_and(|run| {
+                run.cancel.is_none()
+                    && has_saved_held_result(run)
+                    && matches!(run.resolution(), Resolution::ProviderHeld(_))
+            })
+            && !self.restart_stopping()
+            && !self.is_accepting_drain()
+    }
+
+    async fn resume_saved_held(&mut self) {
+        if !self.waiting_on_hold() {
+            self.park_held().await;
+            if self.session.poisoned() {
+                return;
+            }
+        }
+        if let Err(error) = self.resume_held().await {
+            tracing::warn!(target: "broca.store_actor", %error, "could not resume a saved held result");
+        }
     }
 
     pub(super) async fn resume_held(&mut self) -> Result<(), String> {

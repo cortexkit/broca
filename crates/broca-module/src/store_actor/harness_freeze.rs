@@ -22,6 +22,19 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         self.session.operations().harness_freeze.is_some()
     }
 
+    #[cfg(test)]
+    pub(super) async fn thaw_harness_for_test(
+        &mut self,
+        thaw: broca_session_store::record::HarnessThawed,
+    ) -> Result<(), String> {
+        if self.run.is_none() && self.harness_frozen() {
+            self.append_own(broca_session_store::record::Record::HarnessThawed(thaw))
+                .await
+        } else {
+            Err("the test thaw requires a parked, frozen actor".into())
+        }
+    }
+
     /// On a frozen session, check the send's authority, but not its receipt or the timing of
     /// any scope change. Use the incoming scope: a plan grant does not make a caller's send a
     /// Broca-generated late result.
@@ -80,7 +93,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
 
 /// A durable stop-now, or any stop of a paused run, has no step boundary left to wait for.
 pub(super) fn recovery_stops_now(run: &Run) -> bool {
-    run.cancel == Some(CancelPoint::Now) || (run.cancel.is_some() && run.paused.is_some())
+    run.cancel == Some(CancelPoint::Now)
+        || (run.cancel.is_some()
+            && (run.paused.is_some() || super::held::has_saved_held_result(run)))
 }
 
 /// Frozen recovery may finish a durable cancel or natural end, or seal a running crash orphan.

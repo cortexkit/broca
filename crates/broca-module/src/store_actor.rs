@@ -767,6 +767,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         if self.run.is_some() {
             holds.push("active_run");
         }
+        if self.saved_held_ready() {
+            holds.push("saved_held_result");
+        }
         if self.warm.is_some() {
             holds.push("manual_warm");
         }
@@ -1018,7 +1021,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         let mut noted: Option<Vec<&'static str>> = None;
         let clock = self.retention_clock.clone().unwrap_or_default();
         let mut clock_changes = clock.subscribe();
+        let mut saved_wake = held::SavedHeldWake::new(self.registry.as_ref());
         loop {
+            saved_wake.resume_if_ready(self).await;
             self.probe_sign_in_on_open().await;
             // What the last event's writes handed over, before anything else reads the index.
             self.absorb_media();
@@ -1051,6 +1056,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             }
             let spend_deadline = self.spend_deadline();
             let spend_due = spend_deadline.is_some_and(|deadline| deadline <= (self.now_ms)());
+            let wait_for_saved_readiness = self.saved_held_ready();
             let built = media_built(&mut self.media_build);
             let probe_wake = self
                 .sign_in_open_deadline
@@ -1101,6 +1107,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 None => tokio::select! {
                     biased;
                     _ = seal.cancelled() => return Exit::Stop,
+                    _ = saved_wake.readiness_changed(), if wait_for_saved_readiness => continue,
                     _ = async { if !spend_due { expiry::wait(spend_deadline, &clock).await; } } => Event::SpendLimit,
                     _ = clock_changes.changed() => continue,
                     _ = async {
@@ -2220,6 +2227,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             LineageCmd::ResumeHeld { reply } => {
                 let result = self.resume_held().await;
                 let _ = reply.send(result);
+                false
+            }
+            #[cfg(test)]
+            LineageCmd::ThawHarnessForTest { thaw, reply } => {
+                let _ = reply.send(self.thaw_harness_for_test(thaw).await);
                 false
             }
             LineageCmd::Cancel { run_id, at, reply } => {
@@ -3626,11 +3638,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 let unfinished = self.session.operations().run.as_ref().is_some_and(|run| {
                     run.run_id == active.run_id.0
                         && run.finished.is_none()
-                        && !(active.preserve_auth_pause && run.paused == Some(broca_protocol::PauseReason::AuthRequired))
-                        && !(self.spend_limit_timer.is_some() && run.paused == Some(broca_protocol::PauseReason::SpendLimit))
-                        && (run.paused.is_none()
-                            || matches!(error, StoreRunError::Admission(error)
-                                if error.admission_error_class() == broca_protocol::ErrorClass::Permanent))
+                        && !(active.preserve_auth_pause
+                            && run.paused == Some(broca_protocol::PauseReason::AuthRequired))
+                        && !(self.spend_limit_timer.is_some()
+                            && run.paused == Some(broca_protocol::PauseReason::SpendLimit))
+                        && pauses::resume_failure_ends_run(run, error)
                 });
                 unfinished.then(|| match error {
                     StoreRunError::Loop(error) => format!("{error:?}"),
@@ -4707,6 +4719,10 @@ fn reopen(command: LineageCmd) {
         // Dropped unanswered, as the registry reads a reply the actor never sent: it opens the
         // session again and asks the next actor, as for every other command.
         LineageCmd::ResumeHeld { reply } => drop(reply),
+        #[cfg(test)]
+        LineageCmd::ThawHarnessForTest { reply, .. } => {
+            let _ = reply.send(Err(CLOSING.into()));
+        }
         LineageCmd::Send { reply, .. } => {
             let _ = reply.send(SendOutcome::Reopen);
         }
@@ -4790,6 +4806,10 @@ fn refuse(command: LineageCmd) {
         }
         LineageCmd::ResumeHeld { reply } => {
             let _ = reply.send(Err(unserved("a late tool result")));
+        }
+        #[cfg(test)]
+        LineageCmd::ThawHarnessForTest { reply, .. } => {
+            let _ = reply.send(Err(unserved("a synthetic thaw")));
         }
         LineageCmd::Import { reply, .. } => {
             let _ = reply.send(crate::actor::ImportOutcome::Error(

@@ -40,6 +40,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// (`end_paused`). A restart pause resumes after routes register. An account-limit pause
     /// or a spend-limit pause rebuilds its timer from its durable evidence.
     pub(super) async fn recover(&mut self) {
+        self.close_saved_held_releases();
         self.bill_owed().await;
         self.bill_recorded_idle_warms().await;
         if self.park_held().await {

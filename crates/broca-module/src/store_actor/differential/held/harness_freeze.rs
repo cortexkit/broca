@@ -2,6 +2,8 @@ use super::*;
 use broca_session_store::backend::{LocalBackend, SessionAddr};
 use broca_session_store::record::{HarnessFrozen, HarnessThawed, Record};
 
+mod saved;
+
 pub(super) fn freeze() -> Record {
     Record::HarnessFrozen(HarnessFrozen {
         move_id: "move-one".into(),
@@ -18,19 +20,23 @@ pub(super) fn thaw() -> Record {
 
 /// Append at the crash boundary, before the replacement actor takes the writer lease.
 pub(super) async fn seed(side: &Side, records: &[Record]) {
+    let mut session = load_at_crash(side).await;
+    Writer::append(&mut session, records, true).await.unwrap();
+    session.close().await.unwrap();
+}
+
+async fn load_at_crash(side: &Side) -> Session<LocalBackend> {
     assert!(side.registry.slot_state(&side.key).is_none());
     let runtime = side.registry.store_runtime().unwrap();
     let class = runtime.class_of(&side.key).unwrap().unwrap();
-    let mut session = Session::load(
-        LocalBackend::new(class.store_root(&side.dir)),
+    Session::load(
+        runtime.backend(class),
         SessionAddr(broca_core::session_addr(&side.key)),
         &crate::store_open::triple(&side.key),
         runtime.deployment(),
     )
     .await
-    .unwrap();
-    Writer::append(&mut session, records, true).await.unwrap();
-    session.close().await.unwrap();
+    .unwrap()
 }
 
 #[tokio::test]

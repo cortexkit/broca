@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use broca_protocol::{BindIdentity, BindPrincipal, RunId};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, watch};
 
 fn spawn_blocking<F, T>(kind: JobKind, work: F) -> tokio::task::JoinHandle<T>
 where
@@ -1345,7 +1345,7 @@ impl LineageRegistry {
                 seal: tokio_util::sync::CancellationToken::new(),
                 seal_state: Mutex::new(SealState::default()),
                 shutdown_report: Mutex::new(None),
-                restart_resume_ready: AtomicBool::new(false),
+                restart_resume_generation: watch::channel(0).0,
                 cache: crate::cache::CacheTable::default(),
             }),
         }
@@ -3179,8 +3179,8 @@ impl LineageRegistry {
     /// loader owns store discovery.
     pub fn enable_restart_resumes(&self) {
         self.inner
-            .restart_resume_ready
-            .store(true, Ordering::Release);
+            .restart_resume_generation
+            .send_modify(|generation| *generation += 1);
     }
 }
 
@@ -3232,14 +3232,18 @@ impl RegistryHandle {
     }
 
     pub(crate) fn restart_resume_ready(&self) -> bool {
-        self.inner.restart_resume_ready.load(Ordering::Acquire)
+        *self.inner.restart_resume_generation.borrow() != 0
+    }
+
+    pub(crate) fn restart_resume_changes(&self) -> watch::Receiver<u64> {
+        self.inner.restart_resume_generation.subscribe()
     }
 
     #[cfg(all(test, feature = "test-clock"))]
     pub(crate) fn enable_restart_resumes_for_test(&self) {
         self.inner
-            .restart_resume_ready
-            .store(true, Ordering::Release);
+            .restart_resume_generation
+            .send_modify(|generation| *generation += 1);
     }
 
     /// Whether a cache declarer is installed.
@@ -3694,7 +3698,7 @@ struct Inner {
     seal: tokio_util::sync::CancellationToken,
     seal_state: Mutex<SealState>,
     shutdown_report: Mutex<Option<ShutdownReport>>,
-    restart_resume_ready: AtomicBool,
+    restart_resume_generation: watch::Sender<u64>,
     /// Every session's prompt-cache facts. Kept here rather than in the actor so they outlive
     /// the actor's idle close: a caller warms a session minutes after its last round.
     cache: crate::cache::CacheTable,

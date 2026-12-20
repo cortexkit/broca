@@ -1156,8 +1156,9 @@ async fn close_interrupted<W: Writer, P, T>(
     let run_id = admission.run_id.as_str();
     let ctx = held_batch_ctx(writer, seams, admission);
     let now = (seams.now_ms)();
-    let (mut records, withdrawn) =
+    let (mut records, mut closed) =
         open_batch_close_out(writer, run_id, now, RunFinishReason::Interrupted);
+    let saved = close_out::saved_held_call_keys(writer);
     let mut end = run_end(writer, run_id, RunFinishReason::Interrupted, now);
     if let Some((error, resumed)) = refused {
         if let Record::RunEnd(end) = &mut end {
@@ -1171,8 +1172,9 @@ async fn close_interrupted<W: Writer, P, T>(
     }
     records.push(end);
     append_end(writer, run_id, records).await?;
-    synced_closed(seams, ctx.as_ref(), &withdrawn).await;
-    withdraw(seams, &withdrawn).await;
+    synced_closed(seams, ctx.as_ref(), &closed).await;
+    closed.retain(|reply| !saved.contains(&reply.call_key));
+    withdraw(seams, &closed).await;
     Ok(finished(writer, RunFinishReason::Interrupted))
 }
 
@@ -1198,8 +1200,9 @@ async fn finish_held_cancelled<W: Writer, P, T>(
 ) -> Result<Finished, LoopError> {
     let ctx = held_batch_ctx(writer, seams, admission);
     let now = (seams.now_ms)();
-    let (mut records, withdrawn) =
+    let (mut records, mut closed) =
         open_batch_close_out(writer, &admission.run_id, now, RunFinishReason::Cancelled);
+    let saved = close_out::saved_held_call_keys(writer);
     records.push(run_end(
         writer,
         &admission.run_id,
@@ -1207,8 +1210,9 @@ async fn finish_held_cancelled<W: Writer, P, T>(
         now,
     ));
     append_end(writer, &admission.run_id, records).await?;
-    synced_closed(seams, ctx.as_ref(), &withdrawn).await;
-    withdraw(seams, &withdrawn).await;
+    synced_closed(seams, ctx.as_ref(), &closed).await;
+    closed.retain(|reply| !saved.contains(&reply.call_key));
+    withdraw(seams, &closed).await;
     Ok(finished(writer, RunFinishReason::Cancelled))
 }
 

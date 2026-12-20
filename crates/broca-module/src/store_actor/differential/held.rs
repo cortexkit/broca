@@ -201,6 +201,9 @@ struct HeldExecutor {
     /// loop records the time of a restart pause, so the fixture does too; `0` is now.
     pause_age_ms: std::sync::atomic::AtomicU64,
     refuse_restart: std::sync::atomic::AtomicBool,
+    saved_resume_attempts: AtomicUsize,
+    saved_resume_refusal: std::sync::Mutex<Option<RunError>>,
+    hooks: std::sync::OnceLock<Arc<dyn broca_core::hooks::HookPlane>>,
     signed_out: std::sync::atomic::AtomicBool,
     sign_in_fixture: std::sync::atomic::AtomicBool,
 }
@@ -230,6 +233,9 @@ impl RunExecutor for HeldExecutor {
     ) -> Option<Arc<dyn broca_core::tool_plane::ProviderHeldLifecycle>> {
         Some(self.slots.clone())
     }
+    fn hook_plane(&self) -> Option<Arc<dyn broca_core::hooks::HookPlane>> {
+        self.hooks.get().cloned()
+    }
     async fn execute_on_store(
         &self,
         job: StoreRunJob,
@@ -243,6 +249,26 @@ impl RunExecutor for HeldExecutor {
             mode,
             ..
         } = job;
+        if mode == StoreRunMode::Resume
+            && !control
+                .cancel
+                .as_ref()
+                .is_some_and(|cancel| cancel.is_cancelled())
+            && writer
+                .operations()
+                .run
+                .as_ref()
+                .is_some_and(crate::store_actor::held::has_saved_held_result)
+        {
+            self.saved_resume_attempts.fetch_add(1, Ordering::SeqCst);
+            let refusal = self.saved_resume_refusal.lock().unwrap().take();
+            if let Some(error) = refusal {
+                return StoreRunEnd {
+                    parts,
+                    result: Err(StoreRunError::Admission(error)),
+                };
+            }
+        }
         if self.refuse_restart.load(Ordering::SeqCst)
             && mode == StoreRunMode::Resume
             && writer
@@ -296,7 +322,7 @@ impl RunExecutor for HeldExecutor {
                 stop: control.stop_requested.clone().unwrap_or_default(),
                 held: Some(self.slots.as_ref()),
                 approval: &AllowAll,
-                hook_plane: None,
+                hook_plane: self.hooks.get().cloned(),
                 now_ms: &now,
                 session_address: None,
                 compaction_plane: None,
@@ -395,6 +421,9 @@ impl Side {
             pause_as: Default::default(),
             pause_age_ms: Default::default(),
             refuse_restart: false.into(),
+            saved_resume_attempts: AtomicUsize::new(0),
+            saved_resume_refusal: Default::default(),
+            hooks: Default::default(),
             signed_out: false.into(),
             sign_in_fixture: false.into(),
             auth_selection: Default::default(),
@@ -1305,6 +1334,9 @@ async fn held_record_boundary_cuts_rejoin_without_redispatch(cipher: Cipher) {
             pause_as: Default::default(),
             pause_age_ms: Default::default(),
             refuse_restart: false.into(),
+            saved_resume_attempts: Default::default(),
+            saved_resume_refusal: Default::default(),
+            hooks: Default::default(),
             signed_out: false.into(),
             sign_in_fixture: false.into(),
             auth_selection: Default::default(),

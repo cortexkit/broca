@@ -105,6 +105,11 @@ pub enum LineageCmd {
     ResumeHeld {
         reply: oneshot::Sender<Result<(), String>>,
     },
+    #[cfg(test)]
+    ThawHarnessForTest {
+        thaw: broca_session_store::record::HarnessThawed,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
     /// Start a run now (idle) or durably queue it (active). The submission payload stays
     /// boxed because it is much larger than the other command variants.
     Send {

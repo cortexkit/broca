@@ -90,6 +90,27 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         }
     }
 
+    /// A provider already answered each of these calls. Stop previously queued release retries
+    /// as well as excluding the calls from the next release scan.
+    pub(super) fn close_saved_held_releases(&self) {
+        let Some(batch) = self
+            .unfinished_run()
+            .and_then(|run| run.open_batch.as_ref())
+        else {
+            return;
+        };
+        let mut saved = (0..batch.calls.len())
+            .filter_map(|position| batch.saved_held_result(position))
+            .peekable();
+        if saved.peek().is_some() {
+            if let Some(lifecycle) = self.executor.provider_held_lifecycle() {
+                for result in saved {
+                    lifecycle.close_call_release(&result.module, &result.call_key);
+                }
+            }
+        }
+    }
+
     /// A session leaving this process, by shutdown, expiry, release or a move, takes its
     /// releases with it: none may detach one of its calls once it is gone from here.
     pub(super) fn close_session_releases(&self) {
@@ -298,7 +319,10 @@ fn open_holds(run: &Run) -> impl Iterator<Item = &ToolHeld> {
     // becomes a notice instead of resuming a held run.
     run.open_batch.iter().flat_map(|batch| {
         (0..batch.calls.len())
-            .filter(move |&position| batch.state(position) == CallState::ProviderHeld)
+            .filter(move |&position| {
+                batch.state(position) == CallState::ProviderHeld
+                    && batch.saved_held_result(position).is_none()
+            })
             .filter_map(move |position| batch.held_reply(position))
     })
 }

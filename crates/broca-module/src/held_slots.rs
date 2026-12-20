@@ -143,8 +143,7 @@ impl HeldSlots {
         }
     }
 
-    /// Close the release of the held call `call_key` at `module`, whose session is being
-    /// deleted.
+    /// Close the release of the held call `call_key` at `module`.
     pub fn close_call_release(&self, module: &str, call_key: &str) {
         if let Some(releases) = self.releases.get() {
             releases.settle(|release| {
@@ -216,6 +215,10 @@ impl ProviderHeldLifecycle for HeldSlots {
         if let Some(releases) = self.releases.get() {
             releases.settle(|call| call.call.bind == *bind && call.run_id.0 == run_id);
         }
+    }
+
+    fn close_call_release(&self, module: &str, call_key: &str) {
+        HeldSlots::close_call_release(self, module, call_key);
     }
 
     fn close_session_releases(&self, bind: &BindIdentity) {
