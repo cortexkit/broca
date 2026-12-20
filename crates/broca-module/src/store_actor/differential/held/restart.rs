@@ -332,31 +332,15 @@ async fn an_old_restart_pause_ends_interrupted_and_the_next_send_starts() {
 }
 
 #[tokio::test]
-async fn harness_freeze_parks_a_resumed_restart_pause_until_thaw_then_expires_it() {
+async fn harness_freeze_parks_an_old_restart_pause_until_thaw_then_expires_it() {
     use super::harness_freeze::{freeze, seed, thaw};
-    use broca_session_store::record::{Record, Resumed};
 
     let original = paused_for(true, 2 * 60 * 60 * 1000).await;
     let frozen = original.restarted().await;
     seed_queued_send(&frozen).await;
-    let resumed_from_seq = super::cancel::position(&frozen).await - 1;
-    seed(
-        &frozen,
-        &[
-            Record::Resumed(Resumed {
-                run_id: "r1".into(),
-                resumed_from_seq,
-                messages: 0,
-                model_steps: 0,
-                tool_results: 0,
-                redone: vec![],
-                indeterminate: vec![],
-            }),
-            freeze(),
-        ],
-    )
-    .await;
+    seed(&frozen, &[freeze()]).await;
     let before = story(&frozen).await;
+    let before_steps = steer_accounting(&frozen).await.0;
     frozen.registry.enable_restart_resumes();
     let sweep = frozen.registry.recover_store_crash_orphans().await.unwrap();
     assert!(sweep.failed.is_empty(), "{sweep:?}");
@@ -384,6 +368,19 @@ async fn harness_freeze_parks_a_resumed_restart_pause_until_thaw_then_expires_it
         thawed.executor.provider.inner.calls().len(),
         1,
         "only the drained send runs"
+    );
+    let after = story(&thawed).await;
+    assert_eq!(
+        steer_accounting(&thawed).await.0,
+        before_steps,
+        "expiry does not start a step for the paused run"
+    );
+    assert_eq!(
+        after
+            .iter()
+            .filter(|item| item.as_str() == "end Interrupted Some(\"restart_resume_expired\")")
+            .count(),
+        1
     );
     assert!(thawed.registry.stop_and_seal().await);
     assert!(original.registry.stop_and_seal().await);
@@ -458,17 +455,36 @@ async fn harness_freeze_interrupt_cannot_end_restart_pause_but_explicit_cancel_c
         assert!(side.registry.stop_and_seal().await);
         if frozen {
             let reopened = side.restarted().await;
-            seed(&reopened, &[thaw()]).await;
             resume_command(&reopened).await;
             assert_eq!(steer_accounting(&reopened).await, (steps, 1));
             assert_eq!(story(&reopened).await, after);
+            assert_eq!(reopened.status().await["state"], "cancelled");
+            let runtime = reopened.registry.store_runtime().unwrap();
+            let view = runtime.current_view(&reopened.key).await.unwrap().unwrap();
+            let persisted = view.operations.harness_freeze.as_ref().unwrap();
+            assert_eq!(persisted.move_id(), "move-one");
+            assert_eq!(persisted.request_key(), "freeze-one");
             assert!(reopened.executor.provider.inner.calls().is_empty());
             assert!(reopened.registry.stop_and_seal().await);
+
+            let thawed = reopened.restarted().await;
+            seed(&thawed, &[thaw()]).await;
+            resume_command(&thawed).await;
+            assert_eq!(steer_accounting(&thawed).await, (steps, 1));
+            assert_eq!(story(&thawed).await, after);
+            let runtime = thawed.registry.store_runtime().unwrap();
+            let view = runtime.current_view(&thawed.key).await.unwrap().unwrap();
+            assert!(view.operations.harness_freeze.is_none());
+            assert!(thawed.executor.provider.inner.calls().is_empty());
+            assert!(thawed.registry.stop_and_seal().await);
         }
     }
     assert_eq!(finishes, ["end Cancelled None", "end Cancelled None"]);
     assert!(original.registry.stop_and_seal().await);
 }
+
+#[path = "restart/harness_freeze.rs"]
+mod harness_freeze;
 
 async fn steer_accounting(side: &Side) -> (usize, usize) {
     use broca_session_store::record::Record;

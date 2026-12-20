@@ -1038,7 +1038,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             if expiry_deadline.is_some_and(|deadline| deadline <= clock.now_ms()) {
                 return Exit::Expired(expiry_deadline.unwrap());
             }
-            // A release that isn't due yet is pending: a run or a queued send holds it.
+            // A release that isn't due yet is pending: work or a harness move holds it.
             self.release_reply(false);
             if let Some(gauge) = gauge {
                 gauge.store(
