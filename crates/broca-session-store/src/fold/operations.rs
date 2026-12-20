@@ -17,14 +17,16 @@ use broca_protocol::caller::{PauseReason, RunFinishReason};
 use broca_protocol::content::FinishReason;
 use broca_protocol::ids::ToolCallId;
 use broca_protocol::usage::Usage;
+use std::sync::Arc;
 
 use crate::fold::Bound;
-use crate::record::{BudgetFiring, CallOutcome, CancelPoint, Record, Stream};
+use crate::record::{BudgetFiring, CallOutcome, CancelPoint, HarnessHeldResult, Record, Stream};
 use broca_protocol::session_change::{
     model_key, Applying, Pending as PendingTransition, ToolRemoval, Transitions,
 };
 
 mod harness_freeze;
+mod held_result;
 pub use harness_freeze::HarnessFreeze;
 
 /// Why the ledger can't be folded.
@@ -54,6 +56,8 @@ pub enum FoldError {
     HarnessThawReusedFreezeKey,
     /// An in-memory record did not carry bounded move keys.
     InvalidHarnessMove(crate::codec::DecodeError),
+    /// A saved late result could not be attached to its held call or kept until its terminal.
+    HarnessHeldResult(&'static str),
 }
 
 /// The ledger events that change a run's state but aren't folded yet.
@@ -93,6 +97,8 @@ crate::message! {
         9 opt [must] wake_at_ms: u64,
         /// When the sleep started: its intent's dispatch time.
         10 opt [must] slept_from_ms: u64,
+        /// One saved late result, shared with the ledger record until the call's terminal.
+        11 opt [must] saved_held_result: Arc<HarnessHeldResult>,
     }
 }
 
@@ -172,6 +178,12 @@ impl OpenBatch {
     /// The provider's held reply for the planned call at `position`, if a provider holds it.
     pub fn held_reply(&self, position: usize) -> Option<&crate::record::ToolHeld> {
         self.calls[position].held_reply.as_ref()
+    }
+
+    /// The late result saved for the planned call at `position`, if any. This is not a terminal:
+    /// the call remains held, even after thaw, until its ordinary outcome is recorded.
+    pub fn saved_held_result(&self, position: usize) -> Option<&HarnessHeldResult> {
+        self.calls[position].saved_held_result.as_deref()
     }
 
     /// The state of the planned call `id`, if the batch plans it.
@@ -544,11 +556,12 @@ state! {
             reset: "run_start or refresh_applied",
             bound: Bound::PerRun("tools removed by plan applies"),
         },
-    } => validate_run_removals
+    } => validate_run
 }
 
-fn validate_run_removals(run: &Run) -> Result<(), crate::codec::DecodeError> {
-    crate::record::validate_removals(&run.removals, "Run.removals")
+fn validate_run(run: &Run) -> Result<(), crate::codec::DecodeError> {
+    crate::record::validate_removals(&run.removals, "Run.removals")?;
+    run.validate_saved_held_results()
 }
 
 crate::message! {
@@ -2242,6 +2255,7 @@ impl Operations {
             Record::Moved(moved) => self.source_lineage.clone_from(&moved.source_lineage),
             Record::HarnessFrozen(frozen) => return self.fold_harness_frozen(frozen),
             Record::HarnessThawed(thawed) => return self.fold_harness_thawed(thawed),
+            Record::HarnessHeldResult(saved) => return self.fold_harness_held_result(saved),
             // Admission writes at most one of each; were a second written, the first stands, as
             // it was the one in force when the second was.
             Record::Retention(fact) => match fact.event {
@@ -2312,6 +2326,7 @@ impl Operations {
             }
             _ => {}
         }
+        self.check_saved_result_transition(record)?;
         self.apply_sends(record);
         self.apply_title(record);
         self.apply_billing(record);
@@ -2552,6 +2567,7 @@ impl Operations {
                             terminal: None,
                             wake_at_ms: None,
                             slept_from_ms: None,
+                            saved_held_result: None,
                         })
                         .collect(),
                 });
@@ -2563,6 +2579,11 @@ impl Operations {
                         .iter_mut()
                         .filter(|c| c.id == intent.tool_call_id)
                     {
+                        if call.saved_held_result.is_some() {
+                            return Err(FoldError::HarnessHeldResult(
+                                "the saved call was dispatched again",
+                            ));
+                        }
                         call.intent = true;
                         call.key = intent.call_key.clone();
                         call.args = intent.args.clone();
@@ -2578,6 +2599,15 @@ impl Operations {
             Record::ToolHeld(held) => {
                 if let Some(batch) = run.open_batch.as_mut() {
                     for call in batch.calls.iter_mut().filter(|c| c.id == held.tool_call_id) {
+                        if call
+                            .saved_held_result
+                            .as_ref()
+                            .is_some_and(|saved| !held_result::matches_hold(held, saved))
+                        {
+                            return Err(FoldError::HarnessHeldResult(
+                                "the saved call's held identity changed",
+                            ));
+                        }
                         call.held = Some(held.sequential);
                         call.held_reply = Some(held.clone());
                         if call.routed {
@@ -2592,7 +2622,21 @@ impl Operations {
                     .as_mut()
                     .and_then(|batch| batch.first_open(&outcome.tool_call_id))
                 {
+                    if let Some(saved) = &call.saved_held_result {
+                        if saved.run_id != outcome.run_id
+                            || saved.batch_id != outcome.batch_id
+                            || outcome
+                                .call_key
+                                .as_ref()
+                                .is_some_and(|key| key != &saved.call_key)
+                        {
+                            return Err(FoldError::HarnessHeldResult(
+                                "the terminal does not match the saved call",
+                            ));
+                        }
+                    }
                     call.terminal = Some(outcome.outcome);
+                    call.saved_held_result = None;
                     // A call answered without a dispatch intent has its key on its outcome.
                     if call.key.is_none() {
                         call.key.clone_from(&outcome.call_key);

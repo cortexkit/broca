@@ -111,7 +111,11 @@ const MESSAGES: &[MessageCoverage] = &[
     ]),
     message::<Plan>(&[(13, "notes", V1)]),
     message::<crate::fold::operations::Run>(&[(36, "removals", V12)]),
-    message::<crate::fold::operations::Call>(&[(9, "wake_at_ms", V8), (10, "slept_from_ms", V8)]),
+    message::<crate::fold::operations::Call>(&[
+        (9, "wake_at_ms", V8),
+        (10, "slept_from_ms", V8),
+        (11, "saved_held_result", V15),
+    ]),
     message::<crate::fold::conversation::Conversation>(&[
         (17, "persistent_notes", V8),
         (18, "latest_deadline", V8),
@@ -180,6 +184,7 @@ const KINDS: &[FloorRow] = &[
     (110, "SessionAdopted", V14),
     (111, "HarnessFrozen", V15),
     (112, "HarnessThawed", V15),
+    (113, "HarnessHeldResult", V15),
 ];
 
 // The existing tool-routes floor covers the routed plan variant, not the record kinds or setup

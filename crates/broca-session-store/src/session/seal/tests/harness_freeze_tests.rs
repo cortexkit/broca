@@ -90,14 +90,14 @@ fn previous_record(kind: u32, body: &[u8]) -> Result<Record, DecodeError> {
     }
 }
 
-fn frozen(move_id: &str, request_key: &str) -> Record {
+pub(super) fn frozen(move_id: &str, request_key: &str) -> Record {
     Record::HarnessFrozen(HarnessFrozen {
         move_id: move_id.into(),
         request_key: request_key.into(),
     })
 }
 
-fn thawed(move_id: &str, request_key: &str) -> Record {
+pub(super) fn thawed(move_id: &str, request_key: &str) -> Record {
     Record::HarnessThawed(HarnessThawed {
         move_id: move_id.into(),
         request_key: request_key.into(),

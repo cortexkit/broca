@@ -14,6 +14,7 @@ use crate::segment::Segment;
 use crate::session::{Session, SessionError};
 
 mod harness_freeze_tests;
+mod held_result_tests;
 
 cipher_tests!(
     a_cut_seals_below_it_and_the_session_loads_back_the_same,
