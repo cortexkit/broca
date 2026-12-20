@@ -25,7 +25,7 @@ pub(super) async fn seed(side: &Side, records: &[Record]) {
     session.close().await.unwrap();
 }
 
-async fn load_at_crash(side: &Side) -> Session<LocalBackend> {
+pub(super) async fn load_at_crash(side: &Side) -> Session<LocalBackend> {
     assert!(side.registry.slot_state(&side.key).is_none());
     let runtime = side.registry.store_runtime().unwrap();
     let class = runtime.class_of(&side.key).unwrap().unwrap();

@@ -105,6 +105,11 @@ pub enum LineageCmd {
     ResumeHeld {
         reply: oneshot::Sender<Result<(), String>>,
     },
+    #[doc(hidden)]
+    AcceptHeldResult {
+        entry: Box<crate::held_slots::HeldIntake>,
+        reply: oneshot::Sender<Result<crate::held_slots::HeldIntakeDecision, String>>,
+    },
     #[cfg(test)]
     ThawHarnessForTest {
         thaw: broca_session_store::record::HarnessThawed,

@@ -11,7 +11,7 @@
 //! - **The intake** ([`LateResultsIntake`]): one puller per provider module, pulling under
 //!   broca's own principal on one unscoped route (the custodian is the carrier, contract §7),
 //!   deduplicating on `(provider, custodian, call_key, event_id)`, and acking only through a
-//!   cursor the provider returned, after the delivered terminal is synced.
+//!   cursor the provider returned, after a delivered terminal or frozen result is synced.
 //! - **Boot recovery** ([`HeldRuntime::recover`]): every session with a registration is opened
 //!   so its open-time recovery runs, then a puller starts for every module that still needs its
 //!   feed. A missing or unreadable intake database is rebuilt from WALs and session-store sessions, off the
@@ -34,7 +34,9 @@ use std::{
     time::Duration,
 };
 
-use broca_module::held_slots::{EntryMapper, HeldRunResumer, HeldSlots, SlotDelivery};
+use broca_module::held_slots::{
+    EntryMapper, HeldIntake, HeldIntakeDecision, HeldRunResumer, HeldSlots, SlotDelivery,
+};
 use broca_module::held_withdrawals::{HeldWithdrawals, WithdrawTransport};
 use broca_module::late_results_puller::{
     rebuild_store_from_sessions_with_progress, FeedError, FeedReply, HeldDelivery, LateResultsFeed,
@@ -587,6 +589,14 @@ impl HeldRunResumer for LateBoundResumer {
             Some(registry) => registry.resume_held_run(session).await,
             None => Err("the session registry is not running yet".into()),
         }
+    }
+
+    async fn accept_late_result(&self, entry: HeldIntake) -> Result<HeldIntakeDecision, String> {
+        let registry = self
+            .0
+            .get()
+            .ok_or("the session registry is not running yet")?;
+        registry.accept_late_result(entry).await
     }
 
     /// Sent as the provider's own notice would be, inside broca: it rides the next tool result

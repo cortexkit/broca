@@ -10,6 +10,16 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         &mut self,
         request: &crate::store_reads::StoreReadRequest,
     ) -> crate::store_reads::StoreReadOutcome {
+        if self.session.poisoned()
+            && matches!(
+                request,
+                crate::store_reads::StoreReadRequest::HeldCalls { .. }
+            )
+        {
+            // The ledger's sync claims can still prove earlier deliveries, but the writer's
+            // in-memory fold might already include the failed append.
+            return crate::store_reads::StoreReadOutcome::Reopen;
+        }
         // Dependency admission may ask for immutable ownership through this same actor.
         // Keep authorization available while caller reads wait for the restart decision.
         if self.restart_admitting && !request.is_authorization() {

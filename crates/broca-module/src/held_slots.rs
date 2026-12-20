@@ -5,11 +5,10 @@
 //! the provider again. The session's batch owns the call's terminal, including recovery when
 //! continuation admission is refused:
 //!
-//! 1. The puller maps the entry to the call's tool result and deposits it here, under the
-//!    session and the call it answers.
-//! 2. It asks the session's actor to let the run take it. A run that is still live finds the
-//!    deposit in its waiting slot; a paused run is resumed into its original batch, whose held
-//!    call waits here again and finds the deposit at once.
+//! 1. The puller maps the entry and sends it with its identity to the session actor.
+//! 2. The actor can save it durably without waking a frozen batch, or deposit it here for an
+//!    unfrozen batch. A live batch takes the deposit where it waits; a parked batch resumes into
+//!    its original wait.
 //! 3. The batch writes the result as the call's `ToolResult`, at the position a synchronous
 //!    reply would have taken, and syncs it. Only then is the deposit answered as delivered, so
 //!    only then may the provider's entry be acknowledged.
@@ -35,7 +34,7 @@ use broca_protocol::{BindIdentity, ToolCall, ToolCallId, ToolResult};
 use cortexkit_role_tool_provider::late_results::LateEntry;
 use tokio::sync::{oneshot, Notify};
 
-use crate::late_results_puller::{HeldDelivery, NoticeOutcome, YieldedCall};
+use crate::late_results_puller::{HeldDelivery, HeldDeliveryOutcome, NoticeOutcome, YieldedCall};
 
 mod release;
 pub use release::{HeldReleaseTransport, HeldReleases};
@@ -45,13 +44,22 @@ pub use release::{HeldReleaseTransport, HeldReleases};
 struct Slot {
     /// The key the held record names. A deposit answers only the call that carried this key.
     call_key: Option<String>,
+    /// Only retries of this entry can attach to its terminal barrier.
+    intake: Option<SlotIntake>,
     /// The late result, once deposited. Kept until the batch has synced it, so a batch that
     /// paused before taking it finds it again when it resumes.
     result: Option<ToolResult>,
+    taken: bool,
     /// Wakes a waiting batch when a result is deposited.
     arrived: Arc<Notify>,
     /// Answered once the batch has synced the terminal.
     delivered: Vec<oneshot::Sender<()>>,
+}
+
+struct SlotIntake {
+    event_id: String,
+    run_id: String,
+    batch_id: String,
 }
 
 /// Every held call's waiting slot in this process, keyed by session and call.
@@ -115,6 +123,64 @@ impl HeldSlots {
             .or_default();
         slot.call_key = Some(call_key.to_owned());
         slot.result = Some(result);
+        slot.intake = None;
+        slot.taken = false;
+        self.notify_deposit(session, call_key, slot, tx);
+        rx
+    }
+
+    pub(crate) fn deposit_entry(
+        &self,
+        registration: &LateResultRegistration,
+        tool_call_id: &ToolCallId,
+        (run_id, batch_id): (&str, &str),
+        event_id: String,
+        result: ToolResult,
+    ) -> Result<oneshot::Receiver<()>, String> {
+        let mut slots = self.slots.lock().expect("held slots");
+        let slot = slots
+            .entry((registration.bind.clone(), tool_call_id.clone()))
+            .or_default();
+        if slot
+            .call_key
+            .as_ref()
+            .is_some_and(|old| old != &registration.call_key)
+        {
+            // The actor verified a new live call. Keep its waiter's Notify, but do not attach
+            // an earlier call's waiters to the new terminal when the model reused the ID.
+            slot.delivered.clear();
+            slot.result = None;
+            slot.taken = false;
+        }
+        if slot.result.is_some() {
+            if !slot
+                .intake
+                .as_ref()
+                .is_some_and(|intake| intake.event_id == event_id)
+            {
+                return Err("a different late result is still awaiting a durable decision".into());
+            }
+        } else {
+            slot.call_key = Some(registration.call_key.clone());
+            slot.intake = Some(SlotIntake {
+                event_id,
+                run_id: run_id.to_owned(),
+                batch_id: batch_id.to_owned(),
+            });
+            slot.result = Some(result);
+        }
+        let (tx, rx) = oneshot::channel();
+        self.notify_deposit(&registration.bind, &registration.call_key, slot, tx);
+        Ok(rx)
+    }
+
+    fn notify_deposit(
+        &self,
+        session: &BindIdentity,
+        call_key: &str,
+        slot: &mut Slot,
+        tx: oneshot::Sender<()>,
+    ) {
         // A redelivery whose earlier waiter gave up left that waiter's sender behind; nobody
         // can hear it any more, and a result redelivered on every pull would otherwise add one
         // per pull for as long as the run can't take it.
@@ -124,7 +190,19 @@ impl HeldSlots {
             releases.settle(|call| call.call.bind == *session && call.call.call_key == call_key);
         }
         slot.arrived.notify_waiters();
-        rx
+    }
+
+    pub(crate) fn discard_deposit(&self, registration: &LateResultRegistration, id: &ToolCallId) {
+        let slot_key = (registration.bind.clone(), id.clone());
+        let mut slots = self.slots.lock().expect("held slots");
+        // A live deposit that never got a terminal must not follow the parked batch through
+        // thaw, nor may its waiter acknowledge a different event's saved result.
+        if slots
+            .get(&slot_key)
+            .is_some_and(|slot| slot.call_key.as_deref() == Some(&registration.call_key))
+        {
+            slots.remove(&slot_key);
+        }
     }
 
     /// How many slots this process holds, for tests that check nothing is left behind.
@@ -155,12 +233,14 @@ impl HeldSlots {
 
     /// The deposited result for this call, if it answers the key the held record names.
     fn take_ready(&self, key: &(BindIdentity, ToolCallId), call_key: &str) -> Option<ToolResult> {
-        let slots = self.slots.lock().expect("held slots");
-        let slot = slots.get(key)?;
+        let mut slots = self.slots.lock().expect("held slots");
+        let slot = slots.get_mut(key)?;
         if slot.call_key.as_deref() != Some(call_key) {
             return None;
         }
-        slot.result.clone()
+        let result = slot.result.clone()?;
+        slot.taken = true;
+        Some(result)
     }
 
     fn arrived(&self, key: &(BindIdentity, ToolCallId)) -> Arc<Notify> {
@@ -288,12 +368,21 @@ impl ProviderHeldLifecycle for HeldSlots {
                     && call.tool_call_id == *tool_call_id
             });
         }
-        let slot = self
-            .slots
-            .lock()
-            .expect("held slots")
-            .remove(&(ctx.bind.clone(), tool_call_id.clone()));
-        if let Some(slot) = slot {
+        let key = (ctx.bind.clone(), tool_call_id.clone());
+        let mut slots = self.slots.lock().expect("held slots");
+        if slots
+            .get(&key)
+            .and_then(|slot| slot.intake.as_ref())
+            .is_some_and(|intake| {
+                intake.run_id != ctx.run_id.0 || intake.batch_id != ctx.batch_id.0
+            })
+        {
+            return;
+        }
+        if let Some(slot) = slots
+            .remove(&key)
+            .filter(|slot| slot.intake.is_none() || slot.taken)
+        {
             for delivered in slot.delivered {
                 let _ = delivered.send(());
             }
@@ -312,6 +401,11 @@ pub type EntryMapper = dyn Fn(&ToolCallId, &LateEntry) -> Option<ToolResult> + S
 pub trait HeldRunResumer: Send + Sync {
     async fn resume_for_late_result(&self, session: &BindIdentity) -> Result<(), String>;
 
+    #[doc(hidden)]
+    async fn accept_late_result(&self, _entry: HeldIntake) -> Result<HeldIntakeDecision, String> {
+        Err("this resumer does not accept held results".into())
+    }
+
     /// Send `notice` to `session` as a notice from the call's provider (llm-runner
     /// `call_yield`): it rides the next tool result while a call is open, else it arrives as a
     /// steer marked `notice`.
@@ -321,6 +415,36 @@ pub trait HeldRunResumer: Send + Sync {
         _notice: LateNotice,
     ) -> Result<NoticeOutcome, String> {
         Err("this resumer delivers no notices".into())
+    }
+}
+
+/// Internal handoff from the daemon's feed to the owning session actor.
+#[doc(hidden)]
+pub struct HeldIntake {
+    pub(crate) slots: Arc<HeldSlots>,
+    pub(crate) registration: LateResultRegistration,
+    pub(crate) tool_call_id: ToolCallId,
+    pub(crate) event_id: String,
+    pub(crate) result: Option<ToolResult>,
+}
+
+#[doc(hidden)]
+pub enum HeldIntakeDecision {
+    Saved,
+    NoOp(&'static str),
+    WaitForTerminal {
+        synced: oneshot::Receiver<()>,
+        cancel: Option<tokio_util::sync::CancellationToken>,
+    },
+}
+
+impl HeldIntakeDecision {
+    pub(crate) fn saved_event(saved: &str, incoming: &str) -> Self {
+        if saved == incoming {
+            Self::Saved
+        } else {
+            Self::NoOp("another_event_was_saved")
+        }
     }
 }
 
@@ -365,10 +489,13 @@ impl HeldRunResumer for crate::registry::LineageRegistry {
     async fn resume_for_late_result(&self, session: &BindIdentity) -> Result<(), String> {
         self.resume_held_run(session).await
     }
+
+    async fn accept_late_result(&self, entry: HeldIntake) -> Result<HeldIntakeDecision, String> {
+        self.route_held_result(entry).await
+    }
 }
 
-/// The daemon's delivery: deposit the mapped result, have the session's actor let the run take
-/// it, and answer only once the run's batch has synced the terminal.
+/// Feed handoff: the actor saves a frozen result or lets its batch take it and sync a terminal.
 pub struct SlotDelivery {
     slots: Arc<HeldSlots>,
     resumer: Arc<dyn HeldRunResumer>,
@@ -402,32 +529,45 @@ impl HeldDelivery for SlotDelivery {
         tool_call_id: &ToolCallId,
         entry: &LateEntry,
     ) -> Result<(), String> {
-        // A feed retries delivery when the actor hasn't synced the result yet. Keep the
-        // first intake's bytes even if settings have changed since that delivery attempt.
-        let slot_key = (registration.bind.clone(), tool_call_id.clone());
-        let result = if let Some(result) = self.slots.take_ready(&slot_key, &registration.call_key)
-        {
-            result
-        } else {
-            let Some(mut result) = (self.mapper)(tool_call_id, entry) else {
-                return Err(format!("a {} entry settles no call", entry.kind));
-            };
+        self.deliver_outcome(registration, tool_call_id, entry)
+            .await
+            .map(drop)
+    }
+
+    async fn deliver_outcome(
+        &self,
+        registration: &LateResultRegistration,
+        tool_call_id: &ToolCallId,
+        entry: &LateEntry,
+    ) -> Result<HeldDeliveryOutcome, String> {
+        let mut result = (self.mapper)(tool_call_id, entry);
+        if let Some(result) = result.as_mut() {
             if registration.routed {
-                annotate_routed_late_result(entry.kind(), &mut result);
+                annotate_routed_late_result(entry.kind(), result);
             }
-            result
+        }
+        let (synced, cancel) = match self
+            .resumer
+            .accept_late_result(HeldIntake {
+                slots: self.slots.clone(),
+                registration: registration.clone(),
+                tool_call_id: tool_call_id.clone(),
+                event_id: entry.event_id.clone(),
+                result,
+            })
+            .await?
+        {
+            HeldIntakeDecision::Saved => return Ok(HeldDeliveryOutcome::Saved),
+            HeldIntakeDecision::NoOp(reason) => return Ok(HeldDeliveryOutcome::NoOp(reason)),
+            HeldIntakeDecision::WaitForTerminal { synced, cancel } => (synced, cancel),
         };
-        let delivered = self.slots.deposit(
-            &registration.bind,
-            tool_call_id,
-            &registration.call_key,
-            result,
-        );
-        self.resumer
-            .resume_for_late_result(&registration.bind)
-            .await?;
-        match tokio::time::timeout(self.timeout, delivered).await {
-            Ok(Ok(())) => Ok(()),
+        match tokio::time::timeout(self.timeout, synced).await {
+            // A cancellation can sync a terminal without using an answer the waiter already
+            // took. Reclassify from the ledger rather than assigning the event to that terminal.
+            Ok(Ok(())) if cancel.is_some_and(|cancel| cancel.is_cancelled()) => {
+                Err("the run was cancelled while the held result waited for its terminal".into())
+            }
+            Ok(Ok(())) => Ok(HeldDeliveryOutcome::Delivered),
             Ok(Err(_)) => Err("the held call's slot closed before its terminal was synced".into()),
             Err(_) => Err("the run did not sync the held call's terminal in time".into()),
         }
@@ -615,5 +755,47 @@ mod tests {
         )
         .await;
         assert!(waited.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_live_slot_retries_only_the_same_entry_and_remembers_its_first_payload() {
+        let slots = HeldSlots::new();
+        let ctx = ctx();
+        let call = call();
+        let registration = LateResultRegistration {
+            lineage: "lin".into(),
+            call_key: "lin:4".into(),
+            module: "core".into(),
+            bind: ctx.bind.clone(),
+            scope: None,
+            routed: false,
+        };
+        let deposit = |event: &str, text: &str| {
+            slots.deposit_entry(
+                &registration,
+                &call.tool_call_id,
+                (&ctx.run_id.0, &ctx.batch_id.0),
+                event.into(),
+                answer(text),
+            )
+        };
+        let mut first = deposit("first", "winning payload").unwrap();
+        assert!(deposit("distinct", "different payload").is_err());
+        let mut retry = deposit("first", "changed mapping").unwrap();
+        let taken = broca_test_support::wait_for(
+            "held waiter to take the first deposit",
+            slots.wait(&ctx, &call, &reply("lin:4")),
+            || "waiting for the original payload".into(),
+        )
+        .await;
+        let DispatchResult::Completed(result) = taken else {
+            panic!("a deposit must complete the waiting call");
+        };
+        assert_eq!(result, answer("winning payload"));
+        assert_eq!(first.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        assert_eq!(retry.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+        slots.terminal_synced(&ctx, &call.tool_call_id).await;
+        assert_eq!(first.try_recv(), Ok(()));
+        assert_eq!(retry.try_recv(), Ok(()));
     }
 }

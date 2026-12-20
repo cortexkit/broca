@@ -1,6 +1,7 @@
 //! Provider-held continuations rejoin their original batch; they never dispatch it again.
 
 use super::*;
+use crate::held_slots::{HeldIntake, HeldIntakeDecision};
 use broca_session_store::fold::operations::{Resolution, Run};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -129,6 +130,114 @@ impl SavedHeldWake {
 }
 
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
+    pub(super) async fn accept_held_result(
+        &mut self,
+        entry: HeldIntake,
+    ) -> Result<HeldIntakeDecision, String> {
+        let HeldIntake {
+            slots,
+            registration,
+            tool_call_id,
+            event_id,
+            result,
+        } = entry;
+        if registration.bind != self.key || self.session.poisoned() {
+            return Err("the session actor cannot confirm the held call".into());
+        }
+        let call = self.unfinished_run().and_then(|run| {
+            let batch = run.open_batch.as_ref()?;
+            let call = batch.calls.iter().find(|call| {
+                call.id == tool_call_id
+                    && call.intent
+                    && call.terminal.is_none()
+                    && call.key.as_deref() == Some(&registration.call_key)
+            })?;
+            let held = call.held_reply.as_ref().filter(|held| {
+                held.batch_id == batch.batch_id
+                    && held.tool_call_id == tool_call_id
+                    && held.call_key == registration.call_key
+                    && broca_protocol::same_module(&held.module, &registration.module)
+            })?;
+            Some((run, call, held))
+        });
+        let Some((run, call, held)) = call else {
+            return crate::late_results_puller::confirmed_held_result(
+                &self.session,
+                &registration,
+                &tool_call_id,
+                &event_id,
+            )
+            .await;
+        };
+        if let Some(saved) = &call.saved_held_result {
+            slots.discard_deposit(&registration, &tool_call_id);
+            slots.close_call_release(&registration.module, &registration.call_key);
+            return Ok(HeldIntakeDecision::saved_event(&saved.event_id, &event_id));
+        }
+        let frozen = self.harness_frozen();
+        let live = self
+            .run
+            .as_ref()
+            .filter(|active| active.run_id.0 == run.run_id);
+        let live_step_boundary = !frozen
+            && run.paused.is_none()
+            && live.is_some_and(|active| !active.cancel.is_cancelled());
+        if (self.run.is_some() && live.is_none())
+            || live.is_some_and(|active| active.cancel.is_cancelled())
+            || run
+                .cancel
+                .is_some_and(|point| point != CancelPoint::StepBoundary || !live_step_boundary)
+            || (self.run.is_none() && (self.restart_stopping() || self.is_accepting_drain()))
+        {
+            return Err("the held call is closing or changing owners".into());
+        }
+        let result = result
+            .filter(|result| result.tool_call_id == tool_call_id)
+            .ok_or("the feed entry did not map to the registered held call")?;
+        if frozen {
+            if self.run.is_some() || !self.waiting_on_hold() {
+                return Err("the frozen held batch has not parked".into());
+            }
+            let record = Record::HarnessHeldResult(Arc::new(
+                broca_session_store::record::HarnessHeldResult {
+                    run_id: run.run_id.clone(),
+                    batch_id: held.batch_id.clone(),
+                    tool_call_id: tool_call_id.clone(),
+                    module: held.module.clone(),
+                    call_key: registration.call_key.clone(),
+                    event_id,
+                    result,
+                },
+            ));
+            self.session
+                .require_saved_held_result()
+                .await
+                .map_err(|error| format!("{error:?}"))?;
+            let saved = self.append_own(record).await;
+            if saved.is_ok() || self.session.poisoned() {
+                // Even if a failed sync is later recovered, an older live deposit must never
+                // take that record's place when the parked batch thaws.
+                slots.discard_deposit(&registration, &tool_call_id);
+            }
+            saved?;
+            slots.close_call_release(&registration.module, &registration.call_key);
+            return Ok(HeldIntakeDecision::Saved);
+        }
+        if self.run.is_none() && !matches!(run.resolution(), Resolution::ProviderHeld(_)) {
+            return Err("the held batch is not eligible to resume".into());
+        }
+        let synced = slots.deposit_entry(
+            &registration,
+            &tool_call_id,
+            (&run.run_id, &held.batch_id),
+            event_id,
+            result,
+        )?;
+        self.resume_held().await?;
+        let cancel = self.run.as_ref().map(|active| active.cancel.clone());
+        Ok(HeldIntakeDecision::WaitForTerminal { synced, cancel })
+    }
+
     /// Make the held pause durable before serving commands or attempting saved-result admission.
     pub(super) async fn park_held(&mut self) -> bool {
         let frozen = self.harness_frozen();

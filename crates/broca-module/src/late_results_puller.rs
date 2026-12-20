@@ -38,10 +38,12 @@ use crate::late_results_store::{
 
 mod stored;
 use stored::StoredLineage;
+pub(crate) use stored::{
+    confirmed_held_result, held_call_records_replayed, is_notice_send_id, withdrawal_record,
+};
 pub use stored::{
     held_call_records, notice_send_id, rebuild_store_from_sessions_with_progress, HeldCallRecords,
 };
-pub(crate) use stored::{held_call_records_replayed, is_notice_send_id, withdrawal_record};
 
 /// How often a started feed is pulled.
 pub const PULL_INTERVAL: Duration = Duration::from_secs(3);
@@ -97,9 +99,9 @@ pub enum FeedError {
 /// What became of one pulled entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Classified {
-    /// Handed to the call's batch, which writes the terminal.
+    /// Needs delivery or already has a delivered receipt.
     Delivered,
-    /// Settled without delivery: the call is already terminal, its episode is closing, it was
+    /// Settled without delivery: the call is already terminal, it was
     /// dispatched elsewhere, its scope does not match, its kind is unknown, or no registration
     /// names its lineage. A no-op never closes an open call.
     NoOp,
@@ -115,19 +117,28 @@ impl Classified {
     }
 }
 
-/// Delivers one settled entry to the call's run. The run's batch is the only writer of a held
-/// call's terminal, and the entry is that terminal's content: the held call is never sent to its
-/// provider again.
+/// Delivers one settled entry to the call's run or saves it in the frozen chat.
 #[async_trait]
 pub trait HeldDelivery: Send + Sync {
-    /// Hand the entry to the batch of the held call `tool_call_id`. `Ok(())` means the terminal
-    /// is durable.
+    /// Hand an entry to the owner of the held call `tool_call_id`. `Ok(())` means the entry
+    /// has a durable disposition, not necessarily a tool terminal.
     async fn deliver(
         &self,
         registration: &LateResultRegistration,
         tool_call_id: &ToolCallId,
         entry: &LateEntry,
     ) -> Result<(), String>;
+
+    #[doc(hidden)]
+    async fn deliver_outcome(
+        &self,
+        registration: &LateResultRegistration,
+        tool_call_id: &ToolCallId,
+        entry: &LateEntry,
+    ) -> Result<HeldDeliveryOutcome, String> {
+        self.deliver(registration, tool_call_id, entry).await?;
+        Ok(HeldDeliveryOutcome::Delivered)
+    }
 
     /// Deliver the entry, the terminal of a call handed back for the person's steer, to the
     /// call's session as a notice from the call's provider. `Ok` means the notice is durable in
@@ -140,6 +151,13 @@ pub trait HeldDelivery: Send + Sync {
     ) -> Result<NoticeOutcome, String> {
         Err("this intake delivers no notices".into())
     }
+}
+
+#[doc(hidden)]
+pub enum HeldDeliveryOutcome {
+    Delivered,
+    Saved,
+    NoOp(&'static str),
 }
 
 /// A call handed back for the person's steer (llm-runner `call_yield`), whose provider's
@@ -505,7 +523,7 @@ impl LateResultsIntake {
         };
         LineageView {
             source,
-            delivered: HashSet::new(),
+            delivered: HashMap::new(),
         }
     }
 
@@ -940,12 +958,6 @@ impl LateResultsIntake {
         views: &mut HashMap<BindIdentity, LineageView>,
     ) -> Result<Classified, String> {
         let key = entry.intake_key(module);
-        if let Some(disposition) = self.store.receipt(&key)? {
-            return Ok(match disposition {
-                Disposition::Delivered => Classified::Delivered,
-                Disposition::NoOp => Classified::NoOp,
-            });
-        }
         let kind = self.classify(module, entry, rows, views).await?;
         let session_address = rows
             .iter()
@@ -1025,6 +1037,12 @@ impl LateResultsIntake {
             );
             return Ok(Classified::NoOp);
         }
+        if let Some(disposition) = self.store.receipt(&entry.intake_key(module))? {
+            return Ok(match disposition {
+                Disposition::Delivered => Classified::Delivered,
+                Disposition::NoOp => Classified::NoOp,
+            });
+        }
         if !settles_a_call(entry) {
             // An unknown kind (or `progress`, which only user commands use) is recorded and
             // acked, never retried, and leaves the call open: a later entry with another
@@ -1036,8 +1054,12 @@ impl LateResultsIntake {
             views.insert(row.call.bind.clone(), view);
         }
         let view = views.get(&row.call.bind).expect("view was just inserted");
-        if view.delivered.contains(&entry.call_key) {
-            return Ok(Classified::NoOp);
+        if let Some(saved) = view.delivered.get(&entry.call_key) {
+            return Ok(match saved {
+                Some(id) if id == &entry.event_id => Classified::Delivered,
+                Some(_) => settled_without_delivery(module, entry, "another_event_was_saved"),
+                None => Classified::NoOp,
+            });
         }
         Ok(match &view.source {
             Source::Stored(stored) => stored.classify(module, entry, row),
@@ -1048,7 +1070,7 @@ impl LateResultsIntake {
     }
 
     /// Deliver the settled entries that need a delivery, then record their receipts. A delivered
-    /// receipt is written only after its terminal is durable.
+    /// receipt is written only after the terminal or saved result is durable.
     async fn deliver_settled(
         &self,
         module: &str,
@@ -1067,12 +1089,27 @@ impl LateResultsIntake {
             }) else {
                 continue;
             };
+            if views
+                .get(&row.call.bind)
+                .and_then(|view| view.delivered.get(&entry.call_key))
+                .and_then(Option::as_ref)
+                == Some(&entry.event_id)
+            {
+                self.store
+                    .record_receipt(&key, &entry.kind, Disposition::Delivered)?;
+                continue;
+            }
             let stored = views
                 .get(&row.call.bind)
                 .and_then(|view| match &view.source {
                     Source::Stored(stored) => Some(stored),
                     Source::Gone | Source::Unknown => None,
                 });
+            if stored.is_some_and(|stored| stored.confirms_saved_event(module, entry)) {
+                self.store
+                    .record_receipt(&key, &entry.kind, Disposition::Delivered)?;
+                continue;
+            }
             if let Some((tool_call_id, tool_name)) =
                 stored.and_then(|stored| stored.yielded_call(&entry.call_key))
             {
@@ -1093,7 +1130,7 @@ impl LateResultsIntake {
                     }
                 };
                 if let Some(view) = views.get_mut(&row.call.bind) {
-                    view.delivered.insert(entry.call_key.clone());
+                    view.delivered.insert(entry.call_key.clone(), None);
                 }
                 self.store.record_receipt(&key, &entry.kind, disposition)?;
                 continue;
@@ -1108,19 +1145,27 @@ impl LateResultsIntake {
                     continue;
                 }
             };
-            self.delivery
-                .deliver(&row.call, &held_call_id, entry)
+            let outcome = self
+                .delivery
+                .deliver_outcome(&row.call, &held_call_id, entry)
                 .await?;
-            // Later entries in this round share the snapshot. Remember the durable terminal
-            // without re-reading the log, so a second event cannot deliver the same call twice.
-            if let Some(view) = views.get_mut(&row.call.bind) {
-                view.delivered.insert(entry.call_key.clone());
-            }
-            // The batch synced the call's terminal before `deliver` returned, so the log now
-            // answers any re-read of this entry as already settled; the receipt only spares the
-            // re-read until the ack lands.
-            self.store
-                .record_receipt(&key, &entry.kind, Disposition::Delivered)?;
+            let disposition = match outcome {
+                HeldDeliveryOutcome::Delivered | HeldDeliveryOutcome::Saved => {
+                    // Later entries share the snapshot. Remember the decision rather than
+                    // re-reading the log or waking the same call again.
+                    if let Some(view) = views.get_mut(&row.call.bind) {
+                        let event = matches!(outcome, HeldDeliveryOutcome::Saved)
+                            .then(|| entry.event_id.clone());
+                        view.delivered.insert(entry.call_key.clone(), event);
+                    }
+                    Disposition::Delivered
+                }
+                HeldDeliveryOutcome::NoOp(reason) => {
+                    settled_without_delivery(module, entry, reason);
+                    Disposition::NoOp
+                }
+            };
+            self.store.record_receipt(&key, &entry.kind, disposition)?;
         }
         Ok(())
     }
@@ -1132,8 +1177,8 @@ impl LateResultsIntake {
         cursor: &Cursor,
         entries: &[LateEntry],
     ) -> Result<(), FeedError> {
-        // Every entry of the page is already durable before the ack: the puller delivers each
-        // one as it settles, so the ack never stands in for a missing terminal.
+        // Every entry of the page has a durable disposition. The ack is not a substitute for
+        // retaining the result in the chat or proving it needs no delivery.
         self.feed.ack(module, cursor).await?;
         self.store
             .record_ack(
@@ -1230,8 +1275,8 @@ impl LateResultsIntake {
 /// One registered session's durable records, as the intake reads them.
 pub(crate) struct LineageView {
     source: Source,
-    /// Calls this round already delivered, so a second entry for one is never delivered again.
-    delivered: HashSet<String>,
+    /// Calls settled this round, with the winning event ID if saved without a tool terminal.
+    delivered: HashMap<String, Option<String>>,
 }
 
 /// Where a registered session's facts come from.

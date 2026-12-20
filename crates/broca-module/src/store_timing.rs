@@ -97,6 +97,7 @@ pub(crate) fn command_kind(command: &LineageCmd) -> &'static str {
         RepairRetention { .. } => "RepairRetention",
         ResumeRestart { .. } => "ResumeRestart",
         ResumeHeld { .. } => "ResumeHeld",
+        AcceptHeldResult { .. } => "AcceptHeldResult",
         #[cfg(test)]
         ThawHarnessForTest { .. } => "ThawHarnessForTest",
         Send { .. } => "Send",
