@@ -3511,9 +3511,18 @@ impl LiveLoopExecutor {
             .cancel
             .as_ref()
             .is_some_and(tokio_util::sync::CancellationToken::is_cancelled);
-        if matches!(mode, StoreRunMode::Seal(_)) || cancelled_resume {
-            // Neither sealing nor cancelling a parked run needs a model call. In particular
-            // cancellation must work even when sign-in or provider access is unavailable.
+        let frozen_end_flush = mode == StoreRunMode::Resume
+            && writer.operations().harness_freeze.is_some()
+            && writer.operations().run.as_ref().is_some_and(|run| {
+                run.paused.is_none()
+                    && matches!(
+                        run.resolution(),
+                        broca_session_store::fold::operations::Resolution::Idle(_)
+                    )
+            });
+        if matches!(mode, StoreRunMode::Seal(_)) || cancelled_resume || frozen_end_flush {
+            // These paths only settle durable state. An end already decided before a freeze
+            // must not require fresh account admission, which could pause it for sign-in.
             let provider = broca_core::provider::StubProvider::new(Vec::new());
             let seams = store_seams(
                 &provider,

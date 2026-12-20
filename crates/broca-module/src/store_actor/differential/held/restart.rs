@@ -73,6 +73,10 @@ async fn paused_for(store: bool, age_ms: u64) -> Side {
 }
 
 async fn seed_queued_send(side: &Side) {
+    seed_queued_delivery(side, None).await;
+}
+
+async fn seed_queued_delivery(side: &Side, delivery: Option<broca_protocol::Delivery>) {
     let mut req = request("queued");
     req.tools = None;
     req.on_restart = Some(broca_protocol::request::OnRestart::Resume);
@@ -97,6 +101,7 @@ async fn seed_queued_send(side: &Side) {
             &broca_session_loop::queue::Receipt::default(),
             broca_session_loop::queue::Queued {
                 written_at_ms: Some(1),
+                delivery,
                 ..Default::default()
             },
             None,
@@ -324,4 +329,172 @@ async fn an_old_restart_pause_ends_interrupted_and_the_next_send_starts() {
     );
     assert!(side.registry.stop_and_seal().await);
     assert!(original.registry.stop_and_seal().await);
+}
+
+#[tokio::test]
+async fn harness_freeze_parks_a_resumed_restart_pause_until_thaw_then_expires_it() {
+    use super::harness_freeze::{freeze, seed, thaw};
+    use broca_session_store::record::{Record, Resumed};
+
+    let original = paused_for(true, 2 * 60 * 60 * 1000).await;
+    let frozen = original.restarted().await;
+    seed_queued_send(&frozen).await;
+    let resumed_from_seq = super::cancel::position(&frozen).await - 1;
+    seed(
+        &frozen,
+        &[
+            Record::Resumed(Resumed {
+                run_id: "r1".into(),
+                resumed_from_seq,
+                messages: 0,
+                model_steps: 0,
+                tool_results: 0,
+                redone: vec![],
+                indeterminate: vec![],
+            }),
+            freeze(),
+        ],
+    )
+    .await;
+    let before = story(&frozen).await;
+    frozen.registry.enable_restart_resumes();
+    let sweep = frozen.registry.recover_store_crash_orphans().await.unwrap();
+    assert!(sweep.failed.is_empty(), "{sweep:?}");
+    resume_command(&frozen).await;
+    assert_eq!(frozen.status().await["state"], "paused");
+    assert_eq!(
+        story(&frozen).await,
+        before,
+        "no new resume, run end, or queue drain"
+    );
+    assert_eq!(frozen.pending().await, ["sub-r2"]);
+    assert!(frozen.executor.provider.inner.calls().is_empty());
+    assert!(frozen.registry.stop_and_seal().await);
+
+    let thawed = frozen.restarted().await;
+    seed(&thawed, &[thaw()]).await;
+    thawed.registry.enable_restart_resumes();
+    resume_command(&thawed).await;
+    ended_without_reading(&thawed, "r2").await;
+    assert_eq!(
+        thawed.status().await["error"]["provider_code"],
+        "restart_resume_expired"
+    );
+    assert_eq!(
+        thawed.executor.provider.inner.calls().len(),
+        1,
+        "only the drained send runs"
+    );
+    assert!(thawed.registry.stop_and_seal().await);
+    assert!(original.registry.stop_and_seal().await);
+}
+
+#[tokio::test]
+async fn harness_freeze_interrupt_cannot_end_restart_pause_but_explicit_cancel_can() {
+    use super::harness_freeze::{freeze, seed, thaw};
+    use broca_session_store::record::Record;
+
+    let original = paused(true).await;
+    let pending_steer = Record::Steer(
+        broca_session_loop::queue::steer(
+            request("accepted steer").input,
+            Some(1),
+            &Default::default(),
+            None,
+        )
+        .unwrap(),
+    );
+    let mut finishes = Vec::new();
+    for frozen in [true, false] {
+        let side = original.restarted().await;
+        let mut records = vec![pending_steer.clone()];
+        seed_queued_delivery(&side, frozen.then_some(broca_protocol::Delivery::Interrupt)).await;
+        if frozen {
+            records.push(freeze());
+        }
+        seed(&side, &records).await;
+        side.idle().await;
+        assert_eq!(side.status().await["state"], "paused");
+        assert_eq!(side.pending().await, ["sub-r2"]);
+        assert!(side.executor.provider.inner.calls().is_empty());
+        let before = story(&side).await;
+        let (steps, placements) = steer_accounting(&side).await;
+        assert_eq!(
+            placements, 0,
+            "a paused run has no new boundary to place the steer"
+        );
+        let reply = side
+            .registry
+            .route_cancel(&side.key, RunId("r1".into()))
+            .await
+            .unwrap();
+        assert_eq!(reply, crate::actor::CancelOutcome::Ack);
+        super::cancel::cancelled(&side).await;
+        ended_without_reading(&side, "r2").await;
+        assert!(side.pending().await.is_empty());
+        assert_eq!(side.executor.provider.inner.calls().len(), 1);
+        let after = story(&side).await;
+        finishes.push(after[before.len()].clone());
+        let view = side
+            .registry
+            .store_runtime()
+            .unwrap()
+            .current_view(&side.key)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(view
+            .operations
+            .run
+            .as_ref()
+            .unwrap()
+            .pending_steers
+            .is_empty());
+        assert_eq!(
+            steer_accounting(&side).await,
+            (steps, 1),
+            "the end places the steer once, without starting a step"
+        );
+        assert!(side.registry.stop_and_seal().await);
+        if frozen {
+            let reopened = side.restarted().await;
+            seed(&reopened, &[thaw()]).await;
+            resume_command(&reopened).await;
+            assert_eq!(steer_accounting(&reopened).await, (steps, 1));
+            assert_eq!(story(&reopened).await, after);
+            assert!(reopened.executor.provider.inner.calls().is_empty());
+            assert!(reopened.registry.stop_and_seal().await);
+        }
+    }
+    assert_eq!(finishes, ["end Cancelled None", "end Cancelled None"]);
+    assert!(original.registry.stop_and_seal().await);
+}
+
+async fn steer_accounting(side: &Side) -> (usize, usize) {
+    use broca_session_store::record::Record;
+    let view = side
+        .registry
+        .store_runtime()
+        .unwrap()
+        .current_view(&side.key)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut steps = 0;
+    let mut placements = 0;
+    for (_, record) in view.records_from(0).await.unwrap() {
+        match record {
+            Record::StepStart(step) if step.run_id == "r1" => steps += 1,
+            Record::Input(input)
+                if serde_json::to_string(&input.message)
+                    .unwrap()
+                    .contains("accepted steer") =>
+            {
+                assert_eq!(input.run_id, "r1", "the steer belongs to the cancelled run");
+                placements += 1;
+            }
+            _ => {}
+        }
+    }
+    (steps, placements)
 }

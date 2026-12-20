@@ -1345,7 +1345,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 if key.is_keyed()
                     || (order.is_none() && *delivery == broca_protocol::Delivery::Interrupt)
         );
-        let harness_frozen = self.session.operations().harness_freeze.is_some();
+        let harness_frozen = self.harness_frozen();
         if waits_for_probe && !harness_frozen && self.sign_in_probing() {
             phases.details.branch = Some("parked_probe");
             self.awaiting_probe.push(command);
@@ -4576,8 +4576,12 @@ fn retry_of_queued(
 /// serves is what the next open records.
 pub(crate) fn recovery_mode(
     run: &broca_session_store::fold::operations::Run,
+    harness_frozen: bool,
 ) -> Option<StoreRunMode> {
     use broca_session_store::fold::operations::Resolution;
+    if harness_frozen {
+        return harness_freeze::recovery_mode(run);
+    }
     if run.finished.is_none() && run.cancel.is_some() {
         return Some(StoreRunMode::Resume);
     }
@@ -4598,12 +4602,13 @@ pub(crate) fn recovery_mode(
 pub(crate) fn pause_interrupt_waits(
     operations: &broca_session_store::fold::operations::Operations,
 ) -> bool {
-    operations
-        .run
-        .as_ref()
-        .filter(|run| run.finished.is_none())
-        .and_then(|run| run.paused)
-        .is_some_and(|reason| reason != broca_protocol::PauseReason::ToolHeld)
+    operations.harness_freeze.is_none()
+        && operations
+            .run
+            .as_ref()
+            .filter(|run| run.finished.is_none())
+            .and_then(|run| run.paused)
+            .is_some_and(|reason| reason != broca_protocol::PauseReason::ToolHeld)
         && operations
             .queue
             .first()
@@ -4618,10 +4623,11 @@ pub(crate) fn recovery_changes_reads(
         Some(run) => {
             // Use the actor's seal/resume decision. A queued interrupt or a missing durable
             // held pause also changes state before a read can answer it.
-            recovery_mode(run).is_some()
+            let frozen = operations.harness_freeze.is_some();
+            recovery_mode(run, frozen).is_some()
                 || pause_interrupt_waits(operations)
                 || (run.paused != Some(broca_protocol::PauseReason::ToolHeld)
-                    && matches!(run.resolution(), Resolution::ProviderHeld(waiting) if !waiting.is_empty()))
+                    && matches!(run.resolution(), Resolution::ProviderHeld(waiting) if frozen || !waiting.is_empty()))
         }
         None => {
             let now = broca_core::clock::epoch_millis();

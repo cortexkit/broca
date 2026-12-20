@@ -196,7 +196,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
 
     pub(super) async fn arm_account_limit(&mut self) {
         self.account_limit_timer = None;
-        if self.run.is_some() {
+        if self.harness_frozen() || self.run.is_some() {
             return;
         }
         match self.current_account_limit().await {
@@ -223,6 +223,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     }
 
     pub(super) async fn wake_account_limit(&mut self, expected: TimedPause) -> Result<(), String> {
+        if self.harness_frozen() {
+            self.account_limit_timer = None;
+            return Ok(());
+        }
         if self.run.is_some()
             || self.stopping
             || self
@@ -425,9 +429,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         if !self.sign_in_open_owed {
             return;
         }
-        if self
-            .sign_in_open_deadline
-            .is_none_or(|deadline| tokio::time::Instant::now() >= deadline)
+        if self.harness_frozen()
+            || self
+                .sign_in_open_deadline
+                .is_none_or(|deadline| tokio::time::Instant::now() >= deadline)
         {
             self.sign_in_open_owed = false;
             self.sign_in_open_deadline = None;

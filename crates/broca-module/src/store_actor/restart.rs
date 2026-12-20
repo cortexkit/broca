@@ -45,11 +45,15 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         if self.park_held().await {
             return;
         }
+        let frozen = self.harness_frozen();
         let operations = self.session.operations();
         let Some(run) = operations.run.as_ref().filter(|run| run.finished.is_none()) else {
             return self.drain().await;
         };
         if run.paused == Some(broca_protocol::PauseReason::Restart) && run.cancel.is_none() {
+            if frozen {
+                return;
+            }
             if self.interrupt_waits_on_pause() {
                 return self.end_paused().await;
             }
@@ -58,8 +62,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             }
             return;
         }
-        let mode = match recovery_mode(run) {
+        let mode = match recovery_mode(run, frozen) {
             Some(mode) => mode,
+            None if frozen => return,
             None => {
                 if self.interrupt_waits_on_pause() {
                     return self.end_paused().await;
@@ -98,14 +103,13 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         };
         match self.recovery_start(run) {
             Ok(start) => {
-                // A stop acknowledged before the restart is owed at once: a stop asked for now,
-                // or any stop of a paused run, which has no step boundary left to wait for.
-                let stop_now = run.cancel == Some(broca_session_store::record::CancelPoint::Now)
-                    || (run.cancel.is_some() && run.paused.is_some());
-                if stop_now {
+                if super::harness_freeze::recovery_stops_now(run) {
                     let cancel = CancellationToken::new();
                     cancel.cancel();
                     self.start_run_under(start, None, None, mode, cancel).await;
+                    if frozen {
+                        self.run_current_to_end().await;
+                    }
                 } else {
                     self.start_run(start, None, None, mode).await;
                 }
@@ -114,6 +118,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 // restart continues as any restart pause does.
                 if matches!(mode, StoreRunMode::Seal(_)) {
                     self.run_current_to_end().await;
+                    if frozen {
+                        return;
+                    }
                     let paused = self.session.operations().run.as_ref().is_some_and(|run| {
                         run.finished.is_none()
                             && run.paused == Some(broca_protocol::PauseReason::Restart)
@@ -170,7 +177,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     }
 
     pub(super) async fn resume_restart_pause(&mut self) -> Result<RestartRecovery, String> {
-        if self.run.is_some() || self.is_accepting_drain() {
+        if self.harness_frozen() || self.run.is_some() || self.is_accepting_drain() {
             return Ok(self.restart_recovery());
         }
         let Some(run) = self.session.operations().run.as_ref().filter(|run| {
