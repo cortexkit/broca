@@ -61,6 +61,7 @@ struct OpenRead {
     state: Box<Checkpoint>,
     last_seq: Option<u64>,
     attempts: AttemptTail,
+    confirmed_through: u64,
 }
 
 struct OpenLedger {
@@ -68,6 +69,7 @@ struct OpenLedger {
     records: Vec<(u64, Record)>,
     run: Option<Box<Run>>,
     source_lineage: Option<String>,
+    confirmed_through: u64,
 }
 
 impl<B: SessionBackend> StoredLedger<B> {
@@ -128,6 +130,7 @@ impl<B: SessionBackend> StoredLedger<B> {
             mut state,
             last_seq,
             attempts,
+            ..
         } = ledger.scan_open(true, Some(project)).await?;
         let mut open_ids: BTreeMap<_, Vec<_>> = BTreeMap::new();
         for (index, (_, record)) in records
@@ -299,7 +302,12 @@ impl<B: SessionBackend> StoredLedger<B> {
     }
 
     async fn read_open(&self, replay: bool) -> Result<OpenLedger, SessionError> {
-        let OpenRead { records, state, .. } = self.scan_open(replay, None).await?;
+        let OpenRead {
+            records,
+            state,
+            confirmed_through,
+            ..
+        } = self.scan_open(replay, None).await?;
         let covers_through = state.covers_through;
         let (run, source_lineage) = if replay {
             (
@@ -314,6 +322,7 @@ impl<B: SessionBackend> StoredLedger<B> {
             records,
             run,
             source_lineage,
+            confirmed_through,
         })
     }
 
@@ -351,7 +360,13 @@ fn read_ledger(
     let mut checkpoint = None;
     let mut failure = None;
     let mut attempts = AttemptTail::default();
+    let mut batch_ends = Vec::new();
     while let Some(batch) = reader.next_batch()? {
+        if replay && project.is_none() {
+            if let (Some((seq, _)), Some(last)) = (batch.records.last(), batch.places.last()) {
+                batch_ends.push((*seq, last.at + u64::from(last.len)));
+            }
+        }
         if replay && checkpoint.is_none() && failure.is_none() {
             match Checkpoint::decode(reader.checkpoint()) {
                 Ok(state) => {
@@ -423,11 +438,18 @@ fn read_ledger(
             Box::new(state)
         }
     };
+    let confirmed_through = batch_ends
+        .into_iter()
+        .rev()
+        .find_map(|(seq, end)| (end <= read.durable_bound).then_some(seq))
+        .unwrap_or(0)
+        .max(state.covers_through);
     Ok(OpenRead {
         records,
         state,
         last_seq: read.last_seq,
         attempts,
+        confirmed_through,
     })
 }
 
@@ -536,6 +558,13 @@ impl<B: SessionBackend> ProjectedLedger<B> {
 }
 
 impl<B: SessionBackend> ReplayedLedger<B> {
+    /// Ledger sequence known durable from the sealed checkpoint or an authenticated sync claim.
+    /// A complete tail can be visible without a claim; observing it does not make it durable.
+    #[doc(hidden)]
+    pub fn confirmed_through(&self) -> u64 {
+        self.open.confirmed_through
+    }
+
     pub fn session_id(&self) -> Id128 {
         self.ledger.head.session_id
     }

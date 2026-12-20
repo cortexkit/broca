@@ -2229,6 +2229,10 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 let _ = reply.send(result);
                 false
             }
+            LineageCmd::AcceptHeldResult { entry, reply } => {
+                let _ = reply.send(self.accept_held_result(*entry).await);
+                false
+            }
             #[cfg(test)]
             LineageCmd::ThawHarnessForTest { thaw, reply } => {
                 let _ = reply.send(self.thaw_harness_for_test(thaw).await);
@@ -4716,9 +4720,9 @@ fn reopen(command: LineageCmd) {
         LineageCmd::ResumeRestart { reply } => {
             let _ = reply.send(Err(CLOSING.into()));
         }
-        // Dropped unanswered, as the registry reads a reply the actor never sent: it opens the
-        // session again and asks the next actor, as for every other command.
+        // The registry can route another resume to a fresh actor.
         LineageCmd::ResumeHeld { reply } => drop(reply),
+        LineageCmd::AcceptHeldResult { reply, .. } => drop(reply),
         #[cfg(test)]
         LineageCmd::ThawHarnessForTest { reply, .. } => {
             let _ = reply.send(Err(CLOSING.into()));
@@ -4794,7 +4798,6 @@ fn refuse(command: LineageCmd) {
         LineageCmd::RepairRetention { reply } => {
             let _ = reply.send(Err(unserved("retention repair")));
         }
-        // Served by `handle`; never refused here.
         LineageCmd::Store { reply, .. } => {
             let _ = reply.send(crate::store_import::StoreOutcome::Reopen);
         }
@@ -4805,6 +4808,9 @@ fn refuse(command: LineageCmd) {
             let _ = reply.send(Err("restart recovery is unavailable on this actor".into()));
         }
         LineageCmd::ResumeHeld { reply } => {
+            let _ = reply.send(Err(unserved("a late tool result")));
+        }
+        LineageCmd::AcceptHeldResult { reply, .. } => {
             let _ = reply.send(Err(unserved("a late tool result")));
         }
         #[cfg(test)]
