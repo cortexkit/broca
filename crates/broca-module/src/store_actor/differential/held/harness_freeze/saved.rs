@@ -1,5 +1,5 @@
 use super::*;
-use crate::actor::{CancelOutcome, LineageCmd, SendPlan};
+use crate::actor::{CancelOutcome, SendPlan};
 use crate::held_slots::{HeldReleaseTransport, HeldReleases, HeldWithdrawal};
 use broca_core::tool_plane::{
     HeldRelease, HeldReleaseDelivery, HeldReleaseGuard, LateResultRegistration,
@@ -61,19 +61,6 @@ fn answer(call: &str) -> ToolResult {
         provider_error_code: None,
         is_error: false,
     }
-}
-
-async fn thaw_parked(side: &Side, actor: &crate::registry::ActorHandle) {
-    let Record::HarnessThawed(thaw) = thaw() else {
-        unreachable!()
-    };
-    let (reply, result) = tokio::sync::oneshot::channel();
-    assert!(actor
-        .send(LineageCmd::ThawHarnessForTest { thaw, reply })
-        .await
-        .is_ok());
-    result.await.unwrap().unwrap();
-    assert_eq!(side.registry.slot_state(&side.key), Some("open"));
 }
 
 async fn records(side: &Side) -> Vec<Record> {

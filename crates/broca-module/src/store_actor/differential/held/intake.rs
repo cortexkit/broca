@@ -21,6 +21,7 @@ struct Feed {
     entries: Mutex<Vec<LateEntry>>,
     acks: Mutex<Vec<Cursor>>,
     refuse_ack: std::sync::atomic::AtomicBool,
+    cursor_seq: std::sync::atomic::AtomicU64,
     pulled: Notify,
 }
 
@@ -38,7 +39,7 @@ impl LateResultsFeed for Feed {
             entries,
             cursor: Cursor {
                 provider_incarnation: "provider".into(),
-                seq: 1,
+                seq: self.cursor_seq.load(Ordering::SeqCst),
             },
             more: false,
         })
@@ -142,6 +143,7 @@ impl Intake {
             ]),
             acks: Mutex::new(Vec::new()),
             refuse_ack: false.into(),
+            cursor_seq: 1.into(),
             pulled: Notify::new(),
         });
         Self::with_feed(side, key, store, feed)

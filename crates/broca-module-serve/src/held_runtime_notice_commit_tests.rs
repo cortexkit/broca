@@ -510,3 +510,667 @@ async fn take_notice_on_next_turn(root: &std::path::Path, bind: &BindIdentity, s
         1
     );
 }
+
+mod saved_result {
+    use super::*;
+    use broca_core::provider::StubProvider;
+    use broca_core::tool_plane::{
+        BatchCtx, DispatchKey, DispatchResult, ProviderHeldReply, ToolPlane, ToolPlaneError,
+    };
+    use broca_module::executor::{
+        RunExecutor, StoreRunEnd, StoreRunError, StoreRunJob, StoreRunMode,
+    };
+    use broca_module::store_open::StoreRuntime;
+    use broca_module::ServeHandler;
+    use broca_protocol::provider::ProviderControl;
+    use broca_protocol::{
+        AssistantMessage, ContentBlock, FinishReason, MessageId, NormalizedEvent, RunId, ToolResult,
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    const SENTINEL: &str = "fixture-provider-reason-49d54d0c-plain";
+    const CIPHER: Cipher = Cipher::XChaCha20Poly1305;
+
+    #[derive(Default)]
+    struct HoldingTool(AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl ToolPlane for HoldingTool {
+        async fn batch_started(
+            &self,
+            _: &BatchCtx,
+            _: &[broca_protocol::ToolCall],
+            _: &broca_core::ToolManifest,
+        ) -> Result<(), ToolPlaneError> {
+            Ok(())
+        }
+
+        async fn batch_finished(&self, _: &BatchCtx) -> Result<(), ToolPlaneError> {
+            Ok(())
+        }
+
+        fn dispatch_target(&self, _: &BatchCtx, _: &ToolCallId) -> Option<String> {
+            Some(PROVIDER.into())
+        }
+
+        async fn dispatch(&self, _: &BatchCtx, _: &broca_protocol::ToolCall) -> DispatchResult {
+            panic!("a held call must have a durable key")
+        }
+
+        async fn dispatch_keyed(
+            &self,
+            _: &BatchCtx,
+            call: &broca_protocol::ToolCall,
+            key: DispatchKey<'_>,
+        ) -> DispatchResult {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            key.held_recorder
+                .unwrap()
+                .sync_held(&ProviderHeldReply {
+                    tool_call_id: call.tool_call_id.clone(),
+                    call_key: key.call_key.into(),
+                    module: PROVIDER.into(),
+                    reason: "queued".into(),
+                    detail_digest: None,
+                })
+                .await
+                .unwrap();
+            std::future::pending().await
+        }
+    }
+
+    struct LoopFixture {
+        provider: StubProvider,
+        tool: HoldingTool,
+        slots: Arc<HeldSlots>,
+    }
+
+    #[async_trait::async_trait]
+    impl RunExecutor for LoopFixture {
+        fn provider_held_lifecycle(
+            &self,
+        ) -> Option<Arc<dyn broca_core::tool_plane::ProviderHeldLifecycle>> {
+            Some(self.slots.clone())
+        }
+
+        async fn execute_on_store(
+            &self,
+            mut job: StoreRunJob,
+            out: tokio::sync::mpsc::Sender<broca_core::OutputEvent>,
+        ) -> StoreRunEnd {
+            let result = async {
+                use broca_session_loop::run;
+                let control = &job.control;
+                let seams = run::Seams {
+                    ordered: None,
+                    steer_yields: None,
+                    provider: &self.provider,
+                    tools: &self.tool,
+                    bind: job.req.session.clone(),
+                    out: Some(&out),
+                    cancel: control.cancel.clone().unwrap_or_default(),
+                    stop: control.stop_requested.clone().unwrap_or_default(),
+                    held: Some(self.slots.as_ref()),
+                    approval: &broca_core::AllowAll,
+                    hook_plane: None,
+                    now_ms: &|| 1,
+                    session_address: None,
+                    compaction_plane: None,
+                    compaction_session: None,
+                    compaction_changes: true,
+                    keep_warm: None,
+                    account_reports: None,
+                    max_same_account_wait: Default::default(),
+                    auth_selection: None,
+                    step_progress: None,
+                    accepting_drain: control.accepting_drain.clone(),
+                    model_call_ready: None,
+                    shutdown_seal: None,
+                    pause_for_auth_at_start: None,
+                    account_continue: None,
+                };
+                match job.mode {
+                    StoreRunMode::Fresh => {
+                        let admission = broca_session_loop::admit::admission(
+                            &mut job.req,
+                            control,
+                            &self.provider,
+                            job.writer.operations(),
+                            Some(1),
+                        )
+                        .map_err(StoreRunError::Admission)?;
+                        run::run(&mut job.writer, job.parts.as_mut(), admission, &seams).await
+                    }
+                    StoreRunMode::Resume => {
+                        run::resume(&mut job.writer, job.parts.as_ref(), &seams).await
+                    }
+                    mode => panic!("unexpected mode: {mode:?}"),
+                }
+                .map_err(StoreRunError::Loop)
+            }
+            .await;
+            StoreRunEnd {
+                parts: job.parts,
+                result,
+            }
+        }
+    }
+
+    fn step(id: &str, content: ContentBlock, finish_reason: FinishReason) -> Vec<NormalizedEvent> {
+        vec![
+            NormalizedEvent::Control(ProviderControl::AssistantMessage {
+                message: AssistantMessage {
+                    message_id: MessageId(id.into()),
+                    content: vec![content],
+                },
+            }),
+            NormalizedEvent::Control(ProviderControl::Finished {
+                usage: Default::default(),
+                finish_reason,
+                retries_used: 0,
+            }),
+        ]
+    }
+
+    struct Chat {
+        root: PathBuf,
+        bind: BindIdentity,
+        addr: SessionAddr,
+        triple: SessionTriple,
+        deployment: DeploymentKey,
+    }
+
+    impl Drop for Chat {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    impl Chat {
+        fn new(tag: &str) -> Self {
+            let root = broca_test_support::scratch_root()
+                .join(format!("saved-feed-{tag}-{}", std::process::id()));
+            let bind = BindIdentity::new(root.join("project"), "runner", tag);
+            Self {
+                root,
+                addr: SessionAddr(broca_core::session_addr(&bind)),
+                triple: SessionTriple {
+                    project_root: bind.project_root.display().to_string(),
+                    harness: bind.harness.clone(),
+                    session: bind.session.clone(),
+                },
+                bind,
+                deployment: DeploymentKey::new(1, &[7; 32]).creating(CIPHER),
+            }
+        }
+
+        async fn open(
+            &self,
+            slots: Arc<HeldSlots>,
+            steps: Vec<Vec<NormalizedEvent>>,
+        ) -> (Arc<broca_module::LineageRegistry>, Arc<LoopFixture>) {
+            let executor = Arc::new(LoopFixture {
+                provider: StubProvider::new(steps),
+                tool: HoldingTool::default(),
+                slots,
+            });
+            let runtime = StoreRuntime::open(
+                &self.root,
+                self.deployment.duplicate_for_worker(),
+                executor.clone(),
+                Duration::from_secs(600),
+            )
+            .await
+            .unwrap();
+            let registry = Arc::new(broca_module::LineageRegistry::new(Arc::new(
+                broca_module::DefaultOpener::new(
+                    Arc::new(broca_core::FileLeaseStore::new(self.root.join("leases"))),
+                    executor.clone(),
+                    Arc::new(StoreSlot::loaded(Arc::new(runtime))),
+                ),
+            )));
+            registry.enable_restart_resumes();
+            (registry, executor)
+        }
+
+        fn backend(&self) -> LocalBackend {
+            LocalBackend::for_state_root(
+                broca_records::session_storage::StorageClass::Ordinary.store_root(&self.root),
+                &self.root,
+            )
+        }
+
+        async fn load(&self) -> Session<LocalBackend> {
+            Session::load(
+                self.backend(),
+                self.addr.clone(),
+                &self.triple,
+                &self.deployment,
+            )
+            .await
+            .unwrap()
+        }
+
+        async fn make_hold(&self, frozen: bool) -> LateResultRegistration {
+            use broca_module::actor::{SendKey, SendOutcome};
+            let read = ContentBlock::ToolCall(broca_protocol::ToolCall {
+                tool_call_id: ToolCallId("c1".into()),
+                tool_name: "read".into(),
+                input: json!({}).into(),
+                thought_signature: None,
+                provider_state: None,
+            });
+            let (registry, executor) = self
+                .open(
+                    HeldSlots::new(),
+                    vec![step("m1", read, FinishReason::ToolCalls)],
+                )
+                .await;
+            let req = serde_json::from_value(json!({
+                "model": {"provider_module_id": "stub", "model_id": "m"},
+                "input": [{"role": "user", "content": [{"type": "text", "text": "fixture"}]}],
+                "tools": [{"name": "read", "description": "reads a file", "input_schema": {"type": "object"}}],
+                "policy_allowed": ["read"],
+                "stop_when": [{"type": "step_count", "n": 3}],
+            })).unwrap();
+            assert!(matches!(
+                registry
+                    .route_submission_with_order(
+                        &self.bind,
+                        RunId(RUN.into()),
+                        req,
+                        broca_module::RunKind::FreshOrResume,
+                        SendKey::Minted,
+                        false,
+                        broca_protocol::Delivery::Queue,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        false,
+                        None,
+                    )
+                    .await
+                    .unwrap(),
+                SendOutcome::Active { .. }
+            ));
+            broca_test_support::wait_until("fixture parks on its provider hold", || async {
+                let status = serde_json::to_value(
+                    registry
+                        .run_status(&self.bind, RunId(RUN.into()))
+                        .await
+                        .unwrap(),
+                )
+                .unwrap();
+                if status["held_calls"][0]["call_key"].is_string() {
+                    Ok(())
+                } else {
+                    Err(status["state"].to_string())
+                }
+            })
+            .await;
+            assert!(registry.stop_and_seal().await);
+            assert_eq!(executor.tool.0.load(Ordering::SeqCst), 1);
+            let mut session = self.load().await;
+            let held = session
+                .operations()
+                .run
+                .as_ref()
+                .unwrap()
+                .open_batch
+                .as_ref()
+                .unwrap()
+                .calls[0]
+                .held_reply
+                .as_ref()
+                .unwrap();
+            let mut row = registration(held.call_key.clone(), &self.bind);
+            row.module = PROVIDER.into();
+            row.routed = true;
+            if frozen {
+                session
+                    .append(
+                        &[Record::HarnessFrozen(HarnessFrozen {
+                            move_id: "move-one".into(),
+                            request_key: "freeze-one".into(),
+                        })],
+                        true,
+                    )
+                    .await
+                    .unwrap();
+            }
+            session.close().await.unwrap();
+            let store = LateResultsStore::open(&self.root.join(LATE_RESULTS_DB)).unwrap();
+            store.register_calls(&[row.clone()]).unwrap();
+            store.finish_rebuild().unwrap();
+            row
+        }
+    }
+
+    #[derive(Default)]
+    struct MappedFeed {
+        entries: Vec<LateEntry>,
+        pulled: tokio::sync::Notify,
+        acked: tokio::sync::Notify,
+        acks: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl LateResultsFeed for MappedFeed {
+        async fn pull(
+            &self,
+            _: &str,
+            since: Option<&Cursor>,
+            _: Option<u32>,
+        ) -> Result<FeedReply, FeedError> {
+            self.pulled.notify_one();
+            Ok(FeedReply {
+                entries: if since.is_none() {
+                    self.entries.clone()
+                } else {
+                    Vec::new()
+                },
+                cursor: Cursor {
+                    provider_incarnation: "inc".into(),
+                    seq: self.entries.len() as u64,
+                },
+                more: false,
+            })
+        }
+
+        async fn ack(&self, _: &str, cursor: &Cursor) -> Result<(), FeedError> {
+            assert!(!self.entries.is_empty());
+            assert_eq!(cursor.seq, self.entries.len() as u64);
+            self.acks.fetch_add(1, Ordering::SeqCst);
+            self.acked.notify_one();
+            Ok(())
+        }
+    }
+
+    struct Boot {
+        held: Arc<HeldRuntime>,
+        registry: Arc<broca_module::LineageRegistry>,
+        executor: Arc<LoopFixture>,
+        recovery: tokio::task::JoinHandle<()>,
+    }
+
+    impl Boot {
+        async fn start(chat: &Chat, feed: Arc<MappedFeed>, expect_rebuild: bool) -> Self {
+            let resumer = Arc::new(LateBoundResumer::default());
+            let held = HeldRuntime::build(
+                &chat.root,
+                "broca",
+                feed,
+                Arc::new(NoWithdraw),
+                resumer.clone(),
+            )
+            .unwrap();
+            assert_eq!(held.needs_rebuild, expect_rebuild);
+            let (registry, executor) = chat
+                .open(
+                    held.slots.clone(),
+                    vec![step(
+                        "m2",
+                        ContentBlock::Text {
+                            text: "done".into(),
+                        },
+                        FinishReason::Stop,
+                    )],
+                )
+                .await;
+            resumer.bind(registry.clone());
+            held.intake.set_registry(registry.clone());
+            let recovery = tokio::spawn(held.clone().recover(registry.clone()));
+            Self {
+                held,
+                registry,
+                executor,
+                recovery,
+            }
+        }
+
+        async fn stop(self, expected_steps: usize) {
+            assert!(self.registry.stop_and_seal().await);
+            broca_test_support::wait_for("held recovery shuts down", self.recovery, || {
+                "recovery stayed active".into()
+            })
+            .await
+            .unwrap();
+            assert_eq!(self.executor.provider.calls().len(), expected_steps);
+            assert_eq!(self.executor.tool.0.load(Ordering::SeqCst), 0);
+            assert!(self.held.slots.is_empty());
+        }
+    }
+
+    fn assert_not_plaintext(path: &Path) {
+        for entry in std::fs::read_dir(path).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                assert_not_plaintext(&entry.path());
+            } else if entry.file_type().unwrap().is_file() {
+                let bytes = std::fs::read(entry.path()).unwrap();
+                assert!(
+                    !bytes
+                        .windows(SENTINEL.len())
+                        .any(|part| part == SENTINEL.as_bytes()),
+                    "the provider reason was written in plaintext to {}",
+                    entry.path().display()
+                );
+            }
+        }
+    }
+
+    async fn terminal_result(chat: &Chat, boot: Boot) -> (ToolResult, CallOutcome, bool) {
+        broca_test_support::wait_until("the mapped result finishes its run", || async {
+            let result = serde_json::to_value(
+                boot.registry
+                    .run_result(&chat.bind, RunId(RUN.into()))
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            if result["state"] == "completed" {
+                Ok(())
+            } else {
+                Err(result["state"].to_string())
+            }
+        })
+        .await;
+        boot.stop(1).await;
+        let session = chat.load().await;
+        let ledger = session.records_from(0).await.unwrap();
+        let replies: Vec<_> = ledger
+            .iter()
+            .filter_map(|(_, r)| match r {
+                Record::ToolReply(reply) => Some(reply.result.clone()),
+                _ => None,
+            })
+            .collect();
+        let outcomes: Vec<_> = ledger
+            .iter()
+            .filter_map(|(_, r)| match r {
+                Record::ToolOutcome(outcome) => Some((outcome.outcome, outcome.is_error)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(replies.len(), 1);
+        assert_eq!(
+            ledger
+                .iter()
+                .filter(|(_, r)| matches!(r, Record::RunEnd(_)))
+                .count(),
+            1
+        );
+        session.close().await.unwrap();
+        (replies[0].clone(), outcomes[0].0, outcomes[0].1)
+    }
+
+    fn mapped_entries(row: &LateResultRegistration) -> Vec<LateEntry> {
+        ["winning-event", "different-event"]
+            .into_iter()
+            .map(|event| {
+                let mut entry = LateEntry::new(
+                    "not_started",
+                    "reserved:broca",
+                    "ref",
+                    1,
+                    "reserved:broca",
+                    &row.call_key,
+                    event,
+                    1,
+                );
+                entry.reason = Some(
+                    if event == "winning-event" {
+                        SENTINEL
+                    } else {
+                        "another reason"
+                    }
+                    .into(),
+                );
+                entry
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn mapped_frozen_result_survives_the_real_intake_rebuild_and_matches_ordinary_terminal() {
+        let ordinary = Chat::new("ordinary");
+        let row = ordinary.make_hold(false).await;
+        let feed = Arc::new(MappedFeed {
+            entries: mapped_entries(&row),
+            ..Default::default()
+        });
+        let boot = Boot::start(&ordinary, feed.clone(), false).await;
+        broca_test_support::wait_for("ordinary result ack", feed.acked.notified(), || {
+            "no feed ack".into()
+        })
+        .await;
+        let ordinary_terminal = terminal_result(&ordinary, boot).await;
+        assert!(ordinary_terminal.2);
+
+        let frozen = Chat::new("frozen");
+        let row = frozen.make_hold(true).await;
+        let call_key = row.call_key.clone();
+        let logs = broca_test_support::LogCapture::observe(move |event| {
+            event.fields.get("call_key") == Some(&call_key)
+                || event.fields.values().any(|value| value.contains(SENTINEL))
+        });
+        let feed = Arc::new(MappedFeed {
+            entries: mapped_entries(&row),
+            ..Default::default()
+        });
+        let writer = Boot::start(&frozen, feed.clone(), false).await;
+        broca_test_support::wait_for("frozen mapped result ack", feed.acked.notified(), || {
+            "no feed ack".into()
+        })
+        .await;
+        assert_eq!(feed.acks.load(Ordering::SeqCst), 1);
+        writer.stop(0).await;
+        let mut session = frozen.load().await;
+        let saved = session
+            .operations()
+            .run
+            .as_ref()
+            .unwrap()
+            .open_batch
+            .as_ref()
+            .unwrap()
+            .calls[0]
+            .saved_held_result
+            .as_ref()
+            .unwrap();
+        assert_eq!(saved.event_id, "winning-event");
+        assert_eq!(saved.result, ordinary_terminal.0);
+        assert!(
+            matches!(&saved.result.output, broca_protocol::ToolOutput::Error { code: Some(code), message, .. }
+            if code == "not_started" && message.contains(SENTINEL))
+        );
+        assert!(session
+            .operations()
+            .run
+            .as_ref()
+            .unwrap()
+            .open_batch
+            .as_ref()
+            .unwrap()
+            .calls[0]
+            .terminal
+            .is_none());
+        session.seal(None, 1_000).await.unwrap();
+        assert!(session
+            .open_log_records()
+            .await
+            .unwrap()
+            .iter()
+            .all(|(_, r)| !matches!(r, Record::HarnessHeldResult(_))));
+        session.close().await.unwrap();
+        assert_not_plaintext(&frozen.root);
+
+        std::fs::remove_file(frozen.root.join(LATE_RESULTS_DB)).unwrap();
+        let empty = Arc::new(MappedFeed::default());
+        let rebuilt = Boot::start(&frozen, empty.clone(), true).await;
+        broca_test_support::wait_for(
+            "rebuilt intake polls the empty provider feed",
+            empty.pulled.notified(),
+            || format!("recovery: {:?}", rebuilt.held.progress.lock().unwrap()),
+        )
+        .await;
+        assert_eq!(
+            rebuilt
+                .held
+                .store
+                .registrations()
+                .unwrap()
+                .iter()
+                .map(|row| row.call_key.as_str())
+                .collect::<Vec<_>>(),
+            [row.call_key.as_str()]
+        );
+        assert_eq!(rebuilt.held.progress.lock().unwrap().registered, 1);
+        assert!(!frozen
+            .root
+            .join(broca_module::late_results_store::REBUILD_REQUIRED_MARKER)
+            .exists());
+        rebuilt.stop(0).await;
+
+        let mut session = frozen.load().await;
+        let pending = &session
+            .operations()
+            .run
+            .as_ref()
+            .unwrap()
+            .open_batch
+            .as_ref()
+            .unwrap()
+            .calls[0];
+        assert_eq!(
+            pending.saved_held_result.as_ref().unwrap().result,
+            ordinary_terminal.0
+        );
+        assert!(pending.terminal.is_none());
+        session
+            .append(
+                &[Record::HarnessThawed(HarnessThawed {
+                    move_id: "move-one".into(),
+                    request_key: "thaw-one".into(),
+                })],
+                true,
+            )
+            .await
+            .unwrap();
+        session.close().await.unwrap();
+        let thawed = Boot::start(&frozen, empty.clone(), false).await;
+        assert_eq!(terminal_result(&frozen, thawed).await, ordinary_terminal);
+        assert_eq!(empty.acks.load(Ordering::SeqCst), 0);
+        assert_not_plaintext(&frozen.root);
+        let events = logs.events();
+        assert!(events
+            .iter()
+            .any(|event| event.message().contains("another_event_was_saved")));
+        assert!(events
+            .iter()
+            .all(|event| event.fields.values().all(|value| !value.contains(SENTINEL))));
+    }
+}

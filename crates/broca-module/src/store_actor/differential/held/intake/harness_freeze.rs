@@ -4,6 +4,13 @@ use crate::store_actor::differential::held::harness_freeze::{freeze, load_at_cra
 use broca_records::floor::{read_floor, FEATURE_FLOOR_FILENAME, HARNESS_FREEZE_FEATURE};
 use broca_session_store::record::{HarnessHeldResult, Record};
 
+#[path = "harness_freeze/cancellation.rs"]
+mod cancellation;
+#[path = "harness_freeze/interleavings.rs"]
+mod interleavings;
+#[path = "harness_freeze/recovery.rs"]
+mod recovery;
+
 async fn parked() -> Side {
     let side = Side::new(
         true,
@@ -33,6 +40,19 @@ async fn ledger(side: &Side) -> Vec<(u64, Record)> {
         .unwrap()
         .unwrap()
         .ledger_tail_until(|record| matches!(record, Record::RunStart(_)))
+        .await
+        .unwrap()
+}
+
+async fn all_records(side: &Side) -> Vec<(u64, Record)> {
+    side.registry
+        .store_runtime()
+        .unwrap()
+        .current_view(&side.key)
+        .await
+        .unwrap()
+        .unwrap()
+        .records_from(0)
         .await
         .unwrap()
 }

@@ -23,15 +23,28 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     }
 
     #[cfg(test)]
-    pub(super) async fn thaw_harness_for_test(
+    pub(super) async fn harness_transition_for_test(
         &mut self,
-        thaw: broca_session_store::record::HarnessThawed,
+        record: broca_session_store::record::Record,
     ) -> Result<(), String> {
-        if self.run.is_none() && self.harness_frozen() {
-            self.append_own(broca_session_store::record::Record::HarnessThawed(thaw))
-                .await
-        } else {
-            Err("the test thaw requires a parked, frozen actor".into())
+        use broca_session_store::record::Record;
+        match record {
+            Record::HarnessFrozen(_)
+                if self.run.is_some()
+                    && self.paused().is_some_and(|(_, reason)| {
+                        reason == broca_protocol::PauseReason::ToolHeld
+                    })
+                    && !self.harness_frozen() =>
+            {
+                self.append_own(record).await
+            }
+            Record::HarnessThawed(_) if self.run.is_none() && self.harness_frozen() => {
+                self.append_own(record).await
+            }
+            _ => Err(
+                "the test transition requires a held handoff to freeze or a parked actor to thaw"
+                    .into(),
+            ),
         }
     }
 
