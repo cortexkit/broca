@@ -87,7 +87,7 @@ trap 'broca_exit_guard rm -f "$OUT" "$DESCRIPTION"' EXIT
 # reading a 429 as "that is just Anthropic" on a placement that genuinely broke. A rotation
 # removes the confusion instead of asking the reader to resolve it.
 #
-# DELIBERATELY SPANS THREE WIRE FAMILIES (Anthropic, Google Code-Assist, OpenAI-compatible)
+# DELIBERATELY SPANS THREE WIRE FAMILIES (Anthropic, OpenAI Responses, OpenAI-compatible Chat)
 # rather than three models on one provider, so a single upstream outage cannot wall the whole
 # list. Order is by how much of the render path each exercises, not by cost.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -129,16 +129,23 @@ for model in $MODELS; do
     refused="$refused $model"
     continue
   fi
+  # A routing refusal precedes any provider request. Never rotate on a generic
+  # open failure, or after a tool call has already been dispatched.
+  if grep -aqE '^ERROR send: subc rejected: account_limit_exhausted([[:space:]]|$)' "$OUT" &&
+      ! grep -aq '^TOOL_CALL ' "$OUT"; then
+    echo "acceptance-turn: $model has no available quota, trying the next" >&2
+    refused="$refused $model(quota)"
+    continue
+  fi
   served=1
-  echo "acceptance-turn: served by $model"
+  echo "acceptance-turn: checking $model"
   break
 done
 
 if [ "$served" -eq 0 ]; then
-  echo "acceptance-turn: CANNOT COMPARE -- every candidate model was refused by its provider:" >&2
+  echo "acceptance-turn: CANNOT COMPARE -- no candidate was available:" >&2
   echo "   $refused" >&2
-  echo "  The daemon reached each provider and each declined, so this says NOTHING about the" >&2
-  echo "  placement either way. Wait for a window, or set ACCEPTANCE_MODELS to a provider with" >&2
+  echo "  No tool turn verified the placement. Wait or set ACCEPTANCE_MODELS to a provider with" >&2
   echo "  headroom. Exit 2 is 'cannot compare', distinct from 1 which means the turn failed." >&2
   cat "$OUT" >&2
   exit 2
@@ -191,6 +198,7 @@ if [ "$fail" -ne 0 ]; then
   exit 1
 fi
 
+echo "acceptance-turn: served by $model"
 if [ "$tool_status" -eq 3 ]; then
   echo "acceptance-turn: TOOL REFUSED (project_required) -- the test session has no scope, so the tool module refused its route; dispatch, result and run completion worked"
   BROCA_EXIT_GUARD_FINISHED=1

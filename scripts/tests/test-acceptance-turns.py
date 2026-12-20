@@ -317,6 +317,11 @@ class DirectTurnTests(unittest.TestCase):
 import json, os, sys
 if "describe" in sys.argv:
     print(json.dumps({"result": {"capabilities": []}}))
+elif "fixture/refused" in sys.argv:
+    if os.environ.get("AFTER_CALL"):
+        print("TOOL_CALL seq=1 id=fixture-call name=read")
+    print("ERROR send: subc rejected: " + os.environ["SEND_CODE"] + " — routing refusal")
+    sys.exit(1)
 else:
     if not os.environ.get("NO_DISPATCH"):
         print("TOOL_CALL seq=1 id=fixture-call name=read")
@@ -330,6 +335,22 @@ else:
     def run_turn(self, **env):
         return self.fixture.run_script("acceptance-turn.sh", BROCA_BIN=str(self.placed),
                                        ACCEPTANCE_MODELS="fixture/model", **env)
+
+    def test_quota_rotation_requires_an_actual_success_and_no_prior_dispatch(self):
+        for code, second, dispatched, expected in (
+            ("account_limit_exhausted", True, False, 0),
+            ("account_limit_exhausted", False, False, 2),
+            ("account_limit_exhausted", True, True, 1),
+            ("open_failed", True, False, 1),
+        ):
+            with self.subTest(code=code, second=second, dispatched=dispatched):
+                result = self.fixture.run_script(
+                    "acceptance-turn.sh", BROCA_BIN=str(self.placed),
+                    ACCEPTANCE_MODELS="fixture/refused" + (" fixture/model" if second else ""),
+                    SEND_CODE=code, AFTER_CALL="yes" if dispatched else "", TOOL_ERROR="false",
+                )
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                self.assertEqual("acceptance-turn: PASS" in result.stdout, expected == 0)
 
     def test_project_required_has_distinct_verdict_and_exit_code(self):
         for text in (contract.PROJECT_REQUIRED, "tool/route rejected: project_required — newer explanation"):
