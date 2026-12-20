@@ -1512,6 +1512,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 // frozen principal, as an internal send. The sender is recorded on its
                 // `DeliveryOrdered` record alone.
                 let mut request = request;
+                let late_notice =
+                    order.is_some() && ordered::internal_late_notice(&request.scope, &key);
                 // The scope the send's route was stamped with, kept before a plan-named sender's
                 // send continues as an internal send, to compare with the scope admission records.
                 let stamped_scope = match &request.scope {
@@ -2100,7 +2102,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 };
                 if let Some(order) = order {
                     phases.details.branch = Some("ordered_queue");
-                    self.queue_ordered(start, order, ordered_by, reply, mailbox, phases)
+                    let origin = ordered::OrderedOrigin {
+                        ordered_by,
+                        late_notice,
+                    };
+                    self.queue_ordered(start, order, origin, reply, mailbox, phases)
                         .await;
                 } else if steering && (self.run.is_some() || self.waiting_on_hold()) {
                     phases.details.branch = Some(if self.run.is_some() {

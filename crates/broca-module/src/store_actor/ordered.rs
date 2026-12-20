@@ -21,9 +21,10 @@ use broca_protocol::{
 use broca_records::record::SendEndReason;
 use broca_session_loop::queue;
 use broca_session_loop::writer::Writer;
-use broca_session_store::backend::SessionBackend;
+use broca_session_store::backend::{BackendError, SessionBackend};
 use broca_session_store::idindex::IdKind;
 use broca_session_store::record::{DeliveryOrdered, Record, SendEnded};
+use broca_session_store::session::SessionError;
 use cortexkit_role_llm_runner::delivery_order as role;
 use cortexkit_role_llm_runner::errors;
 use tokio::sync::oneshot;
@@ -51,6 +52,23 @@ pub(super) enum QueueRunStarts {
     None,
     OnlyThisSend,
     AnotherSend,
+}
+
+#[derive(Default)]
+pub(super) struct OrderedOrigin {
+    pub(super) ordered_by: Option<BindPrincipal>,
+    /// True only when the send arrived as Broca's notice, before any plan-sender translation.
+    pub(super) late_notice: bool,
+}
+
+pub(super) fn internal_late_notice(
+    scope: &broca_protocol::SendScope,
+    key: &crate::session_cmd::SendKey,
+) -> bool {
+    *scope == broca_protocol::SendScope::Internal
+        && key
+            .send_id()
+            .is_some_and(crate::late_results_puller::is_notice_send_id)
 }
 
 /// The wall clock an ordered send's expiry is compared against.
@@ -302,12 +320,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             // scope from its route, so only broca's own code makes one; this one also carries
             // the notice's send id. It never starts a run for a module the plan doesn't name; it
             // waits for the session's next run.
-            let late_notice = matches!(
-                key,
-                crate::session_cmd::SendKey::SendId(send_id)
-                    if crate::late_results_puller::is_notice_send_id(send_id)
-            );
-            if late_notice && request.scope == broca_protocol::SendScope::Internal {
+            if internal_late_notice(&request.scope, key) {
                 if order.starts_runs() {
                     return Err(refused(
                         errors::INVALID_PARAMS,
@@ -699,12 +712,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// records are written durably, superseding the undelivered send from the same sender under
     /// the same dedupe key. A send expired on arrival is answered as ended. On an idle session,
     /// a list naming `idle_start` starts its run now, and the sender hears `active` once the
-    /// run's start is durable. `ordered_by` is the plan-named sender, when it isn't the owner.
+    /// run's start is durable.
     pub(super) async fn queue_ordered(
         &mut self,
         start: Start,
         order: DeliveryOrder,
-        ordered_by: Option<BindPrincipal>,
+        origin: OrderedOrigin,
         mut reply: oneshot::Sender<SendOutcome>,
         mut mailbox: Option<&mut super::Commands>,
         phases: &mut super::send_preview::SendPhases,
@@ -713,7 +726,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .admit_ordered(
                 start,
                 order,
-                ordered_by,
+                origin,
                 &mut reply,
                 mailbox.as_deref_mut(),
                 phases,
@@ -738,11 +751,15 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         &mut self,
         start: Start,
         order: DeliveryOrder,
-        ordered_by: Option<BindPrincipal>,
+        origin: OrderedOrigin,
         reply: &mut oneshot::Sender<SendOutcome>,
         mut mailbox: Option<&mut super::Commands>,
         phases: &mut super::send_preview::SendPhases,
     ) -> Result<Option<SubmissionId>, SendOutcome> {
+        let OrderedOrigin {
+            ordered_by,
+            late_notice,
+        } = origin;
         let Start {
             conversation_key,
             run_id,
@@ -980,9 +997,26 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 &self.key,
                 Some(&run_id.0),
                 "write the ordered send records",
-                error,
+                &error,
             );
-            SendOutcome::Error(SAVE_SEND_FAILED.into())
+            if late_notice
+                && matches!(
+                    error,
+                    SessionError::Backend(
+                        BackendError::Io(_) | BackendError::Fenced | BackendError::NoSuchLog
+                    ) | SessionError::Poisoned
+                        | SessionError::OwnerGone
+                        | SessionError::NeedsRecovery
+                        | SessionError::Moved
+                        | SessionError::ChangeOpen
+                        | SessionError::SessionMoving { .. }
+                )
+            {
+                // Intake must keep the original result pinned when no durable notice was committed.
+                SendOutcome::Transient("broca could not save the late result. Try again.".into())
+            } else {
+                SendOutcome::Error(SAVE_SEND_FAILED.into())
+            }
         })?;
         phases.ordered_history.queue_written(
             before_write,
