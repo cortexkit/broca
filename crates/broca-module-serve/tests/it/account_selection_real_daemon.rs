@@ -53,6 +53,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 const MODEL: &str = "claude-opus-4-8";
 #[cfg(feature = "test-clock")]
 mod head_fallback;
+mod openai_platform_media;
 const ROUTING: &str = "routing-stand-in";
 const VAULT: &str = "claustrum";
 
@@ -383,7 +384,7 @@ struct Vault {
     relist_on_not_found: std::sync::atomic::AtomicBool,
     /// Optional rows configured before broca can cache the vault's first listing.
     anthropic_apikey_listed: bool,
-    openai_apikey_listed: bool,
+    openai_apikey_provider_id: Option<&'static str>,
     openrouter_listed: bool,
     deployment_key_listed: bool,
     /// The value of the session store's deployment-key record (`opaque:broca-deployment:<id>`).
@@ -535,13 +536,13 @@ impl subc_client_rs::ModuleHandler for VaultModule {
                         listed("oauth:anthropic:acct2", "acct2"),
                     ]);
                 }
-                if self.openai_apikey_listed {
+                if let Some(provider_id) = self.openai_apikey_provider_id {
                     rows.push(json!({
                         "id": "apikey:openai",
                         "categories": ["llm-provider"],
                         "type": "apikey",
                         "serves": ["openai"],
-                        "provider_ids": ["openai"],
+                        "provider_ids": [provider_id],
                         "auth_method": "apikey",
                         "state": "active",
                         "record_version": 1,
@@ -750,6 +751,7 @@ fn output_ceiling_sse() -> Vec<u8> {
 struct Upstream {
     #[cfg(feature = "test-clock")]
     head_fallback: Mutex<Option<head_fallback::ProviderFixture>>,
+    responses: Mutex<Option<openai_platform_media::ResponsesFixture>>,
     /// Refuse this credential with a weekly quota wall; other credentials still complete.
     quota_wall_credential: Mutex<Option<String>>,
     /// Whether each request's authorization carried the token of each credential, by id.
@@ -1015,7 +1017,10 @@ async fn serve_upstream(upstream: Arc<Upstream>) -> String {
                         });
                 #[cfg(not(feature = "test-clock"))]
                 let fallback_reply: Option<Vec<u8>> = None;
-                let body = if let Some(reply) = fallback_reply {
+                let responses_reply = upstream.responses.lock().unwrap().as_mut().map(|fixture| {
+                    fixture.answer(&head, &request[header_end..header_end + length])
+                });
+                let body = if let Some(reply) = fallback_reply.or(responses_reply) {
                     reply
                 } else if upstream
                     .output_ceiling
@@ -1188,6 +1193,8 @@ impl Rig {
             )
             .unwrap();
         }
+        let upstream = Arc::new(Upstream::default());
+        let upstream_url = serve_upstream(Arc::clone(&upstream)).await;
         // ck-broca carries no compiled-in model catalog. Seed the catalog file it saves and
         // falls back to when the catalog module is unreachable, as on a cold start.
         std::fs::write(
@@ -1237,6 +1244,8 @@ impl Rig {
                         "limit.context": 400000,
                         "limit.output": 8192,
                     },
+                    format!("openai/{}", openai_platform_media::MODEL):
+                        openai_platform_media::catalog_row(&upstream_url),
                     "openrouter/openai/gpt-4.1": {
                         "capability.attachment": false,
                         "capability.reasoning": false,
@@ -1260,8 +1269,6 @@ impl Rig {
             .unwrap(),
         )
         .unwrap();
-        let upstream = Arc::new(Upstream::default());
-        let upstream_url = serve_upstream(Arc::clone(&upstream)).await;
         let broca_config_path = root.join("broca.jsonc");
         // This in-process stand-in has no supervisor launch nonce. Name it explicitly rather
         // than claiming to exercise discovery of a supervised routing provider.
@@ -1328,6 +1335,7 @@ impl Rig {
                 .env("XDG_RUNTIME_DIR", &runtime_dir)
                 .env("XDG_DATA_HOME", &data_home)
                 .env_remove("BROCA_STATE_ROOT")
+                .env_remove("BROCA_PROVIDER_BASE_URL")
                 .env("SUBC_PORT", "0")
                 .env_remove("SUBC_LAUNCH_NONCE")
                 .env_remove("SUBC_LAUNCH_NONCE_FD")
@@ -1368,7 +1376,7 @@ impl Rig {
             relisted: Default::default(),
             relist_on_not_found: Default::default(),
             anthropic_apikey_listed: Default::default(),
-            openai_apikey_listed: Default::default(),
+            openai_apikey_provider_id: None,
             openrouter_listed: Default::default(),
             deployment_key_listed: false,
             deployment_key: Mutex::new(None),
@@ -4277,7 +4285,7 @@ async fn billing_exhausted_xai_status_matches_golden_through_real_serve() {
 /// BROCA_UPDATE_GOLDEN=1.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn request_invalid_openai_status_matches_golden_through_real_serve() {
-    let rig = Rig::start_with_vault(|vault| vault.openai_apikey_listed = true)
+    let rig = Rig::start_with_vault(|vault| vault.openai_apikey_provider_id = Some("openai"))
         .await
         .expect("the request-invalid golden requires the real daemon");
     rig.upstream
