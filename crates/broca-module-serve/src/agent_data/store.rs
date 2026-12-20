@@ -1,8 +1,8 @@
 use super::*;
 use broca_module::move_files::{
     store::{
-        failure, failure_with_format, import_receipt_invalid, reader_too_old, staging_mismatch,
-        store_busy, store_busy_run_id,
+        failure, failure_with_format, harness_freeze_refusal, import_receipt_invalid,
+        reader_too_old, staging_mismatch, store_busy, store_busy_run_id, HARNESS_FREEZE_BUSY,
     },
     LocalDivergence,
 };
@@ -346,17 +346,31 @@ impl Driver {
                 .map_err(|error| error.refusal)?;
             return self.incoming_store_plan(reference, bytes).await.map(Some);
         }
+        let backend = LocalBackend::for_state_root(class.store_root(&self.root), &self.root);
+        let addr = SessionAddr(addr);
         // A session kept with retention lives in the ephemeral class and is deleted when its
         // deadline passes; a move would keep a copy of it beyond that on another computer.
         if op == Op::Prepare && class == broca_records::session_storage::StorageClass::Ephemeral {
+            // Report the harness freeze before the ordinary export policy. An unreadable
+            // ephemeral session still cannot be exported.
+            if broca_module::store_open::load_stored_view(
+                &backend,
+                &addr,
+                &broca_module::store_open::triple(session),
+                runtime.deployment(),
+                "agent_data.prepare",
+            )
+            .await
+            .is_ok_and(|view| view.operations.harness_freeze.is_some())
+            {
+                return Err(harness_freeze_refusal(reference));
+            }
             return Err(refusal(
                 "not_exportable",
                 "retention session must not leave this computer",
                 Value::Null,
             ));
         }
-        let backend = LocalBackend::for_state_root(class.store_root(&self.root), &self.root);
-        let addr = SessionAddr(broca_core::session_addr(session));
         let (stored, current) = backend
             .read_stored_head(&addr)
             .map_err(|e| unavailable(format!("{e:?}")))?
@@ -430,7 +444,14 @@ impl Driver {
         )
         .await
         .map_err(|e| unavailable(format!("{e:?}")))?;
-        let busy = store_busy(&view);
+        if op == Op::Prepare && view.operations.harness_freeze.is_some() {
+            return Err(harness_freeze_refusal(reference));
+        }
+        let busy = if op == Op::Busy && view.operations.harness_freeze.is_some() {
+            Some(HARNESS_FREEZE_BUSY)
+        } else {
+            store_busy(&view)
+        };
         // A prepare of a session with pending work is refused before any door traffic.
         if let (Op::Prepare, Some(reason)) = (op, busy) {
             return Err(broca_module::move_files::busy(
@@ -557,7 +578,7 @@ impl Driver {
         }))
     }
 
-    /// The plan a `busy` probe needs for a stored session that lives here, unfrozen: its state
+    /// The plan a `busy` probe needs for a stored session without a machine cut: its state
     /// read from a view of the session's open window and its format from the head. A probe never
     /// builds an export, so it costs what reading the session's window costs, whatever the
     /// length of the history behind it.
@@ -584,7 +605,11 @@ impl Driver {
             .ok_or_else(|| unavailable("store head missing"))?;
         let (head, _) = broca_session_store::head::open(&stored, deployment)
             .map_err(|e| unavailable(format!("{e:?}")))?;
-        let busy = store_busy(&view);
+        let busy = if view.operations.harness_freeze.is_some() {
+            Some(HARNESS_FREEZE_BUSY)
+        } else {
+            store_busy(&view)
+        };
         Ok(PlannedSession {
             store_prefix: None,
             reference: reference.into(),

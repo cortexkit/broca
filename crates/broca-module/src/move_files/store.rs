@@ -268,6 +268,9 @@ impl FileCutArtifacts {
                 let view = Session::view(&memory, addr.clone(), &head.triple, runtime.deployment())
                     .await
                     .map_err(|e| unavailable(format!("{e:?}")))?;
+                if view.operations.harness_freeze.is_some() {
+                    return Err(harness_freeze_refusal(&plan.reference));
+                }
                 if let Some(reason) = store_busy(&view) {
                     return Err(busy(
                         vec![busy_ref(&plan.reference, reason, "source has pending work")],
@@ -557,6 +560,17 @@ impl FileCutArtifacts {
         }
         Ok(())
     }
+}
+
+/// A harness move uses the existing moving reason without naming a machine cut.
+pub const HARNESS_FREEZE_BUSY: &str = "moving";
+
+pub fn harness_freeze_refusal(reference: &str) -> ErrorBody {
+    let message = "source is frozen for a harness move";
+    busy(
+        vec![busy_ref(reference, HARNESS_FREEZE_BUSY, message)],
+        message,
+    )
 }
 
 /// Why the session cannot move. Expired ordered sends do not hold a move: they travel in the

@@ -23,10 +23,10 @@ impl Timer {
         clock: Option<&broca_core::clock::Clock>,
     ) -> Option<u64> {
         let clock = clock?;
-        if active {
+        let operations = &session.operations;
+        if active || operations.harness_freeze.is_some() {
             return None;
         }
-        let operations = &session.operations;
         // A session whose first policy-carrying send froze a policy, or whose owner released
         // it, is decided from its folded state (`operations`) alone: reading every record on
         // each write would cost a long session its log's length on every append.
@@ -138,6 +138,9 @@ impl Timer {
     /// seconds not read since the last write, or a frozen policy that no longer decodes.
     pub(super) fn known<B: SessionBackend>(&self, session: &Session<B>) -> Option<Option<u64>> {
         let operations = &session.operations;
+        if operations.harness_freeze.is_some() {
+            return Some(None);
+        }
         let legacy = || {
             let first = operations.owner.first_start.as_ref()?;
             if first.retention_secs.is_none() {
