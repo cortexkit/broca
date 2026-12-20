@@ -389,11 +389,12 @@ fi
 
 # The build's stderr goes to the terminal as it happens and to BUILD_LOG, so the failure can be
 # classified from what Cargo actually printed.
+# Leave per-crate progress enabled so long builds can refresh the watchdog.
 BUILD_LOG=$(mktemp "${TMPDIR:-/tmp}/broca-release-build.XXXXXX")
 build_status=0
 set +e
 {
-    python3 scripts/lib/cargo-watchdog.py --step "build signed release artifact" -- cargo build --release --locked -p broca-module-serve --bin ck-broca --bin broca-session ${FEATURES:+--features "$FEATURES"} --quiet 2>&1 1>&3 3>&- | tee "$BUILD_LOG" >&2
+    python3 scripts/lib/cargo-watchdog.py --step "build signed release artifact" -- cargo build --release --locked -p broca-module-serve --bin ck-broca --bin broca-session ${FEATURES:+--features "$FEATURES"} 2>&1 1>&3 3>&- | tee "$BUILD_LOG" >&2
     build_status=${PIPESTATUS[0]}
 } 3>&1
 set -e

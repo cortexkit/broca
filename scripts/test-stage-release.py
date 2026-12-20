@@ -640,11 +640,35 @@ class BuildFailureRemedyArms(unittest.TestCase):
         self.assertIn("build refused under --locked", out)
         self.assertIn("cargo update -w", out)
 
+    def test_release_build_keeps_progress_visible_without_reporting_it_as_an_error(self):
+        src = SCRIPT.read_text()
+        build = src[src.index("# The build's stderr goes to the terminal"):src.index("# Cargo builds into CARGO_TARGET_DIR")]
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            (root / "scripts").symlink_to(ROOT / "scripts", target_is_directory=True)
+            cargo = root / "cargo"
+            cargo.write_text(
+                "#!/usr/bin/env bash\n"
+                "for arg in \"$@\"; do [[ $arg != --quiet ]] || exit 42; done\n"
+                "echo '   Compiling fixture v1.0.0' >&2\n"
+                "exit 42\n"
+            )
+            cargo.chmod(0o755)
+            proc = subprocess.run(
+                ["bash", "-c", "set -eu -o pipefail\nFEATURES=\n" + build_failure_block() + build],
+                cwd=root, env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "TMPDIR": directory},
+                capture_output=True, text=True, timeout=30,
+            )
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertIn("Compiling fixture v1.0.0", proc.stderr)
+        self.assertIn("the release build failed", proc.stderr)
+        self.assertNotIn("first error:", proc.stderr)
+
 
 if __name__ == "__main__":
     # A dropped or renamed arm leaves the run green with fewer tests in it, so the count is pinned.
     anchors = unittest.defaultTestLoader.loadTestsFromModule(__import__(__name__)).countTestCases()
     print(f"stage-release suite anchors: {anchors}", flush=True)
-    if anchors != 21:
+    if anchors != 22:
         raise SystemExit("stage-release suite anchor count changed")
     unittest.main(verbosity=2)
