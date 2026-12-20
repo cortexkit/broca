@@ -1448,7 +1448,7 @@ fn predicted_end<B: SessionBackend>(
         interrupt_reason,
         error,
     };
-    match crate::store_actor::recovery_mode(run) {
+    match crate::store_actor::recovery_mode(run, session.operations.harness_freeze.is_some()) {
         None => Ok(None),
         // The writer must close out a recorded submit or decide whether to resume the cut run.
         // Don't expose the predicted interruption while it can still complete or continue.

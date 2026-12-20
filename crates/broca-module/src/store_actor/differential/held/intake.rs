@@ -14,6 +14,9 @@ use cortexkit_role_tool_provider::late_results::{Cursor, LateEntry};
 use std::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
+#[path = "intake/harness_freeze.rs"]
+mod harness_freeze;
+
 struct Feed {
     entries: Mutex<Vec<LateEntry>>,
     acks: Mutex<Vec<Cursor>>,
@@ -125,6 +128,10 @@ impl Intake {
             acks: Mutex::new(Vec::new()),
             pulled: Notify::new(),
         });
+        Self::with_feed(side, key, store, feed)
+    }
+
+    fn with_feed(side: &Side, key: String, store: Arc<LateResultsStore>, feed: Arc<Feed>) -> Self {
         let delivery = Arc::new(Delivery {
             inner: SlotDelivery::new(
                 side.executor.slots.clone(),

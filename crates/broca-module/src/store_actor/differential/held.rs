@@ -579,6 +579,7 @@ impl Side {
 }
 
 mod cancel;
+mod harness_freeze;
 #[path = "held/restart.rs"]
 #[cfg(feature = "test-clock")]
 mod restart;
@@ -1039,7 +1040,7 @@ async fn startup_recovery_work_ignores_idle_store_sessions() {
                 .filter(|run| run.finished.is_none())
             {
                 assert!(matches!(
-                    crate::store_actor::recovery_mode(run),
+                    crate::store_actor::recovery_mode(run, false),
                     Some(StoreRunMode::Seal(broca_core::seal::SealCause::CrashOrphan))
                 ));
                 unfinished += 1;

@@ -60,16 +60,92 @@ async fn reopen_frozen(pair: Pair) -> Pair {
     let mut session = pair.served.await.unwrap();
     seed_freeze(&mut session).await;
     drop(session);
+    reopen(pair.backend, pair.parts).await
+}
+
+async fn reopen(backend: &'static MemoryBackend, parts: SharedParts) -> Pair {
     let executor = Arc::new(store::executor(hello(), None));
-    let (commands, served) = store::reopen(pair.backend, executor.clone(), &pair.parts).await;
+    let (commands, served) = store::reopen(backend, executor.clone(), &parts).await;
     Pair {
         commands,
         served,
         store: executor,
-        parts: pair.parts,
-        backend: pair.backend,
+        parts,
+        backend,
         gate: None,
     }
+}
+
+#[tokio::test]
+async fn harness_freeze_drains_startable_orders_and_keeps_unexpired_passive_input() {
+    let pair = Pair::new(hello(), true, Cipher::None).await;
+    start_first(&pair, from_route(core(), "first")).await;
+    let expires = broca_core::clock::epoch_millis().unwrap() + EXPIRY_MS;
+    for (run, who, order) in [
+        (
+            "stale",
+            module(AFT),
+            Some(json!({"modes": ["tool_result"], "expires_at_ms": expires})),
+        ),
+        (
+            "passive",
+            module(AFT),
+            Some(json!({"modes": ["tool_result"]})),
+        ),
+        (
+            "ordered",
+            module(MC),
+            Some(json!({"modes": ["idle_start"]})),
+        ),
+        ("owner", core(), None),
+    ] {
+        let outcome = pair
+            .send(run, from_route(who, run), order, None, None)
+            .await;
+        assert!(
+            matches!(outcome, SendOutcome::Pending { .. }),
+            "{outcome:?}"
+        );
+    }
+    drop(pair.commands);
+    let mut session = pair.served.await.unwrap();
+    assert_eq!(
+        session.operations().run.as_ref().unwrap().paused,
+        Some(broca_protocol::PauseReason::Restart)
+    );
+    seed_freeze(&mut session).await;
+    past(expires).await;
+    drop(session);
+
+    let pair = reopen(pair.backend, pair.parts).await;
+    let (reply, answer) = oneshot::channel();
+    pair.commands
+        .send(LineageCmd::Cancel {
+            run_id: RunId("initial".into()),
+            at: broca_records::record::RunCancelAt::Now,
+            reply,
+        })
+        .unwrap();
+    assert_eq!(answer.await.unwrap(), crate::actor::CancelOutcome::Ack);
+    pair.idle().await;
+    let (records, _, queue) = snapshot(&pair).await;
+    assert_eq!(queue, ["sub-passive"]);
+    assert_eq!(
+        records
+            .iter()
+            .filter_map(|(_, record)| match record {
+                Record::RunStart(start) => Some(start.run_id.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        ["initial", "ordered", "owner"]
+    );
+    assert!(records.iter().any(|(_, record)| matches!(record,
+        Record::SendEnded(end) if end.submission_id == "sub-stale" && end.reason == Some(json!({"kind": "expired"}))
+    )));
+    assert!(!records.iter().any(|(_, record)| matches!(record,
+        Record::Delivery(delivered) if delivered.submission_id == "sub-stale"
+    )));
 }
 
 async fn snapshot(pair: &Pair) -> (Vec<(u64, Record)>, Value, Vec<String>) {

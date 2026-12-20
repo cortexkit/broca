@@ -3,10 +3,13 @@ use broca_protocol::{Delivery, DeliveryOrder};
 use broca_records::record::PlanManifest;
 use broca_session_loop::writer::Writer as _;
 use broca_session_store::backend::SessionBackend;
+use broca_session_store::fold::operations::{Resolution, Run};
+use broca_session_store::record::CancelPoint;
 use cortexkit_role_llm_runner::errors;
 
 use super::StoreActor;
 use crate::actor::{SendKey, SendOutcome, StringSender};
+use crate::executor::StoreRunMode;
 
 #[cfg(test)]
 thread_local! {
@@ -15,6 +18,10 @@ thread_local! {
 }
 
 impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
+    pub(super) fn harness_frozen(&self) -> bool {
+        self.session.operations().harness_freeze.is_some()
+    }
+
     /// On a frozen session, check the send's authority, but not its receipt or the timing of
     /// any scope change. Use the incoming scope: a plan grant does not make a caller's send a
     /// Broca-generated late result.
@@ -68,5 +75,28 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             return Ok(());
         }
         Err(SendOutcome::HarnessFrozen)
+    }
+}
+
+/// A durable stop-now, or any stop of a paused run, has no step boundary left to wait for.
+pub(super) fn recovery_stops_now(run: &Run) -> bool {
+    run.cancel == Some(CancelPoint::Now) || (run.cancel.is_some() && run.paused.is_some())
+}
+
+/// Frozen recovery may finish a durable cancel or natural end, or seal a running crash orphan.
+/// A raw pause takes precedence over resolution: a recorded resume without a step still parks.
+pub(super) fn recovery_mode(run: &Run) -> Option<StoreRunMode> {
+    if recovery_stops_now(run) {
+        return Some(StoreRunMode::Resume);
+    }
+    if run.paused.is_some() {
+        return None;
+    }
+    match run.resolution() {
+        Resolution::Resume | Resolution::Interrupted(_) => {
+            Some(StoreRunMode::Seal(broca_core::seal::SealCause::CrashOrphan))
+        }
+        Resolution::Idle(_) => Some(StoreRunMode::Resume),
+        Resolution::Paused(_) | Resolution::ProviderHeld(_) => None,
     }
 }

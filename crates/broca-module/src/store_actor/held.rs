@@ -7,10 +7,12 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     /// An open held batch stays parked until a late result wakes it. A crash may have lost
     /// the pause after the held record, so make that boundary durable before serving commands.
     pub(super) async fn park_held(&mut self) -> bool {
+        let frozen = self.harness_frozen();
         let Some(run) = self.session.operations().run.as_ref() else {
             return false;
         };
-        if !matches!(run.resolution(), Resolution::ProviderHeld(waiting) if !waiting.is_empty()) {
+        if !matches!(run.resolution(), Resolution::ProviderHeld(waiting) if frozen || !waiting.is_empty())
+        {
             return false;
         }
         if run.paused != Some(broca_protocol::PauseReason::ToolHeld) {
@@ -33,6 +35,11 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     }
 
     pub(super) async fn resume_held(&mut self) -> Result<(), String> {
+        if self.harness_frozen() && (self.run.is_none() || self.paused().is_some()) {
+            // The held batch cannot sync the deposit until thaw. Leave the provider's entry
+            // unacknowledged, without delaying other deliveries for this provider's feed.
+            return Err("session_moving: the held run is frozen".into());
+        }
         if self.is_accepting_drain() && self.run.is_none() {
             return Ok(());
         }

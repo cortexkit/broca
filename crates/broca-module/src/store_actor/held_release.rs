@@ -108,7 +108,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
     }
 
     pub(super) async fn rearm_held_release(&mut self) {
-        if self.pending_person_steer().await {
+        if !self.harness_frozen() && self.pending_person_steer().await {
             self.held_release_pending
                 .get_or_insert(SteerYield::PersonMessage);
             self.release_held_after_steer().await;
