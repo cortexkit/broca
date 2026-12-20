@@ -146,6 +146,16 @@ async fn harness_freeze_drains_startable_orders_and_keeps_unexpired_passive_inpu
     assert!(!records.iter().any(|(_, record)| matches!(record,
         Record::Delivery(delivered) if delivered.submission_id == "sub-stale"
     )));
+    let pair = pair.restarted(hello()).await;
+    pair.idle().await;
+    assert_eq!(snapshot(&pair).await.2, ["sub-passive"]);
+    assert!(pair.store.provider.inner.calls().is_empty());
+    assert!(matches!(
+        store::retract(&pair.commands, "sub-passive").await,
+        crate::actor::RetractOutcome::Retracted
+    ));
+    assert!(snapshot(&pair).await.2.is_empty());
+    assert!(pair.store.provider.inner.calls().is_empty());
 }
 
 async fn snapshot(pair: &Pair) -> (Vec<(u64, Record)>, Value, Vec<String>) {

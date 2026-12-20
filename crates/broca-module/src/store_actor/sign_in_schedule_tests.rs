@@ -540,6 +540,17 @@ async fn reopened(
     Commands,
     tokio::task::JoinHandle<Session<&'static MemoryBackend>>,
 ) {
+    reopened_with(fixture, None).await
+}
+
+async fn reopened_with(
+    fixture: Fixture,
+    seed: Option<Record>,
+) -> (
+    Arc<ScriptedExecutor>,
+    Commands,
+    tokio::task::JoinHandle<Session<&'static MemoryBackend>>,
+) {
     let Fixture {
         actor,
         executor,
@@ -548,9 +559,12 @@ async fn reopened(
         ..
     } = fixture;
     drop(actor);
-    let session = Session::load(backend, SessionAddr(ADDR.into()), &triple(), &deployment())
+    let mut session = Session::load(backend, SessionAddr(ADDR.into()), &triple(), &deployment())
         .await
         .unwrap();
+    if let Some(record) = seed {
+        session.append(&[record], true).await.unwrap();
+    }
     let actor = StoreActor::new(bind(), session, executor.clone(), Box::new(parts))
         .with_retention_clock(executor.clock.clone());
     let (tx, rx) = mpsc::unbounded_channel();
@@ -558,6 +572,8 @@ async fn reopened(
     let task = tokio::spawn(actor.serve(rx));
     (executor, commands, task)
 }
+
+mod harness_freeze;
 
 /// A keyed send to a session whose sign-in probe moved the run to another account and resumed
 /// it is answered while that run works, as for any running run; the actor doesn't wait for the

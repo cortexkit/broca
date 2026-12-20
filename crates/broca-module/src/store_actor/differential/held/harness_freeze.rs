@@ -34,6 +34,91 @@ pub(super) async fn seed(side: &Side, records: &[Record]) {
 }
 
 #[tokio::test]
+async fn harness_freeze_held_batch_without_a_pause_record_parks_twice() {
+    let source = Side::new(
+        true,
+        Cipher::None,
+        vec![crate::store_actor::tests::read_step("m1")],
+    )
+    .await;
+    source.send().await;
+    source.idle().await;
+    assert!(source.registry.stop_and_seal().await);
+    let runtime = source.registry.store_runtime().unwrap();
+    let class = runtime.class_of(&source.key).unwrap().unwrap();
+    let view = runtime.current_view(&source.key).await.unwrap().unwrap();
+    let records = view.records_from(0).await.unwrap();
+    let mut prefix = Vec::new();
+    for (_, record) in records {
+        if matches!(record, Record::WriterOpened(_)) {
+            continue;
+        }
+        let held = matches!(record, Record::ToolHeld(_));
+        prefix.push(record);
+        if held {
+            break;
+        }
+    }
+    assert!(matches!(prefix.last(), Some(Record::ToolHeld(_))));
+    assert!(!prefix
+        .iter()
+        .any(|record| matches!(record, Record::Pause(_))));
+    let mut side = source.restarted().await;
+    side.key.session = "cut-before-pause".into();
+    let runtime = side.registry.store_runtime().unwrap();
+    let mut session = Session::create(
+        LocalBackend::new(class.store_root(&side.dir)),
+        SessionAddr(broca_core::session_addr(&side.key)),
+        crate::store_open::triple(&side.key),
+        runtime.deployment(),
+        false,
+    )
+    .await
+    .unwrap();
+    prefix.push(freeze());
+    session.append(&prefix, true).await.unwrap();
+    assert!(session.operations.run.as_ref().unwrap().paused.is_none());
+    session.close().await.unwrap();
+    for pass in 0..2 {
+        side.registry.enable_restart_resumes();
+        let sweep = side.registry.recover_store_crash_orphans().await.unwrap();
+        assert!(sweep.failed.is_empty(), "{sweep:?}");
+        side.idle().await;
+        let status = side.status().await;
+        assert_eq!(
+            status["held_calls"].as_array().unwrap().len(),
+            1,
+            "reopen {pass}: {status}"
+        );
+        let runtime = side.registry.store_runtime().unwrap();
+        let view = runtime.current_view(&side.key).await.unwrap().unwrap();
+        let run = view.operations.run.as_ref().unwrap();
+        assert!(run.finished.is_none());
+        assert_eq!(run.paused, Some(broca_protocol::PauseReason::ToolHeld));
+        let ledger = view.records_from(0).await.unwrap();
+        assert_eq!(
+            ledger
+                .iter()
+                .filter(|(_, record)| matches!(record,
+                    Record::Pause(pause) if pause.reason == broca_protocol::PauseReason::ToolHeld
+                ))
+                .count(),
+            1,
+            "boot repairs the missing held pause once"
+        );
+        assert!(!ledger
+            .iter()
+            .any(|(_, record)| matches!(record, Record::Resumed(_) | Record::RunEnd(_))));
+        assert!(side.executor.provider.inner.calls().is_empty());
+        assert_eq!(side.executor.tools.0.load(Ordering::SeqCst), 1);
+        assert!(side.registry.stop_and_seal().await);
+        if pass == 0 {
+            side = side.restarted().await;
+        }
+    }
+}
+
+#[tokio::test]
 async fn harness_freeze_held_interrupt_needs_a_recorded_cancel_to_end_the_pause() {
     use broca_session_store::record::{CancelPoint, CancelRequest};
     let source = Side::new(
@@ -56,6 +141,7 @@ async fn harness_freeze_held_interrupt_needs_a_recorded_cancel_to_end_the_pause(
         1
     );
     assert_eq!(frozen.pending().await, ["sub-i1"]);
+    assert_eq!(frozen.status().await["state"], "active");
     assert!(frozen.executor.provider.inner.calls().is_empty());
     assert!(frozen.registry.stop_and_seal().await);
 
@@ -72,6 +158,28 @@ async fn harness_freeze_held_interrupt_needs_a_recorded_cancel_to_end_the_pause(
     cancelled.idle().await;
     assert_eq!(cancelled.status().await["state"], "cancelled");
     assert!(cancelled.pending().await.is_empty());
+    let runtime = cancelled.registry.store_runtime().unwrap();
+    let view = runtime.current_view(&cancelled.key).await.unwrap().unwrap();
+    let records = view.records_from(0).await.unwrap();
+    let ends = records.iter().filter(|(_, record)| matches!(record,
+        Record::RunEnd(end) if end.run_id == "r1" && end.reason == broca_protocol::RunFinishReason::Cancelled
+    )).count();
+    assert_eq!(ends, 1, "the interrupted run ended durably");
+    let drained: Vec<_> = records
+        .iter()
+        .filter_map(|(_, record)| match record {
+            Record::RunStart(start) if start.submission_id.as_deref() == Some("sub-i1") => {
+                Some(&start.run_id)
+            }
+            _ => None,
+        })
+        .collect();
+    let [replacement] = drained.as_slice() else {
+        panic!("the queued interrupt must start once: {drained:?}");
+    };
+    assert!(records.iter().any(|(_, record)| matches!(record,
+        Record::RunEnd(end) if &end.run_id == *replacement && end.reason == broca_protocol::RunFinishReason::Completed
+    )));
     assert_eq!(
         cancelled.executor.provider.inner.calls().len(),
         1,
