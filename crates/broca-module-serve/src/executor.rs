@@ -2493,7 +2493,7 @@ impl LiveLoopExecutor {
         // facts, wire family and quirks come from that row, under the provider the caller
         // named. A resume keeps what its run froze and never resolves it again.
         let served_provider = if fresh_episode {
-            self.served_provider_for(job.req.model.provider_module_id.as_str())
+            self.served_provider_for(job.req.model.provider_module_id.as_str(), None)
                 .await?
         } else {
             prior_run
@@ -3907,7 +3907,11 @@ impl LiveLoopExecutor {
     /// endpoint (`BROCA_PROVIDER_BASE_URL`), which serves every provider as named. Else the
     /// one catalog provider its active vault credentials serve. Refused when they name none
     /// or several, and as transient while the vault listing hasn't loaded.
-    async fn served_provider_for(&self, provider: &str) -> Result<Option<String>, RunError> {
+    async fn served_provider_for(
+        &self,
+        provider: &str,
+        catalog: Option<&broca_catalog::CatalogSnapshot>,
+    ) -> Result<Option<String>, RunError> {
         use broca_module_serve::auth_routing::{catalog_provider, CatalogProvider};
         let Some(vault) = &self.vault else {
             return Ok(None);
@@ -3918,8 +3922,16 @@ impl LiveLoopExecutor {
         // With no catalog loaded nothing can be resolved: leave the provider as named, so
         // the provider resolution below refuses the run with the catalog's own error, in the
         // order admission has always refused it.
-        let Ok(catalog) = broca_catalog::catalog() else {
-            return Ok(None);
+        let current;
+        let catalog = match catalog {
+            Some(catalog) => catalog,
+            None => {
+                let Ok(snapshot) = broca_catalog::catalog() else {
+                    return Ok(None);
+                };
+                current = snapshot;
+                &current
+            }
         };
         if catalog.serves_provider(provider) {
             return Ok(None);
@@ -4692,9 +4704,14 @@ impl RunExecutor for LiveLoopExecutor {
     ) -> Result<Option<Box<broca_provider::media_profile::MediaProfile>>, RunError> {
         let catalog =
             broca_catalog::catalog().map_err(|error| RunError::Transient(error.to_string()))?;
-        let Some((provider, model)) =
-            catalog.model_for_serving(&request.model.provider_module_id, &request.model.model_id)
-        else {
+        // Borrow the model's media facts, not the catalog provider's sign-in policy.
+        let account_provider = request.model.provider_module_id.as_str();
+        let model_id = request.model.model_id.as_str();
+        let served_provider = self
+            .served_provider_for(account_provider, Some(&catalog))
+            .await?;
+        let catalog_provider = served_provider.as_deref().unwrap_or(account_provider);
+        let Some((provider, model)) = catalog.model_for_serving(catalog_provider, model_id) else {
             return Ok(None);
         };
         let (pin, account) =
@@ -4702,18 +4719,13 @@ impl RunExecutor for LiveLoopExecutor {
         let method = if self.provider_base_url.is_some() {
             None
         } else {
-            let pin = plan_selection::route_method(
-                &catalog,
-                &request.model.provider_module_id,
-                &request.model.model_id,
-                pin,
-            )
-            .map_err(RunError::Config)?;
+            let pin = plan_selection::route_method(&catalog, account_provider, model_id, pin)
+                .map_err(RunError::Config)?;
             self.vault
                 .as_ref()
                 .map(|vault| {
                     broca_module_serve::auth_routing::resolve_credential_id(
-                        &request.model.provider_module_id,
+                        account_provider,
                         pin,
                         account,
                         &vault.methods,
@@ -4723,22 +4735,18 @@ impl RunExecutor for LiveLoopExecutor {
                 })
                 .or(pin)
         };
-        let catalog_family = if method == Some(AuthMethod::Antigravity)
-            && request.model.provider_module_id == "google"
-        {
-            // Code Assist uses its own endpoint rather than the Gemini API endpoint.
-            WireFamilyId::GoogleCodeAssist
-        } else if catalog
-            .routing_facts(&request.model.provider_module_id, &request.model.model_id)
-            .is_some()
-        {
-            catalog
-                .resolve_route(&request.model.provider_module_id, &request.model.model_id)
-                .map_err(|error| RunError::Config(error.to_string()))?
-                .0
-        } else {
-            provider.wire_family
-        };
+        let catalog_family =
+            if method == Some(AuthMethod::Antigravity) && catalog_provider == "google" {
+                // Code Assist uses its own endpoint rather than the Gemini API endpoint.
+                WireFamilyId::GoogleCodeAssist
+            } else if catalog.routing_facts(catalog_provider, model_id).is_some() {
+                catalog
+                    .resolve_route(catalog_provider, model_id)
+                    .map_err(|error| RunError::Config(error.to_string()))?
+                    .0
+            } else {
+                provider.wire_family
+            };
         let family = method.and_then(family_for_method).unwrap_or(catalog_family);
         Ok(Some(Box::new(
             broca_provider::media_profile::select_provider_media_profile(

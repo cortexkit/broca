@@ -2523,11 +2523,11 @@ async fn a_provider_outside_the_catalog_borrows_the_rows_its_credentials_serve()
     let executor = executor_with_vault_addressing(&root, &daemon, Duration::from_secs(2),
         pool_listing(&[other, unserved]), supervised_broca_identity()).await;
 
-    assert_eq!(executor.served_provider_for("anthropic-platform").await.unwrap().as_deref(), Some("anthropic"));
-    assert_eq!(executor.served_provider_for("anthropic").await.unwrap(), None);
+    assert_eq!(executor.served_provider_for("anthropic-platform", None).await.unwrap().as_deref(), Some("anthropic"));
+    assert_eq!(executor.served_provider_for("anthropic", None).await.unwrap(), None);
     for (provider, why) in [("corp", "several catalog providers"), ("nowhere", "name no catalog provider"),
         ("unlisted", "no active credential")] {
-        match executor.served_provider_for(provider).await {
+        match executor.served_provider_for(provider, None).await {
             Err(RunError::Config(message)) => assert!(message.contains(why), "{provider}: {message}"),
             other => panic!("{provider}: {other:?}"),
         }
@@ -2554,7 +2554,7 @@ async fn a_provider_outside_the_catalog_borrows_the_rows_its_credentials_serve()
     let unread = executor_with_vault_addressing(&root, &daemon, Duration::from_secs(2),
         Arc::new(broca_module_serve::account_routing::ListingCache::default()),
         supervised_broca_identity()).await;
-    assert!(matches!(unread.served_provider_for("anthropic-platform").await,
+    assert!(matches!(unread.served_provider_for("anthropic-platform", None).await,
         Err(RunError::CredentialsUnavailable)));
     drop(unread);
     daemon.assert_healthy();
