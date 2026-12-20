@@ -1,7 +1,9 @@
 use super::*;
 use broca_protocol::content::ResultCut;
 use broca_session_store::fold::operations::Resolution;
-use broca_session_store::record::{CallOutcome, HarnessFrozen, HarnessHeldResult, HarnessThawed};
+use broca_session_store::record::{
+    CallOutcome, CancelPoint, CancelRequest, HarnessFrozen, HarnessHeldResult, HarnessThawed,
+};
 
 const SAVED: &str = "saved result for c2";
 
@@ -76,6 +78,13 @@ async fn reopen(start: &Start) -> Session<&MemoryBackend> {
     .expect("the committed log reopens")
 }
 
+fn thaw_record() -> Record {
+    Record::HarnessThawed(HarnessThawed {
+        move_id: "move".into(),
+        request_key: "thaw".into(),
+    })
+}
+
 async fn seed(source: &Source, thawed: bool) -> Start {
     let mut start = source.cut(source.records.len());
     let mut session = reopen(&start).await;
@@ -97,10 +106,7 @@ async fn seed(source: &Source, thawed: bool) -> Start {
         })),
     ];
     if thawed {
-        records.push(Record::HarnessThawed(HarnessThawed {
-            move_id: "move".into(),
-            request_key: "thaw".into(),
-        }));
+        records.push(thaw_record());
     }
     session.append(&records, true).await.unwrap();
     drop(session);
@@ -286,6 +292,107 @@ async fn cancellation_closes_a_saved_held_result_without_delivering_it() {
     let result = result_of(&reopened.records, "c2");
     assert!(result.is_error);
     assert!(!result.output.model_text().contains(SAVED));
+}
+
+#[tokio::test]
+async fn frozen_saved_held_result_cancels_and_cannot_revive_after_thaw() {
+    let (scenario, source) = parked_batch().await;
+    for recorded in [
+        None,
+        Some(CancelPoint::Now),
+        Some(CancelPoint::StepBoundary),
+    ] {
+        let mut start = seed(&source, false).await;
+        let cancel = CancellationToken::new();
+        if let Some(at) = recorded {
+            // Reopen with a fresh token: the cancel is known only from the committed log.
+            let mut session = reopen(&start).await;
+            let run = session.operations.run.as_ref().unwrap();
+            let request = Record::CancelRequest(CancelRequest {
+                run_id: run.run_id.clone(),
+                at,
+            });
+            session
+                .append(std::slice::from_ref(&request), true)
+                .await
+                .unwrap();
+            drop(session);
+            start.records.push(request);
+        } else {
+            cancel.cancel();
+        }
+        let before = start.records.len();
+        let plane = scenario.plane();
+        // Frozen close-out must not take a provider slot's answer either.
+        plane.held.deposit(&ToolCallId("c2".into()));
+        let closed = TEST_CANCEL
+            .scope(
+                cancel,
+                Box::pin(new_source_with_plane(
+                    &scenario,
+                    Some(start),
+                    vec![],
+                    &plane,
+                )),
+            )
+            .await;
+        assert_eq!(run_end_of(&closed).reason, RunFinishReason::Cancelled);
+        assert!(closed.outcome.requests.is_empty());
+        assert!(!closed.records[before..]
+            .iter()
+            .any(|record| matches!(record, Record::Resumed(_) | Record::StepStart(_))));
+        let log = plane.log();
+        assert!(
+            log.iter().all(
+                |entry| entry.starts_with("terminal_synced ") || entry.starts_with("withdraw ")
+            ),
+            "{recorded:?}: {log:?}"
+        );
+        assert_eq!(
+            log.iter()
+                .filter(|entry| *entry == "terminal_synced c2")
+                .count(),
+            1
+        );
+
+        let mut cut = closed.cut(closed.records.len());
+        let mut session = reopen(&cut).await;
+        assert!(session.operations.harness_freeze.is_some());
+        assert!(session
+            .operations
+            .run
+            .as_ref()
+            .unwrap()
+            .open_batch
+            .is_none());
+        let thaw = thaw_record();
+        session
+            .append(std::slice::from_ref(&thaw), true)
+            .await
+            .unwrap();
+        drop(session);
+        cut.records.push(thaw);
+        let end = cut.records.len();
+        let reopened = new_source(&scenario, Some(cut), vec![]).await;
+        assert_eq!(
+            reopened.records.len(),
+            end,
+            "thaw revived the cancelled run"
+        );
+        assert_eq!(run_end_of(&reopened).reason, RunFinishReason::Cancelled);
+        assert!(reopened.outcome.requests.is_empty());
+        assert!(reopened.outcome.calls.is_empty());
+        for id in ["c1", "c2"] {
+            assert_eq!(
+                outcome_of(&reopened.records, id),
+                Some(CallOutcome::Interrupted)
+            );
+            let result = result_of(&reopened.records, id);
+            assert!(result.is_error);
+            assert!(!result.output.model_text().contains(SAVED));
+            assert!(!result.output.model_text().contains("late result for"));
+        }
+    }
 }
 
 #[tokio::test]
