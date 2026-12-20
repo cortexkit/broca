@@ -3623,7 +3623,7 @@ fn refused_send_code(error: &ServeError) -> String {
         ServeError::ContextCeiling(_) => CONTEXT_CEILING_REFUSAL.0.into(),
         ServeError::UnknownSend => cortexkit_role_llm_runner::errors::UNKNOWN_SEND.into(),
         ServeError::UnknownSession => cortexkit_role_llm_runner::errors::UNKNOWN_SESSION.into(),
-        ServeError::SessionMoving { .. } => "session_moving".into(),
+        ServeError::HarnessFrozen | ServeError::SessionMoving { .. } => "session_moving".into(),
         ServeError::SessionMoved { .. } | ServeError::SessionArchived { .. } => {
             cortexkit_role_llm_runner::errors::SESSION_HELD_ELSEWHERE.into()
         }
@@ -3705,6 +3705,7 @@ fn refused_send_class(error: &ServeError) -> &'static str {
         | ServeError::Transient(_)
         | ServeError::ModuleStopping(_)
         | ServeError::TagsAwaitSetup
+        | ServeError::HarnessFrozen
         | ServeError::SessionMoving { .. }
         | ServeError::SessionMoved { .. }
         | ServeError::SessionArchived { .. }
@@ -3922,6 +3923,7 @@ async fn send_serve_error(
         | ServeError::VariantUnsupported(_)
         | ServeError::ReasoningModeRefused(_)
         | ServeError::ProviderUrlUnresolved(_)
+        | ServeError::HarnessFrozen
         | ServeError::DeliveryRefused { .. }
         | ServeError::MoveModelMismatch(_)
         | ServeError::NotServedOnNewStorage { .. }

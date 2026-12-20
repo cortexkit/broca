@@ -197,8 +197,17 @@ impl HeldDelivery for NoticeDelivery {
 
 #[tokio::test]
 async fn late_notice_intake_does_not_ack_a_failed_order_commit() {
-    let root =
-        broca_test_support::scratch_root().join(format!("late-notice-{}", std::process::id()));
+    late_notice_with_failed_commit(false).await;
+}
+
+#[tokio::test]
+async fn harness_freeze_late_notice_intake_does_not_ack_a_failed_order_commit() {
+    late_notice_with_failed_commit(true).await;
+}
+
+async fn late_notice_with_failed_commit(frozen: bool) {
+    let root = broca_test_support::scratch_root()
+        .join(format!("late-notice-{}-{frozen}", std::process::id()));
     let store_root = broca_records::session_storage::StorageClass::Ordinary.store_root(&root);
     let bind = BindIdentity::new(root.join("project"), "runner", "yielded");
     let addr = SessionAddr(broca_core::session_addr(&bind));
@@ -212,7 +221,14 @@ async fn late_notice_intake_does_not_ack_a_failed_order_commit() {
     let mut session = Session::create(backend, address, triple.clone(), &deployment, false)
         .await
         .unwrap();
-    session.append(&handed_back_records(), true).await.unwrap();
+    let mut records = handed_back_records();
+    if frozen {
+        records.push(Record::HarnessFrozen(HarnessFrozen {
+            move_id: "move-one".into(),
+            request_key: "freeze-one".into(),
+        }));
+    }
+    session.append(&records, true).await.unwrap();
     drop(session);
 
     let executor = Arc::new(NoRuns);

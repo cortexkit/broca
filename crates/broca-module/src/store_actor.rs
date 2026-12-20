@@ -1345,7 +1345,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 if key.is_keyed()
                     || (order.is_none() && *delivery == broca_protocol::Delivery::Interrupt)
         );
-        if waits_for_probe && self.sign_in_probing() {
+        let harness_frozen = self.session.operations().harness_freeze.is_some();
+        if waits_for_probe && !harness_frozen && self.sign_in_probing() {
             phases.details.branch = Some("parked_probe");
             self.awaiting_probe.push(command);
             return false;
@@ -1372,6 +1373,16 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 order,
                 mut reply,
             } => {
+                if harness_frozen {
+                    let proposed = plan.as_ref().and_then(|plan| plan.manifest.as_deref());
+                    if let Err(outcome) = self
+                        .admit_frozen_send(&request, delivery, order.as_deref(), &key, proposed)
+                        .await
+                    {
+                        let _ = reply.send(outcome);
+                        return false;
+                    }
+                }
                 let run_id = match self.send_run_id(assigned.as_ref(), &key, phases).await {
                     Ok(run_id) => run_id,
                     Err(outcome) => {
@@ -3329,26 +3340,9 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
         planned_tools: bool,
         other_queued_run_starts: bool,
     ) -> Result<Option<broca_protocol::SessionScope>, SendOutcome> {
-        if let Some(refused) = scopes::agent_run_tools(
-            &request.scope,
-            request
-                .tools
-                .as_ref()
-                .is_some_and(|tools| !tools.is_empty()),
-            planned_tools,
-        ) {
-            return Err(refused);
-        }
-        let mut ownership = self.ownership().map_err(SendOutcome::Transient)?;
-        if request.scope != broca_protocol::SendScope::Internal {
-            ownership.reservation = self
-                .scope_reservation()
-                .await
-                .map_err(SendOutcome::Transient)?;
-        }
-        match broca_core::decide_scope(&ownership, request.principal.as_ref(), &request.scope) {
-            Err(refusal) => Err(SendOutcome::ScopeRefused(refusal)),
-            Ok(broca_core::ScopeDecision::Reopen(reopened)) => {
+        let (ownership, decision) = self.authorize_send_scope(request, planned_tools).await?;
+        match decision {
+            broca_core::ScopeDecision::Reopen(reopened) => {
                 let frozen = ownership
                     .scope
                     .as_ref()
@@ -3364,7 +3358,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                     None => Ok(Some(reopened)),
                 }
             }
-            Ok(decision @ broca_core::ScopeDecision::Freeze(_)) => {
+            decision @ broca_core::ScopeDecision::Freeze(_) => {
                 if let Some(active) = self.run.as_ref().filter(|active| active.run_id != *run_id) {
                     return Err(SendOutcome::ScopeFreezeBusy {
                         reason: crate::actor::ScopeFreezeBusyReason::RunActive,
@@ -3379,7 +3373,7 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
                 }
                 Ok(decision.scope().cloned())
             }
-            Ok(decision) => Ok(decision.scope().cloned()),
+            decision => Ok(decision.scope().cloned()),
         }
     }
 
@@ -4848,6 +4842,7 @@ mod builders;
 mod cache_policy;
 mod collect;
 mod expiry;
+mod harness_freeze;
 mod held;
 mod held_release;
 mod idle_warm;

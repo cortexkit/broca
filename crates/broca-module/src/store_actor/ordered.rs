@@ -442,6 +442,8 @@ impl<B: SessionBackend + Send + Sync + 'static> StoreActor<B> {
             .flat_map(|declared| declared.slots.values())
             .any(|slot| matches!(slot, role::Slot::PartTag))
         {
+            #[cfg(test)]
+            super::harness_freeze::TEMPLATE_PROJECTIONS.with(|count| count.set(count.get() + 1));
             send_phase!(phases, OrderedProjection, self.shown_numbers().await)
                 .map_err(SendOutcome::Error)?
         } else {

@@ -94,6 +94,7 @@ pub(super) fn upload_message(error: &broca_core::media_uploads::UploadError) -> 
 /// operation-specific rendering in the serving layer.
 pub fn admission_refusal(error: &ServeError) -> Option<AdmissionRefusal> {
     let (code, detail) = match error {
+        ServeError::HarnessFrozen => ("session_moving", None),
         // The vault listing not having loaded clears by itself, so this is answered with the
         // runner contract's retryable code `transient`; callers decide retries by code alone. The
         // cause stays in `detail` for diagnostics.

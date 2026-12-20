@@ -307,6 +307,7 @@ pub enum SendOutcome {
     },
     RouteDecisionFixed,
     AccountRouteFixed,
+    HarnessFrozen,
     SessionMoving {
         cut_id: String,
     },
