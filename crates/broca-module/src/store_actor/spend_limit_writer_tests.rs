@@ -498,13 +498,21 @@ impl Fixture {
         result
     }
 
-    async fn tick(&mut self, now: u64) {
+    fn set_time(&self, now: u64) {
         std::fs::write(
             self.root.join("test-clock"),
             json!({"now_ms": now}).to_string(),
         )
         .unwrap();
         self.clock.refresh().unwrap();
+    }
+
+    async fn tick(&mut self, now: u64) {
+        self.set_time(now);
+        self.wake().await;
+    }
+
+    async fn wake(&mut self) {
         self.actor.wake_spend_limit().await;
         if self.actor.run.is_some() {
             self.actor.run_current_to_end().await;
