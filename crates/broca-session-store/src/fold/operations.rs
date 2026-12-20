@@ -24,6 +24,9 @@ use broca_protocol::session_change::{
     model_key, Applying, Pending as PendingTransition, ToolRemoval, Transitions,
 };
 
+mod harness_freeze;
+pub use harness_freeze::HarnessFreeze;
+
 /// Why the ledger can't be folded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FoldError {
@@ -41,6 +44,16 @@ pub enum FoldError {
     Enrollment(&'static str),
     /// An adoption's opening facts contradict the ledger.
     SessionOpening(&'static str),
+    /// A freeze was recorded while a freeze was already active.
+    HarnessAlreadyFrozen,
+    /// A thaw was recorded with no active freeze.
+    HarnessNotFrozen,
+    /// A thaw named a different move from the active freeze.
+    HarnessThawMoveMismatch,
+    /// A thaw used the same request key as the active freeze.
+    HarnessThawReusedFreezeKey,
+    /// An in-memory record did not carry bounded move keys.
+    InvalidHarnessMove(crate::codec::DecodeError),
 }
 
 /// The ledger events that change a run's state but aren't folded yet.
@@ -1067,6 +1080,12 @@ state! {
             owner: "refusal fallback",
             reset: "the round ends",
             bound: Bound::Fixed,
+        },
+        /// The active source freeze. Ignoring it would let a reader admit input or resume a pause.
+        36 opt pub [must] harness_freeze: HarnessFreeze => {
+            owner: "harness move",
+            reset: "harness_thawed",
+            bound: Bound::Declared,
         },
     }
     runtime {
@@ -2221,6 +2240,8 @@ impl Operations {
                 }
             }
             Record::Moved(moved) => self.source_lineage.clone_from(&moved.source_lineage),
+            Record::HarnessFrozen(frozen) => return self.fold_harness_frozen(frozen),
+            Record::HarnessThawed(thawed) => return self.fold_harness_thawed(thawed),
             // Admission writes at most one of each; were a second written, the first stands, as
             // it was the one in force when the second was.
             Record::Retention(fact) => match fact.event {

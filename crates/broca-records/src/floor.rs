@@ -101,6 +101,10 @@ pub const ROUTING_ADMISSION_FEATURE: &str = "record-fields/v13";
 /// tell who is allowed to send or which plan a send must use without a run start.
 pub const SESSION_ADOPTED_FEATURE: &str = "record-fields/v14";
 
+/// A session may be frozen for a move to another harness. Older readers cannot honor the
+/// freeze, whether it is in the ledger or carried by a checkpoint.
+pub const HARNESS_FREEZE_FEATURE: &str = "record-fields/v15";
+
 /// Feature names this build accepts from session logs, store cuts and session moves.
 pub const KNOWN_FEATURES: &[&str] = &[
     RECORD_FIELDS_FEATURE_V1,
@@ -117,6 +121,7 @@ pub const KNOWN_FEATURES: &[&str] = &[
     TOOL_REMOVALS_FEATURE,
     ROUTING_ADMISSION_FEATURE,
     SESSION_ADOPTED_FEATURE,
+    HARNESS_FREEZE_FEATURE,
     SESSION_STORAGE_FEATURE,
     TOOL_ROUTES_FEATURE,
 ];

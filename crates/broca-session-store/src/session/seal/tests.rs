@@ -13,6 +13,8 @@ use crate::record::{Assistant, Input, Placement, Record, RunEnd, RunStart};
 use crate::segment::Segment;
 use crate::session::{Session, SessionError};
 
+mod harness_freeze_tests;
+
 cipher_tests!(
     a_cut_seals_below_it_and_the_session_loads_back_the_same,
     sealed_records_read_back_and_finished_runs_lose_their_opaque_reasoning,

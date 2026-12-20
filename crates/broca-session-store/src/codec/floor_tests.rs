@@ -6,13 +6,13 @@ use crate::fold::operations::{Operations, Pending, PendingInput, Plan};
 use crate::head::Head;
 use crate::record::{self, PartKind, Record};
 use broca_records::floor::{
-    CHAT_ARRIVAL_ORDER_FEATURE as V10, KNOWN_FEATURES, PERSISTENT_REASONING_FEATURE as V8,
-    RECORD_FIELDS_FEATURE_V1 as V1, RECORD_FIELDS_FEATURE_V2 as V2, RECORD_FIELDS_FEATURE_V3 as V3,
-    RECORD_FIELDS_FEATURE_V4 as V4, RECORD_FIELDS_FEATURE_V5 as V5, RECORD_FIELDS_FEATURE_V6 as V6,
-    RECORD_FIELDS_FEATURE_V7 as V7, ROUTED_CONTEXT_WINDOW_FEATURE as V11,
-    ROUTING_ADMISSION_FEATURE as V13, SESSION_ADOPTED_FEATURE as V14,
-    STOPPED_STEP_USAGE_FEATURE as V9, TOOL_REMOVALS_FEATURE as V12, TOOL_ROUTES_FEATURE,
-    WRITTEN_RECORD_FIELDS_FEATURES,
+    CHAT_ARRIVAL_ORDER_FEATURE as V10, HARNESS_FREEZE_FEATURE as V15, KNOWN_FEATURES,
+    PERSISTENT_REASONING_FEATURE as V8, RECORD_FIELDS_FEATURE_V1 as V1,
+    RECORD_FIELDS_FEATURE_V2 as V2, RECORD_FIELDS_FEATURE_V3 as V3, RECORD_FIELDS_FEATURE_V4 as V4,
+    RECORD_FIELDS_FEATURE_V5 as V5, RECORD_FIELDS_FEATURE_V6 as V6, RECORD_FIELDS_FEATURE_V7 as V7,
+    ROUTED_CONTEXT_WINDOW_FEATURE as V11, ROUTING_ADMISSION_FEATURE as V13,
+    SESSION_ADOPTED_FEATURE as V14, STOPPED_STEP_USAGE_FEATURE as V9, TOOL_REMOVALS_FEATURE as V12,
+    TOOL_ROUTES_FEATURE, WRITTEN_RECORD_FIELDS_FEATURES,
 };
 use std::any::TypeId;
 use std::collections::BTreeSet;
@@ -107,6 +107,7 @@ const MESSAGES: &[MessageCoverage] = &[
         (27, "source_lineage", V1),
         (33, "retention_policy", V1),
         (34, "released_at_ms", V1),
+        (36, "harness_freeze", V15),
     ]),
     message::<Plan>(&[(13, "notes", V1)]),
     message::<crate::fold::operations::Run>(&[(36, "removals", V12)]),
@@ -177,6 +178,8 @@ const KINDS: &[FloorRow] = &[
     (108, "Retention", V1),
     (109, "PlanNotes", V1),
     (110, "SessionAdopted", V14),
+    (111, "HarnessFrozen", V15),
+    (112, "HarnessThawed", V15),
 ];
 
 // The existing tool-routes floor covers the routed plan variant, not the record kinds or setup
@@ -261,6 +264,13 @@ fn session_adopted_floor_is_not_raised_on_open() {
     assert_eq!(V14, "record-fields/v14");
     check_floor(V14);
     assert!(!WRITTEN_RECORD_FIELDS_FEATURES.contains(&V14));
+}
+
+#[test]
+fn harness_freeze_floor_is_reader_only() {
+    assert_eq!(V15, "record-fields/v15");
+    check_floor(V15);
+    assert!(!WRITTEN_RECORD_FIELDS_FEATURES.contains(&V15));
 }
 
 #[test]
